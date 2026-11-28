@@ -300,6 +300,18 @@ impl PortBuild {
         let fixed = self.fixed_overlaps(graph, graph_nodes, budget)?;
         let index = PortIndex::new(self, graph, graph_nodes, &fixed, budget)?;
         let scope = graph_nodes.iter().copied().collect::<BTreeSet<_>>();
+        // ovg.go addEdgeFillPoints: without a caller context each fill
+        // point's proximity and port visibility are evaluated without the
+        // guard and their steps charged with one step_n before the point is
+        // added. Nothing moves a node or port during the loop. Trace builds
+        // keep the stepped loop and its accept trace.
+        let mut counted =
+            (budget.counted_scans() && !cfg!(feature = "diagnostic-traces")).then(|| {
+                (
+                    super::ovg_boundaries::NearScan::new(graph, graph_nodes),
+                    super::ovg_intersections::PortView::new(&index, self, graph),
+                )
+            });
         // Arena Graph.Edges spans split graphs. This projection is the scope's
         // actual edge slice; nearby obstacles do not contribute graph edges.
         for edge_id in &graph.edge_order.read() {
@@ -328,6 +340,23 @@ impl PortBuild {
                 continue;
             }
             for point in self.edge_fill_points(graph, edge.from, edge.to, budget)? {
+                if let Some((near, view)) = counted.as_mut() {
+                    // The two steps, the proximity scan, then unobstructed.
+                    let (near_node, mut units) = near.near(point);
+                    units += 2;
+                    if near_node {
+                        budget.step_n(units)?;
+                        continue;
+                    }
+                    let (by_x, by_y) = index.owners_at(point);
+                    let (unobstructed, more) =
+                        view.unobstructed_counted(graph, point, by_x, by_y, 1);
+                    budget.step_n(units + more)?;
+                    if unobstructed {
+                        self.add_point(point, budget)?;
+                    }
+                    continue;
+                }
                 step(budget)?;
                 step(budget)?;
                 let mut near = false;
@@ -452,6 +481,99 @@ mod tests {
         ArenaGraph::from_input(
             &crate::graphjson::graphjson_to_graph(&serde_json::to_vec(&value).unwrap()).unwrap(),
         )
+    }
+    /// The counted edge-fill loop charges exactly what the stepped loop
+    /// charges, adds the same points in the same order, and fails at the
+    /// same unit with the same counts left behind.
+    #[test]
+    fn counted_edge_fill_matches_the_stepped_loop() {
+        use super::super::route_search_guard::{MAX_OVG_WORK_UNITS, RouteStageWork};
+        let mut nodes = Vec::new();
+        for (i, (x, y, w, h)) in [
+            (0.0, 0.0, 40.0, 40.0),
+            (200.0, 120.0, 40.0, 60.0),
+            (90.0, 300.0, 80.0, 40.0),
+            (320.0, 0.0, 40.0, 40.0),
+            (100.0, 140.0, 60.0, 30.0),
+            (420.0, 260.0, 50.0, 50.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            nodes.push(serde_json::json!({"id":i+1,"width":w,"height":h,"topLeft":{"x":x,"y":y}}));
+        }
+        let input = serde_json::json!({"nodes":nodes,"edges":[
+            {"id":11,"from":1,"to":2,"points":[]},
+            {"id":12,"from":3,"to":4,"points":[]},
+            {"id":13,"from":5,"to":6,"points":[]},
+            {"id":14,"from":1,"to":6,"points":[]},
+            {"id":15,"from":2,"to":3,"points":[]},
+            {"id":16,"from":4,"to":4,"points":[]}
+        ],"containers":{"0":[1,2,3,4,5,6]}});
+        let graph = ArenaGraph::from_input(
+            &crate::graphjson::graphjson_to_graph(&serde_json::to_vec(&input).unwrap()).unwrap(),
+        );
+        let all = (0..graph.nodes.len() as u32)
+            .map(NodeId)
+            .collect::<Vec<_>>();
+        let run = |counted: bool, work: u64, aggregate_used: u64, aggregate_limit: u64| {
+            let token = d2_rs_core::CancellationToken::new();
+            crate::internal::with_cancellation(Some(&token), || {
+                let aggregate = RouteStageWork::new(aggregate_limit);
+                aggregate.reserve(aggregate_used).unwrap();
+                let budget = OvgBuildBudget::for_current_scope(Some(aggregate.clone()));
+                let mut build = PortBuild::default();
+                build
+                    .add_ports(&graph, &all, &OvgBuildBudget::new())
+                    .unwrap();
+                budget.set_work_for_test(work);
+                if !counted {
+                    budget.force_stepped_scans();
+                }
+                let result = build.add_edge_nodes(&graph, &all, &budget);
+                let points = build
+                    .member_nodes()
+                    .map(|n| {
+                        let p = n.point();
+                        (p.x.to_bits(), p.y.to_bits())
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    result.is_ok(),
+                    budget.observed_resources(),
+                    aggregate.used(),
+                    budget.exhausted(),
+                    points,
+                )
+            })
+        };
+        let unlimited = u64::MAX / 4;
+        let clean = run(false, 0, 0, unlimited);
+        assert!(clean.0);
+        assert_eq!(clean, run(true, 0, 0, unlimited));
+        let total = clean.1[0];
+        assert!(total > 1024, "the loop crosses a poll boundary");
+        let mut cases = Vec::new();
+        for work in [1, 1023, 1024, 4095] {
+            for aggregate_used in [0, 511, 1023] {
+                cases.push((work, aggregate_used, unlimited));
+            }
+        }
+        for offset in [total / 2, total / 3 + 1, total / 7 + 3, 1] {
+            cases.push((MAX_OVG_WORK_UNITS - offset, 0, unlimited));
+            cases.push((7, 1000, 1000 + offset));
+        }
+        let mut failures = 0;
+        for (work, aggregate_used, aggregate_limit) in cases {
+            let stepped = run(false, work, aggregate_used, aggregate_limit);
+            let counted = run(true, work, aggregate_used, aggregate_limit);
+            failures += usize::from(!stepped.0);
+            assert_eq!(
+                stepped, counted,
+                "work {work}, aggregate {aggregate_used}/{aggregate_limit}"
+            );
+        }
+        assert_eq!(failures, 8, "every limit case fails part-way");
     }
     #[test]
     fn edge_fill_reserves_real_nodes_and_reuses_the_intersection_overlap_cache() {

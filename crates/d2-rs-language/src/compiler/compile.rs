@@ -363,7 +363,15 @@ impl Compiler {
             return;
         }
         for field in result.fields {
-            self.apply_field_value(field, context.clone())
+            let before = self.arena.primary(field);
+            self.apply_field_value(field, context.clone());
+            if self.filter_reads != 0
+                && self.arena.primary(field) != before
+                && !self.glob_ref_context_stack.is_empty()
+                && self.arena.is_var(field)
+            {
+                self.update_filter_variable(field);
+            }
         }
     }
     pub(super) fn ignore_lazy_glob(&self, node: NodeId) -> bool {

@@ -150,7 +150,7 @@ impl Compiler {
                         };
                         e.suspended = suspended;
                         if !suspended {
-                            self.unsuspend_endpoints(edge, scope)
+                            self.unsuspend_endpoints(edge)
                         }
                     }
                     let reference = Shared::new(EdgeReference {
@@ -265,54 +265,34 @@ impl Compiler {
             self.append_field_references(map, i + 1, path.clone(), context)
         }
     }
-    fn unsuspend_endpoints(&mut self, edge: NodeId, scope: NodeId) {
+    // Restore both endpoints and their containing shapes
+    // (ParentMap(e).getFieldIndexed(path...), up to the board).
+    fn unsuspend_endpoints(&mut self, edge: NodeId) {
         let Node::Edge(e) = self.arena.node(edge) else {
             unreachable!()
         };
         let id = e.id.as_ref().unwrap().read();
-        let mut paths = [
+        let paths = [
             id.src_path.clone().unwrap_or_default(),
             id.dst_path.clone().unwrap_or_default(),
         ];
         drop(id);
-        let mut container_path = Vec::new();
-        let mut current = self.arena.parent_field(edge);
-        while let Some(field) = current {
-            let Node::Field(f) = self.arena.node(field) else {
-                unreachable!()
-            };
-            if f.name.scalar_bytes() == b"root" {
-                break;
-            }
-            container_path.insert(0, f.name.unbox());
-            current = self.arena.parent_field(field);
-        }
-        let raw = |p: &Option<ast::Child>| ast::ScalarBox::from_child(p.clone()).scalar_bytes();
-        let root = self.arena.root_map(scope);
-        for path in &mut paths {
-            if !path.is_empty()
-                && !container_path.is_empty()
-                && !equal_fold(&raw(&path[0]), &raw(&container_path[0]))
-            {
-                let mut absolute = container_path.clone();
-                absolute.append(path);
-                *path = absolute
-            }
+        let Some(map) = self.arena.parent_map(edge) else {
+            return;
+        };
+        for path in &paths {
             let boxes: Vec<_> = path
                 .iter()
                 .map(|p| ast::ValueBox::from_child(p.clone()).string_box())
                 .collect();
-            let Some(field) = self.arena.get_field_indexed(root, &boxes) else {
-                continue;
-            };
-            let mut current = Some(field);
+            let mut current = self.arena.get_field_indexed(map, &boxes);
             while let Some(node) = current {
+                if !self.arena.board_kind(node).is_empty() {
+                    break;
+                }
                 let Node::Field(f) = self.arena.node_mut(node) else {
                     unreachable!()
                 };
-                if node != field && f.name.scalar_bytes() == b"root" {
-                    break;
-                }
                 f.suspended = false;
                 current = self.arena.parent_field(node);
             }

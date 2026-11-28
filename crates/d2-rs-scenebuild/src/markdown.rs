@@ -12,7 +12,7 @@ use d2_rs_target::{Connection, Shape};
 
 use crate::Builder;
 use crate::golib::geo::{self, go_fmadd};
-use crate::golib::label::{self, Position};
+use crate::golib::label::Position;
 use crate::golib::markdown::paint::{
     ColorRole, FontRole, MarkdownLayout, Primitive as MdPrimitive, PrimitiveKind, layout_markdown,
 };
@@ -108,12 +108,7 @@ fn markdown_shape_label_top_left(s: &Shape) -> geo::Point {
         position = Position::InsideMiddleCenter;
     }
     let b = expanded_label_box(s, position);
-    position.get_point_on_box(
-        &b,
-        label::PADDING,
-        s.text.label_width as f64,
-        s.text.label_height as f64,
-    )
+    crate::target_ext::shape_label_top_left(s, position, &b)
 }
 
 /// textmeasure.SafeMarkdownLink (master: IsDangerousLink after normalization).

@@ -1007,3 +1007,4 @@ fn transaction_primary(graph: &ArenaGraph) -> Vec<NodeId> {
 fn transaction_node_geometry(graph: &ArenaGraph, node: NodeId) -> (Option<Point>, Size) {
     (graph.position(node), graph.nodes[node.0 as usize].rect.size)
 }
+include!("binpack_prefilter.rs");

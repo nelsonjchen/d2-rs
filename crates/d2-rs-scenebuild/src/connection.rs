@@ -56,6 +56,10 @@ impl Builder<'_> {
         let split_directions =
             c.animated && (c.src_arrow == NO_ARROWHEAD) == (c.dst_arrow == NO_ARROWHEAD);
         let (mut path, segments, start, end) = connection_path(&geometry, split_directions);
+        if let Some(stroke) = stroke.as_mut() {
+            // A backward trace keeps the phase of its existing dashes.
+            stroke.dash_offset = c.motion_dash_offset;
+        }
         let mut forward_track = None;
         let mut reverse_track = None;
         if let Some(stroke) = stroke.as_mut().filter(|_| c.animated) {
@@ -781,7 +785,7 @@ pub(crate) fn connection_geometry<'a>(
         dst_arrow: &c.dst_arrow,
         src_width: stroke_width(c.src.as_str()),
         dst_width: stroke_width(c.dst.as_str()),
-        motion_tip: "",
+        motion_tip: &c.motion_tip,
     }
 }
 

@@ -894,9 +894,9 @@ fn numeric_identity(scalar: &ScalarBox) -> Option<usize> {
     Some(&*value.read() as *const _ as usize)
 }
 
+/// d2ir tween_paint.go uses lib/color ParseRGBA (csscolorparser RGBA255).
 fn rgba(value: &str) -> Option<[u8; 4]> {
-    d2_rs_math::svg_color::parse(value)
-        .map(|rgba| rgba.map(|channel| (channel * 255.0).round() as u8))
+    d2_rs_math::svg_color::parse_rgba(value)
 }
 
 fn mix_color(from: [u8; 4], to: [u8; 4], fraction: f64) -> String {

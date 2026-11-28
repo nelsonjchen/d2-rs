@@ -15,6 +15,7 @@ mod edges;
 mod expansion;
 pub use expansion::VariableExpansionError;
 mod fields;
+mod filter_variables;
 mod filters;
 mod glob_expansion;
 mod go_sort;
@@ -157,6 +158,19 @@ pub struct Compiler {
     glob_steps: Option<HashSet<NodeId>>,
     pub lazy_glob_being_applied: bool,
     pub lazy_glob_target: Option<NodeId>,
+    // Go filterScopes, filterWrites, collectFilterVars, filterImports,
+    // filterReads and filterOperands (d2ir/glob_filter_variables.go).
+    filter_scopes: Option<HashMap<NodeId, Option<NodeId>>>,
+    filter_writes: HashMap<NodeId, Vec<(NodeId, NodeId)>>,
+    collect_filter_vars: bool,
+    filter_imports: Vec<filter_variables::FilterImport>,
+    filter_reads: u64,
+    filter_operands: HashMap<(NodeId, usize), filter_variables::FilterResult>,
+    // The globFilter being evaluated: its candidate and pending flag.
+    filter_candidate: Option<NodeId>,
+    filter_pending: bool,
+    // Go Scalar.globPattern, set when an interpolated scalar keeps wildcards.
+    glob_patterns: HashMap<NodeId, std::rc::Rc<filter_variables::InterpolatedGlobPattern>>,
 }
 impl Compiler {
     /// Let every graph lowering of this compilation reuse one validation pass

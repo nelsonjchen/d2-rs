@@ -212,7 +212,19 @@ fn graph_json(graph: &d2_rs_core::Graph) -> Value {
     };
     let mut objects = order
         .iter()
-        .map(|id| metadata.objects[id].to_json())
+        .map(|id| {
+            let mut value = metadata.objects[id].to_json();
+            // Object.Attributes.GridRowsFirst (d2compiler/compile.go:1130).
+            if let Some(rows_first) = graph
+                .grid_row_directed
+                .get(id.0 as usize)
+                .copied()
+                .flatten()
+            {
+                value["attributes"]["gridRowsFirst"] = json!(rows_first);
+            }
+            value
+        })
         .collect::<Vec<_>>();
     let mut edges = graph
         .edges()
@@ -250,8 +262,14 @@ fn graph_json(graph: &d2_rs_core::Graph) -> Value {
             }
         }
     }
+    let mut root = graph.source_root.clone();
+    if let Some(rows_first) = graph.root_grid_row_directed
+        && let Some(root) = root.as_mut()
+    {
+        root["attributes"]["gridRowsFirst"] = json!(rows_first);
+    }
     let mut value = json!({"name":"","isFolderOnly":objects.is_empty(),"ast":null,
-        "root":graph.source_root,
+        "root":root,
         "objects":if objects.is_empty() && !metadata.objects_allocated {Value::Null} else {json!(objects)},
         "edges":if edges.is_empty() {Value::Null} else {json!(edges)}});
     if let Some(legend) = graph

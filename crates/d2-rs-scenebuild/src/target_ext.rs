@@ -79,9 +79,100 @@ pub(crate) fn dsl_shape_to_shape_type(dsl: &str) -> &'static str {
     shape::dsl_shape_to_shape_type(dsl)
 }
 
-/// Connection.GetLabelTopLeft (nil for a non-edge position).
+/// Connection.GetLabelTopLeft (nil for a non-edge position). A traced
+/// message holds its caption at the final placement.
 pub(crate) fn connection_label_top_left(c: &Connection) -> Option<Point> {
+    if let Some(p) = &c.motion_label {
+        return Some(Point::new(p.x as f64, p.y as f64));
+    }
     connection_label_on_route(c, &route_points(c))
+}
+
+/// Shape.LabelTopLeft: a sampled caption may keep an authored placement.
+pub(crate) fn shape_label_top_left(s: &Shape, position: Position, b: &geo::Box) -> Point {
+    if let Some(p) = &s.motion_label_top_left {
+        return Point::new(p.x as f64, p.y as f64);
+    }
+    let motion = s
+        .motion_label_box
+        .map(|m| crate::target_geometry_at(s, m.x, m.y, m.width, m.height).get_inner_box());
+    position.get_point_on_box(
+        motion.as_ref().unwrap_or(b),
+        label::PADDING,
+        s.text.label_width as f64,
+        s.text.label_height as f64,
+    )
+}
+
+/// Shape.CanDrawOutline (d2target/board_outline.go): a plain rectangular
+/// body with one visible solid contour.
+pub(crate) fn can_draw_outline(s: &Shape) -> bool {
+    if d2_rs_math::svg_color::parse_rgba(&s.stroke).is_some_and(|rgba| rgba[3] == 0) {
+        return false;
+    }
+    (s.type_ == SHAPE_RECTANGLE || s.type_.is_empty())
+        && s.width > 0
+        && s.height > 0
+        && s.opacity > 0.0
+        && s.rendered_stroke_width() > 0.0
+        && !s.stroke.is_empty()
+        && !crate::golib::color::is_gradient(&s.stroke)
+        && s.border_radius == 0
+        && s.stroke_dash == 0.0
+        && s.link.is_empty()
+        && s.icon.is_none()
+        && s.tooltip.is_empty()
+        && !s.blend
+        && !s.three_dee
+        && !s.multiple
+        && !s.double_border
+        && !s.shadow
+        && !s.animated
+        && (s.fill_pattern.is_empty() || s.fill_pattern == "none")
+        && (s.text.label.is_empty() || !Position::from_string(&s.label_position).is_border())
+}
+
+/// Shape.DrawingOutline: partial geometry for an intermediate frame.
+pub(crate) fn drawing_outline(s: &Shape) -> bool {
+    s.outline_progress.is_some_and(|p| p < 1.0) && can_draw_outline(s)
+}
+
+/// Shape.DrawnOutline: two equal-length strokes from the top center down the
+/// sides, joined through the common origin into one open polyline.
+pub(crate) fn drawn_outline(s: &Shape) -> Vec<Point> {
+    let Some(progress) = s
+        .outline_progress
+        .filter(|&p| p > 0.0 && drawing_outline(s))
+    else {
+        return Vec::new();
+    };
+    let (x, y, w, h) = (
+        s.pos.x as f64,
+        s.pos.y as f64,
+        s.width as f64,
+        s.height as f64,
+    );
+    let top = Point::new(x + w / 2.0, y);
+    let travel = progress * (w + h);
+    let span = travel.min(w / 2.0);
+    let drop = (travel - w / 2.0).max(0.0).min(h);
+    let close_distance = (travel - w / 2.0 - h).max(0.0);
+    let (left, right) = (top.x - span, top.x + span);
+    let mut out = Vec::with_capacity(7);
+    if close_distance > 0.0 {
+        out.push(Point::new(left + close_distance, y + h));
+    }
+    if drop > 0.0 {
+        out.push(Point::new(left, y + drop));
+    }
+    out.extend([Point::new(left, y), top, Point::new(right, y)]);
+    if drop > 0.0 {
+        out.push(Point::new(right, y + drop));
+    }
+    if close_distance > 0.0 {
+        out.push(Point::new(right - close_distance, y + h));
+    }
+    out
 }
 
 fn connection_label_on_route(c: &Connection, route: &[Point]) -> Option<Point> {

@@ -2782,21 +2782,95 @@ fn resolve_structured_endpoint(
     {
         return Some((GraphNodeId::ROOT, None));
     }
-    // ensureChildEdge stops as soon as traversal reaches a class/table;
-    // member paths belong to that object rather than implicit child nodes.
+    // Go's compileEdge walks the IR key's components; the endpoint here is
+    // their formatted text. A dotted path of plain identifiers formats and
+    // parses back to itself, so split it instead of running the key parser
+    // for every endpoint.
+    if let Some(parts) = plain_endpoint_components(endpoint) {
+        let components = parts.iter().map(|part| part.as_bytes()).collect::<Vec<_>>();
+        let resolved = resolve_structured_components(
+            &components,
+            |index, _| Some(parts[index].to_owned()),
+            |index| parts.get(index).map(|part| (*part).to_owned()),
+            nodes,
+            table_columns,
+            graph,
+        );
+        debug_assert_eq!(
+            resolved,
+            resolve_parsed_structured_endpoint(endpoint, nodes, table_columns, graph),
+            "plain endpoint {endpoint:?} must resolve as its parsed key does"
+        );
+        return resolved;
+    }
+    resolve_parsed_structured_endpoint(endpoint, nodes, table_columns, graph)
+}
+
+/// The components of a dotted path of plain identifiers, which the key
+/// parser and `format::key_path` return unchanged and `endpoint_component`
+/// keeps as is: ASCII letters, digits and underscores, not starting with a
+/// digit, and never `null` or a reserved keyword (`key_path` rewrites those).
+fn plain_endpoint_components(endpoint: &str) -> Option<Vec<&str>> {
+    let parts = endpoint.split('.').collect::<Vec<_>>();
+    parts
+        .iter()
+        .all(|part| {
+            part.bytes()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && !part.eq_ignore_ascii_case("null")
+                && !ast::keywords::is_reserved_keyword(&part.to_ascii_lowercase())
+        })
+        .then_some(parts)
+}
+
+fn resolve_parsed_structured_endpoint(
+    endpoint: &str,
+    nodes: &BTreeMap<String, GraphNodeId>,
+    table_columns: &BTreeMap<String, Vec<String>>,
+    graph: &Graph,
+) -> Option<(GraphNodeId, Option<usize>)> {
     let parsed = crate::parse::parse_key(endpoint.as_bytes()).ok()?;
     let components = format::key_path(&parsed)?;
     let parts = parsed.path.as_ref()?;
+    let components = components.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    resolve_structured_components(
+        &components,
+        |index, component| {
+            let raw = parts
+                .get(index)
+                .and_then(|part| part.read().as_ref().map(|part| part.read().scalar_bytes()))
+                .unwrap_or_default();
+            endpoint_component(component, &raw)
+        },
+        |index| Some(parts.get(index)?.read().as_ref()?.read().scalar_string()),
+        nodes,
+        table_columns,
+        graph,
+    )
+}
+
+/// ensureChildEdge stops as soon as traversal reaches a class/table;
+/// member paths belong to that object rather than implicit child nodes.
+/// `text` spells component `index` as objectID does, and `member` returns
+/// component `index` as a scalar string.
+fn resolve_structured_components(
+    components: &[&[u8]],
+    text: impl Fn(usize, &[u8]) -> Option<String>,
+    member: impl Fn(usize) -> Option<String>,
+    nodes: &BTreeMap<String, GraphNodeId>,
+    table_columns: &BTreeMap<String, Vec<String>>,
+    graph: &Graph,
+) -> Option<(GraphNodeId, Option<usize>)> {
     let mut prefix = String::new();
     for (index, component) in components.iter().enumerate() {
         if !prefix.is_empty() {
             prefix.push('.');
         }
-        let raw = parts
-            .get(index)
-            .and_then(|part| part.read().as_ref().map(|part| part.read().scalar_bytes()))
-            .unwrap_or_default();
-        prefix.push_str(&endpoint_component(component, &raw)?);
+        prefix.push_str(&text(index, component)?);
         if index + 1 == components.len() {
             break;
         }
@@ -2806,14 +2880,7 @@ fn resolve_structured_endpoint(
         match graph.node(node)?.shape {
             ShapeKind::Class => return Some((node, None)),
             ShapeKind::SqlTable => {
-                let member = parsed
-                    .path
-                    .as_ref()?
-                    .get(index + 1)?
-                    .read()
-                    .as_ref()?
-                    .read()
-                    .scalar_string();
+                let member = member(index + 1)?;
                 let column = table_columns
                     .get(&prefix)?
                     .iter()
@@ -4929,36 +4996,25 @@ fn lower_graph_in_class_context(
                 has_link_tooltip,
             })
         };
+        // SetDimensions measures the label once (GetLabelSize,
+        // d2graph.go:1751) and reuses Object.LabelDimensions. Past the
+        // branches below, every remaining case selects the measurement
+        // `raw_label_size` already made: the mono, Markdown, LaTeX and plain
+        // label measurements with this label, size and style.
         let label_size = if shape_kind == ShapeKind::SqlTable && label.is_empty() {
             raw_label_size
         } else if empty_plain_label || (shape_kind == ShapeKind::Image && label.is_empty()) {
             Size::default()
-        } else if shape_kind == ShapeKind::Class {
-            raw_label_size
-        } else if mono_style && measure_markdown {
+        } else if mono_style && measure_markdown && shape_kind == ShapeKind::Code && !is_latex {
+            // The raw size took the code-label measurement instead.
             measurer.measure_mono_styled_markdown_label_at_size(
                 &label,
                 effective_font_size,
                 bold,
                 italic,
             )
-        } else if mono_style && !is_latex && shape_kind != ShapeKind::Code {
-            measurer.measure_mono_styled_label_at_size(&label, effective_font_size, bold, italic)
-        } else if shape_kind == ShapeKind::Code {
-            raw_label_size
-        } else if measure_markdown {
-            measurer.measure_styled_markdown_label_at_size(
-                &label,
-                effective_font_size,
-                bold,
-                italic,
-            )
-        } else if is_latex {
-            measurer
-                .measure_latex_label_checked_at_size(&label, effective_font_size)
-                .map_err(GraphCompileError::LatexMeasurement)?
         } else {
-            measurer.measure_styled_label_at_size(&label, effective_font_size, bold, italic)
+            raw_label_size
         };
         let mut node = GraphNode::new(path.clone(), size);
         let (table_max_name_width, table_target_columns) = if shape_kind == ShapeKind::SqlTable {

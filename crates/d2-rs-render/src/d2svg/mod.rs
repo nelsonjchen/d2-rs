@@ -331,9 +331,9 @@ fn render_wasm_impl(
             boards.push(single(board, &opts, options.force_appendix, api_errors)?);
             durations.push(duration);
         }
-        // Keep the SDK's fragment IDs until its animation compatibility
-        // assertions move to the v0.10.0 artwork compaction contract.
-        return animate::wrap_timed(diagram, &boards, &opts, &durations, false).map_err(|error| {
+        // d2wasm.render composes frames with d2animate.WrapTimed, which shares
+        // repeated artwork like the CLI (d2js/d2wasm/functions.go:648).
+        return animate::wrap_timed(diagram, &boards, &opts, &durations, true).map_err(|error| {
             if api_errors {
                 format!("animation failed: {error}")
             } else {

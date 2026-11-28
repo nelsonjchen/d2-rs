@@ -37,6 +37,8 @@ pub struct TransitionGraph {
     pub layout_continuity: bool,
     /// Graph.Objects order.
     pub objects: Vec<TransitionObject>,
+    /// Graph.Edges order.
+    pub edges: Vec<TransitionEdge>,
     /// Edges by target ID whose source or destination is a table row
     /// (SrcTableColumnIndex, DstTableColumnIndex).
     pub row_edges: HashMap<String, (bool, bool)>,
@@ -53,6 +55,24 @@ pub struct TransitionObject {
     pub parent: Option<usize>,
     pub grid: bool,
     pub constant_near: bool,
+    /// OuterSequenceDiagram: the enclosing sequence diagram object, or
+    /// `usize::MAX` for the root.
+    pub outer_sequence: Option<usize>,
+    /// The parent (or the root) is a sequence diagram.
+    pub parent_sequence: bool,
+}
+
+/// One d2graph.Edge consulted by the structural planners.
+#[derive(Clone, Debug, Default)]
+pub struct TransitionEdge {
+    /// Edge.AbsID, the target connection ID.
+    pub abs_id: String,
+    /// Index into `objects`.
+    pub src: usize,
+    pub dst: Option<usize>,
+    pub src_arrow: bool,
+    pub dst_arrow: bool,
+    pub index: i64,
 }
 
 impl TransitionGraph {
@@ -243,6 +263,31 @@ pub fn sample_board_transitions_with_fonts(
         }
     }
     mark_continuity(root, &Vec::new(), graph);
+    // d2lib compileInput attaches the root Config only after sampling
+    // (d2.go:133-148), so a sample copied from the root board has none.
+    let config = root.config.take();
+    let result = sample_board_transitions_inner(
+        root,
+        graph,
+        duration,
+        board_limit,
+        sketch,
+        structural,
+        fonts,
+    );
+    root.config = config;
+    result
+}
+
+fn sample_board_transitions_inner(
+    root: &mut TargetDiagram,
+    graph: &TransitionGraph,
+    duration: i64,
+    board_limit: i64,
+    sketch: bool,
+    structural: bool,
+    fonts: &d2_rs_text::d2fonts::CustomFonts,
+) -> Result<(), String> {
     let mut step_plans: HashMap<BoardPath, Plan> = HashMap::new();
     visit(
         root,
@@ -279,6 +324,13 @@ fn visit(
         let mut next = path.clone();
         next.push((2, i));
         let next_graph = graph.steps.get(i).unwrap_or(&empty_graph);
+        let previous_empty = step_plans
+            .get(&prev)
+            .is_some_and(|plan| plan.empty_after.is_some());
+        let next_board = root.board_at(&next);
+        let empty_leaf = next_board.is_folder_only
+            && next_board.shape_slice().is_empty()
+            && (0..3u8).all(|group| next_board.group_slice(group).is_empty());
         if let Some((motion, cost)) = grid::plan_grid_step(
             root.board_at(&prev),
             root.board_at(&next),
@@ -291,26 +343,36 @@ fn visit(
             plan.motion = Some(motion);
             plan.cost = cost;
         } else if structural
-            && !root.board_at(&prev).is_folder_only
-            && !root.board_at(&next).is_folder_only
-            && let Some(plan) = structural::plan_structural_step(
-                root.board_at(&prev),
-                root.board_at(&next),
-                prev_graph,
-                next_graph,
-                sketch,
-            )
+            && (!root.board_at(&prev).is_folder_only || previous_empty)
+            && (!root.board_at(&next).is_folder_only || empty_leaf)
         {
-            // A folder-only endpoint (an emptied step) needs the unported
-            // departure planner, so it never has a structural plan here.
-            let entry = step_plans.entry(next.clone()).or_default();
-            entry.cost = plan.cost;
-            entry.from = Some(prev.clone());
-            entry.structural = Some(plan);
+            let (prev_board, next_board) = (root.board_at(&prev), root.board_at(&next));
+            let p = structural::plan_structural_step(
+                prev_board, next_board, prev_graph, next_graph, sketch,
+            );
+            let empty_after = (empty_leaf
+                && (p.departing()
+                    || previous_empty && structural::same_board_canvas(prev_board, next_board)))
+            .then(|| prev.clone());
+            let from = p.has_from().then(|| prev.clone());
+            if from.is_some() || empty_after.is_some() {
+                step_plans.insert(
+                    next.clone(),
+                    Plan {
+                        empty_after,
+                        cost: p.cost,
+                        structural: from.is_some().then_some(p),
+                        from,
+                        ..Plan::default()
+                    },
+                );
+            }
         }
-        // The structural TALA plans (planStructuralStep) are not ported yet,
-        // so no sequence trace owns a step's message visibility.
-        let has_sequence = false;
+        // Sequence tracing owns the visibility of newly exposed messages.
+        let has_sequence = step_plans
+            .get(&next)
+            .and_then(|plan| plan.structural.as_ref())
+            .is_some_and(|plan| plan.sequence.is_some());
         let (prev_board, next_board) = (root.board_at(&prev), root.board_at(&next));
         if !prev_board.is_folder_only && !next_board.is_folder_only && !has_sequence {
             if let Some(opacity) =
@@ -585,18 +647,25 @@ fn sample_plan(root: &mut TargetDiagram, plan: &Plan, duration: i64) {
         let base = opacity_frame.as_ref().unwrap_or(base);
         let mut frame = match &plan.motion {
             Some(motion) => motion.sample(base, ms, duration),
-            None => {
-                let mut frame = base.detached_sample();
-                if let Some(structural) = &plan.structural {
-                    if let Some(reveal) = &structural.reveal {
-                        reveal.apply(&mut frame, progress);
-                    }
-                    if let Some(sql_rows) = &structural.sql_rows {
-                        sql_rows.apply(&mut frame, progress);
-                    }
+            None => match &plan.structural {
+                Some(structural) if structural.transfer.is_some() => {
+                    structural.transfer.as_ref().unwrap().sample(base, progress)
                 }
-                frame
-            }
+                structural => {
+                    // Departing bodies and their full routes belong to the board on screen.
+                    let base = match (structural, &plan.from) {
+                        (Some(structural), Some(from)) if structural.departing() => {
+                            root.board_at(from)
+                        }
+                        _ => base,
+                    };
+                    let mut frame = base.detached_sample();
+                    if let Some(structural) = structural {
+                        structural.apply(&mut frame, progress);
+                    }
+                    frame
+                }
+            },
         };
         if let Some(ink) = &plan.ink {
             ink.apply(&mut frame, progress);
@@ -849,5 +918,107 @@ mod tests {
         assert_eq!(ids, ["a", "b"]);
         let a = &middle.shape_slice()[0];
         assert!(a.pos.x > 0 && a.pos.x < 100);
+    }
+
+    fn continued(
+        root: Vec<serde_json::Value>,
+        step: Vec<serde_json::Value>,
+        edges: Vec<serde_json::Value>,
+    ) -> TargetDiagram {
+        let json = serde_json::json!({
+            "name": "", "config": {"animateDuration": 300, "sketch": false},
+            "shapes": root, "connections": [], "root": {"id": "", "type": ""},
+            "steps": [{"name": "s", "shapes": step, "connections": edges,
+                "root": {"id": "", "type": ""}, "layoutContinuity": true}]
+        });
+        TargetDiagram::decode_json(&serde_json::to_vec(&json).unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn objects(ids: &[&str]) -> TransitionGraph {
+        TransitionGraph {
+            objects: ids
+                .iter()
+                .map(|id| TransitionObject {
+                    abs_id: (*id).to_owned(),
+                    id: (*id).to_owned(),
+                    ..TransitionObject::default()
+                })
+                .collect(),
+            ..TransitionGraph::default()
+        }
+    }
+
+    #[test]
+    fn a_new_leaf_grows_around_its_arrival_port() {
+        // d2lib buildBoardReveal: the wire is traced first, then the leaf pops
+        // from the port where the wire lands and settles at its authored box.
+        let edge = serde_json::json!({
+            "id": "(b -> c)[0]", "src": "b", "dst": "c", "srcArrow": "none",
+            "dstArrow": "triangle", "route": [{"x": 300, "y": 20}, {"x": 500, "y": 20}],
+            "opacity": 1, "strokeWidth": 2, "stroke": "#000000"
+        });
+        let before = vec![shape("a", 0, 1.0, false), shape("b", 250, 1.0, false)];
+        let mut after = before.clone();
+        after.push(shape("c", 500, 1.0, false));
+        let mut root = continued(before, after, vec![edge]);
+        let mut graph = objects(&["a", "b"]);
+        graph.steps.push(objects(&["a", "b", "c"]));
+        sample_board_transitions(
+            &mut root,
+            &graph,
+            300,
+            MAX_RENDER_TARGET_BOARDS,
+            false,
+            true,
+        )
+        .unwrap();
+        let frames: Vec<&TargetDiagram> = step(&root)
+            .tween_frame_slice()
+            .iter()
+            .map(|frame| frame.as_ref().unwrap())
+            .collect();
+        let leaf = |frame: &TargetDiagram| {
+            frame
+                .shape_slice()
+                .iter()
+                .find(|s| s.id == "c")
+                .map(|s| (s.pos.x, s.width))
+        };
+        // The leaf is closed while its wire is drawn, opens around x=500, and lands.
+        assert!(
+            frames[1..4]
+                .iter()
+                .any(|f| leaf(f).is_some_and(|(_, w)| w < 50))
+        );
+        let (x, width) = leaf(frames[frames.len() / 2]).unwrap();
+        assert!(x >= 500 - 1 && width <= 50 + 5, "{x} {width}");
+        assert_eq!(leaf(frames[frames.len() - 1]), Some((500, 50)));
+    }
+
+    #[test]
+    fn samples_of_the_root_board_carry_no_config() {
+        // d2lib compileInput sets Diagram.Config after sampling (d2.go:133-148),
+        // so the first frame, copied from the root, hashes without it.
+        let edge = serde_json::json!({
+            "id": "(a -> b)[0]", "src": "a", "dst": "b", "srcArrow": "none",
+            "dstArrow": "triangle", "route": [{"x": 50, "y": 20}, {"x": 250, "y": 20}],
+            "opacity": 1, "strokeWidth": 2, "stroke": "#000000"
+        });
+        let shapes = vec![shape("a", 0, 1.0, false), shape("b", 250, 1.0, false)];
+        let mut root = continued(shapes.clone(), shapes, vec![edge]);
+        sample_board_transitions(
+            &mut root,
+            &TransitionGraph::default(),
+            300,
+            MAX_RENDER_TARGET_BOARDS,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(root.config.is_some());
+        let first = step(&root).tween_frame_slice()[0].as_ref().unwrap();
+        assert!(first.config.is_none());
     }
 }

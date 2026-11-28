@@ -91,7 +91,25 @@ enum VariableRead {
     Failed,
 }
 
-fn scalar_has_substitution(value: &ast::ScalarBox) -> bool {
+enum Frame {
+    Enter(NodeId, VariableScopes, Option<ast::Child>),
+    Fields(NodeId, VariableScopes, usize),
+    FieldComposite(NodeId, VariableScopes, usize, NodeId, Option<ast::Child>),
+    Config(NodeId),
+    Edges(std::vec::IntoIter<NodeId>, VariableScopes),
+    EdgeMap(
+        std::vec::IntoIter<NodeId>,
+        VariableScopes,
+        NodeId,
+        Option<ast::Child>,
+    ),
+    Array(NodeId, VariableScopes, Option<ast::Child>),
+    ArrayValues(NodeId, VariableScopes, usize, Option<ast::Child>),
+    ArrayNext(NodeId, VariableScopes, usize, usize, Option<ast::Child>),
+    Resolve(SubstitutionFrame),
+}
+
+pub(super) fn scalar_has_substitution(value: &ast::ScalarBox) -> bool {
     fn has_slot(slots: &Option<ast::SharedSlice<ast::InterpolationBox>>) -> bool {
         slots
             .iter()
@@ -275,27 +293,49 @@ impl Compiler {
         if self.unreferenced_fields {
             self.remove_fields_without_references(map);
         }
-        enum Frame {
-            Enter(NodeId, VariableScopes, Option<ast::Child>),
-            Fields(NodeId, VariableScopes, usize),
-            FieldComposite(NodeId, VariableScopes, usize, NodeId, Option<ast::Child>),
-            Config(NodeId),
-            Edges(std::vec::IntoIter<NodeId>, VariableScopes),
-            EdgeMap(
-                std::vec::IntoIter<NodeId>,
-                VariableScopes,
-                NodeId,
-                Option<ast::Child>,
-            ),
-            Array(NodeId, VariableScopes, Option<ast::Child>),
-            ArrayValues(NodeId, VariableScopes, usize, Option<ast::Child>),
-            ArrayNext(NodeId, VariableScopes, usize, usize, Option<ast::Child>),
-            Resolve(SubstitutionFrame),
+        let mut state = SubstitutionState::default();
+        self.run_substitution_frames(
+            vec![Frame::Enter(map, VariableScopes::new(vars), None)],
+            &mut state,
+        );
+    }
+
+    /// Go resolveSubstitutions(varsStack, node) on one scalar holder, with
+    /// fresh scalar resolutions and substitution visits (glob filter reads).
+    pub(super) fn resolve_scalar_substitutions(&mut self, vars: Vec<NodeId>, node: NodeId) {
+        if self.stopped() {
+            return;
         }
         let mut state = SubstitutionState::default();
-        // Both scalar reads and map walks can suspend for forward declarations.
-        // Keep their continuations on the same stack so neither needs recursion.
-        let mut frames = vec![Frame::Enter(map, VariableScopes::new(vars), None)];
+        if let Some(frame) =
+            self.start_substitution(node, VariableScopes::new(vars), &mut state.scalars)
+        {
+            self.run_substitution_frames(vec![Frame::Resolve(frame)], &mut state);
+        }
+    }
+
+    /// Go resolveVariable: find a binding without resolving it.
+    pub(super) fn find_variable_field(
+        &mut self,
+        vars: &[NodeId],
+        node: NodeId,
+        sub: &Shared<ast::Substitution>,
+    ) -> Option<NodeId> {
+        for fallback in [false, true] {
+            for (scope, &map) in vars.iter().enumerate() {
+                if let Ok(Some(field)) =
+                    self.lookup_substitution(map, node, sub, scope, None, fallback)
+                {
+                    return Some(field);
+                }
+            }
+        }
+        None
+    }
+
+    // Both scalar reads and map walks can suspend for forward declarations.
+    // Keep their continuations on the same stack so neither needs recursion.
+    fn run_substitution_frames(&mut self, mut frames: Vec<Frame>, state: &mut SubstitutionState) {
         while let Some(frame) = frames.pop() {
             match frame {
                 Frame::Enter(map, mut vars, source) => {
@@ -458,7 +498,7 @@ impl Compiler {
                     frames.push(Frame::ArrayValues(array, vars, next, source));
                 }
                 Frame::Resolve(mut frame) => {
-                    let result = self.continue_substitution(&mut frame, &mut state);
+                    let result = self.continue_substitution(&mut frame, state);
                     let resolution = match result {
                         Ok(()) if frame.errors_before == self.errors.len() => {
                             ScalarResolution::Resolved
@@ -758,6 +798,71 @@ impl Compiler {
         }
     }
 
+    fn markdown_pending_binding(
+        &mut self,
+        vars: &[NodeId],
+        node: NodeId,
+        block: &Shared<ast::BlockString>,
+        state: &SubstitutionState,
+    ) -> Result<(), VariableRead> {
+        let text = block.read().value.clone();
+        let text = text.as_bytes();
+        if !text.windows(2).any(|w| w == b"${") {
+            return Ok(());
+        }
+        let mut names = HashSet::new();
+        for (scope, &map) in vars.iter().enumerate() {
+            let mut stack = vec![(map, Vec::new())];
+            let mut seen = HashSet::new();
+            while let Some((map, prefix)) = stack.pop() {
+                if !seen.insert(map) {
+                    continue;
+                }
+                for field in self.substitution_fields(map) {
+                    let Node::Field(f) = self.arena.node(field) else {
+                        unreachable!()
+                    };
+                    if f.name.unbox().is_none() {
+                        continue;
+                    }
+                    let mut name = prefix.clone();
+                    name.extend_from_slice(&f.name.scalar_bytes());
+                    if let Some(child) = self.arena.map(field) {
+                        let mut nested = name.clone();
+                        nested.push(b'.');
+                        stack.push((child, nested));
+                    }
+                    let Some(primary) = self.arena.primary(field) else {
+                        continue;
+                    };
+                    // The innermost declaration of a name supplies its value.
+                    if !names.insert(name.clone()) || field == node {
+                        continue;
+                    }
+                    let Node::Scalar(scalar) = self.arena.node(primary) else {
+                        unreachable!()
+                    };
+                    if state.scalars.contains_key(&primary)
+                        || !scalar_has_substitution(&scalar.value)
+                    {
+                        continue;
+                    }
+                    let mut token = b"${".to_vec();
+                    token.extend_from_slice(&name);
+                    token.push(b'}');
+                    if text.windows(token.len()).any(|w| w == token.as_slice()) {
+                        return Err(VariableRead::Pending {
+                            field,
+                            scope,
+                            source: ast::Child::Block(block.clone()),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn continue_substitution(
         &mut self,
         frame: &mut SubstitutionFrame,
@@ -767,6 +872,9 @@ impl Compiler {
         let vars = frame.vars.maps();
         let value = &frame.value;
         if let Some(block) = &value.block_string {
+            // Go resolveMarkdown reads each referenced binding with
+            // readVariable, which first resolves a forward declaration.
+            self.markdown_pending_binding(vars, node, block, state)?;
             self.resolve_block_substitutions(vars, node, block, frame.imported_step);
             return Ok(());
         }
@@ -940,8 +1048,19 @@ impl Compiler {
                             else {
                                 return Err(VariableRead::Failed);
                             };
-                            self.arena
-                                .expand_substitution(map, resolved_map, node, true);
+                            // Go expandSubstitution: mergeMap at the placeholder's
+                            // declaration, so a later explicit assignment wins.
+                            let owner = self.arena.parent(map).unwrap();
+                            let site = SubstitutionSite::new(frame.primary, source);
+                            if !self.merge_spread_map(
+                                owner,
+                                map,
+                                resolved_map,
+                                &site,
+                                &mut state.orders,
+                            ) {
+                                return Err(VariableRead::Failed);
+                            }
                         }
                         let removed = if let Some(index) = self.field_position(map, node) {
                             self.arena.remove_field(map, index);
@@ -997,6 +1116,11 @@ impl Compiler {
                         unreachable!()
                     };
                     s.value = replacement;
+                    // node.Primary().globPattern = value.globPattern
+                    match self.glob_patterns.get(&resolved_primary).cloned() {
+                        Some(pattern) => self.glob_patterns.insert(primary, pattern),
+                        None => self.glob_patterns.remove(&primary),
+                    };
                 } else {
                     slot.write().string = Some(Shared::new(replacement.scalar_bytes().into()));
                     frame.subbed = true;
@@ -1090,13 +1214,32 @@ impl Compiler {
                         0
                     }
                 })
-                .sum();
+                .sum::<u64>();
+            // At most one literal span per parsed token plus the tail.
+            let pattern = value.unquoted_string.as_ref().and_then(|us| {
+                us.read()
+                    .pattern
+                    .as_ref()
+                    .map(|pattern| pattern.len() as u64 + 1)
+            });
+            let units = produced.saturating_add(pattern.unwrap_or(0));
             let source = self.arena.last_ref(node).and_then(|r| r.ast());
-            if !self.reserve_variable(source.as_ref(), produced) {
+            if !self.reserve_variable(source.as_ref(), units) {
                 return Err(VariableRead::Failed);
             }
             if let Some(us) = &value.unquoted_string {
-                us.write().coalesce()
+                let boxes: Vec<_> = slots.iter().map(|slot| slot.read().clone()).collect();
+                us.write().coalesce();
+                if pattern.is_some() {
+                    let text = {
+                        use ast::Scalar as _;
+                        us.read().scalar_bytes().into_owned()
+                    };
+                    match super::filter_variables::make_interpolated_glob_pattern(&text, &boxes) {
+                        Some(glob) => self.glob_patterns.insert(frame.primary, Rc::new(glob)),
+                        None => self.glob_patterns.remove(&frame.primary),
+                    };
+                }
             } else if let Some(ds) = &value.double_quoted_string {
                 ds.write().coalesce()
             }

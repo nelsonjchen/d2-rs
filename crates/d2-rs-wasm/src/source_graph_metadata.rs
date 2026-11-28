@@ -140,6 +140,11 @@ pub(super) fn objects(
         if let Some(label) = labels.get(&id) {
             value["attributes"]["label"]["value"] = json!(label);
         }
+        // d2layouts.FitToGraph replaces the compiler's cloud ratio with the
+        // nested grid root's ratio (d2layouts.go:848), as the exporter does.
+        if let Some(ratio) = layout.content_aspect_ratios.get(&id) {
+            value["contentAspectRatio"] = json!(ratio);
+        }
         let rect = layout.boxes.get(&id);
         let size = rect.map(|r| r.size).unwrap_or(node.size);
         value["box"] =

@@ -15,7 +15,7 @@ pub(crate) struct LatexAsset {
 use d2_rs_target::Shape;
 
 use crate::golib::geo;
-use crate::golib::label::{self, Position};
+use crate::golib::label::Position;
 use crate::golib::shape::Shape as _;
 use crate::util::*;
 use crate::{Builder, target_geometry};
@@ -81,12 +81,7 @@ pub(crate) fn latex_shape_label_top_left(s: &Shape) -> Option<geo::Point> {
     } else {
         geometry.get_inner_box()
     };
-    Some(position.get_point_on_box(
-        &b,
-        label::PADDING,
-        s.text.label_width as f64,
-        s.text.label_height as f64,
-    ))
+    Some(crate::target_ext::shape_label_top_left(s, position, &b))
 }
 
 impl Builder<'_> {

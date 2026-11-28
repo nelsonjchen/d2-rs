@@ -33,10 +33,10 @@ fn half_ceil(n: i64) -> i64 {
 }
 
 impl TargetShape {
-    pub(crate) fn drawing_outline(&self) -> Option<f64> {
-        let progress = self.outline_progress?.0;
-        (progress < 1.0
-            && matches!(self.shape_type.as_str(), "rectangle" | "")
+    /// Shape.CanDrawOutline: a plain rectangular body with one visible solid
+    /// contour.
+    pub(crate) fn can_draw_outline(&self) -> bool {
+        matches!(self.shape_type.as_str(), "rectangle" | "")
             && self.width > 0
             && self.height > 0
             && self.opacity.0 > 0.0
@@ -57,8 +57,12 @@ impl TargetShape {
             && !self.animated
             && matches!(self.fill_pattern_str(), "" | "none")
             && (self.label.is_empty()
-                || !Position::from_string(self.label_position_str()).is_border()))
-        .then_some(progress)
+                || !Position::from_string(self.label_position_str()).is_border())
+    }
+
+    pub(crate) fn drawing_outline(&self) -> Option<f64> {
+        let progress = self.outline_progress?.0;
+        (progress < 1.0 && self.can_draw_outline()).then_some(progress)
     }
 
     pub(crate) fn sql_row_height(&self) -> f64 {
@@ -278,7 +282,7 @@ impl TargetConnection {
             .unwrap_or_default()
     }
 
-    fn try_get_label_top_left(&self, route: &[Point]) -> Option<Point> {
+    pub(crate) fn try_get_label_top_left(&self, route: &[Point]) -> Option<Point> {
         if let Some(caption) = &self.motion_label {
             return Some(Point::new(caption.x as f64, caption.y as f64));
         }

@@ -28,7 +28,9 @@ fn original_master_compiler_bounds_links_and_config_contracts() {
     ))
     .unwrap();
     let cases = corpus["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 34);
+    // v0.10.0 makes 27 Compile calls in these tests (22 subtests and five
+    // single-call tests); the 6a7b48378 pin made 34.
+    assert_eq!(cases.len(), 27);
     for case in cases {
         let actual = adapter::evaluate(case["request"].clone());
         assert!(

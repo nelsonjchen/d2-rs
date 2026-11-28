@@ -500,7 +500,7 @@ struct ViewBlocker {
 /// ovg.Ports order with the blockers of both port axes, and the owner fields
 /// the predicate reads). Valid while neither the ports nor the graph
 /// geometry change, which holds during one counted sweep.
-struct PortView {
+pub(super) struct PortView {
     owners: Vec<ViewOwner>,
     ports: Vec<ViewPort>,
     blockers: Vec<Vec<ViewBlocker>>,
@@ -510,7 +510,7 @@ struct PortView {
 }
 
 impl PortView {
-    fn new(index: &PortIndex, build: &PortBuild, graph: &ArenaGraph) -> Self {
+    pub(super) fn new(index: &PortIndex, build: &PortBuild, graph: &ArenaGraph) -> Self {
         let mut blockers = vec![Vec::new()];
         let mut horizontal_lists = crate::internal::FloatKeyHashMap::<u64, usize>::default();
         let mut vertical_lists = crate::internal::FloatKeyHashMap::<u64, usize>::default();
@@ -596,7 +596,7 @@ impl PortView {
     /// and `by_y`, without the guard: the same owner merge, port order,
     /// filters, blocker order and early exits, plus the number of steps the
     /// stepped scan charges. Its polls are not counted; they charge nothing.
-    fn unobstructed_counted(
+    pub(super) fn unobstructed_counted(
         &mut self,
         graph: &ArenaGraph,
         point: Point,
@@ -697,6 +697,13 @@ pub(super) struct PortIndex {
     horizontal: AxisMap<Vec<NodeId>>,
 }
 impl PortIndex {
+    /// The owner lists unobstructed() merges for `point`.
+    pub(super) fn owners_at(&self, point: Point) -> (&[usize], &[usize]) {
+        (
+            self.owners_by_x.get(point.x).map_or(&[][..], Vec::as_slice),
+            self.owners_by_y.get(point.y).map_or(&[][..], Vec::as_slice),
+        )
+    }
     pub(super) fn new(
         build: &PortBuild,
         graph: &ArenaGraph,

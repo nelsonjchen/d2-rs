@@ -97,6 +97,19 @@ impl Compiler {
         self.merge_substitution_fields(owner, base, template, site, orders)
     }
 
+    /// Merge a spread's map at its placeholder (Go expandSubstitution with a
+    /// spreadSite). The caller has reserved the copy and removes the placeholder.
+    pub(super) fn merge_spread_map(
+        &mut self,
+        owner: NodeId,
+        base: NodeId,
+        template: NodeId,
+        site: &SubstitutionSite,
+        orders: &mut SubstitutionOrders,
+    ) -> bool {
+        self.merge_substitution_fields(owner, base, template, site, orders)
+    }
+
     fn merge_substitution_fields(
         &mut self,
         owner: NodeId,

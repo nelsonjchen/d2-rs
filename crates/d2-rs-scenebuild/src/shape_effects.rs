@@ -183,6 +183,31 @@ impl Builder<'_> {
                     stroke,
                 })),
             )),
+            SHAPE_RECTANGLE | SHAPE_SQUARE | SHAPE_SEQUENCE_DIAGRAM | SHAPE_HIERARCHY | ""
+                if drawing_outline(s) =>
+            {
+                nodes.push(node(
+                    "",
+                    Some(Primitive::Rect(Rect {
+                        r#box: b,
+                        fill,
+                        ..Default::default()
+                    })),
+                ));
+                let points = drawn_outline(s);
+                if let Some((first, rest)) = points.split_first() {
+                    let mut commands = vec![PathCommand::move_to(first.x, first.y)];
+                    commands.extend(rest.iter().map(|p| PathCommand::line_to(p.x, p.y)));
+                    nodes.push(node(
+                        "",
+                        Some(Primitive::Path(Path {
+                            commands,
+                            stroke,
+                            ..Default::default()
+                        })),
+                    ));
+                }
+            }
             SHAPE_RECTANGLE | SHAPE_SQUARE | SHAPE_SEQUENCE_DIAGRAM | SHAPE_HIERARCHY | "" => {
                 let radius = clamp_border_radius(s.border_radius as f64, b.width, b.height);
                 nodes.push(node(

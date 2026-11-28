@@ -4268,15 +4268,43 @@ mod positioned_tooltip_admission_source_contract {
         use sha2::{Digest, Sha256};
         // The Go capture ran on a host with no fonts under d2fonts'
         // systemFontRoots (fallback.go:883), so host fallback must not reach
-        // these rasters: point D2RS_SYSTEM_FONT_DIR at an empty directory.
-        let no_host_fonts = std::env::temp_dir().join(format!(
-            "d2rs-positioned-tooltip-no-host-fonts-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&no_host_fonts).unwrap();
-        // SAFETY: set_var can race only with a concurrent getenv; other tests
-        // in this binary reach the variable only through host font discovery.
-        unsafe { std::env::set_var("D2RS_SYSTEM_FONT_DIR", &no_host_fonts) };
+        // these rasters. Run the body in a child process whose
+        // D2RS_SYSTEM_FONT_DIR names an empty directory, instead of mutating
+        // this multithreaded test process's environment: set_var would race
+        // with every concurrent environment read (std and libc) and would
+        // leak the override into the other font-discovering tests here.
+        let test_name = "positioned_tooltip_admission_source_contract::\
+            positioned_unicode_callouts_and_appendix_match_complete_source_pixels";
+        if std::env::var_os("D2_RS_POSITIONED_TOOLTIP_NO_HOST_FONTS").is_none() {
+            struct RemoveOnDrop(std::path::PathBuf);
+            impl Drop for RemoveOnDrop {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir(&self.0);
+                }
+            }
+            let no_host_fonts = RemoveOnDrop(std::env::temp_dir().join(format!(
+                "d2rs-positioned-tooltip-no-host-fonts-{}",
+                std::process::id()
+            )));
+            std::fs::create_dir(&no_host_fonts.0).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name, "--nocapture"])
+                .env("D2RS_SYSTEM_FONT_DIR", &no_host_fonts.0)
+                .env("D2_RS_POSITIONED_TOOLTIP_NO_HOST_FONTS", "1")
+                .output()
+                .unwrap();
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "the child process must run this test"
+            );
+            return;
+        }
         let inputs: serde_json::Value = serde_json::from_str(d2_rs_testdata::load_str(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../d2-rs-render"),
             "tests/fixtures/positioned-tooltip-source-v090.json",

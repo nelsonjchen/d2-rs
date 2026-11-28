@@ -92,6 +92,8 @@ pub(super) struct OptimizerSpatialIndex {
     // doesOverlap, which only reads it, so a slice for the same node is
     // indistinguishable from a newly allocated one.
     single_exception: Option<(NodeId, super::container_slices::SharedNodeSlice)>,
+    // The counted closest-unoccupied search's reusable scan table and memo.
+    unoccupied: UnoccupiedScratch,
 }
 fn invalid(guard: &OptimizationWorkGuard<'_>, message: &str) -> OptimizationError {
     OptimizationError::Invalid(format!("TALA {} {message}", guard.location()))
@@ -412,4 +414,5 @@ impl OptimizerSpatialIndex {
 }
 include!("optimizer_overlap.rs");
 include!("optimizer_search.rs");
+include!("optimizer_unoccupied.rs");
 include!("optimizer_can_move.rs");

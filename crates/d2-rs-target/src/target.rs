@@ -132,6 +132,33 @@ pub struct Point {
     pub y: i64,
 }
 
+/// MotionClip (MotionBox): a sampled clip or label box.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct MotionBox {
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// MotionLabel: a caption held at its final placement while its message is traced.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct MotionLabel {
+    pub x: i64,
+    pub y: i64,
+    pub opacity: f64,
+}
+
+/// SQLRowReveal: the authored table height while rows open or close.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct SqlRowReveal {
+    #[serde(rename = "fullHeight")]
+    pub full_height: i64,
+}
+
 /// lib/geo.Point.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
@@ -199,6 +226,20 @@ pub struct Shape {
     pub type_: String,
     #[serde(skip_serializing_if = "slice_empty")]
     pub classes: Option<Vec<String>>,
+    /// Scale of a sampled LaTeX label.
+    #[serde(rename = "motionScale", skip_serializing_if = "is_zero_f64")]
+    pub motion_scale: f64,
+    #[serde(rename = "motionClip", skip_serializing_if = "Option::is_none")]
+    pub motion_clip: Option<MotionBox>,
+    #[serde(rename = "motionLabelTopLeft", skip_serializing_if = "Option::is_none")]
+    pub motion_label_top_left: Option<Point>,
+    #[serde(rename = "motionLabelBox", skip_serializing_if = "Option::is_none")]
+    pub motion_label_box: Option<MotionBox>,
+    #[serde(rename = "rowReveal", skip_serializing_if = "Option::is_none")]
+    pub row_reveal: Option<SqlRowReveal>,
+    /// Traced fraction of a sampled frame outline (board_outline.go).
+    #[serde(rename = "outlineProgress", skip_serializing_if = "Option::is_none")]
+    pub outline_progress: Option<f64>,
     pub pos: Point,
     pub width: i64,
     pub height: i64,
@@ -333,6 +374,15 @@ impl Shape {
 #[serde(default)]
 pub struct Connection {
     pub id: String,
+    #[serde(rename = "motionClip", skip_serializing_if = "Option::is_none")]
+    pub motion_clip: Option<MotionBox>,
+    #[serde(rename = "motionLabel", skip_serializing_if = "Option::is_none")]
+    pub motion_label: Option<MotionLabel>,
+    /// The free end of a partially drawn connection: "source" or "destination".
+    #[serde(rename = "motionTip", skip_serializing_if = "String::is_empty")]
+    pub motion_tip: String,
+    #[serde(rename = "motionDashOffset", skip_serializing_if = "is_zero_f64")]
+    pub motion_dash_offset: f64,
     #[serde(skip_serializing_if = "slice_empty")]
     pub classes: Option<Vec<String>>,
     pub src: String,

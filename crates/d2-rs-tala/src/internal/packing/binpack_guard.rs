@@ -11,6 +11,7 @@ use binpack_traversal::PackingNodeRef;
 #[path = "binpack_commit.rs"]
 mod commit;
 pub(super) use commit::CommitState as GeometryCommitState;
+pub(super) use commit::PackingPrefilter;
 #[path = "binpack_operations.rs"]
 mod operations;
 pub(super) use operations::PackingOperations;

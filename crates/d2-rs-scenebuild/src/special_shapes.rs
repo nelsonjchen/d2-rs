@@ -211,7 +211,9 @@ impl Builder<'_> {
         radius: f64,
     ) -> Result<Vec<Node>> {
         let columns = s.columns.as_deref().unwrap_or_default();
-        let row_height = b.height / (1 + columns.len()) as f64;
+        // Shape.SQLRowHeight: rows keep the authored spacing while they open.
+        let row_height =
+            s.row_reveal.map_or(b.height, |r| r.full_height as f64) / (1 + columns.len()) as f64;
         let header_box = SceneBox {
             x: b.x,
             y: b.y,
@@ -299,45 +301,65 @@ impl Builder<'_> {
             );
             let baseline = name_top_left.y + s.text.font_size as f64 * 3.0 / 4.0;
             let prefix = format!("{}:table-row:{index}", s.id);
-            nodes.push(structured_text_node(
-                format!("{prefix}:name"),
-                &column.name.label,
-                Point::new(name_top_left.x, baseline),
-                TextAnchor::START,
-                &row_font,
-                name_paint.clone(),
-                false,
-                row_box,
-            ));
-            nodes.push(structured_text_node(
-                format!("{prefix}:type"),
-                &column.type_.label,
-                Point::new(
-                    name_top_left.x + (longest_name_width + TYPE_PADDING) as f64,
-                    baseline,
-                ),
-                TextAnchor::START,
-                &row_font,
-                type_paint.clone(),
-                false,
-                row_box,
-            ));
-            nodes.push(structured_text_node(
-                format!("{prefix}:constraint"),
-                &constraint_abbr(column),
-                Point::new(row_box.x + row_box.width - NAME_PADDING as f64, baseline),
-                TextAnchor::END,
-                &row_font,
-                constraint_paint.clone(),
-                false,
-                row_box,
-            ));
-            row_box.y += row_height;
-            let (mut line_start, mut line_end) = (row_box.x, row_box.x + row_box.width);
-            if index == columns.len() - 1 && radius != 0.0 {
-                line_start += radius;
-                line_end -= radius;
+            let visible = sql_row_visible_height(s, row_box.y, row_height);
+            if s.row_reveal.is_some() && visible <= 0.0 {
+                break;
             }
+            let row_nodes = vec![
+                structured_text_node(
+                    format!("{prefix}:name"),
+                    &column.name.label,
+                    Point::new(name_top_left.x, baseline),
+                    TextAnchor::START,
+                    &row_font,
+                    name_paint.clone(),
+                    false,
+                    row_box,
+                ),
+                structured_text_node(
+                    format!("{prefix}:type"),
+                    &column.type_.label,
+                    Point::new(
+                        name_top_left.x + (longest_name_width + TYPE_PADDING) as f64,
+                        baseline,
+                    ),
+                    TextAnchor::START,
+                    &row_font,
+                    type_paint.clone(),
+                    false,
+                    row_box,
+                ),
+                structured_text_node(
+                    format!("{prefix}:constraint"),
+                    &constraint_abbr(column),
+                    Point::new(row_box.x + row_box.width - NAME_PADDING as f64, baseline),
+                    TextAnchor::END,
+                    &row_font,
+                    constraint_paint.clone(),
+                    false,
+                    row_box,
+                ),
+            ];
+            if visible < row_height {
+                // While the slot opens, its contents travel with the bottom edge.
+                let offset = row_height - visible;
+                let mut row = node("", None);
+                row.transform = d2_rs_scene::Matrix::translate(0.0, -offset);
+                row.clip = Some(box_clip(SceneBox {
+                    x: row_box.x,
+                    y: row_box.y + offset,
+                    width: row_box.width,
+                    height: visible,
+                }));
+                row.children = Some(row_nodes);
+                nodes.push(row);
+            } else {
+                nodes.extend(row_nodes);
+            }
+            let (y, inset, last) =
+                sql_row_divider(s, columns.len(), index, row_box.y + row_height, radius);
+            row_box.y = y;
+            let (line_start, line_end) = (row_box.x + inset, row_box.x + row_box.width - inset);
             nodes.push(node(
                 format!("{prefix}:separator"),
                 Some(Primitive::Path(Path {
@@ -356,9 +378,38 @@ impl Builder<'_> {
                     ..Default::default()
                 })),
             ));
+            if last {
+                break;
+            }
         }
         Ok(nodes)
     }
+}
+
+/// Shape.SQLRowVisibleHeight: the portion of a row below its stationary top.
+fn sql_row_visible_height(s: &Shape, top: f64, height: f64) -> f64 {
+    if s.row_reveal.is_none() {
+        return height;
+    }
+    0f64.max(height.min(s.pos.y as f64 + s.height as f64 - top))
+}
+
+/// Shape.SQLRowDivider: keep the separator and moving bottom border together.
+fn sql_row_divider(s: &Shape, count: usize, index: usize, y: f64, radius: f64) -> (f64, f64, bool) {
+    let last = index == count - 1;
+    if s.row_reveal.is_some() {
+        let edge = s.pos.y as f64 + s.height as f64;
+        if y >= edge {
+            return (edge, radius, true);
+        }
+        // Keep the former bottom divider inside the rounded corners until
+        // the moving border has cleared it.
+        return (y, 0f64.max(radius - (edge - y)), last);
+    }
+    if last {
+        return (y, radius, true);
+    }
+    (y, 0.0, false)
 }
 
 /// validateStructuredShape.

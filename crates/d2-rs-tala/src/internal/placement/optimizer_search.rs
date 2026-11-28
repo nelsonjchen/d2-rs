@@ -13,6 +13,9 @@ fn check_offset(checked:&mut Option<CheckedOffsets>,point:Point,guard:&Optimizat
 }
 impl OptimizerSpatialIndex {
     pub(super) fn closest_distance(&mut self,owner:&mut ArenaGraph,receiver:OwnerGraphId,node:Option<NodeId>,point:Option<&dyn SpatialPoint>,cell:f64,origin:Option<Point>,minimize:bool,checked:&mut Option<CheckedOffsets>,guard:&mut OptimizationWorkGuard<'_>)->Result<f64,OptimizationError>{
+        // findClosestUnoccupiedDistanceCounted: the counted walk, unless it
+        // cannot model this search or the guard rejects its total.
+        if let Some(result)=self.closest_distance_counted(owner,receiver,node,point,cell,origin,minimize,checked,guard){return result;}
         // Go's findClosestUnoccupiedDistanceGuarded has a VALUE receiver.
         // Queries change its local candidate header, while writes to an
         // existing backing remain visible through the original header.
@@ -45,8 +48,7 @@ impl OptimizerSpatialIndex {
                 if x>0.{y+=cell;}else{y-=cell;}x-=cell;
             }
         }
-        let p=point.get();let debug=owner_search_debug_id(owner,Some(node))?;
-        Err(OptimizationError::Invalid(format!("could not find closest unoccupied distance for p=&{{{} {}}}, node={debug}",super::owner_placement::go_general_float(p.x),super::owner_placement::go_general_float(p.y))))
+        Err(closest_distance_not_found(owner,node,point))
     }
     fn find_unoccupied(&mut self,owner:&mut ArenaGraph,receiver:OwnerGraphId,node:NodeId,point:&dyn SpatialPoint,x:f64,y:f64,width:f64,height:f64,cell:f64,origin:Option<Point>,minimize:bool,checked:&mut Option<CheckedOffsets>,guard:&mut OptimizationWorkGuard<'_>)->Result<bool,OptimizationError>{
         step(owner,guard)?;
@@ -75,6 +77,13 @@ impl OptimizerSpatialIndex {
         let result=self.does_overlap(owner,Some(node),Some(&proposed),&exceptions,guard);
         self.single_exception=Some((node,exceptions));
         result
+    }
+}
+fn closest_distance_not_found(owner:&ArenaGraph,node:NodeId,point:&dyn SpatialPoint)->OptimizationError{
+    let p=point.get();
+    match owner_search_debug_id(owner,Some(node)){
+        Ok(debug)=>OptimizationError::Invalid(format!("could not find closest unoccupied distance for p=&{{{} {}}}, node={debug}",super::owner_placement::go_general_float(p.x),super::owner_placement::go_general_float(p.y))),
+        Err(error)=>error,
     }
 }
 pub(super) fn owner_search_debug_id(owner:&ArenaGraph,node:Option<NodeId>)->Result<String,OptimizationError>{

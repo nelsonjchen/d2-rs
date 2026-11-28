@@ -23,20 +23,20 @@ const GRID_HANDOFF_MS: i64 = 420;
 /// Fraction of a step reserved for revealing or hiding details.
 const GRID_FOLD_FADE: f64 = 0.28;
 
-fn grid_phase(t: f64, start: f64, end: f64) -> f64 {
+pub(super) fn grid_phase(t: f64, start: f64, end: f64) -> f64 {
     0f64.max(1f64.min((t - start) / (end - start)))
 }
 
-fn grid_ease(t: f64) -> f64 {
+pub(super) fn grid_ease(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn grid_lerp_int(a: i64, b: i64, t: f64) -> i64 {
+pub(super) fn grid_lerp_int(a: i64, b: i64, t: f64) -> i64 {
     go_fmadd(b as f64 - a as f64, t, a as f64).round() as i64
 }
 
 /// 1 - gridEase(t): the inlined product t*t*(3-2t) fuses into FMSUBD.
-fn grid_ease_complement(t: f64) -> f64 {
+pub(super) fn grid_ease_complement(t: f64) -> f64 {
     go_fmsub(t * t, 3.0 - 2.0 * t, 1.0)
 }
 
@@ -823,7 +823,13 @@ fn bubble_origin(
 
 /// scaleMotionShape: scale the body, text and decorations together at a
 /// sampled top-left point.
-fn scale_motion_shape(mut s: TargetShape, x: f64, y: f64, scale: f64, opacity: f64) -> TargetShape {
+pub(super) fn scale_motion_shape(
+    mut s: TargetShape,
+    x: f64,
+    y: f64,
+    scale: f64,
+    opacity: f64,
+) -> TargetShape {
     s.pos = HashIntPoint {
         x: x.round() as i64,
         y: y.round() as i64,
@@ -1652,7 +1658,7 @@ fn handoff_text(
 
 /// Keep routes in the same coordinate system as the moving cells.
 #[derive(Default)]
-struct GridMotionEdges {
+pub(super) struct GridMotionEdges {
     pairs: HashMap<String, EdgePair>,
     /// Pair IDs in the old board's order.
     removed: Vec<String>,
@@ -1789,7 +1795,7 @@ impl GridMotionEdges {
         m
     }
 
-    fn sample(
+    pub(super) fn sample(
         &self,
         base: &[TargetConnection],
         shapes: &[TargetShape],
@@ -1845,6 +1851,57 @@ impl GridMotionEdges {
     }
 }
 
+impl GridMotionEdges {
+    /// planBoardOutline's gridEdgePair for a matched wire whose straight
+    /// route moves with a gathered leaf. False unless both ends are direct.
+    pub(super) fn insert_outline_pair(
+        &mut self,
+        old: &TargetConnection,
+        e: &TargetConnection,
+        before: &HashMap<&str, &TargetShape>,
+        after: &HashMap<&str, &TargetShape>,
+    ) -> bool {
+        let layout = |side: u8, edge: &TargetConnection, shapes: &HashMap<&str, &TargetShape>| {
+            let mut layout = EdgeLayout {
+                side,
+                edge: edge.clone(),
+                route: route_points(edge).unwrap_or_default(),
+                src: shapes.get(edge.src.as_str()).map(|s| (*s).clone()),
+                dst: shapes.get(edge.dst.as_str()).map(|s| (*s).clone()),
+                straight: false,
+                src_row: -1.0,
+                dst_row: -1.0,
+            };
+            layout.straight = layout.has_straight_ports(&edge.src, &edge.dst);
+            layout
+        };
+        let (before, after) = (layout(0, old, before), layout(1, e, after));
+        if !before.straight || !after.straight {
+            return false;
+        }
+        self.pairs.insert(
+            e.id.clone(),
+            EdgePair {
+                before: Some(before),
+                after: Some(after),
+                dst_anchor: e.dst.clone(),
+            },
+        );
+        true
+    }
+
+    /// The incoming layouts of the outline's moving wires: source, destination
+    /// and connection.
+    pub(super) fn outline_wires(
+        &self,
+    ) -> impl Iterator<Item = (&TargetShape, &TargetShape, &TargetConnection)> {
+        self.pairs.values().filter_map(|pair| {
+            let after = pair.after.as_ref()?;
+            Some((after.src.as_ref()?, after.dst.as_ref()?, &after.edge))
+        })
+    }
+}
+
 /// gridEdgeRevealed: a link between details shares their growing viewport.
 /// For an external link, expose the route only as its attachment comes into view.
 fn grid_edge_revealed(
@@ -1875,7 +1932,7 @@ fn grid_edge_revealed(
     e.opacity.0 > 0.0
 }
 
-fn grid_edge_center(s: &TargetShape) -> geo::Point {
+pub(super) fn grid_edge_center(s: &TargetShape) -> geo::Point {
     geo::Point::new(
         go_fmadd(s.width as f64, 0.5, s.pos.x as f64),
         go_fmadd(s.height as f64, 0.5, s.pos.y as f64),

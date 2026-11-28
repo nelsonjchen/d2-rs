@@ -974,15 +974,17 @@ impl<'a> Builder<'a> {
         let mut positioned_tooltips: Vec<Option<Node>> = Vec::with_capacity(objects.len());
         for object in &objects {
             if let Some(s) = object.shape {
-                rendered_objects.push(self.build_shape(s)?);
+                let built = self.build_shape(s)?;
+                rendered_objects.push(clip_motion_node(built, s.motion_clip));
                 positioned_tooltips.push(self.build_positioned_tooltip(s)?);
             } else {
                 let gaps = crossings
                     .get(object.order - shapes.len())
                     .map_or(&[][..], Vec::as_slice);
                 let mask = labels::crossing_mask(connection_view_box, gaps);
-                rendered_objects
-                    .push(self.build_connection(object.connection.expect("connection"), mask)?);
+                let c = object.connection.expect("connection");
+                let built = self.build_connection(c, mask)?;
+                rendered_objects.push(clip_motion_node(built, c.motion_clip));
                 positioned_tooltips.push(None);
             }
         }
@@ -1010,7 +1012,7 @@ impl<'a> Builder<'a> {
             if let Some(s) = object.shape {
                 if let Some(mut tooltip) = positioned_tooltips[index].take() {
                     tooltip.opacity = s.opacity;
-                    metadata_nodes.push(tooltip);
+                    metadata_nodes.push(clip_motion_node(tooltip, s.motion_clip));
                 }
                 let icons = self.build_appendix_icons(
                     appendix_layout.as_ref(),
@@ -1021,7 +1023,7 @@ impl<'a> Builder<'a> {
                 )?;
                 for mut icon in icons {
                     icon.opacity = s.opacity;
-                    metadata_nodes.push(icon);
+                    metadata_nodes.push(clip_motion_node(icon, s.motion_clip));
                 }
             }
         }
@@ -1365,12 +1367,23 @@ impl<'a> Builder<'a> {
 
 /// targetGeometry.
 pub(crate) fn target_geometry(s: &Shape) -> libshape::D2Shape {
+    target_geometry_at(s, s.pos.x, s.pos.y, s.width, s.height)
+}
+
+/// Shape.geometry at another box (a sampled label box).
+pub(crate) fn target_geometry_at(
+    s: &Shape,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+) -> libshape::D2Shape {
     let mut geometry = libshape::new_d2_shape(
         dsl_shape_to_shape_type(&s.type_),
         geo::Box::new(
-            geo::Point::new(s.pos.x as f64, s.pos.y as f64),
-            s.width as f64,
-            s.height as f64,
+            geo::Point::new(x as f64, y as f64),
+            width as f64,
+            height as f64,
         ),
     );
     if s.type_ == SHAPE_CLOUD {
@@ -1411,7 +1424,30 @@ pub(crate) fn scene_path(
     path
 }
 
+/// clipMotionNode: a sampled grid cell paints only inside its moving viewport.
+fn clip_motion_node(node: Node, clip: Option<d2_rs_target::MotionBox>) -> Node {
+    let Some(c) = clip else {
+        return node;
+    };
+    let mut wrapper = util::node("", None);
+    wrapper.clip = Some(util::box_clip(d2_rs_scene::Box {
+        x: c.x as f64,
+        y: c.y as f64,
+        width: c.width as f64,
+        height: c.height as f64,
+    }));
+    wrapper.children = Some(vec![node]);
+    wrapper
+}
+
 fn validate_shape_numbers(object: &str, s: &Shape) -> Result<()> {
+    if let Some(p) = s.outline_progress
+        && !(0.0..=1.0).contains(&p)
+    {
+        return err(format!(
+            "scene: {object} outlineProgress must be finite and within [0,1]"
+        ));
+    }
     for (name, value) in [
         ("width", s.width),
         ("height", s.height),

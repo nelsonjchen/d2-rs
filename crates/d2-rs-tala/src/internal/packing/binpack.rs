@@ -2550,6 +2550,14 @@ impl ArenaGraph {
                         y: candidate.y - current_top_left.y,
                     };
                     let mut trials = Vec::with_capacity(candidates.len());
+                    // Transaction.PlacementRejected: a candidate whose commit
+                    // is certain to fail the post-state overlap pass is
+                    // neither scored nor committed.
+                    let original_positions = current_refs
+                        .iter()
+                        .map(|&node| self.packing_bounds_geometry(node).0)
+                        .collect::<Vec<_>>();
+                    let prefilter = binpack_guard::PackingPrefilter::new(self, &current_refs);
                     for (index, candidate) in candidates.iter().copied().enumerate() {
                         guard.step()?;
                         let mut trial = trial_snapshot.trial(self);
@@ -2558,6 +2566,17 @@ impl ArenaGraph {
                             delta(candidate),
                             guard,
                         )?;
+                        if prefilter.as_ref().is_some_and(|prefilter| {
+                            prefilter.rejected(
+                                &trial,
+                                &original_positions,
+                                existing_overlaps,
+                                guard.context(),
+                            )
+                        }) {
+                            drop(trial);
+                            continue;
+                        }
                         let score = trial
                             .packing_score_checked(&prepared_trial.scoring_nodes, scope, guard)
                             .map_err(|f| f.error)?;

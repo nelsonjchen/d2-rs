@@ -4894,17 +4894,55 @@ pub fn transition_graph(graph: &Graph) -> target::transitions::TransitionGraph {
         layout_continuity: graph.target_layout_continuity,
         objects: graph
             .nodes()
-            .map(|(_, node)| target::transitions::TransitionObject {
-                abs_id: node.external_id.clone(),
-                id: node
-                    .external_id
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
-                parent: node.parent.and_then(|parent| index.get(&parent).copied()),
-                grid: node.grid_rows.is_some() || node.grid_columns.is_some(),
-                constant_near: node.canvas_position.is_some(),
+            .map(|(_, node)| {
+                // Object.ID: the key under the parent, without splitting an
+                // authored quoted identifier such as `"a.b"`.
+                let local = node
+                    .parent
+                    .and_then(|parent| graph.endpoint_node(parent))
+                    .filter(|parent| !parent.external_id.is_empty())
+                    .and_then(|parent| {
+                        node.external_id
+                            .strip_prefix(&parent.external_id)
+                            .and_then(|suffix| suffix.strip_prefix('.'))
+                    })
+                    .unwrap_or(&node.external_id);
+                let mut outer = node.parent.unwrap_or(NodeId::ROOT);
+                let outer_sequence = loop {
+                    if graph.is_sequence_diagram(outer) {
+                        break Some(index.get(&outer).copied().unwrap_or(usize::MAX));
+                    }
+                    if outer == NodeId::ROOT {
+                        break None;
+                    }
+                    outer = graph
+                        .node(outer)
+                        .and_then(|n| n.parent)
+                        .unwrap_or(NodeId::ROOT);
+                };
+                target::transitions::TransitionObject {
+                    abs_id: node.external_id.clone(),
+                    id: local.to_owned(),
+                    parent: node.parent.and_then(|parent| index.get(&parent).copied()),
+                    grid: node.grid_rows.is_some() || node.grid_columns.is_some(),
+                    constant_near: node.canvas_position.is_some(),
+                    outer_sequence,
+                    parent_sequence: graph.is_sequence_diagram(node.parent.unwrap_or(NodeId::ROOT)),
+                }
+            })
+            .collect(),
+        edges: graph
+            .edges()
+            .filter_map(|(id, edge)| {
+                let arrows = graph.edge_arrows(id);
+                Some(target::transitions::TransitionEdge {
+                    abs_id: edge_svg_id(graph, id).unwrap_or_default(),
+                    src: *index.get(&edge.source)?,
+                    dst: index.get(&edge.target).copied(),
+                    src_arrow: arrows.source,
+                    dst_arrow: arrows.target,
+                    index: graph.edge_index(id).unwrap_or(0) as i64,
+                })
             })
             .collect(),
         row_edges: graph

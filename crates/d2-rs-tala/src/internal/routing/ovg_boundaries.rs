@@ -50,13 +50,13 @@ fn near_graph_node(
 /// (NaN or inverted) stay out of the union; a non-container node without a
 /// position disables the shortcut, so the scan panics where the stepped scan
 /// does.
-struct NearScan {
+pub(super) struct NearScan {
     nodes: Vec<(bool, Option<Rect>)>,
     union: Option<(f64, f64, f64, f64)>,
 }
 
 impl NearScan {
-    fn new(graph: &ArenaGraph, nodes: &[NodeId]) -> Self {
+    pub(super) fn new(graph: &ArenaGraph, nodes: &[NodeId]) -> Self {
         let nodes = nodes
             .iter()
             .map(|&node| {
@@ -99,7 +99,7 @@ impl NearScan {
         }
     }
 
-    fn near(&self, point: Point) -> (bool, u64) {
+    pub(super) fn near(&self, point: Point) -> (bool, u64) {
         if let Some((left, right, top, bottom)) = self.union
             && !(left <= point.x && point.x <= right && top <= point.y && point.y <= bottom)
         {

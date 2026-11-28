@@ -10,7 +10,7 @@ use d2_rs_scene::{
 use d2_rs_target::{Connection, Shape};
 
 use crate::golib::geo::{self, go_fmadd};
-use crate::golib::label::{self, Position};
+use crate::golib::label::Position;
 use crate::golib::shape::Shape as _;
 use crate::target_ext::*;
 use crate::util::*;
@@ -104,7 +104,10 @@ impl Builder<'_> {
                 })),
             );
             if !Position::from_string(position).is_on_edge() {
-                hole.opacity = 0.75;
+                hole.opacity *= 0.75;
+            }
+            if let Some(p) = &c.motion_label {
+                hole.opacity *= p.opacity;
             }
             holes.push(hole);
         }
@@ -207,6 +210,12 @@ impl Builder<'_> {
                     fill,
                     underline,
                 ));
+            }
+            if let Some(p) = &c.motion_label {
+                let mut caption = node("", None);
+                caption.opacity = p.opacity;
+                caption.children = Some(std::mem::take(&mut nodes));
+                nodes = vec![caption];
             }
         }
         for (name, text, is_dst) in [("src", &c.src_label, false), ("dst", &c.dst_label, true)] {
@@ -343,12 +352,7 @@ pub(crate) fn expanded_label_box(s: &Shape, position: Position) -> geo::Box {
 pub(crate) fn shape_label_placement(s: &Shape) -> (geo::Box, geo::Point) {
     let position = Position::from_string(&s.label_position);
     let b = expanded_label_box(s, position);
-    let top_left = position.get_point_on_box(
-        &b,
-        label::PADDING,
-        s.text.label_width as f64,
-        s.text.label_height as f64,
-    );
+    let top_left = shape_label_top_left(s, position, &b);
     (b, top_left)
 }
 

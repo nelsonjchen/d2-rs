@@ -10,7 +10,7 @@ pub(super) struct EdgeExpansion {
     pub work_limit: u64,
     used: u64,
     work_used: u64,
-    pairs: HashSet<(Option<GlobId>, usize, NodeId, NodeId, bool)>,
+    pub(super) pairs: HashSet<(Option<GlobId>, usize, NodeId, NodeId, bool)>,
 }
 impl Default for EdgeExpansion {
     fn default() -> Self {

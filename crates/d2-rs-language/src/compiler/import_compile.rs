@@ -83,9 +83,13 @@ impl Compiler {
             errors: Some(std::mem::take(&mut self.errors)),
             ..Default::default()
         };
+        let frame = self.push_filter_import(importer, import.clone());
         let path = self.import_state.push(import.clone(), &mut errors);
         self.errors = errors.errors.unwrap_or_default();
-        let path = path?;
+        let Some(path) = path else {
+            self.pop_filter_import(frame, importer, None);
+            return None;
+        };
         // Match Go's `defer c.popImportStack()`: a nested compilation can
         // panic, and callers that recover must see the same parent import
         // stack they had before entering this import.
@@ -94,7 +98,10 @@ impl Compiler {
         }));
         self.import_state.pop();
         match result {
-            Ok(result) => result,
+            Ok(result) => {
+                self.pop_filter_import(frame, importer, result);
+                result
+            }
             Err(payload) => std::panic::resume_unwind(payload),
         }
     }
@@ -143,6 +150,7 @@ impl Compiler {
             return self.select_import(clone, import);
         }
         let count = self.errors.len();
+        let filter_reads = self.filter_reads;
         let mut errors = crate::parser::ParseError {
             errors: Some(std::mem::take(&mut self.errors)),
             ..Default::default()
@@ -187,7 +195,8 @@ impl Compiler {
             return None;
         }
         self.seen_imports.insert(path.into());
-        if cacheable && self.errors.len() == count {
+        // A variable-dependent filter may have read a binding supplied by the caller.
+        if cacheable && self.errors.len() == count && filter_reads == self.filter_reads {
             if !self.reserve_variable_copy(&ast::Child::Import(import.clone()), root) {
                 return None;
             }

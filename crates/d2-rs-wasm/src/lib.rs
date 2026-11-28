@@ -1913,7 +1913,8 @@ fn compile_source_target(
     raw_options_json: Option<&str>,
     public: bool,
 ) -> Result<TargetResponse, SourceCompileError> {
-    let (mut board_context, parsed_ast) = compile_source_with_ast(source, options)?;
+    let animation = public.then(|| public_compile_animation(options));
+    let (mut board_context, parsed_ast) = compile_source_with_ast(source, options, animation)?;
     let initial_usage = board_context.0.variable_expansion_usage().1;
     let board_paths = target_board_paths(&board_context, options);
     // Go's compileBoard copies the document IR before constructing child
@@ -1932,7 +1933,7 @@ fn compile_source_target(
     };
     let target = options.target.as_deref();
     let root_layout = layout_source_board(&board_context, options, target, None, mode, true)?;
-    let mut root = target_metadata(root_layout, options, target, &board_context)?;
+    let mut root = target_metadata(root_layout, options, target, &board_context, mode)?;
 
     let mut boards = Vec::with_capacity(board_paths.len());
     layout_child_boards(
@@ -1964,7 +1965,7 @@ fn compile_source_target(
                 &path_boxes[..path_boxes.len() - 2],
             ))
             .map_err(|e| e.to_string())?;
-            let graph = target_metadata(layout, options, Some(&path), &board_context)?;
+            let graph = target_metadata(layout, options, Some(&path), &board_context, mode)?;
             boards.push(TargetBoard {
                 path_parts,
                 parent_path,
@@ -2072,7 +2073,8 @@ fn render_public_source_svg(
     raw_options_json: Option<&str>,
     fonts: Option<CustomFonts>,
 ) -> Result<Option<String>, SourceCompileError> {
-    let context = compile_source_context_typed(source, options)?;
+    let (context, _) =
+        compile_source_with_ast(source, options, Some(public_svg_animation(options)))?;
     let initial_usage = context.0.variable_expansion_usage().1;
     let paths = target_board_paths(&context, options);
     let target = options.target.as_deref();
@@ -2097,7 +2099,7 @@ fn render_public_source_svg(
             .unwrap_or(&default_options),
         layout.4.as_ref(),
     );
-    let mut root = target_diagram_metadata(&layout, options, target, &context)?;
+    let mut root = target_diagram_metadata(&layout, options, target, &context, mode)?;
     if fonts.is_some() {
         root.custom_fonts.clear();
     }
@@ -2118,7 +2120,8 @@ fn render_public_source_svg(
                     .map_err(|error| error.to_string())?
                     .string_ida()
                     .ok_or_else(|| "board path has no components".to_owned())?;
-                let diagram = target_diagram_metadata(&layout, options, Some(&path), &context)?;
+                let diagram =
+                    target_diagram_metadata(&layout, options, Some(&path), &context, mode)?;
                 boards.push((parts, diagram));
                 Ok(())
             },
@@ -2203,12 +2206,62 @@ fn compile_source_context_typed(
     source: &str,
     options: &SourceLayoutOptions,
 ) -> Result<SourceContext, SourceCompileError> {
-    compile_source_with_ast(source, options).map(|(context, _)| context)
+    compile_source_with_ast(source, options, None).map(|(context, _)| context)
+}
+
+/// d2wasm.Compile samples step transitions unless ASCII output was requested;
+/// the animation duration override applies to every public request.
+fn public_compile_animation(options: &SourceLayoutOptions) -> compiler::SourceAnimation {
+    let ascii = options.ascii
+        || options
+            .public_render_options
+            .as_ref()
+            .and_then(|public| public.get("ascii"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    compiler::SourceAnimation {
+        enabled: Some(!ascii),
+        duration_ms: options.animate_duration,
+    }
+}
+
+/// d2wasm.RenderSVG samples transitions only for an animated target tree
+/// (`*` or `.*`); an explicit interval then decides (functions.go:241-247).
+/// Public requests carry `target` and `animateInterval` as render options.
+fn public_svg_animation(options: &SourceLayoutOptions) -> compiler::SourceAnimation {
+    let public = |key: &str| {
+        options
+            .public_render_options
+            .as_ref()
+            .and_then(|public| public.get(key))
+    };
+    let target = options
+        .target
+        .as_deref()
+        .or_else(|| public("target").and_then(serde_json::Value::as_str));
+    let interval = options
+        .animate_interval
+        .map(|interval| interval > 0)
+        .or_else(|| {
+            public("animateInterval")
+                .and_then(serde_json::Value::as_f64)
+                .map(|interval| interval > 0.0)
+        });
+    let animated_target = target.is_some_and(|target| target == "*" || target.ends_with(".*"));
+    compiler::SourceAnimation {
+        enabled: if animated_target {
+            interval
+        } else {
+            Some(false)
+        },
+        duration_ms: options.animate_duration,
+    }
 }
 
 fn compile_source_with_ast(
     source: &str,
     options: &SourceLayoutOptions,
+    animation: Option<compiler::SourceAnimation>,
 ) -> Result<(SourceContext, Shared<AstMap>), SourceCompileError> {
     let path = source_path(options.path.as_deref(), !options.files.is_empty());
     let ast = Shared::new(parse_source_map_typed(
@@ -2216,12 +2269,16 @@ fn compile_source_with_ast(
         &path,
         options.utf16_positions,
     )?);
-    let context = compiler::compile_ir_with_options(
+    let context = compiler::compile_ir_with_source_animation(
         ast.clone(),
         compiler::CompileOptions {
             import_opener: source_import_opener(&options.files),
             utf16_positions: options.utf16_positions,
         },
+        compiler::CompileLimits::default(),
+        None,
+        None,
+        animation,
     )
     .map_err(|error| error.to_string())?;
     Ok((context, ast))
@@ -2367,6 +2424,8 @@ struct TargetDiagramMetadata {
     target_connections: serde_json::Value,
     legend: Option<serde_json::Value>,
     diagram_config: Option<serde_json::Value>,
+    /// d2lib.compileBoard's incoming step samples and their duration.
+    tween: Option<(i64, Vec<serde_json::Value>)>,
 }
 
 #[derive(serde::Serialize)]
@@ -2398,6 +2457,7 @@ fn target_diagram_metadata(
     options: &SourceLayoutOptions,
     target: Option<&str>,
     (board_compiler, board_root): &SourceContext,
+    mode: SourceLayoutMode,
 ) -> Result<TargetDiagramMetadata, String> {
     let node_shapes = (0..graph.nodes.len())
         .map(|index| {
@@ -2418,6 +2478,17 @@ fn target_diagram_metadata(
         ..Default::default()
     };
     let sketch = options.sketch.or(source_config.sketch).unwrap_or(false);
+    let tween = board_tween_samples(
+        board_compiler,
+        *board_root,
+        target,
+        options,
+        config,
+        &render_options,
+        sketch,
+        mode,
+        &board_name,
+    )?;
     let target_root =
         d2_rs_render::target_root_metadata(graph, &render_options).map_err(|e| e.to_string())?;
     let target_connections = d2_rs_render::target_connections_metadata(graph, layout, styles)
@@ -2507,7 +2578,70 @@ fn target_diagram_metadata(
         target_connections,
         legend,
         diagram_config,
+        tween,
     })
+}
+
+/// Lay out each incoming step sample the compiler recorded for this board,
+/// as d2lib.compileBoard does before exporting the endpoint (d2lib/d2.go:199).
+#[allow(clippy::too_many_arguments)]
+fn board_tween_samples(
+    compiler: &compiler::Compiler,
+    root: d2_rs_core::ir::NodeId,
+    target: Option<&str>,
+    options: &SourceLayoutOptions,
+    config: &Option<compiler::DiagramConfig>,
+    render_options: &RenderOptions,
+    sketch: bool,
+    mode: SourceLayoutMode,
+    board_name: &str,
+) -> Result<Option<(i64, Vec<serde_json::Value>)>, String> {
+    if !compiler.has_step_tweens() {
+        return Ok(None);
+    }
+    let board = match target {
+        None | Some("") | Some("*") => root,
+        Some(target) => {
+            let target = target.strip_suffix(".*").unwrap_or(target);
+            compiler::resolve_board_target(compiler, root, target)
+                .map_err(|error| error.to_string())?
+        }
+    };
+    let Some(tween) = compiler.step_tween(board) else {
+        return Ok(None);
+    };
+    // Go expands each sample once while compiling the IR. Lowering a sample
+    // here re-reads shared substitutions, so give each sample the budget its
+    // endpoint board had, as layout_child_boards does for every board.
+    let used = compiler.variable_expansion_usage().1;
+    let mut frames = Vec::with_capacity(tween.frames.len());
+    for frame in &tween.frames {
+        compiler.restore_variable_expansion_used(used);
+        let (graph, result, labels, styles, _) =
+            layout_board_node(compiler, config.clone(), *frame, options, None, mode)
+                .map_err(|error| error.to_string())?;
+        let json = d2_rs_render::target_tween_sample_json(
+            &graph,
+            &result,
+            &labels,
+            &styles,
+            render_options,
+            sketch,
+        )?;
+        let mut sample: serde_json::Value =
+            serde_json::from_slice(&json).map_err(|error| error.to_string())?;
+        if let Some(fields) = sample.as_object_mut() {
+            // A sample graph keeps its endpoint board's name. d2lib.Compile
+            // attaches the render config to the root diagram only, and the
+            // isometric stroke marker is not a d2target.Diagram field.
+            fields.insert("name".to_owned(), serde_json::json!(board_name));
+            fields.remove("config");
+            fields.remove("explicitDefaultStrokeWidths");
+        }
+        frames.push(sample);
+    }
+    compiler.restore_variable_expansion_used(used);
+    Ok(Some((tween.duration_ms, frames)))
 }
 
 fn target_metadata(
@@ -2515,8 +2649,9 @@ fn target_metadata(
     options: &SourceLayoutOptions,
     target: Option<&str>,
     context: &SourceContext,
+    mode: SourceLayoutMode,
 ) -> Result<TargetMetadata, String> {
-    let diagram = target_diagram_metadata(&layout, options, target, context)?;
+    let diagram = target_diagram_metadata(&layout, options, target, context, mode)?;
     let (graph, layout, labels, styles, config) = layout;
     let source_config = config.as_ref();
     let theme_id = options
@@ -2760,6 +2895,10 @@ impl TargetDiagramMetadata {
         if let Some(legend) = &self.legend {
             map.serialize_entry("legend", legend)?;
         }
+        if let Some((duration_ms, frames)) = &self.tween {
+            map.serialize_entry("tweenFrames", frames)?;
+            map.serialize_entry("tweenDurationMS", duration_ms)?;
+        }
         if let Some(config) = &self.diagram_config {
             map.serialize_entry("config", config)?;
         }
@@ -2950,6 +3089,19 @@ fn layout_source_board(
         compiler::board_is_renderable(compiler, root).map_err(SourceCompileError::from)?;
         compiler.restore_variable_expansion_used(used);
     }
+    layout_board_node(compiler, config, graph_root, options, cancellation, mode)
+}
+
+/// Lay out one compiled board, an endpoint or a tween sample, with the
+/// document root's config.
+fn layout_board_node(
+    compiler: &compiler::Compiler,
+    config: Option<compiler::DiagramConfig>,
+    graph_root: d2_rs_core::ir::NodeId,
+    options: &SourceLayoutOptions,
+    cancellation: Option<&CancellationToken>,
+    mode: SourceLayoutMode,
+) -> Result<SourceLayout, SourceCompileError> {
     let effective_theme_id = options
         .theme_id
         .or_else(|| config.as_ref().and_then(|config| config.theme_id));
@@ -4617,10 +4769,23 @@ outer: { a; b; a -> b }
         .unwrap();
         assert!(output.starts_with("<?xml version=\"1.0\""));
         assert!(output.contains("d2Transition-"));
-        // HashID is Diagram.Bytes over the root plus descendants. These are
-        // the pinned Go 1.27/v0.9.0 values for this witness.
+        // HashID is Diagram.Bytes over the root plus descendants. This is the
+        // pinned D2.js v0.10.0 value for this witness. WrapTimed shares the
+        // frames' artwork under the root hash, so (as in D2.js output) it is
+        // the only diagram class left; v0.9.0 also kept the layer's own.
         assert!(output.contains("d2Transition-d2-912644653-0"));
-        assert!(output.contains("d2-3603291771"));
+        let classes: std::collections::BTreeSet<_> = output
+            .match_indices("d2-")
+            .map(|(at, _)| {
+                let digits = output[at + 3..]
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .count();
+                &output[at..at + 3 + digits]
+            })
+            .filter(|class| class.len() > 3)
+            .collect();
+        assert_eq!(classes, std::collections::BTreeSet::from(["d2-912644653"]));
         assert!(output.matches("animation: d2Transition-").count() >= 2);
         assert!(output.contains("n") || output.contains("a"));
         let tala_output = render_d2_source_impl(
@@ -5228,5 +5393,134 @@ mod board_fault_tests {
         let message = fault.public_message();
         assert!(message.contains("could not resolve variable"), "{message}");
         assert!(compile_d2_target_json_impl("a -> b", "{}").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod public_compile_motion_tests {
+    use super::*;
+
+    fn compile(source: &str) -> serde_json::Value {
+        let request = serde_json::json!({"fs": {"index": source}, "options": {}});
+        let json = compile_d2_public_request_json_impl(&request.to_string()).unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn collect<'a>(
+        value: &'a serde_json::Value,
+        found: &mut Vec<&'a serde_json::Map<String, serde_json::Value>>,
+        keep: &dyn Fn(&serde_json::Map<String, serde_json::Value>) -> bool,
+    ) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                if keep(fields) {
+                    found.push(fields);
+                }
+                fields
+                    .values()
+                    .for_each(|child| collect(child, found, keep));
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|child| collect(child, found, keep));
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn public_compile_exports_incoming_step_samples() {
+        // d2wasm.Compile requests tweens (functions.go:219) and
+        // d2lib.compileBoard exports each sample with its step (d2.go:199).
+        let response = compile(
+            "vars: {d2-config: {animate-interval: 1000; animate-duration: 80}; w: 100}\n\
+             a: {width: ${w}}\n\
+             steps: {grow: {vars: {w: 300}}}\n",
+        );
+        let mut boards = Vec::new();
+        collect(&response, &mut boards, &|fields| {
+            fields.contains_key("tweenFrames")
+        });
+        assert!(!boards.is_empty(), "{response}");
+        for board in boards {
+            assert_eq!(board["tweenDurationMS"], 80);
+            let frames = board["tweenFrames"].as_array().unwrap();
+            // d2target.TweenFrameCount: (80 + 39) / 40 samples.
+            assert_eq!(frames.len(), 2);
+            for frame in frames {
+                assert_eq!(frame["name"], "grow");
+                assert!(frame.get("config").is_none());
+                assert!(frame.get("explicitDefaultStrokeWidths").is_none());
+                assert_eq!(frame["shapes"].as_array().unwrap().len(), 1);
+            }
+            let widths: Vec<_> = frames
+                .iter()
+                .map(|f| f["shapes"][0]["width"].as_i64().unwrap())
+                .collect();
+            assert!(
+                widths[0] >= 100 && widths[0] < widths[1] && widths[1] < 300,
+                "{widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_render_svg_samples_only_animated_targets() {
+        // d2wasm.RenderSVG requests tweens only for `*`/`.*` targets
+        // (functions.go:241-247); request options carry the target.
+        let options = |extra: serde_json::Value| {
+            let mut request = serde_json::json!({"fs": {"index": "a"}, "options": {}});
+            request["options"] = extra;
+            public_compile_request::prepare_request(&request.to_string(), true)
+                .unwrap()
+                .into_source_options()
+                .unwrap()
+                .0
+        };
+        let enabled = |extra: serde_json::Value| public_svg_animation(&options(extra)).enabled;
+        assert_eq!(enabled(serde_json::json!({})), Some(false));
+        assert_eq!(enabled(serde_json::json!({"target": "x"})), Some(false));
+        assert_eq!(enabled(serde_json::json!({"target": "*"})), None);
+        assert_eq!(
+            enabled(serde_json::json!({"target": "*", "animateInterval": 1500})),
+            Some(true)
+        );
+        assert_eq!(
+            enabled(serde_json::json!({"target": "a.*", "animateInterval": 0})),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn ascii_public_compile_skips_step_samples() {
+        let request = serde_json::json!({
+            "fs": {"index": "vars: {d2-config: {animate-interval: 1000; animate-duration: 80}; w: 100}\na: {width: ${w}}\nsteps: {grow: {vars: {w: 300}}}\n"},
+            "options": {"ascii": true},
+        });
+        let json = compile_d2_public_request_json_impl(&request.to_string()).unwrap();
+        assert!(!json.contains("tweenFrames"), "{json}");
+    }
+
+    #[test]
+    fn graph_objects_carry_the_grid_fit_cloud_aspect_ratio() {
+        // FitToGraph replaces the compiler's cloud ratio (d2layouts.go:848);
+        // the graph object and the exported shape share that value.
+        let response = compile("c: {shape: cloud; grid-columns: 2; a; b; c; d}\n");
+        let mut records = Vec::new();
+        collect(&response, &mut records, &|fields| {
+            fields.contains_key("contentAspectRatio")
+        });
+        assert!(
+            records.iter().any(|fields| fields.contains_key("box")),
+            "{response}"
+        );
+        assert!(
+            records.iter().any(|fields| fields.contains_key("pos")),
+            "{response}"
+        );
+        let ratios: std::collections::BTreeSet<_> = records
+            .iter()
+            .map(|fields| fields["contentAspectRatio"].to_string())
+            .collect();
+        assert_eq!(ratios.len(), 1, "{ratios:?}");
     }
 }

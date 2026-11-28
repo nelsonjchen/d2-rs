@@ -21,8 +21,15 @@ impl Compiler {
                 scope_ast: Some(scope.clone()),
                 ..Default::default()
             });
+            // Go globFilter{candidate: dst.Parent()}: one evaluation per key.
+            let saved = (self.filter_candidate, self.filter_pending);
+            self.filter_candidate = self.arena.parent(dst);
+            self.filter_pending = false;
             let mut ok = self.filter(context);
-            if key.read().not_ampersand {
+            let pending = self.filter_pending;
+            (self.filter_candidate, self.filter_pending) = saved;
+            // An unresolved variable operand matches neither way.
+            if key.read().not_ampersand && !pending {
                 ok = !ok;
             }
             if !ok {
@@ -128,6 +135,19 @@ impl Compiler {
             ));
             return false;
         }
+        let mut filter = FilterValue {
+            value: value.clone(),
+            glob: None,
+        };
+        if super::substitutions::scalar_has_substitution(&value) {
+            let rule = self.map_ref_context_stack.last().cloned().unwrap();
+            let rule_scope = rule.read().scope_map.unwrap();
+            let last = parts.last().unwrap().read().unbox();
+            match self.filter_operand(&value, rule_scope, context.clone(), last) {
+                Some(operand) => filter = operand,
+                None => return false,
+            }
+        }
         // Go globFilter: owner is the map's parent, or an edge endpoint.
         let mut owner = self.arena.parent(map).unwrap();
         let mut scope = Some(map);
@@ -154,7 +174,12 @@ impl Compiler {
             if parts.len() == 1 {
                 let second = glob_filter_key(&parts[0].read());
                 if matches!(second.as_slice(), b"level" | b"leaf" | b"connected") {
-                    return self.filter_property(&second, &value.scalar_bytes(), node, key.clone());
+                    return self.filter_property(
+                        &second,
+                        &filter.value.scalar_bytes(),
+                        node,
+                        key.clone(),
+                    );
                 }
             }
             let suffix = path.read().path.as_ref().unwrap().suffix(1);
@@ -195,14 +220,11 @@ impl Compiler {
                 .first()
                 .is_none_or(|&f| self.arena.primary(f).is_none())
         {
-            let Some(label) = self.filter_label(owner) else {
-                return false;
-            };
-            return self.filter_scalar(Some(label), None, key);
+            return self.filter_label_matches(owner, &filter);
         }
         if !fields.is_empty() {
             for f in fields {
-                let matches = self.filter_field_value(f, key.clone());
+                let matches = self.filter_field_matches(f, &filter);
                 if endpoint == matches {
                     return matches;
                 }
@@ -215,7 +237,8 @@ impl Compiler {
         {
             return false;
         }
-        if value.unbox().is_some() && value.scalar_bytes() == b"*" {
+        let filter_bytes = filter.value.scalar_bytes();
+        if filter_bytes == b"*" {
             return false;
         }
         let default: Option<&[u8]> = match last.as_slice() {
@@ -228,13 +251,10 @@ impl Compiler {
             _ => None,
         };
         if let Some(default) = default {
-            return self.filter_scalar(Some(default.to_vec()), None, key);
+            return matches_filter_value(Some(default), &filter);
         }
         if last == b"label" {
-            let Some(label) = self.filter_label(owner) else {
-                return false;
-            };
-            return self.filter_scalar(Some(label), None, key);
+            return self.filter_label_matches(owner, &filter);
         }
         if matches!(last.as_slice(), b"src" | b"dst") {
             let Node::Edge(_) = self.arena.node(owner) else {
@@ -260,14 +280,14 @@ impl Compiler {
                 prefix.insert(0, f.name.scalar_bytes());
                 parent = self.arena.parent_field(p);
             }
-            if !prefix.is_empty() && !equal_fold(&parts[0], &prefix[0]) {
-                prefix.extend(parts);
-                parts = prefix;
-            }
-            return parts.join(&b'.') == value.scalar_bytes();
+            // Edge IDs are relative to their owning map:
+            // append(RelIDA(nil, ParentMap(edge)), path...).
+            prefix.extend(parts);
+            parts = prefix;
+            return parts.join(&b'.') == filter_bytes;
         }
         matches!(self.arena.node(owner), Node::Field(_))
-            && self.filter_property(&last, &value.scalar_bytes(), owner, key)
+            && self.filter_property(&last, &filter_bytes, owner, key)
     }
     fn filter_endpoint(&self, edge: NodeId, src: bool) -> Vec<ast::StringBox> {
         let Node::Edge(e) = self.arena.node(edge) else {
@@ -280,17 +300,21 @@ impl Compiler {
             .map(|s| ast::ValueBox::from_child(s.clone()).string_box())
             .collect()
     }
-    fn filter_label(&self, node: NodeId) -> Option<Vec<u8>> {
+    /// Go globFilter.labelMatches.
+    fn filter_label_matches(&mut self, node: NodeId, filter: &FilterValue) -> bool {
         if let Some(primary) = self.arena.primary(node) {
-            let Node::Scalar(s) = self.arena.node(primary) else {
-                unreachable!()
-            };
-            Some(s.value.scalar_bytes())
-        } else if let Node::Field(f) = self.arena.node(node) {
-            Some(f.name.scalar_bytes())
-        } else {
-            None
+            let (value, _) = self.filter_value(primary, false);
+            if value.is_some() || self.filter_pending {
+                let bytes = value.map(|v| v.value.scalar_bytes());
+                return matches_filter_value(bytes.as_deref(), filter);
+            }
         }
+        // A label-less shape uses its ID, including a map-only variable.
+        if let Node::Field(f) = self.arena.node(node) {
+            let name = f.name.scalar_bytes();
+            return matches_filter_value(Some(&name), filter);
+        }
+        false
     }
     fn filter_property(
         &mut self,
@@ -359,67 +383,111 @@ impl Compiler {
                 };
                 actual == expected
             }
-            b"label" => self.filter_scalar(self.filter_label(node), None, key),
             _ => false,
         }
     }
-    fn filter_field_value(&mut self, field: NodeId, key: Shared<ast::Key>) -> bool {
+    /// Go globFilter.matches.
+    fn filter_field_matches(&mut self, field: NodeId, filter: &FilterValue) -> bool {
         let Node::Field(f) = self.arena.node(field) else {
             unreachable!()
         };
-        let composite = f.composite;
-        let primary = f.primary.map(|p| {
-            let Node::Scalar(s) = self.arena.node(p) else {
-                unreachable!()
-            };
-            s.value.scalar_bytes()
-        });
-        self.filter_scalar(primary, composite, key)
+        let mut array = f
+            .composite
+            .filter(|&c| matches!(self.arena.node(c), Node::Array(_)));
+        if let Some(primary) = self.arena.primary(field) {
+            let (value, resolved) = self.filter_value(primary, false);
+            let bytes = value.map(|v| v.value.scalar_bytes());
+            if matches_filter_value(bytes.as_deref(), filter) {
+                return true;
+            }
+            if let Some(resolved) = resolved {
+                let Node::Scalar(s) = self.arena.node(primary) else {
+                    unreachable!()
+                };
+                let source = s.value.unbox();
+                let Node::Array(a) = self.arena.node(resolved) else {
+                    unreachable!()
+                };
+                let units = a.values.as_ref().map_or(0, Vec::len) as u64;
+                if !self.reserve_variable(source.as_ref(), units) {
+                    return false;
+                }
+                array = Some(resolved);
+            }
+        }
+        array.is_some_and(|array| self.filter_array_matches(array, filter))
     }
-    fn filter_scalar(
-        &mut self,
-        primary: Option<Vec<u8>>,
-        composite: Option<NodeId>,
-        key: Shared<ast::Key>,
-    ) -> bool {
-        let value = key.read().value.scalar_box();
-        if value.unbox().is_none() {
-            self.errors.push(error(
-                &ast::Child::Key(key),
-                "glob filters cannot be composites",
-            ));
-            return false;
-        }
-        let bytes = value.scalar_bytes();
-        let pattern = value.unquoted_string.as_ref().and_then(|us| {
-            us.read()
-                .pattern
-                .as_ref()
-                .map(|p| p.iter().map(|p| p.read().clone()).collect::<Vec<_>>())
-        });
-        // matchesFilterValue: a glob pattern matches each candidate value.
-        let matches = |candidate: &[u8]| match &pattern {
-            Some(pattern) => match_pattern(candidate, pattern),
-            None => candidate == bytes.as_slice(),
+    /// Go globFilter.arrayMatches.
+    fn filter_array_matches(&mut self, array: NodeId, filter: &FilterValue) -> bool {
+        let Node::Array(a) = self.arena.node(array) else {
+            unreachable!()
         };
-        if let Some(primary) = &primary
-            && matches(primary)
-        {
-            return true;
-        }
-        if let Some(composite) = composite
-            && let Node::Array(a) = self.arena.node(composite)
-        {
-            for v in a.values.iter().flatten() {
-                if let Node::Scalar(s) = self.arena.node(*v)
-                    && matches(&s.value.scalar_bytes())
-                {
+        let values = a.values.clone().unwrap_or_default();
+        for v in values {
+            if self.stopped() {
+                return false;
+            }
+            let Node::Scalar(s) = self.arena.node(v) else {
+                continue;
+            };
+            let original = s.value.clone();
+            let (value, nested) = self.filter_value(v, false);
+            let bytes = value.map(|v| v.value.scalar_bytes());
+            if matches_filter_value(bytes.as_deref(), filter) {
+                return true;
+            }
+            if let Some(nested) = nested {
+                // Only a spread contributes the referenced array's elements.
+                let spread = original.unquoted_string.as_ref().is_some_and(|text| {
+                    text.read()
+                        .value
+                        .as_ref()
+                        .and_then(|slots| slots.get(0))
+                        .and_then(|slot| slot.read().substitution.clone())
+                        .is_some_and(|sub| sub.read().spread)
+                });
+                if !spread {
+                    continue;
+                }
+                let Node::Array(a) = self.arena.node(nested) else {
+                    unreachable!()
+                };
+                let units = a.values.as_ref().map_or(0, Vec::len) as u64;
+                if !self.reserve_variable(original.unbox().as_ref(), units) {
+                    return false;
+                }
+                if self.filter_array_matches(nested, filter) {
                     return true;
                 }
             }
         }
         false
     }
+}
+
+/// A resolved filter operand or candidate value (Go d2ast.Scalar, or
+/// interpolatedGlobOperand for an operand with authored wildcards).
+#[derive(Clone)]
+pub(super) struct FilterValue {
+    pub value: ast::ScalarBox,
+    pub glob: Option<std::rc::Rc<super::filter_variables::InterpolatedGlobPattern>>,
+}
+
+/// Go matchesFilterValue.
+fn matches_filter_value(value: Option<&[u8]>, filter: &FilterValue) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    if let Some(glob) = &filter.glob {
+        return glob.matches(value);
+    }
+    if let Some(us) = &filter.value.unquoted_string
+        && let Some(pattern) = us.read().pattern.as_ref()
+    {
+        let pattern: Vec<_> = pattern.iter().map(|p| p.read().clone()).collect();
+        return match_pattern(value, &pattern);
+    }
+    value == filter.value.scalar_bytes().as_slice()
 }
 
 /// d2ir globFilterKey: a quoted filter key names no property; an unquoted

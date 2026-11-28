@@ -350,16 +350,23 @@ mod tests {
 /// when two of that length round-trip. Rust's shortest `{:e}` breaks such
 /// exact ties upward (e.g. float32 132.6 as f64 needs 17 digits and is
 /// exactly halfway), so recompute at the same length with Rust's exact,
-/// ties-to-even `{:.Ne}` and keep it when it round-trips.
-fn go_shortest_e(value: f64) -> String {
-    let shortest = format!("{value:e}");
-    let (mantissa, _) = shortest.split_once('e').expect("scientific float");
+/// ties-to-even `{:.Ne}` and keep it when it round-trips. Two n-digit
+/// candidates can both round-trip only when their spacing 10^-n is within
+/// one ulp (2^-52) relative, so n >= 16; shorter results are already exact.
+fn go_shortest_e(value: f64, out: &mut String) {
+    use std::fmt::Write as _;
+    let start = out.len();
+    write!(out, "{value:e}").expect("write to String");
+    let shortest = &out[start..];
+    let mantissa = shortest.split_once('e').expect("scientific float").0;
     let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
-    let exact = format!("{value:.*e}", digits.saturating_sub(1));
+    if digits < 16 {
+        return;
+    }
+    let exact = format!("{value:.*e}", digits - 1);
     if exact.parse::<f64>().ok() == Some(value) {
-        exact
-    } else {
-        shortest
+        out.truncate(start);
+        out.push_str(&exact);
     }
 }
 
@@ -367,63 +374,189 @@ fn go_shortest_e(value: f64) -> String {
 /// in [1e-6, 1e21), otherwise 'e' with a two-digit-minimum exponent cleaned
 /// back to `e-7`, as Go 1.27 writes JSON numbers.
 pub fn go_json_float(value: f64) -> String {
+    let mut out = String::with_capacity(24);
+    write_go_json_float(&mut out, value);
+    out
+}
+
+/// [`go_json_float`] appended to `out`, without intermediate allocations
+/// for the common integral and short-digit values.
+pub fn write_go_json_float(out: &mut String, value: f64) {
+    use std::fmt::Write as _;
     let abs = value.abs();
-    let e = go_shortest_e(value);
+    if value == 0.0 {
+        out.push_str(if value.is_sign_negative() { "-0" } else { "0" });
+        return;
+    }
+    // Integers below 2^53 are exact; 'f' format spells their digits.
+    if abs < 9_007_199_254_740_992.0 && value.fract() == 0.0 {
+        write!(out, "{}", value as i64).expect("write to String");
+        return;
+    }
+    let mut e = String::with_capacity(32);
+    go_shortest_e(value, &mut e);
     let (mantissa, exponent) = e.split_once('e').expect("scientific float");
     let exponent: i32 = exponent.parse().expect("float exponent");
     let negative = mantissa.starts_with('-');
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    if abs != 0.0 && (abs < 1e-6 || abs >= 1e21) {
-        let mut out = String::new();
-        if negative {
-            out.push('-');
-        }
+    let mut buf = [0u8; 32];
+    let mut len = 0;
+    for b in mantissa.bytes().filter(u8::is_ascii_digit) {
+        buf[len] = b;
+        len += 1;
+    }
+    let digits = std::str::from_utf8(&buf[..len]).expect("ASCII digits");
+    if negative {
+        out.push('-');
+    }
+    if abs < 1e-6 || abs >= 1e21 {
         out.push_str(&digits[..1]);
         if digits.len() > 1 {
             out.push('.');
             out.push_str(&digits[1..]);
         }
-        let sign = if exponent < 0 { '-' } else { '+' };
         // strconv writes at least two exponent digits; json trims e-0X.
         let magnitude = exponent.unsigned_abs();
-        if sign == '-' && magnitude < 10 {
-            out.push_str(&format!("e-{magnitude}"));
+        if exponent < 0 && magnitude < 10 {
+            write!(out, "e-{magnitude}").expect("write to String");
         } else {
-            out.push_str(&format!("e{sign}{magnitude:02}"));
+            let sign = if exponent < 0 { '-' } else { '+' };
+            write!(out, "e{sign}{magnitude:02}").expect("write to String");
         }
-        return out;
-    }
-    if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0".into()
-        } else {
-            "0".into()
-        };
+        return;
     }
     // 'f' format with the shortest digits.
     let point = exponent + 1;
-    let mut out = String::new();
-    if negative {
-        out.push('-');
-    }
     if point <= 0 {
         out.push_str("0.");
-        out.push_str(&"0".repeat((-point) as usize));
-        out.push_str(&digits);
+        out.extend(std::iter::repeat_n('0', (-point) as usize));
+        out.push_str(digits);
     } else if point as usize >= digits.len() {
-        out.push_str(&digits);
-        out.push_str(&"0".repeat(point as usize - digits.len()));
+        out.push_str(digits);
+        out.extend(std::iter::repeat_n('0', point as usize - digits.len()));
     } else {
         out.push_str(&digits[..point as usize]);
         out.push('.');
         out.push_str(&digits[point as usize..]);
     }
-    out
 }
 
 #[cfg(test)]
 mod json_float_tests {
     use super::go_json_float;
+
+    // The previous allocating implementation, kept as the byte reference.
+    /// strconv.FormatFloat(value, 'e', -1, 64) digits: the shortest decimal
+    /// that round-trips, choosing the correctly rounded (ties-to-even) candidate
+    /// when two of that length round-trip. Rust's shortest `{:e}` breaks such
+    /// exact ties upward (e.g. float32 132.6 as f64 needs 17 digits and is
+    /// exactly halfway), so recompute at the same length with Rust's exact,
+    /// ties-to-even `{:.Ne}` and keep it when it round-trips.
+    fn reference_shortest_e(value: f64) -> String {
+        let shortest = format!("{value:e}");
+        let (mantissa, _) = shortest.split_once('e').expect("scientific float");
+        let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
+        let exact = format!("{value:.*e}", digits.saturating_sub(1));
+        if exact.parse::<f64>().ok() == Some(value) {
+            exact
+        } else {
+            shortest
+        }
+    }
+
+    /// encoding/json's float64 encoder (floatEncoder with bits 64): 'f' format
+    /// in [1e-6, 1e21), otherwise 'e' with a two-digit-minimum exponent cleaned
+    /// back to `e-7`, as Go 1.27 writes JSON numbers.
+    fn reference_json_float(value: f64) -> String {
+        let abs = value.abs();
+        let e = reference_shortest_e(value);
+        let (mantissa, exponent) = e.split_once('e').expect("scientific float");
+        let exponent: i32 = exponent.parse().expect("float exponent");
+        let negative = mantissa.starts_with('-');
+        let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+        if abs != 0.0 && (abs < 1e-6 || abs >= 1e21) {
+            let mut out = String::new();
+            if negative {
+                out.push('-');
+            }
+            out.push_str(&digits[..1]);
+            if digits.len() > 1 {
+                out.push('.');
+                out.push_str(&digits[1..]);
+            }
+            let sign = if exponent < 0 { '-' } else { '+' };
+            // strconv writes at least two exponent digits; json trims e-0X.
+            let magnitude = exponent.unsigned_abs();
+            if sign == '-' && magnitude < 10 {
+                out.push_str(&format!("e-{magnitude}"));
+            } else {
+                out.push_str(&format!("e{sign}{magnitude:02}"));
+            }
+            return out;
+        }
+        if value == 0.0 {
+            return if value.is_sign_negative() {
+                "-0".into()
+            } else {
+                "0".into()
+            };
+        }
+        // 'f' format with the shortest digits.
+        let point = exponent + 1;
+        let mut out = String::new();
+        if negative {
+            out.push('-');
+        }
+        if point <= 0 {
+            out.push_str("0.");
+            out.push_str(&"0".repeat((-point) as usize));
+            out.push_str(&digits);
+        } else if point as usize >= digits.len() {
+            out.push_str(&digits);
+            out.push_str(&"0".repeat(point as usize - digits.len()));
+        } else {
+            out.push_str(&digits[..point as usize]);
+            out.push('.');
+            out.push_str(&digits[point as usize..]);
+        }
+        out
+    }
+
+    #[test]
+    fn fast_paths_match_the_reference_formatter() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut values = vec![
+            1.0,
+            -1.0,
+            2e15,
+            9.007199254740991e15,
+            9.007199254740992e15,
+            0.5,
+            1e-6,
+            9.99e-7,
+            1e21,
+            9.99e20,
+        ];
+        for _ in 0..200_000 {
+            let bits = next();
+            values.push(f64::from_bits(bits));
+            values.push((bits % 2_000_000) as f64 / 8.0 - 125_000.0);
+            values.push(f64::from(f32::from_bits(bits as u32)));
+            values.push((bits >> 11) as f64 * 1e-3);
+        }
+        for value in values.into_iter().filter(|v| v.is_finite()) {
+            assert_eq!(
+                go_json_float(value),
+                reference_json_float(value),
+                "{value:e}"
+            );
+        }
+    }
 
     #[test]
     fn matches_go_encoding_json() {
