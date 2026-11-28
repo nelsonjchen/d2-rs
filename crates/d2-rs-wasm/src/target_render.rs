@@ -45,11 +45,12 @@ pub(super) fn response(diagram_json: &str, options_json: &str) -> String {
 }
 
 fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, RenderError> {
+    // Go decodes the whole request before checking whether it has a diagram.
+    let mut options =
+        public_compile_request::render_options(options_json).map_err(RenderError::bad_request)?;
     let diagram = TargetDiagram::decode_json(diagram_json.as_bytes())
         .map_err(|_| RenderError::bad_request("invalid JSON input"))?
         .ok_or_else(|| RenderError::bad_request("missing 'diagram' field in input JSON"))?;
-    let mut options =
-        public_compile_request::render_options(options_json).map_err(RenderError::bad_request)?;
     let TargetMetadata {
         config,
         custom_fonts,
@@ -293,6 +294,40 @@ fn native_options(options: &Map<String, Value>) -> RenderOptions {
         ..Default::default()
     }
 }
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn render_decodes_options_before_checking_the_diagram_pointer() {
+        for (options, message) in [
+            (r#"{"pad":"bad"}"#, "invalid JSON input"),
+            (r#"{"SkEtCh":0,"sketch":false}"#, "invalid JSON input"),
+            ("false", "invalid JSON input"),
+            ("null", "missing 'diagram' field in input JSON"),
+            (
+                r#"{"animateInterval":-1}"#,
+                "missing 'diagram' field in input JSON",
+            ),
+        ] {
+            let actual: Value = serde_json::from_str(&response("null", options)).unwrap();
+            assert_eq!(actual, json!({"error": {"message": message, "code": 400}}));
+        }
+    }
+
+    #[test]
+    fn render_options_replace_lone_surrogates_in_keys_and_values() {
+        let from_escaped =
+            render("{}", r#"{"\ud800":42,"salt":"\udc00","noXMLTag":true}"#).unwrap();
+        let from_replacement = render("{}", r#"{"salt":"�","noXMLTag":true}"#).unwrap();
+        assert_eq!(from_escaped, from_replacement);
+        assert_eq!(
+            render("{}", r#"{"target":"\ud800"}"#).unwrap_err(),
+            "render target '�' not found"
+        );
+    }
+}
+
 #[cfg(all(test, feature = "oracle-fixtures"))]
 mod tests {
     use super::*;

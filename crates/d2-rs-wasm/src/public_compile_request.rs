@@ -550,9 +550,11 @@ fn validate_font_woff(bytes: &[u8]) -> Result<(), String> {
 /// Decode only RenderOptions. Compile-only fields are unknown to Go Render
 /// and must be ignored even when they contain otherwise invalid font data.
 pub(super) fn render_options(json: &str) -> Result<Map<String, Value>, String> {
+    let json = if json.trim().is_empty() { "{}" } else { json };
+    let json = d2_rs_lib::prepare_go_json_input(json.as_bytes())
+        .map_err(|_| "invalid JSON input".to_owned())?;
     let decoded: Option<Options<false>> =
-        serde_json::from_str(if json.trim().is_empty() { "{}" } else { json })
-            .map_err(|_| "invalid JSON input".to_owned())?;
+        serde_json::from_slice(&json).map_err(|_| "invalid JSON input".to_owned())?;
     let mut options = decoded.unwrap_or_default().0;
     options.retain(|_, value| !value.is_null());
     Ok(options)

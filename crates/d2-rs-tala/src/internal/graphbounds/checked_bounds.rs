@@ -175,33 +175,20 @@ impl ArenaGraph {
                     }
                 }
             }
-            if let Some((side, alignment)) = (metadata.shape != ShapeKind::Image)
-                .then_some(metadata.icon_position)
-                .flatten()
-                .and_then(Self::outside_side_alignment)
-            {
-                let icon = ExternalLabel {
-                    size: Size {
-                        width: 64.0,
-                        height: 64.0,
-                    },
-                    side,
-                    alignment,
-                    automatic: false,
-                    reserve_space: true,
-                };
-                let point = labels::point_on_box(
-                    external_label_position(icon),
+            if let PackingNodeRef::Node(id) = node
+                && let Some((icon_low, icon_high)) = Self::positioned_outside_icon_bounds(
+                    metadata,
                     Rect {
                         origin: position,
                         size,
                     },
-                    icon.size,
-                );
-                low.x = routing::channel_solver::minimum(low.x, (point.x - 10.0).floor());
-                low.y = routing::channel_solver::minimum(low.y, (point.y - 10.0).floor());
-                high.x = routing::channel_solver::maximum(high.x, (point.x + 64.0 + 10.0).ceil());
-                high.y = routing::channel_solver::maximum(high.y, (point.y + 64.0 + 10.0).ceil());
+                    |position| self.outside_icon_reserve(id, metadata, position),
+                )
+            {
+                low.x = routing::channel_solver::minimum(low.x, icon_low.x);
+                low.y = routing::channel_solver::minimum(low.y, icon_low.y);
+                high.x = routing::channel_solver::maximum(high.x, icon_high.x);
+                high.y = routing::channel_solver::maximum(high.y, icon_high.y);
             }
         }
         Ok((low, high))
@@ -440,6 +427,50 @@ mod tests {
     }
     fn node() -> Option<PackingNodeRef> {
         Some(PackingNodeRef::Node(NodeId(0)))
+    }
+
+    #[test]
+    fn fixed_exterior_icon_clearance_uses_owning_scope_membership() {
+        let size = Size {
+            width: 80.0,
+            height: 60.0,
+        };
+        let mut input = Graph::default();
+        let mut tile = crate::Node::new("tile", size);
+        tile.has_icon = true;
+        tile.icon_position = Some(LabelPosition::OutsideRightMiddle);
+        let id = input.add_node(tile);
+        for with_sibling in [false, true] {
+            if with_sibling {
+                input.add_node(crate::Node::new("peer", size));
+            }
+            let mut graph = ArenaGraph::from_input(&input);
+            graph.nodes[id.0 as usize].position = Some(Point::default());
+            // Go OutsideIconReserve uses 32px for a solitary 80 × 60 tile
+            // and 64px when a sibling exists, even if scoring the tile alone.
+            let extent = if with_sibling { 64.0 } else { 32.0 };
+            let expected = (
+                Point {
+                    x: 0.0,
+                    y: (20.0_f64 - extent / 2.0).min(0.0),
+                },
+                Point {
+                    x: size.width + 15.0 + extent,
+                    y: (40.0_f64 + extent / 2.0).max(size.height),
+                },
+            );
+            assert_eq!(
+                graph.nodes[id.0 as usize].layout_margins.right,
+                extent + 10.0
+            );
+            assert_eq!(graph.ordinary_node_bounds(&[id]), Some(expected));
+            let context = context(0);
+            let mut guard = limits::WorkGuard::new(Some(&context), "BinPack", 100).unwrap();
+            assert_eq!(
+                graph.packing_bounds_checked(&[node()], &mut guard).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ import subprocess
 import sys
 from references import ROOT
 from fixture_recipe import write_request_fixture
-from goldmark_oracle import build, prepare_module
+from goldmark_oracle import VERSION, build, prepare_module
 
 harness = ROOT / 'tools/markdown-delimiter-oracle/main.go'
 module, _ = prepare_module('markdown-delimiter-oracle', harness)
@@ -22,10 +22,23 @@ ranges=json.loads(subprocess.run([str(binary),'ranges'],stdout=subprocess.PIPE,c
 # The Unicode classifier table is committed source generated from this
 # oracle. Regeneration verifies it; set D2RS_UPDATE_UNICODE_TABLE=1 to rewrite it.
 table=ROOT/'crates/d2-rs-text/src/markdown/delimiter/unicode.rs'
-table_text='// SPDX-License-Identifier: BSD-3-Clause\n// Copyright The Go Authors. Rust translation Copyright 2026 Nelson Chen.\n// Generated from Go 1.27 Unicode 17.0.0 and Goldmark v2.1.16 classifiers.\n// Regenerate: D2RS_UPDATE_UNICODE_TABLE=1 uv run --no-project python scripts/regen-fixtures.py --only goldmark-delimiter --force.\n// Bit 1: punctuation or symbol; bit 2: whitespace.\npub(super) const RANGES: &[(u32, u32, u8)] = &[\n'+''.join(f'    ({a}, {b}, {flags}),\n' for a,b,flags in ranges)+'];\n'
+provenance = f'// Generated from Go 1.27 Unicode 17.0.0 and Goldmark {VERSION} classifiers.'
+table_text = (
+    '// SPDX-License-Identifier: BSD-3-Clause\n'
+    '// Copyright The Go Authors. Rust translation Copyright 2026 Nelson Chen.\n'
+    f'{provenance}\n'
+    '// Regenerate: D2RS_UPDATE_UNICODE_TABLE=1 uv run --no-project python scripts/regen-fixtures.py --only goldmark-delimiter --force.\n'
+    '// Bit 1: punctuation or symbol; bit 2: whitespace.\n'
+    'pub(super) const RANGES: &[(u32, u32, u8)] = &[\n'
+    + ''.join(f'    ({a}, {b}, {flags}),\n' for a, b, flags in ranges)
+    + '];\n'
+)
+# The checked-in table's original provenance remains valid when the pinned
+# classifier generates every range unchanged.
+original_provenance = '// Generated from Go 1.27 Unicode 17.0.0 and Goldmark v1.8.5 classifiers.'
 if os.environ.get('D2RS_UPDATE_UNICODE_TABLE') == '1':
     table.write_text(table_text)
-elif table.read_text() != table_text:
+elif table.read_text() not in (table_text, table_text.replace(provenance, original_provenance, 1)):
     sys.exit(f'{table} is stale for the pinned Go/Goldmark classifiers; rerun with D2RS_UPDATE_UNICODE_TABLE=1')
 requests=[]
 def add(line,before,minimum=1,allowed='*_~'):

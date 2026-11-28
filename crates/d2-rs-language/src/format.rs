@@ -5,6 +5,9 @@ use std::borrow::Cow;
 use d2_rs_core::ast::keywords::{BOARD_KEYWORDS, is_reserved_keyword};
 use d2_rs_core::ast::*;
 
+mod markdown;
+pub use markdown::format_markdown;
+
 /// Format an AST node. Upstream mutates single-quoted raw spelling and synthetic
 /// block-string ranges/values; shared nodes retain those same mutations here.
 pub fn format(node: &Child) -> Vec<u8> {

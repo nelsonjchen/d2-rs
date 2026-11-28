@@ -40,11 +40,21 @@ impl scene::ImageResolver for AcquiredImages {
 pub(super) struct Resources {
     pub(super) images: Arc<scene::RasterImageResolver>,
     pub(super) fonts: Arc<scene::BundledFallbackResolver>,
+    gif_images: Option<Arc<AcquiredImages>>,
 }
 
 impl Resources {
     pub(super) fn new() -> Result<Self, ExportError> {
         Self::with_fonts(None)
+    }
+
+    pub(super) fn for_gif(options: &RenderOptions) -> Result<Self, ExportError> {
+        let mut resources = Self::new()?;
+        resources.gif_images = Some(Arc::new(AcquiredImages {
+            data: options.asset_data.clone(),
+            resolver: Arc::clone(&resources.images),
+        }));
+        Ok(resources)
     }
 
     fn with_fonts(fonts: Option<Arc<scene::BundledFallbackResolver>>) -> Result<Self, ExportError> {
@@ -72,6 +82,7 @@ impl Resources {
         Ok(Self {
             images: Arc::new(images),
             fonts,
+            gif_images: None,
         })
     }
 }
@@ -257,6 +268,31 @@ impl GifTarget {
         target_diagram(graph, result, labels, styles, options, sketch).map(Self)
     }
 
+    pub(super) fn playback_frame(
+        diagram: &d2_rs_render::target::TargetDiagram,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Self, ExportError> {
+        scratch.clear();
+        diagram
+            .write_gif_scene_json(&mut *scratch)
+            .and_then(|()| serde_json::from_slice(scratch))
+            .map(Self)
+            .map_err(|error| ExportError::Render(error.to_string()))
+    }
+
+    pub(super) fn is_animated(&self) -> bool {
+        self.0.shapes().iter().any(|shape| shape.animated)
+            || self.0.connections().iter().any(|edge| edge.animated)
+            || self.0.legend.as_ref().is_some_and(|legend| {
+                legend.shapes.iter().flatten().any(|shape| shape.animated)
+                    || legend
+                        .connections
+                        .iter()
+                        .flatten()
+                        .any(|edge| edge.animated)
+            })
+    }
+
     pub fn bounds(&self) -> [i64; 4] {
         scene::diagram_bounds(&self.0)
     }
@@ -380,8 +416,28 @@ impl GifBoard {
         fonts: Option<&GifFontResources>,
         minimum_bounds: Option<[i64; 4]>,
     ) -> Result<Self, ExportError> {
-        let frame = gif_frame_options(total_frames);
         let resources = Resources::with_fonts(fonts.map(|state| Arc::clone(&state.fonts)))?;
+        Self::plan_target_with_resources(
+            target,
+            options,
+            sketch,
+            total_boards,
+            total_frames,
+            &resources,
+            minimum_bounds,
+        )
+    }
+
+    pub(super) fn plan_target_with_resources(
+        target: GifTarget,
+        options: &RenderOptions,
+        sketch: bool,
+        total_boards: usize,
+        total_frames: usize,
+        resources: &Resources,
+        minimum_bounds: Option<[i64; 4]>,
+    ) -> Result<Self, ExportError> {
+        let frame = gif_frame_options(total_frames);
         let boards = i64::try_from(total_boards.max(1)).unwrap_or(i64::MAX);
         let document = build_target_document(
             target.0,
@@ -389,7 +445,7 @@ impl GifBoard {
             sketch,
             boards,
             &frame,
-            &resources,
+            resources,
             minimum_bounds,
         )?;
         validate_gif_frame_dimensions(document.logical_width, document.logical_height)?;
@@ -550,9 +606,11 @@ fn build_target_document(
             },
             appendix: true,
             assets: Some(scene::AssetOptions {
-                resolver_impl: Some(Arc::new(AcquiredImages {
-                    data: options.asset_data.clone(),
-                    resolver: Arc::clone(&resources.images),
+                resolver_impl: Some(resources.gif_images.clone().unwrap_or_else(|| {
+                    Arc::new(AcquiredImages {
+                        data: options.asset_data.clone(),
+                        resolver: Arc::clone(&resources.images),
+                    })
                 })),
                 svg_import_limits: scene::SvgImportLimits {
                     max_decoded_raster_bytes: 1 << 20,

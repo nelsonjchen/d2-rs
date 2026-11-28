@@ -20,31 +20,29 @@ fn public_compiler_diagnostics_keep_ordered_ranges_and_native_helper_text() {
         })
         .to_string();
         let source = case["source"].as_str().unwrap();
-        let error = compile_d2_target_json_typed(source, &options).unwrap_err();
+        let name = case["name"].as_str().unwrap();
+        let diagnostics = case["diagnostics"].as_array().unwrap();
+        let public = compile_d2_target_json_with_policy(source, &options, true);
+        let native = compile_d2_target_json_impl(source, &options);
+        if case["error"].is_null() {
+            assert!(diagnostics.is_empty(), "{name}");
+            assert!(public.is_ok(), "{name}: {public:?}");
+            assert!(native.is_ok(), "{name}: {native:?}");
+            continue;
+        }
+
+        let error = public.expect_err(name);
         assert!(
             matches!(error, SourceCompileError::Diagnostics(_)),
-            "{}",
-            case["name"]
+            "{name}"
         );
-        assert_eq!(
-            error.public_message(),
-            case["error"]["message"],
-            "{}",
-            case["name"]
-        );
-        let native_text = case["diagnostics"]
-            .as_array()
-            .unwrap()
+        assert_eq!(error.public_message(), case["error"]["message"], "{name}");
+        let native_text = diagnostics
             .iter()
             .map(|row| row["errmsg"].as_str().unwrap())
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(
-            compile_d2_target_json_impl(source, &options).unwrap_err(),
-            native_text,
-            "{}",
-            case["name"]
-        );
+        assert_eq!(native.expect_err(name), native_text, "{name}");
     }
 }
 

@@ -771,6 +771,13 @@ impl<'a> Board<'a> {
     }
     fn edge_checks(&self, errors: &mut Vec<ast::Error>, near: bool) {
         for edge in &self.edges {
+            // validateEdges lets a non-sequence loop stay on its owner's boundary.
+            if !near
+                && edge.source == edge.target
+                && self.objects[edge.source].shape != b"sequence_diagram"
+            {
+                continue;
+            }
             let mut violation = None;
             for kind in if near {
                 &["constant near"][..]

@@ -4,20 +4,20 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"os"
+
 	"github.com/yuin/goldmark/v2/ast"
 	"github.com/yuin/goldmark/v2/parser"
 	"github.com/yuin/goldmark/v2/text"
-	"os"
 )
 
 type operation struct {
 	Kind    string
 	N       int
 	Padding int
-	Segment text.Segment
+	Segment text.Index
 	Opener  byte
 	Closer  byte
-	Options text.FindClosureOptions
 }
 type request struct {
 	Source     string
@@ -27,19 +27,26 @@ type request struct {
 	Operations []operation
 }
 
-func inlineNode(n ast.Node) any {
-	if t, ok := n.(*ast.Text); ok {
-		return map[string]any{"kind": "Text", "segment": t.Segment, "raw": t.IsRaw()}
+func valueSnapshot(v text.Value, source []byte) any {
+	return map[string]any{
+		"indices": v.Indices(),
+		"bytes":   hex.EncodeToString(v.Bytes(source)),
+		"decoded": hex.EncodeToString([]byte(v.Value(source))),
+		"owned":   v.IsOwned(),
 	}
-	if _, ok := n.(*ast.CodeSpan); ok {
-		children := make([]any, 0)
-		for c := n.FirstChild(); c != nil; c = c.NextSibling() {
-			children = append(children, inlineNode(c))
-		}
-		return map[string]any{"kind": "CodeSpan", "children": children}
-	}
-	panic("unexpected inline node")
 }
+
+func inlineNode(n ast.Node, source []byte) any {
+	switch node := n.(type) {
+	case *ast.Text:
+		return map[string]any{"kind": "Text", "value": valueSnapshot(node.Value, source)}
+	case *ast.CodeSpan:
+		return map[string]any{"kind": "CodeSpan", "value": valueSnapshot(node.Value, source)}
+	default:
+		panic("unexpected inline node")
+	}
+}
+
 func evaluate(q request) (result any) {
 	defer func() {
 		if recover() != nil {
@@ -50,11 +57,10 @@ func evaluate(q request) (result any) {
 	if err != nil {
 		panic(err)
 	}
-	var r text.Reader = text.NewReader(source)
+	decoder := text.NewDecoder()
+	var r text.Reader = text.NewReader(source, decoder)
 	if q.Block {
-		segments := text.NewSegments()
-		segments.AppendAll(q.Segments)
-		r = text.NewBlockReader(source, segments)
+		r = text.NewBlockReader(source, q.Segments, decoder)
 	}
 	rows := make([]any, 0)
 	savedLine, savedPos := r.Position()
@@ -67,23 +73,19 @@ func evaluate(q request) (result any) {
 			}
 		}
 		line, pos := r.Position()
-		rows = append(rows, map[string]any{"source": hex.EncodeToString(r.Source()), "value": value, "line": line, "position": pos, "peek": r.Peek(), "text": lineValue, "offset": r.LineOffset(), "preceding": r.PrecendingCharacter()})
+		rows = append(rows, map[string]any{"source": hex.EncodeToString(r.Source()), "value": value, "line": line, "position": pos, "peek": r.Peek(), "text": lineValue, "offset": r.LineOffset(), "preceding": r.PrecedingCharacter()})
 	}
 	snapshot(nil)
 	for _, op := range q.Operations {
 		var value any
 		switch op.Kind {
 		case "code-span":
-			value = inlineNode(parser.NewCodeSpanParser().Parse(ast.NewParagraph(), r, parser.NewContext()))
+			value = inlineNode(parser.NewCodeSpanParser().Parse(ast.NewParagraph(), r, parser.NewContext()), source)
 		case "closure":
-			segments, ok := r.FindClosure(op.Opener, op.Closer, op.Options)
-			var values any
-			if segments != nil {
-				values = segments.Sliced(0, segments.Len())
-			}
-			value = map[string]any{"segments": values, "ok": ok}
+			closure, ok := parser.OracleFindClosure(r, op.Opener, op.Closer)
+			value = map[string]any{"value": valueSnapshot(closure, source), "ok": ok}
 		case "value":
-			value = hex.EncodeToString(r.Value(op.Segment))
+			value = valueSnapshot(r.ValueBetween(op.Segment.Start, op.Segment.Stop), source)
 		case "advance":
 			r.Advance(op.N)
 		case "padding":

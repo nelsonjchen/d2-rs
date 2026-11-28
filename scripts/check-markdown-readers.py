@@ -9,13 +9,10 @@ performs the native comparison (docs/FIXTURES.md).
 """
 import json
 import subprocess
-from references import ROOT
 from fixture_recipe import write_request_fixture
-from goldmark_oracle import build, prepare_module
+from markdown_closure_cases import build_reader_oracle, closure_requests, code_span_requests
 
-harness = ROOT / 'tools/markdown-reader-oracle/main.go'
-module, _ = prepare_module('markdown-reader-oracle', harness)
-binary = build(module)
+binary = build_reader_oracle()
 requests = []
 sequences = [
     [{'Kind':'advance','N':1}]*12,
@@ -37,7 +34,6 @@ for source_bytes in sources:
 for byte in range(256):
     for peek in [False,True]:
         requests.append({'Source':bytes([97,byte,120,10]).hex(),'PeekLine':peek,'Operations':[{'Kind':'rune'}]*5})
-from markdown_closure_cases import closure_requests, code_span_requests
 requests += closure_requests() + code_span_requests()
 results = json.loads(subprocess.run([str(binary)], input=json.dumps(requests).encode(), stdout=subprocess.PIPE, check=True).stdout)
 assert len(results) == len(requests)

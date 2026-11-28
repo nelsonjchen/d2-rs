@@ -30,7 +30,9 @@ use thiserror::Error;
 pub mod ascii_target;
 mod document_links;
 mod gif_encode;
+mod gif_playback;
 pub use gif_encode::ImageGifEncoder;
+pub use gif_playback::render_target_gif;
 mod gif_quantize;
 pub use gif_quantize::palette as gif_median_cut_palette;
 mod go_png;
@@ -1604,30 +1606,38 @@ fn gif_sampled_frame_delays(frame_count: usize, interval_ms: u64) -> Result<Vec<
         frame_count
     };
     let total_centiseconds = usize::from(gif_delay_centiseconds(interval_ms)?);
-    let base = total_centiseconds / schedule_frames;
-    let extra = total_centiseconds % schedule_frames;
+    let mut delays = Vec::with_capacity(frame_count);
+    while delays.len() < frame_count {
+        append_gif_frame_delays(&mut delays, total_centiseconds, schedule_frames)?;
+    }
+    Ok(delays)
+}
+
+/// xgif.AppendFrameDelays distributes a segment's centiseconds over its samples.
+fn append_gif_frame_delays(
+    delays: &mut Vec<u16>,
+    centiseconds: usize,
+    count: usize,
+) -> Result<(), ExportError> {
+    let base = centiseconds / count;
+    let extra = centiseconds % count;
     let base = u16::try_from(base)
         .map_err(|_| ExportError::Gif("GIF animation delay is too large".into()))?;
     let extra_delay = base
         .checked_add(1)
         .ok_or_else(|| ExportError::Gif("GIF animation delay is too large".into()))?;
-    let mut delays = Vec::with_capacity(frame_count);
     let mut error_term = 0usize;
-    for frame_index in 0..frame_count {
-        let within_board = frame_index % schedule_frames;
-        let delay = if extra != 0 && error_term >= schedule_frames - extra {
-            error_term -= schedule_frames - extra;
+    for _ in 0..count {
+        let delay = if extra != 0 && error_term >= count - extra {
+            error_term -= count - extra;
             extra_delay
         } else {
             error_term += extra;
             base
         };
         delays.push(delay);
-        if within_board + 1 == schedule_frames {
-            error_term = 0;
-        }
     }
-    Ok(delays)
+    Ok(())
 }
 
 /// D2's 30-fps sample count for one board shown for `interval_ms`.

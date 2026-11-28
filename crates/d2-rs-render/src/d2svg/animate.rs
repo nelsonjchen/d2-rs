@@ -31,28 +31,11 @@ pub(crate) fn timeline(
         descendants: bool,
     ) {
         if !board.is_folder_only || !descendants {
-            let samples = board.tween_samples();
-            let count = board.tween_frames.as_deref().unwrap_or_default().len();
-            let duration = board.tween_duration_ms;
-            let slot = interval_ms.max(duration);
-            let ends = board.tween_frame_ends_ms.as_deref().unwrap_or_default();
-            let mut start = 0;
-            for (i, sample) in samples.enumerate() {
-                let mut end = if ends.is_empty() {
-                    (i as i64 + 1) * duration / count as i64
-                } else {
-                    ends[i]
-                };
-                if i + 1 == count && end == slot {
-                    // Reserve half the last sample's time for the authored endpoint.
-                    end = start + (end - start) / 2;
-                }
-                if end > start {
-                    frames.push((sample, end - start));
-                }
-                start = end;
-            }
-            frames.push((board, slot - start));
+            frames.extend(
+                board
+                    .playback_frames(interval_ms)
+                    .map(|frame| (frame.diagram, frame.duration_ms)),
+            );
         }
         if descendants {
             for child in board.children() {

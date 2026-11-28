@@ -10,8 +10,10 @@ use serde::Deserialize;
 pub(crate) mod d2svg;
 mod decode;
 pub(super) mod from_graph;
+#[doc(hidden)]
+pub mod playback;
 use decode::{GoSlice, UrlUser};
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(transparent)]
 struct GoFloat(f64);
 impl Serialize for GoFloat {
@@ -34,7 +36,7 @@ fn go_float_is_zero(v: &GoFloat) -> bool {
 fn empty_string(v: &Option<String>) -> bool {
     v.as_deref().is_none_or(str::is_empty)
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 struct HashUrl {
     #[serde(rename = "Scheme")]
@@ -61,21 +63,21 @@ struct HashUrl {
     raw_fragment: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 struct HashIntPoint {
     x: i64,
     y: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 struct HashPoint {
     x: GoFloat,
     y: GoFloat,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct TargetShape {
     id: String,
@@ -170,7 +172,7 @@ pub(crate) struct TargetShape {
     neutral_accent_color: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct TargetConnection {
     id: String,
@@ -239,7 +241,7 @@ pub(crate) struct TargetConnection {
     z_index: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 struct TargetText {
     label: String,
@@ -260,7 +262,7 @@ struct TargetText {
     label_fill: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct TargetMarkdownStrike {
     from: String,
@@ -269,14 +271,14 @@ struct TargetMarkdownStrike {
     plain_ranges: GoSlice<[GoFloat; 2]>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 struct TargetSketchFillTransition {
     from: String,
     to: String,
     progress: GoFloat,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct TargetSqlColumn {
     name: TargetText,
@@ -285,7 +287,7 @@ pub(crate) struct TargetSqlColumn {
     constraint: Option<GoSlice<String>>,
     reference: String,
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 struct TargetClassField {
     name: String,
@@ -294,7 +296,7 @@ struct TargetClassField {
     visibility: String,
     underline: bool,
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 struct TargetClassMethod {
     name: String,
@@ -386,6 +388,8 @@ pub struct TargetDiagram {
     tween_frame_ends_ms: Option<GoSlice<i64>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     grid_motion: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    layout_continuity: bool,
 }
 fn is_zero_int(value: &i64) -> bool {
     *value == 0
@@ -396,7 +400,7 @@ fn empty_slice<T>(v: &Option<GoSlice<T>>) -> bool {
 fn empty_boards(v: &Option<GoSlice<Option<TargetDiagram>>>) -> bool {
     v.as_ref().is_none_or(GoSlice::is_empty)
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 struct TargetLegend {
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -503,7 +507,8 @@ impl TargetDiagram {
             .flatten()
             .flatten()
     }
-    fn tween_samples(&self) -> impl Iterator<Item = &TargetDiagram> {
+    #[doc(hidden)]
+    pub fn tween_samples(&self) -> impl Iterator<Item = &TargetDiagram> {
         self.tween_frames.iter().flatten().flatten()
     }
     /// Original GetBoard accepts explicit wrappers and unqualified child names.

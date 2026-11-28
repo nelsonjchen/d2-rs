@@ -4,12 +4,10 @@
 // points. The Rust/WASM module remains the algorithm boundary; this file only
 // assembles the request/response contract and keeps lifecycle state.
 
-function sourceRenderResponse(output, options) {
-  const target = options?.target;
-  if (output === "" && typeof target === "string" &&
-      (target === "*" || target.endsWith(".*"))) {
-    // With no rendered boards Go returns a nil []byte, serialized as null.
-    // The original worker passes that null to atob, then decodes its bytes.
+function sdkRenderResponse(output) {
+  if (output === "") {
+    // A render with no painted boards returns a nil []byte, serialized as null
+    // by Go. The D2.js render worker passes that null to atob.
     return new TextDecoder().decode(Uint8Array.from(globalThis.atob(null), c => c.charCodeAt(0)));
   }
   return output;
@@ -603,7 +601,7 @@ class D2 {
       if (!request) return;
       this.pendingRequests.delete(data.id);
       if (data.type === "result") request.resolve(request.type === "render"
-        ? sourceRenderResponse(data.data, request.options) : data.data);
+        ? sdkRenderResponse(data.data) : data.data);
       else request.reject(new Error(data.error || "D2 worker request failed"));
     };
     const ready = new Promise((resolve, reject) => {
@@ -647,7 +645,7 @@ class D2 {
       this._assertLive();
       const id = this.nextRequestId++;
       const operation = new Promise((resolve, reject) => {
-        this.pendingRequests.set(id, { resolve, reject, type, options: data?.options });
+        this.pendingRequests.set(id, { resolve, reject, type });
         try {
           this.worker.postMessage({ id, type, data });
         } catch (error) {
@@ -792,7 +790,7 @@ class D2 {
     const output = await runtimeMethod(runtime, "render_d2_target_json")(
       JSON.stringify(request.diagram) ?? "null", JSON.stringify(options),
     );
-    return sourceRenderResponse(output, options);
+    return sdkRenderResponse(output);
   }
 
   compile(input, options = {}) {

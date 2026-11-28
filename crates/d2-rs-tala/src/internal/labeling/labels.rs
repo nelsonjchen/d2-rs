@@ -21,8 +21,8 @@ pub(super) use node::point_on_box;
 #[cfg(test)]
 pub(super) use node::positioned_node_label_obstacles;
 pub(super) use node::{
-    ancestor_rects, partial_overlap_count, positioned_icon_label_rect, positioned_node_label_rect,
-    sibling_and_child_rects,
+    ancestor_rects, icon_size_for_box, partial_overlap_count, positioned_icon_label_rect,
+    positioned_node_label_rect, sibling_and_child_rects,
 };
 
 const EDGE_LABEL_PREFERENCE_ORDER: &[LabelPosition] = &[

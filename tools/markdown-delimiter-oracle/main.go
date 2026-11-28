@@ -4,11 +4,13 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"os"
+
 	"github.com/yuin/goldmark/v2/ast"
 	"github.com/yuin/goldmark/v2/parser"
 	"github.com/yuin/goldmark/v2/text"
 	"github.com/yuin/goldmark/v2/util"
-	"os"
 )
 
 type processor struct{ Allowed string }
@@ -22,7 +24,12 @@ func (p processor) IsDelimiter(b byte) bool {
 	return false
 }
 func (p processor) CanOpenCloser(a, b *parser.Delimiter) bool { return a.Char == b.Char }
-func (p processor) OnMatch(n int) ast.Node                    { return ast.NewEmphasis(n) }
+func (p processor) OnMatch(n int) ast.Node {
+	if n == 1 {
+		return ast.NewEmphasis()
+	}
+	return ast.NewStrong()
+}
 
 type request struct {
 	Line    string
@@ -30,6 +37,15 @@ type request struct {
 	Minimum int
 	Allowed string
 }
+
+// Keep the supplied preceding rune, including values that cannot appear in
+// UTF-8, and let Goldmark's block reader handle the delimiter run itself.
+type scanReader struct {
+	text.Reader
+	before rune
+}
+
+func (r scanReader) PrecedingCharacter() rune { return r.before }
 
 type delimiterSpec struct {
 	CanOpen        bool         `json:"can_open"`
@@ -43,12 +59,17 @@ type delimiterSpec struct {
 func (s delimiterSpec) make() *parser.Delimiter {
 	d := parser.NewDelimiter(s.CanOpen, s.CanClose, s.Length, s.Char, processor{"*_"})
 	d.OriginalLength = s.OriginalLength
-	d.Segment = s.Segment
+	d.Value = text.NewSingleLineValueFromSegment(s.Segment, text.IdentityDecoder)
 	return d
 }
-func spec(d *parser.Delimiter) delimiterSpec {
-	return delimiterSpec{d.CanOpen, d.CanClose, d.Length, d.OriginalLength, d.Char, d.Segment}
+
+func snapshot(d *parser.Delimiter) any {
+	return map[string]any{
+		"can_open": d.CanOpen, "can_close": d.CanClose, "length": d.Length,
+		"original_length": d.OriginalLength, "char": d.Char, "index": d.Value.Index(),
+	}
 }
+
 func consumption() {
 	var requests []struct {
 		Opener delimiterSpec
@@ -61,10 +82,10 @@ func consumption() {
 	results := make([]any, 0, len(requests))
 	for _, q := range requests {
 		opener, closer := q.Opener.make(), q.Closer.make()
-		before := opener.CalcComsumption(closer)
+		before := opener.CalcConsumption(closer)
 		opener.ConsumeCharacters(q.Count)
 		closer.ConsumeCharacters(q.Count)
-		results = append(results, map[string]any{"before": before, "after": opener.CalcComsumption(closer), "opener": spec(opener), "closer": spec(closer)})
+		results = append(results, map[string]any{"before": before, "after": opener.CalcConsumption(closer), "opener": snapshot(opener), "closer": snapshot(closer)})
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(results); err != nil {
 		panic(err)
@@ -111,11 +132,19 @@ func main() {
 		if err != nil {
 			panic(err)
 		}
-		d := parser.ScanDelimiter(line, rune(q.Before), q.Minimum, processor{q.Allowed})
-		if d == nil {
+		block := text.NewBlockReader(line, []text.Segment{text.NewSegment(0, len(line))}, text.IdentityDecoder)
+		reader := scanReader{Reader: block, before: rune(q.Before)}
+		// A bare context exercises delimiter classification without enabling
+		// the full parser's simple-emphasis fast path.
+		switch node := parser.ParseDelimiter(reader, q.Minimum, processor{q.Allowed}, parser.NewContext()).(type) {
+		case nil:
 			results = append(results, nil)
-		} else {
-			results = append(results, map[string]any{"can_open": d.CanOpen, "can_close": d.CanClose, "length": d.Length, "original_length": d.OriginalLength, "char": d.Char, "segment": d.Segment})
+		case *parser.Delimiter:
+			results = append(results, snapshot(node))
+		case interface{ TextLength() int }:
+			results = append(results, map[string]int{"consume_text": node.TextLength()})
+		default:
+			panic(fmt.Sprintf("unexpected delimiter parser result %T", node))
 		}
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(results); err != nil {

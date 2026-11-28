@@ -1,5 +1,16 @@
-"""Deterministic requests for the pinned Goldmark closure-search oracle."""
+"""Build the Goldmark reader oracle and construct its parser requests."""
 from itertools import product
+
+from goldmark_oracle import build, prepare_module
+from references import ROOT
+
+
+def build_reader_oracle():
+    harness = ROOT / 'tools/markdown-reader-oracle'
+    module, goldmark = prepare_module('markdown-reader-oracle', harness / 'main.go', copy_goldmark=True)
+    return build(module, overlay={
+        str(goldmark / 'parser/oracle_closure.go'): str(harness / 'oracle_closure.go.txt'),
+    })
 
 
 def closure_requests(block=False):
@@ -11,8 +22,10 @@ def closure_requests(block=False):
                  b'a\n'+c,b'`x\n'+c+b'`'+c,b'\\`'+c,
                  b'\\a'+c,b'\t'+c,'😀'.encode()+c,b'\xff'+c]
         for data in sources:
-            for code,nesting,newline,advance,peek in product([False,True],repeat=5):
-                operation={'Kind':'closure','Opener':opener,'Closer':closer,'Options':{'CodeSpan':code,'Nesting':nesting,'Newline':newline,'Advance':advance}}
+            # The v2 link parser takes only a reader and the two delimiters.
+            # Each source and peek mode now needs one probe of that parser.
+            for peek in [False,True]:
+                operation={'Kind':'closure','Opener':opener,'Closer':closer}
                 base={'Source':data.hex(),'PeekLine':peek,'Operations':[operation,{'Kind':'save'},operation]}
                 if not block:
                     requests.append(base)
@@ -25,7 +38,7 @@ def closure_requests(block=False):
                     requests.append({**base,'Block':True,'Segments':segments})
     # Every byte after a backslash qualifies the pinned ASCII punctuation test.
     for byte in range(256):
-        base={'Source':bytes([92,byte,93]).hex(),'PeekLine':True,'Operations':[{'Kind':'closure','Opener':91,'Closer':93,'Options':{'CodeSpan':False,'Nesting':True,'Newline':True,'Advance':True}}]}
+        base={'Source':bytes([92,byte,93]).hex(),'PeekLine':True,'Operations':[{'Kind':'closure','Opener':91,'Closer':93}]}
         if block:base.update(Block=True,Segments=[{'Start':0,'Stop':3,'Padding':0,'ForceNewline':False}])
         requests.append(base)
     return requests

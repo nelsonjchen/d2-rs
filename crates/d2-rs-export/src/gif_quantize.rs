@@ -343,7 +343,17 @@ pub(crate) fn frame_at(
     [offset_x, offset_y]: [u16; 2],
     delay: u16,
 ) -> gif::Frame<'static> {
-    let mut palette = palette(pixels);
+    quantize(pixels, source_width).normalize([width, height], [offset_x, offset_y], delay)
+}
+
+pub(crate) struct QuantizedFrame {
+    width: u16,
+    indices: Vec<u8>,
+    palette: Vec<[u8; 4]>,
+}
+
+pub(crate) fn quantize(pixels: &[u8], source_width: u16) -> QuantizedFrame {
+    let palette = palette(pixels);
     let channels = palette
         .iter()
         .map(|color| color.map(|value| i32::from(value) * 0x101))
@@ -397,43 +407,69 @@ pub(crate) fn frame_at(
         std::mem::swap(&mut current, &mut next);
         next.fill([0; 4]);
     }
-    // finishQuantizedRaster pads the palette before paletteWithBackground.
-    let transparent = palette.iter().position(|color| color[3] == 0);
-    palette.resize(palette.len().max(2).next_power_of_two(), [0, 0, 0, 255]);
-    let background = if palette.len() == 256 {
-        let mut brightest = (0, 0);
-        for (index, color) in palette.iter().enumerate() {
-            let sum = color[..3].iter().map(|&value| u32::from(value)).sum();
-            if sum > brightest.0 {
-                brightest = (sum, index);
-            }
-        }
-        palette[brightest.1] = [255; 4];
-        brightest.1
-    } else {
-        let index = palette.len();
-        palette.push([255; 4]);
-        index
-    };
-    let mut canvas = vec![background as u8; usize::from(width) * usize::from(height)];
-    let (offset_x, offset_y) = (usize::from(offset_x), usize::from(offset_y));
-    for (y, row) in indices.chunks_exact(usize::from(source_width)).enumerate() {
-        let start = (y + offset_y) * usize::from(width) + offset_x;
-        canvas[start..start + row.len()].copy_from_slice(row);
+    QuantizedFrame {
+        width: source_width,
+        indices,
+        palette,
     }
-    gif::Frame {
-        width,
-        height,
-        delay,
-        transparent: transparent.map(|index| index as u8),
-        palette: Some(
-            palette
-                .into_iter()
-                .flat_map(|color| [color[0], color[1], color[2]])
-                .collect(),
-        ),
-        buffer: Cow::Owned(canvas),
-        ..gif::Frame::default()
+}
+
+impl QuantizedFrame {
+    pub(crate) fn normalize(
+        self,
+        [width, height]: [u16; 2],
+        [offset_x, offset_y]: [u16; 2],
+        delay: u16,
+    ) -> gif::Frame<'static> {
+        let Self {
+            width: source_width,
+            indices,
+            mut palette,
+        } = self;
+        // finishQuantizedRaster pads the palette before paletteWithBackground.
+        let transparent = palette.iter().position(|color| color[3] == 0);
+        palette.resize(palette.len().max(2).next_power_of_two(), [0, 0, 0, 255]);
+        let background = if palette.len() == 256 {
+            let mut brightest = (0, 0);
+            for (index, color) in palette.iter().enumerate() {
+                let sum = color[..3].iter().map(|&value| u32::from(value)).sum();
+                if sum > brightest.0 {
+                    brightest = (sum, index);
+                }
+            }
+            palette[brightest.1] = [255; 4];
+            brightest.1
+        } else {
+            let index = palette.len();
+            palette.push([255; 4]);
+            index
+        };
+        let size = usize::from(width) * usize::from(height);
+        let canvas = if width == source_width && indices.len() == size {
+            indices
+        } else {
+            let mut canvas = vec![background as u8; size];
+            let (offset_x, offset_y) = (usize::from(offset_x), usize::from(offset_y));
+            for (y, row) in indices.chunks_exact(usize::from(source_width)).enumerate() {
+                let start = (y + offset_y) * usize::from(width) + offset_x;
+                canvas[start..start + row.len()].copy_from_slice(row);
+            }
+            canvas
+        };
+        gif::Frame {
+            width,
+            height,
+            delay,
+            transparent: transparent.map(|index| index as u8),
+            palette: Some(
+                palette
+                    .into_iter()
+                    .flat_map(|color| [color[0], color[1], color[2]])
+                    .collect(),
+            ),
+            buffer: Cow::Owned(canvas),
+            ..gif::Frame::default()
+        }
     }
 }
 

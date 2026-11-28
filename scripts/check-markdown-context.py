@@ -15,14 +15,26 @@ from goldmark_oracle import build, prepare_module
 
 harness = ROOT / 'tools/markdown-context-oracle/main.go'
 module, trace_dep = prepare_module('markdown-context-oracle', harness, copy_goldmark=True)
-original=trace_dep/'ast/inline.go'
+original=trace_dep/'parser/delimiter.go'
 original_hash=digest(original)
 instrumented=original.read_text()
-marker='func NewTextSegment(v textm.Segment) *Text {'
-assert instrumented.count(marker)==1
-instrumented=instrumented.replace(marker,'func oracleOriginalNewTextSegment(v textm.Segment) *Text {')
-instrumented+='\nvar OracleNewTextHook func(Node)\nfunc NewTextSegment(v textm.Segment) *Text {n:=oracleOriginalNewTextSegment(v);if OracleNewTextHook!=nil {OracleNewTextHook(n)};return n}\n'
-patched=module/'inline.go.txt';patched.write_text(instrumented)
+# Goldmark v2 puts the delimiter's embedded Text in the same child slot.
+# Observe that identity when the production conversion actually occurs.
+marker = 'func (d *Delimiter) toText() {'
+assert instrumented.count(marker) == 1
+instrumented = instrumented.replace(marker, 'func (d *Delimiter) oracleOriginalToText() {')
+instrumented += """
+var OracleDelimiterTextHook func(*ast.Text)
+
+func (d *Delimiter) toText() {
+    d.oracleOriginalToText()
+    if OracleDelimiterTextHook != nil {
+        OracleDelimiterTextHook(&d.Text)
+    }
+}
+"""
+patched = module / 'delimiter.go.txt'
+patched.write_text(instrumented)
 binary = build(module, overlay={str(original): str(patched)})
 from itertools import product,permutations
 requests=[]

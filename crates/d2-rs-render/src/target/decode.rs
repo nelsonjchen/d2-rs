@@ -145,6 +145,11 @@ impl<'a, T> IntoIterator for &'a GoSlice<T> {
         self.iter()
     }
 }
+impl<T: PartialEq> PartialEq for GoSlice<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.nil == other.nil && self.deref() == other.deref()
+    }
+}
 impl<T> GoSlice<T> {
     pub(super) fn is_empty(&self) -> bool {
         self.len == 0
@@ -399,7 +404,7 @@ macro_rules! go_struct {
 }
 // net/url.Userinfo has no exported fields, including after a nonempty JSON
 // object is supplied. The nonnil pointer itself still contributes {} to hashes.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub(super) struct UrlUser {}
 impl Merge for UrlUser {
     fn merge<'de, D: Deserializer<'de>>(&mut self, d: D) -> Result<(), D::Error> {
@@ -657,6 +662,7 @@ go_struct!(TargetDiagram{
     "tweendurationms" => tween_duration_ms: normal,
     "tweenframeendsms" => tween_frame_ends_ms: normal,
     "gridmotion" => grid_motion: normal,
+    "layoutcontinuity" => layout_continuity: normal,
 });
 
 go_struct!(TargetLegend{

@@ -166,6 +166,47 @@ fn selected_fixed_origin<T, K: Copy + Eq>(
 }
 
 impl ArenaGraph {
+    pub(super) fn outside_icon_reserve(
+        &self,
+        id: NodeId,
+        node: &ArenaNode,
+        position: LabelPosition,
+    ) -> f64 {
+        let solitary = node.icon_position_fixed
+            && arena::only_child(&self.containers, self.bounds_owning_container(id));
+        node.icon_spacing_size(position, solitary)
+    }
+
+    pub(super) fn positioned_outside_icon_bounds(
+        node: &ArenaNode,
+        body: Rect,
+        reserve: impl FnOnce(LabelPosition) -> f64,
+    ) -> Option<(Point, Point)> {
+        let position = node.icon_position?;
+        if node.shape == ShapeKind::Image || Self::outside_side_alignment(position).is_none() {
+            return None;
+        }
+        let extent = reserve(position);
+        let point = labels::point_on_box(
+            position,
+            body,
+            Size {
+                width: extent,
+                height: extent,
+            },
+        );
+        Some((
+            Point {
+                x: (point.x - 10.0).floor(),
+                y: (point.y - 10.0).floor(),
+            },
+            Point {
+                x: (point.x + extent + 10.0).ceil(),
+                y: (point.y + extent + 10.0).ceil(),
+            },
+        ))
+    }
+
     /// Source Graph.boundingBox folds Graph.Edges into the fixed node box.
     /// Edges with no points contribute no bounds, even if they carry labels.
     pub(super) fn include_graph_edge_bounds(&self, low: Point, high: Point) -> (Point, Point) {
@@ -233,7 +274,7 @@ impl ArenaGraph {
             .iter()
             .map(|node| Some((node, node.position?)))
             .collect::<Option<Vec<_>>>()?;
-        Some(Self::positioned_node_bounds(&boxes, true))
+        Some(Self::positioned_node_bounds(&boxes, true, |_, _, _| 64.0))
     }
 
     /// NodeBoundingBox(node, nil): body corner rounding, then modifier and
@@ -277,6 +318,7 @@ impl ArenaGraph {
     fn positioned_node_bounds(
         boxes: &[(&ArenaNode, Point)],
         round_dimensions: bool,
+        icon_reserve: impl Fn(usize, &ArenaNode, LabelPosition) -> f64,
     ) -> (Point, Point) {
         const LABEL_PADDING: f64 = 5.0;
         if boxes.is_empty() {
@@ -294,7 +336,8 @@ impl ArenaGraph {
         boxes
             .iter()
             .copied()
-            .map(|(node, position)| {
+            .enumerate()
+            .map(|(index, (node, position))| {
                 let size = node.rect.size;
                 let (mut top_left, mut bottom_right) =
                     Self::positioned_node_body_bounds(node, position, round_dimensions);
@@ -340,38 +383,18 @@ impl ArenaGraph {
                         .ceil();
                     }
                 }
-                if let Some((side, alignment)) = (node.shape != ShapeKind::Image)
-                    .then_some(node.icon_position)
-                    .flatten()
-                    .and_then(Self::outside_side_alignment)
-                {
-                    let icon = ExternalLabel {
-                        size: Size {
-                            width: 64.0,
-                            height: 64.0,
-                        },
-                        side,
-                        alignment,
-                        automatic: false,
-                        reserve_space: true,
-                    };
-                    let icon_top_left = labels::point_on_box(
-                        external_label_position(icon),
-                        Rect {
-                            origin: position,
-                            size,
-                        },
-                        icon.size,
-                    );
-                    let outside_padding = 2.0 * LABEL_PADDING;
-                    top_left.x = top_left.x.min((icon_top_left.x - outside_padding).floor());
-                    top_left.y = top_left.y.min((icon_top_left.y - outside_padding).floor());
-                    bottom_right.x = bottom_right
-                        .x
-                        .max((icon_top_left.x + icon.size.width + outside_padding).ceil());
-                    bottom_right.y = bottom_right
-                        .y
-                        .max((icon_top_left.y + icon.size.height + outside_padding).ceil());
+                if let Some((icon_low, icon_high)) = Self::positioned_outside_icon_bounds(
+                    node,
+                    Rect {
+                        origin: position,
+                        size,
+                    },
+                    |position| icon_reserve(index, node, position),
+                ) {
+                    top_left.x = top_left.x.min(icon_low.x);
+                    top_left.y = top_left.y.min(icon_low.y);
+                    bottom_right.x = bottom_right.x.max(icon_high.x);
+                    bottom_right.y = bottom_right.y.max(icon_high.y);
                 }
                 (top_left, bottom_right)
             })
@@ -522,38 +545,19 @@ impl ArenaGraph {
                             (label_top_left.y + label.size.height + outside_padding).ceil();
                     }
                 }
-                if let Some((side, alignment)) = (self.nodes[node.0 as usize].shape
-                    != ShapeKind::Image)
-                    .then_some(self.nodes[node.0 as usize].icon_position)
-                    .flatten()
-                    .and_then(Self::outside_side_alignment)
-                {
-                    let icon = ExternalLabel {
-                        size: Size {
-                            width: 64.0,
-                            height: 64.0,
-                        },
-                        side,
-                        alignment,
-                        automatic: false,
-                        reserve_space: true,
-                    };
-                    let icon_top_left = icon.top_left(
-                        Rect {
-                            origin: position,
-                            size,
-                        },
-                        LABEL_PADDING,
-                    );
-                    let outside_padding = 2.0 * LABEL_PADDING;
-                    top_left.x = top_left.x.min((icon_top_left.x - outside_padding).floor());
-                    top_left.y = top_left.y.min((icon_top_left.y - outside_padding).floor());
-                    bottom_right.x = bottom_right
-                        .x
-                        .max((icon_top_left.x + icon.size.width + outside_padding).ceil());
-                    bottom_right.y = bottom_right
-                        .y
-                        .max((icon_top_left.y + icon.size.height + outside_padding).ceil());
+                let metadata = &self.nodes[node.0 as usize];
+                if let Some((icon_low, icon_high)) = Self::positioned_outside_icon_bounds(
+                    metadata,
+                    Rect {
+                        origin: position,
+                        size,
+                    },
+                    |position| self.outside_icon_reserve(node, metadata, position),
+                ) {
+                    top_left.x = top_left.x.min(icon_low.x);
+                    top_left.y = top_left.y.min(icon_low.y);
+                    bottom_right.x = bottom_right.x.max(icon_high.x);
+                    bottom_right.y = bottom_right.y.max(icon_high.y);
                 }
                 (top_left, bottom_right)
             })
@@ -584,7 +588,11 @@ impl ArenaGraph {
             .iter()
             .map(|id| Some((&self.nodes[id.0 as usize], self.position(*id)?)))
             .collect::<Option<Vec<_>>>()?;
-        Some(Self::positioned_node_bounds(&boxes, true))
+        Some(Self::positioned_node_bounds(
+            &boxes,
+            true,
+            |index, node, position| self.outside_icon_reserve(nodes[index], node, position),
+        ))
     }
 
     /// Source `Graph.Area` for a retained placement component. The sorting
@@ -662,7 +670,11 @@ impl ArenaGraph {
             .collect::<Option<Vec<_>>>();
         let (mut low, high) = positioned
             .as_ref()
-            .map(|boxes| Self::positioned_node_bounds(boxes, round_dimensions))
+            .map(|boxes| {
+                Self::positioned_node_bounds(boxes, round_dimensions, |index, node, position| {
+                    self.outside_icon_reserve(nodes[index], node, position)
+                })
+            })
             .map_or((None, None), |(low, high)| (Some(low), Some(high)));
         if !select_origin {
             return (low, high);
@@ -753,7 +765,11 @@ impl ArenaGraph {
             .collect::<Option<Vec<_>>>();
         let (mut low, high) = boxes
             .as_ref()
-            .map(|boxes| Self::positioned_node_bounds(boxes, true))
+            .map(|boxes| {
+                Self::positioned_node_bounds(boxes, true, |index, node, position| {
+                    self.outside_icon_reserve(nodes[index].0, node, position)
+                })
+            })
             .map_or((None, None), |(low, high)| (Some(low), Some(high)));
         let origin = selected_fixed_origin(
             nodes,

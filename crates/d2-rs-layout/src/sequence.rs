@@ -939,7 +939,6 @@ fn layout_inner(
 
     let message_y = max_actor_height + message_step();
     let mut routes = BTreeMap::new();
-    let mut message_rows = BTreeMap::new();
     let mut message_offset = message_y;
     let mut message_edges = graph
         .edges()
@@ -951,6 +950,7 @@ fn layout_inner(
     d2_rs_core::go_sort::sort_by(&mut message_edges, |left, right| {
         edge_line(graph, left.0) < edge_line(graph, right.0)
     });
+    let mut message_steps = Vec::with_capacity(message_edges.len());
     // d2sequence.addLifelineEdges derives the common endpoint from the last
     // message in this source-order list, not from every group or route bound.
     // Keep the identity before consuming the list below so the sequence root
@@ -999,23 +999,28 @@ fn layout_inner(
         let label_size = graph.edge_label(edge_id).map(|label| label.size);
         let label_width = label_size.map_or(0.0, |size| size.width);
         let label_height = label_size.map_or(0.0, |size| size.height);
-        let sibling_scope = source_actor == target_actor;
-        let self_message = edge.source == edge.target;
+        let line = edge_line(graph, edge_id);
+        let same_actor = source_actor == target_actor;
+        let message_height = if same_actor {
+            label_height.max(MIN_MESSAGE_DISTANCE) * 1.5
+        } else {
+            label_height
+        };
         let note_offset = notes
             .iter()
-            .filter(|note| note_line(graph, **note) < edge_line(graph, edge_id))
+            .filter(|note| note_line(graph, **note) < line)
             .map(|note| graph.node(*note).map_or(0.0, |node| node.size.height) + message_step())
             .sum::<f64>();
         let start_y = message_offset
             + note_offset
-            + if self_message || sibling_scope {
+            + if same_actor {
                 0.0
             } else {
                 (label_height / 2.0).floor()
             };
-        let route = if self_message || sibling_scope {
+        let route = if same_actor {
             let mid_x = source.x + SELF_MESSAGE_HORIZONTAL_TRAVEL.max(label_width / 2.0 + 10.0);
-            let end_y = start_y + label_height.max(MIN_MESSAGE_DISTANCE) * 1.5;
+            let end_y = start_y + message_height;
             vec![
                 Point {
                     x: source.x,
@@ -1043,10 +1048,10 @@ fn layout_inner(
                 },
             ]
         };
-        message_rows.insert(edge_id, start_y);
+        message_steps.push((line, message_step() + message_height));
         routes.insert(edge_id, route);
         let tail_y = routes[&edge_id].last().map_or(start_y, |point| point.y);
-        let ordinary_label_half = if self_message || sibling_scope {
+        let ordinary_label_half = if same_actor {
             0.0
         } else {
             (label_height / 2.0).floor()
@@ -1065,18 +1070,9 @@ fn layout_inner(
         };
         let note_index = note_line(graph, note_id);
         let mut y = message_y;
-        for edge_id in message_rows.keys() {
-            if edge_line(graph, *edge_id) < note_index {
-                let edge = &graph.edges[edge_id.0 as usize];
-                let label_height = graph
-                    .edge_label(*edge_id)
-                    .map_or(0.0, |label| label.size.height);
-                y += message_step()
-                    + if edge.source == edge.target {
-                        label_height.max(MIN_MESSAGE_DISTANCE) * 1.5
-                    } else {
-                        label_height
-                    };
+        for &(line, step) in &message_steps {
+            if line < note_index {
+                y += step;
             }
         }
         for prior in notes
@@ -2272,8 +2268,8 @@ fn is_sequence_note(graph: &Graph, id: NodeId, root: Option<NodeId>) -> bool {
             .is_some_and(|node| node.external_id.contains('.'))
 }
 
-/// Mirrors the source group predicate: a group has descendants carrying
-/// messages, but the group node itself is not an endpoint.
+/// Mirrors the source group predicate for scopes referenced by messages or
+/// objects, including a nested group that contains only a note.
 fn is_sequence_group(graph: &Graph, id: NodeId, root: Option<NodeId>) -> bool {
     if Some(id) == root || !is_descendant_or_self(graph, id, root) {
         return false;
@@ -2346,7 +2342,7 @@ fn is_sequence_group(graph: &Graph, id: NodeId, root: Option<NodeId>) -> bool {
                 && node.external_id.rsplit('.').next().is_some_and(|terminal| {
                     root_actor_with_terminal(graph, root, terminal, Some(id)).is_some()
                 });
-            actor_proxy || contains_reference_edge(child)
+            actor_proxy || contains_reference_edge(child) || is_sequence_group(graph, child, root)
         })
 }
 
@@ -3484,6 +3480,34 @@ mod tests {
         let result = layout(&graph, &LayoutOptions::default()).unwrap();
         assert!(result.boxes[&note].origin.y > result.boxes[&actor].bottom());
         assert!(result.boxes[&note].origin.y >= result.routes[&edge][0].y);
+    }
+
+    #[test]
+    fn note_after_sibling_message_reserves_the_full_elbow_height() {
+        // v0.10.0 TestGroupStartsWithNoteOverlap uses a message between
+        // two spans on the same actor, followed by a note on a span.
+        let mut graph = Graph {
+            root_sequence_diagram: true,
+            ..Graph::default()
+        };
+        let size = Size {
+            width: 100.0,
+            height: 40.0,
+        };
+        let actor = graph.add_node(Node::new("actor", size));
+        let source = graph.add_node(Node::new("actor.source", size));
+        let target = graph.add_node(Node::new("actor.target", size));
+        let note = graph.add_node(Node::new("actor.source.note", size));
+        graph.node_mut(source).unwrap().parent = Some(actor);
+        graph.node_mut(target).unwrap().parent = Some(actor);
+        graph.node_mut(note).unwrap().parent = Some(source);
+        let edge = graph.add_edge(Edge { source, target });
+        graph.sequence_edge_lines.insert(edge, 1);
+        graph.sequence_node_lines.insert(note, 2);
+
+        let result = layout(&graph, &LayoutOptions::default()).unwrap();
+        let end = result.routes[&edge].last().unwrap();
+        assert_eq!(result.boxes[&note].origin.y, end.y + super::message_step());
     }
 
     #[test]

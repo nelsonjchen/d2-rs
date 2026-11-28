@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Edge guards in d2compiler.validateNear/validateEdges from Go D2 v0.9.0.
+//! Edge guards in d2compiler.validateNear/validateEdges from Go D2 v0.10.0.
 use super::{Compiler, edge_creation::error};
 use d2_rs_core::{
     EdgeId, Graph, NodeId, ast,
@@ -50,12 +50,18 @@ pub(super) fn validate_edge_boundaries(
     let mut errors = Vec::new();
     // validateNear's edge loop precedes validateEdges and may report a
     // distinct error for the same range (e.g. a constant-near grid).
-    for kinds in [
-        &["constant near"][..],
-        &["grid diagram", "grid cell", "sequence diagram"][..],
+    for (near, kinds) in [
+        (true, &["constant near"][..]),
+        (
+            false,
+            &["grid diagram", "grid cell", "sequence diagram"][..],
+        ),
     ] {
         for &(origin, id) in edges {
             let edge = &graph.edges[id.0 as usize];
+            if !near && edge.source == edge.target && !graph.is_sequence_diagram(edge.source) {
+                continue;
+            }
             let mut violation = None;
             'checks: for &kind in kinds {
                 for (owner, other) in [(edge.source, edge.target), (edge.target, edge.source)] {
@@ -139,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn special_ancestor_edges_reject_both_directions_and_self_loops() {
+    fn special_ancestor_edges_reject_both_directions() {
         for (declaration, owner, descendant, kind) in [
             (
                 "grid-columns: 1\ncell: {child}",
@@ -166,7 +172,7 @@ mod tests {
                 "constant near",
             ),
         ] {
-            for (source, target) in [(owner, descendant), (descendant, owner), (owner, owner)] {
+            for (source, target) in [(owner, descendant), (descendant, owner)] {
                 let errors = diagnostics(&format!("{declaration}\n{source} -> {target}\n"));
                 assert_eq!(errors.len(), 1, "{errors:?}");
                 assert!(
@@ -180,15 +186,46 @@ mod tests {
     }
 
     #[test]
+    fn loop_admission_follows_sequence_and_near_boundaries() {
+        // D2 v0.10.0 d2compiler/compile.go:1734–1740, 1781–1785.
+        for source in [
+            "grid-columns: 1\ncell: {child}\ncell -> cell\n",
+            "grid: {grid-columns: 1; child}\ngrid -> grid\n",
+            "shape: class; grid-rows: 1; a -> b\n",
+        ] {
+            assert!(diagnostics(source).is_empty(), "{source}");
+        }
+        for (source, message) in [
+            (
+                "seq: {shape: sequence_diagram; child}\nseq -> seq\n",
+                "edge from sequence diagram \"seq\" cannot enter itself",
+            ),
+            (
+                "owner: {near: top-left; child}\nowner -> owner\n",
+                "edge from constant near \"owner\" cannot enter itself",
+            ),
+        ] {
+            let errors = diagnostics(source);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(
+                errors[0].message,
+                format!("edge-validation.d2:2:1: {message}")
+            );
+        }
+    }
+
+    #[test]
     fn diagnostics_keep_graph_insertion_order_phase_order_and_deduplication() {
-        let errors =
-            diagnostics("grid-columns: 2\na -> a\nbox: {\n grid-columns: 1\n b -> b\n}\na -> a\n");
+        // D2 v0.10.0 d2compiler/compile.go:1772–1809.
+        let errors = diagnostics(
+            "grid-columns: 2\na: {child}\na -> a.child\nbox: {\n grid-columns: 1\n b: {child}\n b -> b.child\n}\na -> a.child\n",
+        );
         assert_eq!(
             errors
                 .iter()
                 .map(|e| e.range.start.line)
                 .collect::<Vec<_>>(),
-            vec![4, 1, 6]
+            vec![6, 2, 8]
         );
         let errors = diagnostics(
             "owner: {near: top-center; grid-columns: 1; child}\nowner -> owner.child\n",

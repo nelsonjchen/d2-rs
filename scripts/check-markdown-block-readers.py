@@ -9,13 +9,10 @@ performs the native comparison (docs/FIXTURES.md).
 """
 import json
 import subprocess
-from references import ROOT
 from fixture_recipe import write_request_fixture
-from goldmark_oracle import build, prepare_module
+from markdown_closure_cases import build_reader_oracle, closure_requests, code_span_requests
 
-harness = ROOT / 'tools/markdown-reader-oracle/main.go'
-module, _ = prepare_module('markdown-reader-oracle', harness)
-binary = build(module)
+binary = build_reader_oracle()
 requests = []
 sequences = [
     [{'Kind':'advance','N':1}]*8,
@@ -44,7 +41,9 @@ for source_bytes in sources:
         if segments:
             for start in [segments[0]['Start'],segments[-1]['Start']]:
                 for stop in sorted({start,n}):
-                    requests.append({'Source':source_bytes.hex(),'Block':True,'Segments':segments,'PeekLine':True,'Operations':[{'Kind':'value','Segment':segment(start,stop,3,True)}]})
+                    # Keep the segment-shaped request used by the Rust reader.
+                    # ValueBetween takes only the bounds. Padding belongs to the block's segments.
+                    requests.append({'Source':source_bytes.hex(),'Block':True,'Segments':segments,'PeekLine':True,'Operations':[{'Kind':'value','Segment':segment(start,stop)}]})
 results = []
 completed_requests = []
 timeouts = []
@@ -58,7 +57,6 @@ for request in requests:
     assert len(result) == 1
     completed_requests.append(request)
     results.append(result[0])
-from markdown_closure_cases import closure_requests, code_span_requests
 closure_cases = closure_requests(block=True) + code_span_requests(block=True)
 closure_results = json.loads(subprocess.run([str(binary)], input=json.dumps(closure_cases).encode(), stdout=subprocess.PIPE, check=True, timeout=30).stdout)
 assert len(closure_results) == len(closure_cases)

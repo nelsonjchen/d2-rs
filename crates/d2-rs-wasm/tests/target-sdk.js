@@ -24,6 +24,7 @@ export function checkTargetSvgOutcome(svg, row) {
 export async function checkTargetSdk(client, fixture) {
   if (fixture.cases.length !== 117) throw new Error("Incomplete target SDK fixture");
   const compiled = await client.compile("sentinel", {layout:"elk",sketch:true,themeID:200,scale:2,pad:123});
+  let caseFoldedRenders = 0;
   for (const metadata of [false, true]) for (const row of fixture.cases) {
     let diagram = structuredClone(row.diagram);
     if (metadata && diagram !== null) {
@@ -38,6 +39,15 @@ export async function checkTargetSdk(client, fixture) {
     } else {
       if (error !== undefined) throw new Error(`${row.name}: ${error}`);
       checkTargetSvgOutcome(output, row);
+      if (row.sdk_output !== undefined) {
+        const { target, ...options } = row.options;
+        // encoding/json accepts folded field names and reads duplicates in
+        // wire order, including when the effective response contains no frames.
+        for (const folded of [{ ...options, TARGET: target }, { ...options, target: "", TARGET: target }]) {
+          checkTargetSvgOutcome(await client.render(diagram, folded), row);
+          caseFoldedRenders++;
+        }
+      }
     }
   }
   const inherited = await client.compile(fixture.inheritance.input, fixture.inheritance.compile_options);
@@ -52,5 +62,5 @@ export async function checkTargetSdk(client, fixture) {
       checkTargetSvgOutcome(output, row);
     }
   }
-  return fixture.cases.length * 2 + fixture.inheritance.cases.length;
+  return fixture.cases.length * 2 + fixture.inheritance.cases.length + caseFoldedRenders;
 }

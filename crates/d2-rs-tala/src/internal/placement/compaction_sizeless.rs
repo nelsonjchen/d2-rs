@@ -732,6 +732,8 @@ impl ArenaGraph {
             return;
         }
         let mut min_length = (edges_per_side + 1) as f64 * 40.0;
+        let solitary = node.fixed_painted_icon_position().is_some()
+            && arena::only_child(&self.containers, node.container);
         let node = &mut self.nodes[index];
         if node.rect.size.width.min(node.rect.size.height) > min_length {
             return;
@@ -790,7 +792,7 @@ impl ArenaGraph {
             if let Some(label) = node.label_size.as_mut() {
                 label.width = (label.width * best_ratio).ceil();
                 label.height = (label.height * best_ratio).ceil();
-                node.refresh_scaled_label_spacing();
+                node.refresh_scaled_label_spacing(solitary);
             }
         }
     }
@@ -805,6 +807,12 @@ impl ArenaGraph {
             }
             if !fixed_sizes {
                 self.scale_node_based_on_edges(NodeId(index as u32));
+            }
+            let node = &mut self.nodes[index];
+            if node.fixed_painted_icon_position().is_some()
+                && arena::only_child(&self.containers, node.container)
+            {
+                node.refresh_solitary_outside_icon_spacing();
             }
         }
     }

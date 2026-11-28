@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Playback of validated d2target diagrams, shared by SVG and GIF.
+
+use super::{TargetDiagram, TargetShape};
+use serde::ser::SerializeStruct;
+
+/// A board or tween sample on its authored step's clock.
+#[derive(Clone, Copy)]
+pub struct PlaybackFrame<'a> {
+    pub diagram: &'a TargetDiagram,
+    pub duration_ms: i64,
+    pub elapsed_ms: i64,
+    pub tween_sample: bool,
+}
+
+impl TargetDiagram {
+    pub fn layers(&self) -> impl Iterator<Item = &Self> {
+        self.layers.iter().flatten().flatten()
+    }
+
+    pub fn scenarios(&self) -> impl Iterator<Item = &Self> {
+        self.scenarios.iter().flatten().flatten()
+    }
+
+    pub fn steps(&self) -> impl Iterator<Item = &Self> {
+        self.steps.iter().flatten().flatten()
+    }
+
+    pub fn has_tween_samples(&self) -> bool {
+        self.tween_samples().next().is_some()
+    }
+
+    pub fn has_grid_motion(&self) -> bool {
+        self.grid_motion
+    }
+
+    pub fn has_layout_continuity(&self) -> bool {
+        self.layout_continuity
+    }
+
+    /// d2animate.AppendBoardFrames. Validate the tree and interval first.
+    pub fn playback_frames(&self, interval_ms: i64) -> impl Iterator<Item = PlaybackFrame<'_>> {
+        let count = self
+            .tween_frames
+            .as_deref()
+            .map_or(0, |frames| frames.len());
+        let duration = self.tween_duration_ms;
+        let slot = interval_ms.max(duration);
+        let ends = self.tween_frame_ends_ms.as_deref().unwrap_or_default();
+        let mut start = 0;
+        self.tween_samples()
+            .map(|sample| (sample, true))
+            .chain(std::iter::once((self, false)))
+            .enumerate()
+            .filter_map(move |(i, (diagram, tween_sample))| {
+                let mut end = slot;
+                if tween_sample {
+                    end = ends
+                        .get(i)
+                        .copied()
+                        .unwrap_or_else(|| (i as i64 + 1) * duration / count as i64);
+                    if i + 1 == count && end == slot {
+                        // Give the exact authored endpoint half the final sample.
+                        end = start + (end - start) / 2;
+                    }
+                }
+                let elapsed_ms = std::mem::replace(&mut start, end);
+                (!tween_sample || end > elapsed_ms).then_some(PlaybackFrame {
+                    diagram,
+                    duration_ms: end - elapsed_ms,
+                    elapsed_ms,
+                    tween_sample,
+                })
+            })
+    }
+
+    /// d2cli.sameGIFPlacements, including every sample of a style tween.
+    pub fn same_gif_placements(&self, next: &Self) -> bool {
+        let base = self.shapes_slice();
+        let matches = |board: &Self| {
+            let shapes = board.shapes_slice();
+            base.len() == shapes.len()
+                && base.iter().zip(shapes).all(|(a, b)| {
+                    a.id == b.id && a.pos == b.pos && a.width == b.width && a.height == b.height
+                })
+        };
+        matches(next) && next.tween_samples().all(matches)
+    }
+
+    /// d2cli.sameGIFAppearance. GIF ignores the synthetic root's label.
+    pub fn same_gif_appearance(&self, next: &Self) -> bool {
+        self.root.eq_ignoring_label(&next.root)
+            && self.shapes == next.shapes
+            && self.connections == next.connections
+            && self.legend == next.legend
+            && self.font_family == next.font_family
+            && self.mono_font_family == next.mono_font_family
+    }
+
+    /// The authored world-space bounds used by GIF camera groups.
+    pub fn gif_world_bounds(&self) -> Result<[i64; 4], String> {
+        let ((left, top), (right, bottom)) = self.go_bounding_box()?;
+        Ok([left, top, right, bottom])
+    }
+
+    /// Serialize the current scene for the native raster target bridge.
+    /// Children and tween frames are serialized only when they are rendered.
+    pub fn write_gif_scene_json(
+        &self,
+        writer: impl std::io::Write,
+    ) -> Result<(), serde_json::Error> {
+        use serde::Serializer as _;
+        let mut serializer = serde_json::Serializer::new(writer);
+        let mut scene = serializer.serialize_struct("Diagram", 9)?;
+        scene.serialize_field("name", &self.name)?;
+        scene.serialize_field("config", &self.config)?;
+        scene.serialize_field("fontFamily", &self.font_family)?;
+        scene.serialize_field("monoFontFamily", &self.mono_font_family)?;
+        scene.serialize_field("root", &self.root)?;
+        scene.serialize_field("shapes", &self.shapes)?;
+        scene.serialize_field("connections", &self.connections)?;
+        scene.serialize_field("legend", &self.legend)?;
+        scene.serialize_field(
+            "explicitDefaultStrokeWidths",
+            &self.explicit_default_stroke_widths,
+        )?;
+        scene.end()
+    }
+}
+
+impl TargetShape {
+    fn eq_ignoring_label(&self, other: &Self) -> bool {
+        macro_rules! equal_fields {
+            ($($field:ident),+ $(,)?) => {{
+                let Self { label: _, $($field: _,)+ } = self;
+                $(self.$field == other.$field)&&+
+            }};
+        }
+        equal_fields!(
+            id,
+            shape_type,
+            classes,
+            pos,
+            width,
+            height,
+            opacity,
+            stroke_dash,
+            stroke_width,
+            stroke_width_offset,
+            border_radius,
+            fill,
+            fill_pattern,
+            sketch_fill_transition,
+            stroke,
+            animated,
+            shadow,
+            three_dee,
+            multiple,
+            double_border,
+            tooltip,
+            link,
+            pretty_link,
+            icon,
+            icon_border_radius,
+            icon_position,
+            blend,
+            fields,
+            methods,
+            columns,
+            content_aspect_ratio,
+            font_size,
+            font_family,
+            language,
+            color,
+            italic,
+            bold,
+            underline,
+            underline_progress,
+            markdown_strike,
+            label_width,
+            label_height,
+            label_fill,
+            label_position,
+            tooltip_position,
+            z_index,
+            level,
+            primary_accent_color,
+            secondary_accent_color,
+            neutral_accent_color,
+        )
+    }
+}

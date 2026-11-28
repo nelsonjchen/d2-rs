@@ -4,7 +4,7 @@ import { checkMultiBoardAnimation } from "../tests/render-multi-animation.js";
 // SPDX-License-Identifier: MPL-2.0
 
 import runtime from "../src/node.cjs";
-import { deepStrictEqual } from "node:assert";
+import { deepStrictEqual, doesNotReject, doesNotThrow, rejects, throws } from "node:assert";
 import { checkCompiledEdgeIdentity } from "../tests/compiled-edge-identity.js";
 import { checkSketchPrecedence } from "./check-sketch-precedence.mjs";
 import { checkSeedConfig } from "./check-seed-config.mjs";
@@ -335,27 +335,37 @@ for (const row of targetRowCollections.cases) {
   })), row.shapes);
 }
 const publicCompilerDiagnostics = readOracleFixture("public-compiler-diagnostics-source-v090");
+deepStrictEqual(publicCompilerDiagnostics.cases.length, 68);
 const directDiagnosticFacade = new BrowserFacadeD2(() => runtime);
 try {
   for (const row of publicCompilerDiagnostics.cases) {
     const inputPath = row.inputPath || "index.d2";
     const input = { fs: { ...row.files, [inputPath]: row.source }, inputPath };
+    const options = { layout: "dagre", ...row.options };
     for (const facade of [d2, directDiagnosticFacade]) {
-      let caught;
-      try { await facade.compile(input, { layout: "dagre", ...row.options }); }
-      catch (error) { caught = error; }
-      if (!(caught instanceof Error)) throw new Error(`${row.name}: public compile must reject with Error`);
-      deepStrictEqual({ name: caught.name, message: caught.message, code: caught.code ?? null }, row.error);
+      if (row.error === null) {
+        await doesNotReject(() => facade.compile(input, options), row.name);
+      } else {
+        await rejects(() => facade.compile(input, options), (error) => {
+          deepStrictEqual(error instanceof Error, true, row.name);
+          deepStrictEqual({ name: error.name, message: error.message, code: error.code ?? null }, row.error, row.name);
+          return true;
+        }, row.name);
+      }
       deepStrictEqual((await facade.compile("a -> b\n")).diagram.shapes.length, 2);
     }
-    let helperError;
-    try {
-      runtime.compileD2TargetJson(row.source, JSON.stringify({
-        path: inputPath, files: input.fs, utf16_positions: true,
-        engine: row.options?.layout || "dagre",
-      }));
-    } catch (error) { helperError = error.message ?? String(error); }
-    deepStrictEqual(helperError, row.diagnostics.map((error) => error.errmsg).join("\n"));
+    const compileTarget = () => runtime.compileD2TargetJson(row.source, JSON.stringify({
+      path: inputPath, files: input.fs, utf16_positions: true, engine: options.layout,
+    }));
+    if (row.error === null) {
+      deepStrictEqual(row.diagnostics, [], row.name);
+      doesNotThrow(() => JSON.parse(compileTarget()), row.name);
+    } else {
+      throws(compileTarget, (error) => {
+        deepStrictEqual(error.message ?? String(error), row.diagnostics.map((entry) => entry.errmsg).join("\n"), row.name);
+        return true;
+      }, row.name);
+    }
   }
 } finally { await directDiagnosticFacade.dispose(); }
 function originalPublicCompilerError(row) {

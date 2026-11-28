@@ -40,21 +40,21 @@ key_deps.files = ["tools/markdown-arena-oracle"]
 
 [[recipe]]
 name = "goldmark-block-reader"
-description = "Block reader operation sequences, closure search and code spans"
+description = "Block reader operations, source-range values, link closure search and code spans"
 outputs = ["crates/d2-rs-text/tests/fixtures/block-reader.json"]
 argv = ["{python}", "scripts/check-markdown-block-readers.py"]
 key_deps.files = ["tools/markdown-reader-oracle", "scripts/markdown_closure_cases.py"]
 
 [[recipe]]
 name = "goldmark-context"
-description = "Delimiter push/remove/clear/process against AST identities"
+description = "Delimiter push/remove/clear/process against AST identities and value indices"
 outputs = ["crates/d2-rs-text/tests/fixtures/context.json"]
 argv = ["{python}", "scripts/check-markdown-context.py"]
 key_deps.files = ["tools/markdown-context-oracle"]
 
 [[recipe]]
 name = "goldmark-delimiter"
-description = "ScanDelimiter classification and delimiter consumption"
+description = "ParseDelimiter classification, literal-text signals and delimiter consumption"
 outputs = [
   "crates/d2-rs-text/tests/fixtures/delimiter.json",
   "crates/d2-rs-text/tests/fixtures/delimiter-consumption.json",
@@ -79,7 +79,7 @@ key_deps.files = ["tools/markdown-link-oracle"]
 
 [[recipe]]
 name = "goldmark-reader"
-description = "Contiguous reader operation sequences, closure search and code spans"
+description = "Contiguous reader operations, link closure search and code spans"
 outputs = ["crates/d2-rs-text/tests/fixtures/reader.json"]
 argv = ["{python}", "scripts/check-markdown-readers.py"]
 key_deps.files = ["tools/markdown-reader-oracle", "scripts/markdown_closure_cases.py"]

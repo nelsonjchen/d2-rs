@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 use d2_rs_core::ast::{Array, ArrayNodeBox, Child, Map, Position, Range, Shared};
-use d2_rs_language::{format::format, parse, parse_map_key, parse_value};
+use d2_rs_core::{CancellationToken, LayoutError};
+use d2_rs_language::{
+    ParseContextError,
+    format::{format, format_markdown},
+    parse, parse_map_key, parse_value,
+};
 
 #[test]
 fn preserves_board_order_and_literal_names() {
@@ -78,4 +83,67 @@ fn escapes_parsed_values_moved_into_new_positions() {
         ..Map::default()
     }));
     assert_eq!(format(&Child::Key(Shared::new(key))), br"x: costs \$ {}",);
+}
+
+#[test]
+fn formats_only_d2_fences_and_retains_container_prefixes() {
+    // v0.10.0 d2format/markdown_test.go, plus a fence interrupting a quote paragraph.
+    let cases = [
+        (
+            b"> A paragraph\r\n> ```d2 title=example\r\n>a->b;c\r\n> ```\r\n\r\n```sh\na->b\n```\n".as_slice(),
+            b"> A paragraph\r\n> ```d2 title=example\r\n>a -> b\r\n>c\r\n> ```\r\n\r\n```sh\na->b\n```\n".as_slice(),
+        ),
+        (
+            b"> -\t```d2\n>   \ta  -> b;c\n>     ```\n",
+            b"> -\t```d2\n>     a -> b\n>     c\n>     ```\n",
+        ),
+        (b"```d2\n\n   \n```\n", b"```d2\n```\n"),
+        (b"```d2\ra->b;c", b"```d2\ra -> b\rc"),
+    ];
+    for (input, expected) in cases {
+        for source in [input, expected] {
+            assert_eq!(
+                format_markdown("README.md", source, None).unwrap(),
+                expected,
+            );
+        }
+    }
+}
+
+#[test]
+fn remaps_markdown_diagnostics_to_document_bytes() {
+    // v0.10.0 d2format/markdown_test.go TestFormatMarkdownErrorLocation.
+    let input = b"Opening\r\n\r\n```d2\r\na  -> b\r\n```\r\n\r\n> ```d2\r\n> name:\r\n> ```\r\n";
+    let error = format_markdown("docs/guide.md", input, None).unwrap_err();
+    let ParseContextError::Parse(error) = error else {
+        panic!("expected a parse error");
+    };
+    let errors = error.errors.unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].message,
+        "docs/guide.md:8:7: missing value after colon"
+    );
+    assert_eq!(
+        errors[0].range.start.byte,
+        input.iter().position(|&b| b == b':').unwrap() as i64
+    );
+}
+
+#[test]
+fn aborts_markdown_formatting_on_fence_collision_or_cancellation() {
+    // v0.10.0 d2format/markdown_test.go TestFormatMarkdownFenceCollision and TestFormatMarkdownCanceled.
+    let input = b"```d2\nx: |md\n    ```\n    block contents\n|\n```\n";
+    assert_eq!(
+        format_markdown("docs/guide.md", input, None)
+            .unwrap_err()
+            .to_string(),
+        "docs/guide.md:1:1: formatting would change the Markdown fence; try a longer enclosing fence",
+    );
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    assert!(matches!(
+        format_markdown("docs/guide.md", input, Some(&cancellation)),
+        Err(ParseContextError::Context(LayoutError::Cancelled))
+    ));
 }

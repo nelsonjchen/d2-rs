@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MPL-2.0
+package parser
+
+import "github.com/yuin/goldmark/v2/text"
+
+func OracleFindClosure(r text.Reader, opener, closer byte) (text.MultiLineValue, bool) {
+	return findClosure(r, opener, closer)
+}

@@ -839,13 +839,7 @@ fn score_node_candidate(
 
 pub(super) fn icon_size(graph: &ArenaGraph, node: NodeId, position: LabelPosition) -> f64 {
     let value = &graph.nodes[node.0 as usize];
-    let minimum = value.rect.size.width.min(value.rect.size.height);
-    let mut size = if position == LabelPosition::InsideMiddleCenter {
-        minimum * 0.5
-    } else {
-        minimum.min(32.0_f64.max(minimum * 0.5))
-    }
-    .min(64.0);
+    let mut size = icon_size_for_box(value.rect.size, position);
     if !is_outside(position)
         && let Some(inner) = graph.shape_inner_box(node)
     {
@@ -853,6 +847,16 @@ pub(super) fn icon_size(graph: &ArenaGraph, node: NodeId, position: LabelPositio
         size = size.min((inner.size.height - 2.0 * PADDING).max(0.0));
     }
     size
+}
+
+pub(crate) fn icon_size_for_box(size: Size, position: LabelPosition) -> f64 {
+    let minimum = size.width.min(size.height);
+    let painted = if position == LabelPosition::InsideMiddleCenter {
+        minimum * 0.5
+    } else {
+        minimum.min(32.0_f64.max(minimum * 0.5))
+    };
+    painted.min(64.0)
 }
 
 fn sibling_and_child_nodes(graph: &ArenaGraph, node: NodeId) -> Vec<NodeId> {

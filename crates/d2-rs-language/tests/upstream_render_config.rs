@@ -111,3 +111,39 @@ fn scale_and_appendix_config_keep_the_source_values() {
         }
     }
 }
+
+#[test]
+fn source_isometric_config_reports_an_unknown_key() {
+    // D2 v0.10.0 d2ir/compile.go:511–519, 544–548, 565–567.
+    for (source, column, message) in [
+        (
+            "vars.d2-config.isometric: true\nx",
+            16,
+            "is not a valid config",
+        ),
+        (
+            "vars: {mode: true; d2-config: {isometric: ${mode}}}\nx",
+            32,
+            "is not a valid config",
+        ),
+        (
+            "steps: {next: {vars.d2-config.isometric: true; x}}",
+            31,
+            "is not a valid config",
+        ),
+        (
+            "vars.d2-config.isometric: {mode: true}\nx",
+            16,
+            "needs a value",
+        ),
+    ] {
+        assert_eq!(
+            source_config(source).unwrap_err(),
+            [format!("test.d2:1:{column}: \"isometric\" {message}")]
+        );
+    }
+
+    let config = source_config("vars.d2-config: {sketch: true; center: false}\nx").unwrap();
+    let serialized = serde_json::to_value(config).unwrap();
+    assert!(serialized.get("isometric").is_none());
+}

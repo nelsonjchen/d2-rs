@@ -2574,12 +2574,14 @@
         let child = input.add_node(child_node);
 
         let snapshot = layout_snapshot(&input, 1, LayoutStage::Normalize);
+        // v0.10.0 stable/overlapping_child_label/tala places these two
+        // rectangles at (0, 0, 611, 240) and (135, 74, 132, 92).
         assert_eq!(
             snapshot.nodes[wide.0 as usize].rect,
             Rect {
                 origin: Point { x: 0.0, y: 0.0 },
                 size: Size {
-                    width: 629.0,
+                    width: 611.0,
                     height: 240.0,
                 },
             }
@@ -2587,7 +2589,7 @@
         assert_eq!(
             snapshot.nodes[child.0 as usize].rect,
             Rect {
-                origin: Point { x: 153.0, y: 74.0 },
+                origin: Point { x: 135.0, y: 74.0 },
                 size: Size {
                     width: 132.0,
                     height: 92.0,

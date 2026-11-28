@@ -686,7 +686,7 @@ pub fn get_elk_graph(request_json: Option<String>) -> String {
         Ok(measurer) => measurer,
         Err(error) => return legacy_error(error, 500),
     };
-    let (graph, labels, styles) =
+    let (mut graph, labels, styles) =
         match compiler::lower_graph_with_measurer_and_labels(&compiler, root, &measurer) {
             Ok(value) => value,
             Err(error) => {
@@ -700,31 +700,62 @@ pub fn get_elk_graph(request_json: Option<String>) -> String {
                 return legacy_error(error.to_string(), code);
             }
         };
-    legacy_ok(legacy_elk_graph(&graph, &labels, &styles))
+    match legacy_elk_graph(&mut graph, &labels, &styles) {
+        Ok(elk) => legacy_ok(elk),
+        Err(error) => legacy_error(format!("failed to ELK layout: {error}"), 400),
+    }
 }
 
 fn legacy_elk_graph(
-    graph: &Graph,
+    graph: &mut Graph,
     labels: &BTreeMap<d2_rs_core::NodeId, String>,
     styles: &BTreeMap<d2_rs_core::NodeId, d2_rs_language::compiler::SourceNodeStyle>,
-) -> ElkGraph {
+) -> Result<ElkGraph, String> {
     // d2elklayout.ConvertGraph (wasm.go) repeats Layout's node preparation:
     // positionLabelsIcons, degree sizing, the icon label row, SpacingOpt
-    // margins and adjustPadding. Take those wire sizes and paddings from the
-    // ELK crate's port of that preparation instead of re-deriving them here.
-    let prepared = legacy_elk_prepared_nodes(graph, labels);
-    let direction = match graph.direction {
-        d2_rs_core::Direction::Right => "RIGHT",
-        d2_rs_core::Direction::Left => "LEFT",
-        d2_rs_core::Direction::Up => "UP",
-        d2_rs_core::Direction::Down => "DOWN",
-    };
-    let layout_options =
-        legacy_elk_root_options(direction, legacy_elk_self_loop_spacing(graph, None));
+    // margins and adjustPadding. The shared codec also resolves graph data.
+    // The raw bridge forwards algorithm names to its caller for resolution.
+    let algorithm = graph
+        .d2_config_data
+        .remove("elk-algorithm")
+        .map(|value| match value {
+            serde_json::Value::String(value) => Ok(value),
+            value @ (serde_json::Value::Bool(_) | serde_json::Value::Number(_)) => {
+                Ok(value.to_string())
+            }
+            _ => Err("elk-algorithm expects a scalar value"),
+        })
+        .transpose()?;
+    let prepared = d2_rs_elk::try_graph_to_elk_graph(graph, d2_rs_elk::ElkOptions::default())
+        .map_err(|error| legacy_elk_option_error(graph, error))?;
+    let mut layout_options = prepared.layout_options;
+    let root_options = layout_options.as_object_mut().expect("ELK root options");
+    root_options.remove("elkgo.routeSelfLoops");
+    root_options.remove("elkgo.routeCrossContainerEdges");
+    if let Some(mut algorithm) = algorithm.map(|name| d2_rs_core::ir::go_lowercase_text(&name)) {
+        let suffix = algorithm.rfind('.').map_or(0, |index| index + 1);
+        match &algorithm[suffix..] {
+            "sporeoverlap" => algorithm.replace_range(suffix.., "sporeOverlap"),
+            "sporecompaction" => algorithm.replace_range(suffix.., "sporeCompaction"),
+            _ => {}
+        }
+        if algorithm.is_empty() {
+            root_options.remove("elk.algorithm");
+        } else {
+            if &algorithm[suffix..] != "layered"
+                && !graph.d2_config_data.contains_key("elk-edgeNode")
+            {
+                root_options.remove("elk.spacing.edgeNode");
+            }
+            root_options.insert("elk.algorithm".to_owned(), algorithm.into());
+        }
+    }
+    omit_zero_elk_spacing(root_options);
+    let mut prepared = legacy_elk_prepared_nodes(prepared.children);
     let children: Vec<ElkNode> = graph
         .nodes()
         .filter(|(_, node)| node.parent.is_none())
-        .map(|(id, _)| legacy_elk_node(graph, labels, styles, &prepared, id))
+        .map(|(id, _)| legacy_elk_node(graph, labels, styles, &mut prepared, id))
         .collect();
     let mut edge_counts = BTreeMap::<(Option<String>, String, String), usize>::new();
     let edges = graph
@@ -842,7 +873,72 @@ fn legacy_elk_graph(
         }
     }
     legacy_elk_distribute_dynamic_ports(&mut result.children);
-    result
+    Ok(result)
+}
+
+fn legacy_elk_option_error(graph: &Graph, error: d2_rs_core::LayoutError) -> String {
+    let error = error.to_string();
+    if let Some(name) = error.strip_suffix(": expects a scalar value") {
+        return format!("{name} expects a scalar value");
+    }
+    let Some((name, reason)) = error.split_once(": ") else {
+        return error;
+    };
+    let Some(value) = graph.d2_config_data.get(name) else {
+        return error;
+    };
+    let raw = value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned);
+    let quote = d2_rs_core::quote_go_bytes(raw.as_bytes());
+    let reason = match reason {
+        _ if name == "elk-padding" => legacy_elk_padding_error(&raw, reason),
+        "invalid syntax" | "value out of range" => {
+            format!("strconv.ParseFloat: parsing {quote}: {reason}")
+        }
+        "expected a boolean" => format!(
+            "strconv.ParseBool: parsing {}: invalid syntax",
+            d2_rs_core::quote_go_bytes(d2_rs_core::ir::go_lowercase_text(&raw).as_bytes())
+        ),
+        _ => reason.to_owned(),
+    };
+    format!("{name}={quote}: {reason}")
+}
+
+fn legacy_elk_padding_error(raw: &str, reason: &str) -> String {
+    // Go's diagnostic includes the untrimmed spelling of the first failing
+    // field. The shared parser reports the reason without that spelling.
+    let mut options = d2_rs_elk::ElkOptions::default();
+    let Some(field) = raw
+        .trim_matches(|c| "()[]{}\"' \t\r\n".contains(c))
+        .split([',', ';'])
+        .find(|field| options.set_option("elk-padding", field).is_err())
+    else {
+        return reason.to_owned();
+    };
+    if reason.starts_with("unknown side ")
+        && let Some((side, _)) = field.split_once('=')
+    {
+        return format!(
+            "unknown elk-padding side {}",
+            d2_rs_core::quote_go_bytes(side.as_bytes())
+        );
+    }
+    format!(
+        "invalid elk-padding field {}: expected side=nonnegative-number",
+        d2_rs_core::quote_go_bytes(field.as_bytes())
+    )
+}
+
+fn omit_zero_elk_spacing(options: &mut serde_json::Map<String, serde_json::Value>) {
+    for name in [
+        "spacing.nodeNodeBetweenLayers",
+        "spacing.edgeNodeBetweenLayers",
+    ] {
+        if options.get(name).and_then(serde_json::Value::as_f64) == Some(0.0) {
+            options.remove(name);
+        }
+    }
 }
 
 fn legacy_elk_has_label(node: &d2_rs_core::Node) -> bool {
@@ -857,24 +953,21 @@ fn legacy_elk_has_label(node: &d2_rs_core::Node) -> bool {
         .is_some_and(|size| size.width > 0.0 || size.height > 0.0)
 }
 
-/// One node's ConvertGraph wire record: margin-inclusive size and, for
-/// containers, the adjusted `elk.padding`.
+/// Shared dimensions and wire options for the legacy bridge's node records.
 struct LegacyElkPrepared {
     size: d2_rs_core::Size,
-    padding: Option<serde_json::Value>,
+    options: serde_json::Map<String, serde_json::Value>,
 }
 
-fn legacy_elk_prepared_nodes(
-    graph: &Graph,
-    labels: &BTreeMap<d2_rs_core::NodeId, String>,
-) -> HashMap<String, LegacyElkPrepared> {
+fn legacy_elk_prepared_nodes(nodes: Vec<ElkNode>) -> HashMap<String, LegacyElkPrepared> {
     fn collect(nodes: Vec<ElkNode>, output: &mut HashMap<String, LegacyElkPrepared>) {
         for node in nodes {
-            let padding = node
-                .layout_options
-                .as_ref()
-                .and_then(|options| options.get("elk.padding"))
-                .cloned();
+            let mut options = match node.layout_options {
+                Some(serde_json::Value::Object(options)) => options,
+                _ => serde_json::Map::new(),
+            };
+            options.retain(|key, _| !key.starts_with("d2-rs."));
+            omit_zero_elk_spacing(&mut options);
             output.insert(
                 node.id,
                 LegacyElkPrepared {
@@ -882,17 +975,14 @@ fn legacy_elk_prepared_nodes(
                         width: node.width,
                         height: node.height,
                     },
-                    padding,
+                    options,
                 },
             );
             collect(node.children, output);
         }
     }
     let mut output = HashMap::new();
-    collect(
-        d2_rs_elk::graph_to_elk_graph(graph, labels, d2_rs_elk::ElkOptions::default()).children,
-        &mut output,
-    );
+    collect(nodes, &mut output);
     output
 }
 
@@ -900,12 +990,14 @@ fn legacy_elk_node(
     graph: &Graph,
     labels: &BTreeMap<d2_rs_core::NodeId, String>,
     styles: &BTreeMap<d2_rs_core::NodeId, d2_rs_language::compiler::SourceNodeStyle>,
-    prepared: &HashMap<String, LegacyElkPrepared>,
+    prepared: &mut HashMap<String, LegacyElkPrepared>,
     id: d2_rs_core::NodeId,
 ) -> ElkNode {
     let node = graph.node(id).expect("ELK node ID exists");
-    let prepared_node = prepared.get(&node.external_id);
-    let effective_size = prepared_node.map_or(node.size, |prepared| prepared.size);
+    let prepared_node = prepared
+        .remove(&node.external_id)
+        .expect("prepared ELK node");
+    let effective_size = prepared_node.size;
     let label_records = labels
         .get(&id)
         .filter(|_| legacy_elk_has_label(node))
@@ -968,37 +1060,13 @@ fn legacy_elk_node(
         if node.shape == d2_rs_core::ShapeKind::SqlTable {
             options["elk.portConstraints"] = serde_json::json!("FIXED_POS");
         }
+        if !node.elk_layer_constraint.is_empty() {
+            options["elk.layered.layering.layerConstraint"] =
+                node.elk_layer_constraint.to_uppercase().into();
+        }
         options
     } else {
-        let (minimum_width, minimum_height) = match graph.direction {
-            d2_rs_core::Direction::Right | d2_rs_core::Direction::Left => {
-                (effective_size.width.ceil(), effective_size.height.ceil())
-            }
-            d2_rs_core::Direction::Down | d2_rs_core::Direction::Up => {
-                (effective_size.height.ceil(), effective_size.width.ceil())
-            }
-        };
-        let self_loop_spacing = legacy_elk_self_loop_spacing(graph, Some(id));
-        let padding = prepared_node
-            .and_then(|prepared| prepared.padding.clone())
-            .unwrap_or_else(|| "[top=50,left=50,bottom=50,right=50]".into());
-        serde_json::json!({
-            "elk.spacing.edgeNode": 40,
-            "elk.layered.nodePlacement.bk.fixedAlignment": "BALANCED",
-            "elk.layered.thoroughness": 8,
-            "spacing.edgeEdgeBetweenLayers": 50,
-            "elk.direction": "",
-            "elk.hierarchyHandling": "INCLUDE_CHILDREN",
-            "elk.layered.considerModelOrder.strategy": "NONE",
-            "elk.layered.cycleBreaking.strategy": "GREEDY",
-            "elk.nodeSize.constraints": "MINIMUM_SIZE",
-            "elk.contentAlignment": "H_CENTER V_CENTER",
-            "spacing.nodeNodeBetweenLayers": 70,
-            "spacing.edgeNodeBetweenLayers": 40,
-            "elk.spacing.nodeSelfLoop": self_loop_spacing,
-            "elk.nodeSize.minimum": format!("({minimum_width}, {minimum_height})"),
-            "elk.padding": padding,
-        })
+        serde_json::Value::Object(prepared_node.options)
     });
     ElkNode {
         edges: Vec::new(),
@@ -1157,53 +1225,6 @@ fn legacy_elk_distribute_dynamic_ports(nodes: &mut [ElkNode]) {
     }
 }
 
-fn legacy_elk_root_options(direction: &str, self_loop_spacing: f64) -> serde_json::Value {
-    serde_json::json!({
-        "elk.spacing.edgeNode": 40,
-        "elk.layered.nodePlacement.bk.fixedAlignment": "BALANCED",
-        "elk.layered.thoroughness": 8,
-        "spacing.edgeEdgeBetweenLayers": 50,
-        "elk.direction": direction,
-        "elk.hierarchyHandling": "INCLUDE_CHILDREN",
-        "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
-        "elk.layered.cycleBreaking.strategy": "GREEDY_MODEL_ORDER",
-        "elk.nodeSize.constraints": "MINIMUM_SIZE",
-        "elk.contentAlignment": "H_CENTER V_CENTER",
-        "elk.algorithm": "layered",
-        "spacing.nodeNodeBetweenLayers": 70,
-        "spacing.edgeNodeBetweenLayers": 40,
-        "elk.spacing.nodeSelfLoop": self_loop_spacing,
-    })
-}
-
-/// Match d2elklayout's graph-wide self-loop label adjustment. ELK's default
-/// spacing is 50; a large label raises it to half the relevant label extent
-/// plus five pixels. The relevant extent is width for vertical flow and
-/// height for horizontal flow.
-fn legacy_elk_self_loop_spacing(graph: &Graph, owner: Option<d2_rs_core::NodeId>) -> f64 {
-    let vertical = matches!(
-        graph.direction,
-        d2_rs_core::Direction::Down | d2_rs_core::Direction::Up
-    );
-    let maximum = graph
-        .edges()
-        .filter_map(|(id, edge)| {
-            (edge.source == edge.target
-                && graph.node(edge.source).and_then(|node| node.parent) == owner)
-                .then(|| graph.edge_label(id))
-                .flatten()
-        })
-        .map(|label| {
-            if vertical {
-                label.size.width
-            } else {
-                label.size.height
-            }
-        })
-        .fold(0.0_f64, f64::max);
-    50.0_f64.max(maximum / 2.0 + 5.0)
-}
-
 // d2wasm wrapWASMCall json.Marshals every response; encoding/json escapes
 // HTML characters and JavaScript line separators inside strings.
 fn legacy_json_escape(json: String) -> String {
@@ -1217,24 +1238,39 @@ fn legacy_json_escape(json: String) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-// Go elkOpts struct field order (d2elklayout/layout.go:104-200); json.Marshal
+// Go elkOpts struct field order (d2elklayout/layout.go); json.Marshal
 // writes struct fields in declaration order, embedded ConfigurableOpts last.
 const LEGACY_ELK_OPTION_ORDER: &[&str] = &[
-    "elk.spacing.edgeNode",
     "elk.layered.nodePlacement.bk.fixedAlignment",
     "elk.layered.thoroughness",
     "elk.direction",
     "elk.hierarchyHandling",
     "elk.edgeLabels.inline",
-    "elk.layered.crossingMinimization.forceNodeModelOrder",
     "elk.layered.considerModelOrder.strategy",
     "elk.layered.cycleBreaking.strategy",
     "elk.layered.edgeRouting.selfLoopDistribution",
+    "elk.layered.layering.layerConstraint",
     "elk.nodeSize.constraints",
     "elk.contentAlignment",
     "elk.nodeSize.minimum",
     "elk.port.side",
     "elk.portConstraints",
+    "elk.spacing.nodeNode",
+    "elk.spacing.edgeNode",
+    "elk.spacing.edgeEdge",
+    "elk.edgeRouting",
+    "elk.layered.wrapping.strategy",
+    "elk.layered.crossingMinimization.forceNodeModelOrder",
+    "elk.layered.feedbackEdges",
+    "elk.layered.mergeEdges",
+    "elk.force.model",
+    "elk.force.repulsion",
+    "elk.stress.desiredEdgeLength",
+    "elk.mrtree.searchOrder",
+    "elk.mrtree.weighting",
+    "elk.radial.radius",
+    "elk.radial.wedgeCriteria",
+    "elk.radial.compactor",
     "elk.algorithm",
     "spacing.nodeNodeBetweenLayers",
     "elk.padding",
@@ -3915,6 +3951,56 @@ mod tests {
         assert_eq!(response["data"]["children"].as_array().unwrap().len(), 2);
         assert_eq!(response["data"]["edges"].as_array().unwrap().len(), 1);
         assert_eq!(response["data"]["edges"][0]["sources"][0], "a");
+    }
+
+    #[test]
+    fn legacy_elk_graph_applies_authored_options_to_root_and_containers() {
+        // Go ConvertGraph resolves Graph.Data before emitting either profile.
+        let request = serde_json::json!({"fs": {"index": r#"
+vars.d2-config.data: {
+  elk-algorithm: org.eclipse.elk.FORCE
+  elk-forceRepulsion: 2
+  elk-forceNodeModelOrder: true
+  elk-nodeNode: 0
+  elk-nodeNodeBetweenLayers: 14
+  elk-nodeSelfLoop: 17
+  elk-padding: "[top=13,left=23,bottom=31,right=42]"
+}
+outer: { a; b; a -> b }
+"#}});
+        let response: serde_json::Value =
+            serde_json::from_str(&get_elk_graph(Some(request.to_string()))).unwrap();
+        let root = response["data"]["layoutOptions"].as_object().unwrap();
+        let child = response["data"]["children"][0]["layoutOptions"]
+            .as_object()
+            .unwrap();
+        assert_eq!(root["elk.algorithm"], "org.eclipse.elk.force");
+        assert_eq!(root["elk.force.repulsion"], 2);
+        assert_eq!(
+            root["elk.layered.crossingMinimization.forceNodeModelOrder"],
+            true
+        );
+        assert!(!root.contains_key("elk.spacing.edgeNode"));
+        assert!(!child.contains_key("elk.layered.crossingMinimization.forceNodeModelOrder"));
+        assert_eq!(child["elk.spacing.edgeNode"], 40);
+        assert_eq!(child["elk.padding"], "[top=46,left=23,bottom=31,right=42]");
+        for options in [root, child] {
+            assert_eq!(options["elk.spacing.nodeNode"], 0);
+            assert_eq!(options["spacing.nodeNodeBetweenLayers"], 14);
+            assert_eq!(options["elk.spacing.nodeSelfLoop"], 17);
+        }
+
+        let invalid =
+            serde_json::json!({"fs": {"index": "vars.d2-config.data.elk-nodeNode: -1\nx"}});
+        let response: serde_json::Value =
+            serde_json::from_str(&get_elk_graph(Some(invalid.to_string()))).unwrap();
+        assert_eq!(
+            response["error"],
+            serde_json::json!({
+                "message": "failed to ELK layout: elk-nodeNode=\"-1\": expected a nonnegative number",
+                "code": 400,
+            })
+        );
     }
 
     #[test]

@@ -63,9 +63,6 @@ pub(crate) fn evaluate(r: Value) -> Value {
         Ok(Some(config)) => {
             let mut config_json = json!({"sketch":config.sketch,"themeID":config.theme_id,"darkThemeID":config.dark_theme_id,"pad":config.pad,
                 "center":config.center,"layoutEngine":config.layout_engine});
-            if let Some(isometric) = config.isometric {
-                config_json["isometric"] = json!(isometric);
-            }
             if !config.data.is_empty() {
                 config_json["data"] = json!(config.data);
             }

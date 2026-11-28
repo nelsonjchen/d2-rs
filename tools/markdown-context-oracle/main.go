@@ -3,12 +3,13 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"reflect"
+
 	"github.com/yuin/goldmark/v2/ast"
 	east "github.com/yuin/goldmark/v2/extension/ast"
 	"github.com/yuin/goldmark/v2/parser"
 	"github.com/yuin/goldmark/v2/text"
-	"os"
-	"reflect"
 )
 
 type builtinProcessor struct {
@@ -27,8 +28,10 @@ func (p builtinProcessor) OnMatch(n int) ast.Node {
 	var node ast.Node
 	if p.char == '~' {
 		node = east.NewStrikethrough()
+	} else if n == 1 {
+		node = ast.NewEmphasis()
 	} else {
-		node = ast.NewEmphasis(n)
+		node = ast.NewStrong()
 	}
 	p.register(node)
 	return node
@@ -63,21 +66,25 @@ func evaluate(q request) any {
 	ids := map[ast.Node]int{}
 	register := func(n ast.Node) { ids[n] = len(nodes); nodes = append(nodes, n) }
 	pc := parser.NewContext()
+	decoder := text.NewDecoder()
 	for _, s := range q.Nodes {
 		var n ast.Node
 		switch s.Kind {
 		case "Container":
 			n = ast.NewParagraph()
 		case "Text":
-			t := ast.NewTextSegment(s.Segment)
-			t.SetRaw(s.Raw)
+			var textDecoder text.Decoder = decoder
+			if s.Raw {
+				textDecoder = text.IdentityDecoder
+			}
+			t := ast.NewText(text.NewSingleLineValueFromSegment(s.Segment, textDecoder))
 			t.SetSoftLineBreak(s.Soft)
 			t.SetHardLineBreak(s.Hard)
 			n = t
 		case "Delimiter":
 			d := parser.NewDelimiter(s.CanOpen, s.CanClose, s.Length, s.Char, builtinProcessor{s.Char, register})
 			d.OriginalLength = s.OriginalLength
-			d.Segment = s.Segment
+			d.Value = text.NewSingleLineValueFromSegment(s.Segment, decoder)
 			n = d
 		default:
 			panic("unknown node")
@@ -87,14 +94,14 @@ func evaluate(q request) any {
 	for i, n := range nodes {
 		if q.Parents[i] != nil {
 			p := nodes[*q.Parents[i]]
-			p.AppendChild(p, n)
+			p.AppendChild(n)
 		}
 		if d, ok := n.(*parser.Delimiter); ok {
 			pc.PushDelimiter(d)
 		}
 	}
-	ast.OracleNewTextHook = register
-	defer func() { ast.OracleNewTextHook = nil }()
+	parser.OracleDelimiterTextHook = func(n *ast.Text) { register(n) }
+	defer func() { parser.OracleDelimiterTextHook = nil }()
 	id := func(n ast.Node) any {
 		if n == nil || reflect.ValueOf(n).IsNil() {
 			return nil
@@ -112,7 +119,7 @@ func evaluate(q request) any {
 			var data any
 			switch n := n.(type) {
 			case *ast.Text:
-				r := map[string]any{"kind": "Text", "segment": n.Segment, "raw": n.IsRaw()}
+				r := map[string]any{"kind": "Text", "index": n.Value.Index()}
 				if n.SoftLineBreak() {
 					r["soft_line_break"] = true
 				}
@@ -121,11 +128,13 @@ func evaluate(q request) any {
 				}
 				data = r
 			case *ast.Emphasis:
-				data = map[string]any{"kind": "Emphasis", "level": n.Level, "position": n.Pos()}
+				data = map[string]any{"kind": "Emphasis", "position": n.Pos()}
+			case *ast.Strong:
+				data = map[string]any{"kind": "Strong", "position": n.Pos()}
 			case *east.Strikethrough:
 				data = map[string]any{"kind": "Strikethrough", "position": n.Pos()}
 			case *parser.Delimiter:
-				data = map[string]any{"kind": "Delimiter", "segment": n.Segment, "can_open": n.CanOpen, "can_close": n.CanClose, "length": n.Length, "original_length": n.OriginalLength, "char": n.Char, "previous_delimiter": id(n.PreviousDelimiter), "next_delimiter": id(n.NextDelimiter)}
+				data = map[string]any{"kind": "Delimiter", "index": n.Value.Index(), "can_open": n.CanOpen, "can_close": n.CanClose, "length": n.Length, "original_length": n.OriginalLength, "char": n.Char, "previous_delimiter": id(n.PreviousDelimiter), "next_delimiter": id(n.NextDelimiter)}
 			default:
 				data = map[string]any{"kind": "Container"}
 			}

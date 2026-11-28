@@ -156,7 +156,9 @@ pub struct DiagramConfig {
     pub force_appendix: Option<bool>,
     /// Whether sketch rendering was requested in source.
     pub sketch: Option<bool>,
-    /// Whether isometric rendering was requested in source (master config API).
+    /// Legacy field retained for callers of the pre-v0.10.0 Rust API.
+    /// The compiler no longer populates it from source.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub isometric: Option<bool>,
     /// Light theme ID selected in source.
     pub theme_id: Option<i64>,
@@ -353,7 +355,6 @@ pub fn extract_config(compiler: &Compiler, root: NodeId) -> Option<DiagramConfig
         .filter(|scale| scale.is_finite() && *scale > 0.0);
     output.force_appendix = text("force-appendix").as_deref().and_then(bool_value);
     output.sketch = text("sketch").and_then(|value| bool_value(&value));
-    output.isometric = text("isometric").and_then(|value| bool_value(&value));
     output.center = text("center").and_then(|value| bool_value(&value));
     output.theme_id = text("theme-id").and_then(|value| resolve_theme_id(&value).ok());
     output.dark_theme_id = text("dark-theme-id").and_then(|value| resolve_theme_id(&value).ok());
@@ -522,7 +523,7 @@ impl Compiler {
                         self.config_error(field, format!("expected a finite positive scale or -1 for automatic sizing, got {value}"));
                     }
                 }
-                "sketch" | "isometric" | "center" | "force-appendix" => {
+                "sketch" | "center" | "force-appendix" => {
                     if bool_value(&value).is_none() || (name == "force-appendix" && has_composite) {
                         self.config_error(
                             field,

@@ -87,6 +87,10 @@ impl Encoder {
         self.written += 1;
     }
 
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.output.len()
+    }
+
     pub(crate) fn finish(mut self) -> Vec<u8> {
         self.output.push(0x3b);
         self.output

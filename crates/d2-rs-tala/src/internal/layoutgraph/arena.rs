@@ -133,13 +133,6 @@ impl ArenaGraph {
                         &mut node_padding,
                     );
                 }
-                // Mirror Graph.ComputeNodeSpacing -> Node.UpdateSpacing.
-                // Explicit outside icon positions reserve the icon's maximum
-                // rendered extent in the node margin, including image shapes.
-                // Inside positions reserve that extent as node padding.
-                if icon_position_fixed && let Some(position) = node.icon_position {
-                    reserve_fixed_icon_spacing(position, &mut layout_margins, &mut node_padding);
-                }
                 if input.tala_decoded_members.is_none() {
                     containers.append_node(node.parent, id);
                 }
@@ -249,16 +242,6 @@ impl ArenaGraph {
                 }
             })
             .collect();
-        // Node.UpdateSpacing adds modifier protrusions after fixed labels and
-        // icons have established the base margins. These are collision
-        // clearances as well as bounding-box extents.
-        for node in &mut nodes {
-            let (dx, dy) = super::bounds::modifier_element_adjustments(node);
-            if dx != 0.0 || dy != 0.0 {
-                node.layout_margins.top += dy;
-                node.layout_margins.right += dx;
-            }
-        }
         // The Go adapter inserts siblings from `ChildrenArray`, while the
         // serialized object records are commonly parent-first rather than
         // sibling-ordered. Reapply the explicit source order before every
@@ -291,6 +274,23 @@ impl ArenaGraph {
                 if let Some(parent) = nodes[child.0 as usize].container {
                     nodes[parent.0 as usize].is_container = true;
                 }
+            }
+        }
+        for node in &mut nodes {
+            // Go adds modifier protrusions after reserving fixed decorations.
+            if let Some(icon) = node.fixed_painted_icon_position() {
+                let size = node.icon_spacing_size(icon, only_child(&containers, node.container));
+                reserve_fixed_icon_spacing(
+                    icon,
+                    size,
+                    &mut node.layout_margins,
+                    &mut node.node_padding,
+                );
+            }
+            let (dx, dy) = super::bounds::modifier_element_adjustments(node);
+            if dx != 0.0 || dy != 0.0 {
+                node.layout_margins.top += dy;
+                node.layout_margins.right += dx;
             }
         }
         for index in 0..nodes.len() {
@@ -2870,20 +2870,49 @@ fn reserve_fixed_label_spacing(
     *spacing_slot(side, margins, padding) = extent;
 }
 
-/// UpdateSpacing's fixed-icon step: MaxIconSize plus two 5px paddings.
-fn reserve_fixed_icon_spacing(position: LabelPosition, margins: &mut Insets, padding: &mut Insets) {
+pub(super) fn only_child(containers: &ContainerMap, parent: Option<NodeId>) -> bool {
+    containers.with_header_entry(&parent, |children| {
+        children.is_some_and(|slice| slice.len() == 1)
+    })
+}
+
+fn reserve_fixed_icon_spacing(
+    position: LabelPosition,
+    size: f64,
+    margins: &mut Insets,
+    padding: &mut Insets,
+) {
     if let Some(side) = spacing_side(position) {
         let slot = spacing_slot(side, margins, padding);
-        *slot = slot.max(74.0);
+        *slot = slot.max(size + 10.0);
     }
 }
 
 impl ArenaNode {
+    pub(super) fn fixed_painted_icon_position(&self) -> Option<LabelPosition> {
+        if self.icon_position_fixed && self.has_icon && self.shape != ShapeKind::Image {
+            self.icon_position
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn icon_spacing_size(&self, position: LabelPosition, solitary: bool) -> f64 {
+        if solitary
+            && self.icon_position_fixed
+            && ArenaGraph::outside_side_alignment(position).is_some()
+        {
+            labels::icon_size_for_box(self.rect.size, position).ceil()
+        } else {
+            64.0
+        }
+    }
+
     /// Pipeline.Prescale enlarges a crowded node's label before Preprocess
     /// runs Graph.ComputeNodeSpacing, so UpdateSpacing reserves the scaled
     /// label. Construction reserved the measured one; replay UpdateSpacing's
     /// label, icon and modifier steps for the side the label occupies.
-    pub(super) fn refresh_scaled_label_spacing(&mut self) {
+    pub(super) fn refresh_scaled_label_spacing(&mut self, solitary: bool) {
         if !self.label_position_fixed {
             return;
         }
@@ -2893,11 +2922,15 @@ impl ArenaNode {
         let mut margins = self.layout_margins;
         let mut padding = self.node_padding;
         reserve_fixed_label_spacing(self.label_position, label, &mut margins, &mut padding);
-        if self.icon_position_fixed
-            && let Some(icon) = self.icon_position
+        if let Some(icon) = self.fixed_painted_icon_position()
             && spacing_side(icon) == Some(side)
         {
-            reserve_fixed_icon_spacing(icon, &mut margins, &mut padding);
+            reserve_fixed_icon_spacing(
+                icon,
+                self.icon_spacing_size(icon, solitary),
+                &mut margins,
+                &mut padding,
+            );
         }
         let (dx, dy) = super::bounds::modifier_element_adjustments(self);
         match side {
@@ -2907,6 +2940,28 @@ impl ArenaNode {
         }
         self.layout_margins = margins;
         self.node_padding = padding;
+    }
+
+    pub(super) fn refresh_solitary_outside_icon_spacing(&mut self) {
+        let Some(icon) = self.fixed_painted_icon_position() else {
+            return;
+        };
+        let Some((side, _)) = ArenaGraph::outside_side_alignment(icon) else {
+            return;
+        };
+        let (dx, dy) = super::bounds::modifier_element_adjustments(self);
+        let modifier = match side {
+            ExternalSide::Top => dy,
+            ExternalSide::Right => dx,
+            _ => 0.0,
+        };
+        let size = self.icon_spacing_size(icon, true);
+        let slot = spacing_slot(
+            spacing_side(icon).unwrap(),
+            &mut self.layout_margins,
+            &mut self.node_padding,
+        );
+        *slot = slot.max(size + 10.0 + modifier);
     }
 }
 
@@ -3157,6 +3212,8 @@ mod identity_tests {
 
     #[test]
     fn modifier_spacing_follows_label_and_icon_margins() {
+        // Go Node.OutsideIconReserve uses 40px for the only 100 × 80 node
+        // in the scope. Node.UpdateSpacing adds 10px before the modifier.
         for (shape, three_d, multiple, dx, dy) in [
             (ShapeKind::Rectangle, false, false, 0.0, 0.0),
             (ShapeKind::Rectangle, true, false, 15.0, 15.0),
@@ -3171,14 +3228,14 @@ mod identity_tests {
                 (
                     LabelPosition::OutsideTopCenter,
                     Some(LabelPosition::OutsideTopCenter),
-                    74.0,
+                    50.0,
                     0.0,
                 ),
                 (
                     LabelPosition::OutsideRightMiddle,
                     Some(LabelPosition::OutsideRightMiddle),
                     0.0,
-                    74.0,
+                    50.0,
                 ),
             ] {
                 let mut input = Graph::default();
@@ -3208,7 +3265,7 @@ mod identity_tests {
     }
 
     #[test]
-    fn explicit_icon_positions_populate_tala_spacing_for_image_shapes() {
+    fn image_icon_positions_do_not_reserve_decoration_spacing() {
         let mut input = Graph::default();
         let mut outside = crate::Node::new(
             "outside-image-icon",
@@ -3235,8 +3292,9 @@ mod identity_tests {
         input.add_node(inside);
 
         let arena = ArenaGraph::from_input(&input);
-        assert_eq!(arena.nodes[0].layout_margins.top, 74.0);
-        assert_eq!(arena.nodes[1].node_padding.right, 74.0);
+        // v0.10.0 Node.UpdateSpacing calls HasIconDecoration, which excludes images.
+        assert_eq!(arena.nodes[0].layout_margins.top, 0.0);
+        assert_eq!(arena.nodes[1].node_padding.right, 0.0);
     }
 
     #[test]
