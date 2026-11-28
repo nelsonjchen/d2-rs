@@ -24,7 +24,8 @@ fn euclidean_distance(start: Point, end: Point) -> f64 {
     }
 }
 
-fn interpolate(start: Point, end: Point, t: f64) -> Point {
+/// Interpolates a point with D2 route arithmetic.
+pub fn interpolate(start: Point, end: Point, t: f64) -> Point {
     // lib/geo/point.go:Point.Interpolate rounds the second product, then
     // fuses the first product on arm64. Near chopPrecision's float32
     // boundary, separate products can move a connection mask by a pixel.
@@ -32,6 +33,14 @@ fn interpolate(start: Point, end: Point, t: f64) -> Point {
         x: crate::go_fmadd(start.x, 1.0 - t, end.x * t),
         y: crate::go_fmadd(start.y, 1.0 - t, end.y * t),
     }
+}
+
+/// Measures the length of a route as a polyline.
+pub fn length(route: &[Point]) -> f64 {
+    route
+        .windows(2)
+        .map(|segment| euclidean_distance(segment[0], segment[1]))
+        .sum()
 }
 
 fn point_at_distance(route: &[Point], distance: f64) -> Option<(Point, usize)> {
@@ -93,10 +102,7 @@ pub fn top_left(
         LabelPosition::UnlockedBottom => (percentage, Some(false)),
         _ => return None,
     };
-    let mut total_length = 0.0;
-    for segment in route.windows(2) {
-        total_length += euclidean_distance(segment[0], segment[1]);
-    }
+    let total_length = length(route);
     let (mut center, index) = point_at_distance(route, fraction * total_length)?;
     if let Some(flip) = offset {
         let start = route[index];

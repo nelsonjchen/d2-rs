@@ -13,7 +13,7 @@
 use base64::Engine as _;
 use d2_rs_core::{
     CancellationToken,
-    ast::{Child, Shared},
+    ast::{Child, Map as AstMap, Shared},
 };
 use d2_rs_editor::{
     MoveOptions, PositionEncoding, SourceEdit, SourcePosition, apply_edits, board_at_position,
@@ -1857,19 +1857,17 @@ fn compile_d2_target_json_with_policy(
     public: bool,
 ) -> Result<String, SourceCompileError> {
     let options = parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
-    let board_context = compile_source_context_typed(source, &options)?;
+    let (mut board_context, parsed_ast) = compile_source_with_ast(source, &options)?;
     let initial_usage = board_context.0.variable_expansion_usage().1;
-    let root_layout = layout_source_board(&board_context, &options, None, public)?;
-    let ast = source_ast_raw(source, &options, options.target.as_deref(), true)?;
-    let root = target_metadata(root_layout, Some(ast), &options, &board_context)?;
 
     // d2wasm.Compile returns the complete board tree. A selected target is a
     // single-board request, so only enumerate children for the root request;
     // each child is laid out with the same options and explicit board target.
-    let board_paths: Vec<String> = if options
-        .target
-        .as_deref()
-        .is_none_or(|target| target.is_empty() || target == "*")
+    let board_paths: Vec<String> = if board_context.0.errors.is_empty()
+        && options
+            .target
+            .as_deref()
+            .is_none_or(|target| target.is_empty() || target == "*")
     {
         compiler::board_targets(&board_context.0, board_context.1)
             .into_iter()
@@ -1878,6 +1876,18 @@ fn compile_d2_target_json_with_policy(
     } else {
         Vec::new()
     };
+    // Go's compileBoard copies the document IR before constructing child
+    // Graph.ASTs. The copy shares field names with the parsed AST but clones
+    // scalar values, so config extraction and root formatting only update
+    // shared names in the child ASTs.
+    let child_ast_root = if board_paths.is_empty() {
+        board_context.1
+    } else {
+        board_context.0.arena.copy(board_context.1, None)
+    };
+    let root_layout = layout_source_board(&board_context, &options, None, public)?;
+    let mut root = target_metadata(root_layout, &options, &board_context)?;
+
     let mut boards = Vec::with_capacity(board_paths.len());
     if !board_paths.is_empty() {
         let mut child_options: serde_json::Value = if options_json.trim().is_empty() {
@@ -1904,7 +1914,6 @@ fn compile_d2_target_json_with_policy(
                 .restore_variable_expansion_used(initial_usage);
             let child_layout =
                 layout_source_board(&board_context, &child_source_options, None, public)?;
-            let child_ast = source_ast_raw(source, &options, Some(&path), false)?;
             let key = d2_rs_language::parse_key(path.as_bytes()).map_err(|e| e.to_string())?;
             let path_parts = key
                 .string_ida()
@@ -1926,12 +1935,7 @@ fn compile_d2_target_json_with_policy(
                 &path_boxes[..path_boxes.len() - 2],
             ))
             .map_err(|e| e.to_string())?;
-            let graph = target_metadata(
-                child_layout,
-                Some(child_ast),
-                &child_source_options,
-                &board_context,
-            )?;
+            let graph = target_metadata(child_layout, &child_source_options, &board_context)?;
             boards.push(TargetBoard {
                 path_parts,
                 parent_path,
@@ -1940,7 +1944,29 @@ fn compile_d2_target_json_with_policy(
             });
         }
     }
-    serde_json::to_string(&TargetResponse { root, boards }).map_err(|error| {
+    // The formatter mutates nodes shared with the IR. Finish layout before
+    // formatting, then encode children after formatting their shared names.
+    let (ast, formatted_source) =
+        source_ast_raw(&mut board_context, parsed_ast, options.target.as_deref())?;
+    root.set_ast(ast)?;
+    for board in &mut boards {
+        let ast = source_board_ast(&mut board_context.0, child_ast_root, &board.path)?;
+        board.graph.set_ast(encode_source_ast(&ast)?)?;
+    }
+    let formatted_source = if public {
+        formatted_source
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|error| format!("formatter returned invalid UTF-8: {error}"))?
+    } else {
+        None
+    };
+    serde_json::to_string(&TargetResponse {
+        root,
+        boards,
+        formatted_source,
+    })
+    .map_err(|error| {
         SourceCompileError::Other(format!("could not encode target metadata: {error}"))
     })
 }
@@ -1958,90 +1984,80 @@ fn compile_source_context_typed(
     source: &str,
     options: &SourceLayoutOptions,
 ) -> Result<SourceContext, SourceCompileError> {
-    let path = source_path(options.path.as_deref(), !options.files.is_empty());
-    let map = parse_source_map_typed(source, &path, options.utf16_positions)?;
-    compiler::compile_ir_with_options(
-        Shared::new(map),
-        compiler::CompileOptions {
-            import_opener: source_import_opener(&options.files),
-            utf16_positions: options.utf16_positions,
-        },
-    )
-    .map_err(|error| error.to_string().into())
+    compile_source_with_ast(source, options).map(|(context, _)| context)
 }
 
-fn source_ast_raw(
+fn compile_source_with_ast(
     source: &str,
     options: &SourceLayoutOptions,
-    target: Option<&str>,
-    format_selected: bool,
-) -> Result<Box<serde_json::value::RawValue>, String> {
-    // The AST is encoded where it is produced: later IR projections may share
-    // its nodes, and the response embeds the same bytes twice (`ast` and
-    // `source_graph.ast`) without building or cloning a JSON value tree.
-    // d2compiler.Compile retains the parsed document AST. Only child boards
-    // use d2ir.Map.AST(), which reconstructs their compiled semantic contents.
-    let is_root = target.is_none_or(|target| target.is_empty() || target == "*");
+) -> Result<(SourceContext, Shared<AstMap>), SourceCompileError> {
     let path = source_path(options.path.as_deref(), !options.files.is_empty());
-    let ast = Shared::new(parse_source_map(source, &path, options.utf16_positions)?);
-    let (mut compiler, root) = compiler::compile_ir_with_options(
+    let ast = Shared::new(parse_source_map_typed(
+        source,
+        &path,
+        options.utf16_positions,
+    )?);
+    let context = compiler::compile_ir_with_options(
         ast.clone(),
         compiler::CompileOptions {
             import_opener: source_import_opener(&options.files),
             utf16_positions: options.utf16_positions,
         },
     )
-    .map_err(|e| e.to_string())?;
-    let map = match target {
-        Some(target) if !target.is_empty() && target != "*" => {
-            let target = target.strip_suffix(".*").unwrap_or(target);
-            compiler::resolve_board_target(&compiler, root, target)
-                .map_err(|error| error.to_string())?
-        }
-        _ => root,
-    };
-    // compileBoard copies the IR before constructing child Graph.ASTs.
-    // Field names stay shared with the parsed AST; scalar values are cloned.
+    .map_err(|error| error.to_string())?;
+    Ok((context, ast))
+}
+
+type SourceAst = (Box<serde_json::value::RawValue>, Option<Vec<u8>>);
+
+fn source_ast_raw(
+    (compiler, root): &mut SourceContext,
+    ast: Shared<AstMap>,
+    target: Option<&str>,
+) -> Result<SourceAst, String> {
+    // The AST is encoded where it is produced: later IR projections may share
+    // its nodes, and the response embeds the same bytes twice (`ast` and
+    // `source_graph.ast`) without building or cloning a JSON value tree.
+    // d2compiler.Compile retains the parsed document AST. Only child boards
+    // use d2ir.Map.AST(), which reconstructs their compiled semantic contents.
+    if let Some(target) = target.filter(|target| !target.is_empty() && *target != "*") {
+        let ast = source_board_ast(compiler, *root, target)?;
+        // d2wasm.Compile formats only the selected graph for the returned FS.
+        d2_rs_language::format::format(&ast);
+        return Ok((encode_source_ast(&ast)?, None));
+    }
+    // Layout has already extracted the config, including formatting array
+    // scalars through the AST nodes that Graph.AST shares.
+    let formatted = d2_rs_language::format::format(&Child::Map(ast.clone()));
+    Ok((encode_source_ast(&*ast.read())?, Some(formatted)))
+}
+
+fn source_board_ast(
+    compiler: &mut compiler::Compiler,
+    root: d2_rs_core::ir::NodeId,
+    target: &str,
+) -> Result<Child, String> {
+    let target = target.strip_suffix(".*").unwrap_or(target);
+    let map = compiler::resolve_board_target(compiler, root, target)
+        .map_err(|error| error.to_string())?;
     let map = if matches!(compiler.arena.node(map), d2_rs_core::ir::Node::Field(_))
         && compiler.arena.map(map).is_none()
     {
         // compileBoardsField gives a mapless board an empty graph AST.
         compiler.arena.new_root()
-    } else if format_selected {
-        map
     } else {
-        let parent = compiler.arena.parent(map);
-        compiler.arena.copy(map, parent)
+        map
     };
-    if is_root || !format_selected {
-        // compileConfig formats array scalars through their actual AST nodes.
-        // The formatter's source-spelling caches are visible on Graph.AST.
-        compiler::extract_config_checked(&compiler, root).map_err(|e| {
-            e.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
-        // d2wasm.Compile formats g.AST for the returned FS before encoding
-        // the graph; formatting also populates quoted-string spelling caches.
-        d2_rs_language::format::format(&Child::Map(ast.clone()));
-    }
-    if is_root {
-        return serde_json::value::to_raw_value(&*ast.read())
-            .map_err(|error| format!("could not encode compiled AST: {error}"));
-    }
-    let ast = compiler
+    compiler
         .arena
         .ast(map)
-        .ok_or_else(|| "compiled graph has no AST projection".to_owned())?;
-    // d2wasm.Compile formats only g.AST for the returned FS. Enumerated
-    // child graphs retain their unformatted d2ir.Map.AST() projections.
-    // Field.Copy shares names with the root AST, whereas Scalar.Copy clones
-    // values: formatting the parsed root above preserves that distinction.
-    if format_selected {
-        d2_rs_language::format::format(&ast);
-    }
-    serde_json::value::to_raw_value(&ast)
+        .ok_or_else(|| "compiled graph has no AST projection".to_owned())
+}
+
+fn encode_source_ast(
+    ast: &impl serde::Serialize,
+) -> Result<Box<serde_json::value::RawValue>, String> {
+    serde_json::value::to_raw_value(ast)
         .map_err(|error| format!("could not encode compiled AST: {error}"))
 }
 
@@ -2145,11 +2161,11 @@ struct TargetBoard {
 struct TargetResponse {
     root: TargetMetadata,
     boards: Vec<TargetBoard>,
+    formatted_source: Option<String>,
 }
 
 fn target_metadata(
     (graph, layout, labels, styles, config): SourceLayout,
-    ast: Option<Box<serde_json::value::RawValue>>,
     options: &SourceLayoutOptions,
     (board_compiler, board_root): &SourceContext,
 ) -> Result<TargetMetadata, String> {
@@ -2254,17 +2270,7 @@ fn target_metadata(
     let source_graph_root = source_graph_metadata::root(&graph, &layout);
     let source_graph_theme = source_graph_metadata::theme(theme_id);
     let source_graph_data = source_config.graph_data();
-    let mut source_graph = source_graph_metadata::graph(&graph, &layout, &labels, is_root)?;
-    if let Some(ast) = &ast
-        && ast.get().contains("\"single_quoted_string\"")
-    {
-        let formatted_ast: serde_json::Value = serde_json::from_str(ast.get())
-            .map_err(|error| format!("could not decode compiled AST: {error}"))?;
-        source_graph_metadata::apply_formatted_reference_spellings(
-            &mut source_graph,
-            &formatted_ast,
-        );
-    }
+    let source_graph = source_graph_metadata::graph(&graph, &layout, &labels, is_root)?;
     let source_render_options = options
         .public_render_options
         .as_ref()
@@ -2289,11 +2295,24 @@ fn target_metadata(
         source_graph_data,
         source_graph,
         source_render_options,
-        ast,
+        ast: None,
     })
 }
 
 impl TargetMetadata {
+    fn set_ast(&mut self, ast: Box<serde_json::value::RawValue>) -> Result<(), String> {
+        if ast.get().contains("\"single_quoted_string\"") {
+            let formatted_ast = serde_json::from_str(ast.get())
+                .map_err(|error| format!("could not decode compiled AST: {error}"))?;
+            source_graph_metadata::apply_formatted_reference_spellings(
+                &mut self.source_graph,
+                &formatted_ast,
+            );
+        }
+        self.ast = Some(ast);
+        Ok(())
+    }
+
     fn serialize_entries<M: serde::ser::SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
         let graph = &self.graph;
         map.serialize_entry("nodes", &TargetNodes(self))?;
@@ -2337,6 +2356,9 @@ impl serde::Serialize for TargetResponse {
         let mut map = serializer.serialize_map(None)?;
         self.root.serialize_entries(&mut map)?;
         map.serialize_entry("boards", &self.boards)?;
+        if let Some(source) = &self.formatted_source {
+            map.serialize_entry("formatted_source", source)?;
+        }
         map.end()
     }
 }
@@ -3349,6 +3371,17 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|node| { node["kind"] == "edge" && node["path"] == "root.\"(a -> b)[0]\"" })
+        );
+    }
+
+    #[test]
+    fn public_compile_formats_the_compiled_markdown_ast() {
+        let source = "vars: { service: Kube }\na: |md\n  ${service} is a service\n|\n";
+        let target = compile_d2_target_json_with_policy(source, "{}", true).unwrap();
+        let target: serde_json::Value = serde_json::from_str(&target).unwrap();
+        assert_eq!(
+            target["formatted_source"],
+            "vars: {service: Kube}\na: |md\n  Kube is a service\n|\n"
         );
     }
 

@@ -33,7 +33,10 @@ mod recursive_edge_selector;
 mod scheduler;
 mod source_graph;
 mod style_colors;
-pub use source_graph::{find_board_base_ast, source_graph_json, source_graph_json_with_context};
+pub use source_graph::{
+    find_board_base_ast, source_graph_json, source_graph_json_and_format,
+    source_graph_json_with_context,
+};
 mod substitutions;
 mod summary;
 #[cfg(feature = "compiler-trace")]

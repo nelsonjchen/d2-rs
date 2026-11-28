@@ -4,6 +4,7 @@
 //! quality/inspection*.go over actual owner records and live point allocations.
 use super::*;
 use crate::internal::owner_groups::OwnerGroupKind;
+use crate::internal::routing::channel_safety::classify_crossing;
 use crate::internal::{ArenaGraph, OwnerGraphId, labels, limits};
 use crate::{EdgeId, LabelPosition, NodeId, ShapeKind};
 use limits::{Context, Error, WorkGuard};
@@ -372,13 +373,17 @@ pub(in crate::internal) fn inspect_owner(
                 work.step()?;
                 for j in 1..other.route.len() {
                     work.step()?;
-                    if crossing(
+                    let (scored, interior) = classify_crossing(
                         e.route.point(i - 1),
                         e.route.point(i),
                         other.route.point(j - 1),
                         other.route.point(j),
-                    ) {
+                    );
+                    if scored {
                         crossings += 1;
+                    }
+                    if interior && !e.is_curve && !other.is_curve {
+                        score.interior_crossings += 1;
                     }
                 }
             }

@@ -24,9 +24,9 @@ try {
   } else {
     await init();
   }
-  self.onmessage = async ({ data: { id, type, data } }) => {
+  self.onmessage = async ({ data: { id, type, data, serializedTarget } }) => {
     try {
-      const result = await handleWorkerRequest(await init(), type, data);
+      const result = await handleWorkerRequest(await init(), type, data, serializedTarget);
       self.postMessage({ id, type: "result", data: result });
     } catch (error) {
       self.postMessage({ id, type: "error", error: error?.message || String(error) });

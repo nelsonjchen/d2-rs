@@ -1896,6 +1896,37 @@ fn race_seed_layouts(
             winner = refined;
         }
     }
+    let routes_refined = routing::supports_route_refinements(&input)
+        && consider_optional_proposal(cancellation.as_ref(), || {
+            with_cancellation(cancellation.as_ref(), || {
+                routing::refine_fan_lanes(&mut winner.value.graph, None, winner.seed).map(Some)
+            })
+        })?
+        .unwrap_or(false);
+    if routes_refined {
+        for edge in winner.value.graph.member_edges() {
+            if let Some(route) = winner.value.result.routes.get_mut(&edge.input_id) {
+                let points = edge.route.read();
+                if route.as_slice() != &*points {
+                    *route = points.clone();
+                }
+            }
+        }
+    }
+    let moved_tile = pinned_near::tighten_pinned_near(&input, &mut winner.value.graph);
+    if let Some(tile) = moved_tile {
+        let node = &winner.value.graph.nodes[tile.0 as usize];
+        if let Some(bounds) = winner.value.result.boxes.get_mut(&node.input_id) {
+            bounds.origin = winner.value.graph.position(tile).expect("positioned tile");
+        }
+    }
+    if routes_refined || moved_tile.is_some() {
+        winner.value.result.report.score = evaluation::evaluate_layout(
+            &input,
+            &winner.value.result.boxes,
+            &winner.value.result.routes,
+        );
+    }
     winner.value.result.report = LayoutReport {
         selected_seed: winner.seed,
         selected_pass: 0,
@@ -2479,6 +2510,11 @@ fn route_existing_impl(
         .map(|edge| edge.0 as usize)
         .collect::<BTreeSet<_>>();
     routing::route_existing_owner(&mut pipeline.graph, requested, seed, cancellation)?;
+    if routing::supports_route_refinements(&canonical) {
+        with_cancellation(cancellation, || {
+            routing::refine_fan_lanes(&mut pipeline.graph, Some(requested), seed)
+        })?;
+    }
     let boxes = pipeline
         .graph
         .nodes

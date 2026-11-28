@@ -683,16 +683,13 @@ fn recompile(map: Map, options: &MoveOptions) -> Result<(String, serde_json::Val
     compiled_result(&compiler, root, ast).map_err(fail)
 }
 
-// d2oracle's public result is formatted before graph JSON serialization. The
-// formatter fills raw quoted-string text in the same AST used by references.
 fn compiled_result(
     compiler: &compiler::Compiler,
     root: ir::NodeId,
     ast: Shared<Map>,
 ) -> Result<(String, serde_json::Value), String> {
-    let source =
-        String::from_utf8(format::format(&Child::Map(ast.clone()))).expect("formatter emits UTF-8");
-    let graph =
-        compiler::source_graph_json(compiler, root, ast).map_err(|error| error.to_string())?;
+    let (source, graph) = compiler::source_graph_json_and_format(compiler, root, ast)
+        .map_err(|error| error.to_string())?;
+    let source = String::from_utf8(source).expect("formatter emits UTF-8");
     Ok((source, graph))
 }

@@ -18,6 +18,38 @@ impl Compiler {
         e.map = Some(map);
         map
     }
+    pub(super) fn clear_edge_property(&mut self, map: NodeId, field: NodeId) {
+        // Property references share the selector's context with its edge.
+        // Removing an attribute must skip endpoint-reference deletion.
+        let Node::Map(properties) = self.arena.node(map) else {
+            unreachable!()
+        };
+        let fields = properties.fields.as_deref().unwrap_or_default();
+        let Some(index) = fields.iter().position(|&id| id == field) else {
+            return;
+        };
+        let last = fields.len() == 1;
+        self.arena.remove_field(map, index);
+        if last
+            && let Some(holder) = self.arena.parent(map)
+            && let Node::Field(holder_field) = self.arena.node(holder)
+            && holder_field.name.unquoted_string.is_some()
+            && holder_field.name.with_scalar_bytes(|name| {
+                ast::keywords::RESERVED_KEYWORD_HOLDERS
+                    .iter()
+                    .any(|keyword| name.eq_ignore_ascii_case(keyword.as_bytes()))
+            })
+            && let Some(parent) = self.arena.parent_map(holder)
+            && let Node::Map(properties) = self.arena.node(parent)
+            && let Some(index) = properties
+                .fields
+                .iter()
+                .flatten()
+                .position(|&id| id == holder)
+        {
+            self.arena.remove_field(parent, index);
+        }
+    }
     pub(super) fn compile_edges(&mut self, context: Shared<RefContext>) {
         let common = context.read().key.as_ref().unwrap().read().key.clone();
         let scope = context.read().scope_map.unwrap();
@@ -56,8 +88,9 @@ impl Compiler {
                 let key = key.read();
                 (key.primary.clone(), key.value.clone(), key.edge_key.clone())
             };
-            let null = primary.null.is_some() || value.null.is_some();
-            if !id.glob && null {
+            let clearing = primary.null.is_some() || value.null.is_some();
+            let delete_edge = clearing && edge_key.is_none();
+            if !id.glob && delete_edge {
                 self.arena.delete_edge(scope, Some(&id));
                 continue;
             }
@@ -73,13 +106,13 @@ impl Compiler {
                 .clone();
             context = Shared::new(next);
             let edge_ast = context.read().edge.clone().unwrap();
-            let edges = if id.index.is_some() || id.glob {
-                let edges = self.query_edges(scope, &id, &context);
+            let edges = if id.index.is_some() || id.glob || clearing {
+                let mut edges = self.query_edges(scope, &id, &context);
                 if self.stopped() {
                     return;
                 }
                 if edges.is_empty() {
-                    if !id.glob {
+                    if !id.glob && !clearing {
                         self.errors.push(error(
                             &ast::Child::Edge(edge_ast.clone()),
                             "indexed edge does not exist",
@@ -87,32 +120,30 @@ impl Compiler {
                     }
                     continue;
                 }
-                for edge in &edges {
-                    if null {
-                        let Node::Edge(e) = self.arena.node(*edge) else {
+                edges.retain(|&edge| {
+                    if self.stopped() || !self.filter_value_map(edge, context.clone()) {
+                        return false;
+                    }
+                    if delete_edge {
+                        let Node::Edge(e) = self.arena.node(edge) else {
                             unreachable!()
                         };
                         let id = e.id.as_ref().unwrap().read().clone();
-                        self.arena.delete_edge(scope, Some(&id));
-                        continue;
-                    }
-                    if !self.filter_value_map(*edge, context.clone()) {
-                        continue;
+                        let map = self.arena.parent_map(edge).expect("edge map");
+                        self.arena.delete_edge(map, Some(&id));
+                        return false;
                     }
                     if let Some(suspension) =
                         primary.suspension.as_ref().or(value.suspension.as_ref())
                         && !self.lazy_glob_being_applied
                     {
-                        if !self.filter_value_map(*edge, context.clone()) {
-                            continue;
-                        }
                         let suspended = suspension.read().value;
-                        let Node::Edge(e) = self.arena.node_mut(*edge) else {
+                        let Node::Edge(e) = self.arena.node_mut(edge) else {
                             unreachable!()
                         };
                         e.suspended = suspended;
                         if !suspended {
-                            self.unsuspend_endpoints(*edge, scope)
+                            self.unsuspend_endpoints(edge, scope)
                         }
                     }
                     let reference = Shared::new(EdgeReference {
@@ -120,7 +151,7 @@ impl Compiler {
                         due_to_glob: !self.glob_ref_context_stack.is_empty(),
                         due_to_lazy_glob: self.lazy_glob_being_applied,
                     });
-                    let Node::Edge(e) = self.arena.node_mut(*edge) else {
+                    let Node::Edge(e) = self.arena.node_mut(edge) else {
                         unreachable!()
                     };
                     e.append_reference(reference);
@@ -136,7 +167,8 @@ impl Compiler {
                         edge_ast.read().dst.clone().unwrap(),
                         context.clone(),
                     );
-                }
+                    true
+                });
                 edges
             } else {
                 let (edges, err) = self.create_edges(scope, &id, &context);

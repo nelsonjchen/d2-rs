@@ -440,6 +440,22 @@ mod trial_geometry;
 use loop_offsets::*;
 #[path = "engine/compound_routes.rs"]
 mod compound_routes;
+#[path = "engine/pinned_near.rs"]
+mod pinned_near;
+
+// Source and native graphs can establish the selection refinements' style
+// preconditions. The lightweight D2 render projection keeps validation
+// scalars but omits other authored styles and decorations.
+fn has_complete_refinement_styles(input: &crate::Graph) -> bool {
+    if let Some(source) = &input.source_metadata {
+        return source.objects.len() == input.nodes.len()
+            && source.edges.len() == input.edges.len();
+    }
+    input
+        .nodes()
+        .all(|(_, node)| node.d2_authored_geometry.is_none())
+        && input.d2_edge_validation.iter().all(Option::is_none)
+}
 #[cfg(test)]
 #[path = "loops/offsets_tests.rs"]
 mod loop_offsets_tests;

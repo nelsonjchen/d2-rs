@@ -67,7 +67,7 @@ fn same_direction(a: Point, b: Point, c: Point, d: Point) -> bool {
     };
     first.x * second.x + first.y * second.y > 0.0 && first.x * second.y == first.y * second.x
 }
-fn orthogonal(points: &RoutePoints) -> bool {
+pub(super) fn orthogonal(points: &RoutePoints) -> bool {
     for i in 0..points.len() {
         let Some(p) = points.slot(i).map(|p| p.get()) else {
             return false;
@@ -163,7 +163,7 @@ fn point_on_segment(p: Point, a: Point, b: Point) -> bool {
         && p.y >= a.y.go_min(b.y) - EPSILON
         && p.y <= a.y.go_max(b.y) + EPSILON
 }
-fn segments_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
+pub(super) fn segments_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
     a.x.go_min(b.x).go_max(c.x.go_min(d.x)) <= a.x.go_max(b.x).go_min(c.x.go_max(d.x))
         && a.y.go_min(b.y).go_max(c.y.go_min(d.y)) <= a.y.go_max(b.y).go_min(c.y.go_max(d.y))
 }
@@ -570,9 +570,10 @@ fn candidate_safe(
     }
     Ok(true)
 }
-fn label_boxes(
+pub(super) fn label_boxes(
     graph: &ArenaGraph,
     guard: &RouteAtomicGuard<'_>,
+    include_paint: bool,
 ) -> Result<Vec<Rect>, RouteStageError> {
     let mut boxes = Vec::new();
     let node_count = graph.owner_graph_view(OwnerGraphId(0)).unwrap().nodes.len();
@@ -602,8 +603,19 @@ fn label_boxes(
         }
         if let Some(label) = &e.label
             && label.position != LabelPosition::Unset
-            && let Some(rect) = labels::label_rect(e, label.position, label.percentage)
+            && let Some(mut rect) = labels::label_rect(e, label.position, label.percentage)
         {
+            if include_paint {
+                let (x, y) = if e.style.fill.as_ref().is_some_and(|fill| !fill.is_empty()) {
+                    (4.0, 3.0)
+                } else {
+                    (2.0, 0.0)
+                };
+                rect.origin.x -= x;
+                rect.origin.y -= y;
+                rect.size.width += 2.0 * x;
+                rect.size.height += 2.0 * y;
+            }
             boxes.push(rect);
         }
         for target in [false, true] {
@@ -655,7 +667,7 @@ fn shortcut_guarded(
             return Ok(());
         }
         if boxes.is_none() {
-            boxes = Some(label_boxes(graph, guard)?);
+            boxes = Some(label_boxes(graph, guard, false)?);
         }
         let mut best = e.route.clone();
         let mut best_length = length(&best);

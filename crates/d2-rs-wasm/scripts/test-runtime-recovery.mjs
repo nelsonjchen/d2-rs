@@ -134,6 +134,14 @@ try {
   assert.equal(healthy.type, "result");
   assert.equal(healthy.data.source, "a -> b");
   assert.ok(healthy.data.layout);
+
+  worker.postMessage({ ...request, id: 3, serializedTarget: true });
+  const serialized = (await once(worker, "message", { signal }))[0];
+  assert.equal(serialized.id, 3);
+  assert.equal(serialized.type, "result");
+  const { formatted_source, ...target } = JSON.parse(serialized.data.targetJson);
+  assert.equal(formatted_source, healthy.data.fs.index);
+  assert.deepEqual(target, healthy.data.target);
 } finally {
   await worker.terminate();
 }

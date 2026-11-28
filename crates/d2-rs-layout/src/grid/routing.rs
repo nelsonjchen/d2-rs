@@ -1,0 +1,525 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use super::LABEL_PADDING;
+use d2_rs_core::{
+    CancellationToken, Edge, EdgeId, Graph, LabelPosition, LayoutError, LayoutResult, NodeId,
+    Point, Rect, Size, go_fmadd, route_label,
+};
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct Lanes {
+    count: usize,
+    used: usize,
+    labels: usize,
+    label_size: Size,
+    first: Option<EdgeId>,
+}
+
+pub(super) fn route_edges(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    edges: &[(EdgeId, &Edge)],
+    origin: Point,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), LayoutError> {
+    let pair = |edge: &Edge| (edge.source.min(edge.target), edge.source.max(edge.target));
+    let mut groups = HashMap::<_, Lanes>::with_capacity(edges.len());
+    for &(id, edge) in edges {
+        let lanes = groups.entry(pair(edge)).or_default();
+        lanes.count += 1;
+        if let Some(label) = graph.edge_label(id).filter(|label| !label.text.is_empty()) {
+            lanes.labels += 1;
+            lanes.label_size.width = lanes.label_size.width.max(label.size.width);
+            lanes.label_size.height = lanes.label_size.height.max(label.size.height);
+        }
+    }
+    for &(id, edge) in edges {
+        if let Some(error) = cancellation.and_then(CancellationToken::error) {
+            return Err(error);
+        }
+        let lanes = groups
+            .get_mut(&pair(edge))
+            .expect("registered routing pair");
+        let source = result.boxes[&edge.source];
+        let target = result.boxes[&edge.target];
+        let points = route(graph, id, edge, source, target, lanes);
+        let points = d2_rs_dagre::trace_placed_edge_polyline(
+            graph,
+            id,
+            source,
+            target,
+            Some(&result.node_labels),
+            points,
+        )
+        .expect("placed grid edge has both endpoints");
+        result.routes.insert(id, points);
+        result.route_curves.insert(id, false);
+        super::set_grid_edge_label(graph, result, id);
+        if lanes.labels > 1
+            && edge.source != edge.target
+            && graph
+                .edge_label(id)
+                .is_some_and(|label| !label.text.is_empty())
+        {
+            if lanes.count == 2 {
+                if let Some(first) = lanes.first {
+                    separate_captions(graph, result, first, id, origin);
+                } else {
+                    lanes.first = Some(id);
+                }
+            } else {
+                fan_out_caption(graph, result, id, source, target, lanes);
+            }
+        }
+        lanes.used += 1;
+    }
+    Ok(())
+}
+
+fn table_port_y(graph: &Graph, node: NodeId, rect: Rect, column: Option<usize>) -> Option<f64> {
+    let row_height = rect.size.height / (graph.table_column_count(node)? + 1) as f64;
+    Some(go_fmadd(1.5 + column? as f64, row_height, rect.origin.y))
+}
+
+fn route(
+    graph: &Graph,
+    id: EdgeId,
+    edge: &Edge,
+    source: Rect,
+    target: Rect,
+    lanes: &Lanes,
+) -> Vec<Point> {
+    let columns = graph.edge_table_columns(id);
+    let source_row = table_port_y(graph, edge.source, source, columns.source);
+    let target_row = table_port_y(graph, edge.target, target, columns.target);
+    let mut a = source.center();
+    let mut b = target.center();
+    a.y = source_row.unwrap_or(a.y);
+    b.y = target_row.unwrap_or(b.y);
+    let has_row = source_row.is_some() || target_row.is_some();
+    let index = lanes.used;
+    let reach = go_fmadd(16.0, index as f64, 24.0);
+    let lane = index as f64 - (lanes.count - 1) as f64 / 2.0;
+    let point = |x, y| Point { x, y };
+
+    if edge.source == edge.target {
+        let right = source.right() + reach;
+        if a.y == b.y && has_row {
+            let left = source.origin.x - reach;
+            let top = source.origin.y - reach;
+            return vec![
+                a,
+                point(right, a.y),
+                point(right, top),
+                point(left, top),
+                point(left, b.y),
+                b,
+            ];
+        }
+        if a.y == b.y {
+            a.y -= source.size.height / 4.0;
+            b.y += source.size.height / 4.0;
+        }
+        return vec![a, point(right, a.y), point(right, b.y), b];
+    }
+
+    let source_right = source.right();
+    let target_right = target.right();
+    let source_left = source.origin.x;
+    let target_left = target.origin.x;
+    if has_row {
+        let rightward = source_right < target_left;
+        let leftward = target_right < source_left;
+        if rightward || leftward {
+            if source_row.is_some() {
+                a.x = if rightward { source_right } else { source_left };
+            }
+            if target_row.is_some() {
+                b.x = if leftward { target_right } else { target_left };
+            }
+            if lanes.count > 1 {
+                let mid_x = if rightward {
+                    (source_right + target_left) / 2.0
+                } else {
+                    (target_right + source_left) / 2.0
+                };
+                let mid_y = go_fmadd(30.0, lane, (a.y + b.y) / 2.0);
+                return vec![a, point(mid_x, mid_y), b];
+            }
+        } else if source_right == target_left || target_right == source_left {
+            let (start, end) = if target_right == source_left {
+                (source_right + reach, target_left - reach)
+            } else {
+                (source_left - reach, target_right + reach)
+            };
+            let top = source.origin.y.min(target.origin.y) - reach;
+            return vec![
+                a,
+                point(start, a.y),
+                point(start, top),
+                point(end, top),
+                point(end, b.y),
+                b,
+            ];
+        } else {
+            let x = source_right.max(target_right) + reach;
+            return vec![a, point(x, a.y), point(x, b.y), b];
+        }
+    } else if touching_faces(source, target) {
+        if source_right == target_left || target_right == source_left {
+            let gap = go_fmadd(
+                16.0_f64.max(lanes.label_size.height + 2.0 * LABEL_PADDING),
+                (index / 2) as f64,
+                24.0,
+            );
+            let y = if index.is_multiple_of(2) {
+                source.origin.y.min(target.origin.y) - gap
+            } else {
+                source.bottom().max(target.bottom()) + gap
+            };
+            return vec![a, point(a.x, y), point(b.x, y), b];
+        }
+        let gap = go_fmadd(
+            16.0_f64.max(lanes.label_size.width + 2.0 * LABEL_PADDING),
+            (index / 2) as f64,
+            24.0,
+        );
+        let x = if index.is_multiple_of(2) {
+            source_right.max(target_right) + gap
+        } else {
+            source_left.min(target_left) - gap
+        };
+        return vec![a, point(x, a.y), point(x, b.y), b];
+    } else if lanes.count > 1 {
+        let horizontal = (a.x - b.x).abs() >= (a.y - b.y).abs();
+        let offset = lane * lane_spacing(source, target, lanes.count, horizontal);
+        if horizontal {
+            a.y += offset;
+            b.y += offset;
+        } else {
+            a.x += offset;
+            b.x += offset;
+        }
+    }
+    vec![a, b]
+}
+
+fn touching_faces(a: Rect, b: Rect) -> bool {
+    ((a.right() == b.origin.x || b.right() == a.origin.x)
+        && a.origin.y <= b.bottom()
+        && b.origin.y <= a.bottom())
+        || ((a.bottom() == b.origin.y || b.bottom() == a.origin.y)
+            && a.origin.x <= b.right()
+            && b.origin.x <= a.right())
+}
+
+fn lane_spacing(a: Rect, b: Rect, count: usize, horizontal: bool) -> f64 {
+    let span = if horizontal {
+        a.size.height.min(b.size.height)
+    } else {
+        a.size.width.min(b.size.width)
+    };
+    30.0_f64.min(0.7 * span / (count - 1) as f64)
+}
+
+fn separate_captions(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    first: EdgeId,
+    second: EdgeId,
+    origin: Point,
+) {
+    use LabelPosition::{InsideMiddleCenter, OutsideBottomCenter, OutsideTopCenter};
+    let positions = [InsideMiddleCenter, OutsideTopCenter, OutsideBottomCenter];
+    let boxes = |id| {
+        let route = local_route(&result.routes[&id], origin);
+        positions.map(|position| label_box(graph, result, id, position, &route).unwrap())
+    };
+    let [a, b] = [boxes(first), boxes(second)];
+    if !a[0].overlaps(b[0]) {
+        return;
+    }
+    for (i, j) in [
+        (1, 2),
+        (2, 1),
+        (1, 1),
+        (2, 2),
+        (0, 1),
+        (0, 2),
+        (1, 0),
+        (2, 0),
+    ] {
+        if !a[i].overlaps(b[j]) {
+            result.edge_labels.get_mut(&first).unwrap().position = positions[i];
+            result.edge_labels.get_mut(&second).unwrap().position = positions[j];
+            break;
+        }
+    }
+}
+
+fn fan_out_caption(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    id: EdgeId,
+    source: Rect,
+    target: Rect,
+    lanes: &Lanes,
+) {
+    let (a, b) = (source.center(), target.center());
+    let horizontal = (a.x - b.x).abs() >= (a.y - b.y).abs();
+    let extent = if horizontal {
+        lanes.label_size.height
+    } else {
+        lanes.label_size.width
+    };
+    let step = extent + 2.0 * LABEL_PADDING;
+    if step <= lane_spacing(source, target, lanes.count, horizontal) {
+        return;
+    }
+    let route = result.routes.get_mut(&id).unwrap();
+    let columns = graph.edge_table_columns(id);
+    if route.len() != 2
+        && !(route.len() == 3 && (columns.source.is_some() || columns.target.is_some()))
+    {
+        return;
+    }
+    let p = route[0];
+    let q = route[route.len() - 1];
+    let mut mid = route_label::interpolate(p, q, 0.5);
+    let lane = lanes.used as f64 - (lanes.count - 1) as f64 / 2.0;
+    if horizontal {
+        mid.y = go_fmadd(lane, step, (a.y + b.y) / 2.0);
+    } else {
+        mid.x = go_fmadd(lane, step, (a.x + b.x) / 2.0);
+    }
+    *route = vec![
+        p,
+        route_label::interpolate(p, route[1], 0.15),
+        mid,
+        route_label::interpolate(q, route[route.len() - 2], 0.15),
+        q,
+    ];
+    let length = route_label::length(route);
+    if length > 0.0 {
+        let label = result.edge_labels.get_mut(&id).unwrap();
+        label.position = LabelPosition::UnlockedMiddle;
+        label.percentage = route_label::length(&route[..3]) / length;
+        result.edge_label_percentage_commits.insert(id);
+    }
+}
+
+fn label_box(
+    graph: &Graph,
+    result: &LayoutResult,
+    id: EdgeId,
+    position: LabelPosition,
+    route: &[Point],
+) -> Option<Rect> {
+    let label = result.edge_labels.get(&id)?;
+    if label.text.is_empty() {
+        return None;
+    }
+    let origin = route_label::top_left(
+        route,
+        position,
+        stroke_width(graph, id),
+        label.percentage,
+        label.size,
+    )?;
+    Some(Rect {
+        origin,
+        size: label.size,
+    })
+}
+
+// Go lays out the grid at (0, 0) and rounds captions before applying padding.
+// Rounding in the eventual frame changes half-integers crossing zero.
+fn local_route(route: &[Point], origin: Point) -> Cow<'_, [Point]> {
+    if origin == Point::default() {
+        return Cow::Borrowed(route);
+    }
+    Cow::Owned(
+        route
+            .iter()
+            .map(|point| Point {
+                x: point.x - origin.x,
+                y: point.y - origin.y,
+            })
+            .collect(),
+    )
+}
+
+// d2grid.routeBounds fits the decorated route using the same route-label
+// geometry as target export. Route coordinates here are still unrounded.
+pub(super) fn bounds(
+    graph: &Graph,
+    result: &LayoutResult,
+    id: EdgeId,
+    bounds: Rect,
+    origin: Point,
+) -> Rect {
+    let mut left = bounds.origin.x;
+    let mut top = bounds.origin.y;
+    let mut right = bounds.right();
+    let mut bottom = bounds.bottom();
+    let route = &result.routes[&id];
+    let mut include = |origin: Point, size: Size| {
+        left = left.min(origin.x);
+        top = top.min(origin.y);
+        right = right.max(origin.x + size.width);
+        bottom = bottom.max(origin.y + size.height);
+    };
+    for &point in route {
+        include(point, Size::default());
+    }
+    let label = result
+        .edge_labels
+        .get(&id)
+        .filter(|label| !label.text.is_empty());
+    let icon = graph.edge_icon(id).is_some();
+    let arrowhead_labels = graph
+        .edge_arrowhead_labels
+        .get(id.0 as usize)
+        .filter(|labels| labels.source.is_some() || labels.target.is_some());
+    if label.is_some() || icon || arrowhead_labels.is_some() {
+        let route = local_route(route, origin);
+        let route = route.as_ref();
+        let mut include_local = |point: Point, size| {
+            include(
+                Point {
+                    x: point.x + origin.x,
+                    y: point.y + origin.y,
+                },
+                size,
+            );
+        };
+        let label = label.and_then(|label| label_box(graph, result, id, label.position, route));
+        if let Some(rect) = label {
+            include_local(rect.origin, rect.size);
+        }
+        if icon {
+            let size = Size {
+                width: 32.0,
+                height: 32.0,
+            };
+            let icon_origin = if let Some(label) = label {
+                Some(Point {
+                    x: label.origin.x - 8.0 - size.width,
+                    y: label.origin.y + label.size.height / 2.0 - size.height / 2.0,
+                })
+            } else {
+                route_label::top_left(
+                    route,
+                    graph
+                        .edge_icon_position(id)
+                        .unwrap_or(LabelPosition::InsideMiddleCenter),
+                    stroke_width(graph, id),
+                    -1.0,
+                    size,
+                )
+            };
+            if let Some(icon_origin) = icon_origin {
+                include_local(icon_origin, size);
+            }
+        }
+        if let Some(labels) = arrowhead_labels {
+            for (label, target) in [
+                (labels.source.as_ref(), false),
+                (labels.target.as_ref(), true),
+            ] {
+                if let Some(label) = label.filter(|label| !label.text.is_empty())
+                    && let Some(caption) = arrowhead_caption(graph, id, route, label.size, target)
+                {
+                    include_local(caption, label.size);
+                }
+            }
+        }
+    }
+    if (left, top, right, bottom)
+        == (
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.right(),
+            bounds.bottom(),
+        )
+    {
+        return bounds;
+    }
+    Rect {
+        origin: Point { x: left, y: top },
+        size: Size {
+            width: right - left,
+            height: bottom - top,
+        },
+    }
+}
+
+fn arrowhead_caption(
+    graph: &Graph,
+    id: EdgeId,
+    route: &[Point],
+    size: Size,
+    target: bool,
+) -> Option<Point> {
+    let index = if target { route.len() - 2 } else { 0 };
+    let (start, end) = (route[index], route[index + 1]);
+    let (dx, dy) = (end.x - start.x, end.y - start.y);
+    let length = (dx * dx + dy * dy).sqrt();
+    let (nx, ny) = (dy / length, -dx / length);
+    let shift = go_fmadd(
+        ny.abs(),
+        size.width / 2.0 + LABEL_PADDING,
+        nx.abs() * (size.height / 2.0 + LABEL_PADDING),
+    );
+    let length = route_label::length(route);
+    let fraction = if length > 0.0 { shift / length } else { 0.0 };
+    let percentage = if target { 1.0 - fraction } else { fraction };
+    let stroke = stroke_width(graph, id);
+    let mut origin =
+        route_label::top_left(route, LabelPosition::UnlockedTop, stroke, percentage, size)?;
+    let arrows = graph.edge_arrows(id);
+    let shapes = graph.edge_arrowheads(id);
+    fn arrow(enabled: bool, shape: Option<&str>) -> Option<&str> {
+        enabled
+            .then(|| shape.unwrap_or("triangle"))
+            .filter(|shape| *shape != "none")
+    }
+    let target_shape = if target {
+        arrow(arrows.target, shapes.target.as_deref())
+    } else {
+        None
+    };
+    let shape = target_shape.or_else(|| arrow(arrows.source, shapes.source.as_deref()));
+    let (base, multiplier) = match shape {
+        Some("triangle" | "arrow") => (4.0, 4.0),
+        Some("unfilled-triangle") => (7.0, 4.0),
+        Some("line") => (0.0, 8.0),
+        Some("filled-diamond") => (7.0, 3.5),
+        Some("diamond") => (9.0, 4.5),
+        Some("cross") => (7.0, 5.0),
+        Some("filled-circle" | "circle") => (8.0, 5.0),
+        Some("filled-box" | "box") => (6.0, 5.0),
+        Some("cf-one" | "cf-many" | "cf-one-required" | "cf-many-required") => (9.0, 4.5),
+        _ => (0.0, 0.0),
+    };
+    let arrow_size = go_fmadd(stroke.max(2.0), multiplier, base);
+    let offset = arrow_size / 2.0 + 2.0 - stroke / 2.0 - LABEL_PADDING;
+    if offset > 0.0 {
+        origin.x = go_fmadd(nx, offset, origin.x);
+        origin.y = go_fmadd(ny, offset, origin.y);
+    }
+    Some(origin)
+}
+
+fn stroke_width(graph: &Graph, id: EdgeId) -> f64 {
+    graph
+        .edge_styles
+        .get(id.0 as usize)
+        .and_then(|style| style.stroke_width.as_deref())
+        .and_then(d2_rs_core::parse_d2_float)
+        .map_or(2.0, f64::round)
+}

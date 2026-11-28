@@ -411,7 +411,9 @@ pub(in crate::graph_edit) fn delete(
             options.board_path.join(" ")
         ))
     })?;
-    if reserved(&ast, &compiler, selected, &base_ast, &mut key, options).map_err(&fail)? {
+    if reserved(&ast, &compiler, selected, &base_ast, &mut key, options).map_err(&fail)?
+        || key.edge_key.is_some()
+    {
         let (source, graph) = recompile(ast.read().clone(), options).map_err(fail)?;
         return Ok(DeleteObjectResult { source, graph });
     }

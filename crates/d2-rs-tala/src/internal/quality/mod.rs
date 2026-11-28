@@ -5,7 +5,7 @@
 //! Input must be validated and labels positioned by the upstream-shaped adapter.
 use super::routing::{
     channel_points::go_hypot,
-    channel_safety::crossing,
+    channel_safety::classify_crossing,
     channel_solver::{maximum, minimum},
 };
 use crate::{Point, Rect};
@@ -40,6 +40,7 @@ pub(super) struct Metrics {
     pub node_overlaps: u64,
     pub route_obstructions: u64,
     pub text_occlusions: u64,
+    pub interior_crossings: u64,
     pub crossings: f64,
     pub detour: f64,
     pub route_length: f64,
@@ -165,7 +166,11 @@ pub(super) fn inspect<E>(
                 work(1)?;
                 for b in edges[other].points.windows(2) {
                     work(1)?;
-                    score.crossings += f64::from(crossing(a[0], a[1], b[0], b[1]));
+                    let (scored, interior) = classify_crossing(a[0], a[1], b[0], b[1]);
+                    score.crossings += f64::from(scored);
+                    if interior && !edges[index].curve && !edges[other].curve {
+                        score.interior_crossings += 1;
+                    }
                 }
             }
         }

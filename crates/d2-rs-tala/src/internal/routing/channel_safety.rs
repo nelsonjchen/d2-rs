@@ -32,18 +32,34 @@ fn equal_signs(a: f64, b: f64) -> bool {
     (a > 0.0 && b > 0.0) || (a == 0.0 && b == 0.0) || (a < 0.0 && b < 0.0)
 }
 pub(in crate::internal) fn crossing(a: Point, b: Point, c: Point, d: Point) -> bool {
-    if equal_signs(orientation(a, b, c), orientation(a, b, d))
-        || equal_signs(orientation(c, d, a), orientation(c, d, b))
-    {
-        return false;
+    classify_crossing(a, b, c, d).0
+}
+pub(in crate::internal) fn classify_crossing(
+    a: Point,
+    b: Point,
+    c: Point,
+    d: Point,
+) -> (bool, bool) {
+    let abc = orientation(a, b, c);
+    let abd = orientation(a, b, d);
+    if equal_signs(abc, abd) {
+        return (false, false);
+    }
+    let cda = orientation(c, d, a);
+    let cdb = orientation(c, d, b);
+    if equal_signs(cda, cdb) {
+        return (false, false);
+    }
+    if abc != 0.0 && abd != 0.0 && cda != 0.0 && cdb != 0.0 {
+        return (true, true);
     }
     if a.x == b.x && (a.x == c.x || a.x == d.x) {
-        return false;
+        return (false, false);
     }
     if a.y == b.y && (a.y == c.y || a.y == d.y) {
-        return false;
+        return (false, false);
     }
-    true
+    (true, false)
 }
 pub(super) fn overlap(a: Point, b: Point, c: Point, d: Point) -> f64 {
     if a.x == b.x && c.x == d.x && a.x == c.x {

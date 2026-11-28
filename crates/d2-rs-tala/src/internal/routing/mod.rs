@@ -272,6 +272,7 @@ mod fibheap;
 mod hierarchy;
 mod interactions;
 mod nudge;
+mod ordinary_fan_lanes;
 mod priority_queue;
 mod route_directions;
 mod route_geometry;
@@ -306,6 +307,7 @@ pub(super) use crosshatch::crosshatch_with_budget;
 pub(super) use dejitter::dejitter;
 pub(super) use hierarchy::top_down_left_right_edge_order;
 pub(super) use nudge::nudge_edge_channels_with_budget;
+pub(super) use ordinary_fan_lanes::{refine_fan_lanes, supports_route_refinements};
 pub(super) use route_search_guard::{
     LocalRouteSearchWork, MAX_EDGE_ROUTING_STAGE_WORK_UNITS, MAX_ROUTE_SEARCH_WORK_UNITS,
     MAX_ROUTE_STAGE_WORK_UNITS, RouteStageWork,

@@ -25,3 +25,32 @@ fn source_labels_precede_measurement_text_transforms() {
     assert_eq!(labels[&object], "X");
     assert_eq!(graph.edge_label(edge).unwrap().text, "Hi");
 }
+
+#[test]
+fn null_edge_property_selectors_preserve_connections_and_other_style() {
+    let edges =
+        "a -> b: {style.stroke: red; style.stroke-width: 3}\na -> b: {style.stroke: blue}\n";
+    for (selector, expected) in [
+        ("(a -> b)[0]", [None, Some("blue")]),
+        ("(a -> b)", [None, None]),
+        ("(a -> b)[*]", [None, None]),
+        ("(a -> b)[3]", [Some("red"), Some("blue")]),
+    ] {
+        let input = format!("{edges}{selector}.style.stroke: null\n");
+        let parsed = parse("index.d2", input.as_bytes(), None);
+        assert!(parsed.error.is_none(), "{selector}: {:?}", parsed.error);
+        let ast = Shared::new(parsed.map);
+        let (compiled, root) = compiler::compile_ir(ast.clone()).unwrap();
+        let graph = compiler::source_graph_json(&compiled, root, ast).unwrap();
+        let edges = graph["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 2, "{selector}");
+        for (edge, stroke) in edges.iter().zip(expected) {
+            assert_eq!(
+                edge["attributes"]["style"]["stroke"]["value"].as_str(),
+                stroke,
+                "{selector}"
+            );
+        }
+        assert_eq!(edges[0]["attributes"]["style"]["strokeWidth"]["value"], "3");
+    }
+}

@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod symbols;
+
 const MAX_DOCUMENT: usize = 2 << 20;
 const EDIT_DELAY: Duration = Duration::from_millis(150);
 
@@ -26,6 +28,7 @@ struct Document {
     text: Arc<str>,
     diagnose_at: Option<Instant>,
     link_sources: OnceCell<Arc<[LinkSource]>>,
+    symbols: OnceCell<Arc<Value>>,
 }
 
 enum LinkSource {
@@ -133,6 +136,7 @@ impl Documents {
                         text: text.text.into(),
                         diagnose_at: None,
                         link_sources: OnceCell::new(),
+                        symbols: OnceCell::new(),
                     },
                 );
             }
@@ -152,6 +156,7 @@ impl Documents {
                 doc.text = edit.text.into();
                 doc.version = params.text_document.version;
                 doc.link_sources.take();
+                doc.symbols.take();
             }
             "textDocument/didSave" | "textDocument/didClose" => {
                 let Ok(params) = serde_json::from_value::<DocumentParams>(params) else {
@@ -354,6 +359,7 @@ impl Documents {
                 | "textDocument/completion"
                 | "textDocument/foldingRange"
                 | "textDocument/documentLink"
+                | "textDocument/documentSymbol"
         ) {
             return Err(rpc_error(-32601, "method not found"));
         }
@@ -377,6 +383,11 @@ impl Documents {
                 Value::Array(ranges)
             }
             "textDocument/documentLink" => self.links(doc, &params.text_document.uri),
+            "textDocument/documentSymbol" => doc
+                .symbols
+                .get_or_init(|| Arc::new(symbols::outline(&doc.parse(true).map)))
+                .as_ref()
+                .clone(),
             _ => doc.format(),
         })
     }

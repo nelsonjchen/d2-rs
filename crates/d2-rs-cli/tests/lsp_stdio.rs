@@ -165,6 +165,97 @@ fn lsp_links_follow_open_imports_and_literal_urls() {
 }
 
 #[test]
+fn lsp_document_symbols_merge_declarations_and_follow_document_versions() {
+    let uri = "untitled:outline";
+    let document = json!({"uri": uri});
+    let symbols = |id| {
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/documentSymbol",
+            "params":{"textDocument":document}})
+    };
+    let change = |version, text| {
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]
+        }})
+    };
+    let mut child = d2()
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        for message in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+            json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+                "textDocument":{"uri":uri,"version":1,"text":
+                    "x.shape: circle\nx: Server {a: {one}}\nX: {a: {two}; b}\na -> c: calls"}
+            }}),
+            symbols(2),
+            change(2, "\"😀\""),
+            symbols(3),
+            change(1, "stale"),
+            symbols(4),
+            json!({"jsonrpc":"2.0","method":"textDocument/didClose",
+                "params":{"textDocument":document}}),
+            symbols(5),
+            json!({"jsonrpc":"2.0","id":6,"method":"shutdown"}),
+            json!({"jsonrpc":"2.0","method":"exit"}),
+        ] {
+            let body = message.to_string();
+            write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let mut reader = Cursor::new(output.stdout);
+    let mut replies = std::collections::BTreeMap::new();
+    while !reader.fill_buf().unwrap().is_empty() {
+        let message = read_frame(&mut reader);
+        if let Some(id) = message["id"].as_u64() {
+            assert!(replies.insert(id, message).is_none());
+        }
+    }
+    assert_eq!(replies.len(), 6);
+    assert_eq!(
+        replies[&1]["result"]["capabilities"]["documentSymbolProvider"],
+        true
+    );
+    // D2 v0.10.0 d2lsp/lspserver/ast_test.go TestDocumentSymbols, with
+    // release ranges for the implicit declaration, repeated maps and edit.
+    let range =
+        |a, b, c, d| json!({"start":{"line":a,"character":b},"end":{"line":c,"character":d}});
+    let leaf = |name, line, start, end| {
+        let range = range(line, start, line, end);
+        json!({"name":name,"kind":19,"range":range,"selectionRange":range})
+    };
+    assert_eq!(
+        replies[&2]["result"],
+        json!([
+            {"name":"x","detail":"Server","kind":19,
+                "range":range(1, 0, 2, 16),"selectionRange":range(1, 0, 1, 1),
+                "children":[
+                    {"name":"a","kind":19,"range":range(1, 11, 2, 12),
+                        "selectionRange":range(1, 11, 1, 12),
+                        "children":[leaf("one", 1, 15, 18), leaf("two", 2, 8, 11)]},
+                    leaf("b", 2, 14, 15)
+                ]},
+            {"name":"a -> c","detail":"calls","kind":25,
+                "range":range(3, 0, 3, 13),"selectionRange":range(3, 0, 3, 6)}
+        ])
+    );
+    assert_eq!(replies[&3]["result"], json!([leaf("\"😀\"", 0, 0, 4)]));
+    assert_eq!(replies[&3]["result"], replies[&4]["result"]);
+    assert_eq!(
+        replies[&5]["error"],
+        json!({"code":-32602,"message":"document is not open"})
+    );
+    assert_eq!(replies[&6]["result"], Value::Null);
+}
+
+#[test]
 fn lsp_rejects_premature_exit_and_oversized_frames() {
     for (input, diagnostic) in [
         (

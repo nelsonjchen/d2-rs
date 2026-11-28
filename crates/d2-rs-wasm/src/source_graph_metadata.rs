@@ -75,6 +75,9 @@ pub(super) fn apply_formatted_reference_spellings(parts: &mut GraphParts, ast: &
 
 pub(super) fn root(graph: &Graph, layout: &LayoutResult) -> Value {
     let mut root = graph.source_root.clone().unwrap_or(Value::Null);
+    if let Some(rows_first) = graph.root_grid_row_directed {
+        root["attributes"]["gridRowsFirst"] = json!(rows_first);
+    }
     if !graph.nodes.is_empty() {
         // LayoutNested initializes a zero box with a nil TopLeft before the
         // backend. Specialized engines may commit a real root rectangle.
@@ -126,6 +129,14 @@ pub(super) fn objects(
                 )
             })?
             .to_json();
+        if let Some(rows_first) = graph
+            .grid_row_directed
+            .get(id.0 as usize)
+            .copied()
+            .flatten()
+        {
+            value["attributes"]["gridRowsFirst"] = json!(rows_first);
+        }
         if let Some(label) = labels.get(&id) {
             value["attributes"]["label"]["value"] = json!(label);
         }
@@ -411,4 +422,28 @@ pub(super) fn graph(
         edges: edges(graph, layout)?,
         legend: legend(graph)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_graph_preserves_grid_axis_order() {
+        let source = concat!(
+            "grid-rows: 2\n",
+            "grid-columns: 1\n",
+            "column: {grid-columns: 1; grid-rows: 1; a}\n",
+            "single: {grid-columns: 1; b}\n",
+        );
+        let target = crate::compile_d2_target_json_with_policy(source, "{}", true).unwrap();
+        let target: Value = serde_json::from_str(&target).unwrap();
+        let graph = &target["source_graph"];
+        assert_eq!(graph["root"]["attributes"]["gridRowsFirst"], true);
+        let objects = graph["objects"].as_array().unwrap();
+        let attributes =
+            |id| &objects.iter().find(|object| object["id"] == id).unwrap()["attributes"];
+        assert_eq!(attributes("column")["gridRowsFirst"], false);
+        assert!(attributes("single").get("gridRowsFirst").is_none());
+    }
 }

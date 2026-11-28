@@ -4,10 +4,12 @@
 
 //! Measured-graph grid layout corresponding to D2's `d2grid` package.
 
+mod routing;
+
 use d2_rs_core::stable_sort::StableSort;
 use d2_rs_core::{
-    CancellationToken, CandidateReport, Graph, Insets, LabelPosition, LayoutError, LayoutOptions,
-    LayoutReport, LayoutResult, NodeId, NodeLabelState, Point, Rect, Score, Size,
+    CancellationToken, CandidateReport, EdgeId, Graph, Insets, LabelPosition, LayoutError,
+    LayoutOptions, LayoutReport, LayoutResult, NodeId, NodeLabelState, Point, Rect, Score, Size,
 };
 use std::collections::BTreeMap;
 
@@ -927,8 +929,14 @@ fn apply_scope(
     // container shape where that rectangle belongs in its actual inner box.
     // The additional translation is observable for every non-rectangular
     // shape (and for cloud's content-aspect-dependent inner box).
+    let mut content_origin = Point {
+        x: origin.x + content_padding.left,
+        y: origin.y + content_padding.top,
+    };
     if let Some(scope) = scope.and_then(|id| graph.node(id)) {
         let shape_shift = grid_shape_shift(scope.shape, fitted_size, desired_size);
+        content_origin.x += shape_shift.x;
+        content_origin.y += shape_shift.y;
         if shape_shift.x != 0.0 || shape_shift.y != 0.0 {
             for child in children.iter().copied() {
                 shift_subtree(graph, result, child, shape_shift, &mut deltas);
@@ -955,6 +963,7 @@ fn apply_scope(
                 .max(0.0),
         );
         result.synthetic_root = Some(state);
+        content_origin = shift;
         if shift.x != 0.0 || shift.y != 0.0 {
             for child in children.iter().copied() {
                 shift_subtree(graph, result, child, shift, &mut deltas);
@@ -963,7 +972,27 @@ fn apply_scope(
     }
     finish_grid_objects(graph, result, &children, &cells, &mut deltas);
     apply_grid_label_states(graph, result, scope, &children);
-    update_grid_routes(graph, result, scope, cancellation)
+    route_grid_cells(
+        graph,
+        result,
+        scope,
+        GridRoutePlacement {
+            children: &children,
+            tracks: None,
+            config,
+            area: Rect {
+                origin: content_origin,
+                size: Size {
+                    width: content_width,
+                    height: content_height,
+                },
+            },
+            container_origin: origin,
+        },
+        cancellation,
+    )?;
+    update_grid_crossings(graph, result, scope);
+    Ok(())
 }
 
 pub(crate) fn direct_grid_child(graph: &Graph, id: NodeId, scope: NodeId) -> Option<NodeId> {
@@ -1178,6 +1207,10 @@ fn apply_dynamic_scope(
             max_height,
         )
     };
+    let mut content_origin = Point {
+        x: origin.x + horizontal_padding,
+        y: origin.y + vertical_padding,
+    };
     if let Some(scope) = scope {
         let content_size = Size {
             width: content_width,
@@ -1238,6 +1271,8 @@ fn apply_dynamic_scope(
             shift.x += shape_shift.x;
             shift.y += shape_shift.y;
         }
+        content_origin.x += shift.x;
+        content_origin.y += shift.y;
         if shift.x != 0.0 || shift.y != 0.0 {
             for child in children.iter().copied() {
                 shift_subtree(graph, result, child, shift, &mut deltas);
@@ -1263,6 +1298,7 @@ fn apply_dynamic_scope(
                 .max(0.0),
         );
         result.synthetic_root = Some(state);
+        content_origin = shift;
         if shift.x != 0.0 || shift.y != 0.0 {
             for child in children.iter().copied() {
                 shift_subtree(graph, result, child, shift, &mut deltas);
@@ -1271,7 +1307,27 @@ fn apply_dynamic_scope(
     }
     finish_grid_objects(graph, result, &children, &cells, &mut deltas);
     apply_grid_label_states(graph, result, scope, &children);
-    update_grid_routes(graph, result, scope, cancellation)
+    route_grid_cells(
+        graph,
+        result,
+        scope,
+        GridRoutePlacement {
+            children: &children,
+            tracks: Some((&groups, row_directed)),
+            config,
+            area: Rect {
+                origin: content_origin,
+                size: Size {
+                    width: content_width,
+                    height: content_height,
+                },
+            },
+            container_origin: origin,
+        },
+        cancellation,
+    )?;
+    update_grid_crossings(graph, result, scope);
+    Ok(())
 }
 
 /// Apply the shape's `GetDimensionsToFit`/aspect-ratio rules to the total
@@ -2250,63 +2306,260 @@ pub(crate) fn set_grid_edge_label(
     }
 }
 
-fn set_direct_grid_edge_labels(graph: &Graph, result: &mut LayoutResult, scope: Option<NodeId>) {
-    for (id, edge) in graph.edges() {
-        if graph
-            .node(edge.source)
-            .is_some_and(|node| node.parent == scope)
-            && graph
-                .node(edge.target)
-                .is_some_and(|node| node.parent == scope)
-        {
-            set_grid_edge_label(graph, result, id);
+struct GridRoutePlacement<'a> {
+    children: &'a [NodeId],
+    tracks: Option<(&'a [Vec<NodeId>], bool)>,
+    config: GridScopeConfig,
+    area: Rect,
+    container_origin: Point,
+}
+
+fn route_grid_cells(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    scope: Option<NodeId>,
+    mut placement: GridRoutePlacement<'_>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), LayoutError> {
+    let edges = graph
+        .edges()
+        .filter(|&(_, edge)| {
+            [edge.source, edge.target].into_iter().all(|id| {
+                graph.node(id).is_some_and(|node| node.parent == scope)
+                    && result.boxes.contains_key(&id)
+            })
+        })
+        .collect::<Vec<_>>();
+    if edges.is_empty() {
+        return Ok(());
+    }
+    let original_area = placement.area;
+    let has_loops =
+        placement.children.len() > 1 && edges.iter().any(|(_, edge)| edge.source == edge.target);
+    if has_loops {
+        let (loops, links): (Vec<_>, Vec<_>) = edges
+            .iter()
+            .copied()
+            .partition(|(_, edge)| edge.source == edge.target);
+        routing::route_edges(graph, result, &loops, original_area.origin, cancellation)?;
+        reserve_loop_tracks(graph, result, &loops, &mut placement);
+        routing::route_edges(graph, result, &links, original_area.origin, cancellation)?;
+    } else {
+        routing::route_edges(graph, result, &edges, original_area.origin, cancellation)?;
+    }
+    let bounds = if scope.is_some() {
+        edges.iter().fold(placement.area, |bounds, &(id, _)| {
+            routing::bounds(graph, result, id, bounds, original_area.origin)
+        })
+    } else {
+        placement.area
+    };
+    if bounds != original_area {
+        placement.area = bounds;
+        fit_routed_grid(graph, result, scope, placement, &edges);
+    }
+    Ok(())
+}
+
+fn reserve_loop_tracks(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    loops: &[(EdgeId, &d2_rs_core::Edge)],
+    placement: &mut GridRoutePlacement<'_>,
+) {
+    let mut margins = BTreeMap::new();
+    for &id in placement.children {
+        let Some(rect) = result.boxes.get(&id) else {
+            continue;
+        };
+        let (label, icon) = effective_grid_positions(graph, Some(result), id, true);
+        let margin = grid_object_margin(
+            graph.node(id).unwrap(),
+            has_label(graph, id),
+            label,
+            icon,
+            rect.size,
+        );
+        margins.insert(id, margin);
+    }
+    for &(id, edge) in loops {
+        let rect = result.boxes[&edge.source];
+        let bounds = routing::bounds(graph, result, id, rect, placement.area.origin);
+        let margin = margins.get_mut(&edge.source).unwrap();
+        margin.left = margin.left.max(rect.origin.x - bounds.origin.x);
+        margin.top = margin.top.max(rect.origin.y - bounds.origin.y);
+        margin.right = margin
+            .right
+            .max(bounds.right() - rect.origin.x - rect.size.width);
+        margin.bottom = margin
+            .bottom
+            .max(bounds.bottom() - rect.origin.y - rect.size.height);
+    }
+
+    let mut offsets = BTreeMap::<NodeId, Point>::new();
+    let mut space_tracks = |tracks: &[&[NodeId]], horizontal| {
+        let mut far = f64::NEG_INFINITY;
+        let mut shift = 0.0_f64;
+        for track in tracks {
+            let (mut near, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
+            for id in *track {
+                let Some(&margin) = margins.get(id) else {
+                    continue;
+                };
+                let rect = result.boxes[id];
+                let (a, b) = if horizontal {
+                    (rect.origin.x - margin.left, rect.right() + margin.right)
+                } else {
+                    (rect.origin.y - margin.top, rect.bottom() + margin.bottom)
+                };
+                near = near.min(a);
+                end = end.max(b);
+            }
+            if near == f64::INFINITY {
+                continue;
+            }
+            shift = shift.max(far - near);
+            far = end + shift;
+            for id in *track {
+                let offset = offsets.entry(*id).or_default();
+                if horizontal {
+                    offset.x = shift;
+                } else {
+                    offset.y = shift;
+                }
+            }
+        }
+        shift
+    };
+    let (along, across, row_directed) = if let Some((tracks, row_directed)) = placement.tracks {
+        let rows = tracks.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let across = space_tracks(&rows, !row_directed);
+        let mut along = 0.0_f64;
+        for track in rows {
+            along = along.max(space_tracks(
+                &track.chunks(1).collect::<Vec<_>>(),
+                row_directed,
+            ));
+        }
+        (along, across, row_directed)
+    } else {
+        let row_directed = placement.config.row_directed;
+        let stride = if row_directed {
+            placement.config.columns
+        } else {
+            placement.config.rows
+        };
+        let tracks = placement.children.chunks(stride).collect::<Vec<_>>();
+        let across = space_tracks(&tracks, !row_directed);
+        let mut by_index = vec![Vec::new(); tracks[0].len()];
+        for track in tracks {
+            for (index, &id) in track.iter().enumerate() {
+                by_index[index].push(id);
+            }
+        }
+        let by_index = by_index.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        (space_tracks(&by_index, row_directed), across, row_directed)
+    };
+    if row_directed {
+        placement.area.size.width += along;
+        placement.area.size.height += across;
+    } else {
+        placement.area.size.width += across;
+        placement.area.size.height += along;
+    }
+    let mut deltas = BTreeMap::new();
+    for (&id, &delta) in &offsets {
+        if delta != Point::default() {
+            shift_subtree(graph, result, id, delta, &mut deltas);
         }
     }
 }
 
-fn update_grid_routes(
+fn fit_routed_grid(
     graph: &Graph,
     result: &mut LayoutResult,
     scope: Option<NodeId>,
-    cancellation: Option<&CancellationToken>,
-) -> Result<(), LayoutError> {
-    for (edge_id, edge) in graph.edges() {
-        let direct_child_edge = graph
-            .node(edge.source)
-            .is_some_and(|node| node.parent == scope)
-            && graph
-                .node(edge.target)
-                .is_some_and(|node| node.parent == scope);
-        if direct_child_edge {
-            if let (Some(source), Some(target)) = (
-                result.boxes.get(&edge.source),
-                result.boxes.get(&edge.target),
-            ) {
-                // d2grid.RouteEdges checks the context before routing each
-                // direct edge. A grid with no direct edges skips the router.
-                if let Some(error) = cancellation.and_then(CancellationToken::error) {
-                    return Err(error);
-                }
-                result.routes.insert(
-                    edge_id,
-                    grid_edge_route(graph, edge_id, *source, *target, &result.node_labels),
-                );
-                set_grid_edge_label(graph, result, edge_id);
+    placement: GridRoutePlacement<'_>,
+    edges: &[(EdgeId, &d2_rs_core::Edge)],
+) {
+    let GridRoutePlacement {
+        area,
+        config,
+        children,
+        container_origin,
+        ..
+    } = placement;
+    let horizontal = config
+        .horizontal_gap
+        .or(config.grid_gap)
+        .unwrap_or(CONTAINER_PADDING)
+        .max(0.0);
+    let vertical = config
+        .vertical_gap
+        .or(config.grid_gap)
+        .unwrap_or(CONTAINER_PADDING)
+        .max(0.0);
+    let (content, destination) = if let Some(scope) = scope {
+        let padding = grid_scope_padding(graph, result, scope, horizontal, vertical, area.size);
+        let desired = Size {
+            width: area.size.width + padding.left + padding.right,
+            height: area.size.height + padding.top + padding.bottom,
+        };
+        let node = graph.node(scope).unwrap();
+        let rect = result.boxes.get_mut(&scope).unwrap();
+        let size = grid_shape_size(node, desired, rect.size);
+        rect.size = size;
+        let shift = grid_shape_shift(node.shape, size, desired);
+        (
+            area.origin,
+            Point {
+                x: container_origin.x + padding.left + shift.x,
+                y: container_origin.y + padding.top + shift.y,
+            },
+        )
+    } else {
+        let (state, shift) = super::root_state::grid_root(graph, area.size, horizontal, vertical);
+        result.synthetic_root = Some(state);
+        (area.origin, shift)
+    };
+    let delta = Point {
+        x: destination.x - content.x,
+        y: destination.y - content.y,
+    };
+    if delta == Point::default() {
+        return;
+    }
+    let mut deltas = BTreeMap::new();
+    for &child in children {
+        shift_subtree(graph, result, child, delta, &mut deltas);
+    }
+    for &(id, edge) in edges {
+        // shift_subtree already moves loops along with their owner.
+        if edge.source != edge.target {
+            for point in result.routes.get_mut(&id).unwrap() {
+                point.x += delta.x;
+                point.y += delta.y;
             }
-            continue;
         }
+    }
+}
 
+fn update_grid_crossings(graph: &Graph, result: &mut LayoutResult, scope: Option<NodeId>) {
+    let Some(scope) = scope else {
+        return;
+    };
+    for (edge_id, edge) in graph.edges() {
         // One-axis grids take the same boundary as rectangular grids: once a
         // cell has been placed, an edge crossing two distinct cells is owned
         // by the grid and must not retain Dagre's old rank corridor. This is
         // especially visible when the grid has an external source or a
         // descendant endpoint.
-        let Some(scope) = scope else {
-            continue;
-        };
         let source_cell = direct_grid_child(graph, edge.source, scope);
         let target_cell = direct_grid_child(graph, edge.target, scope);
-        if source_cell.is_none() || source_cell == target_cell {
+        if source_cell.is_none()
+            || source_cell == target_cell
+            || (source_cell == Some(edge.source) && target_cell == Some(edge.target))
+        {
             continue;
         }
         if let (Some(source), Some(target)) = (
@@ -2319,7 +2572,6 @@ fn update_grid_routes(
             );
         }
     }
-    Ok(())
 }
 
 fn expand_group_widths(
@@ -3157,11 +3409,14 @@ pub(crate) fn layout_with_cancellation(
         apply_grid_label_states(graph, &mut result, root, &children);
         #[cfg(feature = "diagnostic-traces")]
         trace_grid_snapshot(graph, &result, root, "grid");
-        result.edge_labels = graph
-            .edges()
-            .filter_map(|(id, _)| graph.edge_label(id).cloned().map(|label| (id, label)))
-            .collect();
-        set_direct_grid_edge_labels(graph, &mut result, root);
+        for (id, _) in graph.edges() {
+            if let Some(label) = graph.edge_label(id) {
+                result
+                    .edge_labels
+                    .entry(id)
+                    .or_insert_with(|| label.clone());
+            }
+        }
         result.report.candidates.push(CandidateReport {
             seed,
             pass: 0,
@@ -3257,24 +3512,16 @@ pub(crate) fn layout_with_cancellation(
         },
         cancellation,
     )?;
-    // The synthetic document-root scope has no container parent identity;
-    // route its direct cell edges just as the object-root scope does.
-    result.routes = graph
-        .edges()
-        .filter_map(|(id, edge)| {
-            Some((
-                id,
-                grid_edge_route(
-                    graph,
-                    id,
-                    *result.boxes.get(&edge.source)?,
-                    *result.boxes.get(&edge.target)?,
-                    &result.node_labels,
-                ),
-            ))
-        })
-        .collect();
-    set_direct_grid_edge_labels(graph, &mut result, root);
+    for (id, edge) in graph.edges() {
+        if let (Some(source), Some(target)) = (
+            result.boxes.get(&edge.source),
+            result.boxes.get(&edge.target),
+        ) {
+            result.routes.entry(id).or_insert_with(|| {
+                grid_edge_route(graph, id, *source, *target, &result.node_labels)
+            });
+        }
+    }
     #[cfg(feature = "diagnostic-traces")]
     trace_grid_snapshot(graph, &result, root, "grid");
     Ok(result)
@@ -3496,6 +3743,100 @@ mod tests {
                 LabelPosition::InsideMiddleCenter
             );
             assert_eq!(result.edge_labels[&edge].percentage, 0.0);
+        }
+    }
+
+    #[test]
+    fn reciprocal_grid_edges_share_distinct_attachment_lanes() {
+        let mut graph = Graph {
+            root_grid_rows: Some(1),
+            ..Graph::default()
+        };
+        let size = Size {
+            width: 40.0,
+            height: 30.0,
+        };
+        let a = graph.add_node(Node::new("a", size));
+        let b = graph.add_node(Node::new("b", size));
+        let outgoing = graph.add_edge(Edge {
+            source: a,
+            target: b,
+        });
+        let incoming = graph.add_edge(Edge {
+            source: b,
+            target: a,
+        });
+
+        let result = layout(&graph, &LayoutOptions::default()).unwrap();
+        assert_eq!(
+            result.routes[&outgoing],
+            [Point { x: 40.0, y: 4.5 }, Point { x: 80.0, y: 4.5 }]
+        );
+        assert_eq!(
+            result.routes[&incoming],
+            [Point { x: 80.0, y: 25.5 }, Point { x: 40.0, y: 25.5 }]
+        );
+    }
+
+    #[test]
+    fn grid_reserves_loop_clearance_before_routing_other_links() {
+        for columns in [None, Some(2)] {
+            let mut graph = Graph::default();
+            let scope = graph.add_node(Node {
+                grid_rows: Some(1),
+                grid_columns: columns,
+                ..Node::new("grid", Size::default())
+            });
+            graph.set_grid_spacing(
+                scope,
+                d2_rs_core::GridSpacing {
+                    grid_gap: Some(0.0),
+                    ..Default::default()
+                },
+            );
+            let size = Size {
+                width: 40.0,
+                height: 30.0,
+            };
+            let a = graph.add_node(Node {
+                parent: Some(scope),
+                ..Node::new("grid.a", size)
+            });
+            let b = graph.add_node(Node {
+                parent: Some(scope),
+                ..Node::new("grid.b", size)
+            });
+            let cell_loop = graph.add_edge(Edge {
+                source: a,
+                target: a,
+            });
+            let link = graph.add_edge(Edge {
+                source: a,
+                target: b,
+            });
+
+            let result = layout(&graph, &LayoutOptions::default()).unwrap();
+            assert_eq!(
+                result.boxes[&scope].size,
+                Size {
+                    width: 104.0,
+                    height: 30.0
+                }
+            );
+            assert_eq!(result.boxes[&b].origin, Point { x: 64.0, y: 0.0 });
+            assert_eq!(
+                result.routes[&cell_loop],
+                [
+                    Point { x: 40.0, y: 7.5 },
+                    Point { x: 64.0, y: 7.5 },
+                    Point { x: 64.0, y: 22.5 },
+                    Point { x: 40.0, y: 22.5 },
+                ]
+            );
+            assert_eq!(
+                result.routes[&link],
+                [Point { x: 40.0, y: 15.0 }, Point { x: 64.0, y: 15.0 }]
+            );
         }
     }
 

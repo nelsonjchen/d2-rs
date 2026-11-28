@@ -12,7 +12,24 @@ pub fn source_graph_json(
     root: ir::NodeId,
     ast: ast::Shared<ast::Map>,
 ) -> Result<Value, GraphCompileError> {
-    source_graph_view(compiler, root, ast, None)
+    source_graph_view(compiler, root, ast, None).map(|(graph, _)| graph)
+}
+
+/// Format the source and return its graph, including writable board maps
+/// opened during graph compilation. The first format fills raw quoted text
+/// shared by the source and the graph's references.
+pub fn source_graph_json_and_format(
+    compiler: &Compiler,
+    root: ir::NodeId,
+    ast: ast::Shared<ast::Map>,
+) -> Result<(Vec<u8>, Value), GraphCompileError> {
+    let source = ast::Child::Map(ast.clone());
+    let mut formatted = crate::format::format(&source);
+    let (graph, added_board_maps) = source_graph_view(compiler, root, ast, None)?;
+    if added_board_maps {
+        formatted = crate::format::format(&source);
+    }
+    Ok((formatted, graph))
 }
 
 /// Materialize complete source graphs with a graph-stage cooperative context.
@@ -24,7 +41,7 @@ pub fn source_graph_json_with_context(
     ast: ast::Shared<ast::Map>,
     context: Option<CompileContext>,
 ) -> Result<Value, GraphCompileError> {
-    source_graph_view(compiler, root, ast, context)
+    source_graph_view(compiler, root, ast, context).map(|(graph, _)| graph)
 }
 
 fn source_graph_view(
@@ -32,7 +49,7 @@ fn source_graph_view(
     root: ir::NodeId,
     ast: ast::Shared<ast::Map>,
     context: Option<CompileContext>,
-) -> Result<Value, GraphCompileError> {
+) -> Result<(Value, bool), GraphCompileError> {
     let mut view = Compiler {
         arena: compiler.arena.fork_storage(),
         errors: compiler.errors.clone(),
@@ -42,38 +59,52 @@ fn source_graph_view(
         ))),
         ..Default::default()
     };
-    view.graph_check().and_then(|_| {
-        compile_board(
-            &mut view,
-            root,
-            Some(ast::Child::Map(ast.clone())),
-            Some(ast),
-            "",
-        )
-    })
+    view.graph_check()?;
+    let mut added_board_maps = false;
+    let graph = compile_board(
+        &mut view,
+        root,
+        Some(ast::Child::Map(ast.clone())),
+        Some(ast),
+        "",
+        &mut added_board_maps,
+    )?;
+    Ok((graph, added_board_maps))
 }
 
 /// Find a board's writable source map, preserving imports as spread nodes.
-/// Maps d2compiler._findFieldAST (compile.go:230–267).
+/// Board paths alternate between board group keywords and board names.
 pub fn find_board_base_ast(
     source: &ast::Shared<ast::Map>,
     path: &[&str],
 ) -> Option<ast::Shared<ast::Map>> {
-    if path.is_empty() {
+    find_board_base_ast_entry(source, path, true, &mut false)
+}
+
+fn find_board_base_ast_entry(
+    source: &ast::Shared<ast::Map>,
+    path: &[&str],
+    board_group: bool,
+    added_board_maps: &mut bool,
+) -> Option<ast::Shared<ast::Map>> {
+    let Some((name, rest)) = path.split_first() else {
         return Some(source.clone());
-    }
+    };
     let nodes = source.read().nodes.clone();
     for slot in nodes.iter().flat_map(ast::SharedSlice::iter) {
         let Some(key) = slot.read().map_key.clone() else {
             continue;
         };
-        let parts = key
-            .read()
-            .key
-            .as_ref()
-            .and_then(|p| p.read().string_ida())
-            .unwrap_or_default();
-        if parts.len() != 1 || parts[0] != path[0] {
+        let matches = key.read().key.as_ref().is_some_and(|path| {
+            let path = path.read();
+            path.path.as_ref().is_some_and(|parts| parts.len() == 1)
+                && path.last().is_some_and(|part| {
+                    let part = part.read();
+                    (!board_group || part.unquoted_string.is_some())
+                        && part.with_scalar_bytes(|text| ir::equal_fold(text, name.as_bytes()))
+                })
+        });
+        if !matches {
             continue;
         }
         if key.read().value.map.is_none() {
@@ -91,9 +122,10 @@ pub fn find_board_base_ast(
                 .into()
             });
             key.write().value.map = Some(ast::Shared::new(ast::Map { range, nodes }));
+            *added_board_maps = true;
         }
         let map = key.read().value.map.clone().unwrap();
-        if let Some(found) = find_board_base_ast(&map, &path[1..]) {
+        if let Some(found) = find_board_base_ast_entry(&map, rest, !board_group, added_board_maps) {
             return Some(found);
         }
     }
@@ -106,6 +138,7 @@ fn compile_board(
     source: Option<ast::Child>,
     base: Option<ast::Shared<ast::Map>>,
     name: &str,
+    added_board_maps: &mut bool,
 ) -> Result<Value, GraphCompileError> {
     let root = compiler.prepare_graph_board(root)?;
     compiler.graph_class_root = Some(root);
@@ -150,10 +183,11 @@ fn compile_board(
                 .map(field)
                 .unwrap_or_else(|| compiler.arena.new_root());
             let source = compiler.arena.ast(board);
-            let child_base = base
-                .as_ref()
-                .and_then(|b| find_board_base_ast(b, &[wrapper, &name]));
-            let mut child = compile_board(compiler, board, source, child_base, &name)?;
+            let child_base = base.as_ref().and_then(|b| {
+                find_board_base_ast_entry(b, &[wrapper, &name], true, added_board_maps)
+            });
+            let mut child =
+                compile_board(compiler, board, source, child_base, &name, added_board_maps)?;
             if let Some(label) = label {
                 child["root"]["attributes"]["label"] = json!({"value":label});
             }

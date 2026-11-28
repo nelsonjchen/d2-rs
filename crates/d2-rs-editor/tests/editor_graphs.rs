@@ -159,6 +159,15 @@ mod source_goldens {
 }
 
 #[test]
+fn create_formats_only_writable_board_maps() {
+    let result = create_object("\"layers\": {alpha}\nlayers: {alpha}\n", "box").unwrap();
+    assert_eq!(
+        result.source,
+        "\"layers\": {alpha}\n\nlayers: {alpha: {}}\nbox\n"
+    );
+}
+
+#[test]
 fn create_returns_the_compiled_unique_key() {
     let object = create_object("x\nx 2\n", "x 2").unwrap();
     assert_eq!(object.key, "x 3");

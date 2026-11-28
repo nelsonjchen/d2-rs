@@ -1357,25 +1357,6 @@ fn layout_root_grid_with_nested_cells(
         // when both endpoints are the root cells themselves.
         if source_cell != Some(edge.source) || target_cell != Some(edge.target) {
             extracted_edges.push(edge_id);
-            continue;
-        }
-        if let (Some(source), Some(target)) = (
-            result.boxes.get(&edge.source),
-            result.boxes.get(&edge.target),
-        ) {
-            let route = d2_rs_dagre::route_straight_edge_with_labels(
-                graph,
-                edge_id,
-                *source,
-                *target,
-                Some(&result.node_labels),
-            )
-            .unwrap_or_else(|| vec![source.center(), target.center()]);
-            result
-                .route_curves
-                .insert(edge_id, graph.edge_is_curve(edge_id));
-            result.routes.insert(edge_id, route);
-            grid::set_grid_edge_label(graph, &mut result, edge_id);
         }
     }
     // A constant-near parent routes these crossings itself, after d2near

@@ -367,16 +367,20 @@ impl Compiler {
         };
         let no_edges = key.read().edges.as_ref().is_none_or(|e| e.is_empty());
         let has_primary = primary.unbox().is_some();
-        if no_edges
-            && (primary.null.is_some() || value.null.is_some())
-            && !self.arena.is_var(self.arena.parent_map(field).unwrap())
+        if (primary.null.is_some() || value.null.is_some())
+            && (no_edges || key.read().edge_key.is_some())
+            && let Some(map) = self.arena.parent_map(field)
+            && !self.arena.is_var(map)
         {
-            let Node::Field(f) = self.arena.node(field) else {
-                unreachable!()
-            };
-            let name = ast::ByteString::from(f.name.scalar_bytes());
-            self.arena
-                .delete_field(self.arena.parent_map(field).unwrap(), &[name]);
+            if self.arena.parent_edge(map).is_some() {
+                self.clear_edge_property(map, field);
+            } else {
+                let Node::Field(f) = self.arena.node(field) else {
+                    unreachable!()
+                };
+                let name = ast::ByteString::from(f.name.scalar_bytes());
+                self.arena.delete_field(map, &[name]);
+            }
             return;
         }
         if let Some(suspension) = primary.suspension.as_ref().or(value.suspension.as_ref())

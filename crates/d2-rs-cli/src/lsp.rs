@@ -332,6 +332,7 @@ impl Server {
                         "documentFormattingProvider": true,
                         "foldingRangeProvider": true,
                         "documentLinkProvider": { "resolveProvider": false },
+                        "documentSymbolProvider": true,
                         "completionProvider": { "triggerCharacters": [".", ":"] },
                         "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": false } },
                     },

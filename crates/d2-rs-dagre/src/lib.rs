@@ -923,11 +923,29 @@ pub fn route_straight_edge_with_labels(
     target: Rect,
     labels: Option<&BTreeMap<NodeId, NodeLabelState>>,
 ) -> Option<Vec<Point>> {
+    trace_placed_edge_polyline(
+        graph,
+        edge_id,
+        source,
+        target,
+        labels,
+        vec![source.center(), target.center()],
+    )
+}
+
+/// Clips a placed-cell route using D2's common shape and decoration trace.
+#[doc(hidden)]
+pub fn trace_placed_edge_polyline(
+    graph: &Graph,
+    edge_id: EdgeId,
+    source: Rect,
+    target: Rect,
+    labels: Option<&BTreeMap<NodeId, NodeLabelState>>,
+    points: Vec<Point>,
+) -> Option<Vec<Point>> {
     let edge = graph.edge(edge_id)?;
     let source_node = graph.node(edge.source)?;
     let target_node = graph.node(edge.target)?;
-    let source_center = source.center();
-    let target_center = target.center();
     let source_label = outside_label_box_with_state(
         graph,
         edge.source,
@@ -954,65 +972,34 @@ pub fn route_straight_edge_with_labels(
         IconEndpointSide::Target,
         labels.and_then(|s| s.get(&edge.target)),
     );
-    // D2's grid layout starts with the two object centers, then calls
-    // Edge.TraceToShape once. That method intersects the source using the
-    // reversed center segment and the target using the forward segment; the
-    // direction is observable because geo.IntersectionPoint rounds the
-    // interpolated delta before adding it to the segment origin.
-    #[cfg(feature = "diagnostic-traces")]
-    let source_intersections = go_box_intersections(source, target_center, source_center);
-    let source_decorations = OutsideDecorations {
-        label: source_label,
-        icon: source_icon,
-    };
-    let (mut source_point, source_decoration_clipped, _) =
-        trace_endpoint_with_decorations(target_center, source_center, source, source_decorations);
-    // D2 mutates the route in endpoint order: finish source decoration/shape
-    // clipping before calculating the target endpoint. For non-rectangular
-    // sources this changes the line used at the far end.
-    if !source_decoration_clipped {
-        source_point = shape_geometry::trace_to_shape_border(
-            source_node.shape,
-            source,
-            source_point,
-            target_center,
-        );
-    }
-    // TraceToShape has now replaced the source endpoint. Use that value for
-    // the target segment, matching d2graph.Edge.TraceToShape exactly.
-    #[cfg(feature = "diagnostic-traces")]
-    let target_intersections = go_box_intersections(target, source_point, target_center);
-    let target_decorations = OutsideDecorations {
-        label: target_label,
-        icon: target_icon,
-    };
-    let (mut target_point, target_decoration_clipped, _) =
-        trace_endpoint_with_decorations(source_point, target_center, target, target_decorations);
+
     #[cfg(feature = "diagnostic-traces")]
     if std::env::var_os("DAGRE_DEBUG_EDGE_TRACE").is_some()
         && source_node.external_id == "center.cloud"
     {
         eprintln!(
-            "STRAIGHT_TRACE edge={} source={:?} target={:?} source_center={:?} target_center={:?} source_hits={:?} traced_source={:?} target_hits={:?}",
-            edge_id.0,
+            "STRAIGHT_TRACE edge={} source={source:?} target={target:?} points={points:?}",
+            edge_id.0
+        );
+    }
+    Some(
+        trace_route_with_shapes_like_d2(
+            points,
             source,
             target,
-            source_center,
-            target_center,
-            source_intersections,
-            source_point,
-            target_intersections
-        );
-    }
-    if !target_decoration_clipped {
-        target_point = shape_geometry::trace_to_shape_border(
-            target_node.shape,
-            target,
-            target_point,
-            source_point,
-        );
-    }
-    Some(vec![source_point, target_point])
+            OutsideDecorations {
+                label: source_label,
+                icon: source_icon,
+            },
+            OutsideDecorations {
+                label: target_label,
+                icon: target_icon,
+            },
+            Some(source_node.shape),
+            Some(target_node.shape),
+        )
+        .0,
+    )
 }
 
 /// Builds the straight, shape-clipped route owned by D2's grid layout.

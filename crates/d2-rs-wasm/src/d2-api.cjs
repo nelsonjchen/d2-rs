@@ -164,14 +164,24 @@ async function renderSource(runtime, request) {
   return runtimeMethod(runtime, "render_d2_target_json")(JSON.stringify(diagram), JSON.stringify(renderOptions));
 }
 
-async function handleWorkerRequest(runtime, type, data) {
+async function handleWorkerRequest(runtime, type, data, serializedTarget = false) {
   switch (type) {
     case "compile": {
       const { fs, inputPath, source, options, optionsJson } = prepareCompile(runtime, data);
-      const target = JSON.parse(runtimeMethod(runtime, "compile_d2_public_target_json", "compile_d2_target_json")(
+      const targetJson = runtimeMethod(runtime, "compile_d2_public_target_json", "compile_d2_target_json")(
         source, optionsJson,
-      ));
-      fs[inputPath] = runtimeMethod(runtime, "format_d2_source", "formatD2Source")(source, optionsJson);
+      );
+      // The public request decoder compiles the whole document and the public
+      // binding includes its formatted source. Pass that JSON through so the
+      // caller can parse it once, without cloning the full target object tree.
+      if (serializedTarget && typeof runtime.prepare_d2_public_compile_request_json === "function"
+          && typeof runtime.compile_d2_public_target_json === "function") {
+        return { fs, inputPath, options, targetJson };
+      }
+      const target = JSON.parse(targetJson);
+      fs[inputPath] = target.formatted_source ??
+        runtimeMethod(runtime, "format_d2_source", "formatD2Source")(source, optionsJson);
+      delete target.formatted_source;
       return { fs, inputPath, source, options, layout: target.layout, target };
     }
     case "format": return formatSource(runtime, data);
@@ -637,7 +647,7 @@ class D2 {
     return this._runtimeLoader();
   }
 
-  async sendMessage(type, data) {
+  async sendMessage(type, data, serializedTarget = false) {
     this._assertLive();
     if (this._workerMode) {
       await this.ready;
@@ -646,7 +656,9 @@ class D2 {
       const operation = new Promise((resolve, reject) => {
         this.pendingRequests.set(id, { resolve, reject, type });
         try {
-          this.worker.postMessage({ id, type, data });
+          const message = { id, type, data };
+          if (serializedTarget) message.serializedTarget = true;
+          this.worker.postMessage(message);
         } catch (error) {
           this.pendingRequests.delete(id);
           reject(error);
@@ -715,11 +727,9 @@ class D2 {
         // like the original Node worker, rejects with an Error instance.
         throw error instanceof Error ? error : new Error(String(error));
       }
-      const formatted = await runtimeMethod(runtime, "format_d2_source", "formatD2Source")(
-        source,
-        jsonOptions,
-      );
-      fs[inputPath] = formatted;
+      fs[inputPath] = target.formatted_source ??
+        await runtimeMethod(runtime, "format_d2_source", "formatD2Source")(source, jsonOptions);
+      delete target.formatted_source;
       layout = target.layout || {};
       graph = target;
       const effectiveOptions = { ...mergeRenderOptions(options, target.config), ...target.source_render_options };
@@ -762,8 +772,13 @@ class D2 {
   }
 
   _compileWorkerResponse(response) {
-    const { fs, inputPath, options, source, target, graph } = response;
-    const targetGraph = target || graph;
+    const { fs, inputPath, options, source = fs[inputPath], target, graph, targetJson } = response;
+    let targetGraph = target || graph;
+    if (typeof targetJson === "string") {
+      targetGraph = JSON.parse(targetJson);
+      fs[inputPath] = targetGraph.formatted_source;
+      delete targetGraph.formatted_source;
+    }
     const effectiveOptions = { ...mergeRenderOptions(options, targetGraph?.config), ...targetGraph?.source_render_options };
     const diagram = makeTargetDiagramTree(
       targetGraph,
@@ -795,7 +810,7 @@ class D2 {
   compile(input, options = {}) {
     const request = compileRequest(input, options);
     if (this._workerMode) {
-      return this.sendMessage("compile", request).then((response) =>
+      return this.sendMessage("compile", request, true).then((response) =>
         this._compileWorkerResponse(response)
       );
     }
