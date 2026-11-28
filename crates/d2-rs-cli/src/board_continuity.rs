@@ -6,8 +6,8 @@
 //! their parent board, a later step follows the previous step, and layers
 //! have none. The predecessor is the already continued board.
 
-use d2_rs_core::{Graph, NodeId, ShapeKind, SourceNodeStyle};
-use d2_rs_tala::board_continuity::{ContinuityBoard, ContinuityObject};
+use d2_rs_core::{Direction, Graph, LabelPosition, NodeId, ShapeKind, SourceNodeStyle};
+use d2_rs_tala::board_continuity::{ContinuityBoard, ContinuityEdge, ContinuityObject};
 use std::collections::BTreeMap;
 
 /// The target path of the board `current` follows, `""` for the root.
@@ -137,6 +137,106 @@ fn local_id(abs_id: &str) -> &str {
         .map_or(abs_id, |dot| &abs_id[dot + 1..])
 }
 
+/// `Edge.AbsID()`: the common scope of both endpoints, then
+/// `(src arrow dst)[index]`.
+fn edge_abs_id(source: &str, target: &str, arrow: &str, index: usize) -> String {
+    let split = |path: &str| {
+        let mut parts = Vec::new();
+        let mut start = 0;
+        for dot in unquoted_dots(path) {
+            parts.push(path[start..dot].to_owned());
+            start = dot + 1;
+        }
+        parts.push(path[start..].to_owned());
+        parts
+    };
+    let (source, target) = (split(source), split(target));
+    let mut common = 0;
+    while source.len() - common > 1
+        && target.len() - common > 1
+        && source[common].to_lowercase() == target[common].to_lowercase()
+    {
+        common += 1;
+    }
+    let mut id = String::new();
+    for part in &source[..common] {
+        id.push_str(part);
+        id.push('.');
+    }
+    id.push('(');
+    id.push_str(&source[common..].join("."));
+    id.push(' ');
+    id.push_str(arrow);
+    id.push(' ');
+    id.push_str(&target[common..].join("."));
+    id.push_str(&format!(")[{index}]"));
+    id
+}
+
+fn set(value: Option<&String>) -> bool {
+    value.is_some()
+}
+
+/// The D2 attribute part of `groupBoardSupported` (board_groups.go) with
+/// `supportsRefinementStyles` (selected_routes.go). Z-index and connection
+/// shadows are not carried by the lowered graph and are not consulted.
+fn group_styles_supported(
+    graph: &Graph,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    parents: &std::collections::BTreeSet<NodeId>,
+) -> bool {
+    if graph
+        .root_object
+        .as_ref()
+        .is_some_and(|root| root.shape != ShapeKind::Rectangle)
+    {
+        return false;
+    }
+    let default_style = SourceNodeStyle::default();
+    for (id, node) in graph.nodes() {
+        let style = styles.get(&id).unwrap_or(&default_style);
+        let container = parents.contains(&id);
+        if !matches!(node.shape, ShapeKind::Rectangle | ShapeKind::Square)
+            || node.direction.is_some()
+            || style.language.is_some()
+            || style.markdown
+            || hidden(style.opacity.as_ref())
+            || container
+                && (node.fixed_width || node.fixed_height || node.shape == ShapeKind::Square)
+            || node.has_icon
+            || set(style.link.as_ref())
+            || set(style.tooltip.as_ref())
+            || set(style.border_radius.as_ref())
+            || set(style.double_border.as_ref())
+            || set(style.stroke_width.as_ref())
+            || set(style.shadow.as_ref())
+            || set(style.three_dee.as_ref())
+            || set(style.multiple.as_ref())
+        {
+            return false;
+        }
+    }
+    graph.edges().all(|(id, _)| {
+        let edge_style = graph.edge_style(id);
+        let declarations = graph.edge_arrowhead_declarations(id);
+        graph
+            .edge_label(id)
+            .is_none_or(|label| label.text.is_empty())
+            && !graph.edge_is_curve(id)
+            && declarations.source.is_none()
+            && declarations.target.is_none()
+            && !hidden(edge_style.opacity.as_ref())
+            && graph.edge_icon(id).is_none()
+            && graph.edge_tooltip(id).is_none()
+            && graph.edge_link(id).is_none()
+            && edge_style.border_radius.is_none()
+            && edge_style
+                .stroke_width
+                .as_deref()
+                .is_none_or(|width| width == "2")
+    })
+}
+
 /// Describe a laid-out board for `ContinueBoard`.
 pub(crate) fn continuity_board(
     graph: &Graph,
@@ -159,6 +259,11 @@ pub(crate) fn continuity_board(
         .nodes()
         .filter_map(|(_, node)| node.parent)
         .collect::<std::collections::BTreeSet<_>>();
+    let index_of = graph
+        .nodes()
+        .enumerate()
+        .map(|(index, (id, _))| (id, index))
+        .collect::<BTreeMap<_, _>>();
     let objects = graph
         .nodes()
         .map(|(id, node)| {
@@ -169,11 +274,17 @@ pub(crate) fn continuity_board(
                 && (node.has_icon
                     || !plain_text && !unpainted_body(style)
                     || paint_visible(style.font_color.as_ref()) && !label.trim().is_empty());
+            let state = result.node_labels.get(&id);
+            let label_size = state
+                .and_then(|state| state.size)
+                .or(node.label_size)
+                .map_or((0, 0), |size| (size.width as i64, size.height as i64));
+            let label_position = state.map_or(node.label_position, |state| state.position);
             ContinuityObject {
                 node: id,
                 abs_id: node.external_id.clone(),
                 id: local_id(&node.external_id).to_owned(),
-                label,
+                label: label.clone(),
                 shape: format!("{:?}", node.shape),
                 is_container: parents.contains(&id),
                 visible,
@@ -193,23 +304,70 @@ pub(crate) fn continuity_board(
                         .map(|column| (format!("{column:?}"), i64::from(column.name.label_width)))
                         .collect()
                 }),
+                parent: node
+                    .parent
+                    .and_then(|parent| index_of.get(&parent).copied()),
+                label_size,
+                // TALA commits a label position for every labelled object.
+                label_position: (!label.is_empty() && label_position != LabelPosition::Unset)
+                    .then_some(label_position),
+                icon_position: if node.has_icon {
+                    state
+                        .and_then(|state| state.icon_position)
+                        .or(node.icon_position)
+                } else {
+                    None
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    // TALA consumes step-sequence edges; Go removes them from Graph.Edges.
+    let edges = graph
+        .edges()
+        .filter(|(id, _)| !result.removed_edges.contains(id))
+        .map(|(id, edge)| {
+            let arrows = graph.edge_arrows(id);
+            let arrow = match (arrows.source, arrows.target) {
+                (true, true) => "<->",
+                (true, false) => "<-",
+                (false, true) => "->",
+                (false, false) => "--",
+            };
+            let index = graph.edge_index(id).unwrap_or(0);
+            let endpoint = |node: NodeId| graph.node(node).map_or("", |n| n.external_id.as_str());
+            ContinuityEdge {
+                id,
+                abs_id: edge_abs_id(endpoint(edge.source), endpoint(edge.target), arrow, index),
+                source: index_of.get(&edge.source).copied().unwrap_or(0),
+                target: index_of.get(&edge.target).copied().unwrap_or(0),
+                source_arrow: arrows.source,
+                target_arrow: arrows.target,
+                index: index as i64,
             }
         })
         .collect();
+    let group_supported = group_styles_supported(graph, styles, &parents);
     ContinuityBoard {
         root_alignable,
-        direction: format!("{:?}", graph.direction),
+        // Go compares the authored root direction string.
+        direction: match graph.explicit_direction {
+            None => String::new(),
+            Some(Direction::Up) => "up".into(),
+            Some(Direction::Down) => "down".into(),
+            Some(Direction::Left) => "left".into(),
+            Some(Direction::Right) => "right".into(),
+        },
         tala_seeds: graph
             .tala_seed_data
             .as_ref()
             .map(|seeds| format!("{seeds:?}")),
+        group_supported,
+        leaf_supported: group_supported
+            && graph
+                .edges()
+                .all(|(id, _)| paint_visible(graph.edge_style(id).stroke.as_ref())),
         objects,
-        // TALA consumes step-sequence edges; Go removes them from Graph.Edges.
-        edges: graph
-            .edges()
-            .map(|(id, _)| id)
-            .filter(|id| !result.removed_edges.contains(id))
-            .collect(),
+        edges,
     }
 }
 
@@ -225,6 +383,14 @@ mod tests {
             Some(("layers.l", "steps", "\"a.b\""))
         );
         assert_eq!(split_board_path("root"), None);
+    }
+
+    #[test]
+    fn edge_ids_strip_the_common_scope() {
+        assert_eq!(edge_abs_id("a", "b", "->", 0), "(a -> b)[0]");
+        assert_eq!(edge_abs_id("c.a", "c.b", "--", 1), "c.(a -- b)[1]");
+        assert_eq!(edge_abs_id("c.a", "d.e", "->", 0), "(c.a -> d.e)[0]");
+        assert_eq!(edge_abs_id("c", "c.a", "<-", 0), "(c <- c.a)[0]");
     }
 
     #[test]

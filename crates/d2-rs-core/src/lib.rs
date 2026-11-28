@@ -2012,6 +2012,11 @@ impl Graph {
         let Some(declared) = self.node_font_size_declarations.get(&id) else {
             return node.font_size;
         };
+        // v0.10.0 adapter.go: only automatic font sizes participate in TALA
+        // density scaling; an authored font-size leaves Node.FontSize nil.
+        if declared.is_some() {
+            return None;
+        }
         // Go's adapter takes Object.Text.FontSize, then removes HeaderFontAdd
         // for classes/tables. Source nodes retain their measured header size
         // when no scalar was declared, so use the base20 here.

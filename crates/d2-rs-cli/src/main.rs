@@ -2776,30 +2776,16 @@ fn source_render_layout_uncached(
         let result = layout_compiled_graph(&mut graph, &engine, &engine_options, &layout_options)?;
         Ok((graph, result, labels, styles))
     };
-    let tween = if include_tweens && let Some(tween) = compiler.step_tween(graph_root) {
-        let samples = tween
-            .frames
-            .iter()
-            .map(|frame| layout_board(*frame, tala_seed_data.clone()))
-            .collect::<Result<_, _>>()?;
-        Some((tween.duration_ms, samples))
-    } else {
-        None
-    };
-    let (mut graph, mut result, labels, mut styles) = layout_board(graph_root, tala_seed_data)?;
-    // d2lib compileBoard (d2.go:256-263): TALA relates a step or scenario
-    // board to the already continued board it follows. Boards with step
-    // tweens chain through their samples in Go; that chain is not ported, so
-    // they keep the ordinary layout.
-    if engine == EngineKind::Tala
+    // d2lib compileBoard (d2.go:196-276): TALA relates a step or scenario
+    // board to the already continued board it follows. A board with step
+    // tweens first chains through its samples, and the board itself follows
+    // the last sample; it keeps LayoutContinuity only if every hop did.
+    let previous = if engine == EngineKind::Tala
         && graph_root != root
-        && tween.is_none()
-        && compiler.step_tween(graph_root).is_none()
         && let Some(previous_target) = board_continuity::predecessor_target(
             &compiler::board_targets(compiler, root),
             graph_root,
-        )
-    {
+        ) {
         let mut previous_args = Vec::with_capacity(args.len() + 1);
         let mut skip_value = false;
         for argument in args {
@@ -2812,25 +2798,65 @@ fn source_render_layout_uncached(
             }
         }
         previous_args.push(format!("--target={previous_target}"));
-        let previous = source_render_layout_with_theme(
+        Some(source_render_layout_with_theme(
             input,
             &previous_args,
             requested_theme_id,
             requested_sketch,
-        )?;
+        )?)
+    } else {
+        None
+    };
+    let step_tween = compiler.step_tween(graph_root);
+    let mut samples = match &step_tween {
+        Some(tween) if include_tweens || previous.is_some() => tween
+            .frames
+            .iter()
+            .map(|frame| layout_board(*frame, tala_seed_data.clone()))
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => Vec::new(),
+    };
+    let (mut graph, mut result, labels, mut styles) = layout_board(graph_root, tala_seed_data)?;
+    if let Some(previous) = &previous {
         let (previous_graph, previous_result, previous_labels, previous_styles) = &previous.layout;
-        graph.target_layout_continuity = d2_rs_tala::board_continuity::continue_board(
-            &board_continuity::continuity_board(
-                previous_graph,
+        let mut previous_board = board_continuity::continuity_board(
+            previous_graph,
+            previous_result,
+            previous_labels,
+            previous_styles,
+        );
+        let mut transition_continuous = true;
+        for index in 0..samples.len() {
+            let (before, rest) = samples.split_at_mut(index);
+            let previous_result = before.last().map_or(previous_result, |sample| &sample.1);
+            let sample = &mut rest[0];
+            let board =
+                board_continuity::continuity_board(&sample.0, &sample.1, &sample.2, &sample.3);
+            let continuity = d2_rs_tala::board_continuity::continue_board(
+                &previous_board,
                 previous_result,
-                previous_labels,
-                previous_styles,
-            ),
+                &board,
+                &sample.0,
+                &mut sample.1,
+            );
+            sample.0.target_layout_continuity = continuity;
+            transition_continuous &= continuity;
+            previous_board = board;
+        }
+        let previous_result = samples.last().map_or(previous_result, |sample| &sample.1);
+        let continuity = d2_rs_tala::board_continuity::continue_board(
+            &previous_board,
             previous_result,
             &board_continuity::continuity_board(&graph, &result, &labels, &styles),
+            &graph,
             &mut result,
         );
+        graph.target_layout_continuity = continuity && transition_continuous;
     }
+    let tween = match step_tween {
+        Some(tween) if include_tweens => Some((tween.duration_ms, samples)),
+        _ => None,
+    };
     // d2cli.compile checks the graph returned by d2lib.Compile, which is
     // always the document root even when GetBoard selects a child to render.
     if graph_root == root {

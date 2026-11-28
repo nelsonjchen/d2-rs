@@ -2470,6 +2470,10 @@ fn initialize_standalone_node_state(graph: &mut ArenaGraph, input: &Graph) {
     }
 }
 
+#[path = "board_routes.rs"]
+mod board_routes;
+pub(crate) use board_routes::route_board_plan;
+
 fn route_existing_impl(
     input: &Graph,
     options: &LayoutOptions,

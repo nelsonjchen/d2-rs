@@ -864,7 +864,8 @@ impl ArenaGraph {
                 const TALL_WIDTH: f64 = 0.549;
                 const TALL_HEIGHT: f64 = 0.820;
                 const SQUARE_SIDE: f64 = 0.663;
-                const WIDE_BOUNDARY: f64 = (1.0 + WIDE_WIDTH / WIDE_HEIGHT) / 2.0;
+                // Go evaluates the untyped constant exactly (lib/shape CLOUD_WIDE_ASPECT_BOUNDARY).
+                const WIDE_BOUNDARY: f64 = f64::from_bits(0x3ff3f4c9cf6a82ce);
                 const TALL_BOUNDARY: f64 = (1.0 + TALL_WIDTH / TALL_HEIGHT) / 2.0;
                 let padded_width = width + padding_x;
                 let padded_height = height + padding_y;
@@ -1072,7 +1073,8 @@ impl ArenaGraph {
                 const TALL_HEIGHT: f64 = 0.820;
                 const SQUARE_X: f64 = 0.167;
                 const SQUARE_Y: f64 = 0.335;
-                const WIDE_BOUNDARY: f64 = (1.0 + WIDE_WIDTH / WIDE_HEIGHT) / 2.0;
+                // Go evaluates the untyped constant exactly (lib/shape CLOUD_WIDE_ASPECT_BOUNDARY).
+                const WIDE_BOUNDARY: f64 = f64::from_bits(0x3ff3f4c9cf6a82ce);
                 const TALL_BOUNDARY: f64 = (1.0 + TALL_WIDTH / TALL_HEIGHT) / 2.0;
                 let aspect_ratio = (content.width + padding_x) / (content.height + padding_y);
                 let (x, y) = if aspect_ratio > WIDE_BOUNDARY {
@@ -1288,7 +1290,8 @@ impl ArenaGraph {
                 const SQUARE_X: f64 = 0.167;
                 const SQUARE_Y: f64 = 0.335;
                 const SQUARE_SIDE: f64 = 0.663;
-                const WIDE_BOUNDARY: f64 = (1.0 + WIDE_WIDTH / WIDE_HEIGHT) / 2.0;
+                // Go evaluates the untyped constant exactly (lib/shape CLOUD_WIDE_ASPECT_BOUNDARY).
+                const WIDE_BOUNDARY: f64 = f64::from_bits(0x3ff3f4c9cf6a82ce);
                 const TALL_BOUNDARY: f64 = (1.0 + TALL_WIDTH / TALL_HEIGHT) / 2.0;
                 let aspect = size.width / size.height;
                 let (x, y, width, height) = if aspect > WIDE_BOUNDARY {

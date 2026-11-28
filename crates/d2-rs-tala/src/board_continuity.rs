@@ -1,23 +1,24 @@
-//! TALA board continuity (v0.10.0 `d2layouts/d2talalayout/board_continuity.go`
-//! and `board_alignment.go`).
+//! TALA board continuity (v0.10.0 `d2layouts/d2talalayout/board_continuity.go`,
+//! `board_alignment.go`, `board_groups.go` and `board_reparent.go`).
 //!
 //! D2 lays out a step or scenario board on its own, then asks TALA to relate
 //! it to the preceding board (`d2lib/d2.go` `LayoutContinuations`). When the
 //! boards share visible objects, the current board is translated by one
-//! integer offset so those objects keep their positions.
+//! integer offset so those objects keep their positions. On small
+//! rectangle-only boards, familiar groups then move back to their old places
+//! and the edges are rerouted around the plan (`improveBoardGroups`).
 //!
 //! The caller describes each board through [`ContinuityBoard`] because the
 //! inputs are D2 graph attributes (identifiers, labels, paints) that the TALA
 //! layout graph does not carry.
 //!
-//! Ported: the `ContinueBoard` gates, `boardCanAlign`, `boardAnchors`,
-//! `anchorOffset`, `selectBoardOffset`, `boardOffsetBounds` and the rigid
-//! shift of `alignBoard`. Not ported yet: `continueBoardLeaf` (single-leaf
-//! edits on rectangle-only boards) and `improveBoardGroups` (local group
-//! moves after the rigid shift). Inputs that Go sends down either path keep
-//! the rigid result here.
+//! A single-leaf edit on a root-only rectangle board instead keeps every
+//! old box and route (`continueBoardLeaf`).
 
-use crate::{EdgeId, LayoutResult, NodeId, Point};
+mod groups;
+mod leaf;
+
+use crate::{EdgeId, Graph, LabelPosition, LayoutResult, NodeId, Point, Rect};
 
 /// `limits.MaxGraphSize`.
 const MAX_GRAPH_SIZE: f64 = 30_000.0;
@@ -46,6 +47,34 @@ pub struct ContinuityObject {
     /// SQL table columns (`d2target.SQLTable`): each column's comparable
     /// value and its name label width. `None` for other shapes.
     pub sql_columns: Option<Vec<(String, i64)>>,
+    /// Index of the parent object in [`ContinuityBoard::objects`], `None`
+    /// for a child of the root.
+    pub parent: Option<usize>,
+    /// `Object.LabelDimensions` after layout (width, height).
+    pub label_size: (i64, i64),
+    /// `Object.LabelPosition` after layout.
+    pub label_position: Option<LabelPosition>,
+    /// `Object.IconPosition` after layout.
+    pub icon_position: Option<LabelPosition>,
+}
+
+/// One D2 connection of a laid-out board.
+#[derive(Clone, Debug)]
+pub struct ContinuityEdge {
+    /// Edge in the board's layout result and graph.
+    pub id: EdgeId,
+    /// `Edge.AbsID()`.
+    pub abs_id: String,
+    /// Source object index in [`ContinuityBoard::objects`].
+    pub source: usize,
+    /// Destination object index in [`ContinuityBoard::objects`].
+    pub target: usize,
+    /// `Edge.SrcArrow`.
+    pub source_arrow: bool,
+    /// `Edge.DstArrow`.
+    pub target_arrow: bool,
+    /// `Edge.Index`.
+    pub index: i64,
 }
 
 /// One laid-out board, as `ContinueBoard` reads it.
@@ -54,22 +83,34 @@ pub struct ContinuityBoard {
     /// Root gates of `ContinueBoard`/`boardCanAlign`: a whole layout whose
     /// root has no position, near, size, grid, sequence or legend.
     pub root_alignable: bool,
-    /// `Root.Direction.Value`.
+    /// `Root.Direction.Value`, the authored root direction (empty when unset).
     pub direction: String,
     /// `Data["tala-seeds"]`, compared for equality.
     pub tala_seeds: Option<String>,
     /// `Graph.Objects` in order.
     pub objects: Vec<ContinuityObject>,
     /// `Graph.Edges` in order.
-    pub edges: Vec<EdgeId>,
+    pub edges: Vec<ContinuityEdge>,
+    /// The D2 attribute part of `groupBoardSupported`: rectangle root and
+    /// objects without direction, language, z-index, hidden opacity, sized
+    /// containers or refinement styles (`supportsRefinementStyles`), and
+    /// plain edges. The geometry part is checked here.
+    pub group_supported: bool,
+    /// The D2 attribute part of `boardLeafSupported`: the attributes of
+    /// [`Self::group_supported`] plus visible connection strokes.
+    pub leaf_supported: bool,
 }
 
 /// `ContinueBoard`: relate `current` to `previous` and report whether the
 /// boards share layout coordinates (`Diagram.LayoutContinuity`).
+///
+/// `current_graph` is the TALA input that produced `current_layout`; group
+/// moves reroute edges on it.
 pub fn continue_board(
     previous: &ContinuityBoard,
     previous_layout: &LayoutResult,
     current: &ContinuityBoard,
+    current_graph: &Graph,
     current_layout: &mut LayoutResult,
 ) -> bool {
     if previous.direction != current.direction
@@ -79,12 +120,23 @@ pub fn continue_board(
     {
         return false;
     }
-    align_board(previous, previous_layout, current, current_layout)
+    if leaf::continue_board_leaf(previous, previous_layout, current, current_layout) {
+        return true;
+    }
+    align_board(
+        previous,
+        previous_layout,
+        current,
+        current_graph,
+        current_layout,
+    )
 }
 
-struct Anchor<'a> {
-    old: &'a ContinuityObject,
-    current: &'a ContinuityObject,
+/// `boardAnchor`: indices into the previous and current object lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Anchor {
+    old: usize,
+    current: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -104,32 +156,58 @@ fn full_offset_range() -> OffsetRange {
     }
 }
 
+/// The boxes of every object of `board`, in object order.
+fn board_boxes(board: &ContinuityBoard, layout: &LayoutResult) -> Option<Vec<Rect>> {
+    board
+        .objects
+        .iter()
+        .map(|object| layout.boxes.get(&object.node).copied())
+        .collect()
+}
+
 fn align_board(
     previous: &ContinuityBoard,
     previous_layout: &LayoutResult,
     current: &ContinuityBoard,
+    current_graph: &Graph,
     current_layout: &mut LayoutResult,
 ) -> bool {
     let anchors = board_anchors(previous, current);
     if anchors.is_empty() {
         return false;
     }
+    let (Some(old_boxes), Some(new_boxes)) = (
+        board_boxes(previous, previous_layout),
+        board_boxes(current, current_layout),
+    ) else {
+        return false;
+    };
     let offsets = anchors
         .iter()
-        .filter_map(|anchor| anchor_offset(anchor, previous_layout, current_layout))
+        .map(|anchor| anchor_offset(previous, &old_boxes, current, &new_boxes, *anchor))
         .collect::<Vec<_>>();
-    if offsets.len() != anchors.len() {
-        return false;
-    }
     let bounds = offset_bounds(current, current_layout);
     let (dx, dy) = select_offset(&offsets, bounds);
-    if dx != 0.0 || dy != 0.0 {
+    let mut aligned = dx != 0.0 || dy != 0.0;
+    if aligned {
         shift_board(current, current_layout, dx, dy);
+    } else {
+        aligned = offsets
+            .iter()
+            .any(|offset| offset.x == 0.0 && offset.y == 0.0);
+    }
+    if groups::improve_board_groups(
+        previous,
+        previous_layout,
+        &old_boxes,
+        current,
+        current_graph,
+        current_layout,
+        &anchors,
+    ) {
         return true;
     }
-    offsets
-        .iter()
-        .any(|offset| offset.x == 0.0 && offset.y == 0.0)
+    aligned
 }
 
 fn board_leaf_point(point: Point) -> bool {
@@ -138,6 +216,34 @@ fn board_leaf_point(point: Point) -> bool {
 
 fn board_leaf_dimension(value: f64) -> bool {
     (1.0..=MAX_GRAPH_SIZE).contains(&value)
+}
+
+/// `decorationPixels`: the exporter truncates the origin and the
+/// dimensions independently (`image.Rect` canonicalizes).
+fn decoration_pixels(rect: Rect) -> (i64, i64, i64, i64) {
+    let (x, y) = (rect.origin.x as i64, rect.origin.y as i64);
+    let (x1, y1) = (x + rect.size.width as i64, y + rect.size.height as i64);
+    (x.min(x1), y.min(y1), x.max(x1), y.max(y1))
+}
+
+/// `boardPortTouches`: the port lies within one pixel of the rectangular
+/// body the exporter paints.
+pub(crate) fn board_port_touches(rect: Rect, point: Point) -> bool {
+    let (min_x, min_y, max_x, max_y) = decoration_pixels(rect);
+    let dx = (min_x as f64 - point.x).max(point.x - max_x as f64);
+    let dy = (min_y as f64 - point.y).max(point.y - max_y as f64);
+    dx.max(dy).abs() <= 1.0
+}
+
+/// `translatedBoardRoute`.
+fn translated_route(route: &[Point], dx: f64, dy: f64) -> Vec<Point> {
+    route
+        .iter()
+        .map(|point| Point {
+            x: point.x + dx,
+            y: point.y + dy,
+        })
+        .collect()
 }
 
 /// `boardCanAlign`. The D2 tree-consistency walk holds by construction for
@@ -165,10 +271,10 @@ fn board_can_align(board: &ContinuityBoard, layout: &LayoutResult) -> bool {
     let mut points = 0usize;
     let mut seen = std::collections::BTreeSet::new();
     for edge in &board.edges {
-        let Some(route) = layout.routes.get(edge) else {
+        let Some(route) = layout.routes.get(&edge.id) else {
             return false;
         };
-        if !seen.insert(*edge) || route.len() < 2 || route.len() > 4096 - points {
+        if !seen.insert(edge.id) || route.len() < 2 || route.len() > 4096 - points {
             return false;
         }
         points += route.len();
@@ -182,38 +288,36 @@ fn board_can_align(board: &ContinuityBoard, layout: &LayoutResult) -> bool {
 /// `boardAnchors`: surviving visible leaves by full path; otherwise a
 /// uniquely named, unchanged leaf that moved between containers; otherwise
 /// the surviving containers.
-fn board_anchors<'a>(
-    previous: &'a ContinuityBoard,
-    current: &'a ContinuityBoard,
-) -> Vec<Anchor<'a>> {
+fn board_anchors(previous: &ContinuityBoard, current: &ContinuityBoard) -> Vec<Anchor> {
     use std::collections::BTreeMap;
     let mut old = BTreeMap::new();
-    let mut old_local: BTreeMap<String, Option<&ContinuityObject>> = BTreeMap::new();
+    let mut old_local: BTreeMap<String, Option<usize>> = BTreeMap::new();
     let mut new_local: BTreeMap<String, usize> = BTreeMap::new();
-    for object in &previous.objects {
-        old.insert(object.abs_id.to_lowercase(), object);
+    for (index, object) in previous.objects.iter().enumerate() {
+        old.insert(object.abs_id.to_lowercase(), index);
         let key = object.id.to_lowercase();
         if let Some(slot) = old_local.get_mut(&key) {
             *slot = None;
         } else {
-            old_local.insert(key, Some(object));
+            old_local.insert(key, Some(index));
         }
     }
     for object in &current.objects {
         *new_local.entry(object.id.to_lowercase()).or_default() += 1;
     }
     let (mut leaves, mut moved, mut containers) = (Vec::new(), Vec::new(), Vec::new());
-    for object in &current.objects {
+    for (index, object) in current.objects.iter().enumerate() {
         if !object.visible {
             continue;
         }
         if let Some(peer) = old.get(&object.abs_id.to_lowercase()).copied() {
-            if !peer.visible || object.is_container != peer.is_container {
+            let old_object = &previous.objects[peer];
+            if !old_object.visible || object.is_container != old_object.is_container {
                 continue;
             }
             let anchor = Anchor {
                 old: peer,
-                current: object,
+                current: index,
             };
             if object.is_container {
                 containers.push(anchor);
@@ -223,18 +327,20 @@ fn board_anchors<'a>(
             continue;
         }
         let key = object.id.to_lowercase();
-        if let Some(Some(peer)) = old_local.get(&key).copied()
-            && new_local.get(&key) == Some(&1)
-            && !peer.is_container
-            && !object.is_container
-            && peer.label == object.label
-            && peer.shape == object.shape
-            && peer.visible
-        {
-            moved.push(Anchor {
-                old: peer,
-                current: object,
-            });
+        if let Some(Some(peer)) = old_local.get(&key).copied() {
+            let old_object = &previous.objects[peer];
+            if new_local.get(&key) == Some(&1)
+                && !old_object.is_container
+                && !object.is_container
+                && old_object.label == object.label
+                && old_object.shape == object.shape
+                && old_object.visible
+            {
+                moved.push(Anchor {
+                    old: peer,
+                    current: index,
+                });
+            }
         }
     }
     if !leaves.is_empty() {
@@ -280,34 +386,39 @@ fn appends_rows_to(
 /// `anchorOffset`: the offset that keeps the exported box centre, or the
 /// table top when appended rows leave the old rows in place.
 fn anchor_offset(
-    anchor: &Anchor<'_>,
-    previous: &LayoutResult,
-    current: &LayoutResult,
-) -> Option<Point> {
-    let old = previous.boxes.get(&anchor.old.node)?;
-    let new = current.boxes.get(&anchor.current.node)?;
+    previous: &ContinuityBoard,
+    old_boxes: &[Rect],
+    current: &ContinuityBoard,
+    new_boxes: &[Rect],
+    anchor: Anchor,
+) -> Point {
+    let (old_object, new_object) = (
+        &previous.objects[anchor.old],
+        &current.objects[anchor.current],
+    );
+    let (old, new) = (old_boxes[anchor.old], new_boxes[anchor.current]);
     let trunc = |value: f64| value as i64;
     let mut dy = (trunc(old.origin.y) - trunc(new.origin.y)) as f64;
     let (old_height, new_height) = (trunc(old.size.height), trunc(new.size.height));
     let stable_rows = appends_rows_to(
-        anchor.current.sql_columns.as_ref(),
-        anchor.old.sql_columns.as_ref(),
+        new_object.sql_columns.as_ref(),
+        old_object.sql_columns.as_ref(),
         old_height,
         new_height,
     ) || appends_rows_to(
-        anchor.old.sql_columns.as_ref(),
-        anchor.current.sql_columns.as_ref(),
+        old_object.sql_columns.as_ref(),
+        new_object.sql_columns.as_ref(),
         new_height,
         old_height,
     );
     if trunc(old.size.width) != trunc(new.size.width) || !stable_rows {
         dy += (old_height - new_height) as f64 / 2.0;
     }
-    Some(Point {
+    Point {
         x: (trunc(old.origin.x) - trunc(new.origin.x)) as f64
             + (trunc(old.size.width) - trunc(new.size.width)) as f64 / 2.0,
         y: dy,
-    })
+    }
 }
 
 /// `selectBoardOffset`: prefer the candidate that keeps the most anchor
@@ -407,7 +518,7 @@ fn offset_bounds(board: &ContinuityBoard, layout: &LayoutResult) -> OffsetRange 
         }
     }
     for edge in &board.edges {
-        for point in layout.routes.get(edge).into_iter().flatten() {
+        for point in layout.routes.get(&edge.id).into_iter().flatten() {
             include(point.x, 0.0, false, &mut range.min_x, &mut range.max_x);
             include(point.y, 0.0, false, &mut range.min_y, &mut range.max_y);
         }
@@ -434,7 +545,7 @@ fn shift_board(board: &ContinuityBoard, layout: &mut LayoutResult, dx: f64, dy: 
         }
     }
     for edge in &board.edges {
-        for point in layout.routes.get_mut(edge).into_iter().flatten() {
+        for point in layout.routes.get_mut(&edge.id).into_iter().flatten() {
             point.x += dx;
             point.y += dy;
         }
@@ -444,9 +555,9 @@ fn shift_board(board: &ContinuityBoard, layout: &mut LayoutResult, dx: f64, dy: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Rect, Size};
+    use crate::Size;
 
-    fn object(node: u32, abs_id: &str) -> ContinuityObject {
+    pub(super) fn object(node: u32, abs_id: &str) -> ContinuityObject {
         ContinuityObject {
             node: NodeId(node),
             abs_id: abs_id.into(),
@@ -457,10 +568,14 @@ mod tests {
             visible: true,
             alignable: true,
             sql_columns: None,
+            parent: None,
+            label_size: (0, 0),
+            label_position: None,
+            icon_position: None,
         }
     }
 
-    fn empty() -> LayoutResult {
+    pub(super) fn empty() -> LayoutResult {
         LayoutResult {
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
@@ -494,50 +609,44 @@ mod tests {
             (vec![9.0, -9.0], -9.0),
             (vec![-1.5, 1.5], 0.0),
         ] {
-            let mut previous = empty();
-            let mut current = empty();
-            let mut old_objects = Vec::new();
-            let mut new_objects = Vec::new();
+            let mut old_boxes = Vec::new();
+            let mut new_boxes = Vec::new();
+            let mut board = ContinuityBoard::default();
             for (index, offset) in offsets.iter().copied().enumerate() {
-                let node = NodeId(index as u32);
-                previous.boxes.insert(
-                    node,
-                    Rect {
-                        origin: Point {
-                            x: offset.trunc(),
-                            y: 0.0,
-                        },
-                        size: Size {
-                            width: 20.0 + 2.0 * (offset - offset.trunc()),
-                            height: 20.0,
-                        },
+                old_boxes.push(Rect {
+                    origin: Point {
+                        x: offset.trunc(),
+                        y: 0.0,
                     },
-                );
-                current.boxes.insert(
-                    node,
-                    Rect {
-                        origin: Point::default(),
-                        size: Size {
-                            width: 20.0,
-                            height: 20.0,
-                        },
+                    size: Size {
+                        width: 20.0 + 2.0 * (offset - offset.trunc()),
+                        height: 20.0,
                     },
-                );
-                old_objects.push(object(index as u32, &format!("n{index}")));
-                new_objects.push(object(index as u32, &format!("n{index}")));
+                });
+                new_boxes.push(Rect {
+                    origin: Point::default(),
+                    size: Size {
+                        width: 20.0,
+                        height: 20.0,
+                    },
+                });
+                board
+                    .objects
+                    .push(object(index as u32, &format!("n{index}")));
             }
             for reversed in [false, true] {
-                let mut pairs = old_objects
-                    .iter()
-                    .zip(&new_objects)
-                    .map(|(old, current)| Anchor { old, current })
+                let mut pairs = (0..offsets.len())
+                    .map(|index| Anchor {
+                        old: index,
+                        current: index,
+                    })
                     .collect::<Vec<_>>();
                 if reversed {
                     pairs.reverse();
                 }
                 let offsets = pairs
                     .iter()
-                    .map(|anchor| anchor_offset(anchor, &previous, &current).unwrap())
+                    .map(|anchor| anchor_offset(&board, &old_boxes, &board, &new_boxes, *anchor))
                     .collect::<Vec<_>>();
                 assert_eq!(
                     select_offset(&offsets, full_offset_range()),
@@ -567,7 +676,7 @@ mod tests {
         current.objects[0].is_container = true;
         let anchors = board_anchors(&previous, &current);
         assert_eq!(anchors.len(), 1);
-        assert_eq!(anchors[0].old.abs_id, "source.Worker");
+        assert_eq!(previous.objects[anchors[0].old].abs_id, "source.Worker");
         current.objects[1].label = "Different job".into();
         assert!(board_anchors(&previous, &current).is_empty());
         current.objects[1].label = "Process order".into();
@@ -577,7 +686,7 @@ mod tests {
         current.objects.push(object(3, "api"));
         let anchors = board_anchors(&previous, &current);
         assert_eq!(anchors.len(), 1);
-        assert_eq!(anchors[0].current.abs_id, "api");
+        assert_eq!(current.objects[anchors[0].current].abs_id, "api");
         current.objects[2].visible = false;
         assert!(board_anchors(&previous, &current).is_empty());
     }
@@ -608,13 +717,22 @@ mod tests {
         let current = ContinuityBoard {
             root_alignable: true,
             objects: vec![object(0, "a"), object(1, "b")],
-            edges: vec![EdgeId(0)],
+            edges: vec![ContinuityEdge {
+                id: EdgeId(0),
+                abs_id: "(a -> b)[0]".into(),
+                source: 0,
+                target: 1,
+                source_arrow: false,
+                target_arrow: true,
+                index: 0,
+            }],
             ..ContinuityBoard::default()
         };
         assert!(continue_board(
             &previous,
             &previous_layout,
             &current,
+            &Graph::default(),
             &mut current_layout
         ));
         assert_eq!(
@@ -625,5 +743,21 @@ mod tests {
             current_layout.routes[&EdgeId(0)][0],
             Point { x: 120.0, y: 80.0 }
         );
+    }
+
+    #[test]
+    fn port_touch_uses_exported_pixels() {
+        let rect = Rect {
+            origin: Point { x: 10.6, y: 20.2 },
+            size: Size {
+                width: 30.9,
+                height: 10.0,
+            },
+        };
+        // Exported body: (10, 20) to (40, 30).
+        assert!(board_port_touches(rect, Point { x: 41.0, y: 25.0 }));
+        assert!(!board_port_touches(rect, Point { x: 41.5, y: 25.0 }));
+        assert!(board_port_touches(rect, Point { x: 25.0, y: 19.0 }));
+        assert!(!board_port_touches(rect, Point { x: 25.0, y: 25.0 }));
     }
 }
