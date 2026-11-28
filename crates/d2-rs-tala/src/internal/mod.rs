@@ -362,6 +362,8 @@ mod compaction_candidates;
 mod compaction_checkpoint;
 #[path = "placement/compaction_clusters.rs"]
 mod compaction_clusters;
+#[path = "placement/compaction_schedule.rs"]
+mod compaction_schedule;
 #[path = "placement/compaction_sized.rs"]
 mod compaction_sized;
 #[path = "placement/compaction_sizeless.rs"]

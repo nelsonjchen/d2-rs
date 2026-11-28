@@ -33,6 +33,7 @@ pub use go_quote::quote as quote_go_bytes;
 #[doc(hidden)]
 pub mod go_sort;
 #[doc(hidden)]
+pub mod id_hash;
 pub mod identity;
 pub mod ir;
 pub mod layout_guard;

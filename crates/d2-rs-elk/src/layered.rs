@@ -3917,6 +3917,13 @@ fn sort_parent_ports_by_external_dummy_order(
     }
 
     let mut parent_ports = arena.nodes[parent_node as usize].ports.clone();
+    // Origin ports represented by an external-port dummy inside the child.
+    let inside_origins = arena
+        .external_port_origins
+        .iter()
+        .filter(|(dummy_id, _)| arena.nodes[**dummy_id as usize].graph == child_graph_id)
+        .map(|(_, origin_port)| *origin_port)
+        .collect::<BTreeSet<_>>();
     for (parent_index, port_id) in parent_ports.clone().into_iter().enumerate() {
         let port = &arena.ports[port_id as usize];
         let on_end_side = if on_rightmost_layer {
@@ -3924,14 +3931,7 @@ fn sort_parent_ports_by_external_dummy_order(
         } else {
             port.side == PortSide::West
         };
-        let inside_connection =
-            arena
-                .external_port_origins
-                .iter()
-                .any(|(dummy_id, origin_port)| {
-                    *origin_port == port_id
-                        && arena.nodes[*dummy_id as usize].graph == child_graph_id
-                });
+        let inside_connection = inside_origins.contains(&port_id);
         if !on_end_side || !inside_connection {
             continue;
         }
@@ -4990,11 +4990,10 @@ pub(crate) fn owner_in_graph(
     mut node_id: LNodeId,
     graph_id: LGraphId,
 ) -> Option<LNodeId> {
-    let mut visited = BTreeSet::new();
-    loop {
-        if !visited.insert(node_id) {
-            return None;
-        }
+    // A walk that revisits a node is a cycle and finds no owner. Every node
+    // is checked once before the walk can repeat, so bounding the walk by
+    // the node count returns the same result without a visited set.
+    for _ in 0..=arena.nodes.len() {
         let node = arena.nodes.get(node_id as usize)?;
         if node.graph == graph_id {
             return Some(node_id);
@@ -5002,6 +5001,7 @@ pub(crate) fn owner_in_graph(
         let parent_graph = node.graph;
         node_id = arena.graphs.get(parent_graph as usize)?.parent_node?;
     }
+    None
 }
 
 /// Reverses cyclic edges using ELK's `GREEDY_MODEL_ORDER` cycle breaker.
@@ -10793,13 +10793,111 @@ pub fn order_layers_by_barycenter(
 
 /// Assigns ELK's port ranks on one fixed layer. The distributor's kind is
 /// selected once per graph from its Java-compatible random stream.
+/// A per-port scratch vector that starts all zero, as a fresh
+/// `vec![0; arena.ports.len()]` would. Zeroing a vector over every arena port
+/// for each layer or crossing count dominates large hierarchies; this pooled
+/// buffer records the entries it hands out mutably and re-zeroes only those
+/// on drop, so the next use again starts from an all-zero slice.
+pub(crate) struct ZeroedScratch<T: ScratchValue> {
+    values: Vec<T>,
+    touched: Vec<usize>,
+    len: usize,
+}
+
+/// Port ranks keyed by arena port ID, zero for every port the layer does not
+/// rank.
+pub(crate) type PortRanks = ZeroedScratch<f32>;
+
+pub(crate) trait ScratchValue: Copy + Default + 'static {
+    fn with_pool<R>(f: impl FnOnce(&mut Vec<(Vec<Self>, Vec<usize>)>) -> R) -> R;
+}
+
+macro_rules! scratch_value {
+    ($($value:ty => $pool:ident),*) => {$(
+        thread_local! {
+            static $pool: std::cell::RefCell<Vec<(Vec<$value>, Vec<usize>)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        impl ScratchValue for $value {
+            fn with_pool<R>(f: impl FnOnce(&mut Vec<(Vec<Self>, Vec<usize>)>) -> R) -> R {
+                $pool.with(|pool| f(&mut pool.borrow_mut()))
+            }
+        }
+    )*};
+}
+scratch_value!(
+    f32 => F32_SCRATCH_POOL,
+    usize => USIZE_SCRATCH_POOL,
+    SourceBarycenterState => STATE_SCRATCH_POOL
+);
+
+impl<T: ScratchValue> ZeroedScratch<T> {
+    fn swap(&mut self, a: usize, b: usize) {
+        // Record only after the bounds-checked access succeeds, so a panic
+        // leaves no out-of-range index for Drop.
+        self.values[..self.len].swap(a, b);
+        self.touched.push(a);
+        self.touched.push(b);
+    }
+
+    fn zeroed(len: usize) -> Self {
+        let (mut values, touched) = T::with_pool(|pool| pool.pop()).unwrap_or_default();
+        if values.len() < len {
+            values.resize(len, T::default());
+        }
+        Self {
+            values,
+            touched,
+            len,
+        }
+    }
+}
+
+impl<T: ScratchValue> Drop for ZeroedScratch<T> {
+    fn drop(&mut self) {
+        for &index in &self.touched {
+            if let Some(value) = self.values.get_mut(index) {
+                *value = T::default();
+            }
+        }
+        self.touched.clear();
+        let buffers = (
+            std::mem::take(&mut self.values),
+            std::mem::take(&mut self.touched),
+        );
+        T::with_pool(|pool| pool.push(buffers));
+    }
+}
+
+impl<T: ScratchValue> std::ops::Deref for ZeroedScratch<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.values[..self.len]
+    }
+}
+
+impl<T: ScratchValue> std::ops::Index<usize> for ZeroedScratch<T> {
+    type Output = T;
+    fn index(&self, index: usize) -> &T {
+        &self.values[..self.len][index]
+    }
+}
+
+impl<T: ScratchValue> std::ops::IndexMut<usize> for ZeroedScratch<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        let value = &mut self.values[..self.len][index];
+        self.touched.push(index);
+        value
+    }
+}
+
 fn calculate_port_ranks(
     arena: &LayeredArena,
     layer: &[LNodeId],
     input: bool,
     node_relative: bool,
-) -> Vec<f32> {
-    let mut ranks = vec![0.0_f32; arena.ports.len()];
+) -> PortRanks {
+    let mut ranks = PortRanks::zeroed(arena.ports.len());
     let mut rank_sum = 0.0_f32;
     for node_id in layer {
         let node = &arena.nodes[*node_id as usize];
@@ -10904,9 +11002,9 @@ fn distribute_ports_while_sweeping(
     current_index: usize,
     forward: bool,
     node_relative: bool,
-    port_barycenters: &mut [f32],
+    port_barycenters: &mut PortRanks,
     node_positions: &mut BTreeMap<LNodeId, usize>,
-) -> Option<Vec<f32>> {
+) -> Option<PortRanks> {
     let current_layer = layer_ids[current_index];
     let current_nodes = arena.layers[current_layer as usize].nodes.clone();
     update_node_positions(&current_nodes, node_positions);
@@ -10922,7 +11020,7 @@ fn distribute_ports_while_sweeping(
     };
 
     if first_layer {
-        let empty_ranks = vec![0.0; arena.ports.len()];
+        let empty_ranks = PortRanks::zeroed(arena.ports.len());
         for node_id in current_nodes {
             distribute_barycenter_ports(
                 arena,
@@ -10991,7 +11089,7 @@ fn distribute_barycenter_ports(
     node_id: LNodeId,
     side: PortSide,
     port_ranks: &[f32],
-    port_barycenters: &mut [f32],
+    port_barycenters: &mut PortRanks,
     node_positions: &BTreeMap<LNodeId, usize>,
 ) {
     if matches!(
@@ -11045,7 +11143,7 @@ fn distribute_barycenter_port_list(
     node_id: LNodeId,
     ports: &[LPortId],
     port_ranks: &[f32],
-    port_barycenters: &mut [f32],
+    port_barycenters: &mut PortRanks,
     node_positions: &BTreeMap<LNodeId, usize>,
 ) {
     let owner_layer = arena.nodes[node_id as usize].layer;
@@ -11338,18 +11436,23 @@ fn capture_p3_order(arena: &LayeredArena, graph_id: LGraphId) -> P3OrderSnapshot
         .iter()
         .map(|layer_id| (*layer_id, arena.layers[*layer_id as usize].nodes.clone()))
         .collect::<Vec<_>>();
-    let members = layers
+    // Layer members in ascending node order, as the arena scan produced them.
+    let mut members = layers
         .iter()
         .flat_map(|(_, nodes)| nodes.iter().copied())
-        .collect::<BTreeSet<_>>();
+        .collect::<Vec<_>>();
+    members.sort_unstable();
+    members.dedup();
     P3OrderSnapshot {
         layers,
-        ports: arena
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(id, _)| members.contains(&(*id as LNodeId)))
-            .map(|(node_id, node)| (node_id as LNodeId, node.ports.clone()))
+        ports: members
+            .into_iter()
+            .filter_map(|node_id| {
+                arena
+                    .nodes
+                    .get(node_id as usize)
+                    .map(|node| (node_id, node.ports.clone()))
+            })
             .collect(),
     }
 }
@@ -12617,6 +12720,12 @@ fn source_unknown_barycenter(draw: f32, maximum: f64) -> f64 {
     f64::from(draw).mul_add(maximum, -1.0)
 }
 
+/// Per-node barycenter states indexed by arena node ID: a vector, a slice,
+/// or a pooled [`ZeroedScratch`] that starts from default states.
+trait BarycenterStates: std::ops::IndexMut<usize, Output = SourceBarycenterState> {}
+
+impl<T: std::ops::IndexMut<usize, Output = SourceBarycenterState> + ?Sized> BarycenterStates for T {}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct SourceBarycenterState {
     visited: bool,
@@ -12629,13 +12738,13 @@ struct SourceBarycenterState {
 /// north/south associates recurse in stored port/edge/associate order. Marking
 /// before recursion makes cycles observe the source's partially accumulated
 /// state, rather than recomputing a node or consuming another random draw.
-fn calculate_source_barycenter(
+fn calculate_source_barycenter<S: BarycenterStates + ?Sized>(
     arena: &LayeredArena,
     node_id: LNodeId,
     forward: bool,
     port_ranks: &[f32],
     associates: &BTreeMap<LNodeId, Vec<LNodeId>>,
-    states: &mut [SourceBarycenterState],
+    states: &mut S,
     random: &mut Option<&mut JavaRandom>,
     _node_relative_port_ranks: bool,
 ) {
@@ -12812,7 +12921,7 @@ fn order_layers_by_barycenter_impl(
             model_order_barycenter::sort(arena, graph_id, &mut ordered, &values);
         }
         if let Some(constraints) = &constraints {
-            let mut states = vec![SourceBarycenterState::default(); arena.nodes.len()];
+            let mut states = ZeroedScratch::<SourceBarycenterState>::zeroed(arena.nodes.len());
             for (node, value) in &keyed {
                 states[*node as usize].barycenter = Some(*value);
             }
@@ -12845,7 +12954,7 @@ fn order_layers_by_barycenter_impl(
                 .push(dummy.node);
         }
     }
-    let mut port_barycenters = vec![0.0_f32; arena.ports.len()];
+    let mut port_barycenters = PortRanks::zeroed(arena.ports.len());
     let first_index = if forward { 0 } else { layer_ids.len() - 1 };
     let _ = distribute_ports_while_sweeping(
         arena,
@@ -12896,7 +13005,7 @@ fn order_layers_by_barycenter_impl(
             || current.first().is_some_and(|node| {
                 arena.nodes[*node as usize].node_type == LayeredNodeType::ExternalPort
             });
-        let mut states = vec![SourceBarycenterState::default(); arena.nodes.len()];
+        let mut states = ZeroedScratch::<SourceBarycenterState>::zeroed(arena.nodes.len());
         let mut keyed = Vec::<(LNodeId, Option<f64>, usize)>::with_capacity(current.len());
         if let Some(port_ranks) = &fixed_port_ranks {
             for node_id in &current {
@@ -13388,7 +13497,7 @@ fn count_p3_all_crossings(arena: &LayeredArena, graph_id: LGraphId) -> usize {
     }
 
     let mut counter = P3CrossingsCounter {
-        port_positions: vec![0; arena.ports.len()],
+        port_positions: ZeroedScratch::zeroed(arena.ports.len()),
     };
     let mut crossings =
         counter.count_in_layer_crossings_on_side(arena, layer_nodes[0], PortSide::West);
@@ -13440,7 +13549,7 @@ fn count_hierarchy_all_p3_crossings(
 struct P3CrossingsCounter {
     /// Scratch ranks are keyed by stable arena port ID. elk-go keys them by a
     /// traversal-assigned ID; the identity mapping preserves all comparisons.
-    port_positions: Vec<usize>,
+    port_positions: ZeroedScratch<usize>,
 }
 
 impl P3CrossingsCounter {
@@ -13810,7 +13919,7 @@ fn p3_in_layer_layout_unit(arena: &LayeredArena, node_id: LNodeId) -> Option<LNo
 
 fn p3_empty_north_south_stack(
     arena: &LayeredArena,
-    port_positions: &mut [usize],
+    port_positions: &mut ZeroedScratch<usize>,
     stack: &mut Vec<LNodeId>,
     ports: &mut Vec<LPortId>,
     mut index: usize,
@@ -13839,7 +13948,7 @@ struct P3Hyperedge {
 
 fn p3_count_hyperedge_crossings(
     arena: &LayeredArena,
-    port_positions: &mut [usize],
+    port_positions: &mut ZeroedScratch<usize>,
     left_layer: &[LNodeId],
     right_layer: &[LNodeId],
 ) -> usize {
@@ -14542,25 +14651,63 @@ pub fn build_bk_alignment(
     horizontal: BkHorizontalDirection,
     marked_edges: &BTreeSet<LEdgeId>,
 ) -> Result<BkAlignment, LayeringError> {
-    let Some(graph) = arena.graphs.get(graph_id as usize) else {
-        return Err(LayeringError::UnknownGraph(graph_id));
-    };
-    let layer_ids = graph.layers.clone();
-    let mut node_layer = BTreeMap::<LNodeId, usize>::new();
-    let mut node_position = BTreeMap::<LNodeId, usize>::new();
-    for (layer_index, layer_id) in layer_ids.iter().copied().enumerate() {
-        for (position, node_id) in arena.layers[layer_id as usize]
-            .nodes
-            .iter()
-            .copied()
-            .enumerate()
-        {
-            node_layer.insert(node_id, layer_index);
-            node_position.insert(node_id, position);
-        }
-    }
+    let bk = BkGraph::new(arena, graph_id)?;
+    build_bk_alignment_in(arena, graph_id, &bk, vertical, horizontal, marked_edges)
+}
 
-    let reversed = bk_reversed(arena, &node_layer);
+/// The layer index, positions, layer-list orientation and edge incidence
+/// that the conflict pass and all four alignment passes of one BK placement
+/// read from the same, unchanged arena. Built once per placement.
+struct BkGraph {
+    node_layer: BTreeMap<LNodeId, usize>,
+    node_position: BTreeMap<LNodeId, usize>,
+    reversed: bool,
+    incidence: BkIncidence,
+}
+
+impl BkGraph {
+    fn new(arena: &LayeredArena, graph_id: LGraphId) -> Result<Self, LayeringError> {
+        let Some(graph) = arena.graphs.get(graph_id as usize) else {
+            return Err(LayeringError::UnknownGraph(graph_id));
+        };
+        let mut node_layer = BTreeMap::<LNodeId, usize>::new();
+        let mut node_position = BTreeMap::<LNodeId, usize>::new();
+        for (layer_index, layer_id) in graph.layers.iter().copied().enumerate() {
+            for (position, node_id) in arena.layers[layer_id as usize]
+                .nodes
+                .iter()
+                .copied()
+                .enumerate()
+            {
+                node_layer.insert(node_id, layer_index);
+                node_position.insert(node_id, position);
+            }
+        }
+        let reversed = bk_reversed(arena, &node_layer);
+        Ok(Self {
+            node_layer,
+            node_position,
+            reversed,
+            incidence: BkIncidence::new(arena),
+        })
+    }
+}
+
+fn build_bk_alignment_in(
+    arena: &LayeredArena,
+    graph_id: LGraphId,
+    bk: &BkGraph,
+    vertical: BkVerticalDirection,
+    horizontal: BkHorizontalDirection,
+    marked_edges: &BTreeSet<LEdgeId>,
+) -> Result<BkAlignment, LayeringError> {
+    let layer_ids = &arena.graphs[graph_id as usize].layers;
+    let (node_layer, node_position, reversed, incidence) = (
+        &bk.node_layer,
+        &bk.node_position,
+        bk.reversed,
+        &bk.incidence,
+    );
     let mut alignment = BkAlignment::default();
     for node_id in node_layer.keys().copied() {
         alignment.roots.insert(node_id, node_id);
@@ -14586,12 +14733,13 @@ pub fn build_bk_alignment(
         for node_id in nodes {
             let neighbors = bk_neighbors(
                 arena,
+                incidence,
                 node_id,
                 layer_index,
                 horizontal,
                 reversed,
-                &node_layer,
-                &node_position,
+                node_layer,
+                node_position,
             );
             if neighbors.is_empty() {
                 continue;
@@ -14649,18 +14797,31 @@ pub fn mark_bk_conflicts(
     if graph.layers.len() < 3 {
         return Ok(BTreeSet::new());
     }
-    let mut node_layer = BTreeMap::<LNodeId, usize>::new();
-    let mut node_position = BTreeMap::<LNodeId, usize>::new();
-    let mut layer_sizes = Vec::with_capacity(graph.layers.len());
-    for (layer_index, &layer_id) in graph.layers.iter().enumerate() {
-        let nodes = &arena.layers[layer_id as usize].nodes;
-        layer_sizes.push(nodes.len());
-        for (position, &node_id) in nodes.iter().enumerate() {
-            node_layer.insert(node_id, layer_index);
-            node_position.insert(node_id, position);
-        }
+    let bk = BkGraph::new(arena, graph_id)?;
+    Ok(mark_bk_conflicts_in(arena, graph_id, &bk))
+}
+
+#[allow(clippy::needless_range_loop)]
+fn mark_bk_conflicts_in(
+    arena: &LayeredArena,
+    graph_id: LGraphId,
+    bk: &BkGraph,
+) -> BTreeSet<LEdgeId> {
+    let graph = &arena.graphs[graph_id as usize];
+    if graph.layers.len() < 3 {
+        return BTreeSet::new();
     }
-    let reversed = bk_reversed(arena, &node_layer);
+    let layer_sizes = graph
+        .layers
+        .iter()
+        .map(|&layer_id| arena.layers[layer_id as usize].nodes.len())
+        .collect::<Vec<_>>();
+    let (node_layer, node_position, reversed, incidence) = (
+        &bk.node_layer,
+        &bk.node_position,
+        bk.reversed,
+        &bk.incidence,
+    );
     let mut marked = BTreeSet::new();
     for layer_index in 1..graph.layers.len() - 1 {
         let current_nodes = arena.layers[graph.layers[layer_index + 1] as usize]
@@ -14672,10 +14833,11 @@ pub fn mark_bk_conflicts(
             let node_id = current_nodes[lower_end];
             let inner = incident_to_bk_inner_segment(
                 arena,
+                incidence,
                 node_id,
                 layer_index + 1,
                 layer_index,
-                &node_layer,
+                node_layer,
             );
             if lower_end + 1 != current_nodes.len() && !inner {
                 continue;
@@ -14684,12 +14846,13 @@ pub fn mark_bk_conflicts(
             if inner
                 && let Some((neighbor, _, _)) = bk_neighbors(
                     arena,
+                    incidence,
                     node_id,
                     layer_index + 1,
                     BkHorizontalDirection::Right,
                     reversed,
-                    &node_layer,
-                    &node_position,
+                    node_layer,
+                    node_position,
                 )
                 .first()
                 .copied()
@@ -14700,19 +14863,21 @@ pub fn mark_bk_conflicts(
                 let current = current_nodes[lower_start];
                 if !incident_to_bk_inner_segment(
                     arena,
+                    incidence,
                     current,
                     layer_index + 1,
                     layer_index,
-                    &node_layer,
+                    node_layer,
                 ) {
                     for (_, edge_id, position) in bk_neighbors(
                         arena,
+                        incidence,
                         current,
                         layer_index + 1,
                         BkHorizontalDirection::Right,
                         reversed,
-                        &node_layer,
-                        &node_position,
+                        node_layer,
+                        node_position,
                     ) {
                         if position < k0 || position > k1 {
                             marked.insert(edge_id);
@@ -14724,11 +14889,12 @@ pub fn mark_bk_conflicts(
             k0 = k1;
         }
     }
-    Ok(marked)
+    marked
 }
 
 fn incident_to_bk_inner_segment(
     arena: &LayeredArena,
+    incidence: &BkIncidence,
     node_id: LNodeId,
     node_layer_index: usize,
     source_layer_index: usize,
@@ -14737,7 +14903,10 @@ fn incident_to_bk_inner_segment(
     if arena.nodes[node_id as usize].node_type != LayeredNodeType::LongEdge {
         return false;
     }
-    arena.incoming_edges(node_id).any(|(_, edge)| {
+    let mut incoming = incidence
+        .connected(arena, node_id)
+        .filter(|(_, edge)| edge.target == node_id);
+    incoming.any(|(_, edge)| {
         arena.nodes[edge.source as usize].node_type == LayeredNodeType::LongEdge
             && node_layer.get(&edge.source).copied() == Some(source_layer_index)
             && node_layer.get(&node_id).copied() == Some(node_layer_index)
@@ -14751,6 +14920,46 @@ fn incident_to_bk_inner_segment(
 /// `block_sizes` are the state consumed by horizontal compaction.
 pub fn apply_bk_inner_shifts(
     arena: &LayeredArena,
+    alignment: &mut BkAlignment,
+    horizontal: BkHorizontalDirection,
+) {
+    apply_bk_inner_shifts_in(arena, None, alignment, horizontal);
+}
+
+/// The first edge of `node_connected_edges_source_order(current)` whose other
+/// endpoint is `next`. A port-listed edge that matches is found by the port
+/// pass, so the fallback only needs the first matching incident edge in edge
+/// order, which `incidence` lists without scanning every arena edge.
+fn bk_block_edge<'a>(
+    arena: &'a LayeredArena,
+    incidence: Option<&'a BkIncidence>,
+    current: LNodeId,
+    next: LNodeId,
+) -> Option<(LEdgeId, &'a LEdge)> {
+    let matches = |edge: &LEdge| arena.other_node(edge, current) == Some(next);
+    for &port_id in &arena.nodes[current as usize].ports {
+        let port = &arena.ports[port_id as usize];
+        for &edge_id in port.incoming_edges.iter().chain(&port.outgoing_edges) {
+            if let Some(edge) = arena.edges.get(edge_id as usize).filter(|edge| edge.active)
+                && matches(edge)
+            {
+                return Some((edge_id, edge));
+            }
+        }
+    }
+    match incidence {
+        Some(incidence) => incidence
+            .connected(arena, current)
+            .find(|(_, edge)| matches(edge)),
+        None => arena
+            .connected_edges(current)
+            .find(|(_, edge)| matches(edge)),
+    }
+}
+
+fn apply_bk_inner_shifts_in(
+    arena: &LayeredArena,
+    incidence: Option<&BkIncidence>,
     alignment: &mut BkAlignment,
     horizontal: BkHorizontalDirection,
 ) {
@@ -14772,11 +14981,7 @@ pub fn apply_bk_inner_shifts(
             if next == root {
                 break;
             }
-            let Some(edge) = arena
-                .node_connected_edges_source_order(current)
-                .into_iter()
-                .find(|(_, edge)| arena.other_node(edge, current) == Some(next))
-            else {
+            let Some(edge) = bk_block_edge(arena, incidence, current, next) else {
                 break;
             };
             let (_edge_id, edge) = edge;
@@ -15743,6 +15948,18 @@ pub fn choose_bk_layout(
     balanced: bool,
     marked_edges: &BTreeSet<LEdgeId>,
 ) -> Result<BTreeMap<LNodeId, f64>, LayeringError> {
+    let bk = BkGraph::new(arena, graph_id)?;
+    choose_bk_layout_in(arena, graph_id, &bk, node_spacing, balanced, marked_edges)
+}
+
+fn choose_bk_layout_in(
+    arena: &LayeredArena,
+    graph_id: LGraphId,
+    bk: &BkGraph,
+    node_spacing: f64,
+    balanced: bool,
+    marked_edges: &BTreeSet<LEdgeId>,
+) -> Result<BTreeMap<LNodeId, f64>, LayeringError> {
     let directions = [
         (BkVerticalDirection::Down, BkHorizontalDirection::Right),
         (BkVerticalDirection::Up, BkHorizontalDirection::Right),
@@ -15752,8 +15969,8 @@ pub fn choose_bk_layout(
     let mut candidates = Vec::with_capacity(directions.len());
     for (vertical, horizontal) in directions {
         let mut alignment =
-            build_bk_alignment(arena, graph_id, vertical, horizontal, marked_edges)?;
-        apply_bk_inner_shifts(arena, &mut alignment, horizontal);
+            build_bk_alignment_in(arena, graph_id, bk, vertical, horizontal, marked_edges)?;
+        apply_bk_inner_shifts_in(arena, Some(&bk.incidence), &mut alignment, horizontal);
         let compaction = compact_bk_alignment_directional(
             arena,
             graph_id,
@@ -15833,6 +16050,18 @@ pub fn choose_bk_layout_with_alignment(
     alignment: BkFixedAlignment,
     marked_edges: &BTreeSet<LEdgeId>,
 ) -> Result<BTreeMap<LNodeId, f64>, LayeringError> {
+    let bk = BkGraph::new(arena, graph_id)?;
+    choose_bk_layout_with_alignment_in(arena, graph_id, &bk, node_spacing, alignment, marked_edges)
+}
+
+fn choose_bk_layout_with_alignment_in(
+    arena: &LayeredArena,
+    graph_id: LGraphId,
+    bk: &BkGraph,
+    node_spacing: f64,
+    alignment: BkFixedAlignment,
+    marked_edges: &BTreeSet<LEdgeId>,
+) -> Result<BTreeMap<LNodeId, f64>, LayeringError> {
     let direction = match alignment {
         BkFixedAlignment::LeftUp => Some((BkVerticalDirection::Up, BkHorizontalDirection::Left)),
         BkFixedAlignment::RightUp => Some((BkVerticalDirection::Up, BkHorizontalDirection::Right)),
@@ -15845,10 +16074,10 @@ pub fn choose_bk_layout_with_alignment(
         BkFixedAlignment::None | BkFixedAlignment::Balanced => None,
     };
     let Some((vertical, horizontal)) = direction else {
-        return choose_bk_layout(arena, graph_id, node_spacing, true, marked_edges);
+        return choose_bk_layout_in(arena, graph_id, bk, node_spacing, true, marked_edges);
     };
-    let mut state = build_bk_alignment(arena, graph_id, vertical, horizontal, marked_edges)?;
-    apply_bk_inner_shifts(arena, &mut state, horizontal);
+    let mut state = build_bk_alignment_in(arena, graph_id, bk, vertical, horizontal, marked_edges)?;
+    apply_bk_inner_shifts_in(arena, Some(&bk.incidence), &mut state, horizontal);
     compact_bk_alignment_directional(arena, graph_id, &state, node_spacing, vertical, horizontal)
         .map(|compaction| compaction.node_positions)
 }
@@ -15865,8 +16094,9 @@ pub fn place_layers_bk(
     node_spacing: f64,
     balanced: bool,
 ) -> Result<(), LayeringError> {
-    let marked = mark_bk_conflicts(arena, graph_id)?;
-    let positions = choose_bk_layout(arena, graph_id, node_spacing, balanced, &marked)?;
+    let bk = BkGraph::new(arena, graph_id)?;
+    let marked = mark_bk_conflicts_in(arena, graph_id, &bk);
+    let positions = choose_bk_layout_in(arena, graph_id, &bk, node_spacing, balanced, &marked)?;
     for (node_id, position) in positions {
         arena.nodes[node_id as usize].position_y = position;
     }
@@ -15880,9 +16110,10 @@ pub fn place_layers_bk_with_alignment(
     node_spacing: f64,
     alignment: BkFixedAlignment,
 ) -> Result<(), LayeringError> {
-    let marked = mark_bk_conflicts(arena, graph_id)?;
+    let bk = BkGraph::new(arena, graph_id)?;
+    let marked = mark_bk_conflicts_in(arena, graph_id, &bk);
     let positions =
-        choose_bk_layout_with_alignment(arena, graph_id, node_spacing, alignment, &marked)?;
+        choose_bk_layout_with_alignment_in(arena, graph_id, &bk, node_spacing, alignment, &marked)?;
     for (node_id, position) in positions {
         arena.nodes[node_id as usize].position_y = position;
     }
@@ -16129,8 +16360,68 @@ fn bk_reversed(arena: &LayeredArena, node_layer: &BTreeMap<LNodeId, usize>) -> b
     backward > forward
 }
 
+/// Active edges incident to each arena node, in ascending edge order: the
+/// sequence `LayeredArena::connected_edges` yields, gathered in one pass over
+/// the edges instead of one pass per node.
+struct BkIncidence {
+    offsets: Vec<u32>,
+    edges: Vec<LEdgeId>,
+}
+
+impl BkIncidence {
+    fn new(arena: &LayeredArena) -> Self {
+        let mut offsets = vec![0_u32; arena.nodes.len() + 2];
+        let endpoints = |edge: &LEdge| {
+            let target = (edge.target != edge.source).then_some(edge.target);
+            [Some(edge.source), target].into_iter().flatten()
+        };
+        for edge in arena.edges.iter().filter(|edge| edge.active) {
+            for node in endpoints(edge) {
+                if let Some(count) = offsets.get_mut(node as usize + 2) {
+                    *count += 1;
+                }
+            }
+        }
+        for index in 2..offsets.len() {
+            offsets[index] += offsets[index - 1];
+        }
+        let mut edges = vec![0; offsets[offsets.len() - 1] as usize];
+        for (edge_id, edge) in arena.edges.iter().enumerate() {
+            if !edge.active {
+                continue;
+            }
+            for node in endpoints(edge) {
+                if let Some(next) = offsets.get_mut(node as usize + 1) {
+                    edges[*next as usize] = edge_id as LEdgeId;
+                    *next += 1;
+                }
+            }
+        }
+        offsets.pop();
+        Self { offsets, edges }
+    }
+
+    fn connected<'a>(
+        &'a self,
+        arena: &'a LayeredArena,
+        node: LNodeId,
+    ) -> impl Iterator<Item = (LEdgeId, &'a LEdge)> + 'a {
+        let range = match (
+            self.offsets.get(node as usize),
+            self.offsets.get(node as usize + 1),
+        ) {
+            (Some(&start), Some(&end)) => start as usize..end as usize,
+            _ => 0..0,
+        };
+        self.edges[range]
+            .iter()
+            .map(move |&edge_id| (edge_id, &arena.edges[edge_id as usize]))
+    }
+}
+
 fn bk_neighbors(
     arena: &LayeredArena,
+    incidence: &BkIncidence,
     node_id: LNodeId,
     layer_index: usize,
     horizontal: BkHorizontalDirection,
@@ -16148,7 +16439,7 @@ fn bk_neighbors(
         return Vec::new();
     };
     let mut neighbors = Vec::new();
-    for (edge_id, edge) in arena.connected_edges(node_id) {
+    for (edge_id, edge) in incidence.connected(arena, node_id) {
         let (neighbor, is_predecessor) = if edge.source == node_id {
             (edge.target, false)
         } else {
@@ -17664,7 +17955,7 @@ mod tests {
         let mut ranks = vec![0.0_f32; arena.ports.len()];
         ranks[0] = 1.0;
         ranks[1] = 2.0;
-        let mut barycenters = vec![0.0_f32; arena.ports.len()];
+        let mut barycenters = super::PortRanks::zeroed(arena.ports.len());
 
         distribute_barycenter_ports(
             &mut arena,

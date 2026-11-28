@@ -18,7 +18,7 @@ impl GreedyPortDistributor {
     pub(super) fn new(arena: &LayeredArena) -> Self {
         Self {
             counter: P3CrossingsCounter {
-                port_positions: vec![0; arena.ports.len()],
+                port_positions: ZeroedScratch::zeroed(arena.ports.len()),
             },
         }
     }

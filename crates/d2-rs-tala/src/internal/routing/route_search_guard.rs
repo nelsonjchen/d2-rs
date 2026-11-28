@@ -166,6 +166,26 @@ impl RouteStageWork {
         self.reserve_in_scope(units, None)
     }
 
+    /// Charges up to `units` single units that `reserve_in_scope(1,
+    /// Some(true))` would each accept without polling: only while one thread
+    /// owns the aggregate, within its limit and before the next 1024-unit
+    /// boundary. Returns how many were charged.
+    #[inline]
+    fn charge_unpolled(&self, units: u64) -> u64 {
+        if self.parallel.load(Ordering::Acquire) {
+            return 0;
+        }
+        let previous = self.used.load(Ordering::Relaxed);
+        if previous > self.limit {
+            return 0;
+        }
+        let run = units.min(self.limit - previous).min(1023 - previous % 1024);
+        if run > 0 {
+            self.used.store(previous + run, Ordering::Relaxed);
+        }
+        run
+    }
+
     /// `reserve` for a caller that cached its installed cancellation scope's
     /// Done presence (`Some`), as `OvgBuildBudget::for_current_scope` does;
     /// `None` reads that presence from the thread-local scope.
@@ -244,6 +264,9 @@ pub(super) struct OvgBuildBudget<'a> {
     work: Cell<u64>,
     exhausted: Cell<bool>,
     aggregate: Option<Arc<RouteStageWork>>,
+    /// Tests: run the stepped scans where the counted ones would run.
+    #[cfg(test)]
+    force_stepped: Cell<bool>,
 }
 
 impl<'a> OvgBuildBudget<'a> {
@@ -258,6 +281,8 @@ impl<'a> OvgBuildBudget<'a> {
             work: Cell::new(0),
             exhausted: Cell::new(false),
             aggregate: None,
+            #[cfg(test)]
+            force_stepped: Cell::new(false),
         }
     }
 
@@ -377,6 +402,57 @@ impl<'a> OvgBuildBudget<'a> {
             return self.reserve_aggregate_work(amount);
         }
         self.reserve_work_checked(amount)
+    }
+
+    /// ovgBuildGuard.stepN: charges `units` exactly as that many consecutive
+    /// `reserve_work(1)` calls would. Runs of units that take reserve_work's
+    /// ordinary path (Done present, within the work limit, no 1024-unit poll
+    /// boundary, and a serial stage aggregate with room and no poll boundary)
+    /// are added in one update; every other unit takes reserve_work(1), with
+    /// its polls, failure and counts left behind.
+    pub(super) fn step_n(&self, mut units: u64) -> Result<(), ()> {
+        while units > 0 {
+            if self.current_scope_has_done == Some(true) {
+                let previous = self.work.get();
+                if previous < MAX_OVG_WORK_UNITS {
+                    let mut run = units
+                        .min(MAX_OVG_WORK_UNITS - previous)
+                        .min(1023 - previous % 1024);
+                    if let Some(aggregate) = &self.aggregate {
+                        run = aggregate.charge_unpolled(run);
+                    }
+                    if run > 0 {
+                        self.work.set(previous + run);
+                        units -= run;
+                        continue;
+                    }
+                }
+            }
+            self.reserve_work(1)?;
+            units -= 1;
+        }
+        Ok(())
+    }
+
+    /// Whether OVG scans may evaluate their pure predicates before charging
+    /// them (ovg_fastpath.go): without a caller context, a poll only reads
+    /// the installed cancellation token and has no other effect.
+    pub(super) fn counted_scans(&self) -> bool {
+        #[cfg(test)]
+        if self.force_stepped.get() {
+            return false;
+        }
+        self.context.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_stepped_scans(&self) {
+        self.force_stepped.set(true);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_work_for_test(&self, work: u64) {
+        self.work.set(work);
     }
 
     #[inline(never)]

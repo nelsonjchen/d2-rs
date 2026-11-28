@@ -663,6 +663,36 @@ impl<'a> SizelessOptimizer<'a> {
             Some(session),
             &super::compaction_candidates::CompactionContext,
         )?;
+        self.reset_occupied_after_compaction(session)
+    }
+
+    /// compactionSchedule.run for the sizeless phase (a compaction known to
+    /// change nothing is skipped), then resetOccupied, which runs either way.
+    pub(super) fn compact_with_owner_session_scheduled(
+        &mut self,
+        horizontal: bool,
+        factor: f64,
+        session: &mut OwnerScoreSession<'_>,
+        schedule: &mut super::compaction_schedule::CompactionSchedule,
+    ) -> Result<(), OptimizationError> {
+        use super::compaction_schedule::{CompactionImage, CompactionKey};
+        let key = CompactionKey::new(horizontal, factor, false);
+        if schedule.known_no_op(key, self.graph, Some(session.owner())) {
+            super::compaction_candidates::check_context(
+                &super::compaction_candidates::CompactionContext,
+            )?;
+            return self.reset_occupied_after_compaction(session);
+        }
+        let before = CompactionImage::capture(self.graph, Some(session.owner()));
+        self.compact_with_owner_session(horizontal, factor, session)?;
+        schedule.record(key, before, self.graph, Some(session.owner()));
+        Ok(())
+    }
+
+    fn reset_occupied_after_compaction(
+        &mut self,
+        session: &mut OwnerScoreSession<'_>,
+    ) -> Result<(), OptimizationError> {
         self.occupied = Self::occupied_for_graph(self.graph);
         refresh_owner_candidate_positions(
             self.graph,

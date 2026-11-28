@@ -163,6 +163,18 @@ impl<W: Write> HuffmanBitWriter<W> {
         }
     }
 
+    /// `reset` points the writer at a new destination and clears the bit
+    /// buffer and header state. Like Go, the Huffman encoders are retained.
+    pub(crate) fn reset(&mut self, writer: W) {
+        self.writer = writer;
+        self.bits = 0;
+        self.nbits = 0;
+        self.bytes.clear();
+        self.err = None;
+        self.prev_header = 0;
+        self.wrote_huffman = false;
+    }
+
     /// `canReuse` checks if the current generated tables can be reused for
     /// the provided tokens.
     fn can_reuse(&self, t: &Tokens) -> bool {

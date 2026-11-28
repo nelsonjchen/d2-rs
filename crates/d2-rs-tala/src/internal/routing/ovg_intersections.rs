@@ -339,6 +339,11 @@ impl PortBuild {
             }
         }
         check(budget)?;
+        if budget.counted_scans() {
+            return self.add_intersection_candidates_counted(
+                graph, &x_order, &y_order, &index, &proximity, budget,
+            );
+        }
         for x in x_order {
             check(budget)?;
             for &y in &y_order {
@@ -371,6 +376,313 @@ impl PortBuild {
             }
         }
         check(budget)
+    }
+}
+
+impl PortBuild {
+    /// ovg_fastpath.go addIntersectionCandidates: the candidate loop above
+    /// with counted steps. Per candidate it evaluates tooClose, pointNear and
+    /// hasUnobstructedLineToPorts in the same order with the same early exits,
+    /// charges the steps the stepped loop charges with one step_n (before the
+    /// candidate is added, the first mutation), and adds the point through the
+    /// same add_point. Only used without a caller context, where the stepped
+    /// loop's polls have no effect besides noticing a cancellation and
+    /// nothing moves a node or port during the sweep.
+    fn add_intersection_candidates_counted(
+        &mut self,
+        graph: &ArenaGraph,
+        x_order: &[f64],
+        y_order: &[f64],
+        index: &PortIndex,
+        proximity: &AxisMap<Vec<NodeId>>,
+        budget: Budget<'_, '_>,
+    ) -> Result<(), ()> {
+        fn values<T>(map: &AxisMap<Vec<T>>, value: f64) -> &[T] {
+            map.get(value).map_or(&[][..], Vec::as_slice)
+        }
+        let mut view = PortView::new(index, self, graph);
+        let rows = y_order
+            .iter()
+            .map(|&y| (values(&index.x_by_y, y), values(&index.owners_by_y, y)))
+            .collect::<Vec<_>>();
+        let mut near = Vec::new();
+        for &x in x_order {
+            let column_ys = values(&index.y_by_x, x);
+            let column_owners = values(&index.owners_by_x, x);
+            near.clear();
+            near.extend(values(proximity, x).iter().map(|&id| rect(graph, id)));
+            for (&y, &(row_xs, row_owners)) in y_order.iter().zip(&rows) {
+                // portIndex.tooClose
+                let (mut close, mut units) = coordinate_within_counted(row_xs, x);
+                if !close {
+                    let more;
+                    (close, more) = coordinate_within_counted(column_ys, y);
+                    units += more;
+                }
+                if close {
+                    budget.step_n(units)?;
+                    continue;
+                }
+                // The candidate inspection step, then the proximity scan.
+                units += 2;
+                let mut near_node = false;
+                for r in &near {
+                    units += 1;
+                    if r.origin.x - 20.0 <= x
+                        && x <= r.right() + 20.0
+                        && r.origin.y - 20.0 <= y
+                        && y <= r.bottom() + 20.0
+                    {
+                        near_node = true;
+                        break;
+                    }
+                }
+                if near_node {
+                    budget.step_n(units)?;
+                    continue;
+                }
+                let point = Point { x, y };
+                let (unobstructed, more) =
+                    view.unobstructed_counted(graph, point, column_owners, row_owners, 2);
+                budget.step_n(units + more)?;
+                if unobstructed {
+                    self.add_point(point, budget)?;
+                }
+            }
+        }
+        check(budget)
+    }
+}
+
+/// PortIndex::too_close's search without the guard: the same lower-bound
+/// search and result, plus the steps it charges (one per iteration).
+fn coordinate_within_counted(values: &[f64], coordinate: f64) -> (bool, u64) {
+    let (mut low, mut high) = (0, values.len());
+    let threshold = coordinate - 20.0;
+    let mut units = 0;
+    while low < high {
+        units += 1;
+        let mid = (low + high) / 2;
+        if values[mid] < threshold {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    (
+        low < values.len() && values[low] <= coordinate + 20.0,
+        units,
+    )
+}
+
+struct ViewOwner {
+    id: NodeId,
+    rect: Option<Rect>,
+    invisible: bool,
+    ports: std::ops::Range<usize>,
+}
+
+struct ViewPort {
+    point: Option<Point>,
+    /// Blocker lists (indexes into PortView::blockers) of the port's row and
+    /// column; 0 is the absent list.
+    horizontal: usize,
+    vertical: usize,
+}
+
+struct ViewBlocker {
+    id: NodeId,
+    segment_box: super::route_geometry::SegmentBox,
+}
+
+/// ovgPortView: resolves, once per sweep, the lookups that
+/// PortIndex::unobstructed makes per candidate (each owner's ports in
+/// ovg.Ports order with the blockers of both port axes, and the owner fields
+/// the predicate reads). Valid while neither the ports nor the graph
+/// geometry change, which holds during one counted sweep.
+struct PortView {
+    owners: Vec<ViewOwner>,
+    ports: Vec<ViewPort>,
+    blockers: Vec<Vec<ViewBlocker>>,
+    /// Lazily resolved sequence group per arena node, as the stepped scan
+    /// resolves it only for the blockers it reaches.
+    sequences: Vec<Option<Option<super::ovg_groups::Group>>>,
+}
+
+impl PortView {
+    fn new(index: &PortIndex, build: &PortBuild, graph: &ArenaGraph) -> Self {
+        let mut blockers = vec![Vec::new()];
+        let mut horizontal_lists = crate::internal::FloatKeyHashMap::<u64, usize>::default();
+        let mut vertical_lists = crate::internal::FloatKeyHashMap::<u64, usize>::default();
+        let mut list = |map: &AxisMap<Vec<NodeId>>,
+                        memo: &mut crate::internal::FloatKeyHashMap<u64, usize>,
+                        value: f64|
+         -> usize {
+            if value.is_nan() {
+                return 0;
+            }
+            *memo
+                .entry(super::go_float_map_key(value))
+                .or_insert_with(|| match map.get(value) {
+                    None => 0,
+                    Some(ids) => {
+                        blockers.push(
+                            ids.iter()
+                                .map(|&id| ViewBlocker {
+                                    id,
+                                    segment_box: graph.position(id).map_or(
+                                        super::route_geometry::SegmentBox::NEVER,
+                                        |origin| {
+                                            super::route_geometry::SegmentBox::new(Rect {
+                                                origin,
+                                                size: graph.nodes[id.0 as usize].rect.size,
+                                            })
+                                        },
+                                    ),
+                                })
+                                .collect(),
+                        );
+                        blockers.len() - 1
+                    }
+                })
+        };
+        let mut owners = Vec::with_capacity(index.owners.len());
+        let mut ports = Vec::new();
+        for &owner in &index.owners {
+            let start = ports.len();
+            for node in build
+                .ports
+                .get(&owner)
+                .map(PortList::nodes)
+                .unwrap_or_default()
+            {
+                let point = node
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .point_ref
+                    .as_ref()
+                    .map(|p| p.get());
+                let (horizontal, vertical) = point.map_or((0, 0), |point| {
+                    (
+                        list(&index.horizontal, &mut horizontal_lists, point.y),
+                        list(&index.vertical, &mut vertical_lists, point.x),
+                    )
+                });
+                ports.push(ViewPort {
+                    point,
+                    horizontal,
+                    vertical,
+                });
+            }
+            owners.push(ViewOwner {
+                id: owner,
+                rect: graph.position(owner).map(|origin| Rect {
+                    origin,
+                    size: graph.nodes[owner.0 as usize].rect.size,
+                }),
+                invisible: graph.nodes[owner.0 as usize].is_invisible,
+                ports: start..ports.len(),
+            });
+        }
+        Self {
+            owners,
+            ports,
+            blockers,
+            sequences: vec![None; graph.nodes.len()],
+        }
+    }
+
+    /// PortIndex::unobstructed for `point` with aligned owner lists `by_x`
+    /// and `by_y`, without the guard: the same owner merge, port order,
+    /// filters, blocker order and early exits, plus the number of steps the
+    /// stepped scan charges. Its polls are not counted; they charge nothing.
+    fn unobstructed_counted(
+        &mut self,
+        graph: &ArenaGraph,
+        point: Point,
+        mut by_x: &[usize],
+        mut by_y: &[usize],
+        required: usize,
+    ) -> (bool, u64) {
+        let Self {
+            owners,
+            ports,
+            blockers,
+            sequences,
+        } = self;
+        let mut sequence = |id: NodeId| {
+            *sequences[id.0 as usize].get_or_insert_with(|| group(graph, id, Sequence))
+        };
+        let mut units = 0;
+        let aligned = !by_x.is_empty() || !by_y.is_empty();
+        let mut distinct = 0;
+        loop {
+            units += 1;
+            if by_x.is_empty() && by_y.is_empty() {
+                break;
+            }
+            let index = if by_y.is_empty() || (!by_x.is_empty() && by_x[0] < by_y[0]) {
+                by_x[0]
+            } else {
+                by_y[0]
+            };
+            while by_x.first() == Some(&index) {
+                units += 1;
+                by_x = &by_x[1..];
+            }
+            while by_y.first() == Some(&index) {
+                units += 1;
+                by_y = &by_y[1..];
+            }
+            let owner = &owners[index];
+            for port_view in &ports[owner.ports.clone()] {
+                units += 1;
+                let port = port_view
+                    .point
+                    .expect("runtime error: invalid memory address or nil pointer dereference");
+                if port.x != point.x && port.y != point.y {
+                    continue;
+                }
+                let r = owner
+                    .rect
+                    .expect("runtime error: invalid memory address or nil pointer dereference");
+                if port.x == point.x && (port.x == r.origin.x || port.x == r.right()) {
+                    continue;
+                }
+                if port.y == point.y && (port.y == r.origin.y || port.y == r.bottom()) {
+                    continue;
+                }
+                let list = if port.x == point.x {
+                    port_view.vertical
+                } else {
+                    port_view.horizontal
+                };
+                let mut direct = true;
+                for blocker in &blockers[list] {
+                    units += 1;
+                    if owner.id == blocker.id || owner.invisible {
+                        continue;
+                    }
+                    if let Some(owner_sequence) = sequence(owner.id)
+                        && Some(owner_sequence) == sequence(blocker.id)
+                    {
+                        continue;
+                    }
+                    if blocker.segment_box.intersects(port, point) {
+                        direct = false;
+                        break;
+                    }
+                }
+                if direct {
+                    distinct += 1;
+                    if distinct == required {
+                        return (true, units);
+                    }
+                    break;
+                }
+            }
+        }
+        (!aligned, units)
     }
 }
 
@@ -705,6 +1017,101 @@ mod tests {
                 )
                 .unwrap()
         );
+    }
+    /// The counted candidate sweep charges exactly what the stepped sweep
+    /// charges (work, nodes, candidates and the stage aggregate), adds the
+    /// same points in the same order, and fails at the same unit with the
+    /// same counts left behind, across both 1024-unit poll boundaries.
+    #[test]
+    fn counted_intersection_sweep_matches_the_stepped_sweep() {
+        use super::super::route_search_guard::{MAX_OVG_WORK_UNITS, RouteStageWork};
+        let mut nodes = Vec::new();
+        let mut members = Vec::new();
+        for (i, (x, y, w, h)) in [
+            (0.0, 0.0, 40.0, 40.0),
+            (200.0, 120.0, 40.0, 60.0),
+            (90.0, 300.0, 80.0, 40.0),
+            (320.0, 0.0, 40.0, 40.0),
+            (100.0, 140.0, 60.0, 30.0),
+            (320.0, 260.0, 20.0, 80.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            nodes.push(serde_json::json!({"id":i+1,"width":w,"height":h,"topLeft":{"x":x,"y":y}}));
+            members.push(i + 1);
+        }
+        let input = serde_json::json!({"nodes":nodes,"edges":[
+            {"id":11,"from":1,"to":2,"points":[]},
+            {"id":12,"from":3,"to":4,"points":[]},
+            {"id":13,"from":5,"to":6,"points":[]},
+            {"id":14,"from":1,"to":6,"points":[]}
+        ],"containers":{"0":members}});
+        let graph = ArenaGraph::from_input(
+            &crate::graphjson::graphjson_to_graph(&serde_json::to_vec(&input).unwrap()).unwrap(),
+        );
+        let run = |counted: bool, work: u64, aggregate_used: u64, aggregate_limit: u64| {
+            let token = d2_rs_core::CancellationToken::new();
+            crate::internal::with_cancellation(Some(&token), || {
+                let aggregate = RouteStageWork::new(aggregate_limit);
+                aggregate.reserve(aggregate_used).unwrap();
+                let budget = OvgBuildBudget::for_current_scope(Some(aggregate.clone()));
+                let nodes = graph.graph_node_order();
+                let mut build = PortBuild::default();
+                build
+                    .add_ports(&graph, &nodes, &OvgBuildBudget::new())
+                    .unwrap();
+                budget.set_work_for_test(work);
+                if !counted {
+                    budget.force_stepped_scans();
+                }
+                let result = build.add_nodes_intersections(&graph, &nodes, &budget);
+                let points = build
+                    .member_nodes()
+                    .map(|n| {
+                        let p = n.point();
+                        (p.x.to_bits(), p.y.to_bits())
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    result.is_ok(),
+                    budget.observed_resources(),
+                    aggregate.used(),
+                    budget.exhausted(),
+                    points,
+                )
+            })
+        };
+        let unlimited = u64::MAX / 4;
+        let clean = run(false, 0, 0, unlimited);
+        assert!(clean.0);
+        assert!(clean.4.len() > 24, "the sweep adds intersections");
+        let total = clean.1[0];
+        assert!(total > 3000, "the sweep crosses several poll boundaries");
+        let mut cases = Vec::new();
+        for work in [0, 1, 1000, 1023, 1024, 4095, 5000] {
+            for aggregate_used in [0, 1, 511, 1023, 1024, 3000] {
+                cases.push((work, aggregate_used, unlimited));
+            }
+        }
+        // Failures part-way through the sweep, on the work limit and on
+        // the aggregate limit, at and off a stride boundary.
+        for offset in [total / 2, total / 3 + 1, 1] {
+            cases.push((MAX_OVG_WORK_UNITS - offset, 0, unlimited));
+            cases.push((7, 1000, 1000 + offset));
+            cases.push((1024, 1024, 1024 + offset));
+        }
+        let mut failures = 0;
+        for (work, aggregate_used, aggregate_limit) in cases {
+            let stepped = run(false, work, aggregate_used, aggregate_limit);
+            let counted = run(true, work, aggregate_used, aggregate_limit);
+            failures += usize::from(!stepped.0);
+            assert_eq!(
+                stepped, counted,
+                "work {work}, aggregate {aggregate_used}/{aggregate_limit}"
+            );
+        }
+        assert_eq!(failures, 9, "every limit case fails part-way");
     }
     #[test]
     fn float_axis_maps_keep_nan_entries_unfindable_and_last_zero_sign() {

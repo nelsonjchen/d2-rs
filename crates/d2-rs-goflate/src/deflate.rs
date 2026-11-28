@@ -860,6 +860,37 @@ impl<W: Write> Compressor<W> {
         Ok(d)
     }
 
+    /// `reset` prepares the compressor for a new stream to `w` at the same
+    /// level, keeping its allocations (Go `compressor.reset`).
+    fn reset(&mut self, w: W) {
+        self.w.reset(w);
+        self.sync = false;
+        self.err = ErrState::None;
+        self.window_end = 0;
+        // We only need to reset a few things for fast encoders.
+        if let Some(fast) = self.fast.as_mut() {
+            fast.reset();
+            self.tokens.reset();
+            return;
+        }
+        if self.cl.chain == 0 {
+            return;
+        }
+        let s = self.state.as_mut().expect("advanced state");
+        s.chain_head = -1;
+        s.hash_head.fill(0);
+        s.hash_prev.fill(0);
+        s.hash_offset = 1;
+        s.index = 0;
+        self.block_start = 0;
+        self.byte_available = false;
+        self.tokens.reset();
+        s.length = MIN_MATCH_LENGTH - 1;
+        s.offset = 0;
+        s.literal_counter = 0;
+        s.max_insert_index = 0;
+    }
+
     /// `close` flushes any uncompressed data and writes an EOF block.
     fn close(&mut self) -> io::Result<()> {
         match self.err {
@@ -905,6 +936,13 @@ impl<W: Write> Writer<W> {
     /// sync marker (Z_SYNC_FLUSH).
     pub fn flush(&mut self) -> io::Result<()> {
         self.d.sync_flush()
+    }
+
+    /// `Reset` discards the writer's state and makes it equivalent to the
+    /// result of `NewWriter` with `dst` and the same level, reusing its
+    /// window and encoder tables. No preset dictionary is translated.
+    pub fn reset(&mut self, dst: W) {
+        self.d.reset(dst);
     }
 
     /// `Close` flushes and closes the writer.

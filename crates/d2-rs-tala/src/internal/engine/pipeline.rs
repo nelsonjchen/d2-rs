@@ -9823,6 +9823,7 @@ impl Pipeline {
             );
         }
         let mut horizontal = true;
+        let mut compactions = crate::internal::compaction_schedule::CompactionSchedule::default();
         for iteration in 0..iterations / 2 {
             if let Some(session) = owner_session.as_deref_mut() {
                 if let Some(cause) = crate::internal::cancellation_error() {
@@ -9848,7 +9849,12 @@ impl Pipeline {
                 }
                 if let Some(session) = owner_session.as_deref_mut() {
                     optimizer
-                        .compact_with_owner_session(horizontal, 3.0, session)
+                        .compact_with_owner_session_scheduled(
+                            horizontal,
+                            3.0,
+                            session,
+                            &mut compactions,
+                        )
                         .map_err(|e| crate::LayoutError::PlacementTransaction(e.to_string()))?;
                 } else {
                     optimizer
@@ -10109,6 +10115,8 @@ impl Pipeline {
             let trace_sized_pass_target = crate::internal::trace_env_value("TALA_TRACE_SIZED_PASS")
                 .and_then(|target| target.parse::<usize>().ok());
             let mut quiet_passes = 0;
+            let mut sized_compactions =
+                crate::internal::compaction_schedule::CompactionSchedule::default();
             for pass_index in 0..pass_count.min(scheduled_passes) {
                 if let Some(cause) = crate::internal::cancellation_error() {
                     return Err(crate::LayoutError::PlacementTransaction(format!(
@@ -10166,11 +10174,37 @@ impl Pipeline {
                             / (0.5 * iterations as f64))
                         .max(1.0);
                     if let Some(session) = owner_session.as_deref_mut() {
-                        optimizer
-                            .compact_with_owner_nears(horizontal_compaction, factor, session)
-                            .map_err(|error| {
-                                crate::LayoutError::PlacementTransaction(error.to_string())
-                            })?;
+                        // compactionSchedule.run: skip a compaction known to
+                        // change nothing.
+                        use crate::internal::compaction_schedule::{
+                            CompactionImage, CompactionKey,
+                        };
+                        let key = CompactionKey::new(horizontal_compaction, factor, true);
+                        if sized_compactions.known_no_op(
+                            key,
+                            optimizer.graph(),
+                            Some(session.owner()),
+                        ) {
+                            if let Some(cause) = crate::internal::cancellation_error() {
+                                return Err(crate::LayoutError::PlacementTransaction(format!(
+                                    "Compaction: {cause}"
+                                )));
+                            }
+                        } else {
+                            let before =
+                                CompactionImage::capture(optimizer.graph(), Some(session.owner()));
+                            optimizer
+                                .compact_with_owner_nears(horizontal_compaction, factor, session)
+                                .map_err(|error| {
+                                    crate::LayoutError::PlacementTransaction(error.to_string())
+                                })?;
+                            sized_compactions.record(
+                                key,
+                                before,
+                                optimizer.graph(),
+                                Some(session.owner()),
+                            );
+                        }
                     } else {
                         optimizer
                             .compact(horizontal_compaction, factor)

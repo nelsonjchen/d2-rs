@@ -57,7 +57,6 @@ impl<W: Write> Writer<W> {
     /// `writeHeader` writes the ZLIB header.
     fn write_header(&mut self) -> io::Result<()> {
         self.wrote_header = true;
-        let mut w = self.w.take().expect("zlib writer destination");
         // ZLIB has a two-byte header (as documented in RFC 1950).
         // CINFO 7 (32 KiB window), CM 8 (deflate).
         let mut scratch = [0x78u8, 0];
@@ -72,6 +71,12 @@ impl<W: Write> Writer<W> {
         // FDICT is never set (no dictionary). The final five FCHECK bits
         // form a mod-31 checksum.
         scratch[1] += (31 - u16::from_be_bytes(scratch) % 31) as u8;
+        if let Some(c) = self.compressor.as_mut() {
+            // Reused after Reset: the compressor already writes to z.w.
+            c.get_mut().write_all(&scratch)?;
+            return Ok(());
+        }
+        let mut w = self.w.take().expect("zlib writer destination");
         w.write_all(&scratch)?;
         // Go: flate.NewWriterDict(z.w, z.level, nil); a nil dictionary
         // leaves the window empty.
@@ -135,6 +140,30 @@ impl<W: Write> Writer<W> {
             self.err = Some(e);
         }
         self.err_result()
+    }
+
+    /// `Reset` clears the state of the Writer such that it is equivalent to
+    /// its initial state from `NewWriterLevel`, but writing to `w` instead.
+    /// The level is unchanged and the compressor's allocations are reused.
+    pub fn reset(&mut self, w: W) {
+        match self.compressor.as_mut() {
+            Some(c) => {
+                c.reset(w);
+                self.w = None;
+            }
+            None => self.w = Some(w),
+        }
+        self.digest = Digest::new();
+        self.err = None;
+        self.wrote_header = false;
+    }
+
+    /// The underlying writer, mutably.
+    pub fn get_mut(&mut self) -> &mut W {
+        match self.compressor.as_mut() {
+            Some(c) => c.get_mut(),
+            None => self.w.as_mut().expect("zlib writer destination"),
+        }
     }
 
     /// Consume the writer, returning the underlying writer.

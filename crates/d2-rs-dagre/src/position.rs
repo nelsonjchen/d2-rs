@@ -13,7 +13,8 @@
 use super::diagnostics;
 use super::{BkModel, diagnostic_env_enabled, trace_enabled};
 use d2_rs_core::NodeId;
-use std::collections::{BTreeMap, HashMap};
+use d2_rs_core::id_hash::IdHashMap;
+use std::collections::BTreeMap;
 
 struct PositionNode {
     #[cfg(feature = "diagnostic-traces")]
@@ -46,7 +47,7 @@ pub(super) fn coordinates(model: &BkModel, node_sep: f64, edge_sep: f64) -> BTre
         .iter()
         .enumerate()
         .map(|(index, &id)| (id, index))
-        .collect::<HashMap<_, _>>();
+        .collect::<IdHashMap<_, _>>();
     let mut nodes = ids
         .iter()
         .map(|&id| {

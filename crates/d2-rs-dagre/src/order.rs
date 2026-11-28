@@ -16,9 +16,10 @@
 use super::BkNeighbors;
 #[cfg(feature = "diagnostic-traces")]
 use super::diagnostics;
+use d2_rs_core::id_hash::{IdHashMap, IdHashSet};
 use d2_rs_core::stable_sort::StableSort;
 use d2_rs_core::{Graph, NodeId};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Debug, Default)]
@@ -72,7 +73,7 @@ pub(super) enum OrderGap {
 // again for every leaf and sweep. Synthetic NodeIds can be sparse.
 #[derive(Default)]
 struct LayerParents {
-    indices: HashMap<NodeId, usize>,
+    indices: IdHashMap<NodeId, usize>,
     links: Vec<(NodeId, Option<NonZeroUsize>)>,
 }
 
@@ -115,7 +116,7 @@ pub(super) fn order_compounds(
     owners: &BTreeMap<NodeId, NodeId>,
     side: &BTreeMap<NodeId, bool>,
     dummy_meta: &BTreeMap<NodeId, (NodeId, NodeId, bool)>,
-    intersection_fails: impl FnOnce(&HashSet<NodeId>) -> bool,
+    intersection_fails: impl FnOnce(&IdHashSet<NodeId>) -> bool,
 ) -> Result<(), OrderGap> {
     if layers.is_empty() {
         return Ok(());
@@ -148,7 +149,8 @@ pub(super) fn order_compounds(
     };
     // Graph.Parent is immutable during ordering. Resolve it once for every
     // registered or ranked node, including compounds that span many layers.
-    let mut parents = HashMap::with_capacity(all_nodes.len() + compounds.len());
+    let mut parents =
+        IdHashMap::with_capacity_and_hasher(all_nodes.len() + compounds.len(), Default::default());
     for &id in all_nodes.iter().chain(ranks.keys()).chain(compounds.iter()) {
         parents.entry(id).or_insert_with(|| parent_of(id));
     }
@@ -172,7 +174,7 @@ pub(super) fn order_compounds(
     let mut pending = compounds
         .iter()
         .map(|&id| (id, 0usize))
-        .collect::<HashMap<_, _>>();
+        .collect::<IdHashMap<_, _>>();
     for &id in &compounds {
         if let Some(parent) = parent_of(id) {
             *pending.get_mut(&parent).expect("parent is a compound") += 1;
@@ -326,7 +328,7 @@ impl CompoundSweeps<'_> {
         }
     }
 
-    fn fill_matrix(&self, positions: &HashMap<NodeId, usize>, matrix: &mut LayerMatrix) {
+    fn fill_matrix(&self, positions: &IdHashMap<NodeId, usize>, matrix: &mut LayerMatrix) {
         for layer in matrix.iter_mut() {
             layer.clear();
         }
@@ -344,13 +346,14 @@ impl CompoundSweeps<'_> {
     }
 
     fn run(&self, init: &[Vec<NodeId>], takeover: bool) -> Result<(LayerMatrix, bool), OrderGap> {
-        let mut positions = HashMap::with_capacity(self.ranked.len());
+        let mut positions =
+            IdHashMap::with_capacity_and_hasher(self.ranked.len(), Default::default());
         for layer in init {
             positions.extend(layer.iter().enumerate().map(|(index, id)| (*id, index)));
         }
         let mut best = vec![Vec::new(); init.len()];
         let mut matrix = vec![Vec::new(); init.len()];
-        let mut constraints = Vec::new();
+        let mut constraints = SubgraphConstraints::default();
         let mut best_crossings = usize::MAX;
         let mut last_best = 0;
         let mut iteration = 0;
@@ -433,7 +436,7 @@ impl CompoundSweeps<'_> {
     }
 }
 
-fn barycenter(layer: &LayerGraph, node: NodeId, positions: &HashMap<NodeId, usize>) -> Entry {
+fn barycenter(layer: &LayerGraph, node: NodeId, positions: &IdHashMap<NodeId, usize>) -> Entry {
     let mut entry = Entry {
         nodes: vec![node],
         index: 0,
@@ -451,11 +454,11 @@ fn barycenter(layer: &LayerGraph, node: NodeId, positions: &HashMap<NodeId, usiz
     entry
 }
 
-fn sort_subgraph(
+fn sort_subgraph<C: ConstraintGraph + ?Sized>(
     layer: &LayerGraph,
     parent: Option<NodeId>,
-    constraints: &[(NodeId, NodeId)],
-    positions: &HashMap<NodeId, usize>,
+    constraints: &C,
+    positions: &IdHashMap<NodeId, usize>,
     bias_right: bool,
     dummy_meta: &BTreeMap<NodeId, (NodeId, NodeId, bool)>,
     takeover: bool,
@@ -724,9 +727,76 @@ fn take_in(
     }
 }
 
-fn resolve_conflicts(
+/// The constraint graph `cg` that sortSubgraph's resolveConflicts reads:
+/// its edges in insertion order, and for one source the targets in that
+/// order.
+trait ConstraintGraph {
+    fn is_empty(&self) -> bool;
+    fn targets_of(&self, source: NodeId, targets: &mut Vec<NodeId>);
+}
+
+impl ConstraintGraph for [(NodeId, NodeId)] {
+    fn is_empty(&self) -> bool {
+        <[_]>::is_empty(self)
+    }
+    fn targets_of(&self, source: NodeId, targets: &mut Vec<NodeId>) {
+        targets.extend(
+            self.iter()
+                .filter(|(from, _)| *from == source)
+                .map(|&(_, target)| target),
+        );
+    }
+}
+
+impl<const N: usize> ConstraintGraph for [(NodeId, NodeId); N] {
+    fn is_empty(&self) -> bool {
+        N == 0
+    }
+    fn targets_of(&self, source: NodeId, targets: &mut Vec<NodeId>) {
+        self.as_slice().targets_of(source, targets);
+    }
+}
+
+/// addSubgraphConstraints' `cg` for one sweep, indexed by source so each
+/// subgraph reads only the constraints of its own entries instead of every
+/// constraint the sweep has recorded so far.
+#[derive(Default)]
+struct SubgraphConstraints {
+    edges: Vec<(NodeId, NodeId)>,
+    present: IdHashSet<(NodeId, NodeId)>,
+    by_source: IdHashMap<NodeId, Vec<NodeId>>,
+}
+
+impl SubgraphConstraints {
+    fn clear(&mut self) {
+        self.edges.clear();
+        self.present.clear();
+        self.by_source.clear();
+    }
+
+    /// cg.SetEdge: an existing edge keeps its place.
+    fn insert(&mut self, source: NodeId, target: NodeId) {
+        if self.present.insert((source, target)) {
+            self.edges.push((source, target));
+            self.by_source.entry(source).or_default().push(target);
+        }
+    }
+}
+
+impl ConstraintGraph for SubgraphConstraints {
+    fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+    fn targets_of(&self, source: NodeId, targets: &mut Vec<NodeId>) {
+        if let Some(found) = self.by_source.get(&source) {
+            targets.extend_from_slice(found);
+        }
+    }
+}
+
+fn resolve_conflicts<C: ConstraintGraph + ?Sized>(
     mut entries: Vec<Entry>,
-    constraints: &[(NodeId, NodeId)],
+    constraints: &C,
     takeover: bool,
 ) -> Vec<Entry> {
     if constraints.is_empty() {
@@ -749,10 +819,18 @@ fn resolve_conflicts(
             merged: false,
         })
         .collect::<Vec<_>>();
-    for &(source, target) in constraints {
-        if let (Some(&source), Some(&target)) = (indices.get(&source), indices.get(&target)) {
-            entries[target].indegree += 1;
-            entries[source].outgoing.push(target);
+    // Each source's outgoing list keeps constraint insertion order; the
+    // in-degrees are counts, so visiting sources by entry gives the same graph
+    // as visiting every constraint.
+    let mut targets = Vec::new();
+    for source in 0..entries.len() {
+        targets.clear();
+        constraints.targets_of(entries[source].entry.nodes[0], &mut targets);
+        for target in &targets {
+            if let Some(&target) = indices.get(target) {
+                entries[target].indegree += 1;
+                entries[source].outgoing.push(target);
+            }
         }
     }
     let mut sources = entries
@@ -844,7 +922,7 @@ fn sort_entries(entries: Vec<Entry>, pairs: Vec<(NodeId, Entry)>, bias_right: bo
 
 fn add_subgraph_constraints(
     layer: &LayerGraph,
-    constraints: &mut Vec<(NodeId, NodeId)>,
+    constraints: &mut SubgraphConstraints,
     nodes: &[NodeId],
 ) {
     // `None` denotes the artificial root of buildLayerGraph. Source rootPrev
@@ -862,9 +940,7 @@ fn add_subgraph_constraints(
             if let Some(previous_child) = previous[parent.unwrap_or(root)].replace(id)
                 && previous_child != id
             {
-                if !constraints.contains(&(previous_child, id)) {
-                    constraints.push((previous_child, id));
-                }
+                constraints.insert(previous_child, id);
                 break;
             }
             child = parent;
@@ -883,7 +959,7 @@ fn count_crossings<T>(
     count_missing_targets: bool,
 ) -> usize {
     let mut total = 0;
-    let mut south = HashMap::new();
+    let mut south = IdHashMap::default();
     let mut ranked = Vec::new();
     let mut tree = Vec::new();
     for pair in layers.windows(2) {
@@ -960,7 +1036,7 @@ mod tests {
             &layer,
             None,
             &[],
-            &HashMap::new(),
+            &IdHashMap::default(),
             true,
             &BTreeMap::new(),
             false,
@@ -1054,7 +1130,9 @@ mod tests {
             all_nodes: &[NodeId(3), NodeId(1), NodeId(2)],
         };
         let mut matrix = vec![Vec::new()];
-        let mut positions = [(NodeId(3), 1), (NodeId(1), 1), (NodeId(2), 3)].into();
+        let mut positions = [(NodeId(3), 1), (NodeId(1), 1), (NodeId(2), 3)]
+            .into_iter()
+            .collect();
         sweeps.fill_matrix(&positions, &mut matrix);
         assert_eq!(matrix[0], [None, Some(NodeId(1)), None, Some(NodeId(2))]);
 
@@ -1111,7 +1189,7 @@ mod tests {
         layer.borders.insert(NodeId(4), (NodeId(2), NodeId(3)));
         layer.incoming.insert(NodeId(2), vec![(NodeId(0), 1.0)]);
         layer.incoming.insert(NodeId(3), vec![(NodeId(1), 1.0)]);
-        let positions = [(NodeId(0), 0), (NodeId(1), 1)].into();
+        let positions = [(NodeId(0), 0), (NodeId(1), 1)].into_iter().collect();
         let result = sort_subgraph(
             &layer,
             Some(NodeId(4)),
@@ -1178,14 +1256,14 @@ mod tests {
         ] {
             layer.parents.insert(NodeId(child), Some(NodeId(parent)));
         }
-        let mut constraints = Vec::new();
+        let mut constraints = SubgraphConstraints::default();
         add_subgraph_constraints(
             &layer,
             &mut constraints,
             &[0, 1, 2, 3, 4, 5, 6, 7].map(NodeId),
         );
         assert_eq!(
-            constraints,
+            constraints.edges,
             [(NodeId(9), NodeId(10)), (NodeId(8), NodeId(11))]
         );
         // SetEdge updates existing constraints without changing their order.
@@ -1194,7 +1272,7 @@ mod tests {
             &mut constraints,
             &[0, 1, 2, 3, 4, 5, 6, 7].map(NodeId),
         );
-        assert_eq!(constraints.len(), 2);
+        assert_eq!(constraints.edges.len(), 2);
     }
 
     // From Dagro order_sort_subgraph_test.go: "preserves multiple reversed
@@ -1218,7 +1296,7 @@ mod tests {
             &layer,
             None,
             &[],
-            &[(NodeId(1), 1)].into(),
+            &[(NodeId(1), 1)].into_iter().collect(),
             false,
             &dummy_meta,
             false,
@@ -1245,7 +1323,7 @@ mod tests {
         for (id, source) in [(forward, 1), (label, 1), (reversed, 1), (other, 0)] {
             layer.incoming.insert(id, vec![(NodeId(source), 1.0)]);
         }
-        let positions = [(NodeId(0), 0), (NodeId(1), 1)].into();
+        let positions = [(NodeId(0), 0), (NodeId(1), 1)].into_iter().collect();
         for bias_right in [true, false] {
             let expected = sort_subgraph(
                 &layer,
@@ -1289,7 +1367,7 @@ mod tests {
         for id in [labeled_reverse, ordinary_forward] {
             layer.incoming.insert(id, vec![(NodeId(1), 1.0)]);
         }
-        let positions = [(NodeId(1), 1)].into();
+        let positions = [(NodeId(1), 1)].into_iter().collect();
         // normalizeEdge's edge-label kind is deliberately absent from this
         // map even though it has matching edgeObj endpoints and reversed=true.
         let mut dummy_meta = [(ordinary_forward, (NodeId(6), NodeId(7), false))].into();
@@ -1318,7 +1396,7 @@ mod tests {
             &layer,
             None,
             &[],
-            &[(NodeId(0), 0)].into(),
+            &[(NodeId(0), 0)].into_iter().collect(),
             true,
             &BTreeMap::new(),
             false,

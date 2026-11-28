@@ -19,36 +19,83 @@ pub(in crate::internal) fn recovered_segment_intersects_box(
     end: Point,
     rect: Rect,
 ) -> bool {
-    // This is TALA's layoutgraph.segmentIntersectsBox verbatim in geometric
-    // terms. A single-point boundary touch is admissible; only a positive
-    // length of the segment inside the closed box is an intersection.
-    let (mut left, mut right) = (rect.origin.x, rect.right());
-    if left > right {
-        std::mem::swap(&mut left, &mut right);
+    SegmentBox::new(rect).intersects(start, end)
+}
+
+/// The normalized box `recovered_segment_intersects_box` derives from a
+/// rectangle (ovgSegmentBox in ovg_fastpath.go), so scans that test one
+/// obstacle against many segments derive it once.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::internal) struct SegmentBox {
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+    never: bool,
+}
+
+impl SegmentBox {
+    /// A box that no segment intersects (a node without a position).
+    pub(in crate::internal) const NEVER: Self = Self {
+        left: 0.0,
+        right: 0.0,
+        top: 0.0,
+        bottom: 0.0,
+        never: true,
+    };
+
+    #[inline(always)]
+    pub(in crate::internal) fn new(rect: Rect) -> Self {
+        let (mut left, mut right) = (rect.origin.x, rect.right());
+        if left > right {
+            std::mem::swap(&mut left, &mut right);
+        }
+        let (mut top, mut bottom) = (rect.origin.y, rect.bottom());
+        if top > bottom {
+            std::mem::swap(&mut top, &mut bottom);
+        }
+        let never = [left, right, top, bottom]
+            .iter()
+            .any(|value| value.is_nan());
+        Self {
+            left,
+            right,
+            top,
+            bottom,
+            never,
+        }
     }
-    let (mut top, mut bottom) = (rect.origin.y, rect.bottom());
-    if top > bottom {
-        std::mem::swap(&mut top, &mut bottom);
+
+    /// This is TALA's layoutgraph.segmentIntersectsBox verbatim in geometric
+    /// terms. A single-point boundary touch is admissible; only a positive
+    /// length of the segment inside the closed box is an intersection.
+    #[inline(always)]
+    pub(in crate::internal) fn intersects(&self, start: Point, end: Point) -> bool {
+        if self.never {
+            return false;
+        }
+        let Self {
+            left,
+            right,
+            top,
+            bottom,
+            ..
+        } = *self;
+        if (start.x < left && end.x < left)
+            || (start.x > right && end.x > right)
+            || (start.y < top && end.y < top)
+            || (start.y > bottom && end.y > bottom)
+        {
+            return false;
+        }
+        let contains = |point: Point| {
+            left <= point.x && point.x <= right && top <= point.y && point.y <= bottom
+        };
+        if contains(start) || contains(end) {
+            return true;
+        }
+        clip_segment(start, end, left, right, top, bottom)
     }
-    if [left, right, top, bottom]
-        .iter()
-        .any(|value| value.is_nan())
-    {
-        return false;
-    }
-    if (start.x < left && end.x < left)
-        || (start.x > right && end.x > right)
-        || (start.y < top && end.y < top)
-        || (start.y > bottom && end.y > bottom)
-    {
-        return false;
-    }
-    let contains =
-        |point: Point| left <= point.x && point.x <= right && top <= point.y && point.y <= bottom;
-    if contains(start) || contains(end) {
-        return true;
-    }
-    clip_segment(start, end, left, right, top, bottom)
 }
 
 // The broad phase above usually decides an OVG blocker query. Keep clipping's

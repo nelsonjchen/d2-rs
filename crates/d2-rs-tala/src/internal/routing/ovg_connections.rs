@@ -69,7 +69,231 @@ fn contains(graph: &ArenaGraph, owner: NodeId, point: Point) -> bool {
         && r.origin.y <= point.y
         && r.origin.y + r.size.height >= point.y
 }
+struct LineRect {
+    id: NodeId,
+    fixed: bool,
+    container: bool,
+    /// The obstacle's port points, for the port exemption.
+    ports: Vec<Option<Point>>,
+    segment_box: super::route_geometry::SegmentBox,
+}
+
+/// ovgLineView: the bounding-box nodes of one connect_nodes call with their
+/// port points, segment boxes and whether they are fixed overlaps, so each
+/// line scans them without lookups. Valid while no node or port moves,
+/// which holds while lines are connected.
+struct LineView {
+    rects: Vec<LineRect>,
+}
+
+impl LineView {
+    fn new(
+        build: &PortBuild,
+        graph: &ArenaGraph,
+        bounding: &[NodeId],
+        fixed: &BTreeSet<NodeId>,
+    ) -> Self {
+        let rects = bounding
+            .iter()
+            .map(|&id| LineRect {
+                id,
+                fixed: fixed.contains(&id),
+                container: graph.nodes[id.0 as usize].is_container,
+                ports: build
+                    .ports
+                    .get(&id)
+                    .map(super::ovg_ports::PortList::nodes)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|node| {
+                        node.read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .point_ref
+                            .as_ref()
+                            .map(|p| p.get())
+                    })
+                    .collect(),
+                segment_box: graph.position(id).map_or(
+                    super::route_geometry::SegmentBox::NEVER,
+                    |origin| {
+                        super::route_geometry::SegmentBox::new(super::Rect {
+                            origin,
+                            size: graph.nodes[id.0 as usize].rect.size,
+                        })
+                    },
+                ),
+            })
+            .collect();
+        Self { rects }
+    }
+}
+
 impl PortBuild {
+    /// misdirected_pair without the guard, plus its step count.
+    fn misdirected_pair_counted(
+        &self,
+        graph: &ArenaGraph,
+        a: usize,
+        b: usize,
+        horizontal: bool,
+    ) -> (bool, u64) {
+        let first_owners = self.owner_directions(a).collect::<Vec<_>>();
+        let second_owners = self.owner_directions(b).collect::<Vec<_>>();
+        if first_owners.is_empty() || second_owners.is_empty() {
+            return (false, 0);
+        }
+        let mut units = 0;
+        for &(first, first_bits) in &first_owners {
+            units += 1;
+            for &(second, second_bits) in &second_owners {
+                units += 1;
+                if first == second {
+                    return (false, units);
+                }
+                let correct = if horizontal {
+                    first_bits & (1 << 5) != 0 && second_bits & (1 << 7) != 0
+                } else {
+                    first_bits & (1 << 6) != 0 && second_bits & (1 << 4) != 0
+                };
+                let (below_second, more) =
+                    super::ovg_boundaries::descendant_counted(graph, Some(first), second);
+                units += more;
+                let (below_first, more) =
+                    super::ovg_boundaries::descendant_counted(graph, Some(second), first);
+                units += more;
+                if correct || below_second || below_first {
+                    return (false, units);
+                }
+            }
+        }
+        (true, units)
+    }
+
+    /// passes_obstacle without the guard, plus its step count (one per port
+    /// compared by the exemption).
+    fn passes_obstacle_counted(&self, from: usize, to: usize, rect: &LineRect) -> (bool, u64) {
+        let mut units = 0;
+        for direction in directions(self.port_directions(from, rect.id)) {
+            let first = self.nodes[from].point();
+            let second = self.nodes[to].point();
+            let allows_port = match direction {
+                4 => first.x == second.x && first.y > second.y,
+                6 => first.x == second.x && first.y < second.y,
+                7 => first.y == second.y && first.x > second.x,
+                5 => first.y == second.y && first.x < second.x,
+                _ => false,
+            };
+            let mut exempt = false;
+            if allows_port {
+                for port in &rect.ports {
+                    units += 1;
+                    let port = port
+                        .expect("runtime error: invalid memory address or nil pointer dereference");
+                    if port == first || port == second {
+                        exempt = true;
+                        break;
+                    }
+                }
+            }
+            if exempt || !rect.segment_box.intersects(first, second) {
+                return (false, units);
+            }
+        }
+        (true, units)
+    }
+
+    /// connect_line with counted steps: the same candidate rectangles and
+    /// sorts, and per pair the misdirection test and rectangle scan evaluated
+    /// without the guard, their steps charged with one step_n before the
+    /// pair is connected.
+    fn connect_line_counted(
+        &mut self,
+        graph: &ArenaGraph,
+        view: &LineView,
+        nodes: &mut [usize],
+        position: f64,
+        horizontal: bool,
+        budget: Budget<'_, '_>,
+    ) -> Result<(), ()> {
+        check(budget)?;
+        let mut candidates = Vec::new();
+        for (k, line_rect) in view.rects.iter().enumerate() {
+            if line_rect.fixed {
+                continue;
+            }
+            let r = rect(graph, line_rect.id);
+            if if horizontal {
+                r.origin.y <= position && r.origin.y + r.size.height >= position
+            } else {
+                r.origin.x <= position && r.origin.x + r.size.width >= position
+            } {
+                candidates.push((k, r));
+            }
+        }
+        budget.step_n(view.rects.len() as u64)?;
+        sort_work(budget, candidates.len())?;
+        crate::internal::go_sort::sort_by(&mut candidates, |a, b| {
+            if horizontal {
+                a.1.origin.x < b.1.origin.x
+            } else {
+                a.1.origin.y < b.1.origin.y
+            }
+        });
+        sort_work(budget, nodes.len())?;
+        crate::internal::go_sort::sort_by(nodes, |a, b| {
+            let a = self.nodes[*a].point();
+            let b = self.nodes[*b].point();
+            if horizontal { a.x < b.x } else { a.y < b.y }
+        });
+        let mut start = 0;
+        for pair in nodes.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            let (misdirected, mut units) = self.misdirected_pair_counted(graph, a, b, horizontal);
+            units += 1; // the pair's own step
+            if misdirected {
+                budget.step_n(units)?;
+                continue;
+            }
+            let mut connect = true;
+            for (j, &(k, r)) in candidates.iter().enumerate().skip(start) {
+                units += 1;
+                let line_rect = &view.rects[k];
+                let owner = line_rect.id;
+                let first = self.nodes[a].point();
+                let second = self.nodes[b].point();
+                if (horizontal && r.origin.x > second.x) || (!horizontal && r.origin.y > second.y) {
+                    break;
+                }
+                let (c1, more) = self.passes_obstacle_counted(a, b, line_rect);
+                units += more;
+                let (c2, more) = self.passes_obstacle_counted(b, a, line_rect);
+                units += more;
+                if c1 && c2 {
+                    if group(graph, owner, Sequence).is_some() && !horizontal {
+                        if r.origin.y == second.y || r.origin.y + r.size.height == first.y {
+                            continue;
+                        }
+                    }
+                    if line_rect.container
+                        && (contains(graph, owner, first) || contains(graph, owner, second))
+                    {
+                        continue;
+                    }
+                    connect = false;
+                    break;
+                } else {
+                    start = j;
+                }
+            }
+            budget.step_n(units)?;
+            if connect {
+                self.connect(a, b, budget)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn restricted_sequence_port(
         &self,
         graph: &ArenaGraph,
@@ -287,18 +511,32 @@ impl PortBuild {
         let fixed = self
             .fixed_overlaps(graph, bounding, budget)
             .map_err(|_| failure())?;
+        // ovg_fastpath.go connectNodesOnSameLine: without a caller context,
+        // each pair's misdirection test and rectangle scan are evaluated
+        // without the guard and charged with one step_n.
+        let view = budget
+            .counted_scans()
+            .then(|| LineView::new(self, graph, bounding, &fixed));
         for y in sorted_keys(&horizontal, budget).map_err(|_| failure())? {
             step(budget).map_err(|_| failure())?;
             // NaN map keys never look up their own entries in Go.
             let mut nodes = horizontal.get(y).cloned().unwrap_or_default();
-            self.connect_line(graph, bounding, &mut nodes, y, true, &fixed, budget)
-                .map_err(|_| failure())?;
+            if let Some(view) = &view {
+                self.connect_line_counted(graph, view, &mut nodes, y, true, budget)
+            } else {
+                self.connect_line(graph, bounding, &mut nodes, y, true, &fixed, budget)
+            }
+            .map_err(|_| failure())?;
         }
         for x in sorted_keys(&vertical, budget).map_err(|_| failure())? {
             step(budget).map_err(|_| failure())?;
             let mut nodes = vertical.get(x).cloned().unwrap_or_default();
-            self.connect_line(graph, bounding, &mut nodes, x, false, &fixed, budget)
-                .map_err(|_| failure())?;
+            if let Some(view) = &view {
+                self.connect_line_counted(graph, view, &mut nodes, x, false, budget)
+            } else {
+                self.connect_line(graph, bounding, &mut nodes, x, false, &fixed, budget)
+            }
+            .map_err(|_| failure())?;
         }
         Ok(())
     }
@@ -308,6 +546,116 @@ impl PortBuild {
 mod tests {
     use super::*;
     use crate::internal::routing::route_search_guard::OvgBuildBudget;
+    /// The counted line connections charge exactly what the stepped ones
+    /// charge, connect the same pairs in the same order, and fail at the same
+    /// unit with the same counts left behind.
+    #[test]
+    fn counted_line_connections_match_the_stepped_connections() {
+        use crate::internal::routing::route_search_guard::{MAX_OVG_WORK_UNITS, RouteStageWork};
+        let mut nodes = Vec::new();
+        for (i, (x, y, w, h)) in [
+            (0.0, 0.0, 40.0, 40.0),
+            (200.0, 120.0, 40.0, 60.0),
+            (90.0, 300.0, 80.0, 40.0),
+            (320.0, 0.0, 40.0, 40.0),
+            (100.0, 140.0, 60.0, 30.0),
+            (400.0, 200.0, 200.0, 160.0),
+            (440.0, 240.0, 40.0, 40.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            nodes.push(serde_json::json!({"id":i+1,"width":w,"height":h,"topLeft":{"x":x,"y":y}}));
+        }
+        let input = serde_json::json!({"nodes":nodes,"edges":[
+            {"id":11,"from":1,"to":2,"points":[]},
+            {"id":12,"from":3,"to":4,"points":[]},
+            {"id":13,"from":5,"to":7,"points":[]},
+            {"id":14,"from":1,"to":7,"points":[]}
+        ],"containers":{"0":[1,2,3,4,5,6],"6":[7]}});
+        let graph = ArenaGraph::from_input(
+            &crate::graphjson::graphjson_to_graph(&serde_json::to_vec(&input).unwrap()).unwrap(),
+        );
+        let all = (0..graph.nodes.len() as u32)
+            .map(NodeId)
+            .collect::<Vec<_>>();
+        let mut prepared = PortBuild::default();
+        prepared
+            .add_ports(&graph, &all, &OvgBuildBudget::new())
+            .unwrap();
+        prepared
+            .add_nodes_intersections(&graph, &all, &OvgBuildBudget::new())
+            .unwrap();
+        let points = prepared
+            .member_nodes()
+            .map(|n| n.point())
+            .collect::<Vec<_>>();
+        let run = |counted: bool, work: u64, aggregate_used: u64, aggregate_limit: u64| {
+            let token = d2_rs_core::CancellationToken::new();
+            crate::internal::with_cancellation(Some(&token), || {
+                let aggregate = RouteStageWork::new(aggregate_limit);
+                aggregate.reserve(aggregate_used).unwrap();
+                let budget = OvgBuildBudget::for_current_scope(Some(aggregate.clone()));
+                let mut build = PortBuild::default();
+                build
+                    .add_ports(&graph, &all, &OvgBuildBudget::new())
+                    .unwrap();
+                for &point in &points {
+                    build.add_point(point, &OvgBuildBudget::new()).unwrap();
+                }
+                budget.set_work_for_test(work);
+                if !counted {
+                    budget.force_stepped_scans();
+                }
+                let result = build.connect_nodes(&graph, &all, &budget);
+                let edges = build
+                    .edges
+                    .iter()
+                    .map(|edge| {
+                        let edge = edge
+                            .record
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (edge.from_slot(), edge.to_slot())
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    result.is_ok(),
+                    budget.observed_resources(),
+                    aggregate.used(),
+                    budget.exhausted(),
+                    edges,
+                )
+            })
+        };
+        let unlimited = u64::MAX / 4;
+        let clean = run(false, 0, 0, unlimited);
+        assert!(clean.0);
+        assert!(clean.4.len() > 20, "the lines connect pairs");
+        let total = clean.1[0];
+        assert!(total > 2048, "the lines cross several poll boundaries");
+        let mut cases = Vec::new();
+        for work in [0, 1, 1023, 1024, 5000] {
+            for aggregate_used in [0, 511, 1023, 3000] {
+                cases.push((work, aggregate_used, unlimited));
+            }
+        }
+        for offset in [total / 2, total / 3 + 1, 1] {
+            cases.push((MAX_OVG_WORK_UNITS - offset, 0, unlimited));
+            cases.push((7, 1000, 1000 + offset));
+        }
+        let mut failures = 0;
+        for (work, aggregate_used, aggregate_limit) in cases {
+            let stepped = run(false, work, aggregate_used, aggregate_limit);
+            let counted = run(true, work, aggregate_used, aggregate_limit);
+            failures += usize::from(!stepped.0);
+            assert_eq!(
+                stepped, counted,
+                "work {work}, aggregate {aggregate_used}/{aggregate_limit}"
+            );
+        }
+        assert_eq!(failures, 6, "every limit case fails part-way");
+    }
     fn graph(container: bool) -> ArenaGraph {
         let value = serde_json::json!({"nodes":[{"id":1,"width":100,"height":100,"topLeft":{"x":0,"y":0}}],"edges":[],"containers":{"0":[1]}});
         let input =

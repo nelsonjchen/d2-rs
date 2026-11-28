@@ -12,13 +12,14 @@
 
 #![warn(missing_docs)]
 
+use d2_rs_core::id_hash::IdHashMap;
 use d2_rs_core::stable_sort::StableSort;
 use d2_rs_core::{
     CandidateReport, Direction, Edge, EdgeId, EdgeLabel, Graph, Insets, LabelPosition, LayoutError,
     LayoutOptions, LayoutReport, LayoutResult, NodeId, NodeLabelState, Point, Rect, Score,
     ShapeKind, Size,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 #[cfg(feature = "diagnostic-traces")]
@@ -1172,7 +1173,7 @@ fn acyclic_edges(graph: &Graph) -> BTreeSet<(NodeId, NodeId)> {
 /// Keeping edge identity here matters for parallel edges: reversing a single
 /// back edge must not move or reorient its parallel siblings.
 fn acyclic_reversed_edge_ids(graph: &Graph) -> BTreeSet<EdgeId> {
-    acyclic_reversal_order(graph).into_iter().collect()
+    acyclic_reversal_order(graph).iter().copied().collect()
 }
 
 /// Return feedback edges in the exact order emitted by Dagro's DFS FAS.
@@ -1180,7 +1181,30 @@ fn acyclic_reversed_edge_ids(graph: &Graph) -> BTreeSet<EdgeId> {
 /// Graphlib removes and re-adds these edges in this order. A set is sufficient
 /// for orientation during ranking, but the order is observable when normalize
 /// allocates dummy vertices and therefore must remain a sequence for BK.
-fn acyclic_reversal_order(graph: &Graph) -> Vec<EdgeId> {
+fn acyclic_reversal_order(graph: &Graph) -> Rc<Vec<EdgeId>> {
+    if let Some(order) = TOPOLOGY.with(|snapshots| {
+        snapshots
+            .borrow()
+            .last()
+            .filter(|snapshot| std::ptr::eq(snapshot.graph, graph))
+            .and_then(|snapshot| snapshot.reversal_order.clone())
+    }) {
+        return order;
+    }
+    let order = Rc::new(acyclic_reversal_order_uncached(graph));
+    TOPOLOGY.with(|snapshots| {
+        if let Some(snapshot) = snapshots
+            .borrow_mut()
+            .last_mut()
+            .filter(|snapshot| std::ptr::eq(snapshot.graph, graph))
+        {
+            snapshot.reversal_order = Some(Rc::clone(&order));
+        }
+    });
+    order
+}
+
+fn acyclic_reversal_order_uncached(graph: &Graph) -> Vec<EdgeId> {
     let mut adjacency = graph
         .nodes()
         .map(|(id, _)| (id, Vec::<(EdgeId, NodeId)>::new()))
@@ -1259,7 +1283,7 @@ fn dagre_edge_order(graph: &Graph) -> Vec<EdgeId> {
             forward.push(id);
         }
     }
-    forward.extend(reversed_order);
+    forward.extend(reversed_order.iter().copied());
     forward
 }
 
@@ -1269,6 +1293,36 @@ fn dagre_edge_order(graph: &Graph) -> Vec<EdgeId> {
 /// chops the published route back at the compound border. Arrow-only source
 /// edges (`b <- a`) are reversed for ranking and restored before publication.
 fn resolve_edge_endpoints(graph: &Graph, edge_id: EdgeId) -> (NodeId, NodeId) {
+    if let Some(endpoints) = TOPOLOGY.with(|snapshots| {
+        snapshots
+            .borrow()
+            .last()
+            .filter(|snapshot| std::ptr::eq(snapshot.graph, graph))
+            .and_then(|snapshot| {
+                snapshot
+                    .endpoints
+                    .get(edge_id.0 as usize)
+                    .copied()
+                    .flatten()
+            })
+    }) {
+        return endpoints;
+    }
+    let endpoints = resolve_edge_endpoints_uncached(graph, edge_id);
+    TOPOLOGY.with(|snapshots| {
+        if let Some(slot) = snapshots
+            .borrow_mut()
+            .last_mut()
+            .filter(|snapshot| std::ptr::eq(snapshot.graph, graph))
+            .and_then(|snapshot| snapshot.endpoints.get_mut(edge_id.0 as usize))
+        {
+            *slot = Some(endpoints);
+        }
+    });
+    endpoints
+}
+
+fn resolve_edge_endpoints_uncached(graph: &Graph, edge_id: EdgeId) -> (NodeId, NodeId) {
     let edge = graph.edge(edge_id).expect("edge id validated");
     let mut source = edge.source;
     while has_rankable_children(graph, source) {
@@ -1360,7 +1414,8 @@ fn edge_label_layout_sizes(graph: &Graph) -> Vec<Option<Size>> {
             }
         })
         .collect::<Vec<_>>();
-    let mut pair_counts = HashMap::<_, usize>::with_capacity(pairs.len());
+    let mut pair_counts =
+        IdHashMap::<_, usize>::with_capacity_and_hasher(pairs.len(), Default::default());
     for &pair in &pairs {
         *pair_counts.entry(pair).or_default() += 1;
     }
@@ -1400,6 +1455,10 @@ struct TopologySnapshot {
     graph: *const Graph,
     rankable_children: Vec<bool>,
     ranking: Option<Rc<RankData>>,
+    // resolve_edge_endpoints per edge, filled on first use. The borrowed
+    // graph is immutable for the scope, so the memo cannot go stale.
+    endpoints: Vec<Option<(NodeId, NodeId)>>,
+    reversal_order: Option<Rc<Vec<EdgeId>>>,
 }
 
 thread_local! {
@@ -1444,6 +1503,8 @@ impl<'a> TopologyScope<'a> {
                 graph,
                 rankable_children,
                 ranking: None,
+                endpoints: vec![None; graph.edges().len()],
+                reversal_order: None,
             });
         });
         Self(std::marker::PhantomData)
@@ -1726,7 +1787,7 @@ struct IndexedRankConstraint {
 }
 
 impl IndexedRankConstraint {
-    fn new(edge: RankConstraint, indexes: &HashMap<NodeId, usize>) -> Self {
+    fn new(edge: RankConstraint, indexes: &IdHashMap<NodeId, usize>) -> Self {
         Self {
             source: indexes[&edge.source],
             target: indexes[&edge.target],
@@ -1775,8 +1836,42 @@ impl RankCutValues {
         parents: &[Option<usize>],
         postorder: &[usize],
     ) -> Option<usize> {
-        self.weights.fill(None);
         self.values.fill(None);
+        self.prepare(tree_edges, parents);
+        for &child in postorder {
+            self.compute(child, parents);
+        }
+        self.first_negative()
+    }
+
+    /// Dagro `assignCutValuesAfter`: after an exchange whose tree changes lie
+    /// inside the subtree of `scope`, only that subtree (in post order) and
+    /// `scope`'s ancestors read changed inputs. Every other cut value would
+    /// be recomputed from the same inputs to the same value, so it is kept.
+    fn assign_after(
+        &mut self,
+        tree_edges: &[IndexedRankConstraint],
+        walk: &RankTreeWalk,
+        scope: usize,
+        root: usize,
+    ) -> Option<usize> {
+        self.prepare(tree_edges, &walk.parent);
+        for &child in &walk.postorder[walk.low[scope] - 1..walk.lim[scope]] {
+            self.compute(child, &walk.parent);
+        }
+        let mut ancestor = walk.parent[scope];
+        while let Some(node) = ancestor {
+            if node == root {
+                break;
+            }
+            self.compute(node, &walk.parent);
+            ancestor = walk.parent[node];
+        }
+        self.first_negative()
+    }
+
+    fn prepare(&mut self, tree_edges: &[IndexedRankConstraint], parents: &[Option<usize>]) {
+        self.weights.fill(None);
         self.tree_children.clear();
         for &IndexedRankConstraint {
             source,
@@ -1796,9 +1891,12 @@ impl RankCutValues {
             self.weights[child].get_or_insert((child_is_tail, weight));
             self.tree_children.push(child);
         }
-        for &child in postorder {
+    }
+
+    fn compute(&mut self, child: usize, parents: &[Option<usize>]) {
+        {
             let Some(parent) = parents[child] else {
-                continue;
+                return;
             };
             let (child_is_tail, mut cut) =
                 self.weights[child].expect("tree edge has a graph constraint");
@@ -1826,15 +1924,14 @@ impl RankCutValues {
             }
             self.values[child] = Some(cut);
         }
+    }
+
+    fn first_negative(&self) -> Option<usize> {
         // leaveEdge uses tree insertion order, independent of dense position.
         self.tree_children
             .iter()
             .position(|&child| self.values[child].unwrap_or(0) < 0)
     }
-}
-
-fn rank_slack(ranks: &BTreeMap<NodeId, i32>, edge: RankConstraint) -> i32 {
-    ranks[&edge.target] - ranks[&edge.source] - edge.minlen
 }
 
 fn rank_node_order(graph: &Graph) -> Vec<NodeId> {
@@ -1885,12 +1982,17 @@ fn js_object_key_order(nodes: &mut Vec<NodeId>, graphlib_ids: &BTreeMap<NodeId, 
 /// half. Cache those immutable key properties at compact component positions;
 /// sparse synthetic NodeIds must never determine the allocation size.
 struct RankTreeAdjacency {
-    indexes: HashMap<NodeId, usize>,
+    indexes: IdHashMap<NodeId, usize>,
     nodes: Vec<NodeId>,
     lexical_order: Vec<usize>,
     array_indexes: Vec<Option<u32>>,
+    /// Per node: incoming and outgoing tree edges as (edge serial, neighbor),
+    /// in tree insertion order.
+    incoming: Vec<Vec<(u64, usize)>>,
+    outgoing: Vec<Vec<(u64, usize)>>,
+    /// Per node: the DFS neighbor order derived from `incoming`/`outgoing`.
     predecessors: Vec<Vec<usize>>,
-    successors: Vec<Vec<usize>>,
+    scratch: Vec<usize>,
 }
 
 impl RankTreeAdjacency {
@@ -1918,41 +2020,78 @@ impl RankTreeAdjacency {
             nodes,
             lexical_order,
             array_indexes,
+            incoming: vec![Vec::new(); count],
+            outgoing: vec![Vec::new(); count],
             predecessors: vec![Vec::new(); count],
-            successors: vec![Vec::new(); count],
+            scratch: Vec::new(),
         }
     }
 
+    /// Graphlib stores an undirected tree edge from its lexically smaller
+    /// endpoint.
+    fn orient(&self, (left, right): (NodeId, NodeId)) -> (usize, usize) {
+        let left = self.indexes[&left];
+        let right = self.indexes[&right];
+        if self.lexical_order[left] < self.lexical_order[right] {
+            (left, right)
+        } else {
+            (right, left)
+        }
+    }
+
+    /// Build every node's neighbor order from the tree edges; edge `i` of
+    /// `tree_order` gets serial `i`.
     fn rebuild(&mut self, tree_order: &[(NodeId, NodeId)]) {
-        for bucket in &mut self.predecessors {
+        for bucket in self.incoming.iter_mut().chain(&mut self.outgoing) {
             bucket.clear();
         }
-        for bucket in &mut self.successors {
-            bucket.clear();
+        for (serial, &edge) in tree_order.iter().enumerate() {
+            let (source, target) = self.orient(edge);
+            self.outgoing[source].push((serial as u64, target));
+            self.incoming[target].push((serial as u64, source));
         }
-        for &(left, right) in tree_order {
-            let left = self.indexes[&left];
-            let right = self.indexes[&right];
-            let (source, target) = if self.lexical_order[left] < self.lexical_order[right] {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            self.successors[source].push(target);
-            self.predecessors[target].push(source);
+        for node in 0..self.nodes.len() {
+            self.order_neighbors(node);
         }
+    }
+
+    /// Equivalent to `rebuild` on the edge list with the `removed` edge taken
+    /// out and `added` appended: only the four endpoints' orders change.
+    fn exchange(
+        &mut self,
+        removed: (NodeId, NodeId),
+        removed_serial: u64,
+        added: (NodeId, NodeId),
+        added_serial: u64,
+    ) {
+        let (source, target) = self.orient(removed);
+        self.outgoing[source].retain(|&(serial, _)| serial != removed_serial);
+        self.incoming[target].retain(|&(serial, _)| serial != removed_serial);
+        let (added_source, added_target) = self.orient(added);
+        self.outgoing[added_source].push((added_serial, added_target));
+        self.incoming[added_target].push((added_serial, added_source));
+        for node in [source, target, added_source, added_target] {
+            self.order_neighbors(node);
+        }
+    }
+
+    fn order_neighbors(&mut self, node: usize) {
         let array_indexes = &self.array_indexes;
-        for (predecessors, successors) in self.predecessors.iter_mut().zip(&mut self.successors) {
-            // Stable sorting leaves non-index keys in edge insertion order,
-            // including leading-zero keys and the excluded u32::MAX key.
-            let key = |&i: &usize| (array_indexes[i].is_none(), array_indexes[i].unwrap_or(0));
-            predecessors.stable_sort_by_key(key);
-            successors.stable_sort_by_key(key);
-            let incoming_len = predecessors.len();
-            for &neighbor in successors.iter() {
-                if !predecessors[..incoming_len].contains(&neighbor) {
-                    predecessors.push(neighbor);
-                }
+        // Stable sorting leaves non-index keys in edge insertion order,
+        // including leading-zero keys and the excluded u32::MAX key.
+        let key = |&i: &usize| (array_indexes[i].is_none(), array_indexes[i].unwrap_or(0));
+        let predecessors = &mut self.predecessors[node];
+        predecessors.clear();
+        predecessors.extend(self.incoming[node].iter().map(|&(_, neighbor)| neighbor));
+        predecessors.stable_sort_by_key(key);
+        let successors = &mut self.scratch;
+        successors.clear();
+        successors.extend(self.outgoing[node].iter().map(|&(_, neighbor)| neighbor));
+        successors.stable_sort_by_key(key);
+        let incoming_len = predecessors.len();
+        for &neighbor in successors.iter() {
+            if !predecessors[..incoming_len].contains(&neighbor) {
+                predecessors.push(neighbor);
             }
         }
     }
@@ -2070,11 +2209,17 @@ fn exchange_rank_tree(
     let mut cuts = RankCutValues::new(count, &constraints);
     let mut walk = RankTreeWalk::new(count);
     adjacency.rebuild(&tree.edge_order);
+    let mut serials = (0..tree.edge_order.len() as u64).collect::<Vec<_>>();
+    let mut next_serial = serials.len() as u64;
     walk.assign(&adjacency, root);
     let mut ranks_from_tree = false;
+    let mut cut_scope = None;
     let iteration_limit = count.saturating_mul(constraints.len().max(1));
     for _iteration in 0..=iteration_limit {
-        let leave = cuts.assign(&tree_edges, &walk.parent, &walk.postorder[..walk.lim[root]]);
+        let leave = match cut_scope {
+            None => cuts.assign(&tree_edges, &walk.parent, &walk.postorder[..walk.lim[root]]),
+            Some(scope) => cuts.assign_after(&tree_edges, &walk, scope, root),
+        };
         let selection = leave.and_then(|leave| {
             let edge = tree_edges[leave];
             let flip = walk.lim[edge.source] > walk.lim[edge.target];
@@ -2163,18 +2308,24 @@ fn exchange_rank_tree(
         }
         tree_edges.remove(leave);
         tree_edges.push(edge);
-        tree.edge_order.remove(leave);
+        let removed = tree.edge_order.remove(leave);
+        let removed_serial = serials.remove(leave);
         let constraint = component_edges[enter];
-        tree.edge_order.push((constraint.source, constraint.target));
-        adjacency.rebuild(&tree.edge_order);
+        let added = (constraint.source, constraint.target);
+        tree.edge_order.push(added);
+        serials.push(next_serial);
+        adjacency.exchange(removed, removed_serial, added, next_serial);
+        next_serial += 1;
         walk.assign(&adjacency, ancestor);
+        cut_scope = Some(ancestor);
 
         // The first exchange starts from feasible ranks. Subsequent exchanges
         // can keep ranks on tree paths outside the affected subtree.
         let changed = if ranks_from_tree { ancestor } else { root };
         ranks_from_tree = true;
         let lengths = lengths.get_or_insert_with(|| {
-            let mut lengths = HashMap::with_capacity(constraints.len());
+            let mut lengths =
+                IdHashMap::with_capacity_and_hasher(constraints.len(), Default::default());
             for edge in &constraints {
                 lengths
                     .entry((edge.source, edge.target))
@@ -2196,6 +2347,154 @@ fn exchange_rank_tree(
     for (&id, rank) in adjacency.nodes.iter().zip(current_ranks) {
         ranks.insert(id, rank);
     }
+}
+
+/// Dagro `feasibleTree`: grow a tight spanning tree from the first
+/// component vertex in `node_ids`, shifting the tree's ranks by the minimum
+/// incident slack until every vertex is tight. Returns the root, the tree
+/// edges and their (endpoint in tree, new vertex) insertion order.
+///
+/// The vertices, ranks and incidence lists are dense indexes over the sorted
+/// component, as in Dagro's typed rank graph; the visiting order, tie-breaks
+/// and rank arithmetic are those of the map-based version.
+fn feasible_rank_tree(
+    component: &BTreeSet<NodeId>,
+    component_edges: &[RankConstraint],
+    node_ids: &[NodeId],
+    graphlib_ids: &BTreeMap<NodeId, String>,
+    ranks: &mut BTreeMap<NodeId, i32>,
+) -> (NodeId, Vec<RankConstraint>, Vec<(NodeId, NodeId)>) {
+    let nodes = component.iter().copied().collect::<Vec<_>>();
+    let index = |id: NodeId| {
+        nodes
+            .binary_search(&id)
+            .expect("edge endpoint in component")
+    };
+    let mut rank = nodes.iter().map(|id| ranks[id]).collect::<Vec<_>>();
+    let ends = component_edges
+        .iter()
+        .map(|edge| (index(edge.source), index(edge.target), edge.minlen))
+        .collect::<Vec<_>>();
+    let mut incoming = vec![Vec::new(); nodes.len()];
+    let mut outgoing = vec![Vec::new(); nodes.len()];
+    for (edge, &(source, target, _)) in ends.iter().enumerate() {
+        incoming[target].push(edge);
+        outgoing[source].push(edge);
+    }
+    // Each edge's tie-break key: the first index with its endpoints.
+    let mut first_pair_index = IdHashMap::<(NodeId, NodeId), usize>::default();
+    for (index, edge) in component_edges.iter().enumerate() {
+        first_pair_index
+            .entry((edge.source, edge.target))
+            .or_insert(index);
+    }
+    let pair_rank = component_edges
+        .iter()
+        .map(|edge| first_pair_index[&(edge.source, edge.target)])
+        .collect::<Vec<_>>();
+    let slack = |rank: &[i32], edge: usize| {
+        let (source, target, minlen) = ends[edge];
+        rank[target] - rank[source] - minlen
+    };
+
+    let root = node_ids
+        .iter()
+        .find(|id| component.contains(id))
+        .copied()
+        .expect("component non-empty");
+    let mut in_tree = vec![false; nodes.len()];
+    in_tree[index(root)] = true;
+    let mut tree_size = 1;
+    let mut tree_node_order = vec![root];
+    let mut tree_edges = Vec::<RankConstraint>::new();
+    let mut tree_edge_order = Vec::<(NodeId, NodeId)>::new();
+
+    struct TightTree<'a> {
+        nodes: &'a [NodeId],
+        ends: &'a [(usize, usize, i32)],
+        incoming: &'a [Vec<usize>],
+        outgoing: &'a [Vec<usize>],
+        edges: &'a [RankConstraint],
+    }
+    struct TightState<'a> {
+        rank: &'a [i32],
+        in_tree: &'a mut [bool],
+        tree_size: &'a mut usize,
+        tree_node_order: &'a mut Vec<NodeId>,
+        tree_edges: &'a mut Vec<RankConstraint>,
+        tree_edge_order: &'a mut Vec<(NodeId, NodeId)>,
+    }
+    // `tightTree` is a recursive DFS over graphlib's incoming edge map
+    // followed by its outgoing map. A batch scan of all tight edges produces
+    // the same vertex set but a different tree edge insertion order, which
+    // changes low/lim values and therefore the first network-simplex exchange.
+    fn tight_dfs(graph: &TightTree<'_>, state: &mut TightState<'_>, id: usize) {
+        for &edge in graph.incoming[id].iter().chain(&graph.outgoing[id]) {
+            let (source, target, minlen) = graph.ends[edge];
+            let other = if source == id { target } else { source };
+            if state.in_tree[other] || state.rank[target] - state.rank[source] - minlen != 0 {
+                continue;
+            }
+            state.in_tree[other] = true;
+            *state.tree_size += 1;
+            state.tree_node_order.push(graph.nodes[other]);
+            state.tree_edges.push(graph.edges[edge]);
+            state
+                .tree_edge_order
+                .push((graph.nodes[id], graph.nodes[other]));
+            tight_dfs(graph, state, other);
+        }
+    }
+    let graph = TightTree {
+        nodes: &nodes,
+        ends: &ends,
+        incoming: &incoming,
+        outgoing: &outgoing,
+        edges: component_edges,
+    };
+    loop {
+        let mut scan_nodes = tree_node_order.clone();
+        js_object_key_order(&mut scan_nodes, graphlib_ids);
+        {
+            let mut state = TightState {
+                rank: &rank,
+                in_tree: &mut in_tree,
+                tree_size: &mut tree_size,
+                tree_node_order: &mut tree_node_order,
+                tree_edges: &mut tree_edges,
+                tree_edge_order: &mut tree_edge_order,
+            };
+            for id in scan_nodes {
+                tight_dfs(&graph, &mut state, index(id));
+            }
+        }
+        if tree_size == nodes.len() {
+            break;
+        }
+        let Some(edge) = (0..ends.len())
+            .filter(|&edge| in_tree[ends[edge].0] != in_tree[ends[edge].1])
+            .min_by_key(|&edge| (slack(&rank, edge), pair_rank[edge]))
+        else {
+            break;
+        };
+        let edge_slack = slack(&rank, edge);
+        let delta = if in_tree[ends[edge].0] {
+            edge_slack
+        } else {
+            -edge_slack
+        };
+        for (value, _) in rank
+            .iter_mut()
+            .zip(&in_tree)
+            .filter(|(_, in_tree)| **in_tree)
+        {
+            *value += delta;
+        }
+    }
+    for (id, value) in nodes.iter().zip(rank) {
+        ranks.insert(*id, value);
+    }
+    (root, tree_edges, tree_edge_order)
 }
 
 /// Port Dagro's longest-path initialization, feasible tight tree, and
@@ -2391,114 +2690,13 @@ fn network_simplex_ranks(graph: &Graph, trace_rank_ops: bool) -> BTreeMap<NodeId
             );
         }
 
-        let root = node_ids
-            .iter()
-            .find(|id| component.contains(id))
-            .copied()
-            .expect("component non-empty");
-        let mut tree_nodes = BTreeSet::from([root]);
-        let mut tree_node_order = vec![root];
-        let mut tree_edges = Vec::<RankConstraint>::new();
-        let mut tree_edge_order = Vec::<(NodeId, NodeId)>::new();
-        let mut incoming = BTreeMap::<NodeId, Vec<RankConstraint>>::new();
-        let mut outgoing_edges = BTreeMap::<NodeId, Vec<RankConstraint>>::new();
-        for edge in &component_edges {
-            incoming.entry(edge.target).or_default().push(*edge);
-            outgoing_edges.entry(edge.source).or_default().push(*edge);
-        }
-        // Each edge's tie-break key: the first index with its endpoints.
-        let mut first_pair_index = HashMap::<(NodeId, NodeId), usize>::new();
-        for (index, edge) in component_edges.iter().enumerate() {
-            first_pair_index
-                .entry((edge.source, edge.target))
-                .or_insert(index);
-        }
-        loop {
-            // `tightTree` is a recursive DFS over graphlib's incoming edge
-            // map followed by its outgoing map. A batch scan of all tight
-            // edges produces the same vertex set but a different tree edge
-            // insertion order, which changes low/lim values and therefore
-            // the first network-simplex exchange.
-            fn tight_dfs(
-                id: NodeId,
-                ranks: &BTreeMap<NodeId, i32>,
-                incoming: &BTreeMap<NodeId, Vec<RankConstraint>>,
-                outgoing: &BTreeMap<NodeId, Vec<RankConstraint>>,
-                tree_nodes: &mut BTreeSet<NodeId>,
-                tree_node_order: &mut Vec<NodeId>,
-                tree_edges: &mut Vec<RankConstraint>,
-                tree_edge_order: &mut Vec<(NodeId, NodeId)>,
-            ) {
-                let mut incident = Vec::new();
-                incident.extend(incoming.get(&id).into_iter().flatten().copied());
-                incident.extend(outgoing.get(&id).into_iter().flatten().copied());
-                for edge in incident {
-                    let other = if edge.source == id {
-                        edge.target
-                    } else {
-                        edge.source
-                    };
-                    if tree_nodes.contains(&other) || rank_slack(ranks, edge) != 0 {
-                        continue;
-                    }
-                    tree_nodes.insert(other);
-                    tree_node_order.push(other);
-                    tree_edges.push(edge);
-                    tree_edge_order.push((id, other));
-                    tight_dfs(
-                        other,
-                        ranks,
-                        incoming,
-                        outgoing,
-                        tree_nodes,
-                        tree_node_order,
-                        tree_edges,
-                        tree_edge_order,
-                    );
-                }
-            }
-            let mut scan_nodes = tree_node_order.clone();
-            js_object_key_order(&mut scan_nodes, &graphlib_ids);
-            for id in scan_nodes {
-                tight_dfs(
-                    id,
-                    &ranks,
-                    &incoming,
-                    &outgoing_edges,
-                    &mut tree_nodes,
-                    &mut tree_node_order,
-                    &mut tree_edges,
-                    &mut tree_edge_order,
-                );
-            }
-            if tree_nodes.len() == component.len() {
-                break;
-            }
-            let Some(edge) = component_edges
-                .iter()
-                .copied()
-                .filter(|edge| {
-                    tree_nodes.contains(&edge.source) != tree_nodes.contains(&edge.target)
-                })
-                .min_by_key(|edge| {
-                    (
-                        rank_slack(&ranks, *edge),
-                        first_pair_index[&(edge.source, edge.target)],
-                    )
-                })
-            else {
-                break;
-            };
-            let slack = rank_slack(&ranks, edge);
-            let delta = if tree_nodes.contains(&edge.source) {
-                slack
-            } else {
-                -slack
-            };
-            for id in tree_nodes.iter().copied().collect::<Vec<_>>() {
-                *ranks.get_mut(&id).expect("tree node has rank") += delta;
-            }
-        }
+        let (root, tree_edges, tree_edge_order) = feasible_rank_tree(
+            &component,
+            &component_edges,
+            &node_ids,
+            &graphlib_ids,
+            &mut ranks,
+        );
 
         #[cfg(feature = "diagnostic-traces")]
         if trace_rank_ops {
@@ -2667,114 +2865,13 @@ fn network_simplex_values(
             );
         }
 
-        let root = node_ids
-            .iter()
-            .find(|id| component.contains(id))
-            .copied()
-            .expect("component non-empty");
-        let mut tree_nodes = BTreeSet::from([root]);
-        let mut tree_node_order = vec![root];
-        let mut tree_edges = Vec::<RankConstraint>::new();
-        let mut tree_edge_order = Vec::<(NodeId, NodeId)>::new();
-        let mut incoming = BTreeMap::<NodeId, Vec<RankConstraint>>::new();
-        let mut outgoing_edges = BTreeMap::<NodeId, Vec<RankConstraint>>::new();
-        for edge in &component_edges {
-            incoming.entry(edge.target).or_default().push(*edge);
-            outgoing_edges.entry(edge.source).or_default().push(*edge);
-        }
-        // Each edge's tie-break key: the first index with its endpoints.
-        let mut first_pair_index = HashMap::<(NodeId, NodeId), usize>::new();
-        for (index, edge) in component_edges.iter().enumerate() {
-            first_pair_index
-                .entry((edge.source, edge.target))
-                .or_insert(index);
-        }
-        loop {
-            // `tightTree` is a recursive DFS over graphlib's incoming edge
-            // map followed by its outgoing map. A batch scan of all tight
-            // edges produces the same vertex set but a different tree edge
-            // insertion order, which changes low/lim values and therefore
-            // the first network-simplex exchange.
-            fn tight_dfs(
-                id: NodeId,
-                ranks: &BTreeMap<NodeId, i32>,
-                incoming: &BTreeMap<NodeId, Vec<RankConstraint>>,
-                outgoing: &BTreeMap<NodeId, Vec<RankConstraint>>,
-                tree_nodes: &mut BTreeSet<NodeId>,
-                tree_node_order: &mut Vec<NodeId>,
-                tree_edges: &mut Vec<RankConstraint>,
-                tree_edge_order: &mut Vec<(NodeId, NodeId)>,
-            ) {
-                let mut incident = Vec::new();
-                incident.extend(incoming.get(&id).into_iter().flatten().copied());
-                incident.extend(outgoing.get(&id).into_iter().flatten().copied());
-                for edge in incident {
-                    let other = if edge.source == id {
-                        edge.target
-                    } else {
-                        edge.source
-                    };
-                    if tree_nodes.contains(&other) || rank_slack(ranks, edge) != 0 {
-                        continue;
-                    }
-                    tree_nodes.insert(other);
-                    tree_node_order.push(other);
-                    tree_edges.push(edge);
-                    tree_edge_order.push((id, other));
-                    tight_dfs(
-                        other,
-                        ranks,
-                        incoming,
-                        outgoing,
-                        tree_nodes,
-                        tree_node_order,
-                        tree_edges,
-                        tree_edge_order,
-                    );
-                }
-            }
-            let mut scan_nodes = tree_node_order.clone();
-            js_object_key_order(&mut scan_nodes, graphlib_ids);
-            for id in scan_nodes {
-                tight_dfs(
-                    id,
-                    &ranks,
-                    &incoming,
-                    &outgoing_edges,
-                    &mut tree_nodes,
-                    &mut tree_node_order,
-                    &mut tree_edges,
-                    &mut tree_edge_order,
-                );
-            }
-            if tree_nodes.len() == component.len() {
-                break;
-            }
-            let Some(edge) = component_edges
-                .iter()
-                .copied()
-                .filter(|edge| {
-                    tree_nodes.contains(&edge.source) != tree_nodes.contains(&edge.target)
-                })
-                .min_by_key(|edge| {
-                    (
-                        rank_slack(&ranks, *edge),
-                        first_pair_index[&(edge.source, edge.target)],
-                    )
-                })
-            else {
-                break;
-            };
-            let slack = rank_slack(&ranks, edge);
-            let delta = if tree_nodes.contains(&edge.source) {
-                slack
-            } else {
-                -slack
-            };
-            for id in tree_nodes.iter().copied().collect::<Vec<_>>() {
-                *ranks.get_mut(&id).expect("tree node has rank") += delta;
-            }
-        }
+        let (root, tree_edges, tree_edge_order) = feasible_rank_tree(
+            &component,
+            &component_edges,
+            &node_ids,
+            graphlib_ids,
+            &mut ranks,
+        );
 
         #[cfg(feature = "diagnostic-traces")]
         if trace_rank_ops {
@@ -4841,7 +4938,7 @@ impl BkModel {
                 .nodes()
                 .filter_map(|(id, _)| has_rankable_children(graph, id).then_some(id))
                 .collect::<Vec<_>>();
-            containers.sort_by_key(|id| (parent_depth(graph, *id), *id));
+            containers.sort_by_cached_key(|id| (parent_depth(graph, *id), *id));
             for container in containers {
                 let Some(&(top_rank, bottom_rank)) = compound_bounds.get(&container) else {
                     continue;
@@ -5068,7 +5165,7 @@ impl BkModel {
             .copied()
             .filter(|id| !has_rankable_children(graph, *id))
             .collect::<Vec<_>>();
-        ordered_starts.sort_by_key(|id| model_ranks.get(id).copied().unwrap_or(usize::MAX));
+        ordered_starts.sort_by_cached_key(|id| model_ranks.get(id).copied().unwrap_or(usize::MAX));
         let mut initialized = vec![Vec::new(); layers.len()];
         let mut visited = BTreeSet::new();
         fn init_order_visit(
@@ -5405,7 +5502,7 @@ fn bk_order_layers(
 /// Keep compact neighbor buckets in original edge order, including parallel
 /// segments. The index is lookup-only; sparse synthetic IDs are never offsets.
 struct BkNeighbors {
-    indexes: HashMap<NodeId, usize>,
+    indexes: IdHashMap<NodeId, usize>,
     neighbors: Vec<Vec<NodeId>>,
 }
 
@@ -5419,7 +5516,7 @@ impl BkNeighbors {
     }
 
     fn from_edges(edges: impl Iterator<Item = (NodeId, NodeId)>) -> Self {
-        let mut indexes = HashMap::new();
+        let mut indexes = IdHashMap::default();
         let mut neighbors = Vec::<Vec<NodeId>>::new();
         for (source, target) in edges {
             let index = *indexes.entry(target).or_insert_with(|| {

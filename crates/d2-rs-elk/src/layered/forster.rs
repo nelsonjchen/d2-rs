@@ -7,7 +7,7 @@
 
 //! Source ForsterConstraintResolver group graph, violation queue and merges.
 use super::{
-    LGraphId, LNodeId, LayeredArena, LayeredNodeType, PortSide, SourceBarycenterState,
+    BarycenterStates, LGraphId, LNodeId, LayeredArena, LayeredNodeType, PortSide,
     port_constraints_fix_side,
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -58,11 +58,11 @@ impl Constraints {
         result
     }
 
-    pub(super) fn process(
+    pub(super) fn process<S: BarycenterStates + ?Sized>(
         &self,
         arena: &LayeredArena,
         nodes: &mut Vec<LNodeId>,
-        states: &mut [SourceBarycenterState],
+        states: &mut S,
     ) {
         let mut groups = nodes
             .iter()
@@ -164,13 +164,17 @@ fn add_constraint(groups: &mut [Group], first: usize, second: usize) {
     groups[first].outgoing.get_or_insert_default().push(second);
     groups[second].incoming_count += 1;
 }
-fn barycenter(groups: &[Group], group: usize, states: &[SourceBarycenterState]) -> Option<f64> {
+fn barycenter<S: BarycenterStates + ?Sized>(
+    groups: &[Group],
+    group: usize,
+    states: &S,
+) -> Option<f64> {
     states[groups[group].nodes[0] as usize].barycenter
 }
-fn find_violation(
+fn find_violation<S: BarycenterStates + ?Sized>(
     groups: &mut [Group],
     list: &[usize],
-    states: &[SourceBarycenterState],
+    states: &S,
 ) -> Option<(usize, usize)> {
     let mut active = VecDeque::new();
     for group in list {
@@ -221,11 +225,11 @@ fn remove_first(values: &mut Option<Vec<usize>>, remove: usize) -> bool {
 fn copied_slice(values: &Option<Vec<usize>>) -> Option<Vec<usize>> {
     values.as_ref().filter(|v| !v.is_empty()).cloned()
 }
-fn merge_groups(
+fn merge_groups<S: BarycenterStates + ?Sized>(
     groups: &mut Vec<Group>,
     first: usize,
     second: usize,
-    states: &mut [SourceBarycenterState],
+    states: &mut S,
 ) -> usize {
     let a = groups[first].clone();
     let b = groups[second].clone();
@@ -284,6 +288,7 @@ fn merge_groups(
 
 #[cfg(test)]
 mod tests {
+    use super::super::SourceBarycenterState;
     use super::*;
     fn two_nodes() -> (LayeredArena, LGraphId) {
         let graph = serde_json::from_value(

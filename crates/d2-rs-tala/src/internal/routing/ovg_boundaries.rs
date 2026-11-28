@@ -43,6 +43,231 @@ fn near_graph_node(
     }
     Ok(false)
 }
+/// ovgNearScan: near_graph_node without the guard, with its step count. A
+/// point outside the union of the near boxes of all non-container nodes is
+/// near none of them, so the scan would visit every node: the answer is
+/// false and the count is the node count. Boxes that cannot contain a point
+/// (NaN or inverted) stay out of the union; a non-container node without a
+/// position disables the shortcut, so the scan panics where the stepped scan
+/// does.
+struct NearScan {
+    nodes: Vec<(bool, Option<Rect>)>,
+    union: Option<(f64, f64, f64, f64)>,
+}
+
+impl NearScan {
+    fn new(graph: &ArenaGraph, nodes: &[NodeId]) -> Self {
+        let nodes = nodes
+            .iter()
+            .map(|&node| {
+                let n = &graph.nodes[node.0 as usize];
+                (
+                    n.is_container,
+                    graph.position(node).map(|origin| Rect {
+                        origin,
+                        size: n.rect.size,
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut bounded = true;
+        let mut union: Option<(f64, f64, f64, f64)> = None;
+        for &(container, r) in &nodes {
+            if container {
+                continue;
+            }
+            let Some(r) = r else {
+                bounded = false;
+                break;
+            };
+            let left = r.origin.x - 20.0;
+            let right = r.origin.x + r.size.width + 20.0;
+            let top = r.origin.y - 20.0;
+            let bottom = r.origin.y + r.size.height + 20.0;
+            if !(left <= right && top <= bottom) {
+                continue;
+            }
+            union = Some(match union {
+                None => (left, right, top, bottom),
+                Some((l, rt, t, b)) => (l.min(left), rt.max(right), t.min(top), b.max(bottom)),
+            });
+        }
+        Self {
+            nodes,
+            // No node can be near any point when the union is empty.
+            union: bounded.then_some(union.unwrap_or((1.0, 0.0, 1.0, 0.0))),
+        }
+    }
+
+    fn near(&self, point: Point) -> (bool, u64) {
+        if let Some((left, right, top, bottom)) = self.union
+            && !(left <= point.x && point.x <= right && top <= point.y && point.y <= bottom)
+        {
+            return (false, self.nodes.len() as u64);
+        }
+        let mut units = 0;
+        for &(container, r) in &self.nodes {
+            units += 1;
+            if container {
+                continue;
+            }
+            let r = r.expect("runtime error: invalid memory address or nil pointer dereference");
+            if r.origin.x - 20.0 <= point.x
+                && r.origin.x + r.size.width + 20.0 >= point.x
+                && r.origin.y - 20.0 <= point.y
+                && r.origin.y + r.size.height + 20.0 >= point.y
+            {
+                return (true, units);
+            }
+        }
+        (false, units)
+    }
+}
+
+/// The rectangles of one add_port_boundary_nodes sweep with their port
+/// points and segment boxes, so the per-boundary scans need no lookups.
+/// Valid while no node or port moves, which holds during the sweep.
+struct BoundaryScan {
+    rects: Vec<(
+        NodeId,
+        bool,
+        Vec<Option<Point>>,
+        super::route_geometry::SegmentBox,
+    )>,
+    near: NearScan,
+}
+
+impl BoundaryScan {
+    fn new(
+        build: &PortBuild,
+        graph: &ArenaGraph,
+        graph_nodes: &[NodeId],
+        rectangles: &[NodeId],
+    ) -> Self {
+        let rects = rectangles
+            .iter()
+            .map(|&rectangle| {
+                let ports = build
+                    .ports
+                    .get(&rectangle)
+                    .map(PortList::nodes)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|node| {
+                        node.read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .point_ref
+                            .as_ref()
+                            .map(|p| p.get())
+                    })
+                    .collect();
+                let segment_box = graph.position(rectangle).map_or(
+                    super::route_geometry::SegmentBox::NEVER,
+                    |origin| {
+                        super::route_geometry::SegmentBox::new(Rect {
+                            origin,
+                            size: graph.nodes[rectangle.0 as usize].rect.size,
+                        })
+                    },
+                );
+                (
+                    rectangle,
+                    graph.nodes[rectangle.0 as usize].is_container,
+                    ports,
+                    segment_box,
+                )
+            })
+            .collect();
+        Self {
+            rects,
+            near: NearScan::new(graph, graph_nodes),
+        }
+    }
+
+    /// The stepped rectangle scan for the segment from the port `first` of
+    /// `owner` to `second`: the same rectangles in order, the port exemption
+    /// with its per-port steps, the container exception with descendant's
+    /// steps, and the first blocking rectangle ends the scan.
+    fn ray_blocked(
+        &self,
+        graph: &ArenaGraph,
+        owner: NodeId,
+        first: Point,
+        second: Point,
+        direction: i64,
+    ) -> (bool, u64) {
+        let allows_port = match direction {
+            4 => first.x == second.x && first.y > second.y,
+            6 => first.x == second.x && first.y < second.y,
+            7 => first.y == second.y && first.x > second.x,
+            5 => first.y == second.y && first.x < second.x,
+            _ => false,
+        };
+        let mut units = 0;
+        for (rectangle, container, ports, segment_box) in &self.rects {
+            units += 1;
+            if allows_port {
+                let mut exempt = false;
+                for port in ports {
+                    units += 1;
+                    let port = port
+                        .expect("runtime error: invalid memory address or nil pointer dereference");
+                    if port == first || port == second {
+                        exempt = true;
+                        break;
+                    }
+                }
+                if exempt {
+                    continue;
+                }
+            }
+            if !segment_box.intersects(first, second) {
+                continue;
+            }
+            if *container {
+                let (below, more) = descendant_counted(graph, Some(owner), *rectangle);
+                units += more;
+                if below {
+                    continue;
+                }
+            }
+            return (true, units);
+        }
+        (false, units)
+    }
+}
+
+/// descendant without the guard, plus its step count (one per level).
+pub(super) fn descendant_counted(
+    graph: &ArenaGraph,
+    mut node: Option<NodeId>,
+    ancestor: NodeId,
+) -> (bool, u64) {
+    use super::ovg_groups::group;
+    use crate::internal::owner_groups::OwnerGroupKind::{Cluster, Sequence};
+    let ancestor = Some(ancestor);
+    let mut units = 0;
+    loop {
+        units += 1;
+        if node == ancestor {
+            return (true, units);
+        }
+        let Some(id) = node else {
+            return (ancestor.is_none(), units);
+        };
+        let n = &graph.nodes[id.0 as usize];
+        node = if let Some(container) = n.container {
+            Some(container)
+        } else if let Some(cluster) = group(graph, id, Cluster) {
+            cluster.vessel(graph)
+        } else if let Some(sequence) = group(graph, id, Sequence) {
+            sequence.vessel(graph)
+        } else {
+            return (ancestor.is_none(), units);
+        };
+    }
+}
+
 impl PortBuild {
     // Most blockers have direction NONE. Keep their direction test and box
     // query outside the port walk, whose work guard needs a much larger frame.
@@ -249,6 +474,13 @@ impl PortBuild {
         budget: Budget<'_, '_>,
     ) -> Result<(), ()> {
         check(budget)?;
+        // ovg_fastpath.go addPortConnectionNodesAtBoundaries: without a
+        // caller context, each boundary point's rectangle scan and proximity
+        // scan are evaluated without the guard and their steps charged with
+        // one step_n before the point is added.
+        let counted = budget
+            .counted_scans()
+            .then(|| BoundaryScan::new(self, graph, graph_nodes, rectangles));
         for layer in 1..=3 {
             step(budget)?;
             // Go permits varying Ports-map traversal. This stable native
@@ -289,6 +521,24 @@ impl PortBuild {
                                 y: point.y,
                             },
                         ];
+                        if let Some(scan) = &counted {
+                            for boundary in boundaries {
+                                let (blocked, mut units) =
+                                    scan.ray_blocked(graph, owner, point, boundary, direction);
+                                units += 1; // the boundary point's own step
+                                if blocked {
+                                    budget.step_n(units)?;
+                                    continue;
+                                }
+                                let (near, more) = scan.near.near(boundary);
+                                budget.step_n(units + more)?;
+                                if !near {
+                                    self.add_point(boundary, budget)?;
+                                    added = true;
+                                }
+                            }
+                            continue;
+                        }
                         for boundary in boundaries {
                             step(budget)?;
                             let mut blocked = false;
@@ -427,6 +677,98 @@ mod tests {
         ] {
             assert!(build.nodes.iter().any(|node| node.read().point() == point));
         }
+    }
+    /// The counted boundary sweep charges exactly what the stepped sweep
+    /// charges, adds the same points in the same order, and fails at the
+    /// same unit with the same counts left behind.
+    #[test]
+    fn counted_boundary_sweep_matches_the_stepped_sweep() {
+        use super::super::route_search_guard::{MAX_OVG_WORK_UNITS, RouteStageWork};
+        let mut nodes = Vec::new();
+        for (i, (x, y, w, h)) in [
+            (0.0, 0.0, 40.0, 40.0),
+            (200.0, 120.0, 40.0, 60.0),
+            (90.0, 300.0, 80.0, 40.0),
+            (320.0, 0.0, 40.0, 40.0),
+            (100.0, 140.0, 60.0, 30.0),
+            (400.0, 200.0, 200.0, 160.0),
+            (440.0, 240.0, 40.0, 40.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            nodes.push(serde_json::json!({"id":i+1,"width":w,"height":h,"topLeft":{"x":x,"y":y}}));
+        }
+        let input = serde_json::json!({"nodes":nodes,"edges":[
+            {"id":11,"from":1,"to":2,"points":[]},
+            {"id":12,"from":3,"to":4,"points":[]},
+            {"id":13,"from":5,"to":7,"points":[]},
+            {"id":14,"from":1,"to":7,"points":[]}
+        ],"containers":{"0":[1,2,3,4,5,6],"6":[7]}});
+        let graph = ArenaGraph::from_input(
+            &crate::graphjson::graphjson_to_graph(&serde_json::to_vec(&input).unwrap()).unwrap(),
+        );
+        let all = (0..graph.nodes.len() as u32)
+            .map(NodeId)
+            .collect::<Vec<_>>();
+        let bounds = Some((Point { x: -10.0, y: -10.0 }, Point { x: 700.0, y: 700.0 }));
+        let run = |counted: bool, work: u64, aggregate_used: u64, aggregate_limit: u64| {
+            let token = d2_rs_core::CancellationToken::new();
+            crate::internal::with_cancellation(Some(&token), || {
+                let aggregate = RouteStageWork::new(aggregate_limit);
+                aggregate.reserve(aggregate_used).unwrap();
+                let budget = OvgBuildBudget::for_current_scope(Some(aggregate.clone()));
+                let mut build = PortBuild::default();
+                build
+                    .add_ports(&graph, &all, &OvgBuildBudget::new())
+                    .unwrap();
+                budget.set_work_for_test(work);
+                if !counted {
+                    budget.force_stepped_scans();
+                }
+                let result = build.add_port_boundary_nodes(&graph, &all, &all, bounds, &budget);
+                let points = build
+                    .member_nodes()
+                    .map(|n| {
+                        let p = n.point();
+                        (p.x.to_bits(), p.y.to_bits())
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    result.is_ok(),
+                    budget.observed_resources(),
+                    aggregate.used(),
+                    budget.exhausted(),
+                    points,
+                )
+            })
+        };
+        let unlimited = u64::MAX / 4;
+        let clean = run(false, 0, 0, unlimited);
+        assert!(clean.0);
+        let total = clean.1[0];
+        assert!(total > 3000, "the sweep crosses several poll boundaries");
+        let mut cases = Vec::new();
+        for work in [0, 1, 1023, 1024, 5000] {
+            for aggregate_used in [0, 511, 1023, 3000] {
+                cases.push((work, aggregate_used, unlimited));
+            }
+        }
+        for offset in [total / 2, total / 3 + 1, 1] {
+            cases.push((MAX_OVG_WORK_UNITS - offset, 0, unlimited));
+            cases.push((7, 1000, 1000 + offset));
+        }
+        let mut failures = 0;
+        for (work, aggregate_used, aggregate_limit) in cases {
+            let stepped = run(false, work, aggregate_used, aggregate_limit);
+            let counted = run(true, work, aggregate_used, aggregate_limit);
+            failures += usize::from(!stepped.0);
+            assert_eq!(
+                stepped, counted,
+                "work {work}, aggregate {aggregate_used}/{aggregate_limit}"
+            );
+        }
+        assert_eq!(failures, 6, "every limit case fails part-way");
     }
     #[test]
     fn nil_bounds_are_read_after_the_guarded_layer_and_node_steps() {

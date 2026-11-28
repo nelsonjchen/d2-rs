@@ -137,15 +137,48 @@ fn range(buf: &[u8], start: u32, end: u32) -> Result<std::ops::Range<usize>, Sfn
 /// zlib stream per table from Go's default-level `zlib.Writer` after
 /// `Write`, `Flush` and `Close`. The explicit `Flush` emits a sync marker
 /// before the final block, so the stream differs from `Write` + `Close`
-/// (`d2_rs_goflate::zlib_compress_default`). The pool and buffer reuse in
-/// the Go file do not affect the bytes: each table starts a fresh stream.
+/// (`d2_rs_goflate::zlib_compress_default`). Like Go's
+/// `woffCompressionPool`, the default-level writer is kept and `Reset` for
+/// each table, so its window and match tables are allocated once.
 pub fn compress_table(data: &[u8]) -> Vec<u8> {
-    let mut writer = d2_rs_goflate::zlib::Writer::new(Vec::new());
+    compress_table_mode(data, false)
+}
+
+thread_local! {
+    // Go `woffCompressionPool` (woff_compression.go): compressor workspace
+    // only, never font input or finished output.
+    static WOFF_COMPRESSION: std::cell::RefCell<Option<d2_rs_goflate::zlib::Writer<Vec<u8>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `woffCompression.compressTableMode` on the pooled default-level writer.
+fn compress_table_mode(data: &[u8], compact: bool) -> Vec<u8> {
+    let pooled = WOFF_COMPRESSION.with(|pool| pool.borrow_mut().take());
+    let mut writer = match pooled {
+        Some(mut writer) => {
+            writer.reset(Vec::new());
+            writer
+        }
+        None => d2_rs_goflate::zlib::Writer::new(Vec::new()),
+    };
+    let output = compress_with(&mut writer, data, compact);
+    WOFF_COMPRESSION.with(|pool| *pool.borrow_mut() = Some(writer));
+    output
+}
+
+/// Write, optionally flush, close and take one independent zlib stream.
+fn compress_with(
+    writer: &mut d2_rs_goflate::zlib::Writer<Vec<u8>>,
+    data: &[u8],
+    compact: bool,
+) -> Vec<u8> {
     // Go ignores these errors; writing to an in-memory buffer cannot fail.
     let _ = writer.write(data);
-    let _ = writer.flush();
+    if !compact {
+        let _ = writer.flush();
+    }
     let _ = writer.close();
-    writer.into_inner()
+    std::mem::take(writer.get_mut())
 }
 
 /// `Sfnt2Woff` (lib/font/font.go) with Go's table compressor.
@@ -155,8 +188,23 @@ pub fn sfnt2woff(font_buf: &[u8]) -> Result<Vec<u8>, Sfnt2WoffError> {
 
 /// `FullWOFF` keeps all SFNT tables and uses Go's best compression without a sync flush.
 pub(crate) fn full_woff(face: &[u8]) -> Result<Vec<u8>, Sfnt2WoffError> {
+    // Go FullWOFF: one BestCompression writer, Reset for every table.
+    let mut writer: Option<d2_rs_goflate::zlib::Writer<Vec<u8>>> = None;
     sfnt2woff_with(face, |table| {
-        d2_rs_goflate::zlib_compress(table, d2_rs_goflate::flate::BEST_COMPRESSION)
+        let writer = match writer.as_mut() {
+            Some(writer) => {
+                writer.reset(Vec::new());
+                writer
+            }
+            None => writer.insert(
+                d2_rs_goflate::zlib::Writer::with_level(
+                    Vec::new(),
+                    d2_rs_goflate::flate::BEST_COMPRESSION,
+                )
+                .expect("valid zlib level"),
+            ),
+        };
+        compress_with(writer, table, true)
     })
 }
 
@@ -169,7 +217,7 @@ pub(crate) fn subset_woff(face: &[u8], chars: &str) -> Result<Vec<u8>, Sfnt2Woff
     }
     let subset =
         crate::subset_font::compact_cut_font(face, chars).ok_or(Sfnt2WoffError::Malformed)?;
-    sfnt2woff_with(&subset, d2_rs_goflate::zlib_compress_default)
+    sfnt2woff_with(&subset, |table| compress_table_mode(table, true))
 }
 
 /// `Sfnt2Woff` with an explicit table compressor (see [`compress_table`]).
