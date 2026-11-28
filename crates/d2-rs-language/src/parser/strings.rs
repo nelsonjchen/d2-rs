@@ -147,6 +147,13 @@ impl<R: RuneReader> Parser<R> {
         )
         .0
     }
+    pub(super) fn error_after_dot(&mut self, dot_end: Position) {
+        self.error(
+            dot_end.subtract('.', self.utf16_positions),
+            dot_end,
+            "expected a key segment after .",
+        );
+    }
     pub(super) fn parse_key_path(
         &mut self,
         mut context: StringContext,
@@ -159,11 +166,11 @@ impl<R: RuneReader> Parser<R> {
             ..Default::default()
         };
         let mut path = Vec::new();
-        let mut after_dot = false;
+        let mut dot_end = None;
         let mut scoped_group = false;
         loop {
             let (r, newlines) = self.peek_not_space();
-            if allow_scoped_group && after_dot && newlines == 0 && r == Some('(') {
+            if allow_scoped_group && dot_end.is_some() && newlines == 0 && r == Some('(') {
                 self.commit();
                 scoped_group = true;
                 break;
@@ -174,7 +181,12 @@ impl<R: RuneReader> Parser<R> {
             } else {
                 StringBox::default()
             };
-            let Some(s) = part.unbox() else { break };
+            let Some(s) = part.unbox() else {
+                if let Some(dot_end) = dot_end {
+                    self.error_after_dot(dot_end);
+                }
+                break;
+            };
             if part.unquoted_string.is_some() && part.scalar_bytes().starts_with(b"@") {
                 let text = part.scalar_string();
                 self.error(
@@ -196,7 +208,7 @@ impl<R: RuneReader> Parser<R> {
                 break;
             }
             self.commit();
-            after_dot = true;
+            dot_end = Some(self.position);
         }
         if path.is_empty() {
             return (None, false);

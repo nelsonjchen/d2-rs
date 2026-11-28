@@ -132,7 +132,7 @@ pub(super) fn move_to_best(
         ))
     .then(|| {
         let mut scorer = scoring::SizedEdgeLengthScorer::new(node, true);
-        scorer.use_stable_owner_obstructions();
+        scorer.use_stable_owner_topology();
         scorer.use_owner_carrier_positions();
         scorer
     });

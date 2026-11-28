@@ -20,7 +20,10 @@ use super::svgpath;
 use super::svgtext::{escape_text, format_float, scoped_id, svg_id};
 use super::target_methods::*;
 use super::theme_css;
-use crate::target::{TargetConnection, TargetDiagram, TargetShape, TargetThemeOverrides};
+use crate::target::playback::drawn_outline;
+use crate::target::{
+    TargetConnection, TargetDiagram, TargetMotionBox, TargetShape, TargetThemeOverrides,
+};
 
 pub(crate) const DEFAULT_PADDING: i64 = 100;
 pub(crate) const BASE_STYLESHEET: &str = include_str!("assets/style.css");
@@ -1103,6 +1106,20 @@ fn font_class(family: &str, bold: bool, italic: bool, underline: bool) -> String
     class
 }
 
+fn open_motion_viewport(w: &mut String, clip: &TargetMotionBox) {
+    // Matching viewport and viewBox coordinates preserve the children's positions.
+    let TargetMotionBox {
+        x,
+        y,
+        width,
+        height,
+    } = *clip;
+    write!(
+        w,
+        r#"<svg x="{x}" y="{y}" width="{width}" height="{height}" viewBox="{x} {y} {width} {height}" overflow="hidden">"#
+    ).unwrap();
+}
+
 /// d2svg.drawConnection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_connection(
@@ -1116,6 +1133,9 @@ pub(crate) fn draw_connection(
     theme: Option<&Theme>,
     markdown: &mut super::markdown::MarkdownRenderer<'_>,
 ) -> Result<String, String> {
+    if let Some(clip) = &c.motion_clip {
+        open_motion_viewport(w, clip);
+    }
     let opacity_style = if c.opacity.0 != 1.0 {
         format!(" style='opacity:{}'", format_float(c.opacity.0))
     } else {
@@ -1403,6 +1423,9 @@ pub(crate) fn draw_connection(
         }
     }
     w.push_str("</g>");
+    if c.motion_clip.is_some() {
+        w.push_str("</svg>");
+    }
     Ok(if c.opacity.0 == 0.0 {
         String::new()
     } else {
@@ -1670,11 +1693,17 @@ pub(crate) fn draw_shape(
     theme: Option<&Theme>,
     markdown: &mut super::markdown::MarkdownRenderer<'_>,
 ) -> Result<String, String> {
+    if let Some(clip) = &s.motion_clip {
+        open_motion_viewport(w, clip);
+    }
     let mut label_mask = String::new();
     let mut closing_tag = "</g>".to_owned();
     if !s.link.is_empty() {
         write!(w, r#"<a href="{}" xlink:href="{0}">"#, escape_text(&s.link)).unwrap();
         closing_tag += "</a>";
+    }
+    if s.motion_clip.is_some() {
+        closing_tag += "</svg>";
     }
     // This clipPath must be defined outside the shape's `g` element.
     if s.border_radius != 0 && matches!(s.shape_type.as_str(), "class" | "sql_table") {
@@ -1829,7 +1858,30 @@ pub(crate) fn draw_shape(
             } else {
                 f64::MAX
             };
-            if s.three_dee {
+            if let Some(progress) = s.drawing_outline().filter(|_| !sketch) {
+                let mut body = ThemableElement::new("rect", theme);
+                body.x = tl.x;
+                body.y = tl.y;
+                body.width = width;
+                body.height = height;
+                body.fill = fill;
+                body.stroke = "none".into();
+                w.push_str(&body.render());
+
+                let mut d = String::new();
+                for (x, y) in drawn_outline(tl.x, tl.y, width, height, progress) {
+                    let command = if d.is_empty() { "M" } else { " L" };
+                    write!(d, "{command} {} {}", format_float(x), format_float(y)).unwrap();
+                }
+                if !d.is_empty() {
+                    let mut contour = ThemableElement::new("path", theme);
+                    contour.d = d;
+                    contour.fill = "none".into();
+                    contour.stroke = stroke;
+                    contour.style = style;
+                    w.push_str(&contour.render());
+                }
+            } else if s.three_dee {
                 w.push_str(&render_3d_rect(resource_hash, s, theme));
             } else {
                 let rect = |x: f64, y: f64, w2: f64, h2: f64, fill: &str, pattern: &str| {
@@ -2108,6 +2160,12 @@ fn add_appendix_items(
     if s.tooltip.is_empty() && s.link.is_empty() {
         return Ok(());
     }
+    if let Some(clip) = &s.motion_clip {
+        open_motion_viewport(w, clip);
+    }
+    if s.opacity.0 != 1.0 {
+        write!(w, r#"<g opacity="{}">"#, format_float(s.opacity.0)).unwrap();
+    }
     let both = !s.tooltip.is_empty() && !s.link.is_empty();
     let mut corner = Point::new((s.pos.x + s.width) as f64, s.pos.y as f64);
     let mut center = Point::new(
@@ -2174,6 +2232,12 @@ fn add_appendix_items(
             y - APPENDIX_ICON_RADIUS
         )
         .unwrap();
+    }
+    if s.opacity.0 != 1.0 {
+        w.push_str("</g>");
+    }
+    if s.motion_clip.is_some() {
+        w.push_str("</svg>");
     }
     Ok(())
 }

@@ -32,6 +32,23 @@ fn malformed_connection_syntax_recovers_at_the_next_entry() {
             "expected . before scoped connection",
         ),
         ("!&", 0, 2, "filter requires a key or connection"),
+        ("a.", 1, 1, "expected a key segment after ."),
+        (
+            "a.<->style.shadow: true",
+            1,
+            1,
+            "expected a key segment after .",
+        ),
+        ("(a -> b.)", 7, 1, "expected a key segment after ."),
+        ("(a -> b)[0].", 11, 1, "expected a key segment after ."),
+        (
+            "(a -> b)[0].style.",
+            17,
+            1,
+            "expected a key segment after .",
+        ),
+        ("x: [@item.]", 9, 1, "expected a key segment after ."),
+        ("x: ${name.}", 9, 1, "expected a key segment after ."),
         (
             "\"build\" - server",
             8,
@@ -169,6 +186,12 @@ fn standalone_parsers_report_the_first_unconsumed_rune() {
             "unexpected '-' after key",
         ),
         (
+            parse_key(b"a.  ").unwrap_err(),
+            1,
+            1,
+            "expected a key segment after .",
+        ),
+        (
             parse_map_key(b"(a -> b)[0]]").unwrap_err(),
             11,
             1,
@@ -200,5 +223,11 @@ fn standalone_parsers_report_the_first_unconsumed_rune() {
         assert!(diagnostic.message.ends_with(suffix), "{diagnostic:?}");
         assert_eq!(diagnostic.range.start.byte, column);
         assert_eq!(diagnostic.range.end.byte, column + width);
+    }
+    for source in [r"a\.", r#""a.""#] {
+        assert_eq!(
+            parse_key(source.as_bytes()).unwrap().string_ida().unwrap(),
+            ["a."]
+        );
     }
 }

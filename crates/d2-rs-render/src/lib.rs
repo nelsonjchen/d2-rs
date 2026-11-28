@@ -1906,7 +1906,7 @@ fn is_sequence_group_like(graph: &Graph, id: NodeId) -> bool {
                             && candidate.external_id.rsplit('.').next() == Some(name)
                     })
                 });
-            actor_proxy || contains_reference_edge(child)
+            actor_proxy || contains_reference_edge(child) || is_sequence_group_like(graph, child)
         })
 }
 

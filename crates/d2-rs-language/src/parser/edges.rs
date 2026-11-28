@@ -191,10 +191,14 @@ impl<R: RuneReader> Parser<R> {
         }
         if r == Some('.') {
             self.commit();
+            let dot_end = self.position;
             key.edge_key = self
                 .parse_key_path(StringContext::default(), false)
                 .0
                 .map(Shared::new);
+            if key.edge_key.is_none() {
+                self.error_after_dot(dot_end);
+            }
         } else {
             self.rewind();
         }

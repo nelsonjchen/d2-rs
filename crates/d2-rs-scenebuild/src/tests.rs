@@ -92,6 +92,69 @@ fn shape_label_materializes_glyphs_and_fonts() {
 }
 
 #[test]
+fn shape_label_viewport_uses_painted_outline_and_rounds_border_labels_outward() {
+    // Viewports from v0.10.0 d2scenebuild.Build with zero padding.
+    for (kind, position, three_dee, multiple, viewport) in [
+        (
+            "rectangle",
+            "BORDER_BOTTOM_CENTER",
+            false,
+            false,
+            [-1.0, -1.0, 102.0, 78.0],
+        ),
+        (
+            "rectangle",
+            "BORDER_TOP_CENTER",
+            false,
+            false,
+            [-1.0, -11.0, 102.0, 78.0],
+        ),
+        (
+            "rectangle",
+            "BORDER_RIGHT_MIDDLE",
+            true,
+            false,
+            [-1.0, -17.0, 137.0, 84.0],
+        ),
+        (
+            "rectangle",
+            "OUTSIDE_TOP_RIGHT",
+            false,
+            true,
+            [-1.0, -36.0, 113.0, 103.0],
+        ),
+        (
+            "hexagon",
+            "OUTSIDE_RIGHT_MIDDLE",
+            true,
+            false,
+            [-1.0, -9.0, 162.0, 76.0],
+        ),
+        (
+            "rectangle",
+            "INSIDE_MIDDLE_CENTER",
+            false,
+            false,
+            [-1.0, -1.0, 102.0, 68.0],
+        ),
+    ] {
+        let mut shape = rectangle("a", 0, "hello");
+        shape["type"] = kind.into();
+        shape["labelPosition"] = position.into();
+        shape["labelWidth"] = 41.into();
+        shape["3d"] = three_dee.into();
+        shape["multiple"] = multiple.into();
+        let d = diagram(serde_json::json!({"root": {"fill": "N7"}, "shapes": [shape]}));
+        let view = build(&d, &probe_options()).unwrap().view_box;
+        assert_eq!(
+            [view.x, view.y, view.width, view.height],
+            viewport,
+            "{kind} {position}"
+        );
+    }
+}
+
+#[test]
 fn horizontal_gradient_connection_paints_the_shaft_and_arrowhead_in_route_space() {
     // Pinned v0.10.0 d2scenebuild.TestConnectionPulsePaintsShaftAndArrowheadOnce.
     let d = diagram(serde_json::json!({

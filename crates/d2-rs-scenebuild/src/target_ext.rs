@@ -299,8 +299,24 @@ fn calculate_tooltip_bounds(
     )
 }
 
-fn shape_top_left(s: &Shape) -> Point {
-    Point::new(s.pos.x as f64, s.pos.y as f64)
+/// Shape.OuterLabelBox, including the painted extent of stacked shapes.
+pub(crate) fn outer_label_box(s: &Shape, mut bounds: geo::Box) -> geo::Box {
+    let (dx, dy) = if s.three_dee {
+        let dy = if s.type_ == SHAPE_HEXAGON {
+            THREE_DEE_OFFSET / 2
+        } else {
+            THREE_DEE_OFFSET
+        };
+        (THREE_DEE_OFFSET, dy)
+    } else if s.multiple {
+        (MULTIPLE_OFFSET, MULTIPLE_OFFSET)
+    } else {
+        return bounds;
+    };
+    bounds.top_left.y -= dy as f64;
+    bounds.width += dx as f64;
+    bounds.height += dy as f64;
+    bounds
 }
 
 /// Diagram.BoundingBox.
@@ -369,33 +385,32 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
         }
         if !s.text.label.is_empty() {
             let position = Position::from_string(&s.label_position);
-            let shape = shape::new_shape(
-                dsl_shape_to_shape_type(&s.type_),
-                geo::Box::new(shape_top_left(s), s.width as f64, s.height as f64),
+            let is_border = position.is_border();
+            let mut bounds = geo::Box::new(
+                Point::new(s.pos.x as f64, s.pos.y as f64),
+                s.width as f64,
+                s.height as f64,
             );
-            let mut tl = position.get_point_on_box(
-                &shape.get_box(),
+            if position.is_outside() || is_border {
+                bounds = outer_label_box(s, bounds);
+            }
+            let tl = position.get_point_on_box(
+                &bounds,
                 label::PADDING,
                 s.text.label_width as f64,
                 s.text.label_height as f64,
             );
-            if s.three_dee {
-                let offset = if s.type_ == SHAPE_HEXAGON {
-                    THREE_DEE_OFFSET / 2
-                } else {
-                    THREE_DEE_OFFSET
-                };
-                if s.label_position.starts_with("OUTSIDE_RIGHT") {
-                    tl.x += offset as f64;
-                }
-                if s.label_position.starts_with("OUTSIDE_TOP") {
-                    tl.y -= offset as f64;
-                }
+            let (mut left, mut top) = (tl.x as i64, tl.y as i64);
+            let (mut right, mut bottom) = (left + s.text.label_width, top + s.text.label_height);
+            if is_border {
+                (left, top) = (tl.x.floor() as i64, tl.y.floor() as i64);
+                right = (tl.x + s.text.label_width as f64).ceil() as i64;
+                bottom = (tl.y + s.text.label_height as f64).ceil() as i64;
             }
-            x1 = x1.min(tl.x as i64);
-            y1 = y1.min(tl.y as i64);
-            x2 = x2.max(tl.x as i64 + s.text.label_width);
-            y2 = y2.max(tl.y as i64 + s.text.label_height);
+            x1 = x1.min(left);
+            y1 = y1.min(top);
+            x2 = x2.max(right);
+            y2 = y2.max(bottom);
         }
     }
     for c in diagram.connections() {

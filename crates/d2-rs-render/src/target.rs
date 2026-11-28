@@ -106,12 +106,18 @@ pub(crate) struct TargetShape {
     shape_type: String,
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     classes: GoSlice<String>,
+    #[serde(rename = "motionScale", skip_serializing_if = "go_float_is_zero")]
+    motion_scale: GoFloat,
+    #[serde(rename = "motionClip", skip_serializing_if = "Option::is_none")]
+    motion_clip: Option<Box<TargetMotionBox>>,
     #[serde(rename = "motionLabelTopLeft", skip_serializing_if = "Option::is_none")]
     motion_label_top_left: Option<HashIntPoint>,
     #[serde(rename = "motionLabelBox", skip_serializing_if = "Option::is_none")]
     motion_label_box: Option<TargetMotionBox>,
     #[serde(rename = "rowReveal", skip_serializing_if = "Option::is_none")]
     row_reveal: Option<TargetSqlRowReveal>,
+    #[serde(rename = "outlineProgress", skip_serializing_if = "Option::is_none")]
+    outline_progress: Option<GoFloat>,
     pos: HashIntPoint,
     width: i64,
     height: i64,
@@ -203,6 +209,8 @@ pub(crate) struct TargetShape {
 #[serde(default)]
 pub(crate) struct TargetConnection {
     id: String,
+    #[serde(rename = "motionClip", skip_serializing_if = "Option::is_none")]
+    motion_clip: Option<Box<TargetMotionBox>>,
     #[serde(rename = "motionLabel", skip_serializing_if = "Option::is_none")]
     motion_label: Option<TargetMotionLabel>,
     #[serde(rename = "motionTip", skip_serializing_if = "String::is_empty")]

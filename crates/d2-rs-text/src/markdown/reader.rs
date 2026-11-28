@@ -58,7 +58,10 @@ impl Reader {
     }
 
     pub fn peek_line(&mut self) -> (Option<Bytes>, Segment) {
-        if self.pos.start >= 0 && self.pos.start < self.source.len() as isize {
+        if self.pos.start >= 0
+            && self.pos.start < self.source.len() as isize
+            && self.pos.start < self.pos.stop
+        {
             if self.peeked_line.is_none() {
                 self.peeked_line = Some(self.pos.value_shared(&self.source));
             }
@@ -110,12 +113,21 @@ impl Reader {
     }
 
     pub fn advance(&mut self, mut n: isize) {
-        self.line_offset = -1;
-        if n < self.peeked_line.as_ref().map_or(0, |s| s.len() as isize) && self.pos.padding == 0 {
+        if n < self.pos.stop - self.pos.start && self.pos.padding == 0 {
+            if self.line_offset >= 0 {
+                let start = self.pos.start as usize;
+                let stop = (self.pos.start + n) as usize;
+                if self.source.bytes()[start..stop].contains(&b'\t') {
+                    self.line_offset = -1;
+                } else {
+                    self.line_offset += n;
+                }
+            }
             self.pos.start += n;
             self.peeked_line = None;
             return;
         }
+        self.line_offset = -1;
         self.peeked_line = None;
         while n > 0 && self.pos.start < self.source.len() as isize {
             n -= 1;
@@ -210,17 +222,20 @@ impl Reader {
         let mut chars = 0;
         loop {
             let (line, seg) = self.peek_line();
-            let Some(_) = line else {
+            let Some(line) = line else {
                 return (seg, chars, false);
             };
-            let line = self.peeked_line.clone().unwrap();
-            for (i, &byte) in line.bytes().iter().enumerate() {
-                if is_space(byte) {
-                    chars += 1;
-                    self.advance(1);
-                } else {
-                    return (seg.with_start(seg.start + i as isize + 1), chars, true);
-                }
+            let spaces = line
+                .bytes()
+                .iter()
+                .take_while(|&&byte| is_space(byte))
+                .count();
+            if spaces > 0 {
+                self.advance(spaces as isize);
+                chars += spaces;
+            }
+            if spaces < line.len() {
+                return (seg.with_start(seg.start + spaces as isize + 1), chars, true);
             }
         }
     }

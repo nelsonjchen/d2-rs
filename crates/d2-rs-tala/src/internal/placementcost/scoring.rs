@@ -1397,7 +1397,8 @@ pub(super) struct SizedEdgeLengthScorer {
     node: Option<NodeId>,
     direction_penalty: bool,
     owner_carrier_positions: bool,
-    stable_owner_obstructions: bool,
+    stable_owner_topology: bool,
+    incident_edges: Option<Vec<EdgeId>>,
     prepared: Option<SizedScoringPrepared>,
 }
 impl SizedEdgeLengthScorer {
@@ -1406,16 +1407,18 @@ impl SizedEdgeLengthScorer {
             node: Some(node),
             direction_penalty,
             owner_carrier_positions: false,
-            stable_owner_obstructions: false,
+            stable_owner_topology: false,
+            incident_edges: None,
             prepared: None,
         }
     }
     pub(super) fn close(&mut self) {
         self.prepared = None;
+        self.incident_edges = None;
         self.node = None;
         self.direction_penalty = false;
         self.owner_carrier_positions = false;
-        self.stable_owner_obstructions = false;
+        self.stable_owner_topology = false;
     }
     /// Complete ordinary owner projections may score before carrier positions
     /// are published. Other adapters retain their existing geometry contract.
@@ -1424,8 +1427,8 @@ impl SizedEdgeLengthScorer {
     }
     /// The caller owns a geometry-only movement sweep; both work and score
     /// contexts must also leave its owning topology unchanged at every poll.
-    pub(super) fn use_stable_owner_obstructions(&mut self) {
-        self.stable_owner_obstructions = true;
+    pub(super) fn use_stable_owner_topology(&mut self) {
+        self.stable_owner_topology = true;
     }
     pub(super) fn score_owner_routes(
         &mut self,
@@ -3221,11 +3224,19 @@ impl ArenaGraph {
         &self,
         node: NodeId,
         frame: Option<&OwnerScoreFrame<'_>>,
+        cached: Option<&std::cell::Cell<Option<f64>>>,
     ) -> Result<f64, limits::Error> {
-        match frame {
+        if let Some(cost) = cached.and_then(std::cell::Cell::get) {
+            return Ok(cost);
+        }
+        let cost = match frame {
             Some(frame) => frame.receiver_turn_cost(node).map_err(owner_score_error),
             None => Ok(self.turn_cost_value()),
+        }?;
+        if let Some(cached) = cached {
+            cached.set(Some(cost));
         }
+        Ok(cost)
     }
 
     fn sized_edge_base_distance_between_with_owner_frame_checked(
@@ -3234,6 +3245,7 @@ impl ArenaGraph {
         adjacent_box: (Point, Size),
         scoring_node: NodeId,
         frame: Option<&OwnerScoreFrame<'_>>,
+        turn_cost: Option<&std::cell::Cell<Option<f64>>>,
     ) -> Result<f64, limits::Error> {
         let orientation = self.sized_box_orientation(node_box, adjacent_box);
         if !matches!(
@@ -3253,7 +3265,7 @@ impl ArenaGraph {
         };
         Ok(self.sized_box_distance_to_point(node_box, corner)
             + self.sized_box_distance_to_point(adjacent_box, corner)
-            + self.scoring_turn_cost_with_owner_frame_checked(scoring_node, frame)?)
+            + self.scoring_turn_cost_with_owner_frame_checked(scoring_node, frame, turn_cost)?)
     }
 
     pub(super) fn sized_box_distance(
@@ -4394,6 +4406,7 @@ impl ArenaGraph {
             tree_children_restored,
             None,
             None,
+            None,
             context,
         )
     }
@@ -4410,6 +4423,7 @@ impl ArenaGraph {
         tree_children_restored: bool,
         owner_operands: Option<(&OwnerScoreFrame<'_>, NodeId, NodeId)>,
         cached_owner_obstructions: Option<&mut Option<SizedOwnerObstructions>>,
+        turn_cost: Option<&std::cell::Cell<Option<f64>>>,
         context: ScoreContext<'_>,
     ) -> Result<f64, limits::Error> {
         let (
@@ -5199,6 +5213,17 @@ impl ArenaGraph {
                         // topology as the chains; refresh it on their schedule.
                         replacement_graph_cache = None;
                     }
+                    let mut filter = filters
+                        .as_deref_mut()
+                        .map(|filters| &mut filters[set_filter_offset + index]);
+                    // These dispositions depend only on topology. A stable
+                    // sweep can skip the box read once it knows the outcome.
+                    if matches!(
+                        filter.as_deref(),
+                        Some(OwnerObstructionFilter::Ancestor | OwnerObstructionFilter::Excluded)
+                    ) {
+                        continue;
+                    }
                     let obstruction = slot.get();
                     let geometry = obstruction
                         .map(|node| frame.position_and_size(node))
@@ -5213,16 +5238,10 @@ impl ArenaGraph {
                     }
                     // Source914: nil is a universal ancestor, so a genuine nil
                     // child slot is polled and skipped before its Box is read.
-                    let mut filter = filters
-                        .as_deref_mut()
-                        .map(|filters| &mut filters[set_filter_offset + index]);
                     let ancestor = match filter.as_deref() {
-                        Some(OwnerObstructionFilter::Ancestor) => true,
-                        Some(
-                            OwnerObstructionFilter::Other
-                            | OwnerObstructionFilter::Excluded
-                            | OwnerObstructionFilter::Eligible,
-                        ) => false,
+                        Some(OwnerObstructionFilter::Other | OwnerObstructionFilter::Eligible) => {
+                            false
+                        }
                         _ => {
                             frame
                                 .chain_is_descendant_of(
@@ -5261,7 +5280,6 @@ impl ArenaGraph {
                         continue;
                     };
                     let eligible = match filter.as_deref() {
-                        Some(OwnerObstructionFilter::Excluded) => false,
                         Some(OwnerObstructionFilter::Eligible) => true,
                         _ => {
                             let obstruction_graph =
@@ -5627,17 +5645,20 @@ impl ArenaGraph {
             self.scoring_turn_cost_with_owner_frame_checked(
                 node,
                 owner_operands.map(|(frame, _, _)| frame),
+                turn_cost,
             )?
         } else if !diagonal && direct_blocked {
             if semi_diagonal && !alternate_route_blocked {
                 self.scoring_turn_cost_with_owner_frame_checked(
                     node,
                     owner_operands.map(|(frame, _, _)| frame),
+                    turn_cost,
                 )?
             } else {
                 self.scoring_turn_cost_with_owner_frame_checked(
                     node,
                     owner_operands.map(|(frame, _, _)| frame),
+                    turn_cost,
                 )? * 2.0
             }
         } else {
@@ -7297,7 +7318,28 @@ impl ArenaGraph {
         let owner_carrier_positions = sweep
             .as_ref()
             .is_some_and(|scorer| scorer.owner_carrier_positions);
-        let active_edges = self.scoring_edge_ids(node);
+        let mut local_prepared = None;
+        let reusable = sweep.is_some();
+        let cache_owner_topology = context.stable_owner()
+            && sweep
+                .as_ref()
+                .is_some_and(|scorer| scorer.stable_owner_topology);
+        let (slot, cached_edges) = match sweep {
+            Some(scorer) => (
+                &mut scorer.prepared,
+                cache_owner_topology.then_some(&mut scorer.incident_edges),
+            ),
+            None => (&mut local_prepared, None),
+        };
+        // Go reuses Node.Edges across the sweep. Keep the Rust projection in
+        // that same order without copying its incident slice for every trial.
+        let live_edges;
+        let active_edges: &[EdgeId] = if let Some(cached_edges) = cached_edges {
+            cached_edges.get_or_insert_with(|| self.scoring_edge_ids(node).into_vec())
+        } else {
+            live_edges = self.scoring_edge_ids(node);
+            &live_edges
+        };
         let trace_sized_detail_position = crate::internal::trace_env_value(
             "TALA_TRACE_SIZED_DETAIL_POSITION",
         )
@@ -7413,16 +7455,6 @@ impl ArenaGraph {
                 resolve(adjacent, restored.adjacent)?,
             )))
         };
-        let mut local_prepared = None;
-        let reusable = sweep.is_some();
-        let cache_owner_obstructions = context.stable_owner()
-            && sweep
-                .as_ref()
-                .is_some_and(|scorer| scorer.stable_owner_obstructions);
-        let slot = match sweep {
-            Some(scorer) => &mut scorer.prepared,
-            None => &mut local_prepared,
-        };
         if let Some(prepared) = slot.as_ref() {
             for _index in 0..prepared.checks {
                 score_poll!(
@@ -7444,7 +7476,7 @@ impl ArenaGraph {
             };
             let restored_endpoints = self.sized_restored_endpoints_with_owner_frame_checked(
                 node,
-                &active_edges,
+                active_edges,
                 restore_sequence_endpoints,
                 owner_frame,
                 preparation_context,
@@ -7456,7 +7488,7 @@ impl ArenaGraph {
                 .map(|frame| {
                     self.sized_restored_endpoints_with_owner_frame_checked(
                         node,
-                        &active_edges,
+                        active_edges,
                         restore_sequence_endpoints,
                         Some(frame),
                         ScoreContext::none(),
@@ -7474,7 +7506,7 @@ impl ArenaGraph {
                 if let Some(frame) = receiver_frame {
                     self.sized_edge_length_owner_direction_checked(
                         node,
-                        &active_edges,
+                        active_edges,
                         restored_endpoints.as_deref(),
                         direction_penalty,
                         frame,
@@ -7483,7 +7515,7 @@ impl ArenaGraph {
                 } else {
                     self.sized_edge_length_direction_with_identity_checked(
                         node,
-                        &active_edges,
+                        active_edges,
                         restored_endpoints.as_deref(),
                         direction_penalty,
                         preparation_context,
@@ -7555,7 +7587,7 @@ impl ArenaGraph {
                 factor,
                 edge_label_counts,
                 checks: preparation_polls.get(),
-                owner_obstructions: if cache_owner_obstructions {
+                owner_obstructions: if cache_owner_topology {
                     (0..active_edges.len()).map(|_| None).collect()
                 } else {
                     Vec::new()
@@ -7585,6 +7617,11 @@ impl ArenaGraph {
             .map(|frame| frame.effective_container(Some(frame.canonical_node(node)?)))
             .transpose()
             .map_err(owner_score_error)?;
+        // evaluateNodeEdgeLength reads the turn cost lazily and then reuses
+        // it within one evaluation. Keep the live read at the first use and
+        // preserve independent reads for contexts that can mutate the graph.
+        let turn_cost_cache = std::cell::Cell::new(None);
+        let turn_cost = context.stable_owner().then_some(&turn_cost_cache);
         let mut total = 0.0;
         // evaluateNodeEdgeLength checks the current adjacent TopLeft before
         // dereferencing any retained replacement geometry (edge_length.go361).
@@ -7681,12 +7718,11 @@ impl ArenaGraph {
                 // prepareNodeEdgeLength retains both current and restored
                 // pointers. Read the owner after context callbacks even when
                 // no original-endpoint replacement was needed.
+                let (position, size) =
+                    frame.position_and_size(source).map_err(owner_score_error)?;
                 Ok(Some((
-                    frame
-                        .position(source)
-                        .map_err(owner_score_error)?
-                        .expect("TALA edge scoring requires original endpoint geometry"),
-                    frame.node(source).map_err(owner_score_error)?.rect.size,
+                    position.expect("TALA edge scoring requires original endpoint geometry"),
+                    size,
                 )))
             };
             let live_node_box = live_owner_box(false)?;
@@ -7927,6 +7963,7 @@ impl ArenaGraph {
                     adjacent_box,
                     node,
                     receiver_frame,
+                    turn_cost,
                 )?
             };
             if trace_sized_detail {
@@ -8053,8 +8090,11 @@ impl ArenaGraph {
                     && (node_position.x + node_size.width) * 0.5
                         != (adjacent_position.x + adjacent_size.width) * 0.5
                 {
-                    alignment_penalty =
-                        self.scoring_turn_cost_with_owner_frame_checked(node, receiver_frame)?;
+                    alignment_penalty = self.scoring_turn_cost_with_owner_frame_checked(
+                        node,
+                        receiver_frame,
+                        turn_cost,
+                    )?;
                 }
                 if node_size.height.min(adjacent_size.height)
                     > node_size.height.max(adjacent_size.height) * 0.75
@@ -8066,8 +8106,11 @@ impl ArenaGraph {
                 {
                     // Recovered node.go:3364 overwrites rather than adds when
                     // both axes are misaligned.
-                    alignment_penalty =
-                        self.scoring_turn_cost_with_owner_frame_checked(node, receiver_frame)?;
+                    alignment_penalty = self.scoring_turn_cost_with_owner_frame_checked(
+                        node,
+                        receiver_frame,
+                        turn_cost,
+                    )?;
                 }
                 distance += alignment_penalty;
             }
@@ -8134,11 +8177,12 @@ impl ArenaGraph {
                     cluster_endpoint,
                     tree_children_restored,
                     route_owner_pair,
-                    if cache_owner_obstructions {
+                    if cache_owner_topology {
                         owner_obstructions.get_mut(edge_index)
                     } else {
                         None
                     },
+                    turn_cost,
                     context,
                 )?
             };
@@ -8146,21 +8190,21 @@ impl ArenaGraph {
             // Go reads badClusterArrangementPenalty within this sized,
             // non-column score even when neither endpoint is a cluster.
             // Keep this actual first-reader boundary after route penalties.
-            if !scoring_edge.is_between_table_columns() {
-                self.scoring_turn_cost_with_owner_frame_checked(node, receiver_frame)?;
-            }
             let mut cluster_penalty = 0.0;
             if !scoring_edge.is_between_table_columns() {
+                let cost = self.scoring_turn_cost_with_owner_frame_checked(
+                    node,
+                    receiver_frame,
+                    turn_cost,
+                )?;
                 if let Some((frame, left, right)) = route_owner_pair {
-                    // Same first-reader boundary and current Graph cost as Source.
-                    let turn_cost = frame.receiver_turn_cost(node).map_err(owner_score_error)?;
                     for (replacement, other) in [(left, right), (right, left)] {
                         if let Some(parts) = self.sized_owner_cluster_arrangement_penalty_checked(
                             frame,
                             replacement,
                             other,
                             edge_direction,
-                            turn_cost,
+                            cost,
                         )? {
                             cluster_penalty += parts[0] + parts[1] + parts[2];
                             distance += parts[0];
@@ -8527,9 +8571,11 @@ impl ArenaGraph {
                     .is_some_and(|label| label.text.len() > 3);
             if has_large_arrowhead_label {
                 if !edge_direction.is_horizontal() {
-                    distance += self
-                        .scoring_turn_cost_with_owner_frame_checked(node, receiver_frame)?
-                        * 10.0;
+                    distance += self.scoring_turn_cost_with_owner_frame_checked(
+                        node,
+                        receiver_frame,
+                        turn_cost,
+                    )? * 10.0;
                 }
             } else if label_edge.label.is_some() && (!direction_penalty || !desired.is_vertical()) {
                 let count = edge_label_counts
@@ -8540,7 +8586,11 @@ impl ArenaGraph {
                     .unwrap_or(0);
                 if count > 2 && !edge_direction.is_horizontal() {
                     distance += count as f64
-                        * self.scoring_turn_cost_with_owner_frame_checked(node, receiver_frame)?;
+                        * self.scoring_turn_cost_with_owner_frame_checked(
+                            node,
+                            receiver_frame,
+                            turn_cost,
+                        )?;
                 }
             }
             if trace_sized_detail {
@@ -8861,7 +8911,7 @@ impl ArenaGraph {
         } else {
             self.flow_continuity_cost(
                 node,
-                &active_edges,
+                active_edges,
                 restored_endpoints.as_deref(),
                 route_owner_frame.filter(|_| owner_carrier_positions),
                 route_restored_endpoints
@@ -8951,13 +9001,20 @@ impl ArenaGraph {
         }
         const INCOMING: u8 = 1;
         const OUTGOING: u8 = 2;
+        #[derive(Clone, Copy)]
         struct Ray {
             node: NodeId,
             x: f64,
             y: f64,
             directions: u8,
         }
-        let mut rays = Vec::<Ray>::with_capacity(8);
+        let mut rays = [Ray {
+            node: canonical,
+            x: 0.0,
+            y: 0.0,
+            directions: 0,
+        }; 8];
+        let mut ray_count = 0;
         let position = node.position.expect("flow receiver is positioned");
         let center = Point {
             x: position.x + node.rect.size.width / 2.0,
@@ -9003,7 +9060,10 @@ impl ArenaGraph {
                 edge.to == canonical
             };
             let direction = if incoming { INCOMING } else { OUTGOING };
-            if let Some(ray) = rays.iter_mut().find(|ray| ray.node == adjacent) {
+            if let Some(ray) = rays[..ray_count]
+                .iter_mut()
+                .find(|ray| ray.node == adjacent)
+            {
                 ray.directions |= direction;
                 continue;
             }
@@ -9013,13 +9073,15 @@ impl ArenaGraph {
             if length == 0.0 {
                 continue;
             }
-            rays.push(Ray {
+            rays[ray_count] = Ray {
                 node: adjacent,
                 x: x / length,
                 y: y / length,
                 directions: direction,
-            });
+            };
+            ray_count += 1;
         }
+        let rays = &rays[..ray_count];
         let mut spine = f64::INFINITY;
         let mut branch_sum = 0.0;
         let mut branches = 0usize;
@@ -9179,7 +9241,13 @@ impl ArenaGraph {
             self.active_node_container(node)
                 .map(|container| self.nodes[container.0 as usize].tala_id)
         });
-        let mut rays: Vec<Ray> = Vec::with_capacity(active_edges.len());
+        let mut rays = [Ray {
+            identity: 0,
+            x: 0.0,
+            y: 0.0,
+            directions: 0,
+        }; 8];
+        let mut ray_count = 0;
 
         for (edge_index, edge_id) in active_edges.iter().copied().enumerate() {
             let edge = &self.edge_records[edge_id.0 as usize];
@@ -9335,18 +9403,23 @@ impl ArenaGraph {
                 .adjacent
                 .map(|projected| projected.tala_id)
                 .unwrap_or(self.nodes[adjacent.0 as usize].tala_id);
-            if let Some(existing) = rays.iter_mut().find(|ray| ray.identity == identity) {
+            if let Some(existing) = rays[..ray_count]
+                .iter_mut()
+                .find(|ray| ray.identity == identity)
+            {
                 existing.directions |= directions;
             } else {
-                rays.push(Ray {
+                rays[ray_count] = Ray {
                     identity,
                     x: dx / length,
                     y: dy / length,
                     directions,
-                });
+                };
+                ray_count += 1;
             }
         }
 
+        let rays = &rays[..ray_count];
         let mut spine = f64::INFINITY;
         let mut branch_sum: f64 = 0.0;
         let mut branches = 0usize;
@@ -12892,6 +12965,7 @@ mod borrowed_owner_route_tests {
             false,
             Some((&frame, mapping[0], mapping[1])),
             None,
+            None,
             ScoreContext::new(context),
         )
     }
@@ -13223,6 +13297,7 @@ mod borrowed_owner_route_tests {
                 (Point { x: 100.0, y: 100.0 }, size),
                 NodeId(0),
                 Some(&frame),
+                None,
             )
             .unwrap();
         assert_eq!(diagonal, 213.0);

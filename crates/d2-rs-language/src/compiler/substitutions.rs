@@ -13,24 +13,36 @@ use std::{
     rc::Rc,
 };
 
-enum VariableScopes<'a> {
-    Walk(&'a [NodeId]),
-    Declaration(Rc<[NodeId]>, usize),
+#[derive(Clone)]
+struct VariableScopes {
+    maps: Rc<[NodeId]>,
+    start: usize,
 }
 
-impl<'a> VariableScopes<'a> {
-    fn maps(&self) -> &[NodeId] {
-        match self {
-            Self::Walk(maps) => maps,
-            Self::Declaration(maps, start) => &maps[*start..],
+impl VariableScopes {
+    fn new(maps: Vec<NodeId>) -> Self {
+        Self {
+            maps: maps.into(),
+            start: 0,
         }
     }
 
+    fn maps(&self) -> &[NodeId] {
+        &self.maps[self.start..]
+    }
+
     fn suffix(&self, index: usize) -> Self {
-        match self {
-            Self::Walk(maps) => Self::Walk(&maps[index..]),
-            Self::Declaration(maps, start) => Self::Declaration(maps.clone(), start + index),
+        Self {
+            maps: self.maps.clone(),
+            start: self.start + index,
         }
+    }
+
+    fn prepend(&mut self, map: NodeId) {
+        let mut maps = Vec::with_capacity(self.maps().len() + 1);
+        maps.push(map);
+        maps.extend_from_slice(self.maps());
+        *self = Self::new(maps);
     }
 }
 
@@ -40,21 +52,32 @@ enum ScalarResolution {
     Failed,
 }
 
-struct SubstitutionFrame<'a> {
+#[derive(Default)]
+struct SubstitutionState {
+    visited: HashSet<NodeId>,
+    scalars: HashMap<NodeId, ScalarResolution>,
+    maps_without_spreads: HashMap<NodeId, u64>,
+}
+
+struct SubstitutionFrame {
     node: NodeId,
     primary: NodeId,
     value: ast::ScalarBox,
-    vars: VariableScopes<'a>,
+    vars: VariableScopes,
     slots: Option<ast::SharedSlice<ast::InterpolationBox>>,
     next: usize,
     errors_before: usize,
     subbed: bool,
-    removed: bool,
 }
 
 enum VariableRead {
     Pending {
         field: NodeId,
+        scope: usize,
+        source: ast::Child,
+    },
+    Composite {
+        map: NodeId,
         scope: usize,
         source: ast::Child,
     },
@@ -205,108 +228,123 @@ impl Compiler {
         )
     }
     pub(super) fn compile_substitutions(&mut self, map: NodeId, vars: Vec<NodeId>) {
-        self.compile_substitutions_walk(map, vars, &mut HashSet::new(), None);
-    }
-    fn compile_substitutions_walk(
-        &mut self,
-        map: NodeId,
-        vars: Vec<NodeId>,
-        seen: &mut HashSet<NodeId>,
-        source: Option<ast::Child>,
-    ) {
         enum Frame {
-            Enter(NodeId, Vec<NodeId>, Option<ast::Child>),
-            Fields(NodeId, Vec<NodeId>, isize),
+            Enter(NodeId, VariableScopes, Option<ast::Child>),
+            Fields(NodeId, VariableScopes, usize),
+            FieldComposite(NodeId, VariableScopes, usize, NodeId, Option<ast::Child>),
             Config(NodeId),
-            Edges(std::vec::IntoIter<NodeId>, Vec<NodeId>),
+            Edges(std::vec::IntoIter<NodeId>, VariableScopes),
+            EdgeMap(
+                std::vec::IntoIter<NodeId>,
+                VariableScopes,
+                NodeId,
+                Option<ast::Child>,
+            ),
+            ArrayValues(
+                super::arrays::ArrayView,
+                VariableScopes,
+                usize,
+                Option<ast::Child>,
+            ),
+            Resolve(SubstitutionFrame),
         }
-        let mut resolutions = HashMap::new();
-        let mut frames = vec![Frame::Enter(map, vars, source)];
+        let mut state = SubstitutionState::default();
+        // Both scalar reads and map walks can suspend for forward declarations.
+        // Keep their continuations on the same stack so neither needs recursion.
+        let mut frames = vec![Frame::Enter(map, VariableScopes::new(vars), None)];
         while let Some(frame) = frames.pop() {
             match frame {
                 Frame::Enter(map, mut vars, source) => {
-                    if !self.visit_substitution_node(map, source.as_ref(), seen) {
+                    if !self.visit_substitution_node(map, source.as_ref(), &mut state.visited) {
                         continue;
                     }
-                    for field in self.substitution_fields(map) {
+                    let Node::Map(m) = self.arena.node(map) else {
+                        unreachable!()
+                    };
+                    for &field in m.fields.iter().flatten() {
                         let Node::Field(f) = self.arena.node(field) else {
                             unreachable!()
                         };
                         if is_vars_keyword(&f.name)
                             && let Some(map) = self.arena.map(field)
                         {
-                            vars.insert(0, map);
+                            vars.prepend(map);
                         }
                     }
                     frames.push(Frame::Fields(map, vars, 0));
                 }
-                Frame::Fields(map, vars, mut i) => {
-                    // Resolve against the current slice: substitutions can remove
-                    // a field and require revisiting its replacement at this index.
-                    let fields = self.substitution_fields(map);
-                    if i as usize >= fields.len() {
-                        let Node::Map(m) = self.arena.node(map) else {
-                            unreachable!()
-                        };
+                Frame::Fields(map, vars, i) => {
+                    let Node::Map(m) = self.arena.node(map) else {
+                        unreachable!()
+                    };
+                    // A completed spread can replace the field at the current index.
+                    let Some(&field) = m.fields.as_ref().and_then(|fields| fields.get(i)) else {
                         frames.push(Frame::Edges(
                             m.edges.clone().unwrap_or_default().into_iter(),
                             vars,
                         ));
                         continue;
-                    }
-                    let field = fields[i as usize];
+                    };
                     let source = self.arena.last_ref(field).and_then(|r| r.ast());
-                    if !self.visit_substitution_node(field, source.as_ref(), seen) {
+                    if !self.visit_substitution_node(field, source.as_ref(), &mut state.visited) {
                         continue;
                     }
-                    if let Some(primary) = self.arena.primary(field)
-                        && !self.visit_substitution_node(primary, source.as_ref(), seen)
+                    let primary = self.arena.primary(field);
+                    if let Some(primary) = primary
+                        && !self.visit_substitution_node(
+                            primary,
+                            source.as_ref(),
+                            &mut state.visited,
+                        )
                     {
                         continue;
                     }
-                    if self.arena.primary(field).is_some()
-                        && self.resolve_substitutions(&vars, field, &mut resolutions)
-                    {
-                        i -= 1;
+                    let resolve = primary.and_then(|_| {
+                        self.start_substitution(field, vars.clone(), &mut state.scalars)
+                    });
+                    frames.push(Frame::FieldComposite(map, vars, i, field, source));
+                    if let Some(resolve) = resolve {
+                        frames.push(Frame::Resolve(resolve));
                     }
+                }
+                Frame::FieldComposite(map, vars, i, field, source) => {
                     let Node::Field(f) = self.arena.node(field) else {
                         unreachable!()
                     };
                     let composite = f.composite;
                     let is_vars = is_vars_keyword(&f.name);
-                    if let Some(composite) = composite
-                        && let Node::Array(_) = self.arena.node(composite)
-                    {
-                        if !self.visit_substitution_node(composite, source.as_ref(), seen) {
-                            continue;
-                        }
-                        let values = self.array_view(composite);
-                        let mut admitted = true;
-                        for value_index in 0..values.len() {
-                            let val = values.get(value_index);
-                            if !self.visit_substitution_node(val, source.as_ref(), seen) {
-                                admitted = false;
-                                break;
+                    // Revisit this position when a spread has replaced the placeholder.
+                    let next = i + usize::from(
+                        f.name.unbox().is_some() || self.field_position(map, field).is_some(),
+                    );
+                    frames.push(Frame::Fields(map, vars.clone(), next));
+                    if let Some(composite) = composite {
+                        // Whole-value aliases share the declaration's composite,
+                        // even when the traversal reaches the alias first.
+                        let vars = if self.arena.parent(composite) == Some(field) {
+                            vars
+                        } else {
+                            self.composite_scopes(composite, vars)
+                        };
+                        if matches!(self.arena.node(composite), Node::Array(_)) {
+                            if self.visit_substitution_node(
+                                composite,
+                                source.as_ref(),
+                                &mut state.visited,
+                            ) {
+                                frames.push(Frame::ArrayValues(
+                                    self.array_view(composite),
+                                    vars,
+                                    0,
+                                    source,
+                                ));
                             }
-                            if matches!(self.arena.node(val), Node::Scalar(_))
-                                && self.resolve_substitutions(&vars, val, &mut resolutions)
-                            {
-                                i -= 1;
+                        } else if let Some(child) = self.arena.map(field) {
+                            if is_vars {
+                                frames.push(Frame::Config(child));
                             }
+                            frames.push(Frame::Enter(child, vars, source));
                         }
-                        if !admitted {
-                            continue;
-                        }
-                        frames.push(Frame::Fields(map, vars, i + 1));
-                    } else if let Some(child) = self.arena.map(field) {
-                        let child_vars = vars.clone();
-                        frames.push(Frame::Fields(map, vars, i + 1));
-                        if is_vars {
-                            frames.push(Frame::Config(child));
-                        }
-                        frames.push(Frame::Enter(child, child_vars, source));
-                    } else {
-                        frames.push(Frame::Fields(map, vars, i + 1));
                     }
                 }
                 Frame::Config(map) => {
@@ -320,26 +358,93 @@ impl Compiler {
                         continue;
                     };
                     let source = self.arena.last_ref(edge).and_then(|r| r.ast());
-                    if !self.visit_substitution_node(edge, source.as_ref(), seen) {
+                    if !self.visit_substitution_node(edge, source.as_ref(), &mut state.visited) {
                         continue;
                     }
-                    if let Some(primary) = self.arena.primary(edge) {
-                        if !self.visit_substitution_node(primary, source.as_ref(), seen) {
+                    let primary = self.arena.primary(edge);
+                    if let Some(primary) = primary
+                        && !self.visit_substitution_node(
+                            primary,
+                            source.as_ref(),
+                            &mut state.visited,
+                        )
+                    {
+                        continue;
+                    }
+                    let resolve = primary.and_then(|_| {
+                        self.start_substitution(edge, vars.clone(), &mut state.scalars)
+                    });
+                    frames.push(Frame::EdgeMap(edges, vars, edge, source));
+                    if let Some(resolve) = resolve {
+                        frames.push(Frame::Resolve(resolve));
+                    }
+                }
+                Frame::EdgeMap(edges, vars, edge, source) => {
+                    frames.push(Frame::Edges(edges, vars.clone()));
+                    if let Some(child) = self.arena.map(edge) {
+                        frames.push(Frame::Enter(child, vars, source));
+                    }
+                }
+                Frame::ArrayValues(values, vars, i, source) => {
+                    if i >= values.len() {
+                        continue;
+                    }
+                    let value = values.get(i);
+                    if !self.visit_substitution_node(value, source.as_ref(), &mut state.visited) {
+                        continue;
+                    }
+                    let resolve = if matches!(self.arena.node(value), Node::Scalar(_)) {
+                        self.start_substitution(value, vars.clone(), &mut state.scalars)
+                    } else {
+                        None
+                    };
+                    frames.push(Frame::ArrayValues(values, vars, i + 1, source));
+                    if let Some(resolve) = resolve {
+                        frames.push(Frame::Resolve(resolve));
+                    }
+                }
+                Frame::Resolve(mut frame) => {
+                    let result = self.continue_substitution(&mut frame, &mut state);
+                    let resolution = match result {
+                        Ok(()) if frame.errors_before == self.errors.len() => {
+                            ScalarResolution::Resolved
+                        }
+                        Err(VariableRead::Pending {
+                            field,
+                            scope,
+                            source,
+                        }) if self.reserve_variable(Some(&source), 1) => {
+                            let vars = self.declaration_scopes(field, frame.vars.suffix(scope));
+                            let dependency = self
+                                .start_substitution(field, vars, &mut state.scalars)
+                                .unwrap();
+                            frames.push(Frame::Resolve(frame));
+                            frames.push(Frame::Resolve(dependency));
                             continue;
                         }
-                        self.resolve_substitutions(&vars, edge, &mut resolutions);
-                    }
-                    if let Some(child) = self.arena.map(edge) {
-                        let child_vars = vars.clone();
-                        frames.push(Frame::Edges(edges, vars));
-                        frames.push(Frame::Enter(child, child_vars, source));
-                    } else {
-                        frames.push(Frame::Edges(edges, vars));
-                    }
+                        Err(VariableRead::Composite { map, scope, source }) => {
+                            let vars = self.composite_scopes(map, frame.vars.suffix(scope));
+                            frames.push(Frame::Resolve(frame));
+                            frames.push(Frame::Enter(map, vars, Some(source)));
+                            continue;
+                        }
+                        _ => ScalarResolution::Failed,
+                    };
+                    state.scalars.insert(frame.primary, resolution);
                 }
             }
         }
     }
+
+    fn composite_scopes(&mut self, composite: NodeId, vars: VariableScopes) -> VariableScopes {
+        match self.arena.parent(composite) {
+            Some(owner) if matches!(self.arena.node(owner), Node::Field(_)) => {
+                self.declaration_scopes(owner, vars)
+            }
+            _ => vars,
+        }
+    }
+
     fn substitution_fields(&self, map: NodeId) -> Vec<NodeId> {
         let Node::Map(m) = self.arena.node(map) else {
             unreachable!()
@@ -356,7 +461,7 @@ impl Compiler {
         node: NodeId,
         sub: &Shared<ast::Substitution>,
         scope: usize,
-        resolutions: Option<&HashMap<NodeId, ScalarResolution>>,
+        mut resolving: Option<&mut SubstitutionState>,
     ) -> Result<Option<NodeId>, VariableRead> {
         let substitution = sub.read();
         let Some(path) = &substitution.path else {
@@ -375,11 +480,11 @@ impl Compiler {
             if last && scope == 0 && field == node {
                 return Ok(None);
             }
-            if let Some(resolutions) = resolutions
+            if let Some(state) = resolving.as_deref()
                 && field != node
                 && let Some(primary) = self.arena.primary(field)
             {
-                match resolutions.get(&primary) {
+                match state.scalars.get(&primary) {
                     Some(ScalarResolution::Resolving) => {
                         // An open map's existing children remain visible while
                         // its primary is being resolved.
@@ -419,6 +524,16 @@ impl Compiler {
             let Some(map) = self.arena.map(field) else {
                 return Ok(None);
             };
+            if let Some(state) = resolving.as_deref_mut()
+                && !state.visited.contains(&map)
+                && self.has_unresolved_map_spread(map, &mut state.maps_without_spreads)
+            {
+                return Err(VariableRead::Composite {
+                    map,
+                    scope,
+                    source: ast::Child::Substitution(sub.clone()),
+                });
+            }
             vars = map;
         }
         Ok(None)
@@ -426,11 +541,7 @@ impl Compiler {
 
     // A forward reference reads the declaration using its own lexical bindings.
     // The common case reuses a suffix of the existing scope stack.
-    fn declaration_scopes<'a>(
-        &mut self,
-        field: NodeId,
-        vars: VariableScopes<'a>,
-    ) -> VariableScopes<'a> {
+    fn declaration_scopes(&mut self, field: NodeId, vars: VariableScopes) -> VariableScopes {
         let mut local = Vec::new();
         let mut parent = self.arena.parent_map(field);
         while let Some(map) = parent {
@@ -452,15 +563,15 @@ impl Compiler {
             }
             parent = self.arena.parent_map(map);
         }
-        VariableScopes::Declaration(local.into(), 0)
+        VariableScopes::new(local)
     }
 
-    fn start_substitution<'a>(
+    fn start_substitution(
         &self,
         node: NodeId,
-        vars: VariableScopes<'a>,
+        vars: VariableScopes,
         resolutions: &mut HashMap<NodeId, ScalarResolution>,
-    ) -> Option<SubstitutionFrame<'a>> {
+    ) -> Option<SubstitutionFrame> {
         // Go's array walk can pass a typed nil *Scalar to resolveSubstitutions.
         // Keep the fault at that boundary, before projecting the partial IR.
         let primary = self.arena.primary(node).unwrap();
@@ -490,62 +601,7 @@ impl Compiler {
             next: 0,
             errors_before: self.errors.len(),
             subbed: false,
-            removed: false,
         })
-    }
-
-    fn resolve_substitutions(
-        &mut self,
-        vars: &[NodeId],
-        node: NodeId,
-        resolutions: &mut HashMap<NodeId, ScalarResolution>,
-    ) -> bool {
-        if self.stopped() {
-            return false;
-        }
-        let Some(mut frame) =
-            self.start_substitution(node, VariableScopes::Walk(vars), resolutions)
-        else {
-            return false;
-        };
-        // D2 permits arbitrarily long forward chains up to the expansion
-        // budget. Keep suspended interpolations off the call stack.
-        let mut suspended = Vec::new();
-        loop {
-            let failed = match self.continue_substitution(&mut frame, resolutions) {
-                Ok(()) => frame.errors_before != self.errors.len(),
-                Err(VariableRead::Failed) => true,
-                Err(VariableRead::Pending {
-                    field,
-                    scope,
-                    source,
-                }) => {
-                    if self.reserve_variable(Some(&source), 1) {
-                        let vars = self.declaration_scopes(field, frame.vars.suffix(scope));
-                        let dependency = self.start_substitution(field, vars, resolutions).unwrap();
-                        suspended.push(frame);
-                        frame = dependency;
-                        continue;
-                    }
-                    true
-                }
-            };
-            if failed {
-                // The failing interpolation already supplied its diagnostic.
-                resolutions.insert(frame.primary, ScalarResolution::Failed);
-                let mut removed = frame.removed;
-                while let Some(parent) = suspended.pop() {
-                    resolutions.insert(parent.primary, ScalarResolution::Failed);
-                    removed = parent.removed;
-                }
-                return removed;
-            }
-            resolutions.insert(frame.primary, ScalarResolution::Resolved);
-            let Some(parent) = suspended.pop() else {
-                return frame.removed;
-            };
-            frame = parent;
-        }
     }
 
     fn resolve_block_substitutions(
@@ -596,8 +652,8 @@ impl Compiler {
 
     fn continue_substitution(
         &mut self,
-        frame: &mut SubstitutionFrame<'_>,
-        resolutions: &HashMap<NodeId, ScalarResolution>,
+        frame: &mut SubstitutionFrame,
+        state: &mut SubstitutionState,
     ) -> Result<(), VariableRead> {
         let node = frame.node;
         let vars = frame.vars.maps();
@@ -622,19 +678,18 @@ impl Compiler {
             let mut resolved = None;
             for (scope, &map) in vars.iter().enumerate() {
                 if let Some(field) =
-                    self.lookup_substitution(map, node, &sub, scope, Some(resolutions))?
+                    self.lookup_substitution(map, node, &sub, scope, Some(state))?
                 {
                     if quoted
                         || !self.arena.primary(field).is_some_and(|primary| {
                             matches!(self.arena.node(primary), Node::Scalar(s) if s.value.null.is_some())
                         })
                     {
-                        resolved = Some(field);
+                        resolved = Some((field, scope));
                     }
                     break;
                 }
             }
-            frame.next += 1;
             let name = ast::ByteString::from(
                 sub.read()
                     .path
@@ -646,7 +701,7 @@ impl Compiler {
             )
             .to_text()
             .into_owned();
-            let Some(field) = resolved else {
+            let Some((field, scope)) = resolved else {
                 self.substitution_error(node, format!("could not resolve variable \"{name}\""));
                 return Err(VariableRead::Failed);
             };
@@ -672,6 +727,22 @@ impl Compiler {
                 }
                 return Err(VariableRead::Failed);
             }
+            if !quoted
+                && sub.read().spread
+                && matches!(self.arena.node(node), Node::Field(_))
+                && let Some(map) = self.arena.map(field)
+                && !state.visited.contains(&map)
+                && !self.has_unresolved_map_spread(map, &mut state.maps_without_spreads)
+            {
+                // Copy only after a forward map has bound its child
+                // expressions in the declaration's lexical environment.
+                return Err(VariableRead::Composite {
+                    map,
+                    scope,
+                    source: ast::Child::Substitution(sub),
+                });
+            }
+            frame.next += 1;
             if quoted {
                 let Some(resolved_primary) = resolved_primary else {
                     let message = if composite.is_some() {
@@ -718,9 +789,10 @@ impl Compiler {
                     Node::Field(_) => {
                         let map = self.arena.parent_map(node).unwrap();
                         if let Some(resolved_map) = self.arena.map(field) {
-                            if let Node::Map(m) = self.arena.node(resolved_map)
-                                && m.fields.iter().flatten().any(|f| matches!(self.arena.node(*f), Node::Field(f) if f.name.unbox().is_none()))
-                            {
+                            if self.has_unresolved_map_spread(
+                                resolved_map,
+                                &mut state.maps_without_spreads,
+                            ) {
                                 self.errors.push(error(&ast::Child::Substitution(sub.clone()), format!("cannot spread composite variable \"{name}\" before its spread substitutions are resolved")));
                                 return Err(VariableRead::Failed);
                             }
@@ -733,14 +805,12 @@ impl Compiler {
                             self.arena
                                 .expand_substitution(map, resolved_map, node, true);
                         }
-                        if let Some(index) = self
-                            .substitution_fields(map)
-                            .iter()
-                            .position(|f| *f == node)
-                        {
+                        let removed = if let Some(index) = self.field_position(map, node) {
                             self.arena.remove_field(map, index);
-                            frame.removed = true;
-                        }
+                            true
+                        } else {
+                            false
+                        };
                         let Node::Map(m) = self.arena.node(map) else {
                             unreachable!()
                         };
@@ -750,7 +820,7 @@ impl Compiler {
                             .flat_map(ast::SharedSlice::iter)
                             .filter_map(|g| *g.read())
                             .collect();
-                        if frame.removed && !globs.is_empty() && !self.lazy_glob_being_applied {
+                        if removed && !globs.is_empty() && !self.lazy_glob_being_applied {
                             let original = self.glob_context_stack.clone();
                             self.glob_context_stack.push(globs.clone());
                             for g in globs {
@@ -816,7 +886,7 @@ impl Compiler {
                     _ => {}
                 }
             }
-            if let Some(composite) = composite {
+            if let Some(composite) = composite.filter(|_| !sub.read().spread) {
                 match self.arena.node_mut(node) {
                     Node::Field(_) => self.arena.set_composite(node, Some(composite)),
                     Node::Edge(_) => {
@@ -862,6 +932,35 @@ impl Compiler {
         }
         Ok(())
     }
+    fn field_position(&self, map: NodeId, field: NodeId) -> Option<usize> {
+        let Node::Map(map) = self.arena.node(map) else {
+            unreachable!()
+        };
+        map.fields.iter().flatten().position(|&id| id == field)
+    }
+
+    fn has_unresolved_map_spread(
+        &self,
+        map: NodeId,
+        maps_without_spreads: &mut HashMap<NodeId, u64>,
+    ) -> bool {
+        let Node::Map(m) = self.arena.node(map) else {
+            unreachable!()
+        };
+        // Repeated qualified lookups into the same forward declaration should
+        // only scan it again if the compiler has added or removed fields.
+        if maps_without_spreads.get(&map) == Some(&m.structure_version) {
+            return false;
+        }
+        if m.fields.iter().flatten().any(|&field| {
+            matches!(self.arena.node(field), Node::Field(field) if field.name.unbox().is_none())
+        }) {
+            return true;
+        }
+        maps_without_spreads.insert(map, m.structure_version);
+        false
+    }
+
     // Follow unresolved spread dependencies before map-copy/array-alias
     // mutation; direct child containment alone misses indirect cycles.
     fn spread_references_node(&mut self, root: NodeId, target: NodeId, vars: &[NodeId]) -> bool {

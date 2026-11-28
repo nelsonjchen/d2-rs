@@ -266,6 +266,41 @@ fn mcp_keeps_frames_after_carriage_returns_on_the_same_input_line() {
 }
 
 #[test]
+fn mcp_checks_trailing_data_only_inside_the_sdk_decoder_buffer() {
+    // Go 1.27's decoder grows its buffer to fit a long frame. After a short
+    // physical line, the retained newline takes up the first byte.
+    for (preamble, frame_len) in [(false, 512), (true, 511)] {
+        let mut child = d2()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut receive = || {
+            let mut line = String::new();
+            assert!(output.read_line(&mut line).unwrap() > 0);
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+
+        if preamble {
+            writeln!(input, "{}", request(1, "ping", json!({}))).unwrap();
+            assert_eq!(receive(), json!({"jsonrpc":"2.0","id":1,"result":{}}));
+        }
+        let mut frame = request(2, "ping", json!({"padding":""}));
+        frame["params"]["padding"] = json!("x".repeat(frame_len - frame.to_string().len()));
+        let next = request(3, "ping", json!({}));
+        writeln!(input, "{frame} {next}").unwrap();
+        for id in [2, 3] {
+            assert_eq!(receive(), json!({"jsonrpc":"2.0","id":id,"result":{}}));
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[test]
 fn mcp_reports_transport_failures_on_stderr() {
     // go-sdk mcp/transport.go rejects malformed frames before dispatch and
     // d2cli/mcp.go sends the session error to the text logger on stderr.

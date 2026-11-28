@@ -143,6 +143,7 @@ fn run(request: Request) -> Value {
         false,
         true,
         &obstacles,
+        None,
         &snapshot_context,
         &mut guard,
     );

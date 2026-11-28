@@ -224,7 +224,7 @@ mod tests {
         ));
         let mut scorer = SizedEdgeLengthScorer::new(NodeId(0), true);
         scorer.use_owner_carrier_positions();
-        scorer.use_stable_owner_obstructions();
+        scorer.use_stable_owner_topology();
         let mut scores = Vec::new();
         // Reuse the same lazy scorer across owner moves, including a return
         // to the starting point. No publication is needed to refresh it.

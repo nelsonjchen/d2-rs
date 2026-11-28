@@ -4012,10 +4012,10 @@ fn cross_container_nears_remain_scoring_links_without_joining_sibling_components
 }
 
 #[test]
-fn sized_near_median_reads_uninitialized_foreign_graph_and_restores_on_error() {
-    // Pinned Go D2: target; box: {a.near: target}. The nested child finishes
-    // first. At root placement target is its own component; box.a still
-    // points to the original Graph whose CellSize has not been initialized.
+fn cross_container_nears_are_restored_before_component_packing() {
+    // Pinned v0.10.0 `target; box: {a.near: target}` at seed 1 succeeds.
+    // DetachPlacementNears hides the foreign cell lattice during optimization,
+    // and componentNearCandidates aligns the target under box.a at packing.
     let mut input = Graph::default();
     let target = input.add_node(node("target", 89.0, 66.0));
     let container = input.add_node(node("box", 87.0, 81.0));
@@ -4023,15 +4023,28 @@ fn sized_near_median_reads_uninitialized_foreign_graph_and_restores_on_error() {
     child.parent = Some(container);
     child.near = Some(target);
     child.d2_near_key = Some(vec!["target".into()]);
-    input.add_node(child);
+    let child = input.add_node(child);
     let mut pipeline = Pipeline::new(&input, 1, false, false);
-    let prior_cell = pipeline.graph.cell_size;
-    let error = pipeline.place_nodes_recursively().unwrap_err();
+    assert!(pipeline.place_nodes_recursively().unwrap());
+    let box_position = pipeline.graph.position(container).unwrap();
+    let target_position = pipeline.graph.position(target).unwrap();
     assert_eq!(
-        error.to_string(),
-        "TALA LocalOptimize requires a finite positive cell size"
+        (
+            target_position.x - box_position.x,
+            target_position.y - box_position.y
+        ),
+        (42.0, 206.0),
     );
-    assert_eq!(pipeline.graph.cell_size, prior_cell);
+    assert!(
+        pipeline.graph.nodes[target.0 as usize]
+            .nears
+            .contains(&child)
+    );
+    assert!(
+        pipeline.graph.nodes[child.0 as usize]
+            .nears
+            .contains(&target)
+    );
     for index in 0..pipeline.graph.nodes.len() {
         assert_eq!(
             pipeline.graph.topology_node_owner(NodeId(index as u32)),
@@ -4041,9 +4054,8 @@ fn sized_near_median_reads_uninitialized_foreign_graph_and_restores_on_error() {
 }
 
 #[test]
-fn sized_near_median_accepts_foreign_graph_initialized_by_an_earlier_component() {
-    // Reversing Source object insertion order enters box's component first,
-    // so box.a has a positive live owner lattice when target is optimized.
+fn cross_container_near_packing_accepts_the_other_declaration_order() {
+    // The same cross-container hint also resolves when box is declared first.
     let mut input = Graph::default();
     let container = input.add_node(node("box", 87.0, 81.0));
     let mut child = node("box.a", 53.0, 66.0);
@@ -4066,10 +4078,9 @@ fn sized_near_median_accepts_foreign_graph_initialized_by_an_earlier_component()
 }
 
 #[test]
-fn periodic_compaction_retains_foreign_near_scoring_with_a_local_near_chain() {
-    // Actual pinned Go seed1 witness: box:{a;b}; x.near:box.a;
-    // y.near:x; y->z. Source after-orient retains these complete boxes.
-    // Detached periodic compaction instead shifts x/y after iteration81.
+fn cross_container_near_packs_the_whole_local_near_chain() {
+    // Pinned v0.10.0 at the NodePlacement stage for box:{a;b}; x.near:box.a;
+    // y.near:x; y->z (placement/node_placement.go after CombineSubgraphs).
     let mut input = Graph::default();
     let container = input.add_node(node("box", 87.0, 81.0));
     let mut a = node("box.a", 53.0, 66.0);
@@ -4119,9 +4130,9 @@ fn periodic_compaction_retains_foreign_near_scoring_with_a_local_near_chain() {
             Some(Point { x: 0.0, y: 0.0 }),
             Some(Point { x: 60.0, y: 60.0 }),
             Some(Point { x: 133.0, y: 60.0 }),
-            Some(Point { x: 266.0, y: 0.0 }),
-            Some(Point { x: 266.0, y: 198.0 }),
-            Some(Point { x: 266.0, y: 330.0 }),
+            Some(Point { x: 60.0, y: 206.0 }),
+            Some(Point { x: 60.0, y: 338.0 }),
+            Some(Point { x: 60.0, y: 470.0 }),
         ]
     );
 }

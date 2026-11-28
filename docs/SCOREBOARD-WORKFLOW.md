@@ -196,13 +196,14 @@ case with the seedable-map oracle (`scripts/build-mapseed-oracle.py`) through
 | `mapseed-oracle-missing` | the case needed the seeded oracle, which is absent or not paired with `--go` (the message names the build command) | no |
 
 Each harness keeps its own error-match rules. Seeds default to 1-16
-(`--mapseed-seeds`); every seed runs, so the record lists every matching one.
-A d2-rs output equal only to a stock Go repeat, never to a seeded one, does
-not resolve a disagreement. `perf-bench.py` and `corpus-perf-sweep.py`
-resample only non-PDF Go-vs-Go disagreements (seeded runs are untimed); a
-stable Go output that d2-rs differs from stays `mismatch`, and PDF keeps its
-observed-variant rule. Harnesses that run a clock oracle need a clock+mapseed
-build as `--go-mapseed` (`build-cli-clock-oracle.py --mapseed`). Summaries
+(`--mapseed-seeds`) and the record lists every matching seed. A seeded
+comparison passes when Rust matches a seeded output. `perf-bench.py` and
+`corpus-perf-sweep.py` resample non-PDF Go-vs-Go disagreements and PDFs
+where a Rust sample misses the captured Go variants. Seeded runs are untimed.
+A PDF comparison masks the CreationDate and ModDate digits and compares all
+remaining bytes against captured Go variants. Harnesses that run a clock
+oracle need a clock+mapseed build as `--go-mapseed`
+(`build-cli-clock-oracle.py --mapseed`). Summaries
 print per-classification counts, for example `dagre: 299/300 match, 1
 mapseed-match (seeds 3,9)`, and list every failing input. `--record-mapseed`
 adds inputs whose Go output varied to the registry; nothing else writes it,

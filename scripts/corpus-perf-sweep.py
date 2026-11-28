@@ -14,6 +14,7 @@ non-PDF Go disagreement is resolved only by the seedable-map oracle
 known-mapseed when every Rust repeat equals a seeded Go output, else
 go-nondeterministic-no-rust-match or mapseed-oracle-missing. Rust PDFs must
 equal an observed Go PDF with only the CreationDate/ModDate digits masked.
+If the timed samples miss Rust's PDF, the same untimed map-seed check runs.
 Writes a JSON report and prints a per-format summary, outcome counts
 and every row still slower or larger than Go.
 
@@ -65,11 +66,11 @@ def seeded_digest(oracle, engine, source, directory, fmt, extra, seed):
         shutil.rmtree(directory)
     directory.mkdir(parents=True)
     output = directory / f"out.{fmt}"
-    result = subprocess.run([str(Path(oracle).resolve()), f"--layout={engine}", *extra, str(source), str(output)],
-                            capture_output=True, timeout=610, check=False, env={**os.environ, mapseed.ENV: str(seed)})
     try:
+        result = subprocess.run([str(Path(oracle).resolve()), f"--layout={engine}", *extra, str(source), str(output)],
+                                capture_output=True, timeout=610, check=False, env={**os.environ, mapseed.ENV: str(seed)})
         return output_digest(output) if result.returncode == 0 else None
-    except ValueError:
+    except (subprocess.TimeoutExpired, ValueError):
         return None
 
 

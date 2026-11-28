@@ -6,10 +6,13 @@
 // d2_rs_math::render_exact, which refuses rather than approximates any
 // output it cannot reproduce byte-for-byte.
 
+use std::fmt::Write as _;
+
 use super::element::{ThemableElement, Theme};
 use super::geo::Point;
-use super::label::{self, Position};
+use super::label::Position;
 use super::shape::Shape;
+use super::svgtext::format_float;
 use crate::target::{TargetConnection, TargetShape};
 
 // d2svg.go strips these from the LaTeX SVG output before embedding it.
@@ -43,13 +46,11 @@ pub(crate) fn shape_label(
     } else {
         sh.get_inner_box()
     };
-    let label_tl = position.get_point_on_box(
-        &b,
-        label::PADDING,
-        s.label_width as f64,
-        s.label_height as f64,
-    );
+    let label_tl = s.label_top_left(position, &b);
     g.set_translate(label_tl.x, label_tl.y);
+    if s.motion_scale.0 != 0.0 {
+        write!(g.transform, " scale({})", format_float(s.motion_scale.0)).unwrap();
+    }
     g.color = s.get_font_color();
     g.content = render;
     w.push_str(&g.render());

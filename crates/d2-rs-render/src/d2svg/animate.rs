@@ -337,6 +337,86 @@ mod tests {
     }
 
     #[test]
+    fn sampled_grid_clips_shapes_connections_and_appendix_icons() {
+        let target = br#"{
+            "isFolderOnly": true,
+            "steps": [{
+                "tweenDurationMS": 40,
+                "tweenFrames": [{
+                    "shapes": [{
+                        "id": "a", "type": "rectangle", "width": 80, "height": 20,
+                        "strokeWidth": 2, "stroke": "black", "opacity": 0.5,
+                        "tooltip": "Cell details",
+                        "motionClip": {"x": 4, "y": -2, "width": 16, "height": 24}
+                    }],
+                    "connections": [{
+                        "id": "edge", "src": "a", "srcArrow": "none", "dstArrow": "none",
+                        "route": [{"x": 10, "y": 10}, {"x": 40, "y": 10}],
+                        "strokeWidth": 2, "stroke": "black", "opacity": 1,
+                        "motionClip": {"x": 4, "y": 0, "width": 16, "height": 20}
+                    }]
+                }]
+            }]
+        }"#;
+        let options = crate::RenderOptions::default();
+        let svg = super::super::render_cli_animated(target, &options, false, 100).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        let shape_viewport =
+            r#"<svg x="4" y="-2" width="16" height="24" viewBox="4 -2 16 24" overflow="hidden">"#;
+        assert!(svg.contains(&format!(
+            r#"{shape_viewport}<g class="YQ==" style='opacity:0.5'>"#
+        )));
+        assert!(svg.contains(&format!(r#"{shape_viewport}<g opacity="0.5">"#)));
+        assert!(svg.contains(
+            r#"<svg x="4" y="0" width="16" height="20" viewBox="4 0 16 20" overflow="hidden"><g class="ZWRnZQ==">"#
+        ));
+    }
+
+    #[test]
+    fn sampled_container_outline_traces_from_the_top_center() {
+        let target = br#"{
+            "isFolderOnly": true,
+            "steps": [{
+                "tweenDurationMS": 40,
+                "tweenFrames": [{
+                    "shapes": [{
+                        "id": "container", "type": "rectangle",
+                        "pos": {"x": 10, "y": 20}, "width": 100, "height": 60,
+                        "outlineProgress": 0.5, "strokeWidth": 2,
+                        "stroke": "black", "fill": "white", "opacity": 1
+                    }]
+                }]
+            }]
+        }"#;
+        let options = crate::RenderOptions::default();
+        let svg = super::super::render_cli_animated(target, &options, false, 100).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        assert!(svg.contains(r#"d="M 10 50 L 10 20 L 60 20 L 110 20 L 110 50""#));
+    }
+
+    #[test]
+    fn sampled_latex_uses_the_motion_anchor_and_scale() {
+        let target = br#"{
+            "isFolderOnly": true,
+            "steps": [{
+                "tweenDurationMS": 40,
+                "tweenFrames": [{
+                    "shapes": [{
+                        "id": "formula", "type": "text", "language": "latex",
+                        "width": 40, "height": 20, "label": "x^2",
+                        "labelWidth": 20, "labelHeight": 12, "opacity": 1,
+                        "motionScale": 0.5, "motionLabelTopLeft": {"x": 3, "y": 8}
+                    }]
+                }]
+            }]
+        }"#;
+        let options = crate::RenderOptions::default();
+        let svg = super::super::render_cli_animated(target, &options, false, 100).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        assert!(svg.contains(r#"transform="translate(3 8) scale(0.5)""#));
+    }
+
+    #[test]
     fn sampled_step_preserves_the_authored_endpoint_in_svg_playback() {
         // v0.10.0 d2animate.TestTimelineSampleBoundaries splits the last 34ms
         // between the interpolated board and the exact authored endpoint.

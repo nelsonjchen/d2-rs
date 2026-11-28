@@ -152,17 +152,21 @@ func d2rsGradient(g *svgGradient) any {
 	for _, stop := range g.stops {
 		stops = append(stops, d2rsGradientStop(&stop))
 	}
-	result := map[string]any{"kind": "linear", "start": [2]float64{g.startX.value, g.startY.value},
-		"end": [2]float64{g.endX.value, g.endY.value}, "stops": stops, "units": g.units,
-		"transform": d2rsMatrix(g.transform), "spread": g.spread}
-	if g.units == d2scene.UserSpaceOnUse {
-		result["coordinate_percentages"] = [4]bool{g.startX.percent, g.startY.percent, g.endX.percent, g.endY.percent}
-	}
+	percentages := [4]bool{g.startX.percent, g.startY.percent, g.endX.percent, g.endY.percent}
+	result := map[string]any{"stops": stops, "units": g.units, "transform": d2rsMatrix(g.transform), "spread": g.spread}
 	if g.radial {
 		result["kind"] = "radial"
-		result["radii"] = [2]float64{g.innerRadius.value, g.outerRadius.value}
-		if g.units == d2scene.UserSpaceOnUse {
-			result["radius_percentages"] = [2]bool{g.innerRadius.percent, g.outerRadius.percent}
+		result["focal"] = [2]float64{g.startX.value, g.startY.value}
+		result["center"] = [2]float64{g.endX.value, g.endY.value}
+		result["focal_radius"] = g.innerRadius.value
+		result["radius"] = g.outerRadius.value
+		result["percentages"] = [6]bool{percentages[0], percentages[1], percentages[2], percentages[3], g.outerRadius.percent, g.innerRadius.percent}
+	} else {
+		result["kind"] = "linear"
+		result["start"] = [2]float64{g.startX.value, g.startY.value}
+		result["end"] = [2]float64{g.endX.value, g.endY.value}
+		if percentages != [4]bool{} {
+			result["percentages"] = percentages
 		}
 	}
 	return result

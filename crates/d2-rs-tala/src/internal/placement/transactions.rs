@@ -122,6 +122,15 @@ pub(super) enum ActiveEdgeIds<'a> {
     Owned(Vec<EdgeId>),
 }
 
+impl ActiveEdgeIds<'_> {
+    pub(super) fn into_vec(self) -> Vec<EdgeId> {
+        match self {
+            Self::Borrowed(edges) => edges.to_vec(),
+            Self::Owned(edges) => edges,
+        }
+    }
+}
+
 impl std::ops::Deref for ActiveEdgeIds<'_> {
     type Target = [EdgeId];
 
@@ -4188,10 +4197,7 @@ impl ArenaGraph {
         if already_ordered {
             return edges;
         }
-        let mut edges = match edges {
-            ActiveEdgeIds::Borrowed(edges) => edges.to_vec(),
-            ActiveEdgeIds::Owned(edges) => edges,
-        };
+        let mut edges = edges.into_vec();
         edges.stable_sort_by_key(rank);
         ActiveEdgeIds::Owned(edges)
     }

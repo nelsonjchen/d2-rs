@@ -33,6 +33,35 @@ fn half_ceil(n: i64) -> i64 {
 }
 
 impl TargetShape {
+    pub(crate) fn drawing_outline(&self) -> Option<f64> {
+        let progress = self.outline_progress?.0;
+        (progress < 1.0
+            && matches!(self.shape_type.as_str(), "rectangle" | "")
+            && self.width > 0
+            && self.height > 0
+            && self.opacity.0 > 0.0
+            && self.rendered_stroke_width() > 0.0
+            && !self.stroke.is_empty()
+            && !super::color::is_gradient(&self.stroke)
+            && !d2_rs_math::svg_color::parse_result(&self.stroke)
+                .is_ok_and(|rgba| (rgba[3] * 255.0).round() == 0.0)
+            && self.border_radius == 0
+            && self.stroke_dash.0 == 0.0
+            && self.link.is_empty()
+            && self.icon.is_none()
+            && self.tooltip.is_empty()
+            && !self.blend
+            && !self.three_dee
+            && !self.multiple
+            && !self.double_border
+            && !self.shadow
+            && !self.animated
+            && matches!(self.fill_pattern_str(), "" | "none")
+            && (self.label.is_empty()
+                || !Position::from_string(self.label_position_str()).is_border()))
+        .then_some(progress)
+    }
+
     pub(super) fn sql_row_height(&self) -> f64 {
         let height = self
             .row_reveal

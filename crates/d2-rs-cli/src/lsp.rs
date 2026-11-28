@@ -331,6 +331,7 @@ impl Server {
                         "positionEncoding": "utf-16",
                         "documentFormattingProvider": true,
                         "foldingRangeProvider": true,
+                        "documentLinkProvider": { "resolveProvider": false },
                         "completionProvider": { "triggerCharacters": [".", ":"] },
                         "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": false } },
                     },

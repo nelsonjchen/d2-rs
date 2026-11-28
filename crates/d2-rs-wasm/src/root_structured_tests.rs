@@ -40,7 +40,8 @@ fn root_structured_targets_and_native_helper_diagnostics_follow_source() {
             successful += 1;
         }
     }
-    assert_eq!((successful, errors), (95, 30));
+    // v0.10.0 d2wasm.Compile outcomes captured by tools/d2js-capture/public.mjs.
+    assert_eq!((successful, errors), (107, 18));
 }
 
 #[test]

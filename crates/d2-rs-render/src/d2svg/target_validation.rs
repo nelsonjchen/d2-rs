@@ -2,7 +2,7 @@
 //! Port of d2target/render_validation.go at master 6a7b48378. Validate the
 //! entire owned target tree before recursive hashing or geometry evaluation.
 use super::{label::Position, svgpath};
-use crate::target::{TargetConnection, TargetDiagram, TargetShape, TargetText};
+use crate::target::{TargetConnection, TargetDiagram, TargetMotionBox, TargetShape, TargetText};
 use d2_rs_core::quote_go_bytes as quote;
 
 fn invalid(path: &str, field: &str, value: impl std::fmt::Display, requirement: &str) -> String {
@@ -271,7 +271,43 @@ fn dash(path: &str, value: f64, width: f64) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_motion_clip(clip: Option<&TargetMotionBox>, path: &str) -> Result<(), String> {
+    if let Some(clip) = clip
+        && (clip.width <= 0 || clip.height <= 0)
+    {
+        return Err(invalid(
+            path,
+            "motionClip",
+            format_args!(
+                "&{{{{{} {}}} {} {}}}",
+                clip.x, clip.y, clip.width, clip.height
+            ),
+            "must have positive dimensions",
+        ));
+    }
+    Ok(())
+}
+
 fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
+    if !(0.0..=1.0).contains(&s.motion_scale.0) {
+        return Err(invalid(
+            path,
+            "motionScale",
+            number(s.motion_scale.0),
+            "must be between zero and one",
+        ));
+    }
+    validate_motion_clip(s.motion_clip.as_deref(), path)?;
+    if let Some(progress) = s.outline_progress
+        && !(0.0..=1.0).contains(&progress.0)
+    {
+        return Err(invalid(
+            path,
+            "outlineProgress",
+            number(progress.0),
+            "must be finite and within [0,1]",
+        ));
+    }
     if let Some(reveal) = s.row_reveal
         && (s.shape_type != "sql_table"
             || s.width <= 0
@@ -434,6 +470,7 @@ fn endpoint_text(t: &TargetText, path: &str, prefix: &str) -> Result<(), String>
 }
 
 fn connection_numbers(c: &TargetConnection, path: &str) -> Result<(), String> {
+    validate_motion_clip(c.motion_clip.as_deref(), path)?;
     if c.stroke_width < 0 {
         return Err(invalid(
             path,

@@ -135,7 +135,7 @@ impl Segment {
     }
 
     pub const fn with_start(&self, start: isize) -> Self {
-        Self::with_padding(start, self.stop, self.padding)
+        Self::new(start, self.stop)
     }
 
     pub const fn with_stop(&self, stop: isize) -> Self {

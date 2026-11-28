@@ -8,7 +8,86 @@
 //! carriers, then publish positions and lifecycle order back to their owner.
 
 use super::model::{ProjectedTransactionEdge, ProjectedTransactionNode};
+use super::node_near_map::NodeNearMap;
+use super::owner_groups::OwnerGroupKind;
 use super::*;
+
+struct DetachedPlacementNears(Vec<(NodeNearMap, NodeId)>);
+
+impl DetachedPlacementNears {
+    fn collect(session: &OwnerScoreSession<'_>) -> Result<Self, crate::LayoutError> {
+        let source = session.owner();
+        let context = gap_guard::ActiveContext::new();
+        let error =
+            |err: &dyn std::fmt::Display| crate::LayoutError::PlacementTransaction(err.to_string());
+        let mut guard = limits::WorkGuard::new(
+            Some(&context),
+            "DetachPlacementNears",
+            limits::MAX_ENGINE_WORK_UNITS,
+        )
+        .map_err(|err| error(&err))?;
+        let roots = source
+            .owner_graph_member_header(session.current_view())
+            .map_err(|err| error(&err))?;
+        let mut detached = Vec::new();
+        let mut collect_node = |node: NodeId| -> Result<(), crate::LayoutError> {
+            guard.step().map_err(|err| error(&err))?;
+            let node_ref = &source.nodes[node.0 as usize];
+            for near in node_ref.nears.keys() {
+                guard.step().map_err(|err| error(&err))?;
+                if node_ref.hierarchy != source.nodes[near.0 as usize].hierarchy
+                    || source.active_node_container(node) != source.active_node_container(near)
+                {
+                    detached.push((node_ref.nears.retained(), near));
+                }
+            }
+            Ok(())
+        };
+        for index in 0..roots.len() {
+            let Some(node) = roots.get(index).flatten() else {
+                continue;
+            };
+            collect_node(node)?;
+            let graph = source
+                .topology_node_owner(node)
+                .unwrap_or(session.current_view());
+            let mut group = source
+                .owner_graph_group_entry(graph, OwnerGroupKind::Cluster, Some(node))
+                .map_err(|err| error(&err))?
+                .flatten();
+            if group.is_none() {
+                group = source
+                    .owner_graph_group_entry(graph, OwnerGroupKind::Sequence, Some(node))
+                    .map_err(|err| error(&err))?
+                    .flatten();
+            }
+            if let Some(group) = group {
+                let members = source
+                    .owner_group_fields(group)
+                    .map_err(|err| error(&err))?
+                    .nodes;
+                for index in 0..members.len() {
+                    if let Some(member) = members.get(index).flatten() {
+                        collect_node(member)?;
+                    }
+                }
+            }
+        }
+        guard.finish().map_err(|err| error(&err))?;
+        for (map, near) in &detached {
+            map.delete(Some(*near));
+        }
+        Ok(Self(detached))
+    }
+}
+
+impl Drop for DetachedPlacementNears {
+    fn drop(&mut self) {
+        for (map, near) in self.0.drain(..) {
+            map.insert(Some(near)).expect("nonempty source Near map");
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum PlacementAggregate {
@@ -4565,7 +4644,10 @@ impl Pipeline {
             // on the shared node, but only same-container targets connect
             // placement components. Projecting a descendant to its parent
             // here fabricates a sibling relationship and changes the split.
-            nears.retain(|near| self.graph.nodes[near.0 as usize].container == node.container);
+            nears.retain(|near| {
+                let near = &self.graph.nodes[near.0 as usize];
+                near.container == node.container && near.hierarchy == node.hierarchy
+            });
             nears
         };
         let mut adjacency = BTreeMap::<NodeId, Vec<NodeId>>::new();
@@ -9331,6 +9413,10 @@ impl Pipeline {
         // size or constructing either optimizer. Each SplitSubgraphs result
         // receives a fresh RNG seeded with the same randomSeed, is directed
         // independently, and is only then packed by CombineSubgraphs.
+        let detached_nears = owner_session
+            .as_deref()
+            .map(DetachedPlacementNears::collect)
+            .transpose()?;
         let subgraphs = scope.graph.split_placement_subgraphs();
         // SplitSubgraphs redirects roots of ALL components before placement
         // starts (graph.go730–745), while source node_placement.go163–167
@@ -13002,6 +13088,7 @@ impl Pipeline {
             &scope.graph,
             owner_session.as_deref().map(|session| session.owner()),
         );
+        drop(detached_nears);
         let combined_root_order = if !singleton_root {
             scope
                 .graph
@@ -13011,6 +13098,7 @@ impl Pipeline {
                     false,
                     recovered_component_bounds,
                     &placement.sized_obstacles,
+                    owner_session.as_deref(),
                 )
                 .map_err(|error| {
                     container_orientation::layout_error_for_work(

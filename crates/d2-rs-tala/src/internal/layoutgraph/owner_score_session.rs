@@ -2276,6 +2276,16 @@ impl<'a> OwnerScoreSession<'a> {
         root: Option<NodeId>,
         include_group_members: bool,
     ) -> Result<Vec<NodeId>, OwnerScoreSessionError> {
+        self.live_descendants_counted(receiver, root, include_group_members)
+            .map(|(nodes, _)| nodes)
+    }
+
+    pub(super) fn live_descendants_counted(
+        &self,
+        receiver: OwnerGraphId,
+        root: Option<NodeId>,
+        include_group_members: bool,
+    ) -> Result<(Vec<NodeId>, i64), OwnerScoreSessionError> {
         let mut seen = BTreeSet::new();
         if let Some(root) = root {
             self.owner
@@ -2285,8 +2295,10 @@ impl<'a> OwnerScoreSession<'a> {
         }
         let mut stack = Vec::new();
         self.push_live_descendant_children(receiver, root, include_group_members, &mut stack)?;
+        let mut work = stack.len() as i64;
         let mut ordered = Vec::new();
         while let Some((node, emit)) = stack.pop() {
+            work += 1;
             let Some(node) = node else { continue };
             if !seen.insert(node) {
                 continue;
@@ -2297,14 +2309,16 @@ impl<'a> OwnerScoreSession<'a> {
             if emit {
                 ordered.push(node);
             }
+            let old_len = stack.len();
             self.push_live_descendant_children(
                 receiver,
                 Some(node),
                 include_group_members,
                 &mut stack,
             )?;
+            work += (stack.len() - old_len) as i64;
         }
-        Ok(ordered)
+        Ok((ordered, work))
     }
 
     /// Insert `root` and all of its live descendants, group members

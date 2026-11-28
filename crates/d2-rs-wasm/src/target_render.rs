@@ -135,7 +135,10 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
             .hash_input()
             .map_err(|error| format!("cannot process animate interval: {error}"))?;
     }
-    if let Some(scale) = options.get("scale").and_then(Value::as_f64)
+    // Animated frames currently defer scale validation to the wrapper.
+    // A flat SVG validates it after paint and padding in the renderer.
+    if interval > 0
+        && let Some(scale) = options.get("scale").and_then(Value::as_f64)
         && scale <= 0.0
     {
         // An animated folder-only hierarchy can return nil before any render.
@@ -155,7 +158,15 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
     };
     let bytes = board
         .render_wasm_svg(&options, sketch, no_xml, interval as u64, descendants)
-        .map_err(RenderError::from)?;
+        .map_err(|message| {
+            // The renderer wraps frame errors twice. Go's renderSingleBoard
+            // wraps them once and passes other stage errors through unchanged.
+            let message = match message.strip_prefix("render failed: render failed: ") {
+                Some(error) => format!("render failed: {error}"),
+                None => message,
+            };
+            RenderError::from(message)
+        })?;
     String::from_utf8(bytes).map_err(|error| error.to_string().into())
 }
 #[derive(Default)]
@@ -311,6 +322,45 @@ mod request_tests {
         ] {
             let actual: Value = serde_json::from_str(&response("null", options)).unwrap();
             assert_eq!(actual, json!({"error": {"message": message, "code": 400}}));
+        }
+    }
+
+    #[test]
+    fn flat_svg_checks_paint_and_padding_before_scale() {
+        for (diagram, options, error) in [
+            (
+                "{}",
+                r#"{"scale":0,"themeOverrides":{"n1":"�"}}"#,
+                "theme override N1 uses unsupported color \"�\"",
+            ),
+            (
+                "{}",
+                r#"{"scale":0,"pad":-2147483648}"#,
+                "padding -2147483648 produces invalid SVG dimensions",
+            ),
+            (
+                "{}",
+                r#"{"scale":-1.23e-22}"#,
+                "SVG scale -1.23e-22 produces invalid dimensions",
+            ),
+            (
+                r#"{"config":{"scale":-1e-5}}"#,
+                "{}",
+                "SVG scale -1e-05 produces invalid dimensions",
+            ),
+            (
+                "{}",
+                r#"{"scale":1e19}"#,
+                "SVG scale 1e+19 produces invalid dimensions",
+            ),
+        ] {
+            let actual: Value = serde_json::from_str(&response(diagram, options)).unwrap();
+            assert_eq!(
+                actual,
+                json!({"error": {
+                    "message": format!("render failed: {error}"), "code": 500,
+                }})
+            );
         }
     }
 

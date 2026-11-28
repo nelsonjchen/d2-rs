@@ -479,9 +479,12 @@ go_struct!(TargetShape{
     "id" => id: normal,
     "type" => shape_type: normal,
     "classes" => classes: normal,
+    "motionscale" => motion_scale: normal,
+    "motionclip" => motion_clip: normal,
     "motionlabeltopleft" => motion_label_top_left: normal,
     "motionlabelbox" => motion_label_box: normal,
     "rowreveal" => row_reveal: normal,
+    "outlineprogress" => outline_progress: normal,
     "pos" => pos: normal,
     "width" => width: normal,
     "height" => height: normal,
@@ -534,6 +537,7 @@ go_struct!(TargetShape{
 
 go_struct!(TargetConnection{
     "id" => id: normal,
+    "motionclip" => motion_clip: normal,
     "motionlabel" => motion_label: normal,
     "motiontip" => motion_tip: normal,
     "motiondashoffset" => motion_dash_offset: normal,

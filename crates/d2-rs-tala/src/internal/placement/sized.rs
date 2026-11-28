@@ -1316,7 +1316,7 @@ impl<'a> SizedOptimizer<'a> {
                 .is_none_or(|guard| guard.context().stable_sized_owner());
         let mut frame_validated = false;
         if reuse_frame_validation {
-            scorer.use_stable_owner_obstructions();
+            scorer.use_stable_owner_topology();
         }
         // Go sized_optimizer.go:959–976 scores and prunes on the live owner
         // before asking for symmetry. Ordinary edge scores need no

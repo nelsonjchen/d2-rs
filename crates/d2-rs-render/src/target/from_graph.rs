@@ -51,9 +51,12 @@ fn shape(value: crate::HashShape) -> TargetShape {
         } else {
             value.classes.into()
         },
+        motion_scale: GoFloat::default(),
+        motion_clip: None,
         motion_label_top_left: None,
         motion_label_box: None,
         row_reveal: None,
+        outline_progress: None,
         pos: HashIntPoint {
             x: value.pos.x,
             y: value.pos.y,
@@ -147,6 +150,7 @@ fn shape(value: crate::HashShape) -> TargetShape {
 fn connection(value: crate::HashConnection) -> TargetConnection {
     TargetConnection {
         id: value.id,
+        motion_clip: None,
         motion_label: None,
         motion_tip: String::new(),
         motion_dash_offset: GoFloat::default(),

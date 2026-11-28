@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //! Component packing and actual per-call work accounting.
+use super::owner_score_session::OwnerScoreSessionError;
 use super::*;
 
 struct CombineContext;
@@ -11,6 +12,256 @@ impl limits::Context for CombineContext {
     }
     fn error(&self) -> Option<limits::ContextError> {
         crate::internal::cancellation_error()
+    }
+}
+
+enum CombineNode {
+    Local(NodeId),
+    ContainerChild(i64, usize),
+    AggregateChild(i64, usize),
+}
+
+/// The local placement arena holds the current boxes, while the owner keeps
+/// cross-container Near keys and the descendant order used by CombineSubgraphs.
+struct ComponentNears<'a, 'owner> {
+    session: &'a OwnerScoreSession<'owner>,
+    geometry: BTreeMap<NodeId, CombineNode>,
+    packed: BTreeSet<NodeId>,
+}
+
+impl<'a, 'owner> ComponentNears<'a, 'owner> {
+    fn new(
+        session: &'a OwnerScoreSession<'owner>,
+        graph: &ArenaGraph,
+    ) -> Result<Option<Self>, limits::Error> {
+        if !session
+            .owner()
+            .nodes
+            .iter()
+            .any(|node| !node.nears.is_empty())
+        {
+            return Ok(None);
+        }
+        let mut geometry = BTreeMap::new();
+        for node in &graph.nodes {
+            let canonical = session
+                .canonical_node(node.input_id)
+                .map_err(Self::session_error)?;
+            geometry.insert(canonical, CombineNode::Local(node.input_id));
+        }
+        for (&parent, children) in &graph.transaction_external_aggregate_children {
+            for (index, child) in children.iter().enumerate() {
+                if let Some(canonical) = child.owner_geometry_source {
+                    geometry
+                        .entry(canonical)
+                        .or_insert(CombineNode::AggregateChild(parent, index));
+                }
+            }
+        }
+        for (&parent, children) in &graph.transaction_external_container_children {
+            for (index, child) in children.iter().enumerate() {
+                if let Some(canonical) = child.owner_geometry_source {
+                    geometry
+                        .entry(canonical)
+                        .or_insert(CombineNode::ContainerChild(parent, index));
+                }
+            }
+        }
+        Ok(Some(Self {
+            session,
+            geometry,
+            packed: BTreeSet::new(),
+        }))
+    }
+
+    fn session_error(err: OwnerScoreSessionError) -> limits::Error {
+        limits::Error::Invalid(err.to_string())
+    }
+
+    fn node<'g>(&self, graph: &'g ArenaGraph, id: NodeId) -> Option<(&'g ArenaNode, Point)> {
+        let (node, position) = match *self.geometry.get(&id)? {
+            CombineNode::Local(id) => (&graph.nodes[id.0 as usize], graph.position(id)?),
+            CombineNode::ContainerChild(parent, index) => {
+                let node = &graph.transaction_external_container_children[&parent][index];
+                (node, node.position?)
+            }
+            CombineNode::AggregateChild(parent, index) => {
+                let node = &graph.transaction_external_aggregate_children[&parent][index];
+                (node, node.position?)
+            }
+        };
+        Some((node, position))
+    }
+
+    fn mark_packed(&mut self, root: NodeId) -> Result<(), limits::Error> {
+        let root = self
+            .session
+            .canonical_node(root)
+            .map_err(Self::session_error)?;
+        self.packed.insert(root);
+        self.packed.extend(
+            self.session
+                .live_descendants(OwnerGraphId(0), Some(root), true)
+                .map_err(Self::session_error)?,
+        );
+        Ok(())
+    }
+
+    fn candidates(
+        &self,
+        graph: &ArenaGraph,
+        roots: &[NodeId],
+        top_left: Point,
+        candidates: &mut Vec<Point>,
+        guard: &mut limits::WorkGuard<'_>,
+    ) -> Result<Option<Point>, limits::Error> {
+        if self.packed.is_empty() {
+            return Ok(None);
+        }
+        let mut total = Point::default();
+        let mut count = 0;
+        let source = self.session.owner();
+        let mut add_hints = |id: NodeId,
+                             root: NodeId,
+                             guard: &mut limits::WorkGuard<'_>|
+         -> Result<(), limits::Error> {
+            let mut nears = source.nodes[id.0 as usize].nears.keys();
+            if nears.is_empty() {
+                return Ok(());
+            }
+            for _ in &nears {
+                guard.step()?;
+            }
+            let mut width = nears.len();
+            while width > 1 {
+                for _ in &nears {
+                    guard.step()?;
+                }
+                width = width.div_ceil(2);
+            }
+            go_sort::sort_by(&mut nears, |a, b| {
+                source.nodes[a.0 as usize].tala_id < source.nodes[b.0 as usize].tala_id
+            });
+            guard.finish()?;
+            for near in nears {
+                guard.step()?;
+                if !self.packed.contains(&near) {
+                    continue;
+                }
+                let (Some((moving, a)), Some((target, b))) =
+                    (self.node(graph, id), self.node(graph, near))
+                else {
+                    continue;
+                };
+                let offset = Point {
+                    x: (b.x + target.rect.size.width / 2.0) - (a.x + moving.rect.size.width / 2.0),
+                    y: (b.y + target.rect.size.height / 2.0)
+                        - (a.y + moving.rect.size.height / 2.0),
+                };
+                total.x += top_left.x + offset.x;
+                total.y += top_left.y + offset.y;
+                count += 1;
+                self.add_sides(graph, id, near, top_left, offset, candidates, guard)?;
+                let mut outer = near;
+                while let Some(parent) = source.active_node_container(outer) {
+                    if !self.packed.contains(&parent) {
+                        break;
+                    }
+                    guard.step()?;
+                    outer = parent;
+                }
+                if id != root || near != outer {
+                    self.add_sides(graph, root, outer, top_left, offset, candidates, guard)?;
+                }
+            }
+            Ok(())
+        };
+        for &root in roots {
+            guard.step()?;
+            let root = self
+                .session
+                .canonical_node(root)
+                .map_err(Self::session_error)?;
+            add_hints(root, root, guard)?;
+            let (descendants, work) = self
+                .session
+                .live_descendants_counted(OwnerGraphId(0), Some(root), true)
+                .map_err(Self::session_error)?;
+            if work != 0 {
+                guard.add(work)?;
+            }
+            guard.finish()?;
+            for child in descendants {
+                guard.step()?;
+                add_hints(child, root, guard)?;
+            }
+        }
+        Ok((count != 0).then(|| Point {
+            x: total.x / f64::from(count),
+            y: total.y / f64::from(count),
+        }))
+    }
+
+    fn add_sides(
+        &self,
+        graph: &ArenaGraph,
+        moving: NodeId,
+        target: NodeId,
+        top_left: Point,
+        offset: Point,
+        candidates: &mut Vec<Point>,
+        guard: &mut limits::WorkGuard<'_>,
+    ) -> Result<(), limits::Error> {
+        let (Some((node, a)), Some((near, b))) =
+            (self.node(graph, moving), self.node(graph, target))
+        else {
+            return Ok(());
+        };
+        let (size, near_size) = (node.rect.size, near.rect.size);
+        let center = Point {
+            x: b.x + near_size.width / 2.0,
+            y: b.y + near_size.height / 2.0,
+        };
+        let (edges, edge_work) = self
+            .session
+            .owner()
+            .combine_spacing_edge_metrics(moving, target)?;
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let mut point = Point {
+                x: a.x + offset.x,
+                y: a.y + offset.y,
+            };
+            if x != 0.0 {
+                point.x = center.x - size.width / 2.0 + x * (size.width + near_size.width) / 2.0;
+            } else {
+                point.y = center.y - size.height / 2.0 + y * (size.height + near_size.height) / 2.0;
+            }
+            let gap = graph.spacing_delta_for_geometry(
+                point,
+                size,
+                b,
+                near_size,
+                node.shape == ShapeKind::SqlTable || near.shape == ShapeKind::SqlTable,
+                node.layout_margins,
+                near.layout_margins,
+                edges,
+            );
+            let gap = ArenaGraph::spacing_delta_with_loop_geometry(
+                gap,
+                point,
+                size,
+                b,
+                near_size,
+                node.loop_offsets.as_ref(),
+                near.loop_offsets.as_ref(),
+            );
+            guard.add(edge_work + 1)?;
+            candidates.push(Point {
+                x: top_left.x + point.x - a.x + x * gap,
+                y: top_left.y + point.y - a.y + y * gap,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -92,6 +343,37 @@ impl CombineGeometry {
 }
 
 impl ArenaGraph {
+    fn combine_spacing_edge_metrics(
+        &self,
+        node: NodeId,
+        near: NodeId,
+    ) -> Result<((bool, f64, f64), i64), limits::Error> {
+        let mut widths = (false, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let incidents = self
+            .owner_node_incident_header(node)
+            .map_err(|err| limits::Error::Invalid(err.to_string()))?;
+        for edge in incidents.iter_slots() {
+            let edge = edge.ok_or_else(|| {
+                limits::Error::Invalid("spacing check encountered an incomplete edge".into())
+            })?;
+            let from = self.owner_edge_endpoint(edge, false).ok().flatten();
+            let to = self.owner_edge_endpoint(edge, true).ok().flatten();
+            let (Some(from), Some(to)) = (from, to) else {
+                return Err(limits::Error::Invalid(
+                    "spacing check encountered an incomplete edge".into(),
+                ));
+            };
+            let adjacent = if from == node { to } else { from };
+            if adjacent == near {
+                let edge = &self.edge_records[edge.0 as usize];
+                widths.0 = true;
+                widths.1 = widths.1.max(edge.min_width);
+                widths.2 = widths.2.max(edge.min_height);
+            }
+        }
+        Ok((widths, incidents.len() as i64))
+    }
+
     /// Recovered `CombineSubgraphs` placement for the flat graph represented by
     /// this arena. Each independently optimized component has its own local
     /// coordinate system; TALA packs those component bounds into a shared one.
@@ -143,6 +425,7 @@ impl ArenaGraph {
             root_only,
             recovered_node_bounds,
             &[],
+            None,
         )
     }
 
@@ -155,6 +438,7 @@ impl ArenaGraph {
         root_only: bool,
         recovered_node_bounds: bool,
         ancestor_obstacles: &[Rect],
+        near_source: Option<&OwnerScoreSession<'_>>,
     ) -> Result<Vec<NodeId>, limits::Error> {
         let context = CombineContext;
         let mut guard = limits::WorkGuard::new(
@@ -168,6 +452,7 @@ impl ArenaGraph {
             root_only,
             recovered_node_bounds,
             ancestor_obstacles,
+            near_source,
             &context,
             &mut guard,
         )
@@ -183,6 +468,7 @@ impl ArenaGraph {
         root_only: bool,
         recovered_node_bounds: bool,
         ancestor_obstacles: &[Rect],
+        near_source: Option<&OwnerScoreSession<'_>>,
         snapshot_context: &dyn limits::Context,
         guard: &mut limits::WorkGuard<'_>,
     ) -> Result<Vec<NodeId>, limits::Error> {
@@ -193,6 +479,7 @@ impl ArenaGraph {
             root_only,
             recovered_node_bounds,
             ancestor_obstacles,
+            near_source,
             snapshot_context,
             guard,
         );
@@ -222,6 +509,7 @@ impl ArenaGraph {
         root_only: bool,
         recovered_node_bounds: bool,
         ancestor_obstacles: &[Rect],
+        near_source: Option<&OwnerScoreSession<'_>>,
         snapshot_context: &dyn limits::Context,
         guard: &mut limits::WorkGuard<'_>,
     ) -> Result<Vec<NodeId>, limits::Error> {
@@ -533,6 +821,17 @@ impl ArenaGraph {
 
         let mut combined = Vec::<NodeId>::new();
         let mut combined_roots = Vec::<NodeId>::new();
+        let mut nears = if let Some(session) = near_source
+            && components.len() + usize::from(fixed_component.is_some()) > 1
+        {
+            ComponentNears::new(session, self)?
+        } else {
+            None
+        };
+        let mut combined_top_left = Point {
+            x: f64::INFINITY,
+            y: f64::INFINITY,
+        };
         let mut combined_bottom_right = Point {
             x: f64::NEG_INFINITY,
             y: f64::NEG_INFINITY,
@@ -544,10 +843,14 @@ impl ArenaGraph {
         // translation, then its bottom-right seeds the placement candidates
         // for the movable graphs. Only the remaining graphs are area-sorted.
         if let Some(component) = fixed_component {
-            let (_, bottom_right) = bounds(self, &component);
+            let (top_left, bottom_right) = bounds(self, &component);
+            combined_top_left = top_left;
             let component_edges = self.combine_component_edges(&component);
             for node in component {
                 guard.step()?;
+                if let Some(nears) = &mut nears {
+                    nears.mark_packed(node)?;
+                }
                 combined_roots.push(node);
                 combined.push(node);
                 let descendants = self.active_descendants(node);
@@ -645,17 +948,30 @@ impl ArenaGraph {
             }
         }
         guard.finish()?;
+        let mut near_candidates = Vec::new();
         for component in components {
             guard.step()?;
             let (top_left, bottom_right) = bounds(self, &component);
             let width = bottom_right.x - top_left.x;
             let height = bottom_right.y - top_left.y;
+            near_candidates.clear();
+            let near_center = if let Some(nears) = &nears {
+                nears.candidates(self, &component, top_left, &mut near_candidates, guard)?
+            } else {
+                None
+            };
+            let mut best_distance = f64::INFINITY;
             let mut best_cost = f64::INFINITY;
             let mut best_overlaps = i64::MAX;
             let mut best_point = Point::default();
-            let mut best_index = 0;
+            let mut best_index = None;
 
-            for (index, point) in candidate_points.iter().copied().enumerate() {
+            for (index, point) in candidate_points
+                .iter()
+                .chain(&near_candidates)
+                .copied()
+                .enumerate()
+            {
                 guard.step()?;
                 let delta = Point {
                     x: point.x - top_left.x,
@@ -831,16 +1147,27 @@ impl ArenaGraph {
                 if collides || ancestor_overlaps > best_overlaps {
                     continue;
                 }
-                let new_width = combined_bottom_right.x.max(point.x + width);
-                let new_height = combined_bottom_right.y.max(point.y + height);
+                let mut new_width = combined_bottom_right.x.max(point.x + width);
+                let mut new_height = combined_bottom_right.y.max(point.y + height);
+                if nears.is_some() {
+                    new_width -= combined_top_left.x.min(point.x);
+                    new_height -= combined_top_left.y.min(point.y);
+                }
                 let cost = new_width * new_height + 0.5 * (new_width - new_height).powi(2);
+                let distance = near_center.map_or(0.0, |center| {
+                    let dx = point.x - center.x;
+                    let dy = point.y - center.y;
+                    dx * dx + dy * dy
+                });
                 if ancestor_overlaps < best_overlaps
-                    || (ancestor_overlaps == best_overlaps && cost < best_cost)
+                    || distance < best_distance
+                    || (distance == best_distance && cost < best_cost)
                 {
                     best_overlaps = ancestor_overlaps;
+                    best_distance = distance;
                     best_cost = cost;
                     best_point = point;
-                    best_index = index;
+                    best_index = Some(index);
                 }
             }
 
@@ -853,13 +1180,13 @@ impl ArenaGraph {
                         .collect::<Vec<_>>(),
                     top_left,
                     bottom_right,
-                    candidate_points.len(),
+                    candidate_points.len() + near_candidates.len(),
                     best_point,
                     best_cost
                 );
             }
 
-            if !candidate_points.is_empty() {
+            if let Some(best_index) = best_index.filter(|&index| index < candidate_points.len()) {
                 candidate_points.swap_remove(best_index);
             }
             let delta = Point {
@@ -869,6 +1196,9 @@ impl ArenaGraph {
             for node in component.iter().copied() {
                 guard.step()?;
                 self.translate_node_with_children(node, delta);
+                if let Some(nears) = &mut nears {
+                    nears.mark_packed(node)?;
+                }
                 combined_roots.push(node);
                 combined.push(node);
                 let descendants = self.active_descendants(node);
@@ -931,6 +1261,8 @@ impl ArenaGraph {
                 x: bottom_right.x + delta.x,
                 y: bottom_right.y + delta.y,
             };
+            combined_top_left.x = combined_top_left.x.min(placed_top_left.x);
+            combined_top_left.y = combined_top_left.y.min(placed_top_left.y);
             combined_bottom_right.x = combined_bottom_right.x.max(placed_bottom_right.x);
             combined_bottom_right.y = combined_bottom_right.y.max(placed_bottom_right.y);
             candidate_points.extend([
@@ -991,6 +1323,52 @@ mod tests {
     }
 
     #[test]
+    fn child_near_clears_the_packed_container_and_aligns_to_the_child() {
+        let mut input = Graph::default();
+        let container = input.add_node(crate::Node::new(
+            "box",
+            Size {
+                width: 80.0,
+                height: 66.0,
+            },
+        ));
+        let mut child = crate::Node::new(
+            "box.child",
+            Size {
+                width: 80.0,
+                height: 66.0,
+            },
+        );
+        child.parent = Some(container);
+        let child = input.add_node(child);
+        let mut callout = crate::Node::new(
+            "callout",
+            Size {
+                width: 95.0,
+                height: 66.0,
+            },
+        );
+        callout.near = Some(child);
+        let callout = input.add_node(callout);
+
+        let layout = layout_snapshot(&input, 1, LayoutStage::NodePlacement);
+        assert!(layout.layout_error().is_none());
+        let graph = layout.graph.as_ref().unwrap();
+        let container_position = graph.position(container).unwrap();
+        let callout_position = graph.position(callout).unwrap();
+        // Pinned Go keeps a 20 px gap to the box and aligns the centers of
+        // "callout" and "box.child" in the horizontal direction.
+        assert_eq!(
+            callout_position.y,
+            container_position.y + graph.nodes[container.0 as usize].rect.size.height + 20.0,
+        );
+        assert_eq!(
+            callout_position.x + 95.0 / 2.0,
+            graph.position(child).unwrap().x + 80.0 / 2.0,
+        );
+    }
+
+    #[test]
     fn combine_charges_the_operations_in_the_source_loop() {
         // Counts observed from pristine v0.9.0 with an inert Used observer.
         for (count, work) in [
@@ -1017,6 +1395,7 @@ mod tests {
                     false,
                     true,
                     &[],
+                    None,
                     &context,
                     &mut guard,
                 )
@@ -1079,6 +1458,7 @@ mod tests {
                     false,
                     true,
                     &[],
+                    None,
                     &context,
                     &mut guard
                 ),
@@ -1145,6 +1525,7 @@ mod tests {
                 false,
                 true,
                 &[obstacle],
+                None,
             )
             .unwrap();
         assert_eq!(graph.position(NodeId(1)), Some(Point { x: 120.0, y: 0.0 }));
@@ -1179,6 +1560,7 @@ mod tests {
                 false,
                 true,
                 &[obstacle],
+                None,
                 &context,
                 &mut guard,
             );

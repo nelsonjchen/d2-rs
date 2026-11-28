@@ -515,7 +515,7 @@ impl LayoutDispatcher {
         // the containing default graph, which must invoke the core engine.
         let use_grid_adapter = synthetic_flat_grid || (grid_diagram_root && object_flat_grid);
         if use_grid_adapter {
-            let result = grid::layout(graph, options).map_err(LayoutDispatchError::Tala)?;
+            let result = grid::layout_with_cancellation(graph, options, cancellation)?;
             return Ok(result);
         }
         // An implicit document-root grid is dispatched by d2grid before the
@@ -624,7 +624,7 @@ impl LayoutDispatcher {
                         .nodes()
                         .any(|(_, node)| node.grid_rows.is_some() || node.grid_columns.is_some())
                 {
-                    result = grid::apply_scopes(graph, result, options)
+                    result = grid::apply_scopes_with_cancellation(graph, result, cancellation)
                         .map_err(LayoutDispatchError::Tala)?;
                     reroute_nested_grid_external_edges(graph, &mut result, options, cancellation)?;
                 }
@@ -666,7 +666,7 @@ impl LayoutDispatcher {
                             false,
                         )?
                     } else {
-                        grid::layout(graph, options).map_err(LayoutDispatchError::Tala)?
+                        grid::layout_with_cancellation(graph, options, cancellation)?
                     };
                     return Ok(result);
                 }
@@ -733,7 +733,7 @@ impl LayoutDispatcher {
                     )?;
                 }
                 if has_grid_scope(graph) {
-                    result = grid::apply_scopes(graph, result, options)
+                    result = grid::apply_scopes_with_cancellation(graph, result, cancellation)
                         .map_err(LayoutDispatchError::Tala)?;
                     reroute_grid_scope_external_edges(
                         graph,
@@ -802,8 +802,12 @@ impl LayoutDispatcher {
                         d2_rs_elk::layout_with_cancellation(layout_graph, options, cancellation)
                             .map_err(LayoutDispatchError::Elk)?;
                     if has_grid_scope(layout_graph) {
-                        result = grid::apply_scopes(layout_graph, result, options)
-                            .map_err(LayoutDispatchError::Elk)?;
+                        result = grid::apply_scopes_with_cancellation(
+                            layout_graph,
+                            result,
+                            cancellation,
+                        )
+                        .map_err(LayoutDispatchError::Elk)?;
                     }
                     result
                 };
@@ -1325,7 +1329,7 @@ fn layout_root_grid_with_nested_cells(
     }
 
     result = layout_nested_grid_cells(graph, result, options, None, engine.clone(), cancellation)?;
-    result = grid::apply_scopes_except(graph, result, options, inside_grid_cell(graph))
+    result = grid::apply_scopes_except(graph, result, cancellation, inside_grid_cell(graph))
         .map_err(LayoutDispatchError::Tala)?;
 
     // Grid child diagrams restore their crossings before the enclosing root
@@ -1930,7 +1934,8 @@ fn layout_elk_with_nested_grids(
     )?;
     #[cfg(feature = "diagnostic-traces")]
     grid::trace_grid_snapshot(graph, &nested, None, "elk-pre-grid-scopes");
-    nested = grid::apply_scopes(graph, nested, options).map_err(LayoutDispatchError::Elk)?;
+    nested = grid::apply_scopes_with_cancellation(graph, nested, cancellation)
+        .map_err(LayoutDispatchError::Elk)?;
     reroute_grid_scope_external_edges(
         graph,
         &mut nested,
@@ -1945,9 +1950,13 @@ fn layout_elk_with_nested_grids(
     if grid_diagram_root {
         return Ok(nested);
     }
-    collapse_nested_grid_scopes(graph, nested, options, |projected, options| {
-        d2_rs_elk::layout_with_cancellation(projected, options, cancellation)
-    })
+    collapse_nested_grid_scopes(
+        graph,
+        nested,
+        options,
+        cancellation,
+        |projected, options| d2_rs_elk::layout_with_cancellation(projected, options, cancellation),
+    )
     .map_err(LayoutDispatchError::Elk)
 }
 
@@ -1961,15 +1970,21 @@ fn collapse_dagre_nested_grids(
     options: &LayoutOptions,
     cancellation: Option<&CancellationToken>,
 ) -> Result<LayoutResult, d2_rs_core::LayoutError> {
-    collapse_nested_grid_scopes(graph, nested, options, |projected, options| {
-        d2_rs_dagre::layout_with_options_and_rank_trace_with_cancellation(
-            projected,
-            options,
-            d2_rs_dagre::DagreOptions::default(),
-            true,
-            cancellation,
-        )
-    })
+    collapse_nested_grid_scopes(
+        graph,
+        nested,
+        options,
+        cancellation,
+        |projected, options| {
+            d2_rs_dagre::layout_with_options_and_rank_trace_with_cancellation(
+                projected,
+                options,
+                d2_rs_dagre::DagreOptions::default(),
+                true,
+                cancellation,
+            )
+        },
+    )
 }
 
 /// Collapse already-laid-out special scopes before running the selected
@@ -1982,6 +1997,7 @@ fn collapse_nested_grid_scopes(
     graph: &Graph,
     nested: LayoutResult,
     options: &LayoutOptions,
+    cancellation: Option<&CancellationToken>,
     layout_parent: impl FnOnce(&Graph, &LayoutOptions) -> Result<LayoutResult, d2_rs_core::LayoutError>,
 ) -> Result<LayoutResult, d2_rs_core::LayoutError> {
     let visible_ids = graph
@@ -2190,6 +2206,9 @@ fn collapse_nested_grid_scopes(
             result.boxes.get(&edge.source),
             result.boxes.get(&edge.target),
         ) {
+            if let Some(error) = cancellation.and_then(CancellationToken::error) {
+                return Err(error);
+            }
             // LayoutNested routes edges restored across an extracted diagram
             // with DefaultRouter: centers first, then D2's ordered shape and
             // label intersections. The rectangle-only approximation loses
@@ -2413,8 +2432,9 @@ fn layout_tala_with_nested_grids(
     )?;
     #[cfg(feature = "diagnostic-traces")]
     grid::trace_grid_snapshot(graph, &initial, None, "layout-final-pre-grid");
-    let mut nested = grid::apply_scopes_except(graph, initial, options, inside_grid_cell(graph))
-        .map_err(LayoutDispatchError::Tala)?;
+    let mut nested =
+        grid::apply_scopes_except(graph, initial, cancellation, inside_grid_cell(graph))
+            .map_err(LayoutDispatchError::Tala)?;
     reroute_nested_grid_external_edges(graph, &mut nested, options, cancellation)?;
 
     let visible_ids = graph
@@ -3204,10 +3224,12 @@ fn reroute_selected_grid_edges(
             }
         }
     } else {
-        // D2 v0.9.0 exposes edge routing as a plugin feature independently
-        // from its layout engine. Dagre and ELK fall back to DefaultRouter,
-        // which connects shape-boundary endpoints with a straight segment.
+        // Dagre and ELK fall back to d2grid.RouteEdges through DefaultRouter.
+        // It checks the context before routing each restored edge.
         for edge_id in selected {
+            if let Some(error) = cancellation.and_then(CancellationToken::error) {
+                return Err(error.into());
+            }
             let Some(edge) = graph
                 .edges()
                 .find_map(|(id, edge)| (id == *edge_id).then_some(edge))
@@ -3476,6 +3498,9 @@ fn reroute_grid_scope_external_edges(
             // the extracted graph. Shape-border rounding must use that local
             // frame, including when the later translation is fractional.
             for original_id in original_selected {
+                if let Some(error) = cancellation.and_then(CancellationToken::error) {
+                    return Err(error.into());
+                }
                 let Some(&projected_id) = edge_map.get(&original_id) else {
                     continue;
                 };
@@ -6185,6 +6210,43 @@ mod tests {
     }
 
     #[test]
+    fn flat_grid_observes_the_context_when_it_routes_a_cell_edge() {
+        let options = LayoutOptions::default();
+        for rows in [None, Some(1)] {
+            let mut graph = Graph {
+                root_grid_rows: rows,
+                root_grid_columns: Some(2),
+                ..Graph::default()
+            };
+            let size = Size {
+                width: 40.0,
+                height: 40.0,
+            };
+            let first = graph.add_node(Node::new("a", size));
+            let second = graph.add_node(Node::new("b", size));
+            let token = CancellationToken::new();
+            token.expire();
+            token.cancel();
+
+            for engine in [EngineKind::Dagre, EngineKind::Elk, EngineKind::Tala] {
+                LayoutDispatcher
+                    .layout_with_cancellation(&graph, engine, &options, Some(&token))
+                    .unwrap();
+            }
+            graph.add_edge(Edge {
+                source: first,
+                target: second,
+            });
+            for engine in [EngineKind::Dagre, EngineKind::Elk, EngineKind::Tala] {
+                let error = LayoutDispatcher
+                    .layout_with_cancellation(&graph, engine, &options, Some(&token))
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "context deadline exceeded");
+            }
+        }
+    }
+
+    #[test]
     fn tala_normalization_borrows_compatible_graphs_and_preserves_authored_state() {
         // Go's LayoutNested -> translateGraph boundary retains the input edge
         // inventory while collecting depth-first object visits. In particular,
@@ -7697,8 +7759,12 @@ mod collapsed_sequence_root_source_contract {
                 icon_position: Some(LabelPosition::InsideTopRight),
             };
             nested.node_labels.insert(sequence, committed);
-            let output =
-                collapse_nested_grid_scopes(&graph, nested, &options, |projected, options| {
+            let output = collapse_nested_grid_scopes(
+                &graph,
+                nested,
+                &options,
+                None,
+                |projected, options| {
                     let mut parent = empty_layout_result(options);
                     for (id, node) in projected.nodes() {
                         parent.boxes.insert(
@@ -7717,8 +7783,9 @@ mod collapsed_sequence_root_source_contract {
                         );
                     }
                     Ok(parent)
-                })
-                .unwrap();
+                },
+            )
+            .unwrap();
             if populated {
                 assert_eq!(output.node_labels[&sequence], committed, "hidden={hidden}");
             } else {

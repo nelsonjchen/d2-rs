@@ -8,7 +8,9 @@ use d2_rs_editor::{CompletionKind, PositionEncoding, completion_items};
 use d2_rs_language::{ParseOptions, compiler, format, parse};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +25,12 @@ struct Document {
     version: i32,
     text: Arc<str>,
     diagnose_at: Option<Instant>,
+    link_sources: OnceCell<Arc<[LinkSource]>>,
+}
+
+enum LinkSource {
+    Web(Value),
+    Import { range: Range, path: String },
 }
 
 struct SourceBytes(Arc<str>);
@@ -124,6 +132,7 @@ impl Documents {
                         version: id.version,
                         text: text.text.into(),
                         diagnose_at: None,
+                        link_sources: OnceCell::new(),
                     },
                 );
             }
@@ -142,6 +151,7 @@ impl Documents {
                 }
                 doc.text = edit.text.into();
                 doc.version = params.text_document.version;
+                doc.link_sources.take();
             }
             "textDocument/didSave" | "textDocument/didClose" => {
                 let Ok(params) = serde_json::from_value::<DocumentParams>(params) else {
@@ -343,6 +353,7 @@ impl Documents {
                 | "textDocument/documentFormatting"
                 | "textDocument/completion"
                 | "textDocument/foldingRange"
+                | "textDocument/documentLink"
         ) {
             return Err(rpc_error(-32601, "method not found"));
         }
@@ -365,8 +376,45 @@ impl Documents {
                 folds(&doc.parse(true).map, true, &mut ranges);
                 Value::Array(ranges)
             }
+            "textDocument/documentLink" => self.links(doc, &params.text_document.uri),
             _ => doc.format(),
         })
+    }
+
+    fn links(&self, doc: &Document, uri: &str) -> Value {
+        // Link ranges depend on the document version. Import targets can
+        // become available on disk or in another buffer between requests.
+        let sources = doc.link_sources.get_or_init(|| link_sources(doc));
+        Value::Array(
+            sources
+                .iter()
+                .filter_map(|source| match source {
+                    LinkSource::Web(link) => Some(link.clone()),
+                    LinkSource::Import { range, path } => self
+                        .import_uri(doc, uri, path)
+                        .map(|target| document_link(range, &target)),
+                })
+                .collect(),
+        )
+    }
+
+    fn import_uri(&self, doc: &Document, uri: &str, path: &str) -> Option<String> {
+        let file = Path::new(path);
+        if doc.path.as_deref() == Some(file) {
+            return Some(uri.to_owned());
+        }
+        if let Some((uri, _)) = self
+            .0
+            .iter()
+            .find(|(_, opened)| opened.path.as_deref() == Some(file))
+        {
+            return Some(uri.clone());
+        }
+        // An open buffer can supply an unsaved import. Otherwise only
+        // existing regular files are links, retaining the import spelling.
+        std::fs::metadata(file)
+            .is_ok_and(|info| info.is_file())
+            .then(|| path_to_uri(path))
     }
 }
 
@@ -409,18 +457,125 @@ impl Document {
 fn collect_imports(child: Child, path: &str, imports: &mut BTreeMap<String, Range>) {
     if let Child::Import(import) = &child {
         let import = import.read();
-        let mut name = import.path_with_pre();
-        if !name.is_empty() && !path.is_empty() {
-            if !name.ends_with(".d2") {
-                name.push_str(".d2");
-            }
-            let file = compiler::imports::native_import_path(path, &name);
+        if let Some(file) = import_path(path, &import) {
             imports.entry(file).or_insert_with(|| import.range.clone());
         }
     }
     for child in child.children() {
         collect_imports(child, path, imports);
     }
+}
+
+fn import_path(parent: &str, import: &ast::Import) -> Option<String> {
+    let mut name = import.path_with_pre();
+    if name.is_empty() || parent.is_empty() {
+        return None;
+    }
+    if !name.ends_with(".d2") {
+        name.push_str(".d2");
+    }
+    Some(compiler::imports::native_import_path(parent, &name))
+}
+
+fn path_to_uri(path: &str) -> String {
+    // d2lsp/lspserver/uri.go builds a net/url.URL from a decoded file path.
+    #[cfg(windows)]
+    let native = path.replace('\\', "/");
+    #[cfg(windows)]
+    let path = native.as_str();
+    let mut uri = String::from("file://");
+    if let Some(network) = path.strip_prefix("//") {
+        let (host, share) = network.split_once('/').unwrap_or((network, ""));
+        push_uri_part(&mut uri, host, b"!$&'()*+,;=:[]<>\"");
+        uri.push('/');
+        push_uri_part(&mut uri, share, b"$&+,/:;=@");
+    } else {
+        if path.as_bytes().get(1) == Some(&b':') {
+            uri.push('/');
+        }
+        push_uri_part(&mut uri, path, b"$&+,/:;=@");
+    }
+    uri
+}
+
+fn push_uri_part(uri: &mut String, text: &str, allowed: &[u8]) {
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) || allowed.contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+}
+
+fn link_sources(doc: &Document) -> Arc<[LinkSource]> {
+    let mut sources = Vec::new();
+    let mut pending = doc.parse(true).map.children();
+    pending.reverse();
+    while let Some(child) = pending.pop() {
+        let source = match &child {
+            Child::Key(key) => web_link(&key.read()).map(LinkSource::Web),
+            Child::Import(import) => {
+                let import = import.read();
+                doc.path
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .and_then(|parent| import_path(parent, &import))
+                    .map(|path| LinkSource::Import {
+                        range: import.range.clone(),
+                        path,
+                    })
+            }
+            _ => None,
+        };
+        sources.extend(source);
+        pending.extend(child.children().into_iter().rev());
+    }
+    sources.into()
+}
+
+fn web_link(key: &ast::Key) -> Option<Value> {
+    let path = if key.edges.as_ref().is_some_and(|edges| !edges.is_empty()) {
+        key.edge_key.as_ref()
+    } else {
+        key.key.as_ref()
+    }?
+    .read();
+    path.path.as_ref().filter(|parts| !parts.is_empty())?;
+    let last = path.last()?;
+    let name = last.read();
+    let name = name.unquoted_string.as_ref()?.read();
+    use ast::Scalar as _;
+    let name = name.scalar_string();
+    if !matches!(
+        d2_rs_core::ir::go_lowercase_text(&name).as_str(),
+        "icon" | "link"
+    ) {
+        return None;
+    }
+    let literal = |value: &dyn ast::StringNode| {
+        let text = value.scalar_string();
+        (value.children().is_empty()
+            && (text.starts_with("http://") || text.starts_with("https://")))
+        .then(|| document_link(&value.range(), &text))
+    };
+    let primary = key.primary.unbox().filter(|node| {
+        matches!(
+            node,
+            Child::Unquoted(_) | Child::DoubleQuoted(_) | Child::SingleQuoted(_) | Child::Block(_)
+        )
+    });
+    match primary.or_else(|| key.value.string_box().unbox())? {
+        Child::Unquoted(value) => literal(&*value.read()),
+        Child::DoubleQuoted(value) => literal(&*value.read()),
+        Child::SingleQuoted(value) => literal(&*value.read()),
+        Child::Block(value) => literal(&*value.read()),
+        _ => None,
+    }
+}
+
+fn document_link(range: &Range, target: &str) -> Value {
+    json!({ "range": lsp_range(range.start, range.end), "target": target })
 }
 
 fn publish(output: &mut impl Write, params: Value) -> io::Result<()> {

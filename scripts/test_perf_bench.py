@@ -76,6 +76,17 @@ class PerfBenchTests(unittest.TestCase):
                          {"outcome": "match", "go_variants": 2})
         self.assertEqual(self.outcome("pdf", go, self.samples(first, {"out.pdf": "unseen"}, first)), "mismatch")
 
+    def test_pdf_resamples_when_the_timed_go_runs_miss_rusts_variant(self):
+        first, second = {"out.pdf": "map-order-1"}, {"out.pdf": "map-order-2"}
+        go = self.samples(first, first)
+        result = self.seeded("pdf", go, self.samples(second, second), {2: second, 3: None})
+        self.assertEqual((result["outcome"], result["go_variants"]), ("mapseed-match", 2))
+        self.assertEqual(result["mapseed"]["mapseed_seeds"], [2])
+        self.assertEqual(result["mapseed"]["seed_failures"], [3])
+        self.assertEqual(self.seeded("pdf", go, self.samples(first, second), {2: second})["outcome"], "mismatch")
+        self.assertEqual(self.seeded("pdf", go, self.samples({"out.pdf": "unseen"}), {2: second})["outcome"],
+                         "go-nondeterministic-no-rust-match")
+
     def test_multi_file_outputs_compare_complete_inventories(self):
         full = {"out/index.svg": "root", "out/one.svg": "child", "out/manifest.json": "manifest"}
         partial = {"out/index.svg": "root", "out/one.svg": "child"}

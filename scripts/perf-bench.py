@@ -14,7 +14,8 @@ is mapseed-match (or known-mapseed), Rust equal to none is
 go-nondeterministic-no-rust-match, and a missing oracle is
 mapseed-oracle-missing; only mapseed-match and known-mapseed pass. A Rust PDF
 must equal one observed Go PDF after masking only the CreationDate/ModDate
-digits (Go's PDF resource order follows map iteration).
+digits (Go's PDF resource order follows map iteration). If the timed samples
+miss Rust's PDF, use the same untimed map-seed check.
 Writes a JSON report and prints a per-engine summary with outcome counts.
 
 usage: perf-bench.py --rust <d2-rs> --output <report.json> [--cases 12]
@@ -162,12 +163,9 @@ def _complete(sample):
 def compare_samples(fmt, go, rust, resample=None, oracle=None, seeds=mapseed.DEFAULT_SEEDS, known=False):
     """Classify every captured Go and Rust repeat of one job.
 
-    Outcomes: "match"; "mismatch"; "go-failed" and "rust-failed" (a nonzero
-    exit, missing or empty output in any repeat); and, when non-PDF Go
-    repeats disagree, scripts/mapseed.py's classification of the seeded
-    resamples: "mapseed-match"/"known-mapseed" (every Rust repeat equals the
-    output of a map seed; the row lists the seeds),
-    "go-nondeterministic-no-rust-match" or "mapseed-oracle-missing".
+    A nonzero exit or incomplete output yields "go-failed" or "rust-failed".
+    Complete outputs yield "match", "mismatch", or a mapseed classification
+    with the sampled seeds and any failures.
     resample(seed) captures the seeded oracle's output; oracle is the
     mapseed.Oracle it runs. Multi-file outputs compare as complete inventories.
 
@@ -177,22 +175,25 @@ def compare_samples(fmt, go, rust, resample=None, oracle=None, seeds=mapseed.DEF
     catalogSort disabled, so resource order follows Go map iteration and
     varies between Go runs; each Rust repeat must equal one observed Go
     repeat, compared after output_bytes masks the CreationDate/ModDate digits.
+    If the timed samples miss Rust's PDF, try the same comparison with
+    untimed seeded captures.
     """
     go_variants = _variants(go["output_hashes"])
     result = {"outcome": "match", "go_variants": len(go_variants)}
     if not _complete(go):
-        result["outcome"] = "go-failed"
-    elif not _complete(rust):
-        result["outcome"] = "rust-failed"
-    elif fmt != "pdf" and len(go_variants) != 1:
-        resolution = mapseed.resolve(go["output_hashes"], rust["output_hashes"],
+        return {**result, "outcome": "go-failed"}
+    if not _complete(rust):
+        return {**result, "outcome": "rust-failed"}
+    rust_outputs = rust["output_hashes"]
+    if (fmt == "pdf" or len(go_variants) == 1) and all(output in go_variants for output in rust_outputs):
+        return result
+    if (fmt == "pdf" and resample is not None) or (fmt != "pdf" and len(go_variants) > 1):
+        resolution = mapseed.resolve(go["output_hashes"], rust_outputs,
                                      resample or (lambda seed: None), oracle, seeds, known,
                                      usable=lambda output: bool(output))
-        result.update(outcome=resolution.classification, go_variants=resolution.go_variants,
-                      mapseed=resolution.record())
-    elif not all(output in go_variants for output in rust["output_hashes"]):
-        result["outcome"] = "mismatch"
-    return result
+        return {"outcome": resolution.classification, "go_variants": resolution.go_variants,
+                "mapseed": resolution.record()}
+    return {**result, "outcome": "mismatch"}
 
 
 def seeded_inventory(oracle, engine, source, directory, fmt, extra, seed):
@@ -201,12 +202,12 @@ def seeded_inventory(oracle, engine, source, directory, fmt, extra, seed):
         shutil.rmtree(directory)
     directory.mkdir(parents=True)
     out = directory / f"out.{fmt}"
-    result = subprocess.run([str(Path(oracle).resolve()), f"--layout={engine}", *extra, str(source), str(out)],
-                            capture_output=True, timeout=610, check=False,
-                            env={**os.environ, mapseed.ENV: str(seed)})
     try:
+        result = subprocess.run([str(Path(oracle).resolve()), f"--layout={engine}", *extra, str(source), str(out)],
+                                capture_output=True, timeout=610, check=False,
+                                env={**os.environ, mapseed.ENV: str(seed)})
         return output_inventory(directory) if result.returncode == 0 else None
-    except ValueError:
+    except (subprocess.TimeoutExpired, ValueError):
         return None
 
 

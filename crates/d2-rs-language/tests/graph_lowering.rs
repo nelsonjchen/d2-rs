@@ -1063,6 +1063,55 @@ base: ${service}
 }
 
 #[test]
+fn forward_map_alias_and_spread_use_the_composite_owners_scope() {
+    // Upstream d2ir.TestForwardTemplateInsideVariable uses the template
+    // before visiting its declaration, with a conflicting scoped binding.
+    for value in ["${alias}", "{...${alias}}"] {
+        let source = r#"
+vars: {
+  env: root
+  dev: {box: TEMPLATE_USE; vars: {env: dev; alias: ${template}}}
+  template: {note: ${env}; nested: {vars: {env: nested}; note: ${env}}}
+}
+out: ${dev}
+"#
+        .replace("TEMPLATE_USE", value);
+        let parsed = parse("vars.d2", source.as_bytes(), None);
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+        let graph = compiler::lower_graph(&compiler, root).unwrap();
+        for (path, label) in [("out.box.note", "root"), ("out.box.nested.note", "nested")] {
+            let (id, _) = graph
+                .nodes()
+                .find(|(_, node)| node.external_id == path)
+                .unwrap();
+            assert_eq!(graph.node_labels[&id], label, "{value}");
+        }
+    }
+}
+
+#[test]
+fn forward_qualified_lookup_reads_the_nearest_map_after_its_spread() {
+    // This is the spread case of d2ir.TestForwardCompositeVariableDependencies.
+    let source = br#"
+vars: {proxy: {host: outer}}
+group: {
+  vars: {result: ${proxy.host}; proxy: {...${source}}; source: {host: inner}}
+  out: ${result}
+}
+"#;
+    let parsed = parse("vars.d2", source, None);
+    assert!(parsed.error.is_none(), "{:?}", parsed.error);
+    let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+    let graph = compiler::lower_graph(&compiler, root).unwrap();
+    let (id, _) = graph
+        .nodes()
+        .find(|(_, node)| node.external_id == "group.out")
+        .unwrap();
+    assert_eq!(graph.node_labels[&id], "inner");
+}
+
+#[test]
 fn lowering_prefers_nearest_scope_for_relative_edge_endpoints() {
     let parsed = parse(
         "scoped-edge.d2",

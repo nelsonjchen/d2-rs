@@ -333,22 +333,7 @@ pub(crate) fn border_label_mask_box(
 pub(crate) fn expanded_label_box(s: &Shape, position: Position) -> geo::Box {
     let geometry = target_geometry(s);
     if position.is_outside() || position.is_border() {
-        let mut b = geometry.get_box().copy();
-        if s.three_dee {
-            let offset_y = if s.type_ == SHAPE_HEXAGON {
-                THREE_DEE_OFFSET / 2
-            } else {
-                THREE_DEE_OFFSET
-            };
-            b.top_left.y -= offset_y as f64;
-            b.height += offset_y as f64;
-            b.width += THREE_DEE_OFFSET as f64;
-        } else if s.multiple {
-            b.top_left.y -= MULTIPLE_OFFSET as f64;
-            b.height += MULTIPLE_OFFSET as f64;
-            b.width += MULTIPLE_OFFSET as f64;
-        }
-        b
+        outer_label_box(s, geometry.get_box())
     } else {
         geometry.get_inner_box()
     }

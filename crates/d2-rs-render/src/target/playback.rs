@@ -4,6 +4,47 @@
 use super::{TargetDiagram, TargetShape};
 use serde::ser::SerializeStruct;
 
+/// The open contour traced from the top center of an arriving rectangle.
+/// Both tips advance by equal distances along the top, sides and bottom.
+pub fn drawn_outline(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    progress: f64,
+) -> impl Iterator<Item = (f64, f64)> {
+    let travel = progress * (width + height);
+    let half_width = width / 2.0;
+    // Go arm64 fuses the half-width addition and subtraction.
+    #[cfg(target_arch = "aarch64")]
+    let (center, remaining) = (width.mul_add(0.5, x), width.mul_add(-0.5, travel));
+    #[cfg(not(target_arch = "aarch64"))]
+    let (center, remaining) = (x + half_width, travel - half_width);
+    let span = travel.min(half_width);
+    let drop = remaining.max(0.0).min(height);
+    let closing = (remaining - height).max(0.0);
+    let left = center - span;
+    let right = center + span;
+    let points = [
+        (left + closing, y + height),
+        (left, y + drop),
+        (left, y),
+        (center, y),
+        (right, y),
+        (right, y + drop),
+        (right - closing, y + height),
+    ];
+    let start = if closing > 0.0 {
+        0
+    } else if drop > 0.0 {
+        1
+    } else {
+        2
+    };
+    let len = if progress > 0.0 { 7 - 2 * start } else { 0 };
+    points.into_iter().skip(start).take(len)
+}
+
 /// A board or tween sample on its authored step's clock.
 #[derive(Clone, Copy)]
 pub struct PlaybackFrame<'a> {
@@ -140,9 +181,12 @@ impl TargetShape {
             id,
             shape_type,
             classes,
+            motion_scale,
+            motion_clip,
             motion_label_top_left,
             motion_label_box,
             row_reveal,
+            outline_progress,
             pos,
             width,
             height,

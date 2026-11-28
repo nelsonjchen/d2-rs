@@ -6,8 +6,8 @@
 
 use d2_rs_core::stable_sort::StableSort;
 use d2_rs_core::{
-    CandidateReport, Graph, Insets, LabelPosition, LayoutError, LayoutOptions, LayoutReport,
-    LayoutResult, NodeId, NodeLabelState, Point, Rect, Score, Size,
+    CancellationToken, CandidateReport, Graph, Insets, LabelPosition, LayoutError, LayoutOptions,
+    LayoutReport, LayoutResult, NodeId, NodeLabelState, Point, Rect, Score, Size,
 };
 use std::collections::BTreeMap;
 
@@ -88,9 +88,17 @@ enum DynamicAxis {
 pub fn apply_scopes(
     graph: &Graph,
     result: LayoutResult,
-    options: &LayoutOptions,
+    _options: &LayoutOptions,
 ) -> Result<LayoutResult, LayoutError> {
-    apply_scopes_except(graph, result, options, |_| false)
+    apply_scopes_with_cancellation(graph, result, None)
+}
+
+pub(crate) fn apply_scopes_with_cancellation(
+    graph: &Graph,
+    result: LayoutResult,
+    cancellation: Option<&CancellationToken>,
+) -> Result<LayoutResult, LayoutError> {
+    apply_scopes_except(graph, result, cancellation, |_| false)
 }
 
 /// [`apply_scopes`] without the grid scopes for which `settled` holds.
@@ -101,7 +109,7 @@ pub fn apply_scopes(
 pub(crate) fn apply_scopes_except(
     graph: &Graph,
     mut result: LayoutResult,
-    _options: &LayoutOptions,
+    cancellation: Option<&CancellationToken>,
     settled: impl Fn(NodeId) -> bool,
 ) -> Result<LayoutResult, LayoutError> {
     validate(graph)?;
@@ -180,7 +188,8 @@ pub(crate) fn apply_scopes_except(
                 vertical_gap: spacing.vertical_gap,
                 horizontal_gap: spacing.horizontal_gap,
             },
-        );
+            cancellation,
+        )?;
         if let Some(label) = result.node_labels.get(&scope).copied() {
             detached_root_labels.insert(scope, label);
         }
@@ -225,7 +234,8 @@ pub(crate) fn apply_scopes_except(
                     vertical_gap: graph.root_vertical_gap,
                     horizontal_gap: graph.root_horizontal_gap,
                 },
-            );
+                cancellation,
+            )?;
             #[cfg(feature = "diagnostic-traces")]
             trace_grid_snapshot(graph, &result, None, "grid");
             #[cfg(feature = "diagnostic-traces")]
@@ -744,11 +754,11 @@ fn apply_scope(
     scope: Option<NodeId>,
     children: Vec<NodeId>,
     config: GridScopeConfig,
-) {
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), LayoutError> {
     let cells = prepare_grid_objects(graph, result, scope, &children);
-    if let Some(axis) = config.dynamic_axis {
-        apply_dynamic_scope(graph, result, scope, children, config, axis, cells);
-        return;
+    if config.dynamic_axis.is_some() {
+        return apply_dynamic_scope(graph, result, scope, children, config, cells, cancellation);
     }
     // The document root is synthetic in D2 and does not draw a container
     // border. Object grid scopes retain the 60px content inset, while the
@@ -953,50 +963,7 @@ fn apply_scope(
     }
     finish_grid_objects(graph, result, &children, &cells, &mut deltas);
     apply_grid_label_states(graph, result, scope, &children);
-    if scope.is_none() {
-        update_grid_routes(graph, result, scope, &deltas);
-    }
-
-    for (edge_id, edge) in graph.edges() {
-        let direct_child_edge = scope.is_some_and(|scope| {
-            graph.node(edge.source).and_then(|node| node.parent) == Some(scope)
-                && graph.node(edge.target).and_then(|node| node.parent) == Some(scope)
-        });
-        if direct_child_edge {
-            if let (Some(source), Some(target)) = (
-                result.boxes.get(&edge.source),
-                result.boxes.get(&edge.target),
-            ) {
-                result.routes.insert(
-                    edge_id,
-                    grid_edge_route(graph, edge_id, *source, *target, &result.node_labels),
-                );
-                set_grid_edge_label(graph, result, edge_id);
-            }
-            continue;
-        }
-        // Refresh inter-cell routes after grid placement so the result does
-        // not retain a pre-grid corridor at stale rank coordinates. TALA's
-        // orchestration replaces nested-container crossings with its selected
-        // edge router after the scope has been assembled.
-        let Some(scope) = scope else {
-            continue;
-        };
-        let source_cell = direct_grid_child(graph, edge.source, scope);
-        let target_cell = direct_grid_child(graph, edge.target, scope);
-        if source_cell.is_none() || source_cell == target_cell {
-            continue;
-        }
-        if let (Some(source), Some(target)) = (
-            result.boxes.get(&edge.source),
-            result.boxes.get(&edge.target),
-        ) {
-            result.routes.insert(
-                edge_id,
-                grid_edge_route(graph, edge_id, *source, *target, &result.node_labels),
-            );
-        }
-    }
+    update_grid_routes(graph, result, scope, cancellation)
 }
 
 pub(crate) fn direct_grid_child(graph: &Graph, id: NodeId, scope: NodeId) -> Option<NodeId> {
@@ -1020,9 +987,9 @@ fn apply_dynamic_scope(
     scope: Option<NodeId>,
     children: Vec<NodeId>,
     config: GridScopeConfig,
-    axis: DynamicAxis,
     cells: Vec<Option<GridCellMeasurement>>,
-) {
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), LayoutError> {
     let horizontal_gap = config
         .horizontal_gap
         .or(config.grid_gap)
@@ -1076,6 +1043,7 @@ fn apply_dynamic_scope(
                 .map_or(Size::default(), |rect| rect.size)
         })
         .collect::<Vec<_>>();
+    let axis = config.dynamic_axis.expect("one configured grid axis");
     let (groups, row_directed) = match axis {
         DynamicAxis::Rows => (
             partition_children(&children, &sizes, config.rows, horizontal_gap, false),
@@ -1303,7 +1271,7 @@ fn apply_dynamic_scope(
     }
     finish_grid_objects(graph, result, &children, &cells, &mut deltas);
     apply_grid_label_states(graph, result, scope, &children);
-    update_grid_routes(graph, result, scope, &deltas);
+    update_grid_routes(graph, result, scope, cancellation)
 }
 
 /// Apply the shape's `GetDimensionsToFit`/aspect-ratio rules to the total
@@ -2300,31 +2268,31 @@ fn update_grid_routes(
     graph: &Graph,
     result: &mut LayoutResult,
     scope: Option<NodeId>,
-    _deltas: &BTreeMap<NodeId, Point>,
-) {
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), LayoutError> {
     for (edge_id, edge) in graph.edges() {
-        let direct_child_edge = scope.is_some_and(|scope| {
-            graph.node(edge.source).and_then(|node| node.parent) == Some(scope)
-                && graph.node(edge.target).and_then(|node| node.parent) == Some(scope)
-        });
-        let root_child_edge = scope.is_none()
-            && graph
-                .node(edge.source)
-                .is_some_and(|node| node.parent.is_none())
+        let direct_child_edge = graph
+            .node(edge.source)
+            .is_some_and(|node| node.parent == scope)
             && graph
                 .node(edge.target)
-                .is_some_and(|node| node.parent.is_none());
-        if (root_child_edge || direct_child_edge)
-            && let (Some(source), Some(target)) = (
+                .is_some_and(|node| node.parent == scope);
+        if direct_child_edge {
+            if let (Some(source), Some(target)) = (
                 result.boxes.get(&edge.source),
                 result.boxes.get(&edge.target),
-            )
-        {
-            result.routes.insert(
-                edge_id,
-                grid_edge_route(graph, edge_id, *source, *target, &result.node_labels),
-            );
-            set_grid_edge_label(graph, result, edge_id);
+            ) {
+                // d2grid.RouteEdges checks the context before routing each
+                // direct edge. A grid with no direct edges skips the router.
+                if let Some(error) = cancellation.and_then(CancellationToken::error) {
+                    return Err(error);
+                }
+                result.routes.insert(
+                    edge_id,
+                    grid_edge_route(graph, edge_id, *source, *target, &result.node_labels),
+                );
+                set_grid_edge_label(graph, result, edge_id);
+            }
             continue;
         }
 
@@ -2351,6 +2319,7 @@ fn update_grid_routes(
             );
         }
     }
+    Ok(())
 }
 
 fn expand_group_widths(
@@ -3028,6 +2997,14 @@ fn shift_subtree(
 /// explicit pair grows along the row axis. The root box is resized around the
 /// cells while preserving its existing dimensions when they are large enough.
 pub fn layout(graph: &Graph, options: &LayoutOptions) -> Result<LayoutResult, LayoutError> {
+    layout_with_cancellation(graph, options, None)
+}
+
+pub(crate) fn layout_with_cancellation(
+    graph: &Graph,
+    options: &LayoutOptions,
+    cancellation: Option<&CancellationToken>,
+) -> Result<LayoutResult, LayoutError> {
     validate(graph)?;
     // Grid layout does not run a seed race. This is report metadata only;
     // the selected core engine validates seeds if a nested scope invokes it.
@@ -3174,9 +3151,9 @@ pub fn layout(graph: &Graph, options: &LayoutOptions) -> Result<LayoutResult, La
                 vertical_gap: root_vertical_gap,
                 horizontal_gap: root_horizontal_gap,
             },
-            dynamic_axis,
             margins,
-        );
+            cancellation,
+        )?;
         apply_grid_label_states(graph, &mut result, root, &children);
         #[cfg(feature = "diagnostic-traces")]
         trace_grid_snapshot(graph, &result, root, "grid");
@@ -3278,7 +3255,8 @@ pub fn layout(graph: &Graph, options: &LayoutOptions) -> Result<LayoutResult, La
             vertical_gap: root_vertical_gap,
             horizontal_gap: root_horizontal_gap,
         },
-    );
+        cancellation,
+    )?;
     // The synthetic document-root scope has no container parent identity;
     // route its direct cell edges just as the object-root scope does.
     result.routes = graph
@@ -3738,7 +3716,9 @@ mod tests {
                     vertical_gap: None,
                     horizontal_gap: None,
                 },
-            );
+                None,
+            )
+            .unwrap();
             assert_eq!(packing.node_labels[&sequence].position, placeholder);
             assert_eq!(packing.boxes[&sequence], result.boxes[&sequence]);
             let output = apply_scopes(&graph, result, &LayoutOptions::default()).unwrap();
@@ -4054,7 +4034,9 @@ mod tests {
                 vertical_gap: None,
                 horizontal_gap: None,
             },
-        );
+            None,
+        )
+        .unwrap();
 
         let source_box = result.boxes[&source];
         let target_box = result.boxes[&target];
