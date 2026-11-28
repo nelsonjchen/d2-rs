@@ -2069,7 +2069,8 @@ fn node_inner_box(rect: Rect, shape: ShapeKind, cloud_aspect: Option<f64>) -> Re
         ShapeKind::Cloud => {
             let aspect = cloud_aspect
                 .unwrap_or_else(|| rect.size.width / rect.size.height.max(f64::MIN_POSITIVE));
-            let (x, y, width, height) = if aspect > (1.0 + 0.819 / 0.548) / 2.0 {
+            // Go's exact constant (1 + 0.819/0.548) / 2, one ulp above f64 arithmetic.
+            let (x, y, width, height) = if aspect > f64::from_bits(0x3ff3f4c9cf6a82ce) {
                 (0.085, 0.409, 0.819, 0.548)
             } else if aspect < (1.0 + 0.549 / 0.820) / 2.0 {
                 (0.228, 0.179, 0.549, 0.820)

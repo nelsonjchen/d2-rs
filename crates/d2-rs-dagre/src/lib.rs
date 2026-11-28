@@ -220,6 +220,33 @@ pub fn layout_with_options_and_rank_trace(
     )
 }
 
+/// d2dagrelayout.diagramSpacing: a `vars.d2-config.data` spacing must be a
+/// non-negative decimal integer; an absent key keeps `fallback`.
+fn diagram_spacing(graph: &Graph, key: &'static str, fallback: f64) -> Result<f64, LayoutError> {
+    let Some(raw) = graph.d2_config_data.get(key) else {
+        return Ok(fallback);
+    };
+    // Strings and numbers format as Go's fmt.Sprint and FormatFloat(-1) do;
+    // any other value leaves the text empty.
+    let text = raw
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| raw.as_i64().map(|n| n.to_string()))
+        .or_else(|| raw.as_u64().map(|n| n.to_string()))
+        .or_else(|| raw.as_f64().map(|n| n.to_string()))
+        .unwrap_or_default();
+    // strconv.Atoi: an optional sign and decimal digits within int64.
+    match text.parse::<i64>() {
+        Ok(pixels) if pixels >= 0 => Ok(pixels as f64),
+        _ => Err(LayoutError::Context {
+            context: "failed to dagre layout",
+            source: Box::new(LayoutError::EngineValidation(format!(
+                "{key} must be a non-negative integer"
+            ))),
+        }),
+    }
+}
+
 /// Runs the D2 adapter with its source-defined pre-solver admission check.
 #[doc(hidden)]
 pub fn layout_with_options_and_rank_trace_with_cancellation(
@@ -241,6 +268,9 @@ pub fn layout_with_options_and_rank_trace_with_cancellation(
     if let Some(value) = graph.layout_engine_options.dagre_edge_sep {
         dagre_options.edge_sep = value as f64;
     }
+    // Source config wins over the CLI defaults (d2dagrelayout/layout.go:90-97).
+    dagre_options.node_sep = diagram_spacing(graph, "dagre-nodesep", dagre_options.node_sep)?;
+    dagre_options.edge_sep = diagram_spacing(graph, "dagre-edgesep", dagre_options.edge_sep)?;
     // Original d2dagrelayout reads measured boxes, not D2 top/left scalars.
     // Keep the native typed-graph lock API separate from compiled-source
     // declarations (whose original attributes remain available for export).

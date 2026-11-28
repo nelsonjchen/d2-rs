@@ -4976,8 +4976,9 @@ pub enum LayeringError {
     /// An edge ID did not exist while a phase was mutating the arena.
     #[error("unknown layered edge {0}")]
     UnknownEdge(LEdgeId),
-    /// The simple placer received an invalid spacing value.
-    #[error("layer spacing must be finite and non-negative, got {0}")]
+    /// A placer received a non-finite spacing value. Negative spacings are
+    /// accepted, as elk-go accepts them from d2cli's unvalidated integer flags.
+    #[error("layer spacing must be finite, got {0}")]
     InvalidSpacing(f64),
     /// ELK cannot sort a fixed-order port that has no side.
     #[error("layered: cannot sort a port with undefined side")]
@@ -7514,13 +7515,9 @@ fn route_polyline_edges_with_mode(
     if graph_id as usize >= arena.graphs.len() {
         return Err(LayeringError::UnknownGraph(graph_id));
     }
-    if !node_spacing.is_finite()
-        || node_spacing < 0.0
-        || !edge_spacing.is_finite()
-        || edge_spacing < 0.0
-    {
+    if !node_spacing.is_finite() || !edge_spacing.is_finite() {
         return Err(LayeringError::InvalidSpacing(
-            if !node_spacing.is_finite() || node_spacing < 0.0 {
+            if !node_spacing.is_finite() {
                 node_spacing
             } else {
                 edge_spacing
@@ -7528,7 +7525,7 @@ fn route_polyline_edges_with_mode(
         ));
     }
     if let Some(edge_node_spacing) = orthogonal_edge_node_spacing {
-        if !edge_node_spacing.is_finite() || edge_node_spacing < 0.0 {
+        if !edge_node_spacing.is_finite() {
             return Err(LayeringError::InvalidSpacing(edge_node_spacing));
         }
         return route_elk_orthogonal_layers(
@@ -7819,17 +7816,11 @@ fn route_elk_orthogonal_layers(
     if graph_id as usize >= arena.graphs.len() {
         return Err(LayeringError::UnknownGraph(graph_id));
     }
-    if !node_spacing.is_finite()
-        || node_spacing < 0.0
-        || !edge_spacing.is_finite()
-        || edge_spacing < 0.0
-        || !edge_node_spacing.is_finite()
-        || edge_node_spacing < 0.0
-    {
+    if !node_spacing.is_finite() || !edge_spacing.is_finite() || !edge_node_spacing.is_finite() {
         return Err(LayeringError::InvalidSpacing(
             [node_spacing, edge_spacing, edge_node_spacing]
                 .into_iter()
-                .find(|value| !value.is_finite() || *value < 0.0)
+                .find(|value| !value.is_finite())
                 .unwrap_or(edge_spacing),
         ));
     }
@@ -14077,7 +14068,7 @@ pub fn place_layers_simple(
     if graph_id as usize >= arena.graphs.len() {
         return Err(LayeringError::UnknownGraph(graph_id));
     }
-    if !node_spacing.is_finite() || node_spacing < 0.0 {
+    if !node_spacing.is_finite() {
         return Err(LayeringError::InvalidSpacing(node_spacing));
     }
     let layer_ids = arena.graphs[graph_id as usize].layers.clone();
@@ -14850,7 +14841,7 @@ pub fn compact_bk_alignment(
     if graph_id as usize >= arena.graphs.len() {
         return Err(LayeringError::UnknownGraph(graph_id));
     }
-    if !node_spacing.is_finite() || node_spacing < 0.0 {
+    if !node_spacing.is_finite() {
         return Err(LayeringError::InvalidSpacing(node_spacing));
     }
     let layer_ids = arena.graphs[graph_id as usize].layers.clone();
@@ -15119,7 +15110,7 @@ fn compact_bk_alignment_directional(
     if graph_id as usize >= arena.graphs.len() {
         return Err(LayeringError::UnknownGraph(graph_id));
     }
-    if !node_spacing.is_finite() || node_spacing < 0.0 {
+    if !node_spacing.is_finite() {
         return Err(LayeringError::InvalidSpacing(node_spacing));
     }
     let mut alignment = alignment.clone();

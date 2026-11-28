@@ -4034,6 +4034,14 @@ pub fn layout_with_options(
         elk_options.set_option(name, value).map_err(in_layout)?;
     }
     elk_options = options::graph_options(graph, elk_options).map_err(in_layout)?;
+    // d2elklayout writes these two integers with omitempty (elkgo.go:839-841),
+    // so zero leaves ELK Layered's own defaults in place.
+    if elk_options.node_spacing == 0.0 {
+        elk_options.node_spacing = ELK_LAYERED_NODE_NODE_BETWEEN_LAYERS;
+    }
+    if elk_options.edge_node_spacing == 0.0 {
+        elk_options.edge_node_spacing = ELK_LAYERED_EDGE_NODE_BETWEEN_LAYERS;
+    }
     validate_options(elk_options)?;
     match elk_options.algorithm {
         ElkAlgorithm::Layered => layout_with_layered_pipeline(graph, options, elk_options),
@@ -4073,15 +4081,22 @@ pub fn layout_with_options(
     }
 }
 
+/// ELK Layered's `spacing.nodeNodeBetweenLayers` default.
+const ELK_LAYERED_NODE_NODE_BETWEEN_LAYERS: f64 = 20.0;
+/// ELK Layered's `spacing.edgeNodeBetweenLayers` default.
+const ELK_LAYERED_EDGE_NODE_BETWEEN_LAYERS: f64 = 10.0;
+
 fn validate_options(options: ElkOptions) -> Result<(), LayoutError> {
-    for (name, value) in [
-        ("edge_edge_spacing", options.edge_edge_spacing),
-        ("node_spacing", options.node_spacing),
-        ("edge_node_spacing", options.edge_node_spacing),
-        ("padding", options.padding),
-        ("self_loop_spacing", options.self_loop_spacing),
+    // d2cli's integer flags (layoutIntFlag) do not check the sign, so the
+    // between-layer and self-loop spacings reach ELK even when negative.
+    for (name, value, signed) in [
+        ("edge_edge_spacing", options.edge_edge_spacing, true),
+        ("node_spacing", options.node_spacing, true),
+        ("edge_node_spacing", options.edge_node_spacing, true),
+        ("padding", options.padding, false),
+        ("self_loop_spacing", options.self_loop_spacing, true),
     ] {
-        if !value.is_finite() || value < 0.0 {
+        if !value.is_finite() || (!signed && value < 0.0) {
             return Err(LayoutError::BadRouteState(format!(
                 "ELK option {name} must be finite and non-negative"
             )));

@@ -25,9 +25,10 @@ fn shape_attributes(source: &str, engine: &str, id: &str, attributes: &[&str]) -
 }
 
 #[test]
-fn repeated_grid_assignments_use_the_last_primary_key_for_direction() {
-    // d2compiler.compileField sets GridRows.MapKey = f.LastPrimaryKey();
-    // d2grid.newGridDiagram compares that range to GridColumns.MapKey.
+fn repeated_grid_assignments_keep_the_first_compiled_axis_for_direction() {
+    // v0.10.0 d2compiler sets GridRowsFirst when the second axis is first
+    // compiled (compile.go:1129, :1149); a repeated grid-rows assignment
+    // merges into the field compiled first, so the grid stays row-directed.
     for engine in ["dagre", "elk", "tala"] {
         assert_eq!(
             shape_attributes(
@@ -36,7 +37,7 @@ fn repeated_grid_assignments_use_the_last_primary_key_for_direction() {
                 "b",
                 &["x", "y"],
             ),
-            ["0", "106"],
+            ["93", "0"],
             "{engine}",
         );
     }

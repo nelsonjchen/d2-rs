@@ -580,40 +580,44 @@ fn property_number(compiler: &Compiler, node: IrNodeId, path: &[&str]) -> Option
     property_text(compiler, node, path)?.parse().ok()
 }
 
-/// Returns the source range of a direct property key. D2's grid adapter uses
-/// the last primary key ranges (rather than the resolved values) to retain
-/// whether rows or columns was assigned first in the final declarations.
-fn property_key_range_in_map(
+/// The position at which d2compiler.compileMap first compiles a direct field
+/// of one of `maps`, which are visited in compile order.
+fn first_compiled_field(
     compiler: &Compiler,
-    map: IrNodeId,
+    maps: &[IrNodeId],
     path: &[&str],
-) -> Option<ast::Range> {
-    let field = compiler.graph_field(map, path)?;
-    let key = compiler.arena.last_primary_key(field)?;
-    Some(key.read().range.clone())
-}
-
-fn property_key_range(compiler: &Compiler, node: IrNodeId, path: &[&str]) -> Option<ast::Range> {
-    property_key_range_in_map(compiler, compiler.arena.map(node)?, path)
-}
-
-fn property_key_range_inherited(
-    compiler: &Compiler,
-    node: IrNodeId,
-    path: &[&str],
-) -> Option<ast::Range> {
-    property_key_range(compiler, node, path).or_else(|| {
-        class_maps(compiler, node)
+) -> Option<(usize, usize)> {
+    maps.iter().enumerate().find_map(|(map_index, map)| {
+        let field = compiler.graph_field(*map, path)?;
+        let IrNode::Map(map_node) = compiler.arena.node(*map) else {
+            return None;
+        };
+        let field_index = map_node
+            .fields
+            .as_deref()
+            .unwrap_or_default()
             .iter()
-            .rev()
-            .find_map(|map| property_key_range_in_map(compiler, *map, path))
+            .position(|candidate| *candidate == field)?;
+        Some((map_index, field_index))
     })
 }
 
+/// d2compiler.compileReserved sets GridRowsFirst from whichever grid axis it
+/// compiles first: class maps in class order, then the object's own fields in
+/// merged-map order (compile.go:1129, :1149).
+fn grid_rows_first_in_maps(compiler: &Compiler, maps: &[IrNodeId]) -> Option<bool> {
+    let rows = first_compiled_field(compiler, maps, &["grid-rows"])?;
+    let columns = first_compiled_field(compiler, maps, &["grid-columns"])?;
+    Some(rows < columns)
+}
+
 fn grid_row_directed(compiler: &Compiler, node: IrNodeId) -> Option<bool> {
-    let rows = property_key_range_inherited(compiler, node, &["grid-rows"])?;
-    let columns = property_key_range_inherited(compiler, node, &["grid-columns"])?;
-    Some(rows.before(&columns))
+    let mut maps = class_maps(compiler, node)
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    maps.push(compiler.arena.map(node)?);
+    grid_rows_first_in_maps(compiler, &maps)
 }
 
 fn root_grid_count(compiler: &Compiler, root: IrNodeId, path: &[&str]) -> Option<usize> {
@@ -3413,7 +3417,8 @@ fn fit_source_shape(options: ShapeFitOptions) -> Size {
             let padded_width = content_width + padding_x;
             let padded_height = content_height + padding_y;
             let aspect_ratio = padded_width / padded_height;
-            if aspect_ratio > (1.0 + WIDE_WIDTH / WIDE_HEIGHT) / 2.0 {
+            // Go's exact constant (1 + 0.819/0.548) / 2, one ulp above f64 arithmetic.
+            if aspect_ratio > f64::from_bits(0x3ff3f4c9cf6a82ce) {
                 (
                     (padded_width / WIDE_WIDTH).ceil(),
                     (padded_height / WIDE_HEIGHT).ceil(),
@@ -4576,13 +4581,10 @@ fn lower_graph_in_class_context(
     }
     graph.root_grid_rows = root_grid_count(compiler, root, &["grid-rows"]);
     graph.root_grid_columns = root_grid_count(compiler, root, &["grid-columns"]);
-    graph.root_grid_row_directed = match (
-        property_key_range(compiler, root, &["grid-rows"]),
-        property_key_range(compiler, root, &["grid-columns"]),
-    ) {
-        (Some(rows), Some(columns)) => Some(rows.before(&columns)),
-        _ => None,
-    };
+    graph.root_grid_row_directed = compiler
+        .arena
+        .map(root)
+        .and_then(|map| grid_rows_first_in_maps(compiler, &[map]));
     graph.root_grid_gap = property_number(compiler, root, &["grid-gap"]);
     graph.root_vertical_gap = property_number(compiler, root, &["vertical-gap"]);
     graph.root_horizontal_gap = property_number(compiler, root, &["horizontal-gap"]);
@@ -5011,7 +5013,8 @@ fn lower_graph_in_class_context(
                 let mut width = raw_label_size.width + padding;
                 let mut height = raw_label_size.height + padding;
                 let aspect = width / height;
-                if aspect > (1.0 + 0.819 / 0.548) / 2.0 {
+                // Go's exact constant (1 + 0.819/0.548) / 2, one ulp above f64 arithmetic.
+                if aspect > f64::from_bits(0x3ff3f4c9cf6a82ce) {
                     width *= 0.819;
                     height *= 0.548;
                 } else if aspect < (1.0 + 0.549 / 0.820) / 2.0 {

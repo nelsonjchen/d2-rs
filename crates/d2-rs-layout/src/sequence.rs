@@ -267,6 +267,11 @@ pub fn apply_projection_locals(
                 result.node_labels.insert(id, label);
             }
         }
+        for (id, ratio) in local.content_aspect_ratios {
+            if id == root || is_descendant_or_self(graph, id, Some(root)) {
+                result.content_aspect_ratios.insert(id, ratio);
+            }
+        }
     }
     result
 }
@@ -1480,7 +1485,17 @@ fn layout_inner(
         })
         .collect();
     let mut result = LayoutResult {
-        content_aspect_ratios: Default::default(),
+        // Extracted cloud grid actors keep the ratio their grid fit committed.
+        content_aspect_ratios: actor_layouts
+            .iter()
+            .flat_map(|(actor, local)| {
+                local
+                    .content_aspect_ratios
+                    .iter()
+                    .filter(|(id, _)| is_descendant_or_self(graph, **id, Some(*actor)))
+                    .map(|(id, ratio)| (*id, *ratio))
+            })
+            .collect(),
         removed_edges: actor_layouts
             .values()
             .flat_map(|local| local.removed_edges.iter().copied())
@@ -1988,6 +2003,12 @@ pub fn apply_nested_scopes_with_cancellation(
         for (id, state) in local.node_labels {
             if is_descendant_or_self(graph, id, Some(root)) {
                 result.node_labels.insert(id, state);
+            }
+        }
+        // A cloud grid actor keeps the ratio its grid fit committed.
+        for (id, ratio) in local.content_aspect_ratios {
+            if is_descendant_or_self(graph, id, Some(root)) {
+                result.content_aspect_ratios.insert(id, ratio);
             }
         }
         for (id, label) in local.edge_labels {

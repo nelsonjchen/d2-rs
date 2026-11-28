@@ -982,6 +982,32 @@ container: {
 }
 
 #[test]
+fn lowering_grid_axis_order_follows_compile_order() {
+    // v0.10.0 d2compiler sets GridRowsFirst from the axis compiled first.
+    // Class maps compile before the object's own fields, so a class declared
+    // later in the source still supplies the first axis.
+    let parsed = parse(
+        "class-grid.d2",
+        br#"x: {grid-rows: 2; class: g; a; b; c; d; e}
+classes: {g: {grid-columns: 3}}
+"#,
+        Some(ParseOptions::default()),
+    );
+    assert!(parsed.error.is_none(), "{:?}", parsed.error);
+    let (compiler, root) = compiler::compile_ir_with_options(
+        Shared::new(parsed.map),
+        compiler::CompileOptions::default(),
+    )
+    .unwrap();
+    let graph = compiler::lower_graph_with_measurer(&compiler, root, &ProbeMeasurer).unwrap();
+    let grid = graph
+        .nodes()
+        .find_map(|(id, node)| (node.external_id == "x").then_some(id))
+        .expect("grid node");
+    assert_eq!(graph.grid_row_directed[grid.0 as usize], Some(false));
+}
+
+#[test]
 fn lowering_retains_quoted_reserved_endpoint_spelling() {
     // Upstream d2compiler.TestQuotedReservedObjectID retains both the ID
     // and its default label for a quoted uppercase reserved name.
