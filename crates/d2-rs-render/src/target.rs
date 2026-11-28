@@ -91,11 +91,18 @@ pub(crate) struct TargetShape {
     stroke_dash: GoFloat,
     #[serde(rename = "strokeWidth")]
     stroke_width: i64,
+    #[serde(rename = "strokeWidthOffset", skip_serializing_if = "go_float_is_zero")]
+    stroke_width_offset: GoFloat,
     #[serde(rename = "borderRadius")]
     border_radius: i64,
     fill: String,
     #[serde(rename = "fillPattern", skip_serializing_if = "empty_string")]
     fill_pattern: Option<String>,
+    #[serde(
+        rename = "sketchFillTransition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sketch_fill_transition: Option<Box<TargetSketchFillTransition>>,
     stroke: String,
     animated: bool,
     shadow: bool,
@@ -184,6 +191,8 @@ pub(crate) struct TargetConnection {
     stroke_dash: GoFloat,
     #[serde(rename = "strokeWidth")]
     stroke_width: i64,
+    #[serde(rename = "strokeWidthOffset", skip_serializing_if = "go_float_is_zero")]
+    stroke_width_offset: GoFloat,
     stroke: String,
     #[serde(skip_serializing_if = "empty_string")]
     fill: Option<String>,
@@ -258,6 +267,13 @@ struct TargetMarkdownStrike {
     progress: GoFloat,
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     plain_ranges: GoSlice<[GoFloat; 2]>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct TargetSketchFillTransition {
+    from: String,
+    to: String,
+    progress: GoFloat,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

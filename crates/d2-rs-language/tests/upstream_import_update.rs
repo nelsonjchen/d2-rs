@@ -78,6 +78,43 @@ fn virtual_directory_backslashes_are_literal_on_every_host() {
     .unwrap();
     assert_meow(&c, root);
 }
+
+#[test]
+fn glob_imports_record_applications_in_the_receiving_tree() {
+    // v0.10.0 d2ir/board_glob_test.go: once/glob-own-import and once/import-triple.
+    for (source, module, expected) in [
+        (
+            "x.**: @f\nx.z\n...@f",
+            "p\n**.label: L",
+            &["p", "x", "x.z", "x.z.p"][..],
+        ),
+        (
+            "x\n***: @f\np",
+            "p\nq",
+            &["p", "p.p", "p.q", "x", "x.p", "x.q"][..],
+        ),
+    ] {
+        let parsed = parse("index.d2", source.as_bytes(), None);
+        assert!(parsed.error.is_none());
+        let (compiler, root) = compiler::compile_ir_with_options(
+            Shared::new(parsed.map),
+            compiler::CompileOptions {
+                import_opener: Some(Box::new(move |name| {
+                    assert_eq!(name, "f.d2");
+                    Ok(Box::new(std::io::Cursor::new(module.as_bytes())))
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(compiler.errors.is_empty(), "{:?}", compiler.errors);
+        let graph = compiler::lower_graph(&compiler, root).unwrap();
+        let mut nodes: Vec<_> = graph.nodes().map(|(_, n)| n.external_id.as_str()).collect();
+        nodes.sort_unstable();
+        assert_eq!(nodes, expected, "{source}");
+    }
+}
+
 #[test]
 fn native_resolver_cleans_relative_names_and_keeps_absolute_names() {
     let parent = PathBuf::from("gallery").join("sub").join("input.d2");

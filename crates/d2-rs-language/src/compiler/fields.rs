@@ -111,6 +111,34 @@ impl Compiler {
             g
         }
     }
+    pub(super) fn record_glob_field(&self, field: NodeId) {
+        let tree = self.arena.root_map(self.arena.parent_map(field).unwrap());
+        for context in &self.glob_ref_context_stack {
+            let Some(glob) = self.get_glob_context(context) else {
+                // The rule can be out of scope in the board opened by its value.
+                continue;
+            };
+            let scope = self
+                .arena
+                .glob(glob)
+                .context
+                .as_ref()
+                .unwrap()
+                .read()
+                .scope_map;
+            if scope.is_some_and(|map| self.arena.root_map(map) != tree) {
+                // The import's fields belong to its detached tree until attachment.
+                continue;
+            }
+            let key = self.applied_key(field, glob);
+            self.applied_glob(glob, &key)
+                .applied_fields
+                .as_ref()
+                .unwrap()
+                .write()
+                .insert(key);
+        }
+    }
     fn filter_field(&mut self, field: NodeId, passthrough: bool, q: &FieldQuery) -> bool {
         let Some(glob) = q.glob else {
             return true;
@@ -202,11 +230,16 @@ impl Compiler {
         f.composite = Some(map);
         map
     }
-    fn field_path_map(&mut self, field: NodeId, query: &FieldQuery) -> NodeId {
+    fn field_path_map(&mut self, field: NodeId, query: &FieldQuery) -> Option<NodeId> {
         if query.glob.is_some() {
-            self.open_glob_path_map(field)
+            if self.awaits_glob_step_base(field) {
+                return None;
+            }
+            let map = self.open_glob_path_map(field);
+            self.enter_glob_step(field);
+            Some(map)
         } else {
-            self.ensure_map(field)
+            Some(self.ensure_map(field))
         }
     }
     fn add_reference(&mut self, field: NodeId, string: Option<ast::Child>, q: &FieldQuery) {
@@ -256,20 +289,7 @@ impl Compiler {
                 FieldFrame::Applied(field, index) => {
                     // Go's defers run on errors too, innermost first.
                     if index as isize >= q.path.read().first_glob() {
-                        for context in &self.glob_ref_context_stack {
-                            let Some(glob) = self.get_glob_context(context) else {
-                                // A board glob's value can compile in a child
-                                // board where the glob itself is out of scope.
-                                continue;
-                            };
-                            let key = self.applied_key(field, glob);
-                            self.applied_glob(glob, &key)
-                                .applied_fields
-                                .as_ref()
-                                .expect("nil applied field map")
-                                .write()
-                                .insert(key);
-                        }
+                        self.record_glob_field(field);
                     }
                 }
                 _ if outcome.is_err() => {}
@@ -297,9 +317,25 @@ impl Compiler {
                             }
                         }
                         if index + 1 == q.path.read().path.as_ref().unwrap().len() {
-                            self.select_fields([field], q, result);
-                        } else if self.filter_field(field, true, q) {
-                            let child = self.field_path_map(field, q);
+                            let step_value_map = q.glob.is_some()
+                                && self.arena.board_kind(field) == "step"
+                                && q.context.as_ref().is_some_and(|r| {
+                                    let context = r.read();
+                                    let key = context.key.as_ref().unwrap().read();
+                                    key.value.map.is_some() || key.value.import.is_some()
+                                });
+                            if step_value_map && self.awaits_glob_step_base(field) {
+                                continue;
+                            }
+                            if self.filter_field(field, false, q) {
+                                result.fields.push(field);
+                                if step_value_map {
+                                    self.enter_glob_step(field);
+                                }
+                            }
+                        } else if self.filter_field(field, true, q)
+                            && let Some(child) = self.field_path_map(field, q)
+                        {
                             frames.push(FieldFrame::Candidates {
                                 fields,
                                 index,
@@ -476,8 +512,9 @@ impl Compiler {
             {
                 return Err(error("cannot index into array".into()));
             }
-            let nested = self.field_path_map(field, q);
-            frames.push(FieldFrame::Enter(nested, i + 1));
+            if let Some(nested) = self.field_path_map(field, q) {
+                frames.push(FieldFrame::Enter(nested, i + 1));
+            }
             return Ok(());
         }
         if !q.create {
@@ -519,7 +556,11 @@ impl Compiler {
             self.select_fields([field], q, result);
             return Ok(());
         }
-        let nested = self.field_path_map(field, q);
+        let nested = if q.glob.is_some() {
+            self.open_glob_path_map(field)
+        } else {
+            self.ensure_map(field)
+        };
         frames.push(FieldFrame::Enter(nested, i + 1));
         Ok(())
     }

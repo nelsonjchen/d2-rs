@@ -397,7 +397,8 @@ pub(crate) fn render_validated(
         )?;
     }
 
-    let stroke_padding = (root.stroke_width as f64 / 2.0).ceil() as i64;
+    let stroke_width = root.rendered_stroke_width();
+    let stroke_padding = (stroke_width / 2.0).ceil() as i64;
     let invalid = |_| invalid_padding_error(pad);
     let (mut left, mut top, mut w, mut h) =
         expand_dimensions(left, top, w, h, stroke_padding).map_err(invalid)?;
@@ -411,11 +412,10 @@ pub(crate) fn render_validated(
     background.fill_pattern = root.fill_pattern_str().to_owned();
     background.rx = root.border_radius as f64;
     if root.stroke_dash.0 != 0.0 {
-        let (dash, gap) =
-            svgpath::get_stroke_dash_attributes(root.stroke_width as f64, root.stroke_dash.0);
+        let (dash, gap) = svgpath::get_stroke_dash_attributes(stroke_width, root.stroke_dash.0);
         background.stroke_dash_array = format!("{}, {}", format_float(dash), format_float(gap));
     }
-    background.attributes = format!(r#"stroke-width="{}""#, root.stroke_width);
+    background.attributes = format!(r#"stroke-width="{}""#, format_float(stroke_width));
     (left, top, w, h) = expand_dimensions(left, top, w, h, stroke_padding).map_err(invalid)?;
 
     let mut double_border = String::new();
@@ -558,7 +558,7 @@ fn arrowhead_marker_id(
         "mk-{diagram_hash}-{}",
         hash(&format!(
             "{arrowhead},{is_target},{},{paint}",
-            c.stroke_width
+            c.rendered_stroke_width()
         ))
     )
 }
@@ -585,9 +585,9 @@ fn arrowhead_marker(
     } else {
         c.src_arrow.as_str()
     };
-    let stroke_width = c.stroke_width as f64;
+    let stroke_width = c.rendered_stroke_width();
     let (width, height) = arrowhead_dimensions(arrowhead, stroke_width);
-    let stroke_attr = format!(r#"stroke-width="{}""#, c.stroke_width);
+    let stroke_attr = format!(r#"stroke-width="{}""#, format_float(stroke_width));
     let path = match arrowhead {
         "arrow" => {
             let mut el = ThemableElement::new("polygon", theme);
@@ -821,7 +821,7 @@ fn arrowhead_marker(
         }
         "cf-one" | "cf-many" | "cf-one-required" | "cf-many-required" => {
             // Go ARM64 fuses 3.0 + sw*1.8.
-            let offset = (c.stroke_width as f64).mul_add(1.8, 3.0);
+            let offset = geo::go_fmadd(stroke_width, 1.8, 3.0);
             let p = |x: f64, y: f64| format!("{},{}", format_float(x), format_float(y));
             let mut modifier;
             if arrowhead == "cf-one-required" || arrowhead == "cf-many-required" {
@@ -915,7 +915,12 @@ fn connection_path<'a>(
     c: &'a TargetConnection,
     shapes: &std::collections::HashMap<&str, &TargetShape>,
 ) -> ConnectionPath<'a, impl Fn(usize) -> Point + use<'a>> {
-    let stroke_width = |id| shapes.get(id).map_or(0, |s| s.stroke_width) as f64;
+    let stroke_width = |id| {
+        shapes
+            .get(id)
+            .copied()
+            .map_or(0.0, TargetShape::rendered_stroke_width)
+    };
     let route = c.route.as_ref().map_or(&[][..], |route| &route[..]);
     ConnectionPath {
         point: move |i: usize| {
@@ -926,7 +931,7 @@ fn connection_path<'a>(
         len: route.len(),
         is_curve: c.is_curve,
         border_radius: c.border_radius.0,
-        stroke_width: c.stroke_width as f64,
+        stroke_width: c.rendered_stroke_width(),
         src_arrow: &c.src_arrow,
         dst_arrow: &c.dst_arrow,
         src_width: stroke_width(c.src.as_str()),
@@ -994,7 +999,7 @@ fn make_border_label_mask(
     label_width: i64,
     label_height: i64,
     b: &geo::Box,
-    stroke_width: i64,
+    stroke_width: f64,
     opacity: f64,
     shape_pos: Option<Point>,
 ) -> String {
@@ -1003,7 +1008,7 @@ fn make_border_label_mask(
     } else {
         "black".into()
     };
-    let mut sw = stroke_width as f64;
+    let mut sw = stroke_width;
     if shape_pos.is_some() {
         sw *= 3.;
     }
@@ -1170,7 +1175,7 @@ pub(crate) fn draw_connection(
         if !defined.contains(&id) {
             let (mut paint, mut cross_paint) = (None, None);
             if let Some((gradient, placement)) = gradient.as_ref().zip(world_to_endpoint) {
-                let sw = c.stroke_width as f64;
+                let sw = c.rendered_stroke_width();
                 let (width, height) = arrowhead_dimensions(arrowhead, sw);
                 let ref_x = marker_ref_x(arrowhead, is_target, sw, width);
                 let mut transform = Matrix::translate(ref_x, height / 2.0).mul(placement);
@@ -1966,7 +1971,7 @@ pub(crate) fn draw_shape(
                 s.label_width,
                 s.label_height,
                 &b,
-                s.stroke_width,
+                s.rendered_stroke_width(),
                 1.0,
                 shape_pos,
             );
@@ -1974,7 +1979,7 @@ pub(crate) fn draw_shape(
         if s.language == "latex" {
             super::latex::shape_label(w, s, sh.as_ref(), theme)?;
         } else if s.language == "markdown" {
-            w.push_str(&markdown.render_shape_label(s, label_tl)?);
+            w.push_str(&markdown.render_shape_label(s, label_tl, sketch)?);
         } else if !s.language.is_empty() {
             super::code::shape_code(w, s, &b, theme)?;
         } else {

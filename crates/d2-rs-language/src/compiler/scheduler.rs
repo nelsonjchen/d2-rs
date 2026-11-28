@@ -110,6 +110,7 @@ impl Compiler {
         }
         let post_start = self.lazy_post_targets.len();
         let inherit_start = self.inheriting_boards.len();
+        let pending_step_start = self.pending_step_copies.len();
         let map = context.read().scope_map.unwrap();
         let has_glob = context.read().key.as_ref().unwrap().read().has_glob();
         if (has_glob || !self.glob_ref_context_stack.is_empty())
@@ -118,6 +119,7 @@ impl Compiler {
             return;
         }
         let mut board_connection = None;
+        let mut previous_steps = None;
         if has_glob {
             if self
                 .glob_ref_context_stack
@@ -130,6 +132,7 @@ impl Compiler {
                 && Self::connects_in_boards(&context.read().key.as_ref().unwrap().read());
             let declared = in_boards && self.get_glob_context(&context).is_none();
             self.glob_ref_context_stack.push(context.clone());
+            previous_steps = self.glob_steps.take();
             let glob = self.ensure_glob_context(context.clone());
             if in_boards {
                 board_connection = Some((glob, declared));
@@ -157,14 +160,18 @@ impl Compiler {
         } else {
             self.compile_field(context.clone())
         }
-        if !has_glob && self.inheriting_boards.len() > inherit_start {
-            let inheriting = self.inheriting_boards.split_off(inherit_start);
-            for field in inheriting {
-                if self.stopped() {
-                    break;
-                }
-                self.open_glob_path_map(field);
+        let inheriting = if has_glob && self.pending_step_copies.len() > pending_step_start {
+            self.pending_step_copies.split_off(pending_step_start)
+        } else if !has_glob && self.inheriting_boards.len() > inherit_start {
+            self.inheriting_boards.split_off(inherit_start)
+        } else {
+            Vec::new()
+        };
+        for field in inheriting {
+            if self.stopped() {
+                break;
             }
+            self.open_glob_path_map(field);
         }
         let root = self.arena.root_map(map);
         let mut settled = self
@@ -190,6 +197,7 @@ impl Compiler {
         }
         if has_glob {
             self.glob_ref_context_stack.pop();
+            self.glob_steps = previous_steps;
         }
     }
     fn take_post_targets(&mut self, start: usize) -> Vec<NodeId> {

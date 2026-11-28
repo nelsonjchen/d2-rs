@@ -65,6 +65,7 @@ pub(crate) fn validate(root: &TargetDiagram) -> Result<(), String> {
                 // Only these fields survive the source legend projection.
                 let projected = TargetConnection {
                     stroke_width: c.stroke_width,
+                    stroke_width_offset: c.stroke_width_offset,
                     stroke_dash: c.stroke_dash,
                     border_radius: c.border_radius,
                     opacity: c.opacity,
@@ -231,7 +232,23 @@ fn opacity(path: &str, value: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn dash(path: &str, value: f64, width: i64) -> Result<(), String> {
+fn stroke_offset(path: &str, width: i64, offset: f64) -> Result<(), String> {
+    if offset > -1.0
+        && offset < 1.0
+        && (width > 0 || offset >= 0.0)
+        && (width < i64::MAX || offset <= 0.0)
+    {
+        return Ok(());
+    }
+    Err(invalid(
+        path,
+        "strokeWidthOffset",
+        number(offset),
+        "must be subpixel and keep stroke width in range",
+    ))
+}
+
+fn dash(path: &str, value: f64, width: f64) -> Result<(), String> {
     if !value.is_finite() || value < 0.0 {
         return Err(invalid(
             path,
@@ -240,8 +257,8 @@ fn dash(path: &str, value: f64, width: i64) -> Result<(), String> {
             "must be finite and non-negative",
         ));
     }
-    if value > 0.0 && width > 0 {
-        let (dash, gap) = svgpath::get_stroke_dash_attributes(width as f64, value);
+    if value > 0.0 && width > 0.0 {
+        let (dash, gap) = svgpath::get_stroke_dash_attributes(width, value);
         if !dash.is_finite() || !gap.is_finite() || dash < 0.0 || gap < 0.0 {
             return Err(invalid(
                 path,
@@ -255,6 +272,22 @@ fn dash(path: &str, value: f64, width: i64) -> Result<(), String> {
 }
 
 fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
+    if let Some(t) = &s.sketch_fill_transition {
+        if !super::sketch::valid_pencil_paint(&t.from) || !super::sketch::valid_pencil_paint(&t.to)
+        {
+            return Err(format!(
+                "render target {path} sketchFillTransition requires solid fills"
+            ));
+        }
+        if !(0.0..=1.0).contains(&t.progress.0) {
+            return Err(invalid(
+                path,
+                "sketchFillTransition.progress",
+                number(t.progress.0),
+                "must be finite and within [0,1]",
+            ));
+        }
+    }
     for (field, value) in [
         ("width", s.width),
         ("height", s.height),
@@ -267,7 +300,8 @@ fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
         }
     }
     opacity(path, s.opacity.0)?;
-    dash(path, s.stroke_dash.0, s.stroke_width)?;
+    stroke_offset(path, s.stroke_width, s.stroke_width_offset.0)?;
+    dash(path, s.stroke_dash.0, s.rendered_stroke_width())?;
     if let Some(ratio) = s.content_aspect_ratio {
         if !ratio.0.is_finite() || ratio.0 <= 0.0 {
             return Err(invalid(
@@ -286,7 +320,9 @@ fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
         s.markdown_strike.as_deref(),
         [s.font_size, s.label_width, s.label_height],
     )?;
-    let half_stroke = s.stroke_width / 2 + s.stroke_width % 2;
+    let stroke =
+        super::target_methods::stroke_width_extent(s.stroke_width, s.stroke_width_offset.0);
+    let half_stroke = stroke / 2 + stroke % 2;
     for (axis, position, dimension) in [("pos.x", s.pos.x, s.width), ("pos.y", s.pos.y, s.height)] {
         if position.checked_sub(half_stroke).is_none() {
             return Err(invalid(
@@ -373,7 +409,8 @@ fn connection_numbers(c: &TargetConnection, path: &str) -> Result<(), String> {
         ));
     }
     opacity(path, c.opacity.0)?;
-    dash(path, c.stroke_dash.0, c.stroke_width)?;
+    stroke_offset(path, c.stroke_width, c.stroke_width_offset.0)?;
+    dash(path, c.stroke_dash.0, c.rendered_stroke_width())?;
     for (field, value) in [
         ("borderRadius", c.border_radius.0),
         ("iconBorderRadius", c.icon_border_radius.0),
@@ -437,7 +474,7 @@ fn validate_connection(c: &TargetConnection, path: &str) -> Result<(), String> {
                 "render target {path}.route[{i}] must contain finite coordinates"
             ));
         }
-        let half_stroke = (c.stroke_width as f64 / 2.0).ceil();
+        let half_stroke = (c.rendered_stroke_width() / 2.0).ceil();
         for (field, value) in [("x", point.x.0), ("y", point.y.0)] {
             if value.floor() - half_stroke <= i64::MIN as f64
                 || value.ceil() + half_stroke >= i64::MAX as f64

@@ -230,6 +230,7 @@ impl<'t> MarkdownRenderer<'t> {
         &mut self,
         s: &TargetShape,
         label_tl: Point,
+        sketch: bool,
     ) -> Result<String, String> {
         let layout = self.layout_label(
             &s.label,
@@ -244,7 +245,7 @@ impl<'t> MarkdownRenderer<'t> {
             s.label_width,
             s.label_height,
             &s.get_font_color(),
-            &s.fill,
+            &super::sketch::markdown_background(s, sketch),
             !s.link.is_empty(),
             s.underline,
             s.underline_progress.map(|value| value.0),

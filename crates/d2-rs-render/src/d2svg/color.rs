@@ -432,7 +432,7 @@ pub(super) struct ConnectionGradient {
 
 impl ConnectionGradient {
     pub(super) fn new(c: &TargetConnection, route: &[Point], base: Gradient) -> Self {
-        let stroke = c.stroke_width as f64;
+        let stroke = c.rendered_stroke_width();
         let (_, src_height) = arrowhead_dimensions(&c.src_arrow, stroke);
         let (_, dst_height) = arrowhead_dimensions(&c.dst_arrow, stroke);
         let min_size = 1.0_f64.max(stroke).max(src_height).max(dst_height);

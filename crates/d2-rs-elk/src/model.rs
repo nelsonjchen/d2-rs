@@ -4,6 +4,7 @@
 
 //! Source-shaped ELK graph records shared by native and WASM adapters.
 
+use crate::wire_coordinates::EdgeMode as WireEdgeMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -305,13 +306,101 @@ impl Serialize for ElkGraph {
         if !self.layout_options.is_null() {
             map.serialize_entry("layoutOptions", &self.layout_options)?;
         }
+        let mode = WireEdgeMode::default().resolve(&self.layout_options);
         if self.children_present || !self.children.is_empty() {
-            map.serialize_entry("children", &self.children)?;
+            map.serialize_entry("children", &WireChildren(&self.children, mode))?;
         }
         if self.edges_present || !self.edges.is_empty() {
-            map.serialize_entry("edges", &self.edges)?;
+            map.serialize_entry("edges", &WireEdges(&self.edges, mode))?;
         }
         map.end()
+    }
+}
+
+// Coordinate modes are inherited from the node that declares the edge list.
+// The empty string is a valid container ID in CONTAINER mode.
+struct WireChildren<'a>(&'a [ElkNode], WireEdgeMode);
+struct WireEdges<'a>(&'a [ElkEdge], WireEdgeMode);
+
+impl Serialize for WireChildren<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+
+        struct Node<'a>(&'a ElkNode, WireEdgeMode);
+        impl Serialize for Node<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let node = self.0;
+                let mode = self
+                    .1
+                    .resolve(node.layout_options.as_ref().unwrap_or(&Value::Null));
+                let mut map = serializer.serialize_map(None)?;
+                map.serialize_entry("id", &node.id)?;
+                map.serialize_entry("x", &node.x)?;
+                map.serialize_entry("y", &node.y)?;
+                map.serialize_entry("width", &node.width)?;
+                map.serialize_entry("height", &node.height)?;
+                if !node.children.is_empty() {
+                    map.serialize_entry("children", &WireChildren(&node.children, mode))?;
+                }
+                if !node.edges.is_empty() {
+                    map.serialize_entry("edges", &WireEdges(&node.edges, mode))?;
+                }
+                if !node.ports.is_empty() {
+                    map.serialize_entry("ports", &node.ports)?;
+                }
+                if !node.labels.is_empty() {
+                    map.serialize_entry("labels", &node.labels)?;
+                }
+                if let Some(options) = &node.layout_options {
+                    map.serialize_entry("layoutOptions", options)?;
+                }
+                map.end()
+            }
+        }
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for node in self.0 {
+            seq.serialize_element(&Node(node, self.1))?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for WireEdges<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+
+        struct WithoutContainer<'a>(&'a ElkEdge);
+        impl Serialize for WithoutContainer<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let edge = self.0;
+                let mut map = serializer.serialize_map(None)?;
+                if !edge.junction_points.is_empty() {
+                    map.serialize_entry("junctionPoints", &edge.junction_points)?;
+                }
+                map.serialize_entry("id", &edge.id)?;
+                map.serialize_entry("sources", &edge.sources)?;
+                map.serialize_entry("targets", &edge.targets)?;
+                if !edge.sections.is_empty() {
+                    map.serialize_entry("sections", &edge.sections)?;
+                }
+                if !edge.labels.is_empty() {
+                    map.serialize_entry("labels", &edge.labels)?;
+                }
+                if let Some(options) = &edge.layout_options {
+                    map.serialize_entry("layoutOptions", options)?;
+                }
+                map.end()
+            }
+        }
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for edge in self.0 {
+            if self.1 == WireEdgeMode::Container || !edge.container.is_empty() {
+                seq.serialize_element(edge)?;
+            } else {
+                seq.serialize_element(&WithoutContainer(edge))?;
+            }
+        }
+        seq.end()
     }
 }
 

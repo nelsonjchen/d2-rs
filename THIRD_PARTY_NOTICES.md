@@ -25,6 +25,9 @@ The live-preview client in `crates/d2-rs-cli/src/watch_static/` is copied from
 the D2 v0.9.0 `d2cli/static/` watch assets and remains under D2's MPL-2.0 terms.
 The corresponding source is the pinned D2 reference checkout.
 
+The MCP guide and viewer in `crates/d2-rs-cli/src/mcp/` come from
+`d2cli/mcpassets/` at D2 v0.10.0. They retain D2's MPL-2.0 terms.
+
 ## Dagro, Dagre, and Graphlib
 
 `crates/d2-rs-dagre` translates the ranking, compound ordering, and

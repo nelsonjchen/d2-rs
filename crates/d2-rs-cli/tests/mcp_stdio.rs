@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Native CLI witnesses from Go D2 v0.10.0 e2etests-cli/mcp_test.go
+//! and d2cli/mcp_{path,transport,render}_test.go.
+
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+fn d2() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_d2-rs"));
+    for key in ["D2_MCP_ROOT", "D2_MCP_NO_UI", "D2_MCP_TIMEOUT"] {
+        command.env_remove(key);
+    }
+    command
+}
+
+fn request(id: i32, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+
+fn call(id: i32, tool: &str, arguments: Value) -> Value {
+    request(id, "tools/call", json!({"name":tool,"arguments":arguments}))
+}
+
+fn initialize() -> [Value; 2] {
+    [
+        request(
+            1,
+            "initialize",
+            json!({"protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"test","version":"0"}}),
+        ),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    ]
+}
+
+fn transcript(
+    mut command: Command,
+    messages: impl IntoIterator<Item = Value>,
+) -> BTreeMap<i64, Value> {
+    let mut child = command
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for message in messages {
+        writeln!(input, "{message}").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let mut replies = BTreeMap::new();
+    for line in output.stdout.as_slice().lines() {
+        let reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        assert_eq!(reply["jsonrpc"], "2.0");
+        let id = reply["id"].as_i64().unwrap();
+        assert!(replies.insert(id, reply).is_none());
+    }
+    replies
+}
+
+#[test]
+fn mcp_flushes_pipeline_checks_after_stdin_closes() {
+    let messages = initialize().into_iter().chain([
+        request(2, "tools/list", json!({})),
+        call(3, "check", json!({"source":"a->b","fmt":true})),
+        call(
+            4,
+            "check",
+            json!({"source":"éé.shape: database","fmt":true}),
+        ),
+        call(5, "check", json!({"source":"a: {","fmt":true})),
+        call(6, "unavailable", json!({})),
+    ]);
+    let replies = transcript(d2(), messages);
+    assert_eq!(replies.len(), 6);
+    let init = &replies[&1]["result"];
+    assert_eq!(init["serverInfo"]["name"], "d2");
+    assert_eq!(init["protocolVersion"], "2025-06-18");
+    assert_eq!(init["capabilities"], json!({"tools":{},"resources":{}}));
+    let tools = replies[&2]["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["guide", "check", "render"]
+    );
+    assert_eq!(tools[2]["_meta"]["ui"]["resourceUri"], "ui://d2/viewer");
+    assert_eq!(
+        replies[&3]["result"]["structuredContent"],
+        json!({
+            "ok":true,"diagnostics":[],"warnings":[],"shapes":2,"connections":1,
+            "formatted":"a -> b\n","changed":true,
+        })
+    );
+    let invalid = &replies[&4]["result"];
+    assert_eq!(invalid["isError"], true);
+    assert_eq!(
+        invalid["structuredContent"]["diagnostics"],
+        json!([{
+            "file":"inline.d2","line":1,"column":13,"end_line":1,"end_column":21,
+            "message":"unknown shape \"database\"","severity":"error",
+        }])
+    );
+    assert_eq!(
+        invalid["structuredContent"]["formatted"],
+        "éé.shape: database\n"
+    );
+    assert_eq!(replies[&5]["result"]["isError"], true);
+    assert!(
+        replies[&5]["result"]["structuredContent"]
+            .get("formatted")
+            .is_none()
+    );
+    assert_eq!(
+        replies[&6]["error"],
+        json!({"code":-32602,"message":"unknown tool \"unavailable\""})
+    );
+}
+
+#[test]
+fn mcp_discovers_on_an_open_stdio_connection() {
+    let mut child = d2()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo":{"name":"test","version":"0"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    for message in [
+        request(1, "server/discover", json!({"_meta":meta})),
+        request(2, "resources/list", json!({"_meta":meta})),
+        request(
+            3,
+            "resources/read",
+            json!({"_meta":meta,"uri":"ui://d2/viewer"}),
+        ),
+    ] {
+        writeln!(input, "{message}").unwrap();
+        let mut line = String::new();
+        assert!(output.read_line(&mut line).unwrap() > 0);
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], message["id"]);
+        let result = &reply["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "d2"
+        );
+        match message["id"].as_i64().unwrap() {
+            1 => assert!(
+                result["supportedVersions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("2025-06-18"))
+            ),
+            2 => assert_eq!(result["resources"][0]["uri"], "ui://d2/viewer"),
+            3 => assert!(
+                result["contents"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<html")
+            ),
+            _ => unreachable!(),
+        }
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn mcp_root_checks_requested_and_opened_file_types() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = std::env::temp_dir().join(format!("d2-rs-mcp-root-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("example.D2"), "x->y").unwrap();
+    fs::write(dir.join("notes.txt"), "must not be compiled").unwrap();
+    symlink("example.D2", dir.join("alias.d2")).unwrap();
+    symlink("notes.txt", dir.join("notes.d2")).unwrap();
+    symlink("../outside.d2", dir.join("escape.d2")).unwrap();
+    let utf16 = "éé.shape: database"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes);
+    fs::write(
+        dir.join("child.d2"),
+        [0xff, 0xfe].into_iter().chain(utf16).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    fs::write(dir.join("entry.d2"), "...@child\n").unwrap();
+
+    let mut command = d2();
+    command
+        .env("D2_MCP_ROOT", &dir)
+        .env("D2_MCP_NO_UI", "true")
+        .env("D2_MCP_TIMEOUT", "600");
+    let replies = transcript(
+        command,
+        initialize().into_iter().chain([
+            request(2, "tools/list", json!({})),
+            call(3, "check", json!({"path":"alias.d2","fmt":true})),
+            call(4, "check", json!({"path":"notes.d2"})),
+            call(5, "check", json!({"source":"a: @notes"})),
+            call(6, "check", json!({"path":"escape.d2"})),
+            call(7, "check", json!({"path":"entry.d2"})),
+        ]),
+    );
+    fs::remove_dir_all(dir).unwrap();
+
+    assert_eq!(replies[&1]["result"]["capabilities"], json!({"tools":{}}));
+    assert!(replies[&2]["result"]["tools"][2].get("_meta").is_none());
+    assert_eq!(
+        replies[&3]["result"]["structuredContent"]["formatted"],
+        "x -> y\n"
+    );
+    for id in [4, 5] {
+        assert!(
+            replies[&id]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("expected a .d2 file")
+        );
+    }
+    assert_eq!(replies[&6]["result"]["isError"], true);
+    let error = &replies[&7]["result"]["structuredContent"]["diagnostics"][0];
+    assert!(
+        error["file"].as_str().unwrap().ends_with("child.d2"),
+        "{error}"
+    );
+    assert_eq!(error["column"], 13);
+    assert_eq!(error["end_column"], 21);
+}
+
+#[test]
+fn mcp_render_returns_the_requested_media_and_correct_board() {
+    use base64::Engine as _;
+    let replies = transcript(
+        d2(),
+        initialize().into_iter().chain([
+            call(2, "render", json!({"source":"a -> b","format":"txt"})),
+            call(3, "render", json!({"source":"a -> b","max_dimension":256})),
+            call(
+                4,
+                "render",
+                json!({"source":"layers: {api: {a -> b}}","target":"api","format":"svg"}),
+            ),
+            call(
+                5,
+                "render",
+                json!({"source":"layers: {api: {x}}","target":"missing"}),
+            ),
+        ]),
+    );
+    let art = &replies[&2]["result"];
+    assert_eq!(art["structuredContent"]["layout"], "elk");
+    assert!(art["content"][0]["text"].as_str().unwrap().contains("┌"));
+    let image = &replies[&3]["result"];
+    let encoded = image["content"][0]["data"].as_str().unwrap();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    assert_eq!(image["content"][0]["mimeType"], "image/png");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let dimensions: Vec<_> = png[16..24]
+        .chunks_exact(4)
+        .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(dimensions.iter().copied().max(), Some(256));
+    assert_eq!(image["structuredContent"]["image_width"], dimensions[0]);
+    assert_eq!(image["structuredContent"]["image_height"], dimensions[1]);
+    let svg = &replies[&4]["result"];
+    assert_eq!(svg["structuredContent"]["board"], "api");
+    assert_eq!(svg["structuredContent"]["boards"], json!([]));
+    assert_eq!(svg["content"][0]["text"], svg["_meta"]["com.d2lang/svg"]);
+    assert!(
+        svg["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("data-d2-version=\"v0.10.0\"")
+    );
+    assert_eq!(
+        replies[&5]["result"]["content"][0]["text"],
+        "board \"missing\" not found. Boards: layers.api"
+    );
+}

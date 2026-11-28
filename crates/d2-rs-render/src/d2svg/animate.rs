@@ -331,6 +331,86 @@ mod tests {
     }
 
     #[test]
+    fn sampled_strokes_keep_fractional_geometry_and_distinct_markers() {
+        // D2 v0.10.0's SVG timeline preserves the fractional part of each
+        // sample in the recursive hash, shaft insets, and arrowhead geometry.
+        let target = br#"{
+            "isFolderOnly": true,
+            "steps": [{
+                "tweenDurationMS": 80,
+                "tweenFrames": [{
+                    "root": {"strokeWidth": 2, "strokeWidthOffset": 0.25, "stroke": "black"},
+                    "shapes": [{
+                        "id": "a", "type": "rectangle", "opacity": 1, "width": 20, "height": 20,
+                        "strokeWidth": 2, "strokeWidthOffset": 0.25, "stroke": "black"
+                    }],
+                    "connections": [{
+                        "id": "one", "src": "a", "srcArrow": "none", "dstArrow": "triangle",
+                        "strokeWidth": 2, "strokeWidthOffset": 0.25, "stroke": "black", "opacity": 1,
+                        "route": [{"x": 20, "y": 10}, {"x": 100, "y": 10}]
+                    }, {
+                        "id": "two", "src": "a", "srcArrow": "none", "dstArrow": "triangle",
+                        "strokeWidth": 2, "strokeWidthOffset": 0.5, "stroke": "black", "opacity": 1,
+                        "route": [{"x": 20, "y": 20}, {"x": 100, "y": 20}]
+                    }]
+                }],
+                "shapes": [{
+                    "id": "a", "type": "rectangle", "opacity": 1, "width": 20, "height": 20,
+                    "strokeWidth": 2, "stroke": "black"
+                }]
+            }]
+        }"#;
+        let options = crate::RenderOptions {
+            pad: 0.,
+            ..Default::default()
+        };
+        let render = |bytes: &[u8]| super::super::render_cli_animated(bytes, &options, false, 100);
+        let svg = String::from_utf8(render(target).unwrap()).unwrap();
+        let doc = roxmltree::Document::parse(&svg).unwrap();
+        assert!(svg.contains("d2Transition-d2-1632514970-0"));
+        assert!(svg.contains(r#"viewBox="-6 -6 112 32""#));
+        assert!(svg.contains(r#"stroke-width="2.25""#));
+        assert!(svg.contains(r#"style="stroke-width:2;""#));
+
+        let cases = [
+            ("M 22.25 10 L 96.625 10", "2.25", "10.75", "13"),
+            ("M 22.375 20 L 96.25 20", "2.5", "11.5", "14"),
+        ];
+        for (route, stroke, width, height) in cases {
+            let shaft = doc
+                .descendants()
+                .find(|node| node.attribute("d") == Some(route))
+                .unwrap();
+            assert_eq!(
+                shaft.attribute("style").unwrap(),
+                format!("stroke-width:{stroke};"),
+            );
+            let marker_id = shaft
+                .attribute("marker-end")
+                .unwrap()
+                .strip_prefix("url(#")
+                .unwrap()
+                .strip_suffix(')')
+                .unwrap();
+            let marker = doc
+                .descendants()
+                .find(|node| node.attribute("id") == Some(marker_id))
+                .unwrap();
+            assert_eq!(marker.attribute("markerWidth"), Some(width));
+            assert_eq!(marker.attribute("markerHeight"), Some(height));
+        }
+
+        let mut invalid: serde_json::Value = serde_json::from_slice(target).unwrap();
+        invalid["steps"][0]["tweenFrames"][0]["root"]["strokeWidthOffset"] = 1.into();
+        let invalid = serde_json::to_vec(&invalid).unwrap();
+        let error = render(&invalid).unwrap_err();
+        assert!(
+            error.contains("strokeWidthOffset has invalid value 1: must be subpixel"),
+            "{error}",
+        );
+    }
+
+    #[test]
     fn sampled_underlines_follow_plain_lines_and_markdown_runs() {
         let plain = serde_json::json!({
             "id": "plain", "type": "rectangle", "opacity": 1,
@@ -443,6 +523,53 @@ mod tests {
         let error = render(&target).unwrap_err();
         assert!(
             error.contains("markdownStrike.plainRanges must be ordered"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sampled_sketch_fill_erases_over_clear_paper() {
+        let shape = serde_json::json!({
+            "id": "a", "type": "rectangle", "opacity": 1, "width": 80, "height": 40,
+            "strokeWidth": 2, "stroke": "black", "fill": "#fecd86",
+        });
+        let mut sample = shape.clone();
+        sample["sketchFillTransition"] =
+            serde_json::json!({"from": "#fecd86", "to": "transparent", "progress": 0.25});
+        let mut endpoint = shape.clone();
+        endpoint["fill"] = "transparent".into();
+        let mut target = serde_json::json!({
+            "shapes": [shape],
+            "steps": [{
+                "shapes": [endpoint], "tweenDurationMS": 40,
+                "tweenFrames": [{"shapes": [sample]}],
+            }]
+        });
+        let options = crate::RenderOptions::default();
+        let render = |target: &serde_json::Value| {
+            super::super::render_cli_animated(target.to_string().as_bytes(), &options, true, 80)
+        };
+        let svg = String::from_utf8(render(&target).unwrap()).unwrap();
+        let frames: Vec<_> = svg
+            .split(r#"style="animation: d2Transition-"#)
+            .skip(1)
+            .collect();
+        assert_eq!(frames.len(), 3);
+        // v0.10.0 SamplePencilFill draws the inverse 75% pass at this point
+        // in an erase. The release's first stroke uses the settled band width.
+        assert!(frames[1].contains(r#"d="M10.398134 -8L13.601866 -8L-6.398134 12"#));
+        assert!(frames[1].contains(r#"<rect width="80" height="40" fill="transparent" />"#));
+        assert!(frames[1].contains(r##"<use fill="#fecd86" href="#pencil-"##));
+        assert!(frames[1].contains(r#"fill="url(#pencil-"#));
+        assert!(!frames[0].contains("pencil-"));
+        assert!(!frames[2].contains("pencil-"));
+
+        let transition =
+            &mut target["steps"][0]["tweenFrames"][0]["shapes"][0]["sketchFillTransition"];
+        transition["to"] = "url(#other-paint)".into();
+        let error = render(&target).unwrap_err();
+        assert!(
+            error.contains("sketchFillTransition requires solid fills"),
             "{error}"
         );
     }

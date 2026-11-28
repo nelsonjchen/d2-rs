@@ -144,7 +144,7 @@ pub(crate) fn shape_code(
         rect.style = format!(
             "fill:{};stroke-width:{};",
             chroma_style::background(dark),
-            s.stroke_width
+            format_float(s.rendered_stroke_width())
         );
         w.push_str(&rect.render());
         // Padding = 0.5em

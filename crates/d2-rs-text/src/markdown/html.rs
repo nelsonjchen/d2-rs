@@ -10,6 +10,7 @@ use super::{
     context::{Context, NodeKind},
     text::Segment,
 };
+use std::borrow::Cow;
 use std::fmt::Write;
 
 fn entity(name: &[u8]) -> Option<&'static str> {
@@ -138,6 +139,15 @@ impl HtmlBytes {
     fn push_bytes(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes);
     }
+    // Goldmark's HTML writer replaces NUL in both raw inline tags and blocks.
+    fn push_raw_html(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.split(|byte| *byte == 0);
+        self.push_bytes(chunks.next().unwrap_or_default());
+        for chunk in chunks {
+            self.push('\u{fffd}');
+            self.push_bytes(chunk);
+        }
+    }
 }
 impl std::fmt::Write for HtmlBytes {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
@@ -215,7 +225,7 @@ fn destination(value: Option<&Bytes>) -> Option<Vec<u8>> {
 // including incomplete leading-byte consumption and retained invalid leads.
 const URL_ESCAPE_TABLE: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1,
     0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -234,91 +244,75 @@ const UTF8_LEN_TABLE: [u8; 256] = [
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
     3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 99, 99, 99, 99, 99, 99, 99, 99,
 ];
-fn resolve_url_references(source: &[u8]) -> Vec<u8> {
-    let mut numeric = Vec::new();
-    let mut at = 0;
-    while at < source.len() {
-        if source[at..].starts_with(b"&#") {
-            let hex = source
-                .get(at + 2)
-                .is_some_and(|byte| matches!(byte, b'x' | b'X'));
-            let start = at + if hex { 3 } else { 2 };
-            let mut end = start;
-            while source.get(end).is_some_and(|byte| {
-                if hex {
-                    byte.is_ascii_hexdigit()
-                } else {
-                    byte.is_ascii_digit()
-                }
-            }) {
-                end += 1;
-            }
-            if end > start && source.get(end) == Some(&b';') && (hex || end - start < 8) {
-                let digits = std::str::from_utf8(&source[start..end]).unwrap();
-                let radix = if hex {
-                    16
-                } else if digits.starts_with('0') {
-                    8
-                } else {
-                    10
-                };
-                let value = match u32::from_str_radix(digits, radix) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        if matches!(error.kind(), std::num::IntErrorKind::PosOverflow) {
-                            u32::MAX
-                        } else {
-                            0
-                        }
-                    }
-                };
-                let rune = char::from_u32(value)
-                    .filter(|rune| *rune != '\0')
-                    .unwrap_or('\u{fffd}');
-                numeric.extend_from_slice(rune.encode_utf8(&mut [0; 4]).as_bytes());
-                at = end + 1;
-                continue;
-            }
+fn url_reference<'a>(suffix: &[u8], rune: &'a mut [u8; 4]) -> Option<(usize, &'a [u8])> {
+    if let Some(number) = suffix.strip_prefix(b"#") {
+        let (digits, radix, max_digits) = match number {
+            [b'x' | b'X', digits @ ..] => (digits, 16, 6),
+            digits => (digits, 10, 7),
+        };
+        let length = digits
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit() || radix == 16 && byte.is_ascii_hexdigit())
+            .count();
+        if length == 0 || length > max_digits || digits.get(length) != Some(&b';') {
+            return None;
         }
-        numeric.push(source[at]);
-        at += 1;
+        let value =
+            u32::from_str_radix(std::str::from_utf8(&digits[..length]).ok()?, radix).ok()?;
+        let scalar = char::from_u32(value)
+            .filter(|&value| value != '\0')
+            .unwrap_or('\u{fffd}');
+        return Some((
+            suffix.len() - digits.len() + length + 1,
+            scalar.encode_utf8(rune).as_bytes(),
+        ));
     }
-    let mut output = Vec::new();
-    at = 0;
-    while at < numeric.len() {
-        if numeric[at] == b'&' && numeric.get(at + 1) != Some(&b'#') {
-            let mut end = at + 1;
-            while numeric.get(end).is_some_and(u8::is_ascii_alphanumeric) {
-                end += 1;
-            }
-            if end > at + 1 && numeric.get(end) == Some(&b';') {
-                if let Some(value) = entity(&numeric[at + 1..=end]) {
-                    output.extend_from_slice(value.as_bytes());
-                    at = end + 1;
-                    continue;
-                }
-            }
-        }
-        output.push(numeric[at]);
-        at += 1;
+    let end = suffix
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    if suffix.get(end) != Some(&b';') {
+        return None;
     }
-    output
+    entity(&suffix[..=end]).map(|value| (end + 1, value.as_bytes()))
 }
 
-fn url_escape(input: &[u8], resolve: bool) -> Vec<u8> {
-    let value = if resolve {
-        let mut unescaped = Vec::with_capacity(input.len());
-        let mut at = 0;
-        while at < input.len() {
-            if input[at] == b'\\' && input.get(at + 1).is_some_and(u8::is_ascii_punctuation) {
-                at += 1;
+// Goldmark v2's DefaultDecoder decodes escapes and references in source order.
+fn decode_url_destination(source: &[u8]) -> Cow<'_, [u8]> {
+    let mut decoded = Vec::new();
+    let mut pending = 0;
+    let mut at = 0;
+    while at < source.len() {
+        let mut rune = [0; 4];
+        let replacement = match source[at] {
+            b'\\' if source.get(at + 1).is_some_and(u8::is_ascii_punctuation) => {
+                Some((1, &source[at + 1..at + 2]))
             }
-            unescaped.push(input[at]);
+            b'&' => url_reference(&source[at + 1..], &mut rune),
+            _ => None,
+        };
+        if let Some((length, bytes)) = replacement {
+            decoded.extend_from_slice(&source[pending..at]);
+            decoded.extend_from_slice(bytes);
+            at += length + 1;
+            pending = at;
+        } else {
             at += 1;
         }
-        resolve_url_references(&unescaped)
+    }
+    if pending == 0 {
+        Cow::Borrowed(source)
     } else {
-        input.to_vec()
+        decoded.extend_from_slice(&source[pending..]);
+        Cow::Owned(decoded)
+    }
+}
+
+fn url_escape(input: &[u8], resolve: bool) -> Cow<'_, [u8]> {
+    let value = if resolve {
+        decode_url_destination(input)
+    } else {
+        Cow::Borrowed(input)
     };
     let mut output = Vec::new();
     let mut copied = false;
@@ -330,7 +324,11 @@ fn url_escape(input: &[u8], resolve: bool) -> Vec<u8> {
             at += 1;
             continue;
         }
-        if byte == b'%' && at + 2 < value.len() && value[at + 1].is_ascii_hexdigit() {
+        if byte == b'%'
+            && value
+                .get(at + 1..at + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        {
             at += 3;
             continue;
         }
@@ -339,9 +337,13 @@ fn url_escape(input: &[u8], resolve: bool) -> Vec<u8> {
             at += 1;
             continue;
         }
-        if byte == b' ' {
+        if matches!(byte, b' ' | b'&' | b'\'') {
             output.extend_from_slice(&value[pending..at]);
-            output.extend_from_slice(b"%20");
+            output.extend_from_slice(match byte {
+                b' ' => b"%20",
+                b'&' => b"&amp;",
+                _ => b"'",
+            });
             copied = true;
             at += 1;
             pending = at;
@@ -378,7 +380,7 @@ fn url_escape(input: &[u8], resolve: bool) -> Vec<u8> {
         if pending < value.len() {
             output.extend_from_slice(&value[pending..]);
         }
-        output
+        Cow::Owned(output)
     } else {
         value
     }
@@ -487,7 +489,7 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
         NodeKind::Link(link) => {
             output.push_str("<a href=\"");
             if let Some(value) = destination(link.destination.as_ref()) {
-                escape_raw(&url_escape(&value, true), output);
+                output.push_bytes(&url_escape(&value, true));
             }
             output.push('"');
             if let Some(title) = destination(link.title.as_ref()) {
@@ -502,7 +504,7 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
         NodeKind::Image(link) => {
             output.push_str("<img src=\"");
             if let Some(value) = destination(link.destination.as_ref()) {
-                escape_raw(&url_escape(&value, true), output);
+                output.push_bytes(&url_escape(&value, true));
             }
             output.push_str("\" alt=\"");
             render_children(context, node, source, output);
@@ -515,14 +517,14 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
             if link.typ == 1 && link.protocol.is_none() {
                 output.push_str("mailto:");
             }
-            escape_raw(&url_escape(&href.bytes(), false), output);
+            output.push_bytes(&url_escape(&href.bytes(), false));
             output.push_str("\">");
             escape_text(&label.bytes(), output);
             output.push_str("</a>");
         }
         NodeKind::RawHtml { segments } => {
             for segment in segments {
-                output.push_bytes(&segment_text(segment, source));
+                output.push_raw_html(&segment_text(segment, source));
             }
         }
         NodeKind::HtmlBlock {
@@ -531,13 +533,7 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
             ..
         } => {
             for line in lines.into_iter().chain(closure_line) {
-                for byte in segment_text(line, source) {
-                    if byte == 0 {
-                        output.push('\u{fffd}');
-                    } else {
-                        output.0.push(byte);
-                    }
-                }
+                output.push_raw_html(&segment_text(line, source));
             }
         }
         NodeKind::ThematicBreak => output.push_str("<hr />\n"),

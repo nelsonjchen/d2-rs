@@ -94,6 +94,47 @@ fn board_group_connection_globs_apply_in_earlier_and_later_boards() {
 }
 
 #[test]
+fn reopened_steps_replay_globs_declared_after_their_base_was_copied() {
+    // v0.10.0 d2ir/board_glob_test.go: step-applications/compiled-again.
+    let (compiler, root) = compiled("steps: {s1: {x}; s2: {y}}\n*.k\nsteps: {*: {z}}");
+    for (name, expected) in [
+        ("steps.s1", &["x", "x.k", "z", "z.k"][..]),
+        ("steps.s2", &["x", "x.k", "y", "y.k", "z", "z.k"][..]),
+    ] {
+        let board = compiler::resolve_board_target(&compiler, root, name).unwrap();
+        let graph = compiler::lower_graph(&compiler, board).unwrap();
+        let mut nodes: Vec<_> = graph.nodes().map(|(_, n)| n.external_id.as_str()).collect();
+        nodes.sort_unstable();
+        assert_eq!(nodes, expected, "{name}");
+    }
+}
+
+#[test]
+fn rejected_board_filter_preserves_base_inheritance() {
+    // v0.10.0 d2ir/board_glob_test.go: filters/failing.
+    let (compiler, root) = compiled("r\nscenarios: {*: {&label: Z; k}; w: {x}}");
+    let board = compiler::resolve_board_target(&compiler, root, "scenarios.w").unwrap();
+    let graph = compiler::lower_graph(&compiler, board).unwrap();
+    let mut nodes: Vec<_> = graph.nodes().map(|(_, n)| n.external_id.as_str()).collect();
+    nodes.sort_unstable();
+    assert_eq!(nodes, ["r", "x"]);
+}
+
+#[test]
+fn mapless_steps_copy_the_completed_glob_connection() {
+    // v0.10.0 d2ir/board_glob_test.go: no-map/steps-connection.
+    let (compiler, root) = compiled("steps: {1; 2}\nsteps.*.x -> steps.*.y");
+    for path in ["steps.1", "steps.2"] {
+        let board = compiler::resolve_board_target(&compiler, root, path).unwrap();
+        let graph = compiler::lower_graph(&compiler, board).unwrap();
+        assert_eq!(graph.edges().len(), 1, "{path}");
+        let (_, edge) = graph.edges().next().unwrap();
+        assert_eq!(graph.node(edge.source).unwrap().external_id, "x");
+        assert_eq!(graph.node(edge.target).unwrap().external_id, "y");
+    }
+}
+
+#[test]
 fn resolves_nested_board_paths_without_flattening_the_root() {
     let (compiler, root) =
         compiled("root: { label: root }\nlayers: { architecture: { service: { label: api } } }\n");

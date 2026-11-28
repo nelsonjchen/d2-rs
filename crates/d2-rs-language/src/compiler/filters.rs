@@ -56,6 +56,8 @@ impl Compiler {
         let Some(source) = source.filter(|m| m.read().has_filter()) else {
             return true;
         };
+        let created_board = self.arena.map(node).is_none()
+            && matches!(self.arena.board_kind(node), "scenario" | "step");
         let dst = if matches!(self.arena.node(node), Node::Edge(_)) {
             self.ensure_edge_map(node)
         } else {
@@ -65,6 +67,19 @@ impl Compiler {
         let scope = context.read().scope_ast.clone().unwrap();
         let ok = self.filter_map(dst, source, scope);
         self.map_ref_context_stack.pop();
+        if created_board {
+            if ok {
+                if let Some(base) = self.glob_board_base(node) {
+                    self.overlay_board(Some(base), node);
+                }
+            } else if let Node::Map(map) = self.arena.node(dst)
+                && map.fields.as_ref().is_none_or(Vec::is_empty)
+                && map.edges.as_ref().is_none_or(Vec::is_empty)
+            {
+                // Leave base copying to the board's own declaration.
+                self.arena.set_composite(node, None);
+            }
+        }
         ok
     }
     fn filter(&mut self, context: Shared<RefContext>) -> bool {

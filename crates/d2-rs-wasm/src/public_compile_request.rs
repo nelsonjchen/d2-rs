@@ -5,7 +5,7 @@ use base64::{
     engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
 };
 use d2_rs_core::quote_go_bytes;
-use d2_rs_text::d2fonts::{CustomFonts, FontStyle};
+use d2_rs_text::d2fonts::{CustomFonts, FontStyle, add_font_family};
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},
@@ -21,16 +21,13 @@ const FONT_FIELDS: [(&str, FontStyle); 4] = [
 ];
 
 thread_local! {
-    static PUBLIC_FONTS: RefCell<CustomFonts> = RefCell::new(CustomFonts::default());
+    static PUBLIC_FONTS: RefCell<Option<CustomFonts>> = const { RefCell::new(None) };
 }
 
 fn register_fonts_and_initialize_ruler(fonts: &CustomFonts) -> Result<(), String> {
-    if fonts.regular.is_empty() {
-        return Ok(());
-    }
     PUBLIC_FONTS.with(|state| {
         let mut current = state.borrow_mut();
-        if *current == *fonts {
+        if current.as_ref() == Some(fonts) {
             return Ok(());
         }
         // v0.10.0 AddFontFamily stages all encodings before the swap.
@@ -50,8 +47,17 @@ fn register_fonts_and_initialize_ruler(fonts: &CustomFonts) -> Result<(), String
                 return Err(format!("text ruler cannot be initialized: {error}"));
             }
         }
-        fonts.register()?;
-        *current = fonts.clone();
+        // A present, empty snapshot installs the bundled faces under "custom".
+        // The shared CustomFonts registration skips empty maps.
+        let face = |style| fonts.regular.get(&style).map(Vec::as_slice);
+        add_font_family(
+            "custom",
+            face(FontStyle::Regular),
+            face(FontStyle::Italic),
+            face(FontStyle::Bold),
+            face(FontStyle::Semibold),
+        )?;
+        *current = Some(fonts.clone());
         Ok(())
     })
 }
@@ -453,26 +459,46 @@ fn compile_fonts(options: &Map<String, Value>) -> Result<(), String> {
             .collect(),
         ..Default::default()
     };
+    if fonts.regular.is_empty() {
+        return Ok(());
+    }
     register_fonts_and_initialize_ruler(&fonts)
 }
 
-pub(super) fn render_fonts(value: Option<&Value>) -> Result<CustomFonts, String> {
-    let Some(snapshot) = value.filter(|value| !value.is_null()) else {
+pub(super) fn render_fonts(fonts: Option<CustomFonts>) -> Result<CustomFonts, String> {
+    let Some(fonts) = fonts else {
         return Ok(CustomFonts::default());
     };
-    let snapshot = snapshot.as_object().ok_or("invalid JSON input")?;
-    let mut fonts = CustomFonts::default();
-    for (_, style) in FONT_FIELDS {
-        if let Some(value) = snapshot
-            .iter()
-            .find_map(|(key, value)| (fold_field_name(key) == style.as_str()).then_some(value))
-            && let Some(bytes) = decode_bytes(value.clone()).map_err(|_| "invalid JSON input")?
-        {
-            fonts.regular.insert(style, bytes);
-        }
-    }
     register_fonts_and_initialize_ruler(&fonts)?;
     Ok(fonts)
+}
+
+pub(super) struct SavedFonts<'a>(pub &'a mut CustomFonts);
+
+impl<'de> Visitor<'de> for SavedFonts<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("customFonts object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            let key = fold_field_name(&key);
+            let Some((_, style)) = FONT_FIELDS.iter().find(|(_, style)| style.as_str() == key)
+            else {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            };
+            let bytes = decode_bytes(map.next_value()?).map_err(serde::de::Error::custom)?;
+            if let Some(bytes) = bytes {
+                self.0.regular.insert(*style, bytes);
+            } else {
+                self.0.regular.remove(style);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Check the SFNT directory and checksums before registering or measuring a

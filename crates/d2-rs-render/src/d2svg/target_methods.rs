@@ -23,18 +23,26 @@ pub(crate) const MIN_ARROWHEAD_STROKE_WIDTH: f64 = 2.0;
 pub(crate) const ARROWHEAD_PADDING: f64 = 2.0;
 pub(crate) const CONNECTION_ICON_LABEL_GAP: i64 = 8;
 
-/// d2target.Point arithmetic is int; Go `int(math.Ceil(float64(n)/2.))`.
+/// StrokeWidthExtent rounds a validated fractional stroke outward for integer bounds.
+pub(super) fn stroke_width_extent(width: i64, offset: f64) -> i64 {
+    width + i64::from(offset > 0.0)
+}
+
 fn half_ceil(n: i64) -> i64 {
-    (n as f64 / 2.0).ceil() as i64
+    n / 2 + n % 2
 }
 
 impl TargetShape {
+    pub(crate) fn rendered_stroke_width(&self) -> f64 {
+        self.stroke_width as f64 + self.stroke_width_offset.0
+    }
+
     /// Shape.CSSStyle.
     pub(crate) fn css_style(&self) -> String {
-        let mut out = format!("stroke-width:{};", self.stroke_width);
+        let stroke_width = self.rendered_stroke_width();
+        let mut out = format!("stroke-width:{};", format_float(stroke_width));
         if self.stroke_dash.0 != 0.0 {
-            let (dash, gap) =
-                get_stroke_dash_attributes(self.stroke_width as f64, self.stroke_dash.0);
+            let (dash, gap) = get_stroke_dash_attributes(stroke_width, self.stroke_dash.0);
             out += &format!(
                 "stroke-dasharray:{},{};",
                 format_float(dash),
@@ -134,15 +142,20 @@ impl TargetShape {
 }
 
 impl TargetConnection {
+    pub(crate) fn rendered_stroke_width(&self) -> f64 {
+        self.stroke_width as f64 + self.stroke_width_offset.0
+    }
+
     /// Connection.CSSStyle.
     pub(crate) fn css_style(&self) -> String {
-        let mut out = format!("stroke-width:{};", self.stroke_width);
+        let stroke_width = self.rendered_stroke_width();
+        let mut out = format!("stroke-width:{};", format_float(stroke_width));
         let mut stroke_dash = self.stroke_dash.0;
         if stroke_dash == 0.0 && self.animated {
             stroke_dash = 5.0;
         }
         if stroke_dash != 0.0 {
-            let (dash, gap) = get_stroke_dash_attributes(self.stroke_width as f64, stroke_dash);
+            let (dash, gap) = get_stroke_dash_attributes(stroke_width, stroke_dash);
             if self.animated {
                 let direction = if self.src_arrow != "none" && self.dst_arrow == "none" {
                     10.0
@@ -202,7 +215,7 @@ impl TargetConnection {
         Position::from_string(&self.label_position)
             .try_get_point_on_route(
                 route,
-                self.stroke_width as f64,
+                self.rendered_stroke_width(),
                 self.label_percentage.0,
                 self.label_width as f64,
                 self.label_height as f64,
@@ -229,7 +242,7 @@ impl TargetConnection {
         Position::from_string(self.icon_position.as_deref().unwrap_or(""))
             .try_get_point_on_route(
                 route,
-                self.stroke_width as f64,
+                self.rendered_stroke_width(),
                 -1.0,
                 DEFAULT_ICON_SIZE as f64,
                 DEFAULT_ICON_SIZE as f64,
@@ -267,7 +280,7 @@ impl TargetConnection {
         } else {
             0.0
         };
-        let stroke_width = self.stroke_width as f64;
+        let stroke_width = self.rendered_stroke_width();
         let (mut label_tl, _) =
             Position::UnlockedTop.get_point_on_route(&route, stroke_width, position, width, height);
         let mut arrow_size = 0.0;
@@ -370,7 +383,8 @@ impl TargetDiagram {
         let (mut x1, mut y1) = (i64::from(i32::MAX), i64::from(i32::MAX));
         let (mut x2, mut y2) = (i64::from(i32::MIN), i64::from(i32::MIN));
         for s in shapes {
-            let half = half_ceil(s.stroke_width);
+            let stroke = stroke_width_extent(s.stroke_width, s.stroke_width_offset.0);
+            let half = half_ceil(stroke);
             x1 = x1.min(s.pos.x - half);
             y1 = y1.min(s.pos.y - half);
             x2 = x2.max(s.pos.x + s.width + half);
@@ -379,7 +393,7 @@ impl TargetDiagram {
                 let head_radius = (s.width as f64 * 0.22) as i64;
                 let head_center_y = (s.height as f64 * 0.18) as i64;
                 let head_top = s.pos.y + head_center_y - head_radius;
-                y1 = y1.min(head_top - s.stroke_width);
+                y1 = y1.min(head_top - stroke);
             }
             if !s.tooltip.is_empty() || !s.link.is_empty() {
                 if !s.tooltip_position_str().is_empty() {
@@ -393,8 +407,8 @@ impl TargetDiagram {
                     x2 = x2.max(max_x);
                     y2 = y2.max(max_y);
                 } else {
-                    y1 = y1.min(s.pos.y - s.stroke_width - 16);
-                    x2 = x2.max(s.pos.x + s.stroke_width + s.width + 16);
+                    y1 = y1.min(s.pos.y - stroke - 16);
+                    x2 = x2.max(s.pos.x + stroke + s.width + 16);
                 }
             }
             if s.shadow {
@@ -407,12 +421,12 @@ impl TargetDiagram {
                 } else {
                     THREE_DEE_OFFSET
                 };
-                y1 = y1.min(s.pos.y - offset_y - s.stroke_width);
-                x2 = x2.max(s.pos.x + THREE_DEE_OFFSET + s.width + s.stroke_width);
+                y1 = y1.min(s.pos.y - offset_y - stroke);
+                x2 = x2.max(s.pos.x + THREE_DEE_OFFSET + s.width + stroke);
             }
             if s.multiple {
-                y1 = y1.min(s.pos.y - MULTIPLE_OFFSET - s.stroke_width);
-                x2 = x2.max(s.pos.x + MULTIPLE_OFFSET + s.width + s.stroke_width);
+                y1 = y1.min(s.pos.y - MULTIPLE_OFFSET - stroke);
+                x2 = x2.max(s.pos.x + MULTIPLE_OFFSET + s.width + stroke);
             }
             if let Some(icon) = s.exterior_icon_bounds() {
                 x1 = x1.min(icon.top_left.x.floor() as i64);
@@ -446,7 +460,7 @@ impl TargetDiagram {
             }
         }
         for c in self.connections_slice() {
-            let half = half_ceil(c.stroke_width);
+            let half = half_ceil(stroke_width_extent(c.stroke_width, c.stroke_width_offset.0));
             let route = c.route_points();
             for point in &route {
                 x1 = x1.min(point.x.floor() as i64 - half);

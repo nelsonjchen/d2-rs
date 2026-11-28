@@ -113,6 +113,8 @@ pub struct Compiler {
     pub glob_context_stack: Vec<Vec<GlobId>>,
     pub glob_ref_context_stack: Vec<Shared<RefContext>>,
     inheriting_boards: Vec<NodeId>,
+    pending_step_copies: Vec<NodeId>,
+    glob_steps: Option<HashSet<NodeId>>,
     pub lazy_glob_being_applied: bool,
     pub lazy_glob_target: Option<NodeId>,
 }

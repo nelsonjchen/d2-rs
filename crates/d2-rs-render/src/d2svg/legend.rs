@@ -288,6 +288,7 @@ fn legend_connection_icon(
         dst_arrow: c.dst_arrow.clone(),
         stroke_dash: c.stroke_dash,
         stroke_width: c.stroke_width,
+        stroke_width_offset: c.stroke_width_offset,
         stroke: c.stroke.clone(),
         fill: c.fill.clone(),
         border_radius: c.border_radius,

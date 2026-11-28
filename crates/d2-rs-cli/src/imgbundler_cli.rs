@@ -126,8 +126,28 @@ pub(super) fn raster_preview(
     svg: &[u8],
     options: &d2_rs_render::RenderOptions,
 ) -> Result<Vec<u8>, String> {
-    const MAX_SOURCE: usize = 32 << 20;
     const MAX_OUTPUT: usize = 192 << 20;
+    raster_preview_with_limit(svg, MAX_OUTPUT, |source| {
+        if options.unavailable_images.contains(source) {
+            return Ok((
+                "image/svg+xml",
+                d2_rs_scenebuild::UNAVAILABLE_IMAGE_SVG.as_bytes(),
+            ));
+        }
+        let bytes = options.asset_data.get(source).ok_or_else(|| {
+            format!("preview image {source:?} was not resolved by the native scene")
+        })?;
+        Ok((raster_asset::resource_mime(bytes), bytes.as_slice()))
+    })?
+    .ok_or_else(|| format!("expanded output bytes exceed limit {MAX_OUTPUT}"))
+}
+
+pub(super) fn raster_preview_with_limit<'a>(
+    svg: &[u8],
+    max_output: usize,
+    image: impl Fn(&str) -> Result<(&'a str, &'a [u8]), String>,
+) -> Result<Option<Vec<u8>>, String> {
+    const MAX_SOURCE: usize = 32 << 20;
     const PREFIX: &[u8] = b"<image href=\"";
     let context = || match watch::active_cancellation_token().and_then(|token| token.error()) {
         Some(error) => Err(error.to_string()),
@@ -139,6 +159,9 @@ pub(super) fn raster_preview(
             "source bytes {} exceed limit {MAX_SOURCE}",
             svg.len()
         ));
+    }
+    if svg.len() > max_output {
+        return Ok(None);
     }
     let mut references = Vec::new();
     let mut resources = BTreeMap::<String, (&str, &[u8], usize)>::new();
@@ -169,28 +192,21 @@ pub(super) fn raster_preview(
         }
         let source = imgbundler::decode_href(&raw);
         if !resources.contains_key(&source) {
-            let (mime, bytes) = if options.unavailable_images.contains(&source) {
-                (
-                    "image/svg+xml",
-                    d2_rs_scenebuild::UNAVAILABLE_IMAGE_SVG.as_bytes(),
-                )
-            } else {
-                let bytes = options.asset_data.get(&source).ok_or_else(|| {
-                    format!("preview image {source:?} was not resolved by the native scene")
-                })?;
-                (raster_asset::resource_mime(bytes), bytes.as_slice())
-            };
+            let (mime, bytes) = image(&source)?;
             let uri_bytes = 5 + mime.len() + 8 + bytes.len().div_ceil(3) * 4;
-            if uri_bytes > MAX_OUTPUT {
-                return Err(format!("expanded output bytes exceed limit {MAX_OUTPUT}"));
+            if uri_bytes > max_output {
+                return Ok(None);
             }
             resources.insert(source.clone(), (mime, bytes, uri_bytes));
         }
-        output_bytes = output_bytes
+        let Some(expanded) = output_bytes
             .checked_sub(length)
             .and_then(|n| n.checked_add(resources[&source].2))
-            .filter(|n| *n <= MAX_OUTPUT)
-            .ok_or_else(|| format!("expanded output bytes exceed limit {MAX_OUTPUT}"))?;
+            .filter(|n| *n <= max_output)
+        else {
+            return Ok(None);
+        };
+        output_bytes = expanded;
         references.push((start, end, source));
     }
     let mut encoded = BTreeMap::new();
@@ -213,7 +229,7 @@ pub(super) fn raster_preview(
     }
     result.extend_from_slice(&svg[copied..]);
     context()?;
-    Ok(result)
+    Ok(Some(result))
 }
 
 #[cfg(test)]

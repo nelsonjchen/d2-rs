@@ -4,12 +4,14 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"os"
+	"reflect"
+
 	"github.com/yuin/goldmark/v2/ast"
 	"github.com/yuin/goldmark/v2/extension"
 	"github.com/yuin/goldmark/v2/parser"
 	"github.com/yuin/goldmark/v2/text"
-	"os"
-	"reflect"
 )
 
 type call struct {
@@ -27,9 +29,9 @@ func evaluate(q request) any {
 	if err != nil {
 		panic(err)
 	}
-	segments := text.NewSegments()
-	segments.AppendAll(q.Segments)
-	reader := text.NewBlockReader(source, segments)
+	reader := text.NewBlockReader(source, q.Segments, text.NewDecoder())
+	// The bare context exercises the inline entry points without the full
+	// parser's delimiter fast path.
 	pc := parser.NewContext()
 	root := ast.NewParagraph()
 	nodes := []ast.Node{root}
@@ -56,24 +58,50 @@ func evaluate(q request) any {
 		for _, n := range nodes {
 			var data any = map[string]any{"kind": "Container"}
 			if d, ok := n.(*parser.Delimiter); ok {
-				data = map[string]any{"kind": "Delimiter", "segment": d.Segment, "can_open": d.CanOpen, "can_close": d.CanClose, "length": d.Length, "original_length": d.OriginalLength, "char": d.Char, "previous_delimiter": id(d.PreviousDelimiter), "next_delimiter": id(d.NextDelimiter)}
+				data = map[string]any{
+					"kind": "Delimiter", "index": d.Value.Index(),
+					"can_open": d.CanOpen, "can_close": d.CanClose,
+					"length": d.Length, "original_length": d.OriginalLength, "char": d.Char,
+					"previous_delimiter": id(d.PreviousDelimiter), "next_delimiter": id(d.NextDelimiter),
+				}
 			}
 			rows = append(rows, map[string]any{"data": data, "parent": id(n.Parent()), "previous": id(n.PreviousSibling()), "next": id(n.NextSibling()), "first": id(n.FirstChild()), "last": id(n.LastChild()), "child_count": n.ChildCount()})
 		}
-		snapshots = append(snapshots, map[string]any{"nodes": rows, "first_delimiter": id(pc.FirstDelimiter()), "last_delimiter": id(pc.LastDelimiter()), "returned": id(returned), "line": line, "position": pos, "text": lineValue, "source": hex.EncodeToString(source)})
+		state := map[string]any{
+			"nodes": rows, "first_delimiter": id(pc.FirstDelimiter()), "last_delimiter": id(pc.LastDelimiter()),
+			"returned": nil, "line": line, "position": pos, "text": lineValue, "source": hex.EncodeToString(source),
+		}
+		switch node := returned.(type) {
+		case nil:
+		case *parser.Delimiter:
+			state["returned"] = id(node)
+		case interface{ TextLength() int }:
+			// Goldmark's inline dispatcher advances this many bytes and
+			// merges the run into text. The parser call itself does neither.
+			state["consume_text"] = node.TextLength()
+		default:
+			panic(fmt.Sprintf("unexpected inline parser result %T", returned))
+		}
+		snapshots = append(snapshots, state)
 	}
 	snapshot(nil)
+	emphasis := parser.NewEmphasisParser()
+	strike := extension.OracleStrikethroughInlineParser()
 	for _, c := range q.Calls {
 		reader.Advance(c.Advance)
-		var p parser.InlineParser = parser.NewEmphasisParser()
-		if c.Kind == "strike" {
-			p = extension.NewStrikethroughParser()
+		p := emphasis
+		switch c.Kind {
+		case "emphasis":
+		case "strike":
+			p = strike
+		default:
+			panic("unknown inline parser: " + c.Kind)
 		}
 		n := p.Parse(root, reader, pc)
-		if n != nil {
-			ids[n] = len(nodes)
-			nodes = append(nodes, n)
-			root.AppendChild(root, n)
+		if d, ok := n.(*parser.Delimiter); ok {
+			ids[d] = len(nodes)
+			nodes = append(nodes, d)
+			root.AppendChild(d)
 		}
 		snapshot(n)
 	}

@@ -3,6 +3,7 @@
 use crate::public_compile_request;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use d2_rs_render::{RenderOptions, target::TargetDiagram};
+use d2_rs_text::d2fonts::CustomFonts;
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},
@@ -53,7 +54,7 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
         config,
         custom_fonts,
     } = target_metadata(diagram_json)?;
-    let fonts = public_compile_request::render_fonts(custom_fonts.as_ref()).map_err(|message| {
+    let fonts = public_compile_request::render_fonts(custom_fonts).map_err(|message| {
         if message.starts_with("text ruler cannot be initialized:") {
             RenderError::from(message)
         } else {
@@ -160,7 +161,7 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
 #[derive(Default)]
 struct TargetMetadata {
     config: Map<String, Value>,
-    custom_fonts: Option<Value>,
+    custom_fonts: Option<CustomFonts>,
 }
 
 // Read the font snapshot and v0.10.0 configuration used by the SDK.
@@ -195,7 +196,19 @@ impl<'de> Deserialize<'de> for TargetMetadata {
                                 metadata.config.clear();
                             }
                         }
-                        "customfonts" => metadata.custom_fonts = map.next_value()?,
+                        "customfonts" => {
+                            // A repeated object overlays the same snapshot. Null
+                            // clears it, and malformed faces fail during decoding.
+                            if let Some(raw) = map.next_value::<Option<&RawValue>>()? {
+                                serde_json::Deserializer::from_str(raw.get())
+                                    .deserialize_map(public_compile_request::SavedFonts(
+                                        metadata.custom_fonts.get_or_insert_default(),
+                                    ))
+                                    .map_err(serde::de::Error::custom)?;
+                            } else {
+                                metadata.custom_fonts = None;
+                            }
+                        }
                         _ => {
                             map.next_value::<&RawValue>()?;
                         }

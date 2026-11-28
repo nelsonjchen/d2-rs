@@ -1606,6 +1606,7 @@ impl ArenaGraph {
 
         for level in (1..levels.len()).rev() {
             let mut next_position = 0.0;
+            let mut first_subsequent_child = 0;
             for subtree in &levels[level] {
                 let node = subtree.node;
                 if subtree.children.is_empty() {
@@ -1618,21 +1619,14 @@ impl ArenaGraph {
                         },
                     );
                 } else {
-                    let last_child_position = levels[level + 1]
-                        .iter()
-                        .rposition(|candidate| {
-                            candidate.sentinel_edge.and_then(|_| {
-                                self.tree_routing_nodes
-                                    .get(&candidate.node)
-                                    .map(|state| state.parent)
-                            }) == Some(node)
-                        })
-                        .unwrap_or(levels[level + 1].len());
+                    // Each parent's children are contiguous in the next level.
+                    first_subsequent_child += subtree.children.len();
+                    let subsequent_children = &levels[level + 1][first_subsequent_child..];
                     let spacing_before = self.total_children_spacing(subtree);
                     self.space_children_evenly(subtree);
                     let total_shift = self.total_children_spacing(subtree) - spacing_before;
                     if total_shift > 0.0 {
-                        for later_tree in levels[level + 1].iter().skip(last_child_position + 1) {
+                        for later_tree in subsequent_children {
                             self.shift_tree_horizontally(later_tree, total_shift);
                         }
                     }
@@ -1649,7 +1643,7 @@ impl ArenaGraph {
                     let diff = next_position - self.position(node).expect("positioned").x;
                     if diff > 0.0 {
                         self.shift_tree_horizontally(subtree, diff);
-                        for later_tree in levels[level + 1].iter().skip(last_child_position + 1) {
+                        for later_tree in subsequent_children {
                             self.shift_tree_horizontally(later_tree, diff);
                         }
                     }

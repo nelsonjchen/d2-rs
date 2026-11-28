@@ -262,11 +262,21 @@ impl Compiler {
         source: Shared<ast::Map>,
         scope: Shared<ast::Map>,
     ) {
+        self.compile_map_with_checks(dst, source, scope, true);
+    }
+
+    fn compile_map_with_checks(
+        &mut self,
+        dst: NodeId,
+        source: Shared<ast::Map>,
+        scope: Shared<ast::Map>,
+        check_filters: bool,
+    ) {
         if self.stopped() {
             return;
         }
         self.push_map_globs(dst);
-        let nodes = if self.filter_map(dst, source.clone(), scope.clone()) {
+        let nodes = if !check_filters || self.filter_map(dst, source.clone(), scope.clone()) {
             source.read().children()
         } else {
             Vec::new()
@@ -347,7 +357,7 @@ impl Compiler {
         }
     }
     fn apply_field_value(&mut self, field: NodeId, context: Shared<RefContext>) {
-        if !self.filter_value_map(field, context.clone()) {
+        if !self.filter_value_map(field, context.clone()) || self.stopped() {
             return;
         }
         let key = context.read().key.clone().unwrap();
@@ -356,6 +366,7 @@ impl Compiler {
             (key.primary.clone(), key.value.clone())
         };
         let no_edges = key.read().edges.as_ref().is_none_or(|e| e.is_empty());
+        let has_primary = primary.unbox().is_some();
         if no_edges
             && (primary.null.is_some() || value.null.is_some())
             && !self.arena.is_var(self.arena.parent_map(field).unwrap())
@@ -379,7 +390,7 @@ impl Compiler {
             }
             return;
         }
-        if primary.unbox().is_some() {
+        if has_primary {
             if self.ignore_lazy_glob(field) {
                 return;
             }
@@ -407,7 +418,7 @@ impl Compiler {
             }
             let dst = self.arena.map(field).unwrap();
             self.map_ref_context_stack.push(context.clone());
-            self.compile_map(dst, map, scope);
+            self.compile_map_with_checks(dst, map, scope, !has_primary);
             self.map_ref_context_stack.pop();
             if matches!(self.arena.board_kind(field), "scenario" | "step") {
                 self.overlay_classes(self.arena.map(field).unwrap())

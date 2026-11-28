@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0 AND MIT
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
-// Goldmark v1.8.5 parser/raw_html.go delimiter-based forms.
+// Goldmark v2.1.16 parser/raw_html.go and parser/html_scan.go.
 use super::{
     arena::NodeId,
+    block_reader::BlockReader,
     context::{Context, NodeKind},
     reader_api::ReaderCursor,
     text::Segment,
 };
 impl Context {
-    /// Comments, processing instructions, declarations and CDATA. Open/close
-    /// tags use the separate regexp-reader path, which is not implemented here.
+    /// Comments, processing instructions, declarations and CDATA.
     pub fn parse_raw_html_delimited(&mut self, block: &mut impl ReaderCursor) -> Option<NodeId> {
         let (line, _) = block.peek_line();
         let line = line?;
@@ -19,7 +19,7 @@ impl Context {
             (b"-->".as_slice(), true)
         } else if bytes.starts_with(b"<?") {
             (b"?>".as_slice(), false)
-        } else if bytes.len() > 2 && bytes[1] == b'!' && bytes[2].is_ascii_uppercase() {
+        } else if bytes.len() > 2 && bytes[1] == b'!' && bytes[2].is_ascii_alphabetic() {
             (b">".as_slice(), false)
         } else if bytes.starts_with(b"<![CDATA[") {
             (b"]]>".as_slice(), false)
@@ -175,13 +175,108 @@ pub fn match_tag_prefix(source: &[u8], closing: bool) -> Option<usize> {
     }
 }
 
+fn attr_separator(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn unquoted_attr_byte(byte: u8) -> bool {
+    byte > b' ' && byte < 0xff && !matches!(byte, b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
+}
+
+fn advance_while(block: &mut BlockReader<'_>, predicate: impl Fn(u8) -> bool) -> usize {
+    let length = block.peek_line().0.map_or(0, |line| {
+        line.bytes().iter().take_while(|&&b| predicate(b)).count()
+    });
+    if length != 0 {
+        block.advance(length as isize);
+    }
+    length
+}
+
+fn skip_attr_separators(block: &mut BlockReader<'_>) -> bool {
+    let mut consumed = false;
+    while advance_while(block, attr_separator) != 0 {
+        consumed = true;
+    }
+    consumed
+}
+
+fn scan_attr_value(block: &mut BlockReader<'_>) -> bool {
+    skip_attr_separators(block);
+    let first = block.peek();
+    if matches!(first, b'\'' | b'"') {
+        block.advance(1);
+        while let (Some(line), _) = block.peek_line() {
+            if let Some(offset) = line.bytes().iter().position(|&byte| byte == first) {
+                block.advance((offset + 1) as isize);
+                return true;
+            }
+            block.advance_line();
+        }
+        return false;
+    }
+    advance_while(block, unquoted_attr_byte) != 0
+}
+
+fn scan_open_tag_attrs(block: &mut BlockReader<'_>) {
+    while skip_attr_separators(block)
+        && (block.peek().is_ascii_alphabetic() || matches!(block.peek(), b'_' | b':'))
+    {
+        advance_while(block, |b| {
+            b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-')
+        });
+        let name_end = block.position();
+        skip_attr_separators(block);
+        if block.peek() == b'=' {
+            block.advance(1);
+            if scan_attr_value(block) {
+                continue;
+            }
+        }
+        block.set_position(name_end.0, name_end.1);
+    }
+}
+
+fn scan_tag(block: &mut BlockReader<'_>, closing: bool) -> bool {
+    block.advance(if closing { 2 } else { 1 });
+    if !block.peek().is_ascii_alphabetic() {
+        return false;
+    }
+    advance_while(block, |b| b.is_ascii_alphanumeric() || b == b'-');
+    if !closing {
+        scan_open_tag_attrs(block);
+    }
+    // Tag ends accept CR only as part of CRLF. Open-tag attributes consume
+    // separators with their own rules before reaching this check.
+    loop {
+        match block.peek() {
+            b' ' | b'\t' | b'\n' => {
+                advance_while(block, |b| matches!(b, b' ' | b'\t' | b'\n'));
+            }
+            b'\r' => {
+                block.advance(1);
+                if block.peek() != b'\n' {
+                    return false;
+                }
+                block.advance(1);
+            }
+            _ => break,
+        }
+    }
+    if !closing && block.peek() == b'/' {
+        block.advance(1);
+    }
+    if block.peek() != b'>' {
+        return false;
+    }
+    block.advance(1);
+    true
+}
+
 impl Context {
     /// Complete Goldmark rawHTMLParser entry point for the block reader used
     /// during inline parsing.
-    pub fn parse_raw_html(
-        &mut self,
-        block: &mut super::block_reader::BlockReader<'_>,
-    ) -> Option<NodeId> {
+    pub fn parse_raw_html(&mut self, block: &mut BlockReader<'_>) -> Option<NodeId> {
         let (line, _) = block.peek_line();
         let line = line?;
         let bytes = line.bytes();
@@ -193,15 +288,15 @@ impl Context {
             return self.parse_raw_html_delimited(block);
         };
         let saved = block.position();
-        let matched = super::tag_matcher::match_tag_reader(closing, || block.read_rune());
+        let matched = scan_tag(block, closing);
+        let finish = block.position();
         block.set_position(saved.0, saved.1);
-        let end = matched?;
-        block.advance(end as isize);
+        if !matched {
+            return None;
+        }
         let node = self.arena.insert(NodeKind::RawHtml {
             segments: Vec::new(),
         });
-        let finish = block.position();
-        block.set_position(saved.0, saved.1);
         loop {
             let (line, segment) = block.peek_line();
             if line.is_none() {

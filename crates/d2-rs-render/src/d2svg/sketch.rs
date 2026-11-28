@@ -18,6 +18,10 @@ use super::svgpath;
 use super::svgtext::escape_text;
 use crate::target::{TargetConnection, TargetShape};
 
+mod pencil;
+pub(crate) use pencil::{markdown_background, valid_pencil_paint};
+use pencil::{pencil_paint, texture_paint};
+
 /// d2sketch BG_COLOR (color.N7).
 const BG_COLOR: &str = "N7";
 const INNER_BORDER_OFFSET: i64 = 5;
@@ -243,12 +247,13 @@ pub(crate) fn rect(s: &TargetShape, diagram_hash: &str) -> Result<String, String
         0.0,
         s.width as f64,
         s.height as f64,
-        Some(&base_options(s.stroke_width as f64)),
+        Some(&base_options(s.rendered_stroke_width())),
     );
     let paths = compute_rough_path_data(&g, &d);
     let mut output = String::new();
     let (x, y) = (s.pos.x as f64, s.pos.y as f64);
     let mut path_el = shape_path_el(s, diagram_hash, x, y);
+    path_el.fill = pencil_paint(s, path_el.fill, diagram_hash, 0, 0, &mut output);
     render_paths(&mut path_el, &paths, &mut output);
     let mut overlay = ThemableElement::new("rect", None);
     overlay.set_translate(x, y);
@@ -262,7 +267,7 @@ pub(crate) fn rect(s: &TargetShape, diagram_hash: &str) -> Result<String, String
     } else {
         fill_after_render(&path_el.fill)
     };
-    output += &render_sketch_overlay(&mut overlay, &fill)?;
+    output += &render_sketch_overlay(&mut overlay, &texture_paint(s, &fill))?;
     Ok(output)
 }
 
@@ -274,7 +279,7 @@ pub(crate) fn double_rect(s: &TargetShape, diagram_hash: &str) -> Result<String,
         0.0,
         s.width as f64,
         s.height as f64,
-        Some(&base_options(s.stroke_width as f64)),
+        Some(&base_options(s.rendered_stroke_width())),
     );
     let paths_big = compute_rough_path_data(&g, &big);
     let small = g.rectangle(
@@ -282,12 +287,13 @@ pub(crate) fn double_rect(s: &TargetShape, diagram_hash: &str) -> Result<String,
         0.0,
         (s.width - INNER_BORDER_OFFSET * 2) as f64,
         (s.height - INNER_BORDER_OFFSET * 2) as f64,
-        Some(&base_options(s.stroke_width as f64)),
+        Some(&base_options(s.rendered_stroke_width())),
     );
     let paths_small = compute_rough_path_data(&g, &small);
     let mut output = String::new();
     let (x, y) = (s.pos.x as f64, s.pos.y as f64);
     let mut path_el = shape_path_el(s, diagram_hash, x, y);
+    path_el.fill = pencil_paint(s, path_el.fill, diagram_hash, 0, 0, &mut output);
     render_paths(&mut path_el, &paths_big, &mut output);
     let ib = INNER_BORDER_OFFSET as f64;
     let mut inner = shape_path_el(s, diagram_hash, x + ib, y + ib);
@@ -302,7 +308,7 @@ pub(crate) fn double_rect(s: &TargetShape, diagram_hash: &str) -> Result<String,
     if border_label(s) {
         overlay.mask = format!("url(#{diagram_hash})");
     }
-    output += &render_sketch_overlay(&mut overlay, &s.fill)?;
+    output += &render_sketch_overlay(&mut overlay, &texture_paint(s, &s.fill))?;
     Ok(output)
 }
 
@@ -328,18 +334,19 @@ pub(crate) fn oval(s: &TargetShape, diagram_hash: &str) -> Result<String, String
         (s.height / 2) as f64,
         s.width as f64,
         s.height as f64,
-        Some(&base_options(s.stroke_width as f64)),
+        Some(&base_options(s.rendered_stroke_width())),
     );
     let paths = compute_rough_path_data(&g, &d);
     let mut output = String::new();
     let mut path_el = shape_path_el(s, diagram_hash, s.pos.x as f64, s.pos.y as f64);
+    path_el.fill = pencil_paint(s, path_el.fill, diagram_hash, 0, 0, &mut output);
     render_paths(&mut path_el, &paths, &mut output);
     let fill = if paths.is_empty() {
         path_el.fill.clone()
     } else {
         fill_after_render(&path_el.fill)
     };
-    output += &render_sketch_overlay(&mut oval_overlay(s, diagram_hash), &fill)?;
+    output += &render_sketch_overlay(&mut oval_overlay(s, diagram_hash), &texture_paint(s, &fill))?;
     Ok(output)
 }
 
@@ -352,7 +359,7 @@ pub(crate) fn double_oval(s: &TargetShape, diagram_hash: &str) -> Result<String,
         cy,
         s.width as f64,
         s.height as f64,
-        Some(&base_options(s.stroke_width as f64)),
+        Some(&base_options(s.rendered_stroke_width())),
     );
     let paths_big = compute_rough_path_data(&g, &big);
     let small = g.ellipse(
@@ -360,19 +367,23 @@ pub(crate) fn double_oval(s: &TargetShape, diagram_hash: &str) -> Result<String,
         cy,
         (s.width - INNER_BORDER_OFFSET * 2) as f64,
         (s.height - INNER_BORDER_OFFSET * 2) as f64,
-        Some(&base_options(s.stroke_width as f64)),
+        Some(&base_options(s.rendered_stroke_width())),
     );
     let paths_small = compute_rough_path_data(&g, &small);
     let mut output = String::new();
     let (x, y) = (s.pos.x as f64, s.pos.y as f64);
     let mut path_el = shape_path_el(s, diagram_hash, x, y);
+    path_el.fill = pencil_paint(s, path_el.fill, diagram_hash, 0, 0, &mut output);
     render_paths(&mut path_el, &paths_big, &mut output);
     let mut inner = shape_path_el(s, diagram_hash, x, y);
     // No need for inner to double paint.
     inner.fill = "transparent".into();
     inner.fill_pattern.clear();
     render_paths(&mut inner, &paths_small, &mut output);
-    output += &render_sketch_overlay(&mut oval_overlay(s, diagram_hash), &s.fill)?;
+    output += &render_sketch_overlay(
+        &mut oval_overlay(s, diagram_hash),
+        &texture_paint(s, &s.fill),
+    )?;
     Ok(output)
 }
 
@@ -383,24 +394,26 @@ pub(crate) fn paths(
     paths: &[String],
 ) -> Result<String, String> {
     let mut output = String::new();
+    let mut path_el = ThemableElement::new("path", None);
+    (path_el.fill, path_el.stroke) = shape_theme(s);
+    path_el.fill = pencil_paint(s, path_el.fill, diagram_hash, s.pos.x, s.pos.y, &mut output);
+    path_el.fill_pattern = s.fill_pattern_str().to_owned();
+    path_el.class_name = "shape".into();
+    path_el.style = s.css_style();
+    if border_label(s) {
+        path_el.mask = format!("url(#{diagram_hash})");
+    }
     for path in paths {
         let mut g = new_generator();
-        let d = g.path(path, Some(&base_options(s.stroke_width as f64)));
+        let d = g.path(path, Some(&base_options(s.rendered_stroke_width())));
         let sketch_paths = compute_rough_path_data(&g, &d);
-        let mut path_el = ThemableElement::new("path", None);
-        (path_el.fill, path_el.stroke) = shape_theme(s);
-        path_el.fill_pattern = s.fill_pattern_str().to_owned();
-        path_el.class_name = "shape".into();
-        path_el.style = s.css_style();
-        if border_label(s) {
-            path_el.mask = format!("url(#{diagram_hash})");
-        }
         render_paths(&mut path_el, &sketch_paths, &mut output);
         let fill = if sketch_paths.is_empty() {
             path_el.fill.clone()
         } else {
             fill_after_render(&path_el.fill)
         };
+        let texture = texture_paint(s, &fill);
         // One overlay element is reused for every rough path.
         let mut overlay = ThemableElement::new("path", None);
         if border_label(s) {
@@ -408,7 +421,7 @@ pub(crate) fn paths(
         }
         for p in &sketch_paths {
             overlay.d.clone_from(p);
-            output += &render_sketch_overlay(&mut overlay, &fill)?;
+            output += &render_sketch_overlay(&mut overlay, &texture)?;
         }
     }
     Ok(output)
@@ -506,7 +519,7 @@ pub(crate) fn table(s: &TargetShape) -> Result<String, String> {
         0.0,
         s.width as f64,
         s.height as f64,
-        Some(&base_options(s.stroke_width as f64)),
+        Some(&base_options(s.rendered_stroke_width())),
     );
     let paths = compute_rough_path_data(&g, &d);
     let (x, y) = (s.pos.x as f64, s.pos.y as f64);
@@ -629,7 +642,7 @@ pub(crate) fn class(s: &TargetShape) -> Result<String, String> {
         0.0,
         s.width as f64,
         s.height as f64,
-        Some(&base_options(s.stroke_width as f64)),
+        Some(&base_options(s.rendered_stroke_width())),
     );
     let paths = compute_rough_path_data(&g, &d);
     let (x, y) = (s.pos.x as f64, s.pos.y as f64);
@@ -774,9 +787,9 @@ fn class_row(
     output
 }
 
-fn arrow_options(stroke: &str, stroke_width: i64, seed: f64) -> Options {
+fn arrow_options(stroke: &str, stroke_width: f64, seed: f64) -> Options {
     Options {
-        stroke_width: Some(stroke_width as f64),
+        stroke_width: Some(stroke_width),
         stroke: Some(stroke.to_owned()),
         seed: Some(seed),
         ..Default::default()
@@ -786,7 +799,7 @@ fn arrow_options(stroke: &str, stroke_width: i64, seed: f64) -> Options {
 fn solid_arrow_options(
     stroke: &str,
     fill: &str,
-    stroke_width: i64,
+    stroke_width: f64,
     fill_weight: f64,
     seed: f64,
 ) -> Options {
@@ -804,7 +817,7 @@ fn arrowhead_drawable(
     g: &mut Generator,
     arrowhead: &str,
     stroke: &str,
-    stroke_width: i64,
+    stroke_width: f64,
 ) -> Option<(Drawable, Option<Drawable>)> {
     const TRIANGLE: [RoughPoint; 3] = [[-10.0, -4.0], [0.0, 0.0], [-10.0, 4.0]];
     const DIAMOND: [RoughPoint; 5] = [
@@ -902,7 +915,7 @@ fn arrowhead_drawable(
 
 /// One end of sketch.go `Arrowheads`; `None` is the source's early `"", nil`.
 fn arrowhead_paths(
-    stroke_width: i64,
+    stroke_width: f64,
     stroke: &str,
     arrowhead: &str,
     at: Point,
@@ -949,7 +962,7 @@ pub(crate) fn arrowheads(
         let at = Point::new(starting.start.x + src_adj.x, starting.start.y + src_adj.y);
         let paint = gradient_paint(at, angle);
         if arrowhead_paths(
-            c.stroke_width,
+            c.rendered_stroke_width(),
             paint.as_deref().unwrap_or(&c.stroke),
             &c.src_arrow,
             at,
@@ -968,7 +981,7 @@ pub(crate) fn arrowheads(
         let at = Point::new(ending.end.x + dst_adj.x, ending.end.y + dst_adj.y);
         let paint = gradient_paint(at, angle);
         if arrowhead_paths(
-            c.stroke_width,
+            c.rendered_stroke_width(),
             paint.as_deref().unwrap_or(&c.stroke),
             &c.dst_arrow,
             at,

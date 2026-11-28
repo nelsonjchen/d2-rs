@@ -466,9 +466,11 @@ go_struct!(TargetShape{
     "opacity" => opacity: normal,
     "strokedash" => stroke_dash: normal,
     "strokewidth" => stroke_width: normal,
+    "strokewidthoffset" => stroke_width_offset: normal,
     "borderradius" => border_radius: normal,
     "fill" => fill: normal,
     "fillpattern" => fill_pattern: scalar_option,
+    "sketchfilltransition" => sketch_fill_transition: normal,
     "stroke" => stroke: normal,
     "animated" => animated: normal,
     "shadow" => shadow: normal,
@@ -520,6 +522,7 @@ go_struct!(TargetConnection{
     "opacity" => opacity: normal,
     "strokedash" => stroke_dash: normal,
     "strokewidth" => stroke_width: normal,
+    "strokewidthoffset" => stroke_width_offset: normal,
     "stroke" => stroke: normal,
     "fill" => fill: scalar_option,
     "borderradius" => border_radius: normal,
@@ -570,6 +573,12 @@ go_struct!(TargetMarkdownStrike{
     "from" => from: normal,
     "progress" => progress: normal,
     "plainranges" => plain_ranges: normal,
+});
+
+go_struct!(TargetSketchFillTransition{
+    "from" => from: normal,
+    "to" => to: normal,
+    "progress" => progress: normal,
 });
 
 go_struct!(TargetSqlColumn{

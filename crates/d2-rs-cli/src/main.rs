@@ -66,6 +66,7 @@ mod layout_features;
 mod layout_resolver;
 mod layout_trace;
 mod lsp;
+mod mcp;
 mod pptx_properties;
 use pptx_properties::pptx_document_properties;
 mod raster_asset;
@@ -196,29 +197,34 @@ fn filesystem_import_opener() -> ImportOpener {
 }
 
 thread_local! {
-    static ALLOW_LOCAL_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static LOCAL_FILES: std::cell::RefCell<ImageLocalFiles> =
+        const { std::cell::RefCell::new(ImageLocalFiles::Unrestricted) };
 }
 
-struct LocalFilesScope(bool);
+struct LocalFilesScope(ImageLocalFiles);
 
 impl LocalFilesScope {
     fn enter(allow: bool) -> Self {
-        Self(ALLOW_LOCAL_FILES.replace(allow))
+        Self::with_policy(if allow {
+            ImageLocalFiles::Unrestricted
+        } else {
+            ImageLocalFiles::Denied
+        })
+    }
+
+    fn with_policy(policy: ImageLocalFiles) -> Self {
+        Self(LOCAL_FILES.replace(policy))
     }
 }
 
 impl Drop for LocalFilesScope {
     fn drop(&mut self) {
-        ALLOW_LOCAL_FILES.set(self.0);
+        LOCAL_FILES.replace(std::mem::take(&mut self.0));
     }
 }
 
 fn local_files() -> ImageLocalFiles {
-    if ALLOW_LOCAL_FILES.get() {
-        ImageLocalFiles::Unrestricted
-    } else {
-        ImageLocalFiles::Denied
-    }
+    LOCAL_FILES.with(|files| files.borrow().clone())
 }
 
 fn parse_source_options(args: &[String]) -> Result<(String, bool), String> {
@@ -1993,8 +1999,19 @@ fn source_target_hash_metadata_from_compiled(
     let target = target.strip_suffix(".*").unwrap_or(&target);
     let board = compiler::resolve_board_target(compiler, root, target)
         .map_err(|error| error.to_string())?;
+    Ok(target_metadata_for_board(compiler, root, board))
+}
+
+fn target_metadata_for_board(
+    compiler: &compiler::Compiler,
+    root: d2_rs_core::ir::NodeId,
+    board: d2_rs_core::ir::NodeId,
+) -> (Option<String>, bool) {
+    if board == root {
+        return (compiler::board_label(compiler, root), true);
+    }
     if let Some(label) = compiler::board_label(compiler, board) {
-        return Ok((Some(label), false));
+        return (Some(label), false);
     }
     let field = match compiler.arena.node(board) {
         d2_rs_core::ir::Node::Field(_) => Some(board),
@@ -2004,7 +2021,7 @@ fn source_target_hash_metadata_from_compiled(
         d2_rs_core::ir::Node::Field(field) => Some(field.name.scalar_string().to_owned()),
         _ => None,
     });
-    Ok((name, false))
+    (name, false)
 }
 
 fn source_path_from_args(args: &[String]) -> String {
@@ -2700,13 +2717,7 @@ fn source_render_layout_uncached(
         seeds,
         max_concurrency: 0,
     };
-    let is_dagre = matches!(engine, EngineKind::Dagre);
-    let resolver = layout_resolver::LayoutResolver::new(&engine_options, &layout_options);
-    let resolved = resolver.resolve(engine.as_str())?;
-    let active_cancellation = watch::active_cancellation_token();
-    let result = resolved
-        .layout_compiled(&mut graph, active_cancellation.as_ref())
-        .map_err(|error| error.to_string())?;
+    let result = layout_compiled_graph(&mut graph, &engine, &engine_options, &layout_options)?;
     // d2cli.compile checks the graph returned by d2lib.Compile, which is
     // always the document root even when GetBoard selects a child to render.
     if graph_root == root {
@@ -2715,20 +2726,6 @@ fn source_render_layout_uncached(
         let root_graph =
             compiler::lower_graph(compiler, root).map_err(|error| error.to_string())?;
         layout_features::check(engine.as_str(), &root_graph)?;
-    }
-    // Dagre's adapter marks ordinary bent routes as cubic, while sequence
-    // routes retain orthogonal polylines for D2's rounded-corner renderer.
-    // TALA and ELK carry their own curve metadata through the graph.
-    if is_dagre {
-        for (edge_id, route) in &result.routes {
-            let sequence_edge = graph
-                .edges()
-                .nth(edge_id.0 as usize)
-                .is_some_and(|(_, edge)| edge_is_sequence_scoped(&graph, edge));
-            if !sequence_edge {
-                graph.set_edge_is_curve(*edge_id, route.len() >= 4);
-            }
-        }
     }
     if let Some(suffix) = document_link_suffix {
         let boards = compiler::board_targets(compiler, root);
@@ -2761,6 +2758,34 @@ fn source_render_layout_uncached(
         layout: (graph, result, labels, styles),
         target_metadata: source_target_hash_metadata_from_compiled(compiler, root, args),
     })
+}
+
+fn layout_compiled_graph(
+    graph: &mut Graph,
+    engine: &EngineKind,
+    engine_options: &d2_rs_core::LayoutEngineOptions,
+    layout_options: &d2_rs_tala::LayoutOptions,
+) -> Result<d2_rs_tala::LayoutResult, String> {
+    let resolver = layout_resolver::LayoutResolver::new(engine_options, layout_options);
+    let resolved = resolver.resolve(engine.as_str())?;
+    let active_cancellation = watch::active_cancellation_token();
+    let result = resolved
+        .layout_compiled(graph, active_cancellation.as_ref())
+        .map_err(|error| error.to_string())?;
+    // Dagre marks ordinary bent routes as cubic. Sequence routes keep their
+    // orthogonal polylines. TALA and ELK carry their own curve metadata.
+    if *engine == EngineKind::Dagre {
+        for (edge_id, route) in &result.routes {
+            let sequence_edge = graph
+                .edges()
+                .nth(edge_id.0 as usize)
+                .is_some_and(|(_, edge)| edge_is_sequence_scoped(graph, edge));
+            if !sequence_edge {
+                graph.set_edge_is_curve(*edge_id, route.len() >= 4);
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn layout_source(input: &[u8], args: &[String]) -> Result<Vec<u8>, String> {
@@ -6876,6 +6901,9 @@ fn dispatch(args: &[String]) -> Result<Vec<u8>, CommandError> {
     }
     if command == "lsp" {
         return lsp::run(&args[1..]);
+    }
+    if command == "mcp" {
+        return mcp::run(&args[1..]);
     }
     // d2cli.Run parses the complete pinned flag set (and loads supplied
     // fonts) before any subcommand dispatch. The d2-rs internal protocol and

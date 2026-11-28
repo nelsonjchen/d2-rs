@@ -328,13 +328,90 @@ impl Compiler {
         })
     }
 
-    fn board_connection_glob(&mut self, source: GlobId, map: NodeId) -> GlobId {
+    fn prior_board_glob(&self, source: GlobId, map: NodeId) -> Option<GlobId> {
         let root = self.arena.glob(source).root;
-        let prior = self.map_globs(map).find(|&candidate| {
+        self.map_globs(map).find(|&candidate| {
             let glob = self.arena.glob(candidate);
             glob.root == root && glob.context.as_ref().unwrap().read().scope_map == Some(map)
-        });
-        prior.unwrap_or_else(|| self.copy_glob_to_map(source, map, false))
+        })
+    }
+
+    fn board_glob(&mut self, source: GlobId, map: NodeId) -> GlobId {
+        if let Some(prior) = self.prior_board_glob(source, map) {
+            return prior;
+        }
+        let copy = self.copy_glob_to_map(source, map);
+        if !self.glob_is_triple(source) && !self.is_group_glob(source) {
+            if self.arena.board_kind(map) == "scenario" {
+                let board = self
+                    .arena
+                    .parent_board(self.arena.parent_field(map).unwrap());
+                let base = board.and_then(|board| self.arena.map(board)).unwrap();
+                let applied = self.applied_in(base, source);
+                self.arena.copy_glob_applied(copy, applied);
+            } else {
+                self.arena.copy_glob_applied(copy, copy);
+            }
+        }
+        copy
+    }
+
+    fn is_group_glob(&self, glob: GlobId) -> bool {
+        let root = self.arena.glob(glob).root.unwrap();
+        let context = self.arena.glob(root).context.as_ref().unwrap().read();
+        context
+            .scope_map
+            .is_some_and(|map| self.is_board_group(map))
+    }
+
+    fn glob_scope(&self, glob: GlobId) -> NodeId {
+        self.arena
+            .glob(glob)
+            .context
+            .as_ref()
+            .unwrap()
+            .read()
+            .scope_map
+            .unwrap()
+    }
+
+    fn applied_in(&self, map: NodeId, source: GlobId) -> GlobId {
+        if self.glob_scope(source) != map {
+            return self.prior_board_glob(source, map).unwrap_or(source);
+        }
+        source
+    }
+
+    fn save_step_globs(&mut self, from: NodeId, to: NodeId) {
+        let mut seen = HashSet::new();
+        let sources: Vec<_> = self
+            .glob_context_stack
+            .last()
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&source| {
+                !self.glob_is_triple(source)
+                    && !self.is_group_glob(source)
+                    && seen.insert(self.arena.glob(source).root.unwrap())
+            })
+            .collect();
+        let mut globs = Vec::with_capacity(sources.len());
+        for source in sources {
+            let copy = self.copy_glob_to_map(source, to);
+            let applied =
+                if self.arena.board_kind(from) == "step" && self.glob_scope(source) != from {
+                    self.prior_board_glob(source, from)
+                } else {
+                    Some(self.applied_in(from, source))
+                };
+            self.arena.copy_glob_applied(copy, applied.unwrap_or(copy));
+            globs.push(Some(copy));
+        }
+        let Node::Map(map) = self.arena.node_mut(to) else {
+            unreachable!()
+        };
+        map.globs = (!globs.is_empty()).then(|| globs.into());
     }
 
     pub(super) fn apply_in_boards(&mut self, group: NodeId, source: GlobId) {
@@ -351,7 +428,7 @@ impl Compiler {
             let Some(map) = self.arena.map(field) else {
                 continue;
             };
-            let glob = self.board_connection_glob(source, map);
+            let glob = self.board_glob(source, map);
             let mut frame: Vec<_> = self.map_globs(map).collect();
             if !frame.contains(&glob) {
                 frame.push(glob);
@@ -391,56 +468,54 @@ impl Compiler {
     }
 
     pub(super) fn push_map_globs(&mut self, map: NodeId) {
-        let mut globs = Vec::new();
-        if let Some(previous) = self.glob_context_stack.last().cloned() {
-            match self.arena.board_kind(map) {
-                "layer" if !self.arena.root(map) => {
-                    let parent = self
-                        .arena
-                        .parent_field(map)
-                        .and_then(|f| self.arena.parent_map(f));
-                    for source in previous {
-                        if self.glob_is_triple(source) {
-                            globs.push(self.copy_glob_to_map(source, map, false));
-                        } else if let Some(group) = self.board_connection_group(source)
-                            && Some(group) == parent
-                        {
-                            globs.push(self.board_connection_glob(source, map));
-                        }
-                    }
-                }
-                "scenario" => {
-                    // Both source loops are intentional: scenarios append two
-                    // distinct context copies, with separate non-triple sets.
-                    for _ in 0..2 {
-                        for source in &previous {
-                            if self.board_group_selects_boards(*source) {
-                                continue;
-                            }
-                            if self.board_connection_group(*source).is_some() {
-                                globs.push(self.board_connection_glob(*source, map));
-                            } else {
-                                let isolate = !self.glob_is_triple(*source);
-                                globs.push(self.copy_glob_to_map(*source, map, isolate));
-                            }
-                        }
-                    }
-                }
-                "step" => {
-                    for source in previous {
-                        if !self.board_group_selects_boards(source) {
-                            if self.board_connection_group(source).is_some() {
-                                globs.push(self.board_connection_glob(source, map));
-                            } else {
-                                globs.push(self.copy_glob_to_map(source, map, false));
-                            }
-                        }
-                    }
-                }
-                _ => globs = previous,
-            }
-        }
+        let previous = self.glob_context_stack.last().cloned().unwrap_or_default();
+        let globs = self.inherited_globs(map, previous);
         self.glob_context_stack.push(globs);
+    }
+
+    fn inherited_globs(&mut self, map: NodeId, previous: Vec<GlobId>) -> Vec<GlobId> {
+        if previous.is_empty() {
+            return previous;
+        }
+        let mut globs = Vec::new();
+        match self.arena.board_kind(map) {
+            "layer" if !self.arena.root(map) => {
+                let parent = self
+                    .arena
+                    .parent_field(map)
+                    .and_then(|f| self.arena.parent_map(f));
+                for source in previous {
+                    if self.glob_is_triple(source) {
+                        globs.push(self.copy_glob_to_map(source, map));
+                    } else if let Some(group) = self.board_connection_group(source)
+                        && Some(group) == parent
+                    {
+                        globs.push(self.board_glob(source, map));
+                    }
+                }
+            }
+            "scenario" => {
+                // Both passes run in source order. A reopened scenario
+                // uses the same saved copy for both passes.
+                for _ in 0..2 {
+                    for source in &previous {
+                        if self.board_group_selects_boards(*source) {
+                            continue;
+                        }
+                        globs.push(self.board_glob(*source, map));
+                    }
+                }
+            }
+            "step" => {
+                for source in previous {
+                    if !self.board_group_selects_boards(source) {
+                        globs.push(self.board_glob(source, map));
+                    }
+                }
+            }
+            _ => globs = previous,
+        }
+        globs
     }
     fn glob_is_triple(&self, glob: GlobId) -> bool {
         self.arena
@@ -455,7 +530,7 @@ impl Compiler {
             .read()
             .has_triple_glob()
     }
-    fn copy_glob_to_map(&mut self, source: GlobId, map: NodeId, isolate: bool) -> GlobId {
+    fn copy_glob_to_map(&mut self, source: GlobId, map: NodeId) -> GlobId {
         let copy = self.arena.copy_glob_context(source);
         self.arena
             .glob(copy)
@@ -464,9 +539,6 @@ impl Compiler {
             .unwrap()
             .write()
             .scope_map = Some(map);
-        if isolate {
-            self.arena.copy_glob_applied(copy, source)
-        }
         copy
     }
     pub(super) fn overlay_board(&mut self, base: Option<NodeId>, field: NodeId) {
@@ -503,14 +575,17 @@ impl Compiler {
             return;
         }
         self.inherit_glob_applications(base, field);
-        let base = self.arena.copy_base(Some(base), Some(field));
-        self.arena.delete_field(base, &["label".into()]);
+        let copy = self.arena.copy_base(Some(base), Some(field));
+        self.arena.delete_field(copy, &["label".into()]);
         if !self.reserve_variable_copy(&source, existing) {
             return;
         }
-        self.arena.overlay_map(base, existing, true);
+        self.arena.overlay_map(copy, existing, true);
 
-        self.arena.set_composite(field, Some(base));
+        self.arena.set_composite(field, Some(copy));
+        if self.arena.board_kind(field) == "step" {
+            self.save_step_globs(base, copy);
+        }
     }
 
     fn inherit_glob_applications(&self, base: NodeId, field: NodeId) {
@@ -594,6 +669,40 @@ impl Compiler {
             self.overlay_board(Some(base), field);
         }
         self.arena.map(field).unwrap_or(map)
+    }
+
+    pub(super) fn enter_glob_step(&mut self, field: NodeId) {
+        if self.arena.board_kind(field) == "step" {
+            self.glob_steps.get_or_insert_default().insert(field);
+        }
+    }
+
+    // An earlier step's values and connections are still being compiled.
+    // Copy from it after this glob finishes applying.
+    pub(super) fn awaits_glob_step_base(&mut self, field: NodeId) -> bool {
+        let Some(entered) = &mut self.glob_steps else {
+            return false;
+        };
+        if self.arena.map(field).is_some() || self.arena.board_kind(field) != "step" {
+            return false;
+        }
+        let group = self.arena.parent_map(field).unwrap();
+        let Node::Map(group) = self.arena.node(group) else {
+            unreachable!();
+        };
+        let fields = group.fields.as_ref().unwrap();
+        let index = fields.iter().position(|&id| id == field).unwrap();
+        for &previous in fields[..index].iter().rev() {
+            if entered.contains(&previous) {
+                entered.insert(field);
+                self.pending_step_copies.push(field);
+                return true;
+            }
+            if self.arena.map(previous).is_some() {
+                break;
+            }
+        }
+        false
     }
 
     pub(super) fn glob_board_base(&self, field: NodeId) -> Option<NodeId> {

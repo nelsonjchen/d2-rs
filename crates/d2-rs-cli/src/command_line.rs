@@ -337,6 +337,116 @@ pub fn help() -> Result<Vec<u8>, String> {
     Ok(help_with(&flags, &values, &program()))
 }
 
+pub(super) struct McpFlags {
+    pub root: String,
+    pub no_ui: bool,
+    pub timeout: i64,
+}
+
+/// The protocol server parses only its own flags (d2cli/mcp.go).
+pub(super) fn mcp_flags(args: &[String]) -> Result<Result<McpFlags, Vec<u8>>, String> {
+    let flags = [
+        (
+            "String",
+            "D2_MCP_ROOT",
+            "root",
+            "",
+            "directory that diagrams may read; unset disables local file access",
+        ),
+        (
+            "Bool",
+            "D2_MCP_NO_UI",
+            "no-ui",
+            "false",
+            "do not advertise the inline diagram viewer",
+        ),
+        (
+            "Int64",
+            "D2_MCP_TIMEOUT",
+            "timeout",
+            "60",
+            "seconds allowed for one tool call",
+        ),
+    ]
+    .map(|(kind, env, name, default, usage)| Flag {
+        kind: kind.into(),
+        env: env.into(),
+        name: name.into(),
+        default: default.into(),
+        usage: usage.into(),
+        short: String::new(),
+        hidden: false,
+        default_env: String::new(),
+    });
+    let defaults = defaults(&flags)?;
+    let mut values = defaults.clone();
+    let mut positionals = false;
+    let mut args = args.iter();
+    while let Some(argument) = args.next() {
+        if argument == "--" {
+            positionals |= args.next().is_some();
+            break;
+        }
+        let error = |detail: String| usage(format!("failed to parse flags: {detail}"));
+        let name_value = if let Some(name_value) = argument.strip_prefix("--") {
+            if name_value.starts_with(['-', '=']) {
+                return Err(error(format!("bad flag syntax: {argument}")));
+            }
+            name_value
+        } else if argument == "-" || !argument.starts_with('-') {
+            positionals = true;
+            continue;
+        } else if argument.starts_with("-test.") {
+            continue;
+        } else if argument.starts_with("-h") {
+            "help"
+        } else {
+            return Err(error(format!(
+                "unknown shorthand flag: {} in {argument}",
+                quote_shorthand(&argument[1..])
+            )));
+        };
+        let (name, value) = name_value
+            .split_once('=')
+            .map_or((name_value, None), |(n, v)| (n, Some(v)));
+        if name == "help" {
+            return Ok(Err(format!(
+                "Usage:\n  {} mcp [--root dir] [--no-ui] [--timeout seconds]\n\nFlags:\n{}\n",
+                program(),
+                flag_table(&flags.iter().zip(&defaults).collect::<Vec<_>>()),
+            )
+            .into_bytes()));
+        }
+        let Some(slot) = flags.iter().position(|flag| flag.name == name) else {
+            return Err(error(format!("unknown flag: --{name}")));
+        };
+        let flag = &flags[slot];
+        let value = match value {
+            Some(value) => value,
+            None if flag.kind == "Bool" => "true",
+            None => args
+                .next()
+                .map(String::as_str)
+                .ok_or_else(|| error(format!("flag needs an argument: --{name}")))?,
+        };
+        validate(flag, value)?;
+        values[slot] = value.into();
+    }
+    if positionals {
+        return Err(usage("mcp takes no arguments"));
+    }
+    let timeout = integer(&values[2], true).unwrap();
+    if !(1..=600).contains(&timeout) {
+        return Err(usage("--timeout must be between 1 and 600 seconds"));
+    }
+    let [root, no_ui, _] = values.try_into().unwrap();
+    Ok(Ok(McpFlags {
+        root,
+        no_ui: boolean(&no_ui).unwrap(),
+        timeout,
+    }))
+}
+
 pub fn program() -> String {
     std::env::args()
         .next()

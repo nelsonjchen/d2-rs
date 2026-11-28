@@ -155,8 +155,32 @@ layers: {details: { y } }`;
     const second = await d2.compile(source, { fontItalic: font });
     assert.notEqual(await d2.render(second.diagram), before);
     assert.equal(await d2.render(first.diagram), before);
-    assert.equal(await fresh.render(JSON.parse(saved)), before);
     assert.equal(await fresh.render(details), beforeLayer);
+    assert.equal(await fresh.render(JSON.parse(saved)), before);
+
+    // d2wasm.Render installs the custom family from a present snapshot,
+    // using bundled faces for every missing or null style.
+    const { customFonts, ...target } = first.diagram;
+    const fallback = { ...target, customFonts: {} };
+    const fallbackSvg = await d2.render(fallback);
+    assert.notEqual(fallbackSvg, before);
+    assert.equal(await d2.render({ ...target, customFonts: null }), fallbackSvg);
+    assert.equal(await d2.render(first.diagram), before);
+    assert.equal(await d2.render({ ...target, customFonts: { Bold: null } }), fallbackSvg);
+
+    const rawTarget = JSON.stringify(target).slice(0, -1);
+    const renderSnapshot = fields => JSON.parse(raw.render_d2_target_response_json(
+      `${rawTarget},${fields}}`, "{}",
+    ));
+    const svgData = svg => Buffer.from(svg).toString("base64");
+    assert.equal(renderSnapshot('"customFonts":{}').data, svgData(fallbackSvg));
+    assert.equal(renderSnapshot(
+      `"customFonts":{"regular":${JSON.stringify(customFonts.regular)}},"` +
+      `CUSTOMFONTS":${JSON.stringify({ bold: customFonts.bold, semibold: customFonts.semibold })}`,
+    ).data, svgData(before));
+    assert.deepEqual(renderSnapshot(
+      '"customFonts":{"regular":true,"Regular":null},"CUSTOMFONTS":null',
+    ).error, { message: "invalid JSON input", code: 400 });
   } finally {
     await Promise.all([d2.dispose(), fresh.dispose()]);
   }

@@ -14,8 +14,19 @@ from fixture_recipe import write_request_fixture
 from goldmark_oracle import build, prepare_module
 
 harness = ROOT / 'tools/markdown-inline-delimiter-oracle/main.go'
-module, _ = prepare_module('markdown-inline-delimiter-oracle', harness)
-binary = build(module)
+module, goldmark = prepare_module('markdown-inline-delimiter-oracle', harness, copy_goldmark=True)
+# v2 exposes the extension, while the constructor for the registered inline
+# parser is private. Export that constructor in the isolated Go overlay.
+bridge = module / 'oracle_strikethrough.go.txt'
+bridge.write_text("""package extension
+
+import "github.com/yuin/goldmark/v2/parser"
+
+func OracleStrikethroughInlineParser() parser.InlineParser {
+	return newStrikethroughParser()
+}
+""")
+binary = build(module, overlay={str(goldmark / 'extension/oracle_strikethrough.go'): str(bridge)})
 from itertools import product
 requests=[]
 for prefix,marker,length,suffix,kind,padding in product([b'',b' ',b'a',b'!',b'~','😀'.encode(),b'\n'],[b'*',b'_',b'~',b'!'],range(1,5),[b'x',b' ',b'!',b'\xff'],['emphasis','strike'],[0,2]):

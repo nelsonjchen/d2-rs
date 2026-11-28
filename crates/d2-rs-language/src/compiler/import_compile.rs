@@ -292,6 +292,7 @@ impl Compiler {
         }
         self.arena.overlay_field(field, original, true);
         if let Some(map) = self.arena.map(field) {
+            self.record_import_fields(map, self.arena.map(imported));
             for edge in existing {
                 let Node::Edge(e) = self.arena.node(edge) else {
                     unreachable!()
@@ -373,6 +374,7 @@ impl Compiler {
             return;
         }
         self.arena.overlay_map(dst, map, true);
+        self.record_import_fields(dst, Some(map));
         self.extend_import_links(
             dst,
             self.arena.parent_field(dst),
@@ -386,6 +388,37 @@ impl Compiler {
                 unreachable!()
             };
             f.primary = Some(primary);
+        }
+    }
+
+    // Prevent a glob from matching the fields added by its own import,
+    // just as for fields added by its map literal.
+    fn record_import_fields(&mut self, dst: NodeId, source: Option<NodeId>) {
+        let Some(source) = source.filter(|_| !self.glob_ref_context_stack.is_empty()) else {
+            return;
+        };
+        let Node::Map(map) = self.arena.node(source) else {
+            unreachable!()
+        };
+        let count = map.fields.as_ref().map_or(0, Vec::len);
+        for index in 0..count {
+            let Node::Map(map) = self.arena.node(source) else {
+                unreachable!()
+            };
+            let field = map.fields.as_ref().unwrap()[index];
+            let Node::Field(src) = self.arena.node(field) else {
+                unreachable!()
+            };
+            let name = src.name.clone();
+            if name.unbox().is_none() {
+                continue;
+            }
+            if let Some(target) = self.arena.lookup_field(dst, &name) {
+                self.record_glob_field(target);
+                if let Some(map) = self.arena.map(target) {
+                    self.record_import_fields(map, self.arena.map(field));
+                }
+            }
         }
     }
 }
