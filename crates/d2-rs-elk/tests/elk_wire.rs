@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 use d2_rs_core::{Graph, LayoutOptions, Point, Rect, ast::Shared};
-use d2_rs_elk::{ElkOptions, codec::graph_to_elk_graph, layout};
+use d2_rs_elk::{
+    ElkGraph, ElkOptions, ElkPoint, LayeringError, codec::graph_to_elk_graph, layout,
+    layout_elk_graph_with_force_pipeline, layout_elk_graph_with_mrtree_pipeline,
+    layout_elk_graph_with_stress_pipeline,
+};
 use d2_rs_language::{compiler, parse};
+use serde_json::json;
 
 fn compile(source: &str) -> Graph {
     let parsed = parse("main.d2", source.as_bytes(), None);
@@ -44,6 +49,90 @@ fn crosses_interior(rect: Rect, start: Point, end: Point) -> bool {
         }
     }
     true
+}
+
+#[test]
+fn non_layered_native_loops_reserve_padding_and_keep_their_port_anchor() {
+    // elk-go v0.3.2 LayoutJSON gives the same footprint and sections in
+    // all three providers for this graph, with and without the opt-in.
+    let input = json!({
+        "id": "root",
+        "layoutOptions": {
+            "elkgo.routeSelfLoops": true,
+            "org.eclipse.elk.padding": "[top=10,left=10,bottom=10,right=10]",
+            "elk.omitNodeMicroLayout": true,
+        },
+        "children": [{
+            "id": "n", "width": 60, "height": 45,
+            "ports": [{
+                "id": "p", "width": 4, "height": 4, "x": -2, "y": 13,
+                "layoutOptions": {"elk.port.side": "WEST"},
+            }],
+        }],
+        "edges": [
+            {"id": "a", "sources": ["p"], "targets": ["p"], "labels": [{"text": "long", "width": 20, "height": 8}]},
+            {"id": "b", "sources": ["n"], "targets": ["n"], "labels": [{"text": "second", "width": 24, "height": 10}]},
+        ],
+    });
+    let options = ElkOptions::default();
+    type Provider = fn(&mut ElkGraph, ElkOptions) -> Result<(), LayeringError>;
+    let providers: [(&str, Provider); 3] = [
+        ("force", layout_elk_graph_with_force_pipeline),
+        ("stress", layout_elk_graph_with_stress_pipeline),
+        ("mrtree", layout_elk_graph_with_mrtree_pipeline),
+    ];
+    for (algorithm, provider) in providers {
+        let mut graph: ElkGraph = serde_json::from_value(input.clone()).unwrap();
+        graph.layout_options["elk.algorithm"] = json!(algorithm);
+        provider(&mut graph, options).unwrap();
+        assert_eq!((graph.width, graph.height), (Some(144.0), Some(65.0)));
+        let [a, b] = graph.edges.as_slice() else {
+            panic!("expected two self-loops");
+        };
+        let section = &a.sections[0];
+        assert_eq!(section.incoming_shape.as_deref(), Some("p"));
+        assert_eq!(section.outgoing_shape.as_deref(), Some("p"));
+        assert_eq!((section.start.x, section.start.y), (40.0, 25.0));
+        assert_eq!((section.end.x, section.end.y), (40.0, 25.0));
+        assert_eq!(
+            section.bends.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(),
+            [(20.0, 25.0), (20.0, 35.0), (40.0, 35.0)]
+        );
+        assert_eq!((a.labels[0].x, a.labels[0].y), (10.0, 31.0));
+        assert_eq!((b.labels[0].x, b.labels[0].y), (110.0, 27.5));
+
+        graph.layout_options["org.eclipse.elk.padding"] =
+            json!("[top=20,left=20,bottom=20,right=20]");
+        graph.edges[0]
+            .junction_points
+            .push(ElkPoint { x: 20.0, y: 25.0 });
+        provider(&mut graph, options).unwrap();
+        assert_eq!((graph.width, graph.height), (Some(164.0), Some(85.0)));
+        let edge = &graph.edges[0];
+        let start = edge.sections[0].start;
+        let junction = edge.junction_points[0];
+        assert_eq!((start.x, start.y), (50.0, 35.0));
+        assert_eq!((junction.x, junction.y), (30.0, 35.0));
+        assert_eq!((edge.labels[0].x, edge.labels[0].y), (20.0, 41.0));
+
+        let mut fixed: ElkGraph = serde_json::from_value(input.clone()).unwrap();
+        fixed.width = Some(65.0);
+        fixed.height = Some(65.0);
+        fixed.layout_options["elk.nodeSize.fixedGraphSize"] = json!(true);
+        let err = provider(&mut fixed, options).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "layout algorithm org.eclipse.elk.{algorithm}: self-loop layout with padding requires 144.00 x 65.00, exceeding fixed parent \"root\" (65.00 x 65.00)"
+            )
+        );
+
+        let mut disabled: ElkGraph = serde_json::from_value(input.clone()).unwrap();
+        disabled.layout_options["elkgo.routeSelfLoops"] = json!(false);
+        provider(&mut disabled, options).unwrap();
+        assert_eq!((disabled.width, disabled.height), (Some(80.0), Some(65.0)));
+        assert!(disabled.edges.iter().all(|edge| edge.sections.is_empty()));
+    }
 }
 
 // f3da1baea TestMrTreeRoutesAvoidShapes, using measured D2 input.

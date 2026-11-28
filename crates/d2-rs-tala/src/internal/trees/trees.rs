@@ -353,6 +353,29 @@ impl ArenaGraph {
             graph.nodes[actual.0 as usize].edges.read()
         };
 
+        // TALA reads the sentinel's incident slice, rather than scanning the
+        // whole graph for each fringe parent. Index the arena's member edges
+        // once, retaining their multiplicity and sequence endpoint aliases.
+        let build_parent_neighbors = |graph: &ArenaGraph| {
+            let mut neighbors = vec![Vec::new(); graph.nodes.len()];
+            graph.edge_order.with_header(|edges| {
+                edges.for_each_value(|edge| {
+                    let edge = &graph.edge_records[edge.0 as usize];
+                    let from = sequence_owner.get(&edge.from).copied().unwrap_or(edge.from);
+                    let to = sequence_owner.get(&edge.to).copied().unwrap_or(edge.to);
+                    if from != to {
+                        neighbors[from.0 as usize].push(to);
+                        neighbors[to.0 as usize].push(from);
+                    } else if edge.from == edge.to {
+                        // Real loops count once. Grouped edges that collapse
+                        // onto the same carrier do not count as loops.
+                        neighbors[from.0 as usize].push(from);
+                    }
+                });
+            });
+            neighbors
+        };
+        let mut parent_neighbors = None;
         let container_entries = self.containers.iter().collect::<Vec<_>>();
         for (scope, raw_scope_nodes) in &container_entries {
             // PreprocessTrees sees the concrete graph after AddSequences:
@@ -414,27 +437,17 @@ impl ArenaGraph {
                         // Node.Edges slice, not only edges present in the
                         // temporary childrenGraph. Projected scopes carry
                         // omitted external edges in this side channel.
-                        let mut live_degree = self.external_edge_counts[node.0 as usize];
-                        let mut adjacent = Vec::new();
+                        if self.external_edge_counts[node.0 as usize] != 0 {
+                            return None;
+                        }
+                        let mut incident = None;
                         for edge_id in tree_incidents(self, node) {
                             let edge = &self.edge_records[edge_id.0 as usize];
                             let from = sequence_owner.get(&edge.from).copied().unwrap_or(edge.from);
                             let to = sequence_owner.get(&edge.to).copied().unwrap_or(edge.to);
-                            if edge.from == edge.to {
-                                // Node.Edges retains one entry for a self-loop.
-                                // Go's treeFringeNodes counts that entry in the
-                                // degree test, even though its adjacent node is
-                                // the same node. It prevents a loop-bearing
-                                // endpoint from being peeled as an ordinary
-                                // leaf, and a loop-only node is promoted to a
-                                // sentinel by the two-node guard below.
-                                if from == node {
-                                    live_degree += 1;
-                                    adjacent.push((node, edge_id));
-                                }
-                                continue;
-                            }
-                            if from == to {
+                            // A real self-loop counts once on its owner. Edges
+                            // collapsed through a sequence carrier are skipped.
+                            if from == to && edge.from != edge.to {
                                 continue;
                             }
                             let other = if from == node {
@@ -450,57 +463,33 @@ impl ArenaGraph {
                             // remain in the current container-node set.
                             // A sole cross-container edge therefore keeps a
                             // node out of the fringe.
-                            if owner_container(self, other) != *scope || active.contains(&other) {
-                                live_degree += 1;
-                                adjacent.push((other, edge_id));
+                            if (owner_container(self, other) != *scope || active.contains(&other))
+                                && incident.replace((other, edge_id)).is_some()
+                            {
+                                return None;
                             }
                         }
-                        (live_degree == 1 && adjacent.len() == 1 && active.contains(&adjacent[0].0))
-                            .then(|| {
-                                let (parent, sentinel_edge) = adjacent[0];
-                                if parent_degrees.is_empty() {
-                                    parent_degrees.resize(self.nodes.len(), None);
-                                }
-                                let parent_degree = *parent_degrees[parent.0 as usize]
-                                    .get_or_insert_with(|| {
-                                        self.external_edge_counts[parent.0 as usize]
-                                            + self
-                                                .member_edges()
-                                                .filter(|edge| {
-                                                    let from = sequence_owner
-                                                        .get(&edge.from)
-                                                        .copied()
-                                                        .unwrap_or(edge.from);
-                                                    let to = sequence_owner
-                                                        .get(&edge.to)
-                                                        .copied()
-                                                        .unwrap_or(edge.to);
-                                                    if from == to {
-                                                        // Match the complete Node.Edges
-                                                        // length: a real self-loop is
-                                                        // still one incident edge on
-                                                        // its owner. Edges collapsed
-                                                        // through a sequence alias are
-                                                        // not self-loops in the source
-                                                        // graph and remain excluded.
-                                                        return edge.from == edge.to
-                                                            && from == parent
-                                                            && active.contains(&parent);
-                                                    }
-                                                    let other = if from == parent {
-                                                        to
-                                                    } else if to == parent {
-                                                        from
-                                                    } else {
-                                                        return false;
-                                                    };
-                                                    owner_container(self, other) != *scope
-                                                        || active.contains(&other)
-                                                })
-                                                .count()
-                                    });
-                                (node, parent, sentinel_edge, parent_degree)
-                            })
+                        let (parent, sentinel_edge) = incident?;
+                        if !active.contains(&parent) {
+                            return None;
+                        }
+                        if parent_degrees.is_empty() {
+                            parent_degrees.resize(self.nodes.len(), None);
+                        }
+                        let parent_degree =
+                            *parent_degrees[parent.0 as usize].get_or_insert_with(|| {
+                                let neighbors = parent_neighbors
+                                    .get_or_insert_with(|| build_parent_neighbors(self));
+                                self.external_edge_counts[parent.0 as usize]
+                                    + neighbors[parent.0 as usize]
+                                        .iter()
+                                        .filter(|&&other| {
+                                            owner_container(self, other) != *scope
+                                                || active.contains(&other)
+                                        })
+                                        .count()
+                            });
+                        Some((node, parent, sentinel_edge, parent_degree))
                     })
                     .collect::<Vec<_>>();
                 if crate::internal::trace_env_enabled("TALA_TRACE_TREE_STATE") {

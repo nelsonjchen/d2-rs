@@ -36,23 +36,34 @@ pub fn edge_id_string(arena: &Arena, id: NodeId) -> ast::UnquotedString {
 
 /// Absolute IR path, including the synthetic root field.
 pub fn ida(arena: &Arena, node: NodeId) -> Option<Vec<Option<ast::Child>>> {
-    path(arena, node, false)
+    path(arena, node, false).0
 }
 /// IR path local to the nearest board, excluding its root field.
 pub fn board_ida(arena: &Arena, node: NodeId) -> Option<Vec<Option<ast::Child>>> {
+    board_path(arena, node).0
+}
+pub(crate) fn board_path(
+    arena: &Arena,
+    node: NodeId,
+) -> (Option<Vec<Option<ast::Child>>>, Option<NodeId>) {
     path(arena, node, true)
 }
-fn path(arena: &Arena, mut node: NodeId, board: bool) -> Option<Vec<Option<ast::Child>>> {
+
+fn path(
+    arena: &Arena,
+    mut node: NodeId,
+    board_relative: bool,
+) -> (Option<Vec<Option<ast::Child>>>, Option<NodeId>) {
     let mut parts = Vec::new();
-    loop {
+    let board = loop {
         match arena.node(node) {
             Node::Field(f) => {
-                if board && (arena.root(node) || !arena.board_kind(node).is_empty()) {
-                    break;
+                if board_relative && (arena.root(node) || !arena.board_kind(node).is_empty()) {
+                    break Some(node);
                 }
                 parts.push(f.name.unbox());
                 if arena.root(node) {
-                    break;
+                    break Some(node);
                 }
             }
             Node::Edge(_) => parts.push(Some(ast::Child::Unquoted(ast::Shared::new(
@@ -61,12 +72,12 @@ fn path(arena: &Arena, mut node: NodeId, board: bool) -> Option<Vec<Option<ast::
             _ => {}
         }
         let Some(parent) = arena.parent(node) else {
-            break;
+            break None;
         };
         node = parent;
-    }
+    };
     parts.reverse();
-    (!parts.is_empty()).then_some(parts)
+    ((!parts.is_empty()).then_some(parts), board)
 }
 /// Relative IR paths use the full formatted edge, including values, matching
 /// upstream RelIDA rather than the IDString used for absolute/board paths.

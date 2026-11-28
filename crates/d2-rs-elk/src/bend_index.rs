@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Exact-query broad phase from d2elklayout/spatial_index.go.
-use d2_rs_core::{EdgeId, Graph, LayoutResult, NodeId, Point};
+use d2_rs_core::{EdgeId, Graph, LayoutResult, NodeId, Point, Rect};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
+    pub(super) x0: f64,
+    pub(super) y0: f64,
+    pub(super) x1: f64,
+    pub(super) y1: f64,
 }
 impl Bounds {
+    pub fn rect(rect: Rect) -> Self {
+        Self {
+            x0: rect.origin.x,
+            y0: rect.origin.y,
+            x1: rect.right(),
+            y1: rect.bottom(),
+        }
+    }
+
     pub fn segment(a: Point, b: Point) -> Self {
         Self {
             x0: a.x.min(b.x),
@@ -27,8 +36,16 @@ impl Bounds {
             y1: self.y1 + d,
         }
     }
-    fn overlaps(self, b: Self) -> bool {
+    pub fn overlaps(self, b: Self) -> bool {
         self.x0 <= b.x1 && b.x0 <= self.x1 && self.y0 <= b.y1 && b.y0 <= self.y1
+    }
+
+    pub fn regular(self) -> bool {
+        [self.x0, self.y0, self.x1, self.y1]
+            .into_iter()
+            .all(f64::is_finite)
+            && self.x0 <= self.x1
+            && self.y0 <= self.y1
     }
     fn cells(self) -> Option<Vec<(i32, i32)>> {
         let v = [self.x0, self.y0, self.x1, self.y1].map(|x| (x / 128.0).floor());
@@ -53,7 +70,7 @@ struct Entry {
     bounds: Bounds,
     cells: Option<Vec<(i32, i32)>>,
 }
-struct SpatialIndex<K: Copy + Ord> {
+pub(super) struct SpatialIndex<K: Copy + Ord> {
     entries: BTreeMap<K, Entry>,
     cells: BTreeMap<(i32, i32), BTreeSet<K>>,
     large: BTreeSet<K>,
@@ -68,7 +85,7 @@ impl<K: Copy + Ord> Default for SpatialIndex<K> {
     }
 }
 impl<K: Copy + Ord> SpatialIndex<K> {
-    fn remove(&mut self, key: K) {
+    pub fn remove(&mut self, key: K) {
         let Some(entry) = self.entries.remove(&key) else {
             return;
         };
@@ -85,7 +102,7 @@ impl<K: Copy + Ord> SpatialIndex<K> {
             self.large.remove(&key);
         }
     }
-    fn add(&mut self, key: K, bounds: Bounds) {
+    pub fn add(&mut self, key: K, bounds: Bounds) {
         self.remove(key);
         let cells = bounds.cells();
         if let Some(cells) = &cells {
@@ -97,7 +114,7 @@ impl<K: Copy + Ord> SpatialIndex<K> {
         }
         self.entries.insert(key, Entry { bounds, cells });
     }
-    fn query(&self, bounds: Bounds) -> Vec<K> {
+    pub fn query(&self, bounds: Bounds) -> Vec<K> {
         let Some(cells) = bounds.cells() else {
             return self
                 .entries
@@ -138,16 +155,9 @@ impl CollisionIndex {
         };
         for (id, _) in graph.nodes() {
             if let Some(b) = result.boxes.get(&id) {
-                index.objects.add(
-                    id,
-                    Bounds {
-                        x0: b.origin.x,
-                        y0: b.origin.y,
-                        x1: b.origin.x + b.size.width,
-                        y1: b.origin.y + b.size.height,
-                    }
-                    .expanded(index.object_buffer),
-                );
+                index
+                    .objects
+                    .add(id, Bounds::rect(*b).expanded(index.object_buffer));
             }
         }
         for (id, _) in graph.edges() {

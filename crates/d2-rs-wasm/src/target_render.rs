@@ -3,8 +3,12 @@
 use crate::public_compile_request;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use d2_rs_render::{RenderOptions, target::TargetDiagram};
-use serde_json::{Map, Value};
-use std::{borrow::Cow, collections::BTreeMap};
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
+use serde_json::{Map, Value, json, value::RawValue};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 pub(super) fn render(diagram_json: &str, options_json: &str) -> Result<String, String> {
     render_checked(diagram_json, options_json).map_err(|error| error.message)
@@ -45,26 +49,26 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
         .ok_or_else(|| RenderError::bad_request("missing 'diagram' field in input JSON"))?;
     let mut options =
         public_compile_request::render_options(options_json).map_err(RenderError::bad_request)?;
-    let metadata = target_metadata(diagram_json)?;
-    let fonts =
-        public_compile_request::render_fonts(metadata.get("customFonts")).map_err(|message| {
-            if message.starts_with("text ruler cannot be initialized:") {
-                RenderError::from(message)
-            } else {
-                RenderError::bad_request(message)
-            }
-        })?;
+    let TargetMetadata {
+        config,
+        custom_fonts,
+    } = target_metadata(diagram_json)?;
+    let fonts = public_compile_request::render_fonts(custom_fonts.as_ref()).map_err(|message| {
+        if message.starts_with("text ruler cannot be initialized:") {
+            RenderError::from(message)
+        } else {
+            RenderError::bad_request(message)
+        }
+    })?;
     // functions.go:502: validate the original tree before GetBoard and before
     // single-board rendering removes descendants. Invalid unselected boards
     // are still errors at this public boundary.
     diagram
         .validate_render_target()
         .map_err(|error| RenderError::bad_request(format!("invalid diagram: {error}")))?;
-    if let Some(config) = metadata.get("config") {
-        for key in ["animateInterval", "forceAppendix", "scale"] {
-            if let Some(value) = config.get(key).filter(|value| !value.is_null()) {
-                options.entry(key).or_insert_with(|| value.clone());
-            }
+    for (key, value) in config {
+        if !value.is_null() {
+            options.entry(key).or_insert(value);
         }
     }
     public_compile_request::validate_interval(options.get("animateInterval"))
@@ -153,30 +157,94 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
         .map_err(RenderError::from)?;
     String::from_utf8(bytes).map_err(|error| error.to_string().into())
 }
-// Only read the SDK-specific root metadata here. TargetDiagram separately
-// decodes the renderable tree with the target's Go JSON rules.
-fn target_metadata(json: &str) -> Result<Value, RenderError> {
-    use serde_json::value::RawValue;
-    let invalid = |_| RenderError::bad_request("invalid JSON input");
-    let json = d2_rs_lib::prepare_go_json_input(json.as_bytes()).map_err(invalid)?;
-    let root: BTreeMap<String, &RawValue> = serde_json::from_slice(&json)
+#[derive(Default)]
+struct TargetMetadata {
+    config: Map<String, Value>,
+    custom_fonts: Option<Value>,
+}
+
+// Read the font snapshot and v0.10.0 configuration used by the SDK.
+// TargetDiagram decodes the renderable tree separately.
+fn target_metadata(json: &str) -> Result<TargetMetadata, RenderError> {
+    let json = d2_rs_lib::prepare_go_json_input(json.as_bytes())
         .map_err(|_| RenderError::bad_request("invalid JSON input"))?;
-    let mut fields = Map::new();
-    for (key, raw) in root {
-        let canonical = if key.eq_ignore_ascii_case("customFonts") {
-            "customFonts"
-        } else if key.eq_ignore_ascii_case("config") {
-            "config"
-        } else {
-            continue;
-        };
-        fields.insert(
-            canonical.into(),
-            serde_json::from_str(raw.get())
-                .map_err(|_| RenderError::bad_request("invalid JSON input"))?,
-        );
+    serde_json::from_slice(&json).map_err(|_| RenderError::bad_request("invalid JSON input"))
+}
+
+impl<'de> Deserialize<'de> for TargetMetadata {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = TargetMetadata;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("target diagram")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut metadata = TargetMetadata::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match public_compile_request::fold_field_name(&key).as_str() {
+                        "config" => {
+                            // encoding/json merges repeated pointer objects and resets on null.
+                            if let Some(raw) = map.next_value::<Option<&RawValue>>()? {
+                                serde_json::Deserializer::from_str(raw.get())
+                                    .deserialize_map(SavedRenderConfig(&mut metadata.config))
+                                    .map_err(serde::de::Error::custom)?;
+                            } else {
+                                metadata.config.clear();
+                            }
+                        }
+                        "customfonts" => metadata.custom_fonts = map.next_value()?,
+                        _ => {
+                            map.next_value::<&RawValue>()?;
+                        }
+                    }
+                }
+                Ok(metadata)
+            }
+        }
+        d.deserialize_map(Fields)
     }
-    Ok(Value::Object(fields))
+}
+
+struct SavedRenderConfig<'a>(&'a mut Map<String, Value>);
+
+impl<'de> Visitor<'de> for SavedRenderConfig<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("d2target.Config object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            // d2target.Config decodes these fields even if explicit render options override them.
+            let (canonical, value) = match public_compile_request::fold_field_name(&key).as_str() {
+                "animateinterval" => ("animateInterval", json!(saved_config_integer(&mut map)?)),
+                "forceappendix" => ("forceAppendix", json!(map.next_value::<Option<bool>>()?)),
+                "scale" => ("scale", json!(map.next_value::<Option<f64>>()?)),
+                "animateduration" => {
+                    saved_config_integer(&mut map)?;
+                    continue;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+            };
+            self.0.insert(canonical.into(), value);
+        }
+        Ok(())
+    }
+}
+
+fn saved_config_integer<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<i64>, A::Error> {
+    // Go accepts -0 for an integer but rejects 0.0 and 0e0.
+    map.next_value::<Option<&RawValue>>()?
+        .map(|raw| raw.get().parse())
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 fn native_options(options: &Map<String, Value>) -> RenderOptions {

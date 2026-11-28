@@ -108,6 +108,10 @@ pub fn graph_to_elk_graph_with_table_columns(
     add_dynamic_table_ports(&prepared, &mut children, &edges, direction);
     add_edge_labels(&prepared, &mut edges);
 
+    let mut layout_options = root_layout_options(&root_options, direction);
+    if root_options.algorithm.routes_native_self_loops() {
+        layout_options[crate::self_loops::ROUTE_OPTION] = Value::Bool(true);
+    }
     ElkGraph {
         children_present: false,
         edges_present: false,
@@ -116,7 +120,7 @@ pub fn graph_to_elk_graph_with_table_columns(
         width: None,
         height: None,
         id: String::new(),
-        layout_options: root_layout_options(&root_options, direction),
+        layout_options,
         children,
         edges,
     }

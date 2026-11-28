@@ -22,6 +22,7 @@ mod go_trig;
 mod js_trig;
 pub mod layered;
 mod loop_cycles;
+mod loop_label;
 mod margins;
 pub mod model;
 #[cfg(test)]
@@ -34,6 +35,7 @@ mod property;
 mod radial_layout;
 mod random_layout;
 mod rectpacking;
+mod self_loops;
 mod shape_trace;
 mod spore;
 #[cfg(feature = "diagnostic-traces")]
@@ -146,6 +148,10 @@ pub enum ElkAlgorithm {
 }
 
 impl ElkAlgorithm {
+    const fn routes_native_self_loops(self) -> bool {
+        matches!(self, Self::Force | Self::Stress | Self::MrTree)
+    }
+
     /// Parses an ELK algorithm spelling.
     pub fn parse(value: &str) -> Result<Self, LayoutError> {
         // elk-go AlgorithmRegistry.BySuffix: exact IDs or unique dot-boundary
@@ -324,13 +330,23 @@ fn layout_utility_wire(
         return Ok(());
     }
     let mut bindings = model::EdgeBindings::take(graph);
-    // Codec never imports raw JSON junctionPoints into core.JunctionPoints.
-    // Providers translate only generated junctions; untouched raw fields pass
-    // through the output clone when the provider does not replace them.
+    // The codec imports supplied junctions for opted-in loops. Other raw
+    // junctions pass through the output clone when the provider leaves them.
+    let retain_loop_junctions = property::flag(
+        &bindings.graph.layout_options,
+        self_loops::ROUTE_OPTION,
+        false,
+    );
     let raw_junctions: Vec<_> = bindings
         .edges
         .iter_mut()
-        .map(|edge| std::mem::take(&mut edge.junction_points))
+        .map(|edge| {
+            if retain_loop_junctions {
+                Vec::new()
+            } else {
+                std::mem::take(&mut edge.junction_points)
+            }
+        })
         .collect();
     std::mem::swap(&mut bindings.graph.edges, &mut bindings.edges);
     let result = execute(bindings.graph, options);
@@ -3836,6 +3852,9 @@ fn layout_with_wire_pipeline(
     // Authored curve flags, if present on an API graph, remain unchanged.
     for (id, _) in graph.edges() {
         result.route_curves.insert(id, graph.edge_is_curve(id));
+    }
+    if elk_options.algorithm.routes_native_self_loops() {
+        loop_label::clear_bends(graph, &mut result);
     }
     result.report.warnings.insert(
         0,

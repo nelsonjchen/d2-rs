@@ -45,6 +45,7 @@ impl Arena {
                 };
             }
         }
+        let has_loops = self.arrange_loops(c);
         for &e in &c.edges {
             for _ in 0..self.edges[e].power {
                 let id = self.particles.len();
@@ -105,8 +106,13 @@ impl Arena {
                     let second = &self.particles[forcee];
                     let displacement = second.position.sub(first.position);
                     let length = displacement.length();
-                    let distance =
-                        (length - first.size.length() / 2.0 - second.size.length() / 2.0).max(0.0);
+                    let mut distance =
+                        length - first.size.length() / 2.0 - second.size.length() / 2.0;
+                    if has_loops && length > 0.0 {
+                        distance -= self.loop_extent(forcer, displacement, length);
+                        distance -= self.loop_extent(forcee, displacement.scale(-1.0), length);
+                    }
+                    let distance = distance.max(0.0);
                     let connection = match (first.kind, second.kind) {
                         (Kind::Node(_), Kind::Node(_)) => {
                             adjacency[forcer][forcee] + adjacency[forcee][forcer]

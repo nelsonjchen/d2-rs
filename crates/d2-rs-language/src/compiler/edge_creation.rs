@@ -241,28 +241,32 @@ impl Compiler {
         if let Some(e) = dests.error {
             return Err(e);
         }
+        let glob_endpoints = src.read().has_glob() || dst.read().has_glob();
+        let multi_src = src.read().has_multi_glob();
+        let multi_dst = dst.read().has_multi_glob();
         for source in sources.fields {
             for dest in &dests.fields {
                 if self.stopped()
-                    || ((src.read().has_glob() || dst.read().has_glob())
+                    || (glob_endpoints
                         && !self.reserve_edge_expansion(&edge, glob, source, *dest, false))
                 {
                     return Ok(());
                 }
-                if source == *dest && (src.read().has_glob() || dst.read().has_glob()) {
-                    continue;
-                }
-                if src.read().has_multi_glob()
-                    && (self.is_container(self.arena.map(source))
-                        || !self.arena.board_kind(source).is_empty()
+                if glob_endpoints
+                    && (source == *dest
                         || self.arena.parent_board(source) != self.arena.parent_board(*dest))
                 {
                     continue;
                 }
-                if dst.read().has_multi_glob()
+                if multi_src
+                    && (self.is_container(self.arena.map(source))
+                        || !self.arena.board_kind(source).is_empty())
+                {
+                    continue;
+                }
+                if multi_dst
                     && (self.is_container(self.arena.map(*dest))
-                        || !self.arena.board_kind(*dest).is_empty()
-                        || self.arena.parent_board(source) != self.arena.parent_board(*dest))
+                        || !self.arena.board_kind(*dest).is_empty())
                 {
                     continue;
                 }
@@ -353,8 +357,12 @@ impl Compiler {
                 unreachable!()
             };
             e.id.as_ref().unwrap().write().index = None;
-            let key = self.path_key(copy, context);
-            let set = self.arena.glob(glob).applied_edges.as_ref().unwrap();
+            let key = self.applied_key(copy, glob);
+            let set = self
+                .applied_glob(glob, &key)
+                .applied_edges
+                .as_ref()
+                .unwrap();
             if !set.write().insert(key) {
                 return Ok(Vec::new());
             }
@@ -457,10 +465,9 @@ impl Compiler {
                 id.dst_path = crate::ir::relative_ida(&self.arena, Some(map), *dst);
                 for edge in self.arena.get_edges_indexed(map, &id).into_iter().flatten() {
                     if let Some(glob) = glob {
-                        let key = self.path_key(edge, context);
+                        let key = self.applied_key(edge, glob);
                         if !self
-                            .arena
-                            .glob(glob)
+                            .applied_glob(glob, &key)
                             .applied_edges
                             .as_ref()
                             .unwrap()

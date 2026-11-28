@@ -129,6 +129,8 @@ pub(crate) struct TargetShape {
     italic: bool,
     bold: bool,
     underline: bool,
+    #[serde(rename = "underlineProgress", skip_serializing_if = "Option::is_none")]
+    underline_progress: Option<GoFloat>,
     #[serde(rename = "labelWidth")]
     label_width: i64,
     #[serde(rename = "labelHeight")]
@@ -195,6 +197,8 @@ pub(crate) struct TargetConnection {
     italic: bool,
     bold: bool,
     underline: bool,
+    #[serde(rename = "underlineProgress", skip_serializing_if = "Option::is_none")]
+    underline_progress: Option<GoFloat>,
     #[serde(rename = "labelWidth")]
     label_width: i64,
     #[serde(rename = "labelHeight")]
@@ -233,6 +237,8 @@ struct TargetText {
     italic: bool,
     bold: bool,
     underline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    underline_progress: Option<GoFloat>,
     label_width: i64,
     label_height: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -268,6 +274,10 @@ struct TargetClassMethod {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct TargetConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animate_interval: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animate_duration: Option<i64>,
     sketch: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     isometric: Option<bool>,

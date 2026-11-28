@@ -16,7 +16,8 @@ use d2_rs_target::{
 
 use crate::golib::geo::{self, Point, go_fmadd};
 use crate::golib::label::{self, Position};
-use crate::golib::shape;
+use crate::golib::shape::{self, D2Shape, Shape as _};
+use crate::target_geometry;
 
 pub(crate) const DEFAULT_ICON_SIZE: i64 = 32;
 pub(crate) const MAX_ICON_SIZE: i64 = 64;
@@ -80,9 +81,13 @@ pub(crate) fn dsl_shape_to_shape_type(dsl: &str) -> &'static str {
 
 /// Connection.GetLabelTopLeft (nil for a non-edge position).
 pub(crate) fn connection_label_top_left(c: &Connection) -> Option<Point> {
+    connection_label_on_route(c, &route_points(c))
+}
+
+fn connection_label_on_route(c: &Connection, route: &[Point]) -> Option<Point> {
     Position::from_string(&c.label_position)
         .try_get_point_on_route(
-            &route_points(c),
+            route,
             c.stroke_width as f64,
             c.label_percentage,
             c.text.label_width as f64,
@@ -94,8 +99,13 @@ pub(crate) fn connection_label_top_left(c: &Connection) -> Option<Point> {
 /// Connection.GetIconPosition.
 pub(crate) fn connection_icon_position(c: &Connection) -> Option<Point> {
     c.icon.as_ref()?;
+    connection_icon_on_route(c, &route_points(c))
+}
+
+fn connection_icon_on_route(c: &Connection, route: &[Point]) -> Option<Point> {
+    c.icon.as_ref()?;
     if !c.text.label.is_empty() {
-        if let Some(tl) = connection_label_top_left(c) {
+        if let Some(tl) = connection_label_on_route(c, route) {
             return Some(Point::new(
                 tl.x - CONNECTION_ICON_LABEL_GAP as f64 - DEFAULT_ICON_SIZE as f64,
                 tl.y + c.text.label_height as f64 / 2.0 - (DEFAULT_ICON_SIZE / 2) as f64,
@@ -104,7 +114,7 @@ pub(crate) fn connection_icon_position(c: &Connection) -> Option<Point> {
     }
     Position::from_string(&c.icon_position)
         .try_get_point_on_route(
-            &route_points(c),
+            route,
             c.stroke_width as f64,
             -1.0,
             DEFAULT_ICON_SIZE as f64,
@@ -187,9 +197,11 @@ pub(crate) fn arrowhead_dimensions(arrowhead: &str, stroke_width: f64) -> (f64, 
 }
 
 /// d2target.GetIconSize.
-pub(crate) fn get_icon_size(b: &geo::Box, position: &str) -> i64 {
-    let icon_position = Position::from_string(position);
+fn get_icon_size(b: &geo::Box, icon_position: Position) -> i64 {
     let min_dimension = geo::go_min(b.width, b.height) as i64;
+    if min_dimension <= 0 {
+        return 0;
+    }
     let half_min_dimension = (0.5 * min_dimension as f64).ceil() as i64;
     let mut size = if icon_position == Position::InsideMiddleCenter {
         half_min_dimension
@@ -206,6 +218,22 @@ pub(crate) fn get_icon_size(b: &geo::Box, position: &str) -> i64 {
         );
     }
     size
+}
+
+/// Shape.IconBounds for ordinary shapes.
+pub(crate) fn shape_icon_bounds(geometry: &D2Shape, position: Position) -> geo::Box {
+    let bounds = if position.is_outside() {
+        geometry.get_box()
+    } else {
+        geometry.get_inner_box()
+    };
+    icon_on_box(&bounds, position)
+}
+
+pub(crate) fn icon_on_box(bounds: &geo::Box, position: Position) -> geo::Box {
+    let size = get_icon_size(bounds, position) as f64;
+    let top_left = position.get_point_on_box(bounds, label::PADDING, size, size);
+    geo::Box::new(top_left, size, size)
 }
 
 /// d2target.CalculateTooltipPosition.
@@ -328,21 +356,16 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
             y1 = y1.min(s.pos.y - MULTIPLE_OFFSET - s.stroke_width);
             x2 = x2.max(s.pos.x + MULTIPLE_OFFSET + s.width + s.stroke_width);
         }
-        if s.icon.is_some() && Position::from_string(&s.icon_position).is_outside() {
-            let content_box = geo::Box::new(Point::new(0.0, 0.0), s.width as f64, s.height as f64);
-            // BoundingBox passes the DSL type, not DSL_SHAPE_TO_SHAPE_TYPE.
-            let shape = shape::new_shape(&s.type_, content_box);
-            let size = get_icon_size(&shape.get_inner_box(), &s.icon_position);
-            let padding = label::PADDING as i64;
-            if s.icon_position.starts_with("OUTSIDE_TOP") {
-                y1 = y1.min(s.pos.y - padding - size);
-            } else if s.icon_position.starts_with("OUTSIDE_BOTTOM") {
-                y2 = y2.max(s.pos.y + s.height + padding + size);
-            } else if s.icon_position.starts_with("OUTSIDE_LEFT") {
-                x1 = x1.min(s.pos.x - padding - size);
-            } else if s.icon_position.starts_with("OUTSIDE_RIGHT") {
-                x2 = x2.max(s.pos.x + s.width + padding + size);
-            }
+        let icon_position = Position::from_string(&s.icon_position);
+        if s.icon.is_some()
+            && s.type_ != SHAPE_IMAGE
+            && (icon_position.is_outside() || icon_position.is_border())
+        {
+            let icon = shape_icon_bounds(&target_geometry(s), icon_position);
+            x1 = x1.min(icon.top_left.x.floor() as i64);
+            y1 = y1.min(icon.top_left.y.floor() as i64);
+            x2 = x2.max((icon.top_left.x + icon.width).ceil() as i64);
+            y2 = y2.max((icon.top_left.y + icon.height).ceil() as i64);
         }
         if !s.text.label.is_empty() {
             let position = Position::from_string(&s.label_position);
@@ -377,7 +400,8 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
     }
     for c in diagram.connections() {
         let half = half_ceil(c.stroke_width);
-        for point in route_points(c) {
+        let route = route_points(c);
+        for point in &route {
             x1 = x1.min(point.x.floor() as i64 - half);
             y1 = y1.min(point.y.floor() as i64 - half);
             x2 = x2.max(point.x.ceil() as i64 + half);
@@ -386,11 +410,17 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
         if !c.text.label.is_empty() {
             // Go dereferences the nil point for a non-edge position (a panic);
             // preflight rejects those positions first.
-            let tl = connection_label_top_left(c).unwrap_or_default();
+            let tl = connection_label_on_route(c, &route).unwrap_or_default();
             x1 = x1.min(tl.x as i64);
             y1 = y1.min(tl.y as i64);
             x2 = x2.max(tl.x as i64 + c.text.label_width);
             y2 = y2.max(tl.y as i64 + c.text.label_height);
+        }
+        if let Some(icon) = connection_icon_on_route(c, &route) {
+            x1 = x1.min(icon.x.floor() as i64);
+            y1 = y1.min(icon.y.floor() as i64);
+            x2 = x2.max(icon.x.ceil() as i64 + DEFAULT_ICON_SIZE);
+            y2 = y2.max(icon.y.ceil() as i64 + DEFAULT_ICON_SIZE);
         }
         for (is_dst, text) in [(false, &c.src_label), (true, &c.dst_label)] {
             if let Some(text) = text.as_ref().filter(|text| !text.label.is_empty()) {

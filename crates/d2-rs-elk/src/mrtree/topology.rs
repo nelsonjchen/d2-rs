@@ -11,9 +11,9 @@ impl Arena {
         };
         let mut shapes = BTreeMap::new();
         for (i, n) in w.children.iter().enumerate() {
-            shapes.insert(n.id.clone(), i);
+            shapes.insert(n.id.as_str(), i);
             for p in &n.ports {
-                shapes.insert(p.id.clone(), i);
+                shapes.insert(p.id.as_str(), i);
             }
             a.nodes.push(Node {
                 origin: Some(i),
@@ -23,13 +23,20 @@ impl Arena {
                 ..Node::default()
             });
         }
+        for (node, plan) in self_loops::collect(w, &shapes) {
+            let n = &mut a.nodes[node];
+            n.loops = Some(Box::new(NodeLoops {
+                plan,
+                visible_size: n.size,
+            }));
+        }
         for source in 0..w.children.len() {
             for (i, e) in w.edges.iter().enumerate() {
                 let Some((&s, &t)) = e
                     .sources
                     .first()
-                    .and_then(|s| shapes.get(s))
-                    .zip(e.targets.first().and_then(|s| shapes.get(s)))
+                    .and_then(|s| shapes.get(s.as_str()))
+                    .zip(e.targets.first().and_then(|s| shapes.get(s.as_str())))
                 else {
                     continue;
                 };

@@ -271,7 +271,12 @@ func main() {
 
 	if len(os.Args) > 1 && os.Args[1] == "unicode" {
 		tables := map[string][][2]int{}
-		for name, predicate := range map[string]func(rune) bool{"letter_or_digit": func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }, "digit": unicode.IsDigit, "print": unicode.IsPrint} {
+		predicates := map[string]func(rune) bool{
+			"letter":          unicode.IsLetter,
+			"letter_or_digit": func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) },
+			"print":           unicode.IsPrint,
+		}
+		for name, predicate := range predicates {
 			ranges := [][2]int{}
 			start := -1
 			for r := 0; r <= unicode.MaxRune+1; r++ {

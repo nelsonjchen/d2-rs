@@ -4,6 +4,112 @@
 
 use crate::{Point, Rect, ShapeKind};
 
+/// The rectangle `shape.GetInnerBox` uses for interior decorations.
+///
+/// Pass a measured content aspect for a cloud, or zero to use its outer aspect.
+pub fn inner_box(shape: ShapeKind, outer: Rect, cloud_aspect: f64) -> Rect {
+    use crate::{Size, go_fmadd, go_fmsub};
+    let Rect {
+        origin: Point { x, y },
+        size: Size { width, height },
+    } = outer;
+    let (left, top, width, height) = match shape {
+        ShapeKind::C4Person => {
+            let head_radius = width * 0.22;
+            let body_top = go_fmadd(head_radius, 0.8, head_radius);
+            let pad_x = width * 0.05;
+            let pad_y = height * 0.03;
+            (
+                x + pad_x,
+                y + (body_top + pad_y),
+                width - pad_x * 2.0,
+                height - body_top - pad_y * 2.0,
+            )
+        }
+        ShapeKind::Callout => (x, y, width, height - 45.0_f64.min(height / 2.0)),
+        ShapeKind::Circle | ShapeKind::Oval => {
+            let rx = width / 2.0;
+            let ry = height / 2.0;
+            let (offset_x, offset_y) = if shape == ShapeKind::Circle {
+                let offset = rx - rx * std::f64::consts::SQRT_2 / 2.0;
+                (offset, offset)
+            } else {
+                let theta = f64::from(ry.atan2(rx) as f32);
+                let sin = theta.sin();
+                let cos = theta.cos();
+                let a = rx * sin;
+                let b = ry * cos;
+                let radius = rx * ry / go_fmadd(b, b, a * a).sqrt();
+                (go_fmsub(cos, radius, rx), go_fmsub(sin, radius, ry))
+            };
+            let left = x + offset_x.ceil();
+            let top = y + offset_y.ceil();
+            (
+                left,
+                top,
+                width - 2.0 * (left - x),
+                height - 2.0 * (top - y),
+            )
+        }
+        ShapeKind::Cloud => {
+            let aspect = if cloud_aspect == 0.0 {
+                width / height
+            } else {
+                cloud_aspect
+            };
+            let (dx, dy, w, h) = if aspect > (1.0 + 0.819 / 0.548) / 2.0 {
+                (0.085, 0.409, 0.819, 0.548)
+            } else if aspect < (1.0 + 0.549 / 0.820) / 2.0 {
+                (0.228, 0.179, 0.549, 0.820)
+            } else {
+                (0.167, 0.335, 0.663, 0.663)
+            };
+            (
+                x + (width * dx).ceil(),
+                y + (height * dy).ceil(),
+                width * w,
+                height * h,
+            )
+        }
+        ShapeKind::Cylinder => {
+            let arc = 24.0_f64.min(height / 2.0);
+            (x, y + 2.0 * arc, width, go_fmsub(3.0, arc, height))
+        }
+        ShapeKind::Diamond => (x + width / 4.0, y + height / 4.0, width / 2.0, height / 2.0),
+        ShapeKind::Document => (x, y, width, height * 14.0 / 18.925),
+        ShapeKind::Hexagon => (x + width / 6.0, y + height / 6.0, width / 1.5, height / 1.5),
+        ShapeKind::Package => {
+            let tab = 55.0_f64.min(height * 0.2);
+            (x, y + tab, width, height - tab)
+        }
+        ShapeKind::Page if height < f64::from_bits(0x404e85a1cac08312) => {
+            (x, y, width - 20.8164, height)
+        }
+        ShapeKind::Parallelogram => (x + 26.0, y, width - 52.0, height),
+        ShapeKind::Person => {
+            const SHOULDER: f64 = 20.2 / 68.3;
+            let shoulder = width * SHOULDER;
+            (
+                go_fmadd(width, SHOULDER, x),
+                y,
+                width - go_fmadd(width, SHOULDER, shoulder),
+                height,
+            )
+        }
+        ShapeKind::Queue => {
+            let arc = 24.0_f64.min(width / 2.0);
+            (x + arc, y, go_fmsub(3.0, arc, width), height)
+        }
+        ShapeKind::Step => (x + 35.0, y, width - 70.0, height),
+        ShapeKind::StoredData => (x + 15.0, y, width - 30.0, height),
+        _ => return outer,
+    };
+    Rect {
+        origin: Point { x: left, y: top },
+        size: Size { width, height },
+    }
+}
+
 // The pinned Go ARM64 compiler emits a multiply followed by FMSUB for
 // geo.IntersectionPoint's differences of products. Keep its first product
 // rounded and fuse the second product/subtraction; halfway port rounding

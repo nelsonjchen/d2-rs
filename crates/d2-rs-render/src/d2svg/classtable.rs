@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Port of D2 v0.9.0 d2renderers/d2svg/class.go and table.go, plus the
+// Port of D2 d2renderers/d2svg/class.go and table.go, plus the
 // d2target class/sql_table helpers (VisibilityToken, ConstraintAbbr).
 
 use std::fmt::Write as _;
@@ -16,6 +16,11 @@ const PREFIX_WIDTH: f64 = 20.0;
 const NAME_PADDING: f64 = 10.0;
 const TYPE_PADDING: f64 = 20.0;
 const HEADER_PADDING: f64 = 10.0;
+
+/// d2themes.ClampBorderRadius.
+fn clamp_border_radius(radius: i64, b: &geo::Box) -> f64 {
+    (radius as f64).min(b.width.min(b.height) / 2.0)
+}
 
 /// fmt `%v` of a float64 (strconv 'g' shortest), for the sizes d2svg prints.
 fn go_v(value: f64) -> String {
@@ -55,7 +60,7 @@ pub(crate) fn constraint_abbr(column: &TargetSqlColumn) -> String {
 pub(crate) fn clip_path_for_border_radius(diagram_hash: &str, s: &TargetShape) -> String {
     let f = format_float;
     let b = geo::Box::new(s.top_left(), s.width as f64, s.height as f64);
-    let r = s.border_radius as f64;
+    let r = clamp_border_radius(s.border_radius, &b);
     let (top_x, top_y) = (b.top_left.x + b.width, b.top_left.y);
     let (x, y) = (b.top_left.x, b.top_left.y);
     let mut out = format!(r#"<clipPath id="{diagram_hash}-{}">"#, svg_id(&s.id));
@@ -123,8 +128,8 @@ pub(crate) fn clip_path_for_border_radius(diagram_hash: &str, s: &TargetShape) -
         .unwrap();
         write!(out, "L {} {}", f(x), f(y + r)).unwrap();
     }
-    write!(out, r#"Z {} {}" "#, f(x), f(y)).unwrap();
-    out + r#"fill="none" /> </clipPath>"#
+    out.push_str(r#"Z" fill="none" /> </clipPath>"#);
+    out
 }
 
 fn header_rect(diagram_hash: &str, s: &TargetShape, b: &geo::Box, theme: Option<&Theme>) -> String {
@@ -145,13 +150,9 @@ fn header_rect(diagram_hash: &str, s: &TargetShape, b: &geo::Box, theme: Option<
 
 fn icon(w: &mut String, s: &TargetShape, b: &geo::Box) -> Result<(), String> {
     if let Some(url) = &s.icon {
-        let size = get_icon_size(b, &s.icon_position);
-        let tl = Position::from_string(&s.icon_position).get_point_on_box(
-            b,
-            label::PADDING,
-            size as f64,
-            size as f64,
-        );
+        let position = Position::from_string(&s.icon_position);
+        let size = get_icon_size(b, position);
+        let tl = position.get_point_on_box(b, label::PADDING, size as f64, size as f64);
         write!(
             w,
             r#"<image href="{}" x="{}" y="{}" width="{size}" height="{size}" />"#,
@@ -242,14 +243,13 @@ pub(crate) fn draw_class(
         row.top_left.y += row_height;
     }
     let mut line = ThemableElement::new("line", theme);
-    let r = s.border_radius as f64;
-    if s.border_radius != 0 && methods.is_empty() {
-        (line.x1, line.y1) = (row.top_left.x + r, row.top_left.y);
-        (line.x2, line.y2) = (row.top_left.x + row.width - r, row.top_left.y);
+    let inset = if methods.is_empty() {
+        clamp_border_radius(s.border_radius, &b)
     } else {
-        (line.x1, line.y1) = (row.top_left.x, row.top_left.y);
-        (line.x2, line.y2) = (row.top_left.x + row.width, row.top_left.y);
-    }
+        0.0
+    };
+    (line.x1, line.y1) = (row.top_left.x + inset, row.top_left.y);
+    (line.x2, line.y2) = (row.top_left.x + row.width - inset, row.top_left.y);
     line.stroke.clone_from(&s.fill);
     line.style = "stroke-width:1".into();
     w.push_str(&line.render());
@@ -333,6 +333,7 @@ pub(crate) fn draw_table(
     }
     w.push_str(&rect.render());
     let b = geo::Box::new(s.top_left(), s.width as f64, s.height as f64);
+    let radius = clamp_border_radius(s.border_radius, &b);
     let columns = s.columns.as_deref().unwrap_or(&[]);
     let row_height = b.height / (1 + columns.len()) as f64;
     let header = geo::Box::new(b.top_left, b.width, row_height);
@@ -376,14 +377,13 @@ pub(crate) fn draw_table(
         ));
         row.top_left.y += row_height;
         let mut line = ThemableElement::new("line", theme);
-        let r = s.border_radius as f64;
-        if index == columns.len() - 1 && s.border_radius != 0 {
-            (line.x1, line.y1) = (row.top_left.x + r, row.top_left.y);
-            (line.x2, line.y2) = (row.top_left.x + row.width - r, row.top_left.y);
+        let inset = if index == columns.len() - 1 {
+            radius
         } else {
-            (line.x1, line.y1) = (row.top_left.x, row.top_left.y);
-            (line.x2, line.y2) = (row.top_left.x + row.width, row.top_left.y);
-        }
+            0.0
+        };
+        (line.x1, line.y1) = (row.top_left.x + inset, row.top_left.y);
+        (line.x2, line.y2) = (row.top_left.x + row.width - inset, row.top_left.y);
         line.stroke.clone_from(&s.fill);
         line.style = "stroke-width:2".into();
         w.push_str(&line.render());

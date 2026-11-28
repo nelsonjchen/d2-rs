@@ -464,6 +464,7 @@ go_struct!(TargetShape{
     "italic" => italic: normal,
     "bold" => bold: normal,
     "underline" => underline: normal,
+    "underlineprogress" => underline_progress: normal,
     "labelwidth" => label_width: normal,
     "labelheight" => label_height: normal,
     "labelfill" => label_fill: scalar_option,
@@ -499,6 +500,7 @@ go_struct!(TargetConnection{
     "italic" => italic: normal,
     "bold" => bold: normal,
     "underline" => underline: normal,
+    "underlineprogress" => underline_progress: normal,
     "labelwidth" => label_width: normal,
     "labelheight" => label_height: normal,
     "labelfill" => label_fill: normal,
@@ -525,6 +527,7 @@ go_struct!(TargetText{
     "italic" => italic: normal,
     "bold" => bold: normal,
     "underline" => underline: normal,
+    "underlineprogress" => underline_progress: normal,
     "labelwidth" => label_width: normal,
     "labelheight" => label_height: normal,
     "labelfill" => label_fill: normal,
@@ -552,6 +555,8 @@ go_struct!(TargetClassMethod{
 });
 
 go_struct!(TargetConfig{
+    "animateinterval" => animate_interval: normal,
+    "animateduration" => animate_duration: normal,
     "sketch" => sketch: normal,
     "isometric" => isometric: normal,
     "themeid" => theme_id: normal,

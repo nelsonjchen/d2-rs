@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Board inheritance and glob-frame scoping from pinned d2ir/compile.go.
-use super::Compiler;
+use super::{Compiler, fields::format_applied_path};
+use crate::ir;
 use d2_rs_core::stable_sort::StableSort;
 use d2_rs_core::{ast, ir::*};
 use std::collections::HashSet;
@@ -215,6 +216,68 @@ fn collect_board_targets(
 }
 
 impl Compiler {
+    pub(super) fn is_board_group(&self, map: NodeId) -> bool {
+        let Some(field) = self.arena.parent(map) else {
+            return false;
+        };
+        let Node::Field(field_node) = self.arena.node(field) else {
+            return false;
+        };
+        field_node.name.unquoted_string.is_some()
+            && field_node
+                .name
+                .with_scalar_bytes(|name| matches!(name, b"layers" | b"scenarios" | b"steps"))
+            && self
+                .arena
+                .parent_map(field)
+                .is_some_and(|m| !self.arena.board_kind(m).is_empty())
+    }
+
+    pub(super) fn board_field(&self, node: NodeId) -> Option<NodeId> {
+        let board = if self.arena.board_kind(node).is_empty() {
+            self.arena.parent_board(node)?
+        } else {
+            node
+        };
+        match self.arena.node(board) {
+            Node::Field(_) => Some(board),
+            _ => self.arena.parent_field(board),
+        }
+    }
+
+    fn board_group_selects_boards(&self, glob: GlobId) -> bool {
+        let glob = self.arena.glob(glob);
+        let root = self.arena.glob(glob.root.unwrap());
+        let declaration = root.context.as_ref().unwrap().read();
+        if !declaration
+            .scope_map
+            .is_some_and(|m| self.is_board_group(m))
+        {
+            return false;
+        }
+        let key = declaration.key.as_ref().unwrap().read();
+        if key.has_triple_glob() || key.edges.as_ref().is_some_and(|edges| !edges.is_empty()) {
+            return false;
+        }
+        let path = key.key.as_ref().unwrap().read();
+        let first = path.path.as_ref().unwrap().get(0).unwrap();
+        // A direct group glob targets the boards. Only ** keeps walking
+        // through the board's objects when scoped to the board itself.
+        !first
+            .read()
+            .as_ref()
+            .and_then(|s| s.read().unquoted_string.clone())
+            .is_some_and(|s| {
+                s.read().pattern.as_ref().is_some_and(|parts| {
+                    parts.len() == 3
+                        && parts
+                            .iter()
+                            .zip([b"*".as_slice(), b"", b"*"])
+                            .all(|(part, expected)| part.read().as_ref() == expected)
+                })
+            })
+    }
+
     pub(super) fn push_map_globs(&mut self, map: NodeId) {
         let mut globs = Vec::new();
         if let Some(previous) = self.glob_context_stack.last().cloned() {
@@ -231,6 +294,9 @@ impl Compiler {
                     // distinct context copies, with separate non-triple sets.
                     for _ in 0..2 {
                         for source in &previous {
+                            if self.board_group_selects_boards(*source) {
+                                continue;
+                            }
                             let isolate = !self.glob_is_triple(*source);
                             globs.push(self.copy_glob_to_map(*source, map, isolate));
                         }
@@ -238,7 +304,9 @@ impl Compiler {
                 }
                 "step" => {
                     for source in previous {
-                        globs.push(self.copy_glob_to_map(source, map, false));
+                        if !self.board_group_selects_boards(source) {
+                            globs.push(self.copy_glob_to_map(source, map, false));
+                        }
                     }
                 }
                 _ => globs = previous,
@@ -306,6 +374,7 @@ impl Compiler {
         if !self.reserve_variable_copy(&source, base) {
             return;
         }
+        self.inherit_glob_applications(base, field);
         let base = self.arena.copy_base(Some(base), Some(field));
         self.arena.delete_field(base, &["label".into()]);
         if !self.reserve_variable_copy(&source, existing) {
@@ -315,6 +384,50 @@ impl Compiler {
 
         self.arena.set_composite(field, Some(base));
     }
+
+    fn inherit_glob_applications(&self, base: NodeId, field: NodeId) {
+        if self.glob_context_stack.iter().all(Vec::is_empty) {
+            return;
+        }
+        let from = format_applied_path(ir::ida(&self.arena, base), true);
+        let to = format_applied_path(ir::ida(&self.arena, field), true);
+        let mut seen = HashSet::new();
+        for id in self.glob_context_stack.iter().flatten().copied() {
+            let glob = self.arena.glob(id);
+            let root = glob.root.unwrap();
+            if !seen.insert(root) {
+                continue;
+            }
+            let (applied, from, to) = if self.glob_is_triple(id) {
+                (glob, &from[1..], &to[1..])
+            } else {
+                (self.arena.glob(root), from.as_slice(), to.as_slice())
+            };
+            for set in [&applied.applied_fields, &applied.applied_edges]
+                .into_iter()
+                .flatten()
+            {
+                let mut keys = set.write();
+                let inherited: Vec<_> = keys
+                    .iter()
+                    .filter_map(|key| {
+                        let suffix = key.strip_prefix(from)?;
+                        if !suffix.is_empty() {
+                            let relative = suffix.strip_prefix(b".")?;
+                            let first = relative.split(|&byte| byte == b'.').next();
+                            // The base copy leaves its board groups behind.
+                            if matches!(first, Some(b"layers" | b"scenarios" | b"steps")) {
+                                return None;
+                            }
+                        }
+                        Some([to, suffix].concat())
+                    })
+                    .collect();
+                keys.extend(inherited);
+            }
+        }
+    }
+
     pub(super) fn inherit_board(&mut self, field: NodeId) {
         match self.arena.board_kind(field) {
             "scenario" => {
@@ -343,6 +456,45 @@ impl Compiler {
             _ => {}
         }
     }
+
+    pub(super) fn open_glob_path_map(&mut self, field: NodeId) -> NodeId {
+        if let Some(map) = self.arena.map(field) {
+            return map;
+        }
+        let map = self.ensure_map(field);
+        if let Some(base) = self.glob_board_base(field) {
+            self.overlay_board(Some(base), field);
+        }
+        self.arena.map(field).unwrap_or(map)
+    }
+
+    pub(super) fn glob_board_base(&self, field: NodeId) -> Option<NodeId> {
+        match self.arena.board_kind(field) {
+            "scenario" => {}
+            "step" => {
+                let group = self.arena.parent_map(field)?;
+                let Node::Map(group) = self.arena.node(group) else {
+                    unreachable!()
+                };
+                let fields = group.fields.as_ref()?;
+                let index = fields.iter().position(|&id| id == field)?;
+                // Mapless steps contribute no base. Use the closest preceding
+                // step with a map, or fall back to the containing board.
+                if let Some(previous) = fields[..index]
+                    .iter()
+                    .rev()
+                    .find_map(|&id| self.arena.map(id))
+                {
+                    return Some(previous);
+                }
+            }
+            _ => return None,
+        }
+        self.arena
+            .parent_board(field)
+            .and_then(|id| self.arena.map(id))
+    }
+
     pub(super) fn overlay_classes(&mut self, map: NodeId) {
         let Some(classes) = self
             .arena

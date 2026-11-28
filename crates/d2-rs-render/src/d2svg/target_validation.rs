@@ -163,10 +163,21 @@ fn tween_timing(diagram: &TargetDiagram, path: &str) -> Result<(), String> {
 fn text_numbers(
     path: &str,
     prefix: &str,
+    underline_progress: Option<crate::target::GoFloat>,
     font_size: i64,
     width: i64,
     height: i64,
 ) -> Result<(), String> {
+    if let Some(progress) = underline_progress
+        && !(0.0..=1.0).contains(&progress.0)
+    {
+        return Err(invalid(
+            path,
+            &format!("{prefix}underlineProgress"),
+            number(progress.0),
+            "must be finite and within [0,1]",
+        ));
+    }
     for (field, value) in [
         ("fontSize", font_size),
         ("labelWidth", width),
@@ -243,7 +254,14 @@ fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
             ));
         }
     }
-    text_numbers(path, "", s.font_size, s.label_width, s.label_height)?;
+    text_numbers(
+        path,
+        "",
+        s.underline_progress,
+        s.font_size,
+        s.label_width,
+        s.label_height,
+    )?;
     let half_stroke = s.stroke_width / 2 + s.stroke_width % 2;
     for (axis, position, dimension) in [("pos.x", s.pos.x, s.width), ("pos.y", s.pos.y, s.height)] {
         if position.checked_sub(half_stroke).is_none() {
@@ -311,7 +329,14 @@ fn arrow(value: &str, path: &str) -> Result<(), String> {
 }
 
 fn endpoint_text(t: &TargetText, path: &str, prefix: &str) -> Result<(), String> {
-    text_numbers(path, prefix, t.font_size, t.label_width, t.label_height)
+    text_numbers(
+        path,
+        prefix,
+        t.underline_progress,
+        t.font_size,
+        t.label_width,
+        t.label_height,
+    )
 }
 
 fn connection_numbers(c: &TargetConnection, path: &str) -> Result<(), String> {
@@ -346,7 +371,14 @@ fn connection_numbers(c: &TargetConnection, path: &str) -> Result<(), String> {
             "must be finite and within [0,1]",
         ));
     }
-    text_numbers(path, "", c.font_size, c.label_width, c.label_height)?;
+    text_numbers(
+        path,
+        "",
+        c.underline_progress,
+        c.font_size,
+        c.label_width,
+        c.label_height,
+    )?;
     if let Some(t) = &c.src_label {
         endpoint_text(t, path, "srcLabel.")?;
     }

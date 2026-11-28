@@ -64,6 +64,7 @@ mod imgbundler_cli;
 mod layout_features;
 mod layout_resolver;
 mod layout_trace;
+mod lsp;
 mod pptx_properties;
 use pptx_properties::pptx_document_properties;
 mod raster_asset;
@@ -3527,15 +3528,21 @@ impl GifSchedule {
                 "GIF requires {frames_per_board} frames per board, exceeding the {GIF_MAX_FRAMES}-frame limit"
             ));
         }
-        // collectGIFBoards admits at most gifMaxFrames/framesPerBoard boards.
-        if total_boards > GIF_MAX_FRAMES / frames_per_board {
+        // Collect authored boards before admitting the expanded frame schedule.
+        if total_boards > GIF_MAX_FRAMES {
             return Err(format!(
                 "GIF board count exceeds the {GIF_MAX_FRAMES}-frame limit"
             ));
         }
+        let total_frames = total_boards * frames_per_board;
+        if total_frames > GIF_MAX_FRAMES {
+            return Err(format!(
+                "GIF animation exceeds the {GIF_MAX_FRAMES}-frame limit"
+            ));
+        }
         Ok(Self {
             total_boards,
-            total_frames: total_boards * frames_per_board,
+            total_frames,
             max_width: 0,
             max_height: 0,
             fonts: d2_rs_export::GifFontResources::new().map_err(|error| error.to_string())?,
@@ -5166,10 +5173,8 @@ fn run_document_with_stdout(
         .transpose()?
         .flatten();
     let mut salt = None;
-    let mut theme_id = go_env("D2_THEME").and_then(|value| value.parse::<i64>().ok());
-    let mut dark_theme_id = go_env("D2_DARK_THEME")
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|value| *value >= 0);
+    let mut theme_arg = None;
+    let mut dark_theme_arg = None;
     let mut center = go_env("D2_CENTER")
         .map(|value| parse_bool_flag(&value, "center"))
         .transpose()?;
@@ -5363,58 +5368,26 @@ fn run_document_with_stdout(
             .strip_prefix("--theme=")
             .or_else(|| argument.strip_prefix("--theme-id="))
         {
-            let parsed = value
-                .parse::<i64>()
-                .map_err(|error| format!("invalid theme value {value:?}: {error}"))?;
-            if theme::find(parsed).is_none() {
-                return Err(theme_not_found("-t[heme]", parsed));
-            }
-            theme_id = Some(parsed);
+            theme_arg = Some(value);
         } else if matches!(argument.as_str(), "--theme" | "--theme-id") {
             index += 1;
-            let value = args
-                .get(index)
-                .ok_or_else(|| "--theme requires a value".to_owned())?;
-            let parsed = value
-                .parse::<i64>()
-                .map_err(|error| format!("invalid theme value {value:?}: {error}"))?;
-            if theme::find(parsed).is_none() {
-                return Err(theme_not_found("-t[heme]", parsed));
-            }
-            theme_id = Some(parsed);
+            theme_arg = Some(
+                args.get(index)
+                    .ok_or_else(|| "--theme requires a value".to_owned())?
+                    .as_str(),
+            );
         } else if let Some(value) = argument
             .strip_prefix("--dark-theme=")
             .or_else(|| argument.strip_prefix("--dark-theme-id="))
         {
-            let parsed = value
-                .parse::<i64>()
-                .map_err(|error| format!("invalid dark theme value {value:?}: {error}"))?;
-            // d2cli.Run: `if *darkThemeFlag == -1 { darkThemeFlag = nil }`
-            // precedes the catalog lookup, for flags and D2_DARK_THEME alike.
-            dark_theme_id = if parsed == -1 {
-                None
-            } else if theme::find(parsed).is_none() {
-                return Err(theme_not_found("--dark-theme", parsed));
-            } else {
-                Some(parsed)
-            };
+            dark_theme_arg = Some(value);
         } else if matches!(argument.as_str(), "--dark-theme" | "--dark-theme-id") {
             index += 1;
-            let value = args
-                .get(index)
-                .ok_or_else(|| "--dark-theme requires a value".to_owned())?;
-            let parsed = value
-                .parse::<i64>()
-                .map_err(|error| format!("invalid dark theme value {value:?}: {error}"))?;
-            // d2cli.Run: `if *darkThemeFlag == -1 { darkThemeFlag = nil }`
-            // precedes the catalog lookup, for flags and D2_DARK_THEME alike.
-            dark_theme_id = if parsed == -1 {
-                None
-            } else if theme::find(parsed).is_none() {
-                return Err(theme_not_found("--dark-theme", parsed));
-            } else {
-                Some(parsed)
-            };
+            dark_theme_arg = Some(
+                args.get(index)
+                    .ok_or_else(|| "--dark-theme requires a value".to_owned())?
+                    .as_str(),
+            );
         } else if let Some(value) = argument.strip_prefix("--center=") {
             center = Some(parse_bool_flag(value, "center")?);
         } else if argument == "--center" || argument == "-c" {
@@ -5582,6 +5555,8 @@ fn run_document_with_stdout(
             human_path(Path::new(&input_path))
         )));
     }
+    let mut theme_id = command_line::resolve_theme("theme", theme_arg)?;
+    let mut dark_theme_id = command_line::resolve_theme("dark-theme", dark_theme_arg)?;
     // Watch mode logs the themes once before starting the watcher.
     if !WATCH_THEMES_LOGGED.load(std::sync::atomic::Ordering::Relaxed) {
         log_themes(theme_id, dark_theme_id);
@@ -6451,6 +6426,7 @@ fn go_read_path(path: &str) -> Result<Vec<u8>, String> {
 /// The `--check` value forwarded by the flag boundary (last one wins).
 fn check_flag(args: &[String]) -> bool {
     args.iter()
+        .take_while(|argument| *argument != "--")
         .filter_map(|argument| {
             if argument == "--check" {
                 Some("true")
@@ -6458,8 +6434,10 @@ fn check_flag(args: &[String]) -> bool {
                 argument.strip_prefix("--check=")
             }
         })
-        .next_back()
-        .is_some_and(|value| value == "true")
+        .last()
+        .map(str::to_owned)
+        .or_else(|| go_env("D2_CHECK"))
+        .is_some_and(|value| matches!(value.as_str(), "true" | "1"))
 }
 
 // d2cli/fmt.go fmtCmd. Every positional after `fmt` is a path; flags were
@@ -6499,7 +6477,6 @@ fn run_fmt_paths(args: &[String]) -> Result<Vec<u8>, FmtError> {
             command_line::usage("fmt must be passed at least one file to be formatted").into(),
         );
     }
-    let mut stdout = Vec::new();
     let mut unformatted_count = 0;
     for path in paths {
         let mut input_path = path.clone();
@@ -6514,22 +6491,23 @@ fn run_fmt_paths(args: &[String]) -> Result<Vec<u8>, FmtError> {
         }
         let input = go_read_path(&input_path)?;
         let formatted = format_source(&input, &source_path_args(&input_path))?;
-        if formatted != input {
-            if check {
+        let changed = formatted != input;
+        if check {
+            if changed {
                 unformatted_count += 1;
                 cli_log::warn(&input_path);
-            } else if input_path == "-" {
-                stdout.extend_from_slice(&formatted);
-            } else {
-                std::fs::write(&input_path, formatted)
-                    .map_err(|error| local_asset_read_error(Path::new(&input_path), error))?;
             }
+        } else if input_path == "-" {
+            write_stdout(&formatted)?;
+        } else if changed {
+            std::fs::write(&input_path, formatted)
+                .map_err(|error| local_asset_read_error(Path::new(&input_path), error))?;
         }
     }
     if unformatted_count > 0 {
         return Err(FmtError::Unformatted(unformatted_count));
     }
-    Ok(stdout)
+    Ok(Vec::new())
 }
 
 // d2cli/validate.go validateCmd validates only its first path argument.
@@ -6691,17 +6669,6 @@ fn validate_animate_interval(
     )))
 }
 
-/// d2cli.Run's catalog lookup failure for -t[heme] and --dark-theme.
-fn theme_not_found(flag: &str, id: i64) -> String {
-    let catalog = d2_rs_core::theme::catalog_text();
-    let catalog = catalog
-        .strip_prefix("Available themes:\n")
-        .unwrap_or(&catalog);
-    command_line::usage(format!(
-        "{flag} could not be found. The available options are:\n{catalog}\nYou provided: {id}"
-    ))
-}
-
 // d2cli themesCmd ignores any further positionals.
 fn run_themes(_args: &[String]) -> Result<Vec<u8>, String> {
     Ok(d2_rs_core::theme::catalog_text().into_bytes())
@@ -6775,14 +6742,12 @@ fn run_play(args: &[String]) -> Result<Vec<u8>, String> {
     // as `--name=value`; xmain registered non-empty environment values as
     // the flag defaults (d2cli/play.go reads theme and sketch from the flag
     // set).
-    let flag_value = |name: &str, env: &str| {
+    let flag_value = |name: &str| {
         let prefix = format!("--{name}=");
         args.iter()
             .take_while(|argument| *argument != "--")
             .filter_map(|argument| argument.strip_prefix(&prefix))
             .last()
-            .map(str::to_owned)
-            .or_else(|| go_env(env))
     };
     let truthy = |value: Option<String>| {
         value.is_some_and(|value| {
@@ -6795,11 +6760,12 @@ fn run_play(args: &[String]) -> Result<Vec<u8>, String> {
             "play must be passed one argument: either a filepath or '-' for stdin",
         ));
     };
-    let theme_id = flag_value("theme", "D2_THEME")
-        .map(|value| value.parse::<i64>().map_err(|error| error.to_string()))
-        .transpose()?
-        .unwrap_or(0);
-    let sketch = truthy(flag_value("sketch", "D2_SKETCH"));
+    let theme_id = command_line::resolve_theme("theme", flag_value("theme"))?.unwrap_or(0);
+    let sketch = truthy(
+        flag_value("sketch")
+            .map(str::to_owned)
+            .or_else(|| go_env("D2_SKETCH")),
+    );
     // play.go readInput: stdin errors are wrapped; file errors are usage.
     let source = if source_path == "-" {
         read_stdin().map_err(|error| format!("error reading from stdin: {error}"))?
@@ -6891,6 +6857,9 @@ fn dispatch(args: &[String]) -> Result<Vec<u8>, CommandError> {
     };
     if command == "--help" {
         return command_line::help().map_err(Into::into);
+    }
+    if command == "lsp" {
+        return lsp::run(&args[1..]);
     }
     // d2cli.Run parses the complete pinned flag set (and loads supplied
     // fonts) before any subcommand dispatch. The d2-rs internal protocol and
@@ -7009,17 +6978,12 @@ fn run_watch(args: &[String]) -> Result<Vec<u8>, String> {
     // watch compile then logs only d2cli.compile's lines.
     let last_value = |flag: &str| {
         args.iter()
-            .rev()
-            .find_map(|argument| argument.strip_prefix(flag))
-            .map(str::to_owned)
+            .take_while(|argument| *argument != "--")
+            .filter_map(|argument| argument.strip_prefix(flag))
+            .last()
     };
-    let theme_id = last_value("--theme=")
-        .or_else(|| go_env("D2_THEME"))
-        .and_then(|value| value.parse::<i64>().ok());
-    let dark_theme_id = last_value("--dark-theme=")
-        .or_else(|| go_env("D2_DARK_THEME"))
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|value| *value >= 0);
+    let theme_id = command_line::resolve_theme("theme", last_value("--theme="))?;
+    let dark_theme_id = command_line::resolve_theme("dark-theme", last_value("--dark-theme="))?;
     log_themes(theme_id, dark_theme_id);
     WATCH_THEMES_LOGGED.store(true, std::sync::atomic::Ordering::Relaxed);
     watch::run(args, |render_args| {

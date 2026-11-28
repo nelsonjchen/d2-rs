@@ -7,9 +7,11 @@ Usage:
   {program} fmt file.d2 ...
   {program} play [--theme=0] [--sketch] file.d2
   {program} validate file.d2
+  {program} lsp
 
 {program} compiles and renders file.d2 to file.svg | file.png | file.pdf | file.pptx | file.gif | file.txt
 It defaults to file.svg if an output path is not provided.
+
 Use - to have d2 read from stdin or write to stdout.
 
 PNG exports support up to 32768 pixels per dimension, subject to rendering resource limits.
@@ -26,6 +28,7 @@ Subcommands:
   {program} fmt file.d2 ... - Format passed files
 	{program} play file.d2 - Opens the file in playground, an online web viewer (https://play.d2lang.com)
   {program} validate file.d2  - Validates file.d2
+  {program} lsp - Run a Language Server Protocol server on stdin and stdout for editors
 
 See more docs and the source code at https://github.com/d2lang/d2.
 Hosted icons at https://icons.d2lang.com.

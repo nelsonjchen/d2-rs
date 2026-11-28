@@ -4,6 +4,42 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[test]
+fn gif_limits_distinguish_a_single_board_from_the_total_frame_count() {
+    let source = b"a: \"\" {width: 10; height: 10}\nsteps: {next: {a.style.fill: red}}\n";
+    for (interval, error) in [
+        ("60000", "GIF animation exceeds the 1800-frame limit"),
+        (
+            "60001",
+            "GIF requires 1801 frames per board, exceeding the 1800-frame limit",
+        ),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+            .args([
+                "--layout=dagre",
+                "--pad=0",
+                "--animate-interval",
+                interval,
+                "--stdout-format=gif",
+                "-",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(source).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("err: failed to compile -: {error}\n")
+        );
+    }
+}
+
+#[test]
 fn tala_gif_keeps_one_camera_for_pinned_scenarios_and_steps() {
     let source = br#"
 a: "" {left: 60; top: 50; width: 30; height: 30; style: {fill: red; stroke-width: 0}}

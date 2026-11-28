@@ -27,9 +27,10 @@ import re
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from fixture_recipe import go_env, output, workdir
-from references import ROOT
+from references import ROOT, digest, release_go_env, verify_source
 
 
 def upstream() -> Path:
@@ -39,10 +40,10 @@ def upstream() -> Path:
     return Path(value)
 
 
-def _module(name: str) -> Path:
+def _module(name: str, *, source: Path | None = None, build_dir: Path | None = None) -> Path:
     """Scratch module requiring exactly upstream's module graph."""
-    source = upstream()
-    module = workdir() / name
+    source = upstream() if source is None else source
+    module = (workdir() if build_dir is None else build_dir) / name
     if module.exists():
         shutil.rmtree(module)
     module.mkdir(parents=True)
@@ -56,28 +57,42 @@ def _module(name: str) -> Path:
     return module
 
 
-def _build(module: Path, overlay: dict[str, str] | None = None) -> Path:
-    binary = workdir() / "bin" / module.name
+def _build(module: Path, overlay: dict[str, str] | None = None, *, env: dict[str, str] | None = None) -> Path:
+    binary = module.parent / "bin" / module.name
     argv = ["go", "build", "-mod=readonly"]
     if overlay:
         (module / "overlay.json").write_text(json.dumps({"Replace": overlay}))
         argv += ["-overlay", str(module / "overlay.json")]
-    subprocess.run([*argv, "-o", str(binary), "."], cwd=module, env=go_env(), check=True)
+    subprocess.run([*argv, "-o", str(binary), "."], cwd=module, env=go_env() if env is None else env, check=True)
     return binary
 
 
 _built: dict[str, Path] = {}
 
 
+def _build_parser(source: Path, build_dir: Path, env: dict[str, str]) -> Path:
+    module = _module("parser-oracle", source=source, build_dir=build_dir)
+    text = (source / "d2parser/parse.go").read_text()
+    assert text.startswith("package d2parser\n"), "d2parser/parse.go package clause moved"
+    (module / "parse.go").write_text(text.replace("package d2parser\n", "package main\n", 1))
+    shutil.copy2(ROOT / "tools/parser-oracle/main.go", module / "main.go")
+    return _build(module, env=env)
+
+
 def parser_oracle() -> Path:
     if "parser" not in _built:
-        module = _module("parser-oracle")
-        text = (upstream() / "d2parser/parse.go").read_text()
-        assert text.startswith("package d2parser\n"), "d2parser/parse.go package clause moved"
-        (module / "parse.go").write_text(text.replace("package d2parser\n", "package main\n", 1))
-        shutil.copy2(ROOT / "tools/parser-oracle/main.go", module / "main.go")
-        _built["parser"] = _build(module)
+        _built["parser"] = _build_parser(upstream(), workdir(), go_env())
     return _built["parser"]
+
+
+def pinned_parser_unicode() -> tuple[dict, str]:
+    """Capture Go Unicode tables and the binary checksum from a clean pinned build."""
+    source = verify_source()
+    env = release_go_env()
+    env["GOFLAGS"] = "-trimpath -pgo=off -buildvcs=false"
+    with TemporaryDirectory(prefix="d2rs-parser-unicode-") as scratch:
+        binary = _build_parser(source, Path(scratch), env)
+        return call(binary, None, "unicode"), digest(binary)
 
 
 def field_oracle(trace: bool = False) -> Path:

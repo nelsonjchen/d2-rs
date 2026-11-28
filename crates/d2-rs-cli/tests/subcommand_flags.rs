@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 fn d2(directory: &Path, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_d2-rs"));
@@ -31,11 +36,14 @@ fn play_reads_theme_and_sketch_from_flags_or_environment() {
         (&[][..], &["play", "input.d2"][..], url(0, 0)),
         (&[], &["--sketch", "play", "input.d2"], url(1, 0)),
         (&[], &["play", "-s", "-t", "3", "input.d2"], url(1, 3)),
+        (&[], &["play", "-t", "Terminal", "input.d2"], url(0, 300)),
+        (&[], &["play", "--theme=0454", "input.d2"], url(0, 300)),
         (
             &[("D2_SKETCH", "true"), ("D2_THEME", "4")],
             &["play", "input.d2"],
             url(1, 4),
         ),
+        (&[("D2_THEME", "0300")], &["play", "input.d2"], url(0, 300)),
         (
             &[("D2_SKETCH", "true")],
             &["--sketch=false", "play", "input.d2"],
@@ -97,4 +105,46 @@ fn subcommands_dispatch_on_the_first_positional_after_flags() {
     let plain = d2(&root, &[], &["layout", "elk"]).stdout;
     assert_eq!(d2(&root, &[], &["--sketch", "layout", "elk"]).stdout, plain);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fmt_stdout_keeps_unchanged_input_and_check_uses_environment() {
+    // d2cli/fmt.go always writes formatted stdin outside check or diff mode.
+    for (args, input, expected_status, stdout) in [
+        (&["fmt", "-"][..], "a -> b\n", 0, &b"a -> b\n"[..]),
+        (
+            &["fmt", "-"][..],
+            "a->b\n",
+            1,
+            &b"\x1b[2m1970-01-01T00:00:00Z\x1b[0m \x1b[33mWARN \x1b[0m -\n"[..],
+        ),
+        (
+            &["fmt", "--check=false", "-"][..],
+            "a->b\n",
+            0,
+            &b"a -> b\n"[..],
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_d2-rs"));
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("SOURCE_DATE_EPOCH", "0")
+            .env_remove("D2_CHECK");
+        if input == "a->b\n" {
+            command.env("D2_CHECK", "1");
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(expected_status), "{result:?}");
+        assert_eq!(result.stdout, stdout, "{result:?}");
+    }
 }

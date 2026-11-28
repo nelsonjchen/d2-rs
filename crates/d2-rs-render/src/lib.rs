@@ -1147,8 +1147,7 @@ fn bounds_with_markdown_family_and_legend(
             bottom =
                 bottom.max(target_rect.bottom() + shadow_stroke_extent + D2_TARGET_SHADOW_SIZE_Y);
         }
-        // d2target.BoundingBox reserves only the side on which an outside
-        // icon sits, including image shapes whose icon is the image itself.
+        // d2target.BoundingBox includes the full rectangle of an outside icon.
         let icon_bounds = style
             .and_then(|style| style.icon.as_deref())
             .filter(|icon| !icon.is_empty())
@@ -2430,37 +2429,21 @@ fn icon_size(rect: Rect, position: LabelPosition) -> f64 {
     size
 }
 
-fn outside_icon_envelope(rect: Rect, _shape: ShapeKind, position: LabelPosition) -> Option<Rect> {
-    if !position.is_outside() {
+fn outside_icon_envelope(rect: Rect, shape: ShapeKind, position: LabelPosition) -> Option<Rect> {
+    if shape == ShapeKind::Image || !position.is_outside() {
         return None;
     }
-    // Original Diagram.BoundingBox passes lowercase target shape names to
-    // shape.NewShape, whose cases use title-cased internal names. Its fallback
-    // is a square with the complete outer box, including for oval/diamond.
-    let extent = 5.0 + icon_size(rect, position);
-    let mut envelope = rect;
-    match position {
-        LabelPosition::OutsideTopLeft
-        | LabelPosition::OutsideTopCenter
-        | LabelPosition::OutsideTopRight => {
-            envelope.origin.y -= extent;
-            envelope.size.height += extent;
-        }
-        LabelPosition::OutsideBottomLeft
-        | LabelPosition::OutsideBottomCenter
-        | LabelPosition::OutsideBottomRight => envelope.size.height += extent,
-        LabelPosition::OutsideLeftTop
-        | LabelPosition::OutsideLeftMiddle
-        | LabelPosition::OutsideLeftBottom => {
-            envelope.origin.x -= extent;
-            envelope.size.width += extent;
-        }
-        LabelPosition::OutsideRightTop
-        | LabelPosition::OutsideRightMiddle
-        | LabelPosition::OutsideRightBottom => envelope.size.width += extent,
-        _ => unreachable!("outside positions exhaustively handled"),
-    }
-    Some(envelope)
+    let size = icon_size(rect, position).max(0.0);
+    Some(node_label_box(
+        rect,
+        shape,
+        position,
+        Size {
+            width: size,
+            height: size,
+        },
+        None,
+    ))
 }
 
 const NATIVE_MARKDOWN_HTML_ELEMENTS: &[&str] = &[
@@ -4516,7 +4499,8 @@ pub fn target_diagram_json(
         .into_iter()
         .filter_map(|id| {
             let shape = target_hash_shape(graph, result, labels, styles, id)?;
-            if shape.stroke_width == 2 && styles.get(&id).is_some_and(|s| s.stroke_width.is_some()) {
+            if shape.stroke_width == 2 && styles.get(&id).is_some_and(|s| s.stroke_width.is_some())
+            {
                 explicit_default_stroke_widths.insert(shape.id.clone(), true);
             }
             Some(shape)
@@ -5940,14 +5924,31 @@ mod original_outside_icon_bounds_contract {
                 x: 216.0_f64.max(envelope.right()),
                 y: 301.0_f64.max(envelope.bottom()),
             };
+            let expected = [
+                row["min"]["x"].as_f64().unwrap(),
+                row["min"]["y"].as_f64().unwrap(),
+                row["max"]["x"].as_f64().unwrap(),
+                row["max"]["y"].as_f64().unwrap(),
+            ];
+            assert_eq!([min.x, min.y, max.x, max.y], expected, "{row}");
+
+            let input = serde_json::json!({"shapes": [{
+                "id": "icon",
+                "type": row["type"],
+                "pos": {"x": rect.origin.x as i64, "y": rect.origin.y as i64},
+                "width": rect.size.width as i64,
+                "height": rect.size.height as i64,
+                "strokeWidth": 2,
+                "icon": {"Path": "icon.svg"},
+                "iconPosition": row["position"],
+            }]});
+            let target = target::TargetDiagram::decode_json(input.to_string().as_bytes())
+                .unwrap()
+                .unwrap();
+            let ((left, top), (right, bottom)) = target.go_bounding_box().unwrap();
             assert_eq!(
-                [min.x, min.y, max.x, max.y],
-                [
-                    row["min"]["x"].as_f64().unwrap(),
-                    row["min"]["y"].as_f64().unwrap(),
-                    row["max"]["x"].as_f64().unwrap(),
-                    row["max"]["y"].as_f64().unwrap()
-                ],
+                [left, top, right, bottom].map(|x| x as f64),
+                expected,
                 "{row}"
             );
         }

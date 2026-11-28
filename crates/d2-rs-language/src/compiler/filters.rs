@@ -29,14 +29,11 @@ impl Compiler {
                 if let Some(parent) = self.map_ref_context_stack.last().cloned()
                     && let Some(glob) = self.get_glob_context(&parent)
                 {
-                    let context = self.arena.glob(glob).context.clone().unwrap();
-                    let path = self.path_key(dst, &context);
-                    for set in [
-                        &self.arena.glob(glob).applied_fields,
-                        &self.arena.glob(glob).applied_edges,
-                    ]
-                    .into_iter()
-                    .flatten()
+                    let path = self.applied_key(dst, glob);
+                    let applied = self.applied_glob(glob, &path);
+                    for set in [&applied.applied_fields, &applied.applied_edges]
+                        .into_iter()
+                        .flatten()
                     {
                         set.write().remove(&path);
                     }

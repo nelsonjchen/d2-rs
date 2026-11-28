@@ -233,3 +233,5 @@ org.eclipse.elk.spacing.individual
 org.eclipse.elk.portAlignment.default
 org.eclipse.elk.layered.allowNonFlowPortsToSwitchSides
 org.eclipse.elk.layered.compaction.connectedComponents
+elkgo.routeSelfLoops
+elkgo.routeCrossContainerEdges

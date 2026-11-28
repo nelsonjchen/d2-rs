@@ -4,10 +4,12 @@
 use d2_rs_core::stable_sort::StableSort;
 
 mod logarithm;
+mod loops;
 mod model;
 mod stress;
 use crate::layered::JavaRandom;
 use crate::property::{enum_value, flag, integer, number};
+use crate::self_loops::{self, Plan};
 use crate::utility::{layout_default_children, minimum, option, padding};
 use crate::{ElkEdgeSection, ElkGraph, ElkOptions, ElkPoint, LayeringError};
 use serde_json::Value;
@@ -81,6 +83,7 @@ struct Arena {
     particles: Vec<Particle>,
     edges: Vec<Edge>,
     nodes: usize,
+    loop_plans: BTreeMap<usize, Plan>,
 }
 struct Config {
     model: String,
@@ -137,6 +140,7 @@ impl Arena {
             particles: vec![],
             edges: vec![],
             nodes: graph.children.len(),
+            loop_plans: BTreeMap::new(),
         };
         let mut ids = BTreeMap::new();
         for (i, node) in graph.children.iter().enumerate() {
@@ -160,6 +164,7 @@ impl Arena {
                 spacing: 0.0,
             });
         }
+        arena.loop_plans = self_loops::collect(graph, &ids);
         for source in 0..graph.children.len() {
             for (origin, edge) in graph.edges.iter().enumerate() {
                 if edge
@@ -377,11 +382,11 @@ impl Arena {
         } else {
             [].iter()
         }) {
-            let p = &self.particles[id];
-            min.x = min.x.min(p.position.x - p.size.x / 2.0);
-            min.y = min.y.min(p.position.y - p.size.y / 2.0);
-            max.x = max.x.max(p.position.x + p.size.x / 2.0);
-            max.y = max.y.max(p.position.y + p.size.y / 2.0);
+            let (top_left, bottom_right) = self.occupied_bounds(id);
+            min.x = min.x.min(top_left.x);
+            min.y = min.y.min(top_left.y);
+            max.x = max.x.max(bottom_right.x);
+            max.y = max.y.max(bottom_right.y);
         }
         (min, max)
     }
@@ -445,8 +450,22 @@ impl Arena {
         }
         result
     }
-    fn apply(&self, graph: &mut ElkGraph, c: &Component, cfg: &Config, honor_minimum: bool) {
+    fn apply(
+        &self,
+        graph: &mut ElkGraph,
+        c: &Component,
+        cfg: &Config,
+        honor_minimum: bool,
+        write_loops: bool,
+        algorithm: &'static str,
+    ) -> Result<(), LayeringError> {
         let (min, max) = self.bounds(c, true);
+        let width = max.x - min.x + (cfg.padding[1] + cfg.padding[3]);
+        let height = max.y - min.y + (cfg.padding[0] + cfg.padding[2]);
+        let fixed_size = flag(&graph.layout_options, "nodeSize.fixedGraphSize", false);
+        if write_loops && !self.loop_plans.is_empty() && fixed_size {
+            self_loops::check_fixed_size(graph, width, height, algorithm)?;
+        }
         let offset = V {
             x: cfg.padding[1] - min.x,
             y: cfg.padding[0] - min.y,
@@ -459,6 +478,9 @@ impl Arena {
             let node = &mut graph.children[origin];
             node.x = position.x - node.width / 2.0;
             node.y = position.y - node.height / 2.0;
+            if let Some(plan) = self.loop_plans.get(&n) {
+                plan.write(&mut graph.edges, node.x, node.y, write_loops);
+            }
         }
         for &e in &c.edges {
             let fe = &self.edges[e];
@@ -493,15 +515,16 @@ impl Arena {
             label.x = p.x;
             label.y = p.y;
         }
-        if !flag(&graph.layout_options, "nodeSize.fixedGraphSize", false) {
+        if !fixed_size {
             let minimum = if honor_minimum {
                 minimum(&graph.layout_options)
             } else {
                 (0.0, 0.0)
             };
-            graph.width = Some((max.x - min.x + (cfg.padding[1] + cfg.padding[3])).max(minimum.0));
-            graph.height = Some((max.y - min.y + (cfg.padding[0] + cfg.padding[2])).max(minimum.1));
+            graph.width = Some(width.max(minimum.0));
+            graph.height = Some(height.max(minimum.1));
         }
+        Ok(())
     }
 }
 pub(crate) fn layout(
@@ -527,24 +550,61 @@ pub(crate) fn layout(
         let mut components = a.split(cfg.separate);
         for c in &mut components {
             a.force(c, &mut cfg);
+            if a.arrange_loops(c) {
+                a.separate_footprints(c, cfg.spacing, |_| true, true, true);
+            }
         }
         let combined = a.recombine(components, &cfg);
-        a.apply(graph, &combined, &cfg, true);
+        a.apply(
+            graph,
+            &combined,
+            &cfg,
+            true,
+            !is_stress,
+            "org.eclipse.elk.force",
+        )?;
     }
     if is_stress {
         let cfg = Config::new(&graph.layout_options);
         let mut a = Arena::import(graph)?;
         let components = a.split(cfg.separate);
+        let dimension = enum_value(
+            &graph.layout_options,
+            "stress.dimension",
+            &["XY", "X", "Y"],
+            "XY",
+        );
+        let fixed = |n: usize| crate::property::node_flag(&graph.children[n], "stress.fixed");
         for c in &components {
+            let has_loops = a.arrange_loops(c);
+            if has_loops {
+                a.fit_fixed_loops(c, graph, fixed)?;
+            }
             if c.nodes.len() > 1 {
-                a.majorize(c, graph);
+                a.majorize(c, graph, &dimension, cfg.spacing);
+                if has_loops {
+                    a.separate_footprints(
+                        c,
+                        cfg.spacing,
+                        |n| !fixed(n),
+                        dimension != "Y",
+                        dimension != "X",
+                    );
+                }
                 for &l in &c.labels {
                     a.refresh(l);
                 }
             }
         }
         let combined = a.recombine(components, &cfg);
-        a.apply(graph, &combined, &cfg, interactive);
+        a.apply(
+            graph,
+            &combined,
+            &cfg,
+            interactive,
+            true,
+            "org.eclipse.elk.stress",
+        )?;
     }
     graph.x = Some(graph.x.unwrap_or(0.0));
     graph.y = Some(graph.y.unwrap_or(0.0));

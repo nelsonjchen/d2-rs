@@ -8,6 +8,7 @@ mod placement;
 mod routing;
 mod topology;
 use crate::property::{enum_value, flag, integer, number};
+use crate::self_loops::{self, Plan, Side};
 use crate::utility::{option, padding};
 use crate::{ElkEdgeSection, ElkGraph, ElkOptions, ElkPoint, LayeringError};
 use serde_json::Value;
@@ -117,6 +118,57 @@ struct Node {
     constraints: Vec<usize>,
     ascension: bool,
     coordinate: (i64, i64),
+    loops: Option<Box<NodeLoops>>,
+}
+struct NodeLoops {
+    plan: Plan,
+    visible_size: V,
+}
+impl Node {
+    fn reserve_loop_space(&mut self, direction: &str) {
+        let Some(loops) = &mut self.loops else { return };
+        use Side::{East, North, South, West};
+        let (mut near, mut far, entry, exit) = match direction {
+            "UP" => (West, East, South, North),
+            "RIGHT" => (North, South, West, East),
+            "LEFT" => (North, South, East, West),
+            _ => (West, East, North, South),
+        };
+        if self.left.is_some() && self.right.is_none() {
+            std::mem::swap(&mut near, &mut far);
+        }
+        let mut sides = [near, far, entry, exit];
+        let mut count = 2 + usize::from(self.root);
+        if self.out.is_empty() {
+            sides[count] = exit;
+            count += 1;
+        }
+        loops.plan.arrange(&sides[..count]);
+        let margin = loops.plan.margin;
+        self.size.x += margin.left + margin.right;
+        self.size.y += margin.top + margin.bottom;
+    }
+
+    fn restore_visible_size(&mut self) {
+        if let Some(loops) = &self.loops {
+            self.pos.x += loops.plan.margin.left;
+            self.pos.y += loops.plan.margin.top;
+            self.size = loops.visible_size;
+        }
+    }
+
+    fn occupied_bounds(&self) -> (V, V) {
+        let mut min = self.pos;
+        let mut max = self.pos.add(self.size);
+        if let Some(loops) = &self.loops {
+            let margin = loops.plan.margin;
+            min.x -= margin.left;
+            min.y -= margin.top;
+            max.x += margin.right;
+            max.y += margin.bottom;
+        }
+        (min, max)
+    }
 }
 struct Edge {
     origin: Option<usize>,
@@ -176,11 +228,11 @@ impl Arena {
         g.min = V::new(f64::INFINITY, f64::INFINITY);
         g.max = V::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
         for &n in &g.nodes {
-            let n = &self.nodes[n];
-            g.min.x = g.min.x.min(n.pos.x);
-            g.min.y = g.min.y.min(n.pos.y);
-            g.max.x = g.max.x.max(n.pos.x + n.size.x);
-            g.max.y = g.max.y.max(n.pos.y + n.size.y);
+            let (min, max) = self.nodes[n].occupied_bounds();
+            g.min.x = g.min.x.min(min.x);
+            g.min.y = g.min.y.min(min.y);
+            g.max.x = g.max.x.max(max.x);
+            g.max.y = g.max.y.max(max.y);
         }
     }
     fn offset(&mut self, g: &mut Graph, v: V) {
@@ -283,16 +335,31 @@ pub(crate) fn layout(wire: &mut ElkGraph, options: ElkOptions) -> Result<(), Lay
         arena.fan(root);
         arena.levels(root);
         arena.order(root, &component.cfg.weight);
-        arena.level_heights(root, component.cfg.horizontal());
         arena.neighbors(root);
+        for &node in &component.nodes {
+            arena.nodes[node].reserve_loop_space(&component.cfg.direction);
+        }
+        arena.level_heights(root, component.cfg.horizontal());
         arena.place(component, root);
         arena.direction(component);
         arena.level_coordinates(component);
         arena.compact(component);
+        for &node in &component.nodes {
+            arena.nodes[node].restore_visible_size();
+        }
         arena.bounds(component);
         arena.route(component);
     }
     let g = arena.pack(components);
+    let has_loops = g
+        .nodes
+        .iter()
+        .any(|&node| arena.nodes[node].loops.is_some());
+    let loop_width = g.max.x - g.min.x + g.cfg.padding[1] + g.cfg.padding[3];
+    let loop_height = g.max.y - g.min.y + g.cfg.padding[0] + g.cfg.padding[2];
+    if has_loops && g.cfg.fixed {
+        self_loops::check_fixed_size(wire, loop_width, loop_height, "org.eclipse.elk.mrtree")?;
+    }
     let (mut minx, mut miny, mut maxx, mut maxy) = (
         i32::MAX as f64,
         i32::MAX as f64,
@@ -308,6 +375,9 @@ pub(crate) fn layout(wire: &mut ElkGraph, options: ElkOptions) -> Result<(), Lay
         if let Some(i) = n.origin {
             wire.children[i].x = n.pos.x;
             wire.children[i].y = n.pos.y;
+            if let Some(loops) = &n.loops {
+                loops.plan.write(&mut wire.edges, n.pos.x, n.pos.y, true);
+            }
         }
     }
     for &e in &g.edges {
@@ -344,7 +414,10 @@ pub(crate) fn layout(wire: &mut ElkGraph, options: ElkOptions) -> Result<(), Lay
         .map(|v| v.point())
         .collect();
     }
-    if !g.cfg.fixed {
+    if !g.cfg.fixed && has_loops {
+        wire.width = Some(loop_width);
+        wire.height = Some(loop_height);
+    } else if !g.cfg.fixed {
         wire.width = Some(maxx - minx + g.cfg.padding[1] + g.cfg.padding[3]);
         wire.height = Some(maxy - miny + g.cfg.padding[0] + g.cfg.padding[2]);
     } else {

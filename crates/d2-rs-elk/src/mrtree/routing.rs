@@ -271,27 +271,24 @@ impl Arena {
                 (Some(n), None) => {
                     gap.last = true;
                     let nnode = &self.nodes[n];
-                    let end = if horizontal {
-                        nnode.pos.y + nnode.size.y
-                    } else {
-                        nnode.pos.x + nnode.size.x
-                    };
+                    let (_, max) = nnode.occupied_bounds();
+                    let end = if horizontal { max.y } else { max.x };
                     (n, g.cfg.edge_space.mul_add((index + 1) as f64, end))
                 }
                 (Some(one), Some(two)) => {
-                    let a = &self.nodes[one];
-                    let b = &self.nodes[two];
+                    let (_, a) = self.nodes[one].occupied_bounds();
+                    let (b, _) = self.nodes[two].occupied_bounds();
                     let coordinate = if horizontal {
-                        (a.pos.y + a.size.y).mul_add(1. - t, b.pos.y * t)
+                        a.y.mul_add(1. - t, b.y * t)
                     } else {
-                        (a.pos.x + a.size.x).mul_add(1. - t, b.pos.x * t)
+                        a.x.mul_add(1. - t, b.x * t)
                     };
                     (one, coordinate)
                 }
                 (None, Some(n)) => {
                     gap.first = true;
-                    let node = &self.nodes[n];
-                    let p = if horizontal { node.pos.y } else { node.pos.x };
+                    let (min, _) = self.nodes[n].occupied_bounds();
+                    let p = if horizontal { min.y } else { min.x };
                     (n, (-g.cfg.edge_space).mul_add((index + 1) as f64, p))
                 }
             };
@@ -321,9 +318,9 @@ impl Arena {
             .copied()
             .unwrap_or(self.nodes[edge.source].pos);
         let last = &self.nodes[*nodes.last().unwrap()];
-        let last = last.pos.add(last.size);
+        let (_, last) = last.occupied_bounds();
         let first = &self.nodes[nodes[0]];
-        let first = first.pos.add(first.size);
+        let (_, first) = first.occupied_bounds();
         let target = self.nodes[edge.target].pos;
         if horizontal {
             if index >= nodes.len() - 1 && start.y > last.y && target.y > last.y {
@@ -467,20 +464,16 @@ impl Arena {
             side_two += 1;
             bend = f64::NEG_INFINITY;
             for &n in &g.nodes {
-                let n = &self.nodes[n];
-                let end = if horizontal {
-                    n.pos.y + n.size.y
-                } else {
-                    n.pos.x + n.size.x
-                };
+                let (_, max) = self.nodes[n].occupied_bounds();
+                let end = if horizontal { max.y } else { max.x };
                 bend = bend.max(c.edge_space.mul_add(side_two as f64, end))
             }
         } else {
             side_one += 1;
             bend = f64::INFINITY;
             for &n in &g.nodes {
-                let n = &self.nodes[n];
-                let p = if horizontal { n.pos.y } else { n.pos.x };
+                let (min, _) = self.nodes[n].occupied_bounds();
+                let p = if horizontal { min.y } else { min.x };
                 bend = bend.min((-c.edge_space).mul_add(side_one as f64, p))
             }
         }

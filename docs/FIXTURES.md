@@ -360,6 +360,24 @@ upstream assertions run. The fixture retains both axis directions from
 each test and the 400-object bounded case. The standalone grid search
 scoreboard replays all 643 partitions.
 
+## Go Unicode tables
+
+The parser, IR and math lexer Unicode generators build the same parser oracle
+as the language fixtures, using the manifest's Go toolchain and a clean D2
+checkout at the pin. The parser table covers letter-or-digit recognition,
+printability and lowercase. Edge indexes use ASCII digits, matching Go's
+`strconv.ParseUint` in `d2parser/parse.go`. The math lexer captures Go's
+`unicode.IsLetter` ranges directly.
+
+```sh
+uv run --no-project python scripts/generate-parser-unicode.py
+uv run --no-project python scripts/generate-ir-unicode.py
+uv run --no-project python scripts/generate-math-letter-unicode.py crates/d2-rs-math/src/letter_unicode.rs
+```
+
+Pass `--output` and `--report` to write the parser and IR tables to a scratch
+directory for comparison with the committed sources.
+
 ## D2 v0.10.0 reference builds
 
 The compatibility target is tag `v0.10.0` at

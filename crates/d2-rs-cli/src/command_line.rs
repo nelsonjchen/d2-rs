@@ -37,7 +37,7 @@ fn quote(value: &str) -> String {
 }
 
 // pflag indexes shorthand names by byte and formats the byte as a Go rune.
-fn quote_shorthand(value: &str) -> String {
+pub fn quote_shorthand(value: &str) -> String {
     let quoted = quote(&char::from(value.as_bytes()[0]).to_string());
     format!(
         "'{}'",
@@ -53,6 +53,15 @@ fn boolean(value: &str) -> Option<bool> {
         "0" | "false" | "FALSE" | "False" | "f" | "F" => Some(false),
         _ => None,
     }
+}
+
+pub fn validate_lsp_stdio(value: &str) -> Result<(), String> {
+    boolean(value).map(|_| ()).ok_or_else(|| {
+        usage(format!(
+            "failed to parse flags: invalid argument {} for \"--stdio\" flag: must be true or false",
+            quote(value)
+        ))
+    })
 }
 
 // strconv.ParseInt(..., 0, 64), including base prefixes and Go underscore rules.
@@ -329,7 +338,7 @@ pub fn help() -> Result<Vec<u8>, String> {
     Ok(help_with(&flags, &values, &program()))
 }
 
-fn program() -> String {
+pub fn program() -> String {
     std::env::args()
         .next()
         .and_then(|name| {
@@ -338,6 +347,43 @@ fn program() -> String {
                 .map(|n| n.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "d2-rs".into())
+}
+
+/// d2cli.resolveThemeFlag and d2themescatalog.Resolve in v0.10.0.
+pub fn resolve_theme(name: &str, explicit: Option<&str>) -> Result<Option<i64>, String> {
+    use d2_rs_core::theme;
+
+    let env = if name == "theme" {
+        "D2_THEME"
+    } else {
+        "D2_DARK_THEME"
+    };
+    let environment = super::go_env(env);
+    let Some(value) = explicit.or(environment.as_deref()) else {
+        return Ok(None);
+    };
+    // The catalog also attempts decimal parsing when base inference fails.
+    let id = integer(value, explicit.is_some()).or_else(|_| integer(value, false));
+    if name == "dark-theme" && id == Ok(-1) {
+        return Ok(None);
+    }
+    let selected = if let Ok(id) = id {
+        theme::find(id)
+    } else {
+        let name = value.replace('-', " ");
+        theme::LIGHT_CATALOG
+            .iter()
+            .chain(theme::DARK_CATALOG)
+            .find(|theme| d2_rs_core::ir::equal_fold(theme.name.as_bytes(), name.as_bytes()))
+            .copied()
+    };
+    selected.map(|theme| Some(theme.id)).ok_or_else(|| {
+        let catalog = theme::catalog_text();
+        let catalog = catalog.strip_prefix("Available themes:\n").unwrap_or(&catalog);
+        usage(format!(
+            "--{name} could not be found. The available options are:\n{catalog}\nYou provided: {value}"
+        ))
+    })
 }
 
 // lib/font.Sfnt2Woff validates aligned table checksums in tag order before
@@ -853,8 +899,13 @@ mod tests {
             expand_shorthands(&args(&["-stest.x", "in.d2"])),
             args(&["--sketch=true", "in.d2"])
         );
-        // Only the literal "test." prefix is special: "-tests" is a theme.
-        assert!(version_boundary(&args(&["-tests"])).is_err());
+        // Only the literal "test." prefix is special. At v0.10.0, the
+        // string theme flag consumes "ests" (d2cli/main.go:135).
+        let Boundary::Document(document) = version_boundary(&args(&["-tests", "in.d2"])).unwrap()
+        else {
+            panic!("the theme flag must leave the input positional");
+        };
+        assert_eq!(document, ["--theme=ests", "in.d2"]);
     }
 
     #[test]
@@ -870,19 +921,15 @@ mod tests {
             let error = version_boundary(&[argument.to_owned()]).err().unwrap();
             assert_eq!(error, usage(format!("failed to parse flags: {detail}")));
         }
-        let args = ["-t=".to_owned()];
-        assert_eq!(
-            version_boundary(&args).err().unwrap(),
-            usage(
-                "failed to parse flags: invalid argument \"=\" for \"-t, --theme\" flag: strconv.ParseInt: parsing \"=\": invalid syntax"
-            )
-        );
-        let args = ["-l=".to_owned(), "input.d2".to_owned()];
-        let Boundary::Document(document) = version_boundary(&args).unwrap() else {
-            panic!("a string shorthand consumes the equals sign as its value");
-        };
-        assert_eq!(document, ["--layout==", "input.d2"]);
-        assert_eq!(expand_shorthands(&args), document);
+        // Both shorthands are string flags in d2cli/main.go:134–135.
+        for (short, name) in [("-t=", "--theme=="), ("-l=", "--layout==")] {
+            let args = [short.to_owned(), "input.d2".to_owned()];
+            let Boundary::Document(document) = version_boundary(&args).unwrap() else {
+                panic!("a string shorthand consumes the equals sign as its value");
+            };
+            assert_eq!(document, [name, "input.d2"]);
+            assert_eq!(expand_shorthands(&args), document);
+        }
     }
 
     #[test]

@@ -73,6 +73,31 @@ try {
     assert.ok((await d2.render(root, { target: "" })).includes("<svg"));
     assert.ok((await d2.render(root, { target: "*", animateInterval: 100 })).includes("<svg"));
 
+    // Saved d2target.Config fields use encoding/json field folding and types.
+    const savedConfig = { ...root, config: { SCALE: 2 }, CONFIG: { AnimateInterval: 100 } };
+    const outerSVG = svg => svg.match(/<svg\b[^>]*>/)?.[0] ?? "";
+    const animated = await d2.render(savedConfig);
+    assert.match(animated, /animation: d2Transition-\S+ 100ms/);
+    assert.match(outerSVG(animated), /\swidth="[^"]+"/);
+    const still = await d2.render(savedConfig, { animateInterval: 0, scale: -1 });
+    assert.ok(!still.includes("animation: d2Transition-"));
+    assert.doesNotMatch(outerSVG(still), /\swidth="[^"]+"/);
+    await assert.rejects(
+      d2.render({ ...root, config: { ANIMATEINTERVAL: -1 } }, { target: "*" }),
+      /animateInterval must be non-negative/,
+    );
+    for (const config of [
+      { animateInterval: "100" }, { animateDuration: "100" }, { forceAppendix: 1 }, { scale: "2" },
+    ]) {
+      await assert.rejects(d2.render({ ...root, config }, { animateInterval: 0, scale: 2 }), {
+        message: "invalid JSON input",
+      });
+    }
+    const tooltip = (await d2.compile("x: {tooltip: x appendix}")).diagram;
+    const appendixConfig = { ...tooltip, config: { ForceAppendix: true } };
+    assert.ok((await d2.render(appendixConfig)).includes('class="appendix"'));
+    assert.ok(!(await d2.render(appendixConfig, { forceAppendix: false })).includes('class="appendix"'));
+
     const input = {
       fs: { "main.d2": "a; layers: {details: {a}}" },
       inputPath: "main.d2",

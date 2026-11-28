@@ -75,7 +75,7 @@ fn ruler_font_error(bytes: &[u8]) -> Option<String> {
 
 // encoding/json.foldName uses Unicode simple-fold equivalents of ASCII keys.
 // Long s and Kelvin sign are the only non-ASCII members of those orbits.
-fn fold_field_name(key: &str) -> String {
+pub(super) fn fold_field_name(key: &str) -> String {
     key.chars()
         .map(|c| match c {
             'ſ' => 's',

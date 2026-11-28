@@ -11,8 +11,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::golib::geo;
-use crate::golib::label::{self, Position};
-use crate::golib::shape::Shape as _;
+use crate::golib::label::Position;
 use crate::target_ext::*;
 use crate::util::*;
 use crate::{Builder, target_geometry};
@@ -116,7 +115,11 @@ impl Builder<'_> {
             if s.opacity == 0.0 || s.text.label.is_empty() || s.text.language != "latex" {
                 continue;
             }
-            self.resolve_latex_asset(&format!("shape {}", q(&s.id)), &s.text.label, &s.font_color())?;
+            self.resolve_latex_asset(
+                &format!("shape {}", q(&s.id)),
+                &s.text.label,
+                &s.font_color(),
+            )?;
         }
         for c in self.diagram.connections() {
             if let Some(icon) = &c.icon {
@@ -293,22 +296,16 @@ impl Builder<'_> {
                 "must identify a supported icon position",
             ));
         }
-        let b = if structured {
-            geo::Box::new(
+        let bounds = if structured {
+            let b = geo::Box::new(
                 geo::Point::new(s.pos.x as f64, s.pos.y as f64),
                 s.width as f64,
                 s.height as f64,
-            )
+            );
+            icon_on_box(&b, position)
         } else {
-            let geometry = target_geometry(s);
-            if position.is_outside() {
-                geometry.get_box()
-            } else {
-                geometry.get_inner_box()
-            }
+            shape_icon_bounds(&target_geometry(s), position)
         };
-        let size = get_icon_size(&b, &s.icon_position);
-        let top_left = position.get_point_on_box(&b, label::PADDING, size as f64, size as f64);
         let radius = if structured {
             0.0
         } else {
@@ -319,10 +316,10 @@ impl Builder<'_> {
             &format!("{}:icon", s.id),
             &icon.string(),
             SceneBox {
-                x: top_left.x,
-                y: top_left.y,
-                width: size as f64,
-                height: size as f64,
+                x: bounds.top_left.x,
+                y: bounds.top_left.y,
+                width: bounds.width,
+                height: bounds.height,
             },
             radius,
             false,

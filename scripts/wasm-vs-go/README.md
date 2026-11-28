@@ -68,7 +68,9 @@ pnpm --dir crates/d2-rs-wasm exec node ../../scripts/wasm-differential-scoreboar
 
 `--rust-package` accepts an existing Node package's `src/node.cjs`.
 For a private runtime copy, use `--rust-source-root` to name its source checkout.
-Package hashes must stay unchanged for the whole capture.
+The Rust inventory includes the WASM loaded by Node, including the shared
+`pkg/web/d2_rs_wasm_bg.wasm` in current packages. Package hashes must stay
+unchanged from the version probes through witness reduction.
 Each runtime runs in its own child process. Reports contain source revisions,
 package hashes, options, bounded mismatch values and exact diff paths.
 Only SVG version attributes are normalized. Mismatches, timeouts, invalid

@@ -62,13 +62,7 @@ impl Queue {
     }
 }
 impl Arena {
-    pub(super) fn majorize(&mut self, c: &Component, graph: &ElkGraph) {
-        let dimension = enum_value(
-            &graph.layout_options,
-            "stress.dimension",
-            &["XY", "X", "Y"],
-            "XY",
-        );
+    pub(super) fn majorize(&mut self, c: &Component, graph: &ElkGraph, dimension: &str, gap: f64) {
         let limit = integer(&graph.layout_options, "stress.iterationLimit").unwrap_or(i32::MAX);
         let epsilon = number(&graph.layout_options, "stress.epsilon", 0.001);
         let desired = number(&graph.layout_options, "stress.desiredEdgeLength", 100.0);
@@ -110,6 +104,17 @@ impl Arena {
                         let i = q.0.iter().position(|&n| n == other).unwrap();
                         q.remove(i, &d);
                         q.add(other, &d);
+                    }
+                }
+            }
+            if !self.loop_plans.is_empty() {
+                for &target in &c.nodes {
+                    if source != target
+                        && (self.loop_plans.contains_key(&source)
+                            || self.loop_plans.contains_key(&target))
+                    {
+                        d[target] =
+                            d[target].max(self.loop_clearance_distance(source, target, gap));
                     }
                 }
             }
@@ -182,7 +187,7 @@ impl Arena {
                     }
                 }
                 let previous = self.particles[node].position;
-                self.particles[node].position = match dimension.as_str() {
+                self.particles[node].position = match dimension {
                     "X" => V {
                         x: x / sum,
                         y: previous.y,

@@ -10,6 +10,7 @@ use crate::target::TargetDiagram;
 mod compact;
 mod frame_xml;
 mod static_shapes;
+pub(super) mod underline;
 
 fn percentage(milliseconds: i64, total_ms: i64) -> String {
     let value = format!("{:.9}", 100. * milliseconds as f64 / total_ms as f64);
@@ -327,5 +328,64 @@ mod tests {
         for boundary in ["50%", "66.336633663%", "83.168316832%", "91.584158416%"] {
             assert!(svg.contains(&format!("{boundary}{{clip-path:none}}")));
         }
+    }
+
+    #[test]
+    fn sampled_underlines_follow_plain_lines_and_markdown_runs() {
+        let plain = serde_json::json!({
+            "id": "plain", "type": "rectangle", "opacity": 1,
+            "width": 120, "height": 70, "fontSize": 16, "bold": true,
+            "label": "First line\nSecond line", "labelWidth": 80, "labelHeight": 37,
+        });
+        let markdown = serde_json::json!({
+            "id": "markdown", "type": "text", "opacity": 1, "pos": {"y": 100},
+            "width": 75, "height": 24, "fontSize": 16, "labelWidth": 75, "labelHeight": 24,
+            "label": "**Alpha** beta", "language": "markdown",
+        });
+        let mut sampled_plain = plain.clone();
+        let mut sampled_markdown = markdown.clone();
+        sampled_plain["underlineProgress"] = 0.25.into();
+        sampled_markdown["underlineProgress"] = 0.25.into();
+        let mut target = serde_json::json!({
+            "config": {"animateInterval": 80, "animateDuration": 40},
+            "shapes": [plain.clone(), markdown.clone()],
+            "steps": [{
+                "shapes": [plain, markdown], "tweenDurationMS": 40,
+                "tweenFrames": [{"shapes": [sampled_plain, sampled_markdown]}],
+            }]
+        });
+        let target_bytes = target.to_string();
+        let diagram = super::TargetDiagram::decode_json(target_bytes.as_bytes())
+            .unwrap()
+            .unwrap();
+        let hash_input = String::from_utf8(diagram.hash_input().unwrap()).unwrap();
+        assert!(hash_input.contains(r#"{"animateInterval":80,"animateDuration":40,"sketch":"#));
+        assert_eq!(hash_input.matches(r#""underlineProgress":0.25"#).count(), 2);
+
+        let options = crate::RenderOptions::default();
+        let render = |target: &serde_json::Value| {
+            super::super::render_cli_animated(&target.to_string().into_bytes(), &options, false, 80)
+        };
+        let svg = String::from_utf8(render(&target).unwrap()).unwrap();
+        // See v0.10.0 object_writer.go animatedUnderline and
+        // markdown_svg.go RunUnderlineProgress. Only the run intersecting
+        // the pen is clipped. The painted duplicate is hidden from selection
+        // and the accessibility tree.
+        let ink = r#"style="text-anchor:middle;font-size:16px;clip-path:inset(-100% 75% -100% -100%) fill-box;user-select:none" aria-hidden="true">"#;
+        for label in ["First line", "Second line"] {
+            assert!(svg.contains(&format!("{ink}{label}</text>")));
+        }
+        assert!(
+            svg.contains(r#"fill-box;user-select:none" text-decoration="underline">Alpha</text>"#)
+        );
+        assert!(!svg.contains(r#"text-decoration="underline"> beta</text>"#));
+        assert_eq!(svg.matches(r#"aria-hidden="true""#).count(), 3);
+
+        target["steps"][0]["tweenFrames"][0]["shapes"][0]["underlineProgress"] = 1.01.into();
+        let error = render(&target).unwrap_err();
+        assert!(
+            error.contains("underlineProgress has invalid value 1.01"),
+            "{error}"
+        );
     }
 }

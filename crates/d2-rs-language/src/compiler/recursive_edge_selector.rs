@@ -193,10 +193,9 @@ impl Compiler {
                 if !direct && !reverse {
                     continue;
                 }
-                let key = self.path_key(e, context);
+                let key = self.applied_key(e, glob);
                 if self
-                    .arena
-                    .glob(glob)
+                    .applied_glob(glob, &key)
                     .applied_edges
                     .as_ref()
                     .unwrap()
@@ -269,10 +268,17 @@ impl Compiler {
             }
             candidates.sort_by_key(|(_, src, dst, _)| (order[src], order[dst]));
         }
-        let applied = self.arena.glob(glob).applied_edges.as_ref().unwrap();
         candidates
             .into_iter()
-            .filter_map(|(edge, _, _, key)| applied.write().insert(key).then_some(edge))
+            .filter_map(|(edge, _, _, key)| {
+                self.applied_glob(glob, &key)
+                    .applied_edges
+                    .as_ref()
+                    .unwrap()
+                    .write()
+                    .insert(key)
+                    .then_some(edge)
+            })
             .collect()
     }
 }

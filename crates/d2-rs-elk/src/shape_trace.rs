@@ -12,7 +12,7 @@ struct Endpoint {
     icon: Option<(LabelPosition, Rect)>,
 }
 
-fn outside_box(rect: Rect, position: LabelPosition, size: Size) -> Option<Rect> {
+pub(super) fn outside_box(rect: Rect, position: LabelPosition, size: Size) -> Option<Rect> {
     use LabelPosition::*;
     let mut p = rect.origin;
     // Keep GetPointOnBox's operation order, including origin + (width - ...).
@@ -129,7 +129,7 @@ fn contains(b: Rect, p: Point) -> bool {
         || p.y < b.origin.y
         || b.origin.y + b.size.height < p.y)
 }
-fn length(a: Point, b: Point) -> f64 {
+pub(super) fn length(a: Point, b: Point) -> f64 {
     if a.x == b.x {
         (a.y - b.y).abs()
     } else if a.y == b.y {

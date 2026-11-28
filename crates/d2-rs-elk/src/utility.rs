@@ -3,12 +3,17 @@
 // SPDX-License-Identifier: EPL-2.0
 // Source helpers for the elk-go utility providers.
 
+use crate::self_loops::ROUTE_OPTION;
 use crate::{ElkGraph, ElkNode, ElkOptions, LayeringError};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub(crate) fn option<'a>(options: &'a Value, name: &str) -> Option<&'a Value> {
-    let full = format!("org.eclipse.elk.{name}");
+    let full = if name.starts_with("org.eclipse.elk.") || name.starts_with("elkgo.") {
+        name.to_owned()
+    } else {
+        format!("org.eclipse.elk.{name}")
+    };
     options.as_object()?.iter().find_map(|(key, value)| {
         // BySuffix accepts only a unique registry-wide dot suffix. In
         // particular, `padding` also names nodeLabels.padding and is ignored.
@@ -106,6 +111,7 @@ pub(crate) fn layout_default_children(
             ids(child, result);
         }
     }
+    let native_loops = flag(&graph.layout_options, ROUTE_OPTION);
     let mut consumed = BTreeSet::new();
     for child in &mut graph.children {
         if child
@@ -125,6 +131,16 @@ pub(crate) fn layout_default_children(
             .iter()
             .enumerate()
             .filter_map(|(i, edge)| {
+                // A loop on the container's own border is written by its
+                // parent's provider.
+                if native_loops
+                    && let ([source], [target]) = (edge.sources.as_slice(), edge.targets.as_slice())
+                    && [source, target]
+                        .into_iter()
+                        .all(|id| *id == child.id || child.ports.iter().any(|port| port.id == *id))
+                {
+                    return None;
+                }
                 (!edge.sources.is_empty()
                     && !edge.targets.is_empty()
                     && edge
@@ -153,6 +169,13 @@ pub(crate) fn layout_default_children(
             children: std::mem::take(&mut child.children),
             edges,
         };
+        if let Some(options) = scope.layout_options.as_object_mut() {
+            options.remove("routeSelfLoops");
+            options.remove(ROUTE_OPTION);
+        }
+        if native_loops {
+            scope.layout_options[ROUTE_OPTION] = Value::Bool(true);
+        }
         // Each unconfigured child resolves the registered Layered provider's
         // defaults, not D2's adapter defaults or the parent's provider profile.
         // Explicit D2 container options in the wire model hydrate these below.
@@ -240,9 +263,8 @@ mod registry_tests {
                         .find(|id| id.strip_suffix(key).is_some_and(|p| p.ends_with('.')))
                 })
                 .unwrap_or("org.eclipse.elk.padding");
-            let name = candidate.strip_prefix("org.eclipse.elk.").unwrap();
             assert_eq!(
-                option(&serde_json::json!({key:true}), name).is_some(),
+                option(&serde_json::json!({key:true}), candidate).is_some(),
                 expected.is_string(),
                 "{key}: {expected}"
             );

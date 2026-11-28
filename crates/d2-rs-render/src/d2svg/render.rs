@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 
+use super::animate::underline;
 use super::color::{self, ConnectionGradient, Matrix, PathEndpoints, define_gradient};
 use super::connection::{self, ConnectionPath, CrossingConnection, PathCommand};
 use super::element::{ThemableElement, Theme, resolve_theme_color};
@@ -1360,14 +1361,15 @@ pub(crate) fn draw_connection(
         text.y = label_tl.y + c.font_size as f64;
         text.class_name = class;
         text.style = format!("text-anchor:middle;font-size:{}px", c.font_size);
-        text.content = render_text(&c.label, text.x, c.label_height as f64);
+        let mut progress = c.underline_progress.map(|value| value.0);
         if !c.link.is_empty() {
             text.class_name += " text-underline text-link";
             write!(w, r#"<a href="{}" xlink:href="{0}">"#, escape_text(&c.link)).unwrap();
+            progress = None;
         } else {
             text.fill = c.get_font_color();
         }
-        w.push_str(&text.render());
+        underline::write_label(w, text, &c.label, c.label_height as f64, progress);
         if !c.link.is_empty() {
             w.push_str("</a>");
         }
@@ -1689,13 +1691,7 @@ pub(crate) fn draw_shape(
     let (width, height) = (s.width as f64, s.height as f64);
     let (fill, stroke) = shape_theme(s);
     let style = s.css_style();
-    let shape_type = shape::dsl_shape_to_shape_type(&s.shape_type);
-    let mut sh = shape::new_shape(shape_type, geo::Box::new(tl, width, height));
-    if shape_type == shape::CLOUD_TYPE {
-        if let Some(ratio) = s.content_aspect_ratio {
-            sh.set_inner_box_aspect_ratio(ratio.0);
-        }
-    }
+    let sh = s.geometry();
     let shadow_attr = if s.shadow
         && !matches!(
             s.shape_type.as_str(),
@@ -1882,7 +1878,7 @@ pub(crate) fn draw_shape(
         _ => {
             if s.multiple {
                 let multiple =
-                    shape::new_shape(shape_type, geo::Box::new(multiple_tl, width, height));
+                    shape::new_shape(sh.get_type(), geo::Box::new(multiple_tl, width, height));
                 let mut el = ThemableElement::new("path", theme);
                 el.fill.clone_from(&fill);
                 el.stroke.clone_from(&stroke);
@@ -1921,14 +1917,9 @@ pub(crate) fn draw_shape(
         .as_ref()
         .filter(|_| s.shape_type != "image" && s.opacity.0 != 0.0)
     {
-        let icon_position = Position::from_string(&s.icon_position);
-        let b = if icon_position.is_outside() {
-            sh.get_box()
-        } else {
-            sh.get_inner_box()
-        };
-        let size = get_icon_size(&b, &s.icon_position);
-        let tl = icon_position.get_point_on_box(&b, label::PADDING, size as f64, size as f64);
+        let bounds = shape_icon_bounds(sh.as_ref(), Position::from_string(&s.icon_position));
+        let tl = bounds.top_left;
+        let size = bounds.width as i64;
         let clip = if s.icon_border_radius != 0 {
             format!(r#" clip-path="inset(0 round {}px)""#, s.icon_border_radius)
         } else {
@@ -1996,8 +1987,13 @@ pub(crate) fn draw_shape(
             text.fill = s.get_font_color();
             text.class_name = font_class(&s.font_family, s.bold, s.italic, s.underline);
             text.style = format!("text-anchor:middle;font-size:{}px", s.font_size);
-            text.content = render_text(&s.label, text.x, s.label_height as f64);
-            w.push_str(&text.render());
+            underline::write_label(
+                w,
+                text,
+                &s.label,
+                s.label_height as f64,
+                s.underline_progress.map(|value| value.0),
+            );
         }
     }
     if !s.tooltip.is_empty() && s.tooltip_position_str().is_empty() {

@@ -109,6 +109,7 @@ impl Compiler {
             return;
         }
         let post_start = self.lazy_post_targets.len();
+        let inherit_start = self.inheriting_boards.len();
         let has_glob = context.read().key.as_ref().unwrap().read().has_glob();
         if (has_glob || !self.glob_ref_context_stack.is_empty())
             && !self.reserve_glob_work(self.glob_source(Some(&context)).as_ref(), 1)
@@ -141,6 +142,15 @@ impl Compiler {
             self.compile_edges(context.clone())
         } else {
             self.compile_field(context.clone())
+        }
+        if !has_glob && self.inheriting_boards.len() > inherit_start {
+            let inheriting = self.inheriting_boards.split_off(inherit_start);
+            for field in inheriting {
+                if self.stopped() {
+                    break;
+                }
+                self.open_glob_path_map(field);
+            }
         }
         let root = self.arena.root_map(map);
         let mut settled = self

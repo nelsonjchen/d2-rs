@@ -11,6 +11,57 @@ fn compiled(source: &str) -> (compiler::Compiler, d2_rs_core::ir::NodeId) {
 }
 
 #[test]
+fn board_globs_apply_to_each_selected_board_in_its_own_scope() {
+    // v0.10.0 d2ir/board_glob_test.go: star-map, before, and outside-before.
+    for (source, first, second) in [
+        ("layers: {w: {b}; v: {c}; *: {a}}", "layers.w", "layers.v"),
+        (
+            "scenarios: {*: {a}; w: {b}; v: {c}}",
+            "scenarios.w",
+            "scenarios.v",
+        ),
+    ] {
+        let (compiler, root) = compiled(source);
+        for (path, other) in [(first, "b"), (second, "c")] {
+            let board = compiler::resolve_board_target(&compiler, root, path).unwrap();
+            let graph = compiler::lower_graph(&compiler, board).unwrap();
+            let mut nodes: Vec<_> = graph.nodes().map(|(_, n)| n.external_id.as_str()).collect();
+            nodes.sort_unstable();
+            assert_eq!(nodes, ["a", other], "{path} from {source}");
+        }
+    }
+
+    let (compiler, root) = compiled("steps.*.a\nsteps: {w: {b}; v: {c}}");
+    let board = compiler::resolve_board_target(&compiler, root, "steps.v").unwrap();
+    let graph = compiler::lower_graph(&compiler, board).unwrap();
+    let mut nodes: Vec<_> = graph.nodes().map(|(_, n)| n.external_id.as_str()).collect();
+    nodes.sort_unstable();
+    assert_eq!(nodes, ["a", "b", "c"]);
+}
+
+#[test]
+fn board_glob_connections_stay_within_boards_and_are_inherited_once() {
+    // v0.10.0 d2ir/board_glob_test.go: cross-board-edges and once/steps-outside.
+    for (source, paths) in [
+        (
+            "scenarios: {w: {a; b}; v: {a; b}}\nscenarios.*.a -> scenarios.*.b",
+            ["scenarios.w", "scenarios.v"],
+        ),
+        (
+            "steps.*: {a -> b}\nsteps: {s1: {x}; s2: {y}}",
+            ["steps.s1", "steps.s2"],
+        ),
+    ] {
+        let (compiler, root) = compiled(source);
+        for path in paths {
+            let board = compiler::resolve_board_target(&compiler, root, path).unwrap();
+            let graph = compiler::lower_graph(&compiler, board).unwrap();
+            assert_eq!(graph.edges().len(), 1, "{path} from {source}");
+        }
+    }
+}
+
+#[test]
 fn resolves_nested_board_paths_without_flattening_the_root() {
     let (compiler, root) =
         compiled("root: { label: root }\nlayers: { architecture: { service: { label: api } } }\n");

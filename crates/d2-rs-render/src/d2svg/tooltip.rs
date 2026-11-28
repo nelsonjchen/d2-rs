@@ -172,6 +172,7 @@ pub(crate) fn render_positioned(
         "",
         false,
         false,
+        None,
     );
     let theme = markdown.inline_theme();
     let mut tooltip_box = ThemableElement::new("rect", theme);

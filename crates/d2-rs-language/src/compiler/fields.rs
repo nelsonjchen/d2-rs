@@ -34,6 +34,24 @@ enum FieldFrame {
     },
     Applied(NodeId, usize),
 }
+
+pub(super) fn format_applied_path(
+    path: Option<Vec<Option<ast::Child>>>,
+    absolute: bool,
+) -> Vec<u8> {
+    let parts: Vec<_> = path
+        .into_iter()
+        .flatten()
+        .map(|part| ast::ValueBox::from_child(part).string_box())
+        .collect();
+    let mut key = format::format_key_path(&parts);
+    if absolute {
+        // A leading dot distinguishes foreign-board paths from local keys.
+        key.insert(0, b'.');
+    }
+    key
+}
+
 impl Compiler {
     /// Execute the recursive ensureField primitive, preserving partial effects
     /// on error. The caller handles leading underscores and lazy scheduling.
@@ -47,33 +65,62 @@ impl Compiler {
         result.error = self.ensure_field(map, start, query, &mut result).err();
         result
     }
-    pub(super) fn path_key(&self, field: NodeId, context: &Shared<RefContext>) -> Vec<u8> {
+    pub(super) fn applied_key(&self, node: NodeId, glob: GlobId) -> Vec<u8> {
+        let g = self.arena.glob(glob);
+        let context = g.context.as_ref().unwrap().read();
         let triple = context
-            .read()
             .key
             .as_ref()
             .expect("nil key")
             .read()
             .has_triple_glob();
-        let path = if triple {
-            ir::ida(&self.arena, field)
+        let (path, absolute) = if triple {
+            (ir::ida(&self.arena, node), false)
         } else {
-            ir::board_ida(&self.arena, field)
+            let root = g.root.unwrap();
+            let origin = if root == glob {
+                None
+            } else {
+                self.arena
+                    .glob(root)
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .read()
+                    .scope_map
+            };
+            let scope = origin
+                .filter(|m| self.is_board_group(*m))
+                .or(context.scope_map);
+            let (relative_path, board) = ir::board_path(&self.arena, node);
+            let is_board = board.is_some() && relative_path.is_none();
+            let absolute = is_board || scope.is_some_and(|m| board != self.board_field(m));
+            if absolute {
+                (ir::ida(&self.arena, node), true)
+            } else {
+                (relative_path, false)
+            }
         };
-        let parts: Vec<_> = path
-            .into_iter()
-            .flatten()
-            .map(|p| ast::raw_string_box(ast::ScalarBox::from_child(p).scalar_bytes(), true))
-            .collect();
-        format::format_key_path(&parts)
+        format_applied_path(path, absolute)
+    }
+    pub(super) fn applied_glob(&self, glob: GlobId, key: &[u8]) -> &GlobContext {
+        let g = self.arena.glob(glob);
+        if key.starts_with(b".") {
+            self.arena.glob(g.root.unwrap())
+        } else {
+            g
+        }
     }
     fn filter_field(&mut self, field: NodeId, passthrough: bool, q: &FieldQuery) -> bool {
         let Some(glob) = q.glob else {
             return true;
         };
         let context = q.context.as_ref().expect("nil glob reference");
-        let key_string = self.path_key(field, context);
+        let key_string = self.applied_key(field, glob);
+        let applied = &self.applied_glob(glob, &key_string).applied_fields;
         let has_glob = q.path.read().has_glob();
+        let mut inherited = false;
+        let mut copy_board = false;
         if has_glob {
             let context = context.read();
             let key = context.key.as_ref().expect("nil key").read();
@@ -94,30 +141,43 @@ impl Compiler {
                 .is_some_and(|s| s.read().pattern.as_ref().is_some_and(|p| !p.is_empty()));
             let same_path =
                 |p: &Option<Shared<ast::KeyPath>>| p.as_ref().is_some_and(|p| p.ptr_eq(&q.path));
-            if (key.edges.as_ref().is_none_or(|e| e.is_empty())
+            if key.edges.as_ref().is_none_or(|e| e.is_empty())
                 || !terminal_pattern
                 || same_path(&key.key)
-                || same_path(&key.edge_key))
-                && self
-                    .arena
-                    .glob(glob)
-                    .applied_fields
+                || same_path(&key.edge_key)
+            {
+                if applied
                     .as_ref()
                     .is_some_and(|set| set.read().contains(&key_string))
-            {
-                return false;
+                {
+                    return false;
+                }
+                if !passthrough
+                    && self.arena.map(field).is_none()
+                    && let Some(base) = self.glob_board_base(field)
+                {
+                    let base = self.applied_key(base, glob);
+                    inherited = self
+                        .applied_glob(glob, &base)
+                        .applied_fields
+                        .as_ref()
+                        .is_some_and(|set| set.read().contains(&base));
+                    copy_board =
+                        inherited && (key.value.map.is_some() || key.value.import.is_some());
+                }
             }
         }
         if !passthrough {
-            self.arena
-                .glob_mut(glob)
-                .applied_fields
-                .as_mut()
+            applied
+                .as_ref()
                 .expect("nil applied field map")
                 .write()
                 .insert(key_string);
         }
-        true
+        if copy_board {
+            self.inheriting_boards.push(field);
+        }
+        !inherited
     }
     fn select_fields(
         &mut self,
@@ -141,6 +201,13 @@ impl Compiler {
         };
         f.composite = Some(map);
         map
+    }
+    fn field_path_map(&mut self, field: NodeId, query: &FieldQuery) -> NodeId {
+        if query.glob.is_some() {
+            self.open_glob_path_map(field)
+        } else {
+            self.ensure_map(field)
+        }
     }
     fn add_reference(&mut self, field: NodeId, string: Option<ast::Child>, q: &FieldQuery) {
         let Some(context) = &q.context else {
@@ -189,15 +256,16 @@ impl Compiler {
                 FieldFrame::Applied(field, index) => {
                     // Go's defers run on errors too, innermost first.
                     if index as isize >= q.path.read().first_glob() {
-                        for context in self.glob_ref_context_stack.clone() {
-                            let key = self.path_key(field, &context);
-                            let glob = self
-                                .get_glob_context(&context)
-                                .expect("missing deferred glob context");
-                            self.arena
-                                .glob_mut(glob)
+                        for context in &self.glob_ref_context_stack {
+                            let Some(glob) = self.get_glob_context(context) else {
+                                // A board glob's value can compile in a child
+                                // board where the glob itself is out of scope.
+                                continue;
+                            };
+                            let key = self.applied_key(field, glob);
+                            self.applied_glob(glob, &key)
                                 .applied_fields
-                                .as_mut()
+                                .as_ref()
                                 .expect("nil applied field map")
                                 .write()
                                 .insert(key);
@@ -231,7 +299,7 @@ impl Compiler {
                         if index + 1 == q.path.read().path.as_ref().unwrap().len() {
                             self.select_fields([field], q, result);
                         } else if self.filter_field(field, true, q) {
-                            let child = self.ensure_map(field);
+                            let child = self.field_path_map(field, q);
                             frames.push(FieldFrame::Candidates {
                                 fields,
                                 index,
@@ -408,7 +476,7 @@ impl Compiler {
             {
                 return Err(error("cannot index into array".into()));
             }
-            let nested = self.ensure_map(field);
+            let nested = self.field_path_map(field, q);
             frames.push(FieldFrame::Enter(nested, i + 1));
             return Ok(());
         }
@@ -451,7 +519,7 @@ impl Compiler {
             self.select_fields([field], q, result);
             return Ok(());
         }
-        let nested = self.ensure_map(field);
+        let nested = self.field_path_map(field, q);
         frames.push(FieldFrame::Enter(nested, i + 1));
         Ok(())
     }

@@ -89,6 +89,29 @@ impl TargetShape {
         Point::new(self.pos.x as f64, self.pos.y as f64)
     }
 
+    /// Shape.Geometry, including the cloud's label aspect ratio.
+    pub(crate) fn geometry(&self) -> Box<dyn shape::Shape> {
+        let shape_type = shape::dsl_shape_to_shape_type(&self.shape_type);
+        let bounds = geo::Box::new(self.top_left(), self.width as f64, self.height as f64);
+        let mut geometry = shape::new_shape(shape_type, bounds);
+        if shape_type == shape::CLOUD_TYPE {
+            if let Some(ratio) = self.content_aspect_ratio {
+                geometry.set_inner_box_aspect_ratio(ratio.0);
+            }
+        }
+        geometry
+    }
+
+    /// Shape.IconBounds for an exterior or border icon that can extend the canvas.
+    pub(crate) fn exterior_icon_bounds(&self) -> Option<geo::Box> {
+        self.icon.as_ref()?;
+        let position = Position::from_string(&self.icon_position);
+        if self.shape_type == "image" || !(position.is_outside() || position.is_border()) {
+            return None;
+        }
+        Some(shape_icon_bounds(self.geometry().as_ref(), position))
+    }
+
     /// Shape.OuterLabelBox, including the painted extent of stacked shapes.
     pub(crate) fn outer_label_box(&self, mut bounds: geo::Box) -> geo::Box {
         let (dx, dy) = if self.three_dee {
@@ -171,38 +194,47 @@ impl TargetConnection {
 
     /// Connection.GetLabelTopLeft.
     pub(crate) fn get_label_top_left(&self) -> Point {
+        self.try_get_label_top_left(&self.route_points())
+            .unwrap_or_default()
+    }
+
+    fn try_get_label_top_left(&self, route: &[Point]) -> Option<Point> {
         Position::from_string(&self.label_position)
-            .get_point_on_route(
-                &self.route_points(),
+            .try_get_point_on_route(
+                route,
                 self.stroke_width as f64,
                 self.label_percentage.0,
                 self.label_width as f64,
                 self.label_height as f64,
             )
-            .0
+            .map(|(point, _)| point)
     }
 
     /// Connection.GetIconPosition.
     pub(crate) fn get_icon_position(&self) -> Option<Point> {
         self.icon.as_ref()?;
+        self.icon_position_on_route(&self.route_points())
+    }
+
+    fn icon_position_on_route(&self, route: &[Point]) -> Option<Point> {
+        self.icon.as_ref()?;
         if !self.label.is_empty() {
-            let tl = self.get_label_top_left();
-            return Some(Point::new(
-                tl.x - CONNECTION_ICON_LABEL_GAP as f64 - DEFAULT_ICON_SIZE as f64,
-                tl.y + self.label_height as f64 / 2.0 - (DEFAULT_ICON_SIZE / 2) as f64,
-            ));
+            if let Some(tl) = self.try_get_label_top_left(route) {
+                return Some(Point::new(
+                    tl.x - CONNECTION_ICON_LABEL_GAP as f64 - DEFAULT_ICON_SIZE as f64,
+                    tl.y + self.label_height as f64 / 2.0 - (DEFAULT_ICON_SIZE / 2) as f64,
+                ));
+            }
         }
-        Some(
-            Position::from_string(self.icon_position.as_deref().unwrap_or(""))
-                .get_point_on_route(
-                    &self.route_points(),
-                    self.stroke_width as f64,
-                    -1.0,
-                    DEFAULT_ICON_SIZE as f64,
-                    DEFAULT_ICON_SIZE as f64,
-                )
-                .0,
-        )
+        Position::from_string(self.icon_position.as_deref().unwrap_or(""))
+            .try_get_point_on_route(
+                route,
+                self.stroke_width as f64,
+                -1.0,
+                DEFAULT_ICON_SIZE as f64,
+                DEFAULT_ICON_SIZE as f64,
+            )
+            .map(|(point, _)| point)
     }
 
     /// Connection.GetArrowheadLabelPosition.
@@ -279,9 +311,11 @@ pub(crate) fn arrowhead_dimensions(arrowhead: &str, stroke_width: f64) -> (f64, 
 }
 
 /// d2target.GetIconSize.
-pub(crate) fn get_icon_size(b: &geo::Box, position: &str) -> i64 {
-    let icon_position = Position::from_string(position);
+pub(crate) fn get_icon_size(b: &geo::Box, icon_position: Position) -> i64 {
     let min_dimension = b.width.min(b.height) as i64;
+    if min_dimension <= 0 {
+        return 0;
+    }
     let half_min_dimension = (0.5 * min_dimension as f64).ceil() as i64;
     let mut size = if icon_position == Position::InsideMiddleCenter {
         half_min_dimension
@@ -298,6 +332,18 @@ pub(crate) fn get_icon_size(b: &geo::Box, position: &str) -> i64 {
         );
     }
     size
+}
+
+/// Shape.IconBounds, shared by SVG painting and viewport bounds.
+pub(crate) fn shape_icon_bounds(outline: &dyn shape::Shape, position: Position) -> geo::Box {
+    let b = if position.is_outside() {
+        outline.get_box()
+    } else {
+        outline.get_inner_box()
+    };
+    let size = get_icon_size(&b, position) as f64;
+    let top_left = position.get_point_on_box(&b, label::PADDING, size, size);
+    geo::Box::new(top_left, size, size)
 }
 
 impl TargetDiagram {
@@ -368,22 +414,11 @@ impl TargetDiagram {
                 y1 = y1.min(s.pos.y - MULTIPLE_OFFSET - s.stroke_width);
                 x2 = x2.max(s.pos.x + MULTIPLE_OFFSET + s.width + s.stroke_width);
             }
-            if s.icon.is_some() && Position::from_string(&s.icon_position).is_outside() {
-                let content_box =
-                    geo::Box::new(Point::new(0.0, 0.0), s.width as f64, s.height as f64);
-                // BoundingBox passes the DSL type, not DSL_SHAPE_TO_SHAPE_TYPE.
-                let shape = shape::new_shape(&s.shape_type, content_box);
-                let size = get_icon_size(&shape.get_inner_box(), &s.icon_position);
-                let padding = label::PADDING as i64;
-                if s.icon_position.starts_with("OUTSIDE_TOP") {
-                    y1 = y1.min(s.pos.y - padding - size);
-                } else if s.icon_position.starts_with("OUTSIDE_BOTTOM") {
-                    y2 = y2.max(s.pos.y + s.height + padding + size);
-                } else if s.icon_position.starts_with("OUTSIDE_LEFT") {
-                    x1 = x1.min(s.pos.x - padding - size);
-                } else if s.icon_position.starts_with("OUTSIDE_RIGHT") {
-                    x2 = x2.max(s.pos.x + s.width + padding + size);
-                }
+            if let Some(icon) = s.exterior_icon_bounds() {
+                x1 = x1.min(icon.top_left.x.floor() as i64);
+                y1 = y1.min(icon.top_left.y.floor() as i64);
+                x2 = x2.max((icon.top_left.x + icon.width).ceil() as i64);
+                y2 = y2.max((icon.top_left.y + icon.height).ceil() as i64);
             }
             if !s.label.is_empty() {
                 let position = Position::from_string(s.label_position_str());
@@ -412,18 +447,25 @@ impl TargetDiagram {
         }
         for c in self.connections_slice() {
             let half = half_ceil(c.stroke_width);
-            for point in c.route_points() {
+            let route = c.route_points();
+            for point in &route {
                 x1 = x1.min(point.x.floor() as i64 - half);
                 y1 = y1.min(point.y.floor() as i64 - half);
                 x2 = x2.max(point.x.ceil() as i64 + half);
                 y2 = y2.max(point.y.ceil() as i64 + half);
             }
             if !c.label.is_empty() {
-                let tl = c.get_label_top_left();
+                let tl = c.try_get_label_top_left(&route).unwrap_or_default();
                 x1 = x1.min(tl.x as i64);
                 y1 = y1.min(tl.y as i64);
                 x2 = x2.max(tl.x as i64 + c.label_width);
                 y2 = y2.max(tl.y as i64 + c.label_height);
+            }
+            if let Some(icon) = c.icon_position_on_route(&route) {
+                x1 = x1.min(icon.x.floor() as i64);
+                y1 = y1.min(icon.y.floor() as i64);
+                x2 = x2.max(icon.x.ceil() as i64 + DEFAULT_ICON_SIZE);
+                y2 = y2.max(icon.y.ceil() as i64 + DEFAULT_ICON_SIZE);
             }
             for (is_dst, text) in [(false, &c.src_label), (true, &c.dst_label)] {
                 if let Some(text) = text.as_ref().filter(|text| !text.label.is_empty()) {

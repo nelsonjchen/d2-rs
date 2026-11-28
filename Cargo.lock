@@ -286,6 +286,7 @@ dependencies = [
  "cc",
  "ctrlc",
  "d2-rs-core",
+ "d2-rs-editor",
  "d2-rs-elk",
  "d2-rs-export",
  "d2-rs-language",

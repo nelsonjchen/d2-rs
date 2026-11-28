@@ -7,9 +7,10 @@ use std::fmt::Write as _;
 
 use ruler::FontFamily;
 
+use super::animate::underline;
 use super::color;
 use super::element::{ThemableElement, Theme, resolve_theme_color};
-use super::geo::Point;
+use super::geo::{Point, go_fnmsub};
 use super::svgtext::{escape_text, format_float};
 use crate::target::{TargetConnection, TargetShape};
 
@@ -132,6 +133,7 @@ impl<'t> MarkdownRenderer<'t> {
         background: &str,
         disable_links: bool,
         underline: bool,
+        underline_progress: Option<f64>,
     ) -> String {
         let mut out = format!(
             r#"<svg x="{}" y="{}" width="{width}" height="{height}" viewBox="0 0 {width} {height}" overflow="hidden">"#,
@@ -159,7 +161,13 @@ impl<'t> MarkdownRenderer<'t> {
                 ColorRole::CanvasSubtle | ColorRole::NeutralMuted => self.paint("N6", "fill"),
             }
         };
-        out.push_str(&layout_svg(layout, &role_paint, disable_links, underline));
+        out.push_str(&layout_svg(
+            layout,
+            &role_paint,
+            disable_links,
+            underline,
+            underline_progress,
+        ));
         out.push_str("</svg>");
         out
     }
@@ -205,6 +213,7 @@ impl<'t> MarkdownRenderer<'t> {
             &s.fill,
             !s.link.is_empty(),
             s.underline,
+            s.underline_progress.map(|value| value.0),
         ))
     }
 
@@ -225,6 +234,7 @@ impl<'t> MarkdownRenderer<'t> {
             c.fill_str(),
             !c.link.is_empty(),
             c.underline,
+            c.underline_progress.map(|value| value.0),
         ))
     }
 
@@ -280,6 +290,7 @@ fn layout_svg(
     role_paint: &dyn Fn(ColorRole) -> SvgPaint,
     disable_links: bool,
     underline: bool,
+    underline_progress: Option<f64>,
 ) -> String {
     let mut out = String::from(r#"<g class="md md-native">"#);
     for p in &layout.primitives {
@@ -359,39 +370,67 @@ fn layout_svg(
                 if fill.is_empty() {
                     fill = "currentColor".into();
                 }
-                write!(
-                    out,
-                    r#"<text x="{}" y="{}"{class_attr} fill="{}" font-size="{}" xml:space="preserve""#,
-                    md_float(p.x),
-                    md_float(p.y),
-                    escape_text(&fill),
-                    md_float(p.font_size)
-                )
-                .unwrap();
-                let decoration = match (underline, p.line_through) {
-                    (false, false) => "",
-                    (true, false) => "underline",
-                    (false, true) => "line-through",
-                    (true, true) => "underline line-through",
-                };
-                if !decoration.is_empty() {
-                    write!(out, r#" text-decoration="{decoration}""#).unwrap();
-                }
-                if p.synthetic_bold {
-                    out.push_str(r#" font-weight="bold""#);
-                }
-                if p.synthetic_italic {
-                    out.push_str(r#" font-style="italic""#);
-                }
-                if p.text_length {
+                let mut write_text = |underline, clip: &str| {
                     write!(
                         out,
-                        r#" textLength="{}" lengthAdjust="spacingAndGlyphs""#,
-                        md_float(p.width)
+                        r#"<text x="{}" y="{}"{class_attr} fill="{}" font-size="{}" xml:space="preserve""#,
+                        md_float(p.x),
+                        md_float(p.y),
+                        escape_text(&fill),
+                        md_float(p.font_size)
                     )
                     .unwrap();
+                    if !clip.is_empty() {
+                        if underline {
+                            out.push_str(r#" aria-hidden="true""#);
+                        }
+                        let selection = if underline { ";user-select:none" } else { "" };
+                        write!(out, r#" style="clip-path:{clip}{selection}""#).unwrap();
+                    }
+                    let decoration = match (underline, p.line_through) {
+                        (false, false) => "",
+                        (true, false) => "underline",
+                        (false, true) => "line-through",
+                        (true, true) => "underline line-through",
+                    };
+                    if !decoration.is_empty() {
+                        write!(out, r#" text-decoration="{decoration}""#).unwrap();
+                    }
+                    if p.synthetic_bold {
+                        out.push_str(r#" font-weight="bold""#);
+                    }
+                    if p.synthetic_italic {
+                        out.push_str(r#" font-style="italic""#);
+                    }
+                    if p.text_length {
+                        write!(
+                            out,
+                            r#" textLength="{}" lengthAdjust="spacingAndGlyphs""#,
+                            md_float(p.width)
+                        )
+                        .unwrap();
+                    }
+                    write!(out, ">{}</text>", escape_text(&p.text)).unwrap();
+                };
+                let progress = underline_progress.map(|progress| {
+                    if progress > 0.0 && progress < 1.0 && p.width > 0.0 {
+                        // A single pen advances across the label's styled runs.
+                        let distance = go_fnmsub(progress, layout.width as f64, p.x);
+                        (distance / p.width).clamp(0.0, 1.0)
+                    } else {
+                        progress
+                    }
+                });
+                match progress {
+                    None => write_text(underline, ""),
+                    Some(0.0) => write_text(false, ""),
+                    Some(1.0) => write_text(true, ""),
+                    Some(progress) => {
+                        let (decorated, plain) = underline::clips(progress);
+                        write_text(true, &decorated);
+                        write_text(false, &plain);
+                    }
                 }
-                write!(out, ">{}</text>", escape_text(&p.text)).unwrap();
             }
         }
         if linked {
@@ -422,6 +461,7 @@ mod tests {
             "transparent",
             false,
             false,
+            None,
         );
         assert_eq!(renderer.generated_corpus(), layout.corpus);
         (layout, svg)
