@@ -28,15 +28,17 @@ struct Rule {
     regex: Regex,
     kinds: &'static [&'static str],
 }
+
+// regexp2 v2.13.2 syntax/charclass.go: IsWordChar includes both join
+// controls and excludes the Mc and Me categories accepted by Rust \w.
+const WORD_CLASS: &str = r"[\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]";
+
 fn rule(pattern: &str, kinds: &'static [&'static str]) -> Rule {
-    // Pinned regexp2 v2.6.0 charInCategories returns on the first Word
-    // category. In [^\W\d] the later Nd category is never consulted:
-    // this is the Source behavior, including digits in template identifiers.
-    // Its word category excludes Mc/Me accepted by Rust \w and retains
-    // the two join controls.
+    // regexp2 unions class members before applying the outer negation.
+    // [^\W\d] therefore matches word characters other than decimal digits.
     let pattern = pattern
-        .replace(r"[^\W\d]", r"[\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]")
-        .replace(r"\w", r"[\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]");
+        .replace(r"[^\W\d]", r"[\p{L}\p{Mn}\p{Pc}\u{200c}\u{200d}]")
+        .replace(r"\w", WORD_CLASS);
     Rule {
         regex: Regex::new(&format!(r"\A(?:{pattern})")).expect("pinned Chroma pattern"),
         kinds,

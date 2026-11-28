@@ -781,6 +781,7 @@ pub(crate) fn connection_geometry<'a>(
         dst_arrow: &c.dst_arrow,
         src_width: stroke_width(c.src.as_str()),
         dst_width: stroke_width(c.dst.as_str()),
+        motion_tip: "",
     }
 }
 

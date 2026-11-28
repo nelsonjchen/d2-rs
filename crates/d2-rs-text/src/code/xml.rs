@@ -2,7 +2,7 @@
 // Native execution of pinned Chroma v2.27.0 lexers/embedded XML definitions.
 // Sources: regexp.go LexerState.Iterator/Tokenise, mutators.go and emitters.go.
 // Copyright 2017 Alec Thomas. Rust translation Copyright 2026 Nelson Chen.
-use super::{Control, Token, push, xml_lexers};
+use super::{Control, Token, WORD_CLASS, push, xml_lexers};
 use fancy_regex::{Regex, RegexBuilder};
 use std::{collections::BTreeMap, sync::OnceLock};
 #[path = "raku.rs"]
@@ -16,7 +16,7 @@ fn kind(name: &str) -> &'static str {
 /// parser treats as nesting/set operators (`[`, `&`, `~`, a leading `]`)
 /// are escaped inside classes where .NET reads them literally.
 fn translate(pattern: &str) -> String {
-    let word = r"[\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]";
+    let word = WORD_CLASS;
     let not_word = r"[^\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]";
     let boundary = format!("(?:(?<={word})(?!{word})|(?<!{word})(?={word}))");
     let nonboundary = format!("(?:(?<={word})(?={word})|(?<!{word})(?!{word}))");
@@ -26,23 +26,6 @@ fn translate(pattern: &str) -> String {
     let mut class_start = false;
     let mut i = 0;
     while i < chars.len() {
-        // regexp2 syntax/charclass.go charInCategories returns on the first
-        // Word category, including its negative case. Later Nd is ignored.
-        // Match only actual classes, never an escaped literal '['.
-        if !in_class {
-            let special = if chars[i..].starts_with(&['[', '^', '\\', 'W', '\\', 'd', ']']) {
-                Some((7, word))
-            } else if chars[i..].starts_with(&['[', '\\', 'W', '\\', 'd', ']']) {
-                Some((6, not_word))
-            } else {
-                None
-            };
-            if let Some((length, replacement)) = special {
-                out.push_str(replacement);
-                i += length;
-                continue;
-            }
-        }
         let c = chars[i];
         i += 1;
         let at_start = class_start;
@@ -959,6 +942,23 @@ fn run_with_stack<'a>(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decimal_digits_are_separate_from_the_negated_word_category() {
+        // regexp2 v2.13.2 regexp_test.go exercises the same category union
+        // with ASCII and Arabic-Indic decimal digits.
+        for (pattern, expected) in [
+            (r"[^\W\d]", vec!["_", "\u{200c}", "é"]),
+            (r"[\W\d]", vec!["1", "٣", "!"]),
+        ] {
+            let regex = super::Regex::new(&super::translate(pattern)).unwrap();
+            let matches: Vec<_> = regex
+                .find_iter("1٣_\u{200c}é!")
+                .map(|result| result.unwrap().as_str())
+                .collect();
+            assert_eq!(matches, expected, "{pattern}");
+        }
+    }
+
     #[test]
     fn every_pinned_rule_compiles() {
         let mut errors = Vec::new();

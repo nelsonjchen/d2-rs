@@ -5143,6 +5143,7 @@ fn run_document_with_stdout(
     let mut input_path = None;
     let mut output_path = None;
     let mut raw_interval = go_env("D2_ANIMATE_INTERVAL").and_then(|s| s.parse::<i64>().ok());
+    let mut raw_duration = go_env("D2_ANIMATE_DURATION").and_then(|s| s.parse::<i64>().ok());
     // D2 v0.9.0's document command defaults to Dagre. The source-oriented
     // `layout-source` command keeps its explicit TALA default for diagnostics.
     let environment_layout = go_env("D2_LAYOUT");
@@ -5439,6 +5440,20 @@ fn run_document_with_stdout(
                 .parse::<i64>()
                 .map_err(|error| format!("invalid animate-interval value {value:?}: {error}"))?;
             raw_interval = Some(parsed);
+        } else if let Some(value) = argument.strip_prefix("--animate-duration=") {
+            let parsed = value
+                .parse::<i64>()
+                .map_err(|error| format!("invalid animate-duration value {value:?}: {error}"))?;
+            raw_duration = Some(parsed);
+        } else if argument == "--animate-duration" {
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| "--animate-duration requires a value".to_owned())?;
+            let parsed = value
+                .parse::<i64>()
+                .map_err(|error| format!("invalid animate-duration value {value:?}: {error}"))?;
+            raw_duration = Some(parsed);
         } else if let Some(value) = argument.strip_prefix("--timeout=") {
             let parsed = value
                 .parse::<i64>()
@@ -5553,6 +5568,12 @@ fn run_document_with_stdout(
         cli_export_extension(output_path.as_deref().unwrap_or(""))
     };
     // d2cli.Run validates the resolved output format before reading source.
+    const MAX_TWEEN_DURATION_MS: i64 = 600_000; // d2target.MaxTweenDurationMS
+    if raw_duration.is_some_and(|duration| !(0..=MAX_TWEEN_DURATION_MS).contains(&duration)) {
+        return Err(command_line::usage(format!(
+            "--animate-duration must be between 0 and {MAX_TWEEN_DURATION_MS} milliseconds"
+        )));
+    }
     let animate_interval = validate_animate_interval(raw_interval, output_format)?;
     let destination = output_path
         .as_deref()

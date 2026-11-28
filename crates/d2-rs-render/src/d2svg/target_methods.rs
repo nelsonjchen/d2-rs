@@ -5,7 +5,7 @@
 
 use super::geo::{self, Point};
 use super::label::{self, Position};
-use super::shape;
+use super::shape::{self, Shape as _};
 use super::svgpath::get_stroke_dash_attributes;
 use super::svgtext::format_float;
 use crate::target::{TargetConnection, TargetDiagram, TargetShape};
@@ -35,6 +35,35 @@ fn half_ceil(n: i64) -> i64 {
 impl TargetShape {
     pub(crate) fn rendered_stroke_width(&self) -> f64 {
         self.stroke_width as f64 + self.stroke_width_offset.0
+    }
+
+    /// Shape.LabelTopLeft also covers captions held at their authored placement.
+    pub(crate) fn label_top_left(&self, position: Position, bounds: &geo::Box) -> Point {
+        if let Some(p) = &self.motion_label_top_left {
+            return Point::new(p.x as f64, p.y as f64);
+        }
+        let motion_bounds = self.motion_label_box.as_ref().map(|b| {
+            let mut shape = shape::new_d2_shape(
+                shape::dsl_shape_to_shape_type(&self.shape_type),
+                geo::Box::new(
+                    Point::new(b.x as f64, b.y as f64),
+                    b.width as f64,
+                    b.height as f64,
+                ),
+            );
+            if self.shape_type == "cloud"
+                && let Some(ratio) = self.content_aspect_ratio
+            {
+                shape.set_inner_box_aspect_ratio(ratio.0);
+            }
+            shape.get_inner_box()
+        });
+        position.get_point_on_box(
+            motion_bounds.as_ref().unwrap_or(bounds),
+            label::PADDING,
+            self.label_width as f64,
+            self.label_height as f64,
+        )
     }
 
     /// Shape.CSSStyle.
@@ -156,6 +185,17 @@ impl TargetConnection {
         }
         if stroke_dash != 0.0 {
             let (dash, gap) = get_stroke_dash_attributes(stroke_width, stroke_dash);
+            out += &format!(
+                "stroke-dasharray:{},{};",
+                format_float(dash),
+                format_float(gap)
+            );
+            if self.motion_dash_offset.0 != 0.0 {
+                out += &format!(
+                    "stroke-dashoffset:{};",
+                    format_float(self.motion_dash_offset.0)
+                );
+            }
             if self.animated {
                 let direction = if self.src_arrow != "none" && self.dst_arrow == "none" {
                     10.0
@@ -163,17 +203,9 @@ impl TargetConnection {
                     -10.0
                 };
                 out += &format!(
-                    "stroke-dasharray:{},{};stroke-dashoffset:{};animation: dashdraw {}s linear infinite;",
-                    format_float(dash),
-                    format_float(gap),
+                    "stroke-dashoffset:{};animation: dashdraw {}s linear infinite;",
                     format_float(direction * (dash + gap)),
                     format_float(gap * 0.5),
-                );
-            } else {
-                out += &format!(
-                    "stroke-dasharray:{},{};",
-                    format_float(dash),
-                    format_float(gap)
                 );
             }
         }
@@ -440,12 +472,7 @@ impl TargetDiagram {
                 if position.is_outside() || position.is_border() {
                     bounds = s.outer_label_box(bounds);
                 }
-                let tl = position.get_point_on_box(
-                    &bounds,
-                    label::PADDING,
-                    s.label_width as f64,
-                    s.label_height as f64,
-                );
+                let tl = s.label_top_left(position, &bounds);
                 let (mut left, mut top) = (tl.x as i64, tl.y as i64);
                 let (mut right, mut bottom) = (left + s.label_width, top + s.label_height);
                 if position.is_border() {

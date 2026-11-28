@@ -461,10 +461,18 @@ go_struct!(HashPoint{
     "y" => y: normal,
 });
 
+go_struct!(TargetMotionBox{
+    "x" => x: normal,
+    "y" => y: normal,
+    "width" => width: normal,
+    "height" => height: normal,
+});
 go_struct!(TargetShape{
     "id" => id: normal,
     "type" => shape_type: normal,
     "classes" => classes: normal,
+    "motionlabeltopleft" => motion_label_top_left: normal,
+    "motionlabelbox" => motion_label_box: normal,
     "pos" => pos: normal,
     "width" => width: normal,
     "height" => height: normal,
@@ -517,6 +525,8 @@ go_struct!(TargetShape{
 
 go_struct!(TargetConnection{
     "id" => id: normal,
+    "motiontip" => motion_tip: normal,
+    "motiondashoffset" => motion_dash_offset: normal,
     "classes" => classes: normal,
     "src" => src: normal,
     "srcarrow" => src_arrow: normal,
@@ -610,6 +620,8 @@ go_struct!(TargetClassMethod{
 go_struct!(TargetConfig{
     "animateinterval" => animate_interval: normal,
     "animateduration" => animate_duration: normal,
+    "scale" => scale: normal,
+    "forceappendix" => force_appendix: normal,
     "sketch" => sketch: normal,
     "isometric" => isometric: normal,
     "themeid" => theme_id: normal,

@@ -93,7 +93,7 @@ key_deps.files = ["tools/markdown-segment-oracle"]
 
 [[recipe]]
 name = "goldmark-text-merge"
-description = "Text.Merge and MergeOr{Append,Replace}TextSegment"
+description = "Inline text append and coalescing with source-backed and owned values"
 outputs = ["crates/d2-rs-text/tests/fixtures/text-merge.json"]
 argv = ["{python}", "scripts/check-markdown-text.py"]
 key_deps.files = ["tools/markdown-text-oracle"]

@@ -6,13 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strings"
+
 	"github.com/yuin/goldmark/v2/ast"
 	"github.com/yuin/goldmark/v2/extension"
 	"github.com/yuin/goldmark/v2/parser"
 	"github.com/yuin/goldmark/v2/text"
 	"github.com/yuin/goldmark/v2/util"
-	"os"
-	"strings"
 )
 
 type request struct {
@@ -32,15 +33,33 @@ func evaluate(q request) (result any) {
 	if err != nil {
 		panic(err)
 	}
-	if q.Kind == "setextlife" || q.Kind == "setextempty" || q.Kind == "setextnext" || q.Kind == "setextnextempty" {return parser.OracleSetextLifecycle(source,q.Segments,q.Kind)}
-	if q.Kind == "atx" {return parser.OracleATX(source,q.Segments[0])}
-	if q.Kind == "setextbar" { return parser.OracleSetext(source) }
-	if q.Kind == "listitem" { return parser.OracleListItem(source) }
-	if q.Kind == "fenceblock" { return parser.OracleFenceBlock(source,q.Segments) }
-	if q.Kind == "codeblock" { return parser.OracleCodeBlock(source,q.Segments) }
-	if q.Kind == "blockquote" || q.Kind == "thematic" { return parser.OracleSimpleBlock(source,q.Segments[0],q.Kind) }
-	if q.Kind == "htmlblock" { return parser.OracleHTMLBlock(source,q.Segments) }
-	if q.Kind == "tableparagraph" || q.Kind == "tableinline" { return extension.OracleTableParagraph(source, q.Segments, q.Kind == "tableinline") }
+	if q.Kind == "setextlife" || q.Kind == "setextempty" || q.Kind == "setextnext" || q.Kind == "setextnextempty" {
+		return parser.OracleSetextLifecycle(source, q.Segments, q.Kind)
+	}
+	if q.Kind == "atx" {
+		return parser.OracleATX(source, q.Segments[0])
+	}
+	if q.Kind == "setextbar" {
+		return parser.OracleSetext(source)
+	}
+	if q.Kind == "listitem" {
+		return parser.OracleListItem(source)
+	}
+	if q.Kind == "fenceblock" {
+		return parser.OracleCodeBlock(source, q.Segments, true)
+	}
+	if q.Kind == "codeblock" {
+		return parser.OracleCodeBlock(source, q.Segments, false)
+	}
+	if q.Kind == "blockquote" || q.Kind == "thematic" {
+		return parser.OracleSimpleBlock(source, q.Segments[0], q.Kind)
+	}
+	if q.Kind == "htmlblock" {
+		return parser.OracleHTMLBlock(source, q.Segments)
+	}
+	if q.Kind == "tableparagraph" || q.Kind == "tableinline" {
+		return extension.OracleTableParagraph(source, q.Segments, q.Kind == "tableinline")
+	}
 	if strings.HasPrefix(q.Kind, "table") {
 		return extension.OracleTable(source, q.Segments[0], q.Alignments, q.Kind)
 	}
@@ -48,7 +67,7 @@ func evaluate(q request) (result any) {
 		return parser.OracleReferenceParagraph(source, q.Segments, q.Kind == "refparagraphmutate")
 	}
 	if strings.HasPrefix(q.Kind, "inline") {
-		var extra parser.InlineParser
+		var extra parser.Extension
 		if q.Kind == "inlinestrike" {
 			extra = extension.NewStrikethroughParser()
 		}
@@ -57,14 +76,11 @@ func evaluate(q request) (result any) {
 	if q.Kind == "tagreadopen" || q.Kind == "tagreadclose" {
 		return parser.OracleTagMatch(source, q.Segments, q.Kind == "tagreadclose")
 	}
-	if q.Kind == "tagprogram" {
-		return parser.OracleTagProgram(len(source) > 0)
-	}
 	if q.Kind == "tagopen" || q.Kind == "tagclose" {
 		return parser.OracleTagPrefix(source, q.Kind == "tagclose")
 	}
 	if q.Kind == "autoindex" {
-		return []int{util.FindEmailIndex(source), util.FindURLIndex(source)}
+		return []int{parser.ScanEmail(source), parser.ScanURL(source)}
 	}
 	if q.Kind == "parse" {
 		return parser.OracleParseLinks(source, q.Segments)
@@ -81,16 +97,16 @@ func evaluate(q request) (result any) {
 	if q.Kind == "registry" {
 		pc := parser.NewContext()
 		labels := bytes.Split(source, []byte{10})
-		refs := []parser.Reference{}
+		refs := []parser.LinkDefinition{}
 		keys := [][]byte{}
 		for i, label := range labels {
-			refs = append(refs, parser.NewReference(label, []byte(fmt.Sprint(i)), nil))
+			refs = append(refs, parser.NewLinkDefinition(label, []byte(fmt.Sprint(i)), nil))
 			keys = append(keys, append([]byte(nil), label...), []byte(util.ToLinkReference(label)))
 		}
 		snapshot := func() any {
 			values := []any{}
 			for _, key := range keys {
-				ref, ok := pc.Reference(string(key))
+				ref, ok := pc.LinkDefinition(string(key))
 				if !ok {
 					values = append(values, nil)
 					continue
@@ -108,7 +124,7 @@ func evaluate(q request) (result any) {
 		}
 		rounds := []any{}
 		for _, ref := range refs {
-			pc.AddReference(ref)
+			pc.AddLinkDefinition(ref)
 			rounds = append(rounds, snapshot())
 		}
 		for _, label := range labels {
@@ -122,23 +138,22 @@ func evaluate(q request) (result any) {
 	if q.Kind == "normalize" {
 		return hex.EncodeToString([]byte(util.ToLinkReference(source)))
 	}
-	segments := text.NewSegments()
-	segments.AppendAll(q.Segments)
-	r := text.NewBlockReader(source, segments)
+	decoder := text.NewDecoder()
+	r := text.NewBlockReader(source, q.Segments, decoder)
 	if q.Kind == "paragraph" || q.Kind == "paragraphclear" {
 		p := parser.NewParagraphParser()
 		pc := parser.NewContext()
 		root := ast.NewDocument()
 		node, state := p.Open(root, r, pc)
 		if node != nil {
-			root.AppendChild(root, node)
+			root.AppendChild(node)
 		}
 		snap := func(state parser.State) any {
 			var lines any
 			attached := false
 			posValue := -1
 			if node != nil {
-				lines = append([]text.Segment{}, node.Lines().Sliced(0, node.Lines().Len())...)
+				lines = append([]text.Segment{}, node.(ast.BlockNode).Source()...)
 				attached = node.Parent() != nil
 				posValue = node.Pos()
 			}
@@ -156,7 +171,7 @@ func evaluate(q request) (result any) {
 				}
 			}
 			if q.Kind == "paragraphclear" {
-				node.Lines().Clear()
+				node.(ast.BlockNode).SetSource(nil)
 			}
 			p.Close(node, r, pc)
 			rounds = append(rounds, snap(0))
@@ -169,53 +184,56 @@ func evaluate(q request) (result any) {
 		var value any
 		if n != nil {
 			v := n.(*ast.RawHTML)
-			value = v.Segments.Sliced(0, v.Segments.Len())
+			value = parser.OracleValue(v.Value, source)
 		}
 		line, pos := r.Position()
-		return map[string]any{"segments": value, "line": line, "position": pos, "source": hex.EncodeToString(source)}
+		return map[string]any{"value": value, "line": line, "position": pos, "source": hex.EncodeToString(source)}
 	}
 	if q.Kind == "extract" {
 		root := ast.NewDocument()
 		paragraph := ast.NewParagraph()
-		paragraph.SetLines(segments)
+		paragraph.SetSource(q.Segments)
 		paragraph.SetBlankPreviousLines(true)
-		root.AppendChild(root, paragraph)
-		parser.LinkReferenceParagraphTransformer.Transform(paragraph, text.NewReader(source), parser.NewContext())
+		root.AppendChild(paragraph)
+		parser.LinkReferenceParagraphTransformer.Transform(paragraph, text.NewReader(source, decoder), parser.NewContext())
 		refs := []any{}
 		for n := root.FirstChild(); n != nil; n = n.NextSibling() {
 			if ref, ok := n.(*ast.LinkReferenceDefinition); ok {
-				var title any
-				if ref.Title != nil {
-					title = hex.EncodeToString(ref.Title)
-				}
-				refs = append(refs, map[string]any{"label": hex.EncodeToString(ref.Label), "destination": hex.EncodeToString(ref.Destination), "title": title, "lines": ref.Lines().Sliced(0, ref.Lines().Len()), "blank": ref.HasBlankPreviousLines()})
+				item := referenceFields(ref, source)
+				item["pos"] = ref.Pos()
+				item["blank"] = ref.HasBlankPreviousLines()
+				refs = append(refs, item)
 			}
 		}
-		remaining := []text.Segment{}
-		remaining = append(remaining, paragraph.Lines().Sliced(0, paragraph.Lines().Len())...)
+		remaining := append([]text.Segment{}, paragraph.Source()...)
 		return map[string]any{"references": refs, "remaining": remaining, "removed": paragraph.Parent() == nil, "source": hex.EncodeToString(source)}
 	}
 	if q.Kind == "reference" {
 		ref, start, end := parser.OracleReference(r)
 		var data any
 		if ref != nil {
-			var title any
-			if ref.Title != nil {
-				title = hex.EncodeToString(ref.Title)
-			}
-			data = map[string]any{"label": hex.EncodeToString(ref.Label), "destination": hex.EncodeToString(ref.Destination), "title": title, "first_segment": ref.Lines().At(0)}
+			data = referenceFields(ref, source)
 		}
 		line, pos := r.Position()
 		return map[string]any{"reference": data, "start": start, "end": end, "line": line, "position": pos, "source": hex.EncodeToString(source), "peek": r.Peek()}
 	}
 	value, ok := parser.OracleLinkValue(r, q.Kind == "title")
-	var data any
-	if value != nil {
-		data = hex.EncodeToString(value)
-	}
 	line, pos := r.Position()
+	var data any
+	if ok {
+		data = parser.OracleValue(value, source)
+	}
 	return map[string]any{"value": data, "ok": ok, "line": line, "position": pos, "source": hex.EncodeToString(source), "peek": r.Peek()}
 }
+
+func referenceFields(ref *ast.LinkReferenceDefinition, source []byte) map[string]any {
+	return map[string]any{
+		"label":       parser.OracleValue(ref.Label, source),
+		"destination": parser.OracleValue(ref.Destination, source),
+		"title":       parser.OracleValue(ref.Title, source),
+	}
+}
+
 func main() {
 	var requests []request
 	if err := json.NewDecoder(os.Stdin).Decode(&requests); err != nil {

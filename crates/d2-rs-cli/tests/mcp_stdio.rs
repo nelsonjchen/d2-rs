@@ -180,6 +180,104 @@ fn mcp_discovers_on_an_open_stdio_connection() {
     assert!(child.wait().unwrap().success());
 }
 
+#[test]
+fn mcp_reads_multiline_objects_and_legacy_batches_before_eof() {
+    let mut child = d2()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut receive = || -> Value {
+        let mut line = String::new();
+        assert!(output.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let [mut init, initialized] = initialize();
+    init["params"]["protocolVersion"] = json!("2025-03-26");
+    let pretty = serde_json::to_string_pretty(&init)
+        .unwrap()
+        .replace('\n', "\r\n");
+    write!(input, "\r\n{pretty}\r\n").unwrap();
+    assert_eq!(receive()["result"]["protocolVersion"], "2025-03-26");
+
+    let batch = json!([request(3, "ping", json!({})), request(2, "ping", json!({}))]);
+    writeln!(input, "{initialized}\n{batch:#}").unwrap();
+    assert_eq!(
+        receive(),
+        json!([
+            {"jsonrpc":"2.0","id":3,"result":{}},
+            {"jsonrpc":"2.0","id":2,"result":{}},
+        ])
+    );
+
+    writeln!(input, "{}", request(4, "ping", json!({}))).unwrap();
+    assert_eq!(receive(), json!({"jsonrpc":"2.0","id":4,"result":{}}));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_reports_transport_failures_on_stderr() {
+    // go-sdk mcp/transport.go rejects malformed frames before dispatch and
+    // d2cli/mcp.go sends the session error to the text logger on stderr.
+    for (input, message) in [
+        ("{", "unexpected EOF"),
+        ("{\n  \"jsonrpc\":\"2.0\",\n  \"id\":", "unexpected EOF"),
+        (
+            "{x}\n",
+            "invalid character 'x' looking for beginning of object key string",
+        ),
+        (
+            "{\n\"jsonrpc\":\"2.0\",\n\"id\":?\n}\n",
+            "invalid character '?' looking for beginning of value",
+        ),
+        (
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} \n",
+            "invalid trailing data at the end of stream",
+        ),
+        ("[]\n", "empty batch"),
+        (
+            "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}\n",
+            "parse error: invalid ID type bool",
+        ),
+        (
+            "[{\"jsonrpc\":\"2.0\",\"id\":\"same\",\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":\"same\",\"method\":\"ping\"}]\n",
+            "duplicate message ID {\"same\"}",
+        ),
+    ] {
+        let mut child = d2()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{input:?}");
+        assert!(output.stdout.is_empty(), "{input:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let (event, fatal) = stderr.split_once('\n').unwrap();
+        let (timestamp, record) = event.split_once(' ').unwrap();
+        assert!(timestamp.starts_with("time="));
+        let quoted = serde_json::to_string(message).unwrap();
+        assert_eq!(
+            record,
+            format!("level=ERROR msg=\"server session ended with error\" error={quoted}"),
+        );
+        assert_eq!(fatal, format!("err: {message}\n"));
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn mcp_root_checks_requested_and_opened_file_types() {

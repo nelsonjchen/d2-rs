@@ -19,6 +19,7 @@ pub struct ConnectionPath<'a, F> {
     pub dst_arrow: &'a str,
     pub src_width: f64,
     pub dst_width: f64,
+    pub motion_tip: &'a str,
 }
 
 pub enum PathCommand {
@@ -31,7 +32,7 @@ pub enum PathCommand {
 impl<F: Fn(usize) -> Point> ConnectionPath<'_, F> {
     pub fn adjustments(&self) -> (Point, Point) {
         let last = self.len - 1;
-        let inset = |start, end, arrow, width: f64| {
+        let inset = |start: Point, end: Point, arrow, width: f64, tip| {
             if start == end {
                 return Point::default();
             }
@@ -39,12 +40,22 @@ impl<F: Fn(usize) -> Point> ConnectionPath<'_, F> {
             if arrow != "none" {
                 distance += self.stroke_width;
             }
+            if self.motion_tip == tip {
+                let (x, y) = (end.x - start.x, end.y - start.y);
+                distance = distance.min(vector_length(x, y) / 2.0);
+            }
             unit_vector(start, end).scale(-distance)
         };
         let p = &self.point;
         (
-            inset(p(1), p(0), self.src_arrow, self.src_width),
-            inset(p(last - 1), p(last), self.dst_arrow, self.dst_width),
+            inset(p(1), p(0), self.src_arrow, self.src_width, "source"),
+            inset(
+                p(last - 1),
+                p(last),
+                self.dst_arrow,
+                self.dst_width,
+                "destination",
+            ),
         )
     }
 
@@ -57,6 +68,13 @@ impl<F: Fn(usize) -> Point> ConnectionPath<'_, F> {
         let end = p(last);
         let start = Point::new(start.x + src.x, start.y + src.y);
         let end = Point::new(end.x + dst.x, end.y + dst.y);
+        let radius_at_tip = |units: f64, terminal, corner: Point, tip: Point| {
+            if terminal {
+                units.min(euclidean_distance(corner.x, corner.y, tip.x, tip.y) / 2.0)
+            } else {
+                units
+            }
+        };
         if !emit(Move(start)) {
             return;
         }
@@ -81,7 +99,12 @@ impl<F: Fn(usize) -> Point> ConnectionPath<'_, F> {
             }
             let distance = euclidean_distance(corner.x, corner.y, next.x, next.y);
             let units = self.border_radius.min(distance / 2.0);
-            let approach = unit_vector(prev, corner).scale(units);
+            let approach = unit_vector(prev, corner).scale(radius_at_tip(
+                units,
+                i == 1 && self.motion_tip == "source",
+                corner,
+                start,
+            ));
             if !emit(Line(Point::new(
                 corner.x - approach.x,
                 corner.y - approach.y,
@@ -95,7 +118,12 @@ impl<F: Fn(usize) -> Point> ConnectionPath<'_, F> {
                     continue;
                 }
                 i += 1;
-                let leave = unit_vector(next, next_target).scale(units);
+                let leave = unit_vector(next, next_target).scale(radius_at_tip(
+                    units,
+                    i == last - 1 && self.motion_tip == "destination",
+                    next,
+                    end,
+                ));
                 if !emit(Cubic(
                     Point::new(corner.x + approach.x, corner.y + approach.y),
                     Point::new(next.x - leave.x, next.y - leave.y),
@@ -104,7 +132,12 @@ impl<F: Fn(usize) -> Point> ConnectionPath<'_, F> {
                     return;
                 }
             } else {
-                let leave = unit_vector(corner, next).scale(units);
+                let leave = unit_vector(corner, next).scale(radius_at_tip(
+                    units,
+                    i == last - 1 && self.motion_tip == "destination",
+                    corner,
+                    end,
+                ));
                 if !emit(SmoothCubic(
                     corner,
                     Point::new(corner.x + leave.x, corner.y + leave.y),
@@ -121,11 +154,15 @@ impl<F: Fn(usize) -> Point> ConnectionPath<'_, F> {
 /// Evaluate lib/geo's two-component vector operations without allocating a vector.
 fn unit_vector(from: Point, to: Point) -> Point {
     let (x, y) = (to.x - from.x, to.y - from.y);
-    let length = go_fmadd(y, y, go_fmadd(x, x, 0.0)).sqrt();
+    let length = vector_length(x, y);
     if length == 0.0 {
         return Point::default();
     }
     Point::new(x, y).scale(1.0 / length)
+}
+
+fn vector_length(x: f64, y: f64) -> f64 {
+    go_fmadd(y, y, go_fmadd(x, x, 0.0)).sqrt()
 }
 
 impl Point {

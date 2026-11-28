@@ -274,6 +274,12 @@ pub fn export_with_sketch(
     }
 }
 
+/// Encode a rendered NRGBA frame with D2's native BestSpeed PNG encoder.
+/// Rows may have padding. Preview and document images carry no D2 eXIf chunk.
+pub fn encode_png_frame(frame: &d2_rs_raster::NrgbaImage) -> Result<Vec<u8>, ExportError> {
+    go_png::encode_frame(frame).map_err(ExportError::Png)
+}
+
 /// Add D2's Make/Model eXIf chunk after IHDR in fresh PNG encoder output.
 /// This consumes a trusted, metadata-free encoded PNG, not an arbitrary asset.
 /// Internal document images do not use this standalone CLI metadata step.

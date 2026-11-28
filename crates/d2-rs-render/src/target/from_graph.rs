@@ -51,6 +51,8 @@ fn shape(value: crate::HashShape) -> TargetShape {
         } else {
             value.classes.into()
         },
+        motion_label_top_left: None,
+        motion_label_box: None,
         pos: HashIntPoint {
             x: value.pos.x,
             y: value.pos.y,
@@ -144,6 +146,8 @@ fn shape(value: crate::HashShape) -> TargetShape {
 fn connection(value: crate::HashConnection) -> TargetConnection {
     TargetConnection {
         id: value.id,
+        motion_tip: String::new(),
+        motion_dash_offset: GoFloat::default(),
         classes: if value.classes.is_empty() {
             GoSlice::default()
         } else {
@@ -208,6 +212,7 @@ pub(crate) fn export(
     styles: &BTreeMap<NodeId, SourceNodeStyle>,
     options: &RenderOptions,
     sketch: bool,
+    source_render_config: SourceRenderConfig,
 ) -> Result<TargetDiagram, String> {
     let legend = match graph.legend.as_ref() {
         None => None,
@@ -247,19 +252,7 @@ pub(crate) fn export(
     let config = if options.include_config_in_hash {
         // Config data intentionally retains encoding/json's untyped float64
         // interpretation. It is one small record, outside the bulk shape path.
-        let value = crate::HashConfig {
-            sketch,
-            theme_id: options.theme_id.unwrap_or(0),
-            dark_theme_id: options.dark_theme_id,
-            pad: graph.d2_config_pad,
-            center: graph.d2_config_center,
-            layout_engine: graph.d2_config_layout_engine.clone(),
-            theme_overrides: crate::HashThemeOverrides::from_map(&options.theme_overrides),
-            dark_theme_overrides: crate::HashThemeOverrides::from_map(
-                &options.dark_theme_overrides,
-            ),
-            data: graph.d2_config_data.clone(),
-        };
+        let value = crate::HashConfig::from_graph(graph, options, sketch, source_render_config);
         Some(
             serde_json::from_slice(&serde_json::to_vec(&value).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?,
@@ -356,7 +349,16 @@ mod crease_metadata_contract {
             },
         };
         let opts = RenderOptions::default();
-        let typed = export(&graph, &result, &labels, &styles, &opts, false).unwrap();
+        let typed = export(
+            &graph,
+            &result,
+            &labels,
+            &styles,
+            &opts,
+            false,
+            Default::default(),
+        )
+        .unwrap();
         let raw =
             crate::target_diagram_json(&graph, &result, &labels, &styles, &opts, false).unwrap();
         let decoded = TargetDiagram::decode_json(&raw).unwrap().unwrap();

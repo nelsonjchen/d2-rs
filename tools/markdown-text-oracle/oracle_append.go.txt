@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MPL-2.0
+package parser
+
+import (
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/text"
+)
+
+func OracleAppendText(parent ast.Node, segment text.Segment, decoder text.Decoder) {
+	mergeOrAppendTextSegment(parent, segment, decoder)
+}

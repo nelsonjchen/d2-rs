@@ -364,7 +364,7 @@ impl<'a> Board<'a> {
                 return parent;
             }
         }
-        let id = crate::format::format_key_path(std::slice::from_ref(name));
+        let id = graph::object_id(name);
         let lower = go_lowercase(&id);
         if let Some(child) = self.objects[parent].children_by_id.get(&lower) {
             return *child;

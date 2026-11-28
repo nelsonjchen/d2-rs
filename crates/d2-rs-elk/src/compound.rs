@@ -13,6 +13,38 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) const ROUTE_OPTION: &str = "elkgo.routeCrossContainerEdges";
 
+pub(crate) fn common_owner(
+    mut left: usize,
+    mut right: usize,
+    parent: impl Fn(usize) -> usize,
+) -> usize {
+    // Ancestors precede their descendants in the imported node arena.
+    while left != right {
+        if left > right {
+            left = parent(left);
+        } else {
+            right = parent(right);
+        }
+    }
+    left
+}
+
+pub(crate) fn projecting_owner(
+    source: usize,
+    target: usize,
+    container: usize,
+    parent: impl Fn(usize) -> usize,
+) -> Option<usize> {
+    if source == target || (source != 0 && target != 0 && parent(source) == parent(target)) {
+        return None;
+    }
+    Some(if container == source || container == target {
+        parent(container)
+    } else {
+        container
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct Placement {
     pub(crate) projected_edges: HashSet<String>,
@@ -101,18 +133,6 @@ impl<'a> Hierarchy<'a> {
             }
             self.add_children(node, &wire.children);
         }
-    }
-
-    fn common_owner(&self, mut source: usize, mut target: usize) -> usize {
-        // Ancestors precede their descendants in the imported node arena.
-        while source != target {
-            if source > target {
-                source = self.nodes[source].parent;
-            } else {
-                target = self.nodes[target].parent;
-            }
-        }
-        source
     }
 
     fn child_in_layout(&self, mut node: usize, owner: usize) -> usize {
@@ -215,13 +235,13 @@ pub(crate) fn layout(
             continue;
         };
         let (source, target) = (source.node, target.node);
-        let container = hierarchy.common_owner(source, target);
+        let parent = |node: usize| hierarchy.nodes[node].parent;
+        let container = common_owner(source, target, parent);
         binary.push((index, container, source, target));
-        if source == target
-            || (source != 0
-                && target != 0
-                && hierarchy.nodes[source].parent == hierarchy.nodes[target].parent)
-            || !hierarchy.nodes[source].enabled
+        let Some(owner) = projecting_owner(source, target, container, parent) else {
+            continue;
+        };
+        if !hierarchy.nodes[source].enabled
             || !hierarchy.nodes[target].enabled
             || edge
                 .layout_options
@@ -230,11 +250,6 @@ pub(crate) fn layout(
         {
             continue;
         }
-        let owner = if container == source || container == target {
-            hierarchy.nodes[container].parent
-        } else {
-            container
-        };
         let provider = if owner == 0 {
             algorithm
         } else {

@@ -140,6 +140,8 @@ impl TargetShape {
             id,
             shape_type,
             classes,
+            motion_label_top_left,
+            motion_label_box,
             pos,
             width,
             height,

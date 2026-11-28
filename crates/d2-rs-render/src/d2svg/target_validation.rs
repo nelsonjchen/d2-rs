@@ -300,6 +300,16 @@ fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
         }
     }
     opacity(path, s.opacity.0)?;
+    if let Some(b) = &s.motion_label_box
+        && (b.width <= 0 || b.height <= 0)
+    {
+        return Err(invalid(
+            path,
+            "motionLabelBox",
+            format!("{b:?}"),
+            "must have positive dimensions",
+        ));
+    }
     stroke_offset(path, s.stroke_width, s.stroke_width_offset.0)?;
     dash(path, s.stroke_dash.0, s.rendered_stroke_width())?;
     if let Some(ratio) = s.content_aspect_ratio {
@@ -409,6 +419,26 @@ fn connection_numbers(c: &TargetConnection, path: &str) -> Result<(), String> {
         ));
     }
     opacity(path, c.opacity.0)?;
+    if !c.motion_tip.is_empty()
+        && (c.is_curve || !matches!(c.motion_tip.as_str(), "source" | "destination"))
+    {
+        return Err(invalid(
+            path,
+            "motionTip",
+            &c.motion_tip,
+            "requires the source or destination of a polyline trace",
+        ));
+    }
+    if c.motion_dash_offset.0 != 0.0
+        && (!c.motion_dash_offset.0.is_finite() || c.stroke_dash.0 <= 0.0 || c.animated)
+    {
+        return Err(invalid(
+            path,
+            "motionDashOffset",
+            number(c.motion_dash_offset.0),
+            "requires a finite offset on a dashed, non-animated stroke",
+        ));
+    }
     stroke_offset(path, c.stroke_width, c.stroke_width_offset.0)?;
     dash(path, c.stroke_dash.0, c.rendered_stroke_width())?;
     for (field, value) in [

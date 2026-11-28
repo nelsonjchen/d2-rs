@@ -8,9 +8,9 @@ use d2_rs_core::quote_go_bytes;
 use d2_rs_text::d2fonts::{CustomFonts, FontStyle, add_font_family};
 use serde::{
     Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
+    de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor},
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 use std::{cell::RefCell, collections::BTreeMap, fmt};
 
 const FONT_FIELDS: [(&str, FontStyle); 4] = [
@@ -95,7 +95,7 @@ pub(super) fn fold_field_name(key: &str) -> String {
 struct Request {
     files: Option<BTreeMap<String, Option<String>>>,
     path: Option<String>,
-    options: Option<Options>,
+    options: Options,
 }
 impl<'de> Deserialize<'de> for Request {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -120,11 +120,7 @@ impl<'de> Deserialize<'de> for Request {
                         }
                         "inputpath" => out.path = map.next_value()?,
                         "options" => {
-                            if let Some(options) = map.next_value::<Option<Options>>()? {
-                                out.options.get_or_insert_default().0.extend(options.0);
-                            } else {
-                                out.options = None;
-                            }
+                            out.options = map.next_value_seed(out.options)?;
                         }
                         _ => {
                             map.next_value::<IgnoredAny>()?;
@@ -142,123 +138,141 @@ impl<'de> Deserialize<'de> for Request {
 struct Options<const COMPILE: bool = true>(Map<String, Value>);
 impl<'de, const COMPILE: bool> Deserialize<'de> for Options<COMPILE> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields<const COMPILE: bool>;
-        impl<'de, const COMPILE: bool> Visitor<'de> for Fields<COMPILE> {
-            type Value = Options<COMPILE>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("CompileOptions object")
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Options<COMPILE>, A::Error> {
-                let mut out = Map::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    let (canonical, value) = match fold_field_name(&key).as_str() {
-                        "layout" if COMPILE => (
-                            "layout",
-                            serde_json::to_value(map.next_value::<Option<String>>()?).unwrap(),
-                        ),
-                        "target" => (
-                            "target",
-                            serde_json::to_value(map.next_value::<Option<String>>()?).unwrap(),
-                        ),
-                        "salt" => (
-                            "salt",
-                            serde_json::to_value(map.next_value::<Option<String>>()?).unwrap(),
-                        ),
-                        "asciimode" => (
-                            "asciiMode",
-                            serde_json::to_value(map.next_value::<Option<String>>()?).unwrap(),
-                        ),
-                        "pad" => (
-                            "pad",
-                            serde_json::to_value(map.next_value::<Option<i64>>()?).unwrap(),
-                        ),
-                        "themeid" => (
-                            "themeID",
-                            serde_json::to_value(map.next_value::<Option<i64>>()?).unwrap(),
-                        ),
-                        "darkthemeid" => (
-                            "darkThemeID",
-                            serde_json::to_value(map.next_value::<Option<i64>>()?).unwrap(),
-                        ),
-                        "animateinterval" => (
-                            "animateInterval",
-                            serde_json::to_value(map.next_value::<Option<i64>>()?).unwrap(),
-                        ),
-                        "scale" => (
-                            "scale",
-                            serde_json::to_value(map.next_value::<Option<f64>>()?).unwrap(),
-                        ),
-                        "sketch" => (
-                            "sketch",
-                            serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
-                        ),
-                        "center" => (
-                            "center",
-                            serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
-                        ),
-                        "animateduration" if COMPILE => (
-                            "animateDuration",
-                            serde_json::to_value(map.next_value::<Option<i64>>()?).unwrap(),
-                        ),
-                        "forceappendix" => (
-                            "forceAppendix",
-                            serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
-                        ),
-                        "noxmltag" => (
-                            "noXMLTag",
-                            serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
-                        ),
-                        "ascii" => (
-                            "ascii",
-                            serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
-                        ),
-                        "themeoverrides" => (
-                            "themeOverrides",
-                            serde_json::to_value(
-                                map.next_value::<Option<Overrides>>()?.map(|v| v.0),
-                            )
-                            .unwrap(),
-                        ),
-                        "darkthemeoverrides" => (
-                            "darkThemeOverrides",
-                            serde_json::to_value(
-                                map.next_value::<Option<Overrides>>()?.map(|v| v.0),
-                            )
-                            .unwrap(),
-                        ),
-                        name @ ("fontregular" | "fontitalic" | "fontbold" | "fontsemibold")
-                            if COMPILE =>
-                        {
-                            let name = match name {
-                                "fontregular" => "fontRegular",
-                                "fontitalic" => "fontItalic",
-                                "fontbold" => "fontBold",
-                                _ => "fontSemibold",
-                            };
-                            let value = decode_bytes(map.next_value()?)
-                                .map_err(serde::de::Error::custom)?;
-                            (
-                                name,
-                                value.map_or(Value::Null, |bytes| {
-                                    Value::String(STANDARD.encode(bytes))
-                                }),
-                            )
-                        }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                            continue;
-                        }
-                    };
-                    out.insert(canonical.to_owned(), value);
-                }
-                Ok(Options(out))
-            }
-        }
-        d.deserialize_map(Fields::<COMPILE>)
+        DeserializeSeed::deserialize(Self::default(), d)
     }
+}
+
+impl<'de, const COMPILE: bool> DeserializeSeed<'de> for Options<COMPILE> {
+    type Value = Self;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self, D::Error> {
+        d.deserialize_option(self)
+    }
+}
+
+impl<'de, const COMPILE: bool> Visitor<'de> for Options<COMPILE> {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("D2 options object")
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self, E> {
+        Ok(Self::default())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self, D::Error> {
+        // Go unmarshals a repeated non-null pointer field into its existing
+        // value. Pass that value to the visitor to preserve wire order.
+        d.deserialize_map(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            let (canonical, value) = match fold_field_name(&key).as_str() {
+                "layout" if COMPILE => (
+                    "layout",
+                    serde_json::to_value(map.next_value::<Option<String>>()?).unwrap(),
+                ),
+                "target" => (
+                    "target",
+                    serde_json::to_value(map.next_value::<Option<String>>()?).unwrap(),
+                ),
+                "salt" => (
+                    "salt",
+                    serde_json::to_value(map.next_value::<Option<String>>()?).unwrap(),
+                ),
+                "asciimode" => (
+                    "asciiMode",
+                    serde_json::to_value(map.next_value::<Option<String>>()?).unwrap(),
+                ),
+                "pad" => ("pad", decode_i64(&mut map)?),
+                "themeid" => ("themeID", decode_i64(&mut map)?),
+                "darkthemeid" => ("darkThemeID", decode_i64(&mut map)?),
+                "animateinterval" => ("animateInterval", decode_i64(&mut map)?),
+                "scale" => (
+                    "scale",
+                    serde_json::to_value(map.next_value::<Option<f64>>()?).unwrap(),
+                ),
+                "sketch" => (
+                    "sketch",
+                    serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
+                ),
+                "center" => (
+                    "center",
+                    serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
+                ),
+                "animateduration" if COMPILE => ("animateDuration", decode_i64(&mut map)?),
+                "forceappendix" => (
+                    "forceAppendix",
+                    serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
+                ),
+                "noxmltag" => (
+                    "noXMLTag",
+                    serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
+                ),
+                "ascii" => (
+                    "ascii",
+                    serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
+                ),
+                name @ ("themeoverrides" | "darkthemeoverrides") => {
+                    let canonical = if name == "themeoverrides" {
+                        "themeOverrides"
+                    } else {
+                        "darkThemeOverrides"
+                    };
+                    let entry = self.0.entry(canonical).or_insert(Value::Null);
+                    if let Some(Overrides(fields)) = map.next_value()? {
+                        if !entry.is_object() {
+                            *entry = Value::Object(Map::new());
+                        }
+                        let overrides = entry.as_object_mut().unwrap();
+                        for (key, value) in fields {
+                            if value.is_null() {
+                                overrides.remove(&key);
+                            } else {
+                                overrides.insert(key, value);
+                            }
+                        }
+                    } else {
+                        *entry = Value::Null;
+                    }
+                    continue;
+                }
+                name @ ("fontregular" | "fontitalic" | "fontbold" | "fontsemibold") if COMPILE => {
+                    let name = match name {
+                        "fontregular" => "fontRegular",
+                        "fontitalic" => "fontItalic",
+                        "fontbold" => "fontBold",
+                        _ => "fontSemibold",
+                    };
+                    let value =
+                        decode_bytes(map.next_value()?).map_err(serde::de::Error::custom)?;
+                    (
+                        name,
+                        value.map_or(Value::Null, |bytes| Value::String(STANDARD.encode(bytes))),
+                    )
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+            };
+            self.0.insert(canonical.to_owned(), value);
+        }
+        Ok(self)
+    }
+}
+
+fn decode_i64<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Value, A::Error> {
+    // Go parses the JSON token as a signed decimal integer, accepting -0
+    // while rejecting decimal points and exponents.
+    let raw = map.next_value::<Option<&RawValue>>()?;
+    let number = raw
+        .map(|value| value.get().parse::<i64>())
+        .transpose()
+        .map_err(serde::de::Error::custom)?;
+    Ok(number.map_or(Value::Null, Value::from))
 }
 
 struct Overrides(Map<String, Value>);
@@ -302,7 +316,6 @@ impl<'de> Deserialize<'de> for Overrides {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
-                out.retain(|_, value| !value.is_null());
                 Ok(Overrides(out))
             }
         }
@@ -374,7 +387,7 @@ pub(super) fn prepare(json: &str) -> Result<String, String> {
 
 pub(super) fn prepare_compile(json: &str, svg: bool) -> Result<String, String> {
     let request = decode_request(json)?;
-    let mut options = request.options.unwrap_or_default().0;
+    let mut options = request.options.0;
     options.retain(|_, value| !value.is_null());
     validate_interval(options.get("animateInterval"))?;
     if options
@@ -553,9 +566,80 @@ pub(super) fn render_options(json: &str) -> Result<Map<String, Value>, String> {
     let json = if json.trim().is_empty() { "{}" } else { json };
     let json = d2_rs_lib::prepare_go_json_input(json.as_bytes())
         .map_err(|_| "invalid JSON input".to_owned())?;
-    let decoded: Option<Options<false>> =
-        serde_json::from_slice(&json).map_err(|_| "invalid JSON input".to_owned())?;
-    let mut options = decoded.unwrap_or_default().0;
+    let mut options = serde_json::from_slice::<Options<false>>(&json)
+        .map_err(|_| "invalid JSON input".to_owned())?
+        .0;
     options.retain(|_, value| !value.is_null());
     Ok(options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compile_request_merges_repeated_options_in_wire_order() {
+        let request = r##"{
+            "themeOverrides": {},
+            "options": {
+                "pad": -0,
+                "themeOverrides": {"n1": "#112233"},
+                "darkThemeOverrides": {"n1": "#112233", "b1": "#445566"}
+            },
+            "OPTIONS": {
+                "THEMEOVERRIDES": {"b1": "#445566"},
+                "darkThemeOverrides": {"n1": null}
+            }
+        }"##;
+        assert_eq!(
+            decode_request(request).unwrap().options.0,
+            json!({
+                "pad": 0,
+                "themeOverrides": {"n1": "#112233", "b1": "#445566"},
+                "darkThemeOverrides": {"b1": "#445566"}
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        );
+
+        let request = r#"{
+            "options": {"pad": 12, "themeOverrides": {"n1": "red"}},
+            "OPTIONS": null,
+            "Options": {"themeOverrides": {"b1": "blue"}},
+            "options": {"themeOverrides": null, "THEMEOVERRIDES": {}}
+        }"#;
+        assert_eq!(
+            decode_request(request).unwrap().options.0,
+            Map::from_iter([("themeOverrides".into(), json!({}))])
+        );
+    }
+
+    #[test]
+    fn render_options_merge_theme_fields_and_validate_each_value() {
+        assert_eq!(
+            render_options(
+                r#"{
+                "pad": -0,
+                "themeOverrides": {"n1": "red", "b1": "blue"},
+                "THEMEOVERRIDES": {"n1": null},
+                "ThemeOverrides": {}
+            }"#
+            )
+            .unwrap(),
+            Map::from_iter([
+                ("pad".into(), json!(0)),
+                ("themeOverrides".into(), json!({"b1": "blue"}))
+            ])
+        );
+        for malformed in [
+            r#"{"pad":-0.0}"#,
+            r#"{"pad":-0e0}"#,
+            r#"{"pad":9223372036854775808}"#,
+            r#"{"themeOverrides":{"n1":10},"THEMEOVERRIDES":{"n1":"red"}}"#,
+        ] {
+            assert_eq!(render_options(malformed).unwrap_err(), "invalid JSON input");
+        }
+    }
 }

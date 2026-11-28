@@ -21,10 +21,15 @@ function runtimeMethod(runtime, camel, snake = camel) {
   return method.bind(runtime);
 }
 
+// The typed-array brand also identifies views created in another JS realm.
+const typedArrayKind = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag,
+).get;
+
 function base64Bytes(value) {
   if (value === undefined || value === null) return undefined;
   if (typeof value === "string") return value;
-  const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+  const bytes = typedArrayKind.call(value) === "Uint8Array" ? value : new Uint8Array(value);
   let binary = "";
   const chunkSize = 0x8000;
   for (let offset = 0; offset < bytes.length; offset += chunkSize) {
@@ -40,8 +45,9 @@ function compileRequest(input, options) {
     ? { fs: { index: input }, options: { ...options } }
     : { ...input, options: { ...options, ...input?.options } };
   for (const key of fontFields) {
-    if (request.options[key] instanceof Uint8Array) {
-      request.options[key] = base64Bytes(request.options[key]);
+    const value = request.options[key];
+    if (typedArrayKind.call(value) === "Uint8Array") {
+      request.options[key] = base64Bytes(value);
     }
   }
   return request;

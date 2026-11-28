@@ -977,6 +977,35 @@ container: {
 }
 
 #[test]
+fn lowering_retains_quoted_reserved_endpoint_spelling() {
+    // Upstream d2compiler.TestQuotedReservedObjectID retains both the ID
+    // and its default label for a quoted uppercase reserved name.
+    let parsed = parse("quoted.d2", br#"Worker -> "WIDTH""#, None);
+    assert!(parsed.error.is_none(), "{:?}", parsed.error);
+    let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+    let graph = compiler::lower_graph(&compiler, root).unwrap();
+    assert_eq!(graph.nodes().count(), 2);
+    let (_, edge) = graph.edges().next().unwrap();
+    assert_eq!(graph.nodes[edge.source.0 as usize].external_id, "Worker");
+    assert_eq!(graph.nodes[edge.target.0 as usize].external_id, "WIDTH");
+    assert_eq!(graph.node_labels[&edge.target], "WIDTH");
+}
+
+#[test]
+fn mixed_case_vars_holder_supplies_local_bindings() {
+    // d2ir.compileSubstitutionsWalk recognizes an unquoted vars holder by keyword.
+    let parsed = parse("vars.d2", b"VaRs: {caption: Greeting}\na: ${caption}", None);
+    assert!(parsed.error.is_none(), "{:?}", parsed.error);
+    let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+    let graph = compiler::lower_graph(&compiler, root).unwrap();
+    let [(id, node)] = graph.nodes().collect::<Vec<_>>()[..] else {
+        panic!("expected one graph object");
+    };
+    assert_eq!(node.external_id, "a");
+    assert_eq!(graph.node_labels[&id], "Greeting");
+}
+
+#[test]
 fn lowering_prefers_nearest_scope_for_relative_edge_endpoints() {
     let parsed = parse(
         "scoped-edge.d2",

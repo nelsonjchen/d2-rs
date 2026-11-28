@@ -492,8 +492,7 @@ impl Rasterizer {
     }
 
     /// DrawRGBA paints the current paths over dst with a uniform
-    /// non-premultiplied color. Go's sparse/opaque fast paths produce the same
-    /// bytes as this general source-over loop.
+    /// non-premultiplied color.
     pub fn draw_rgba(
         &mut self,
         budget: &mut WorkBudget,
@@ -507,41 +506,40 @@ impl Rasterizer {
             return Ok(());
         }
         let (sr, sg, sb, sa) = nrgba_rgba(paint);
+        let source = [sr, sg, sb, sa];
+        let color = [paint.r, paint.g, paint.b, paint.a];
+        let sparse = self.edges.len() <= self.height.max(8) as usize;
         let min_x0 = dst.rect.min.x;
         let min_y0 = dst.rect.min.y;
         self.rasterize(budget, |partial, difference, y, min_x, max_x| {
-            let mut row = dst.pix_offset(min_x0 + min_x, min_y0 + y);
+            let row = dst.pix_offset(min_x0 + min_x, min_y0 + y);
+            let range = min_x as usize..max_x as usize;
+            let partial = &partial[range.clone()];
+            let difference = &difference[range];
+            let pixels = dst.pix[row..row + 4 * partial.len()].as_chunks_mut::<4>().0;
             let mut winding: f32 = 0.0;
-            for x in min_x as usize..max_x as usize {
-                winding += difference[x];
-                let pixel_coverage = quantize_coverage(partial[x] + winding);
-                if pixel_coverage != 0 {
-                    let mut mask_alpha = pixel_coverage as u32;
-                    mask_alpha |= mask_alpha << 8;
-                    let inverse = (0xffffu32 - sa * mask_alpha / 0xffff).wrapping_mul(0x101);
-                    let pixel = &mut dst.pix[row..row + 4];
-                    pixel[0] = (((pixel[0] as u32)
-                        .wrapping_mul(inverse)
-                        .wrapping_add(sr * mask_alpha)
-                        / 0xffff)
-                        >> 8) as u8;
-                    pixel[1] = (((pixel[1] as u32)
-                        .wrapping_mul(inverse)
-                        .wrapping_add(sg * mask_alpha)
-                        / 0xffff)
-                        >> 8) as u8;
-                    pixel[2] = (((pixel[2] as u32)
-                        .wrapping_mul(inverse)
-                        .wrapping_add(sb * mask_alpha)
-                        / 0xffff)
-                        >> 8) as u8;
-                    pixel[3] = (((pixel[3] as u32)
-                        .wrapping_mul(inverse)
-                        .wrapping_add(sa * mask_alpha)
-                        / 0xffff)
-                        >> 8) as u8;
+            if sparse {
+                // Go DrawRGBA handles the event pixel first, then reuses
+                // its winding across the interior with no area or edge events.
+                let mut x = 0;
+                while x < pixels.len() {
+                    winding += difference[x];
+                    let coverage = quantize_coverage(partial[x] + winding);
+                    paint_coverage_span(&mut pixels[x..x + 1], coverage, color, source);
+                    x += 1;
+                    let end = x + zero_coverage_prefix(&partial[x..], &difference[x..]);
+                    if end > x {
+                        let coverage = quantize_coverage(winding);
+                        paint_coverage_span(&mut pixels[x..end], coverage, color, source);
+                        x = end;
+                    }
                 }
-                row += 4;
+            } else {
+                for ((pixel, &area), &event) in pixels.iter_mut().zip(partial).zip(difference) {
+                    winding += event;
+                    let coverage = quantize_coverage(area + winding);
+                    paint_coverage_span(std::slice::from_mut(pixel), coverage, color, source);
+                }
             }
             Ok(())
         })
@@ -995,6 +993,55 @@ pub fn nrgba_rgba(c: Nrgba) -> (u32, u32, u32, u32) {
         x * a / 0xff
     };
     (channel(c.r), channel(c.g), channel(c.b), a | a << 8)
+}
+
+// Go rasterizer.go:1323–1350. Ignore the sign bit for both zero encodings.
+fn zero_coverage_prefix(partial: &[f32], difference: &[f32]) -> usize {
+    let mut prefix = 0;
+    for (areas, events) in partial
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(difference.as_chunks::<4>().0)
+    {
+        let bits = areas
+            .iter()
+            .chain(events)
+            .fold(0, |bits, value| bits | value.to_bits());
+        if bits << 1 != 0 {
+            break;
+        }
+        prefix += 4;
+    }
+    prefix
+        + partial[prefix..]
+            .iter()
+            .zip(&difference[prefix..])
+            .take_while(|(area, event)| (area.to_bits() | event.to_bits()) << 1 == 0)
+            .count()
+}
+
+#[inline]
+fn paint_coverage_span(pixels: &mut [[u8; 4]], coverage: u8, color: [u8; 4], source: [u32; 4]) {
+    if coverage == 0 {
+        return;
+    }
+    if coverage == 255 && color[3] == 255 {
+        pixels.fill(color);
+        return;
+    }
+    let mask_alpha = u32::from(coverage) * 0x101;
+    let inverse = (0xffff - source[3] * mask_alpha / 0xffff) * 0x101;
+    let source = source.map(|channel| channel * mask_alpha);
+    for pixel in pixels {
+        for (channel, source) in pixel.iter_mut().zip(source) {
+            *channel = ((u32::from(*channel)
+                .wrapping_mul(inverse)
+                .wrapping_add(source)
+                / 0xffff)
+                >> 8) as u8;
+        }
+    }
 }
 
 fn midpoint(a: P, b: P) -> P {

@@ -22,3 +22,5 @@ pub mod woff;
 pub mod xml;
 
 pub mod markdown_measure;
+#[doc(hidden)]
+pub mod markdown_strike;

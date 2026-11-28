@@ -6,6 +6,11 @@ use serde_json::Value;
 
 const FW: f64 = 9.75;
 const FH: f64 = 18.0;
+
+fn cell_limit_error(max_cells: usize) -> String {
+    format!("text canvas exceeds limit of {max_cells} cells")
+}
+
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
@@ -56,7 +61,12 @@ struct Canvas {
     labels_above: std::collections::BTreeMap<i64, Vec<(i64, String)>>,
 }
 impl Canvas {
-    fn new(width: i64, height: i64, chars: Chars) -> Result<Self, String> {
+    fn new(width: i64, height: i64, chars: Chars, max_cells: usize) -> Result<Self, String> {
+        if max_cells > 0
+            && (width <= 0 || height <= 0 || width as u64 > max_cells as u64 / height as u64)
+        {
+            return Err(cell_limit_error(max_cells));
+        }
         let width = usize::try_from(width).map_err(|_| "negative ASCII canvas width")?;
         let height = usize::try_from(height).map_err(|_| "negative ASCII canvas height")?;
         let cells = width
@@ -143,11 +153,26 @@ impl Canvas {
         }
         (rows, label_rows)
     }
-    fn finish(&self) -> String {
+    fn finish(&self, max_cells: usize) -> Result<String, String> {
+        let width = self.rows.first().map_or(0, Vec::len);
+        if max_cells > 0 && width > 0 {
+            // Charge every caption line before expanding the grid, even if it is later trimmed.
+            let height = self.rows.len();
+            let mut remaining_rows = (max_cells / width)
+                .checked_sub(height)
+                .ok_or_else(|| cell_limit_error(max_cells))?;
+            for (_, labels) in self.labels_above.range(0..height as i64) {
+                for (_, label) in labels {
+                    remaining_rows = remaining_rows
+                        .checked_sub(label.split('\n').count())
+                        .ok_or_else(|| cell_limit_error(max_cells))?;
+                }
+            }
+        }
         let expanded = (!self.labels_above.is_empty()).then(|| self.rows_with_labels());
         let rows = expanded.as_ref().map_or(&self.rows, |(rows, _)| rows);
         if rows.is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
         let nonempty = |row: &Vec<char>| row.iter().any(|c| !c.is_whitespace());
         let start = rows.iter().position(nonempty).unwrap_or(0);
@@ -198,7 +223,7 @@ impl Canvas {
             output.push_str(&line);
             output.push('\n');
         }
-        output
+        Ok(output)
     }
 }
 
@@ -1249,6 +1274,17 @@ fn draw_shape(
 pub fn render(diagram: &TargetDiagram, mode: &str, scale: Option<f64>) -> Result<String, String> {
     render_with_nested_bounds(diagram, mode, scale, None)
 }
+
+/// Render a text preview with a cell budget for the canvas and its inserted label rows.
+/// A zero budget uses the same limits as [`render`].
+pub fn render_with_cell_limit(
+    diagram: &TargetDiagram,
+    mode: &str,
+    max_cells: usize,
+) -> Result<String, String> {
+    render_target(diagram, mode, None, max_cells)
+}
+
 /// [`render`] with the bounding box of descendant boards that the target
 /// diagram does not carry; it joins Diagram.NestedBoundingBox.
 pub fn render_with_nested_bounds(
@@ -1256,6 +1292,15 @@ pub fn render_with_nested_bounds(
     mode: &str,
     _scale: Option<f64>,
     descendant_bounds: Option<[f64; 4]>,
+) -> Result<String, String> {
+    render_target(diagram, mode, descendant_bounds, 0)
+}
+
+fn render_target(
+    diagram: &TargetDiagram,
+    mode: &str,
+    descendant_bounds: Option<[f64; 4]>,
+    max_cells: usize,
 ) -> Result<String, String> {
     let data = serde_json::to_value(diagram).map_err(|e| e.to_string())?;
     let shapes = values(&data["shapes"]);
@@ -1320,11 +1365,12 @@ pub fn render_with_nested_bounds(
         .unwrap_or(0) as i64
         + 2;
     let mut canvas = Canvas::new(
-        round((bounds[2] - bounds[0]).ceil() / FW) + padding + 1,
-        round((bounds[3] - bounds[1]).ceil() / FH) + padding + 1,
+        round((bounds[2] - bounds[0]).ceil() / FW).saturating_add(padding + 1),
+        round((bounds[3] - bounds[1]).ceil() / FH).saturating_add(padding + 1),
         Chars {
             standard: mode == "standard",
         },
+        max_cells,
     )?;
     for shape in shapes {
         let (px, py, w, h) = (
@@ -1386,7 +1432,7 @@ pub fn render_with_nested_bounds(
             }
         }
     }
-    Ok(canvas.finish())
+    canvas.finish(max_cells)
 }
 
 #[cfg(test)]
@@ -1394,7 +1440,26 @@ mod source_contract {
     use super::*;
 
     fn canvas(standard: bool) -> Canvas {
-        Canvas::new(50, 20, Chars { standard }).unwrap()
+        Canvas::new(50, 20, Chars { standard }, 0).unwrap()
+    }
+
+    #[test]
+    fn cell_budget_includes_inserted_connection_label_rows() {
+        let chars = Chars { standard: false };
+        assert_eq!(
+            Canvas::new(4, 2, chars, 7).err().unwrap(),
+            "text canvas exceeds limit of 7 cells"
+        );
+        let mut canvas = Canvas::new(4, 2, chars, 8).unwrap();
+        canvas.label_above(0, 0, "a\n\nb");
+        canvas.label_above(0, 1, "c\n");
+        canvas.label_above(0, -1, "outside");
+        canvas.label_above(0, 2, "outside");
+        assert_eq!(
+            canvas.finish(27).unwrap_err(),
+            "text canvas exceeds limit of 27 cells"
+        );
+        assert_eq!(canvas.finish(28).unwrap(), canvas.finish(0).unwrap());
     }
 
     fn connection(start: (i64, i64), end: (i64, i64), label: &str) -> Value {
@@ -1452,7 +1517,7 @@ mod source_contract {
                     let mut canvas = canvas(standard);
                     let conn = connection(start, end, label);
                     draw_route(&mut canvas, &conn, &[], &[], 0.0, 0.0).unwrap();
-                    let output = canvas.finish();
+                    let output = canvas.finish(0).unwrap();
                     for line in label.split('\n') {
                         assert!(output.contains(line), "{output:?} missing {line:?}");
                     }
@@ -1505,10 +1570,10 @@ mod source_contract {
                         assert_eq!(rows[y][9], canvas.chars.glyph('│'));
                         assert_eq!(rows[y][19], canvas.chars.glyph('│'));
                     }
-                    let output = canvas.finish();
+                    let output = canvas.finish(0).unwrap();
                     assert!(output.contains("initializing..."));
                     assert!(output.contains("awaiting reply"));
-                    assert_eq!(output, canvas.finish());
+                    assert_eq!(output, canvas.finish(0).unwrap());
                 }
             }
         }
@@ -1568,7 +1633,7 @@ mod source_contract {
             let glyph = canvas.chars.glyph('│');
             canvas.label_above(3, 3, &format!("{glyph}\n{glyph}"));
             assert_eq!(
-                canvas.finish(),
+                canvas.finish(0).unwrap(),
                 format!("{glyph}\n{glyph}\n{glyph}\n{glyph}\n")
             );
         }

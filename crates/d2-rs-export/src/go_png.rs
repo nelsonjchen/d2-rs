@@ -376,12 +376,51 @@ pub(crate) fn encode(
     }
     // image.NRGBA.Opaque selects truecolor even for an RGBA input buffer.
     // Opaque rows are converted to RGB one at a time as they are filtered.
-    let opaque = channels == 4
-        && pixels
-            .chunks(1 << 14)
-            .all(|block| block.chunks_exact(4).fold(255, |alpha, p| alpha & p[3]) == 255);
+    let opaque = channels == 4 && rgba_opaque(pixels);
     let mut stream = RowStream::new(width, height, if opaque { 3 } else { channels });
     stream.push_rows(pixels, channels);
+    Ok(stream.finish())
+}
+
+#[inline]
+fn rgba_opaque(pixels: &[u8]) -> bool {
+    pixels
+        .chunks(1 << 14)
+        .all(|block| block.chunks_exact(4).fold(255, |alpha, p| alpha & p[3]) == 255)
+}
+
+pub(crate) fn encode_frame(frame: &d2_rs_raster::NrgbaImage) -> Result<Vec<u8>, String> {
+    let (Ok(width), Ok(height)) = (
+        u32::try_from(frame.rect.dx()),
+        u32::try_from(frame.rect.dy()),
+    ) else {
+        return Err("invalid PNG image dimensions or pixel buffer".into());
+    };
+    if frame.rect.empty() {
+        return Err("invalid PNG image dimensions or pixel buffer".into());
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or("PNG image too large")?;
+    let length = (height as usize - 1)
+        .checked_mul(frame.stride)
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or("PNG image too large")?;
+    let pixels = frame
+        .pix
+        .get(..length)
+        .filter(|_| frame.stride >= row_bytes)
+        .ok_or("invalid NRGBA storage")?;
+
+    if frame.stride == row_bytes {
+        return encode(width, height, pixels, 4);
+    }
+    let rows = pixels.chunks(frame.stride).map(|row| &row[..row_bytes]);
+    let channels = if rows.clone().all(rgba_opaque) { 3 } else { 4 };
+    let mut stream = RowStream::new(width, height, channels);
+    for row in rows {
+        stream.push_rows(row, 4);
+    }
     Ok(stream.finish())
 }
 
@@ -618,6 +657,20 @@ mod tests {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
     }
 
+    #[test]
+    fn rendered_frame_encoder_uses_only_the_visible_rows() {
+        for alpha in [255, 128] {
+            let frame = d2_rs_raster::NrgbaImage {
+                pix: vec![1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, alpha],
+                stride: 8,
+                rect: d2_rs_raster::Rect::new(-2, 3, -1, 5),
+            };
+            let packed = [1, 2, 3, 255, 4, 5, 6, alpha];
+            let expected = super::encode(1, 2, &packed, 4).unwrap();
+            assert_eq!(crate::encode_png_frame(&frame).unwrap(), expected);
+        }
+    }
+
     #[cfg(feature = "oracle-fixtures")]
     #[test]
     fn standalone_png_exif_matches_complete_go_files() {
@@ -651,13 +704,14 @@ mod tests {
                     .decode(case[key].as_str().unwrap())
                     .unwrap()
             };
-            let actual = encode(
-                case["width"].as_u64().unwrap() as u32,
-                case["height"].as_u64().unwrap() as u32,
-                &decode("rgba"),
-                4,
-            )
-            .unwrap();
+            let width = case["width"].as_i64().unwrap();
+            let height = case["height"].as_i64().unwrap();
+            let frame = d2_rs_raster::NrgbaImage {
+                pix: decode("rgba"),
+                stride: width as usize * 4,
+                rect: d2_rs_raster::Rect::new(0, 0, width, height),
+            };
+            let actual = crate::encode_png_frame(&frame).unwrap();
             let expected = decode("png");
             assert!(
                 actual == expected,

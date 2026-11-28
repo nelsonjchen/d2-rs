@@ -143,6 +143,16 @@ vec![
     },
     Flag {
         kind: "Int64".into(),
+        env: "D2_ANIMATE_DURATION".into(),
+        name: "animate-duration".into(),
+        short: "".into(),
+        default: "0".into(),
+        usage: "milliseconds to animate step changes to numeric properties, solid colors, compatible gradients, variables, grid layouts, and supported TALA structural edits (0 disables interpolation). Also configurable through vars.d2-config.animate-duration.".into(),
+        hidden: false,
+        default_env: "".into(),
+    },
+    Flag {
+        kind: "Int64".into(),
         env: "D2_TIMEOUT".into(),
         name: "timeout".into(),
         short: "".into(),

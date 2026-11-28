@@ -1247,7 +1247,7 @@ impl ArrowheadValidation<'_> {
             self.markdown_label(field, false);
         }
         if name.as_deref().is_some_and(|name| {
-            name != "vars"
+            !lower_equals_keyword(name, "vars")
                 && SIMPLE_RESERVED_KEYWORDS
                     .iter()
                     .any(|key| lower_equals_keyword(name, key))

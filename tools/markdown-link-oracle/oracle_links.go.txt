@@ -1,0 +1,591 @@
+// SPDX-License-Identifier: MPL-2.0
+package parser
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/text"
+	"github.com/yuin/goldmark/v2/util"
+)
+
+func OracleValue(v text.Value, source []byte) any {
+	if v.IsOwned() && v.IsEmpty() {
+		return nil
+	}
+	return map[string]any{
+		"indices":     v.Indices(),
+		"raw_hex":     fmt.Sprintf("%x", v.Bytes(source)),
+		"decoded_hex": fmt.Sprintf("%x", v.Value(source)),
+		"owned":       v.IsOwned(),
+	}
+}
+
+func OracleLinkValue(r text.Reader, title bool) (text.Value, bool) {
+	if title {
+		return parseLinkTitle(r)
+	}
+	return parseLinkDestination(r)
+}
+
+func OracleReference(r text.Reader) (*ast.LinkReferenceDefinition, int, int) {
+	n, start, end := parseLinkReferenceDefinition(r, NewContext())
+	if n == nil {
+		return nil, start, end
+	}
+	return n.(*ast.LinkReferenceDefinition), start, end
+}
+
+func oracleLines(lines []text.Segment) []text.Segment {
+	return append([]text.Segment{}, lines...)
+}
+
+func OracleCodeBlock(source []byte, segments []text.Segment, fenced bool) any {
+	r := text.NewReader(source, text.NewDecoder())
+	pc := NewContext()
+	r.SetPosition(0, segments[0])
+	b := NewCodeBlockParser()
+	if fenced {
+		b = NewFencedCodeBlockParser()
+		value, _ := r.PeekLine()
+		_, offset := util.IndentWidth(value, r.LineOffset())
+		if offset >= len(value) {
+			offset = -1
+		}
+		pc.SetBlockOffset(offset)
+	}
+	n, state := b.Open(ast.NewDocument(), r, pc)
+	snap := func() any {
+		line, pos := r.Position()
+		step := map[string]any{"state": int(state), "line": line, "position": pos, "lines": nil, "nodepos": nil}
+		if fenced {
+			step["info"] = nil
+			step["context"] = pc.Get(fencedCodeBlockInfoKey) != nil
+		}
+		if n != nil {
+			block := n.(*ast.CodeBlock)
+			step["lines"] = oracleLines(block.Value.Segments())
+			step["bytes"] = fmt.Sprintf("%x", block.Value.Bytes(source))
+			step["nodepos"] = block.Pos()
+			step["kind"] = block.CodeBlockKind.String()
+			if fenced {
+				step["info"] = OracleValue(block.Info, source)
+			}
+		}
+		return step
+	}
+	steps := []any{snap()}
+	if n != nil {
+		for i, segment := range segments[1:] {
+			// Follow the block parser's line transition before applying the
+			// requested segment padding and bounds.
+			r.AdvanceLine()
+			r.SetPosition(i+1, segment)
+			state = b.Continue(n, r, pc)
+			steps = append(steps, snap())
+			if state == Close {
+				break
+			}
+		}
+		b.Close(n, r, pc)
+		steps = append(steps, snap())
+	}
+	return map[string]any{"steps": steps, "source": fmt.Sprintf("%x", source)}
+}
+
+func OracleSetextLifecycle(source []byte, segments []text.Segment, mode string) any {
+	root := ast.NewDocument()
+	p := ast.NewParagraph()
+	p.AppendSource(segments[0])
+	p.SetBlankPreviousLines(true)
+	root.AppendChild(p)
+	pc := NewContext()
+	pc.SetOpenedBlocks([]Block{{Node: p}})
+	r := text.NewReader(source, text.NewDecoder())
+	r.SetPosition(1, segments[1])
+	b := NewSetextHeadingParser()
+	n, state := b.Open(root, r, pc)
+	if n != nil {
+		root.AppendChild(n)
+		if mode != "setextlife" {
+			p.SetSource(nil)
+		}
+		if mode == "setextnext" || mode == "setextnextempty" {
+			next := ast.NewParagraph()
+			if mode == "setextnext" {
+				next.AppendSource(segments[0])
+			}
+			root.AppendChild(next)
+		}
+		b.Close(n, r, pc)
+	}
+	nodes := []any{}
+	for v := root.FirstChild(); v != nil; v = v.NextSibling() {
+		block := v.(ast.BlockNode)
+		nodes = append(nodes, map[string]any{
+			"kind": v.Kind().String(), "lines": oracleLines(block.Source()),
+			"pos": v.Pos(), "blank": block.HasBlankPreviousLines(),
+		})
+	}
+	return map[string]any{"nodes": nodes, "state": int(state), "temporary": pc.Get(temporaryParagraphKey) != nil, "paragraph_attached": p.Parent() != nil}
+}
+
+func OracleATX(source []byte, segment text.Segment) any {
+	r := text.NewReader(source, text.NewDecoder())
+	r.SetPosition(0, segment)
+	pc := NewContext()
+	line, _ := r.PeekLine()
+	_, offset := util.IndentWidth(line, r.LineOffset())
+	pc.SetBlockOffset(offset)
+	n, state := NewATXHeadingParser().Open(ast.NewDocument(), r, pc)
+	var lines, level any
+	if h, ok := n.(*ast.Heading); ok {
+		lines = oracleLines(h.Source())
+		level = h.Level
+	}
+	sl, sp := r.Position()
+	return map[string]any{"lines": lines, "level": level, "state": int(state), "line": sl, "position": sp}
+}
+
+func OracleListItem(source []byte) any {
+	match, kind := parseListItem(source)
+	return map[string]any{"match": match, "kind": int(kind), "offset": calcListOffset(source, match)}
+}
+
+func OracleSetext(source []byte) any {
+	mark, ok := matchesSetextHeadingBar(source)
+	if !ok {
+		return nil
+	}
+	return int(mark)
+}
+
+func OracleSimpleBlock(source []byte, segment text.Segment, kind string) any {
+	r := text.NewReader(source, text.NewDecoder())
+	r.SetPosition(0, segment)
+	b := NewThematicBreakParser()
+	if kind == "blockquote" {
+		b = NewBlockquoteParser()
+	}
+	n, state := b.Open(ast.NewDocument(), r, NewContext())
+	var node any
+	if n != nil {
+		node = n.Kind().String()
+	}
+	line, pos := r.Position()
+	value, _ := r.PeekLine()
+	var peek any
+	if value != nil {
+		peek = fmt.Sprintf("%x", value)
+	}
+	return map[string]any{"node": node, "state": int(state), "line": line, "position": pos, "peek": peek, "offset": r.LineOffset()}
+}
+
+func OracleHTMLBlock(source []byte, segments []text.Segment) any {
+	r := text.NewReader(source, text.NewDecoder())
+	pc := NewContext()
+	b := NewHTMLBlockParser()
+	root := ast.NewDocument()
+	steps := []any{}
+	if len(segments) == 0 {
+		return map[string]any{"steps": steps, "source": fmt.Sprintf("%x", source)}
+	}
+	r.SetPosition(0, segments[0])
+	node, state := b.Open(root, r, pc)
+	snap := func(state State) any {
+		line, pos := r.Position()
+		step := map[string]any{"type": nil, "lines": nil, "state": int(state), "line": line, "position": pos}
+		if node != nil {
+			h := node.(*ast.HTMLBlock)
+			step["type"] = int(h.HTMLBlockKind)
+			step["lines"] = oracleLines(h.Value.Segments())
+			step["bytes"] = fmt.Sprintf("%x", h.Value.Bytes(source))
+		}
+		return step
+	}
+	steps = append(steps, snap(state))
+	if node != nil {
+		root.AppendChild(node)
+		for i, segment := range segments[1:] {
+			r.AdvanceLine()
+			r.SetPosition(i+1, segment)
+			state = b.Continue(node, r, pc)
+			steps = append(steps, snap(state))
+			if state == Close {
+				break
+			}
+		}
+		b.Close(node, r, pc)
+	}
+	return map[string]any{"steps": steps, "source": fmt.Sprintf("%x", source)}
+}
+
+func OracleLabelStates(segments []text.Segment, order []byte) any {
+	pc := NewContext()
+	source := make([]byte, segments[len(segments)-1].Stop)
+	for i, seg := range segments {
+		if i%2 != 0 {
+			copy(source[seg.Start:seg.Stop], "![")
+		} else {
+			copy(source[seg.Start:seg.Stop], "[")
+		}
+	}
+	r := text.NewReader(source, text.NewDecoder())
+	root := ast.NewParagraph()
+	nodes := map[*linkLabelState]int{}
+	snap := func() any {
+		states := openLinkLabelStates(pc)
+		stack := make([]int, len(states))
+		for i, state := range states {
+			stack[i] = nodes[state]
+		}
+		return map[string]any{"stack": stack, "span": linkLabelSpan(states), "in_label": pc.IsInLinkLabel()}
+	}
+	rounds := []any{snap()}
+	for _, id := range order {
+		r.SetPosition(0, segments[id])
+		node := defaultLinkParser.Parse(root, r, pc).(*linkLabelState)
+		root.AppendChild(node)
+		nodes[node] = int(id)
+		rounds = append(rounds, snap())
+	}
+	for range order {
+		id := nodes[popLastLinkLabelState(pc)]
+		rounds = append(rounds, map[string]any{"popped": id, "state": snap()})
+	}
+	return rounds
+}
+
+func OracleLinkBottoms(ops []byte) any {
+	pc := NewContext()
+	root := ast.NewParagraph()
+	r := text.NewReader([]byte("["), text.NewDecoder())
+	d1, d2 := &Delimiter{}, &Delimiter{}
+	rounds := []any{}
+	pop := func() {
+		n := popLastLinkLabelState(pc)
+		var value any = "absent"
+		if n != nil {
+			switch n.bottom {
+			case nil:
+				value = "nil"
+			case d1:
+				value = 0
+			case d2:
+				value = 1
+			default:
+				panic("unknown delimiter")
+			}
+		}
+		rounds = append(rounds, value)
+	}
+	for _, op := range ops {
+		switch op {
+		case 0, 1, 2:
+			pc.(*parseContext).lastDelimiter = []*Delimiter{nil, d1, d2}[op]
+			r.SetPosition(0, text.NewSegment(0, 1))
+			root.AppendChild(defaultLinkParser.Parse(root, r, pc))
+		case 3:
+			pop()
+		case 4:
+			defaultLinkParser.CloseBlock(root, r, pc)
+		default:
+			panic("unknown operation")
+		}
+	}
+	for range len(ops) + 1 {
+		pop()
+	}
+	return rounds
+}
+
+func oracleAddLinkDefinitions(pc Context) {
+	for _, label := range []string{"x", "a", "strasse"} {
+		pc.AddLinkDefinition(NewLinkDefinition([]byte(label), []byte("destination"), []byte("title")))
+	}
+}
+
+func oracleTextFlags(t *ast.Text, data map[string]any) {
+	data["soft"] = t.SoftLineBreak()
+	data["hard"] = t.HardLineBreak()
+}
+
+func OracleTree(n ast.Node, source []byte) map[string]any {
+	children := make([]any, 0, n.ChildCount())
+	for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+		children = append(children, OracleTree(c, source))
+	}
+	data := map[string]any{"kind": n.Kind().String(), "children": children, "count": n.ChildCount(), "pos": n.Pos()}
+	link := func(destination text.SingleLineValue, title text.MultiLineValue, reference *ast.ReferenceLink) {
+		data["destination"] = OracleValue(destination, source)
+		data["title"] = OracleValue(title, source)
+		data["reference"] = nil
+		if reference != nil {
+			data["reference"] = map[string]any{"type": int(reference.ReferenceLinkKind), "value": OracleValue(reference.Value, source)}
+		}
+	}
+	switch v := n.(type) {
+	case *ast.Text:
+		data["value"] = OracleValue(v.Value, source)
+		oracleTextFlags(v, data)
+	case *linkLabelState:
+		data["value"] = OracleValue(v.Value, source)
+		data["image"] = v.IsImage
+		data["has_link_descendant"] = v.hasLinkDescendant
+	case *Delimiter:
+		data["value"] = OracleValue(v.Value, source)
+		data["length"] = v.Length
+		data["char"] = v.Char
+	case *ast.CodeSpan:
+		data["value"] = OracleValue(v.Value, source)
+	case *ast.AutoLink:
+		data["label"] = OracleValue(v.Label, source)
+		data["url"] = OracleValue(v.Destination, source)
+		data["text"] = OracleValue(v.Text, source)
+	case *ast.RawHTML:
+		data["value"] = OracleValue(v.Value, source)
+	case *ast.Link:
+		link(v.Destination, v.Title, v.Reference)
+	case *ast.Image:
+		link(v.Destination, v.Title, v.Reference)
+	case *ast.LinkReferenceDefinition:
+		data["blank"] = v.HasBlankPreviousLines()
+		data["label"] = OracleValue(v.Label, source)
+		link(v.Destination, v.Title, nil)
+	case *ast.Paragraph:
+		data["lines"] = oracleLines(v.Source())
+		data["blank"] = v.HasBlankPreviousLines()
+	case *ast.CodeBlock:
+		data["value"] = fmt.Sprintf("%x", v.Value.Bytes(source))
+		data["lines"] = oracleLines(v.Value.Segments())
+	}
+	return data
+}
+
+func oracleRootTree(n ast.Node, source []byte) map[string]any {
+	data := OracleTree(n, source)
+	data["kind"] = "root"
+	return data
+}
+
+func OracleLinkOpenClose(source []byte, segments []text.Segment) any {
+	pc := NewContext()
+	root := ast.NewParagraph()
+	r := text.NewBlockReader(source, segments, text.NewDecoder())
+	labels := []*linkLabelState{}
+	snap := func() any {
+		attached := []bool{}
+		for _, v := range labels {
+			attached = append(attached, v.Parent() != nil)
+		}
+		line, pos := r.Position()
+		return map[string]any{"tree": oracleRootTree(root, source), "attached": attached, "count": root.ChildCount(), "head": pc.IsInLinkLabel(), "line": line, "position": pos}
+	}
+	rounds := []any{snap()}
+	for {
+		line, _ := r.PeekLine()
+		if len(line) == 0 {
+			break
+		}
+		var n ast.Node
+		if line[0] == '[' || line[0] == '!' {
+			n = defaultLinkParser.Parse(root, r, pc)
+		}
+		if n == nil {
+			r.Advance(1)
+		} else {
+			root.AppendChild(n)
+			labels = append(labels, n.(*linkLabelState))
+		}
+		rounds = append(rounds, snap())
+	}
+	for range 2 {
+		defaultLinkParser.CloseBlock(root, r, pc)
+		rounds = append(rounds, snap())
+	}
+	return rounds
+}
+
+func OracleParseLinks(source []byte, segments []text.Segment) any {
+	pc := NewContext()
+	oracleAddLinkDefinitions(pc)
+	root := ast.NewParagraph()
+	r := text.NewBlockReader(source, segments, text.NewDecoder())
+	snap := func() any {
+		line, pos := r.Position()
+		return map[string]any{"tree": oracleRootTree(root, source), "line": line, "position": pos}
+	}
+	rounds := []any{snap()}
+	for {
+		line, _ := r.PeekLine()
+		if len(line) == 0 {
+			break
+		}
+		l, pos := r.Position()
+		var n ast.Node
+		switch line[0] {
+		case '[', '!', ']':
+			n = defaultLinkParser.Parse(root, r, pc)
+		case '*', '_':
+			n = NewEmphasisParser().Parse(root, r, pc)
+		case 96:
+			n = NewCodeSpanParser().Parse(root, r, pc)
+		case '<':
+			n = NewAutoLinkParser().Parse(root, r, pc)
+			if n == nil {
+				n = NewRawHTMLParser().Parse(root, r, pc)
+			}
+		}
+		if n == nil {
+			r.SetPosition(l, pos)
+			r.Advance(1)
+			mergeOrAppendTextSegment(root, pos.WithStop(pos.Start+1), r.Decoder())
+		} else if t, ok := n.(consumeText); ok {
+			length := t.TextLength()
+			if length != 0 {
+				_, seg := r.PeekLine()
+				r.Advance(length)
+				mergeOrAppendTextSegment(root, seg.WithStop(seg.Start+length), r.Decoder())
+			}
+		} else {
+			root.AppendChild(n)
+		}
+		rounds = append(rounds, snap())
+	}
+	ProcessDelimiters(nil, pc)
+	rounds = append(rounds, snap())
+	defaultLinkParser.CloseBlock(root, r, pc)
+	return append(rounds, snap())
+}
+
+func oracleTagScan(r text.Reader, closing bool) bool {
+	if closing {
+		return scanCloseTag(r)
+	}
+	return scanOpenTag(r)
+}
+
+func OracleTagPrefix(source []byte, closing bool) int {
+	r := text.NewReader(source, text.NewDecoder())
+	if !oracleTagScan(r, closing) {
+		return -1
+	}
+	_, pos := r.Position()
+	return pos.Start
+}
+
+type oracleTagReader struct {
+	text.Reader
+	events []any
+}
+
+func (r *oracleTagReader) Advance(n int) {
+	r.Reader.Advance(n)
+	line, pos := r.Reader.Position()
+	r.events = append(r.events, map[string]any{"advance": n, "line": line, "position": pos})
+}
+
+func (r *oracleTagReader) SetPosition(line int, pos text.Segment) {
+	r.Reader.SetPosition(line, pos)
+	r.events = append(r.events, map[string]any{"restore": true, "line": line, "position": pos})
+}
+
+func OracleTagMatch(source []byte, segments []text.Segment, closing bool) any {
+	decoder := text.NewDecoder()
+	observed := &oracleTagReader{text.NewBlockReader(source, segments, decoder), []any{}}
+	ok := oracleTagScan(observed, closing)
+	line, pos := observed.Position()
+	plainSource := slices.Clone(source)
+	plain := text.NewBlockReader(plainSource, segments, decoder)
+	plainOK := oracleTagScan(plain, closing)
+	pl, pp := plain.Position()
+	return map[string]any{
+		"ok": ok, "events": observed.events, "line": line, "position": pos,
+		"source":      fmt.Sprintf("%x", source),
+		"plain_equal": plainOK == ok && pl == line && pp == pos && slices.Equal(plainSource, source),
+	}
+}
+
+func oracleInlineParser(options ...Option) *parser {
+	p := New(options...).(*parser)
+	// Use Parse's own initialization of the inline tables and decoder.
+	p.Parse(nil)
+	return p
+}
+
+func OracleParsePrepared(source []byte, node ast.Node, pc Context) {
+	p := oracleInlineParser()
+	pc.(*parseContext).inlineParsers = &p.inlineParsers
+	p.parseBlock(text.NewBlockReader(source, nil, p.decoder), node, pc)
+}
+
+func OracleInlineBlock(source []byte, segments []text.Segment, escaped, raw bool, extra Extension) any {
+	var opts []Option
+	if extra != nil {
+		opts = append(opts, WithExtensions(extra))
+	}
+	if escaped {
+		opts = append(opts, WithEscapedSpace())
+	}
+	p := oracleInlineParser(opts...)
+	pc := NewContext()
+	pc.(*parseContext).inlineParsers = &p.inlineParsers
+	oracleAddLinkDefinitions(pc)
+	var root ast.BlockNode = ast.NewParagraph()
+	if raw {
+		root = ast.NewCodeBlock(ast.CodeBlockKindIndented, text.NewLinesFromSegments(segments))
+	} else {
+		root.SetSource(segments)
+	}
+	r := text.NewBlockReader(source, nil, p.decoder)
+	p.parseBlock(r, root, pc)
+	line, pos := r.Position()
+	return map[string]any{"tree": oracleRootTree(root, source), "line": line, "position": pos, "source": fmt.Sprintf("%x", source)}
+}
+
+func OracleReferenceParagraph(source []byte, segments []text.Segment, mutate bool) any {
+	pc := NewContext()
+	root := ast.NewDocument()
+	paragraph := ast.NewParagraph()
+	paragraph.SetSource(segments)
+	paragraph.SetBlankPreviousLines(true)
+	root.AppendChild(paragraph)
+	r := text.NewReader(source, text.NewDecoder())
+	LinkReferenceParagraphTransformer.Transform(paragraph, r, pc)
+	keys := []string{"x", "a", "renamed", "strasse"}
+	for n := root.FirstChild(); n != nil; n = n.NextSibling() {
+		if v, ok := n.(*ast.LinkReferenceDefinition); ok {
+			keys = append(keys, util.ToLinkReference(v.Label.Bytes(source)))
+		}
+	}
+	snap := func() any {
+		refs := []any{}
+		for _, key := range keys {
+			v, ok := pc.LinkDefinition(key)
+			var item any
+			if ok {
+				item = map[string]any{"label": fmt.Sprintf("%x", v.Label()), "destination": fmt.Sprintf("%x", v.Destination()), "title": fmt.Sprintf("%x", v.Title())}
+			}
+			refs = append(refs, item)
+		}
+		return map[string]any{"tree": oracleRootTree(root, source), "lookups": refs, "source": fmt.Sprintf("%x", source)}
+	}
+	stages := []any{snap()}
+	if mutate {
+		for n := root.FirstChild(); n != nil; n = n.NextSibling() {
+			if v, ok := n.(*ast.LinkReferenceDefinition); ok {
+				v.Label = text.NewMultiLineValueFromString("renamed", r.Decoder())
+				v.Destination = text.NewSingleLineValueFromString("changed", r.Decoder())
+				v.Title = text.MultiLineValue{}
+				break
+			}
+		}
+	}
+	stages = append(stages, snap())
+	if paragraph.Parent() != nil {
+		NewParagraphParser().Close(paragraph, r, pc)
+		OracleParsePrepared(source, paragraph, pc)
+	}
+	return append(stages, snap())
+}

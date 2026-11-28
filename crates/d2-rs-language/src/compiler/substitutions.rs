@@ -10,6 +10,12 @@ use d2_rs_text::markdown::substitute::{
 };
 use std::collections::{BTreeMap, HashSet};
 
+// The ASCII letters in "vars" have no non-ASCII Go lowercase equivalents.
+fn is_vars_keyword(name: &ast::StringBox) -> bool {
+    name.unquoted_string.is_some()
+        && name.with_scalar_bytes(|bytes| bytes.eq_ignore_ascii_case(b"vars"))
+}
+
 fn substitution_value(substitution: Shared<ast::Substitution>) -> ast::ScalarBox {
     ast::ScalarBox {
         unquoted_string: Some(Shared::new(ast::UnquotedString {
@@ -154,8 +160,7 @@ impl Compiler {
                         let Node::Field(f) = self.arena.node(field) else {
                             unreachable!()
                         };
-                        if f.name.unquoted_string.is_some()
-                            && f.name.scalar_bytes() == b"vars"
+                        if is_vars_keyword(&f.name)
                             && let Some(map) = self.arena.map(field)
                         {
                             vars.insert(0, map);
@@ -196,8 +201,7 @@ impl Compiler {
                         unreachable!()
                     };
                     let composite = f.composite;
-                    let is_vars =
-                        f.name.unquoted_string.is_some() && f.name.scalar_bytes() == b"vars";
+                    let is_vars = is_vars_keyword(&f.name);
                     if let Some(composite) = composite
                         && let Node::Array(_) = self.arena.node(composite)
                     {
@@ -302,7 +306,7 @@ impl Compiler {
                 let Node::Field(f) = self.arena.node(parent) else {
                     unreachable!()
                 };
-                if f.name.unquoted_string.is_some() && f.name.scalar_bytes() == b"vars" {
+                if is_vars_keyword(&f.name) {
                     return None;
                 }
             }

@@ -2,9 +2,11 @@
 //! Native D2 v0.10.0 MCP entry point (d2cli/mcp.go and mcp_transport.go).
 use super::{CommandError, command_line};
 use d2_rs_core::CancellationToken;
+use d2_rs_lib::{D2Error, prepare_go_json_input};
 use d2_rs_scenebuild::ImageLocalFiles;
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde::de::IgnoredAny;
+use serde_json::{Value, json, value::RawValue};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -18,10 +20,11 @@ const VIEWER_URI: &str = "ui://d2/viewer";
 const VIEWER_MIME: &str = "text/html;profile=mcp-app";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const PROTOCOL: &str = "io.modelcontextprotocol/protocolVersion";
+const NO_BATCH_SINCE: &str = "2025-06-18";
 const VERSIONS: [&str; 5] = [
     "2026-07-28",
     "2025-11-25",
-    "2025-06-18",
+    NO_BATCH_SINCE,
     "2025-03-26",
     "2024-11-05",
 ];
@@ -59,7 +62,11 @@ pub(super) fn run(args: &[String]) -> Result<Vec<u8>, CommandError> {
         std::process::exit(1);
     })
     .map_err(|error| error.to_string())?;
-    serve(server).map_err(|error| error.to_string())?;
+    serve(server).map_err(|error| {
+        let message = error.to_string();
+        super::cli_log::mcp_session_error(&message);
+        message
+    })?;
     Ok(Vec::new())
 }
 
@@ -128,7 +135,10 @@ fn serve(server: Arc<Server>) -> io::Result<()> {
             }
             Ok(Event::Input(Ok(Some(value)))) => {
                 let response = match value {
-                    Value::Array(batch) => session.batch(&server, &batch),
+                    Value::Array(batch) => match session.batch(&server, &batch) {
+                        Ok(response) => response,
+                        Err(error) => break Err(error),
+                    },
                     request => session.receive(&server, request, Some(&jobs)),
                 };
                 if let Some(response) = response
@@ -156,38 +166,283 @@ fn write_response(out: &mut impl Write, response: Value) -> io::Result<()> {
 
 fn read_message(input: &mut impl BufRead) -> io::Result<Option<Value>> {
     let mut line = Vec::new();
-    loop {
-        line.clear();
-        if (&mut *input)
-            .take(MAX_LINE as u64 + 1)
-            .read_until(b'\n', &mut line)?
-            == 0
+    let mut budget = MAX_LINE;
+    while read_line(input, &mut line)? {
+        let visible = &line[..line.len().min(budget)];
+        if !visible
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
         {
-            return Ok(None);
+            return match decode_frame(visible) {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    read_multiline(input, line, budget).map(Some)
+                }
+                result => result.map(Some),
+            };
         }
-        if line.len() > MAX_LINE && !line.ends_with(b"\n") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bufio.Scanner: token too long",
+        budget -= visible.len();
+        if budget == 0 {
+            return Err(frame_too_large());
+        }
+        line.clear();
+    }
+    Ok(None)
+}
+
+// D2's mcpDrain feeds one Scanner token at a time to the SDK, with CRLF
+// normalized and a newline appended even to the final unterminated line.
+fn read_line(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<bool> {
+    let start = bytes.len();
+    let count = input.take(MAX_LINE as u64 + 1).read_until(b'\n', bytes)?;
+    if count == 0 {
+        return Ok(false);
+    }
+    if bytes.ends_with(b"\n") {
+        bytes.pop();
+    } else if count > MAX_LINE {
+        return Err(invalid_frame("bufio.Scanner: token too long"));
+    }
+    if bytes.len() > start && bytes.ends_with(b"\r") {
+        bytes.pop();
+    }
+    bytes.push(b'\n');
+    Ok(true)
+}
+
+fn frame_too_large() -> io::Error {
+    invalid_frame("inbound JSON-RPC frame exceeded the configured maximum line length")
+}
+
+struct FrameReader<'a, R> {
+    input: &'a mut R,
+    bytes: &'a mut Vec<u8>,
+    offset: usize,
+    budget: usize,
+}
+
+impl<R: BufRead> Read for FrameReader<'_, R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if self.offset == self.budget {
+            return Err(frame_too_large());
+        }
+        if self.offset == self.bytes.len() && !read_line(self.input, self.bytes)? {
+            return Ok(0);
+        }
+        let mut remaining = &self.bytes[self.offset..self.bytes.len().min(self.budget)];
+        let read = remaining.read(output)?;
+        self.offset += read;
+        Ok(read)
+    }
+}
+
+fn read_multiline(
+    input: &mut impl BufRead,
+    mut bytes: Vec<u8>,
+    budget: usize,
+) -> io::Result<Value> {
+    // Continue across physical lines without reparsing the accumulated prefix
+    // at every newline. Keep the bytes for the envelope and syntax diagnostics.
+    let reader = FrameReader {
+        input,
+        bytes: &mut bytes,
+        offset: 0,
+        budget,
+    };
+    let parsed = serde_json::Deserializer::from_reader(reader)
+        .into_iter::<IgnoredAny>()
+        .next();
+    if let Some(Err(error)) = parsed
+        && error.is_io()
+    {
+        return Err(error.into());
+    }
+    decode_frame(&bytes[..bytes.len().min(budget)])
+}
+
+fn invalid_frame(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn decode_frame(line: &[u8]) -> io::Result<Value> {
+    let mut values = serde_json::Deserializer::from_slice(line).into_iter::<Value>();
+    let Some(result) = values.next() else {
+        unreachable!("blank lines are removed before decoding")
+    };
+    match result {
+        Ok(mut value) => {
+            // The SDK checks the first buffered byte after the JSON value,
+            // before decoding the RPC envelope (go-sdk mcp/transport.go).
+            let end = values.byte_offset();
+            if !matches!(line.get(end), None | Some(b'\n' | b'\r')) {
+                return Err(invalid_frame("invalid trailing data at the end of stream"));
+            }
+            let raw = line[..end].trim_ascii_start();
+            match &mut value {
+                Value::Null => return Err(invalid_frame("empty batch")),
+                Value::Array(batch) => decode_batch(batch, raw)?,
+                message => decode_envelope(message, raw)?,
+            }
+            Ok(value)
+        }
+        Err(error) if error.is_eof() => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF",
+        )),
+        Err(error) => match prepare_go_json_input(line) {
+            Err(D2Error::GoGraphConversion(message))
+                if message == "unexpected end of JSON input" =>
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF",
+                ))
+            }
+            Err(D2Error::GoGraphConversion(message)) => Err(invalid_frame(message)),
+            // Go replaces malformed Unicode in strings during decoding.
+            Ok(prepared) if prepared.as_ref() != line => decode_frame(&prepared),
+            _ => Err(error.into()),
+        },
+    }
+}
+
+fn decode_batch(batch: &mut [Value], raw: &[u8]) -> io::Result<()> {
+    if batch.is_empty() {
+        return Err(invalid_frame("empty batch"));
+    }
+    let raw: Vec<&RawValue> = serde_json::from_slice(raw)?;
+    for (message, raw) in batch.iter_mut().zip(raw) {
+        decode_envelope(message, raw.get().as_bytes())?;
+    }
+    Ok(())
+}
+
+fn check_batch_ids(batch: &[Value]) -> io::Result<()> {
+    let mut ids = BTreeSet::new();
+    for message in batch.iter().filter(|msg| msg.get("method").is_some()) {
+        let id = &message["id"];
+        if !ids.insert(id.to_string()) {
+            let quoted = if let Some(n) = id.as_i64() {
+                let rune = u32::try_from(n)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or('�');
+                match rune {
+                    '\'' => "'\\\''".into(),
+                    '"' => "'\"'".into(),
+                    _ => {
+                        let quoted = quote(rune.encode_utf8(&mut [0; 4]));
+                        format!("'{}'", &quoted[1..quoted.len() - 1])
+                    }
+                }
+            } else if let Some(text) = id.as_str() {
+                quote(text)
+            } else {
+                "<nil>".into()
+            };
+            return Err(invalid_frame(format!("duplicate message ID {{{quoted}}}")));
+        }
+    }
+    Ok(())
+}
+
+fn decode_envelope(message: &mut Value, raw: &[u8]) -> io::Result<()> {
+    // go-sdk internal/jsonrpc2/messages.go validates the envelope before
+    // handing a request to the D2 session, including converting numeric IDs.
+    if !message.is_null() && !message.is_object() {
+        return Err(unmarshal_error(raw, "Go value of type jsonrpc2.wireDecode"));
+    }
+    let field_source = |key| -> io::Result<&[u8]> {
+        let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(raw)?;
+        Ok(fields[key].get().as_bytes())
+    };
+    if !message["jsonrpc"].is_null() && !message["jsonrpc"].is_string() {
+        let source = field_source("jsonrpc")?;
+        // Segmentio's struct-field error quotes the suffix from the field's
+        // first byte. RawValue borrows that token from the original object.
+        let offset = source.as_ptr().addr() - raw.as_ptr().addr();
+        return Err(unmarshal_error(
+            &raw[offset..],
+            "Go struct field jsonrpc2.wireDecode.jsonrpc of type string",
+        ));
+    }
+    let version = message["jsonrpc"].as_str().unwrap_or_default();
+    if version != "2.0" {
+        return Err(invalid_frame(format!(
+            "invalid message version tag {}; expected \"2.0\"",
+            quote(version),
+        )));
+    }
+    if let Some(id) = message.get_mut("id") {
+        let invalid_type = match id {
+            Value::Null | Value::String(_) => None,
+            Value::Number(number) => {
+                let number = number.as_f64().expect("JSON number fits f64");
+                // Go's amd64 conversion returns the integer indefinite value
+                // when the floating-point ID is outside the signed range.
+                let integer = if cfg!(target_arch = "x86_64") && number >= -(i64::MIN as f64) {
+                    i64::MIN
+                } else {
+                    number as i64
+                };
+                *id = json!(integer);
+                None
+            }
+            Value::Bool(_) => Some("bool"),
+            Value::Array(_) => Some("[]interface {}"),
+            Value::Object(_) => Some("map[string]interface {}"),
+        };
+        if let Some(kind) = invalid_type {
+            return Err(invalid_frame(format!(
+                "parse error: invalid ID type {kind}"
+            )));
+        }
+    }
+    let has_id = !message["id"].is_null();
+    match message.get_mut("method") {
+        Some(method @ Value::Null) => *method = Value::String(String::new()),
+        Some(Value::String(_)) => {}
+        Some(_) => {
+            return Err(unmarshal_error(
+                field_source("method")?,
+                "Go value of type string",
             ));
         }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        return serde_json::from_slice(&line)
-            .map(Some)
-            .map_err(io::Error::from);
+        None if !has_id => return Err(invalid_frame("invalid request")),
+        None => {}
     }
+    Ok(())
+}
+
+fn unmarshal_error(source: &[u8], target: &str) -> io::Error {
+    let snippet = if source.len() >= 32 {
+        [&source[..32], b"..."].concat()
+    } else {
+        source.to_vec()
+    };
+    invalid_frame(format!(
+        "unmarshaling jsonrpc message: json: cannot unmarshal {} into {target}",
+        d2_rs_core::quote_go_bytes(&snippet),
+    ))
 }
 
 #[derive(Default)]
 struct Session {
     initialized: bool,
+    negotiated_version: Option<&'static str>,
     pending: BTreeMap<String, CancellationToken>,
 }
 
 impl Session {
-    fn batch(&mut self, server: &Server, batch: &[Value]) -> Option<Value> {
+    fn batch(&mut self, server: &Server, batch: &[Value]) -> io::Result<Option<Value>> {
+        if let Some(version) = self.negotiated_version.filter(|v| *v >= NO_BATCH_SINCE) {
+            return Err(invalid_frame(format!(
+                "JSON-RPC batching is not supported in {NO_BATCH_SINCE} and later (request version: {version})"
+            )));
+        }
+        check_batch_ids(batch)?;
         // Legacy SDK batches containing notifications do not produce a batch
         // response. Notifications still take effect within the session.
         let has_notification = batch
@@ -197,7 +452,7 @@ impl Session {
             .iter()
             .filter_map(|request| self.receive(server, request.clone(), None))
             .collect();
-        (!has_notification && !responses.is_empty()).then(|| json!(responses))
+        Ok((!has_notification && !responses.is_empty()).then(|| json!(responses)))
     }
 
     fn receive(
@@ -221,9 +476,7 @@ impl Session {
         let modern = params["_meta"][PROTOCOL]
             .as_str()
             .is_some_and(|v| v >= VERSIONS[0]);
-        let result = if request["jsonrpc"] != "2.0" || !(id.is_string() || id.is_i64()) {
-            Err(error(-32600, "invalid request"))
-        } else if modern
+        let result = if modern
             && params["_meta"][PROTOCOL]
                 .as_str()
                 .is_some_and(|v| !VERSIONS.contains(&v))
@@ -270,8 +523,11 @@ impl Session {
                     self.initialized = true;
                     let version = params["protocolVersion"]
                         .as_str()
-                        .filter(|v| VERSIONS[1..].contains(v))
+                        .and_then(|requested| {
+                            VERSIONS[1..].iter().copied().find(|v| *v == requested)
+                        })
                         .unwrap_or(VERSIONS[1]);
+                    self.negotiated_version = Some(version);
                     Ok(json!({"protocolVersion":version,"serverInfo":server_info(),
                         "capabilities":server.capabilities(),"instructions":INSTRUCTIONS}))
                 }

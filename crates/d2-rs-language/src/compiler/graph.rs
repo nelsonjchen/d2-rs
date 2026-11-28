@@ -135,7 +135,17 @@ fn endpoint_path(path: &Option<Vec<Option<Child>>>) -> Result<String, GraphCompi
             false
         }
     });
-    let text = path_text(path).ok_or(GraphCompileError::MissingEdgeEndpoint)?;
+    let mut text = Vec::new();
+    for (index, part) in path.iter().enumerate() {
+        let part = part.clone().ok_or(GraphCompileError::MissingEdgeEndpoint)?;
+        if index > 0 {
+            text.push(b'.');
+        }
+        text.extend(object_id(
+            &ast::ValueBox::from_child(Some(part)).string_box(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&text).into_owned();
     if unresolved {
         return Err(GraphCompileError::UnresolvedEdgePath(text));
     }
@@ -1930,10 +1940,22 @@ fn path_component(compiler: &Compiler, field: IrNodeId) -> Option<String> {
     let IrNode::Field(field) = compiler.arena.node(field) else {
         return None;
     };
-    Some(
-        String::from_utf8_lossy(&format::format_key_path(std::slice::from_ref(&field.name)))
-            .into_owned(),
-    )
+    Some(String::from_utf8_lossy(&object_id(&field.name)).into_owned())
+}
+
+// d2graph.objectID preserves the spelling of quoted reserved names when
+// formatting a key would otherwise lowercase them. Keep syntax escapes.
+pub(super) fn object_id(name: &ast::StringBox) -> Vec<u8> {
+    let formatted = format::format_key_path(std::slice::from_ref(name));
+    if name.unquoted_string.is_none()
+        && std::str::from_utf8(&formatted).is_ok_and(ast::keywords::is_reserved_keyword)
+        && name.with_scalar_bytes(|raw| {
+            raw != formatted && d2_rs_core::ir::go_lowercase(raw) == formatted
+        })
+    {
+        return name.scalar_bytes();
+    }
+    formatted
 }
 
 fn is_board_wrapper(compiler: &Compiler, field: IrNodeId, name: &str) -> bool {

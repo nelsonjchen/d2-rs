@@ -19,7 +19,10 @@ pub fn detect_image_mime(bytes: &[u8]) -> &'static str {
 }
 pub mod markdown_scene;
 mod native_markdown_fonts;
+#[doc(hidden)]
+pub mod sketch_fill;
 pub mod target;
+pub use target::d2svg::append_cli_appendix as append_d2svg_target_appendix;
 /// Direct d2svg document options. Mode dispatch is provided by
 /// d2-rs-isometric::svg; this crate also exposes the flat-only primitive.
 pub use target::d2svg::render::RenderOpts as SvgRenderOptions;
@@ -146,6 +149,31 @@ pub struct RenderOptions {
     /// Custom face bytes used by d2svg's subset embedding. They are scoped to
     /// this render rather than a process-global font registry.
     pub custom_fonts: d2_rs_text::d2fonts::CustomFonts,
+}
+
+/// Compiled root settings included in the target hash. Only the duration
+/// includes the compilation override. Render-only overrides are separate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRenderConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_interval: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_duration: Option<i64>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_source_scale"
+    )]
+    pub scale: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force_appendix: Option<bool>,
+}
+
+fn serialize_source_scale<S: serde::Serializer>(
+    scale: &Option<f64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    scale.map(GoFloat).serialize(serializer)
 }
 
 /// A high-precision path command retained for the native raster boundary.
@@ -3310,6 +3338,8 @@ struct HashConnection {
 
 #[derive(Serialize)]
 struct HashConfig {
+    #[serde(flatten)]
+    source_render_config: SourceRenderConfig,
     sketch: bool,
     #[serde(rename = "themeID")]
     theme_id: i64,
@@ -3325,6 +3355,28 @@ struct HashConfig {
     dark_theme_overrides: Option<HashThemeOverrides>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     data: BTreeMap<String, Value>,
+}
+
+impl HashConfig {
+    fn from_graph(
+        graph: &Graph,
+        options: &RenderOptions,
+        sketch: bool,
+        source_render_config: SourceRenderConfig,
+    ) -> Self {
+        Self {
+            source_render_config,
+            sketch,
+            theme_id: options.theme_id.unwrap_or(0),
+            dark_theme_id: options.dark_theme_id,
+            pad: graph.d2_config_pad,
+            center: graph.d2_config_center,
+            layout_engine: graph.d2_config_layout_engine.clone(),
+            theme_overrides: HashThemeOverrides::from_map(&options.theme_overrides),
+            dark_theme_overrides: HashThemeOverrides::from_map(&options.dark_theme_overrides),
+            data: graph.d2_config_data.clone(),
+        }
+    }
 }
 
 /// The Go target config keeps an allocated ThemeOverrides object as a full
@@ -4380,6 +4432,7 @@ pub fn target_config_metadata(
     let empty = Default::default();
     let config = config.unwrap_or(&empty);
     serde_json::to_value(HashConfig {
+        source_render_config: SourceRenderConfig::default(),
         sketch,
         theme_id: options.theme_id.unwrap_or(0),
         dark_theme_id: options.dark_theme_id,
@@ -4392,17 +4445,15 @@ pub fn target_config_metadata(
     })
 }
 
-/// Reconstructs the v0.9.0 target hash input for the fields represented by the
-/// native graph/scene boundary.  This is deliberately kept separate from SVG
-/// serialization: D2 hashes compact target JSON, then appends the optional
-/// salt before applying FNV-1a 32.
-fn target_hash_bytes(
+/// Encode the board's part of Diagram.Bytes with the compiled root config.
+pub fn target_hash_input_with_source_config(
     graph: &Graph,
     result: &LayoutResult,
     labels: &BTreeMap<NodeId, String>,
     styles: &BTreeMap<NodeId, SourceNodeStyle>,
     options: &RenderOptions,
     sketch: bool,
+    source_render_config: SourceRenderConfig,
 ) -> Vec<u8> {
     let shapes = target_node_ids(graph)
         .into_iter()
@@ -4414,17 +4465,6 @@ fn target_hash_bytes(
         .collect::<Vec<_>>();
     connections.extend(target_hash_lifelines(graph, result, styles));
     let root = target_hash_root(graph, options);
-    let config = HashConfig {
-        sketch,
-        theme_id: options.theme_id.unwrap_or(0),
-        dark_theme_id: options.dark_theme_id,
-        pad: graph.d2_config_pad,
-        center: graph.d2_config_center,
-        layout_engine: graph.d2_config_layout_engine.clone(),
-        theme_overrides: HashThemeOverrides::from_map(&options.theme_overrides),
-        dark_theme_overrides: HashThemeOverrides::from_map(&options.dark_theme_overrides),
-        data: graph.d2_config_data.clone(),
-    };
     let mut bytes = Vec::new();
     for value in [
         serde_json::to_vec(&shapes).unwrap_or_default(),
@@ -4434,6 +4474,7 @@ fn target_hash_bytes(
         bytes.extend(escape_go_hash_json(&value));
     }
     if options.include_config_in_hash {
+        let config = HashConfig::from_graph(graph, options, sketch, source_render_config);
         bytes.extend(escape_go_hash_json(
             &serde_json::to_vec(&config).unwrap_or_default(),
         ));
@@ -4485,6 +4526,27 @@ pub fn target_diagram_json(
     options: &RenderOptions,
     sketch: bool,
 ) -> Result<Vec<u8>, String> {
+    target_diagram_json_with_source_config(
+        graph,
+        result,
+        labels,
+        styles,
+        options,
+        sketch,
+        SourceRenderConfig::default(),
+    )
+}
+
+/// Export target JSON with the compiled root configuration.
+pub fn target_diagram_json_with_source_config(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    options: &RenderOptions,
+    sketch: bool,
+    source_render_config: SourceRenderConfig,
+) -> Result<Vec<u8>, String> {
     let legend = match graph.legend.as_ref() {
         None => None,
         Some(legend) => match legend.source_graph.as_deref() {
@@ -4516,17 +4578,7 @@ pub fn target_diagram_json(
     let mut diagram = serde_json::Map::new();
     diagram.insert("name".into(), Value::String(String::new()));
     if options.include_config_in_hash {
-        let config = HashConfig {
-            sketch,
-            theme_id: options.theme_id.unwrap_or(0),
-            dark_theme_id: options.dark_theme_id,
-            pad: graph.d2_config_pad,
-            center: graph.d2_config_center,
-            layout_engine: graph.d2_config_layout_engine.clone(),
-            theme_overrides: HashThemeOverrides::from_map(&options.theme_overrides),
-            dark_theme_overrides: HashThemeOverrides::from_map(&options.dark_theme_overrides),
-            data: graph.d2_config_data.clone(),
-        };
+        let config = HashConfig::from_graph(graph, options, sketch, source_render_config);
         diagram.insert(
             "config".into(),
             serde_json::to_value(&config).map_err(|e| e.to_string())?,
@@ -4571,7 +4623,36 @@ pub fn render_d2svg(
     options: &RenderOptions,
     sketch: bool,
 ) -> Result<Vec<u8>, String> {
-    let diagram = target::from_graph::export(graph, result, labels, styles, options, sketch)?;
+    render_d2svg_with_source_config(
+        graph,
+        result,
+        labels,
+        styles,
+        options,
+        sketch,
+        SourceRenderConfig::default(),
+    )
+}
+
+/// Render a laid-out board with the compiled root configuration.
+pub fn render_d2svg_with_source_config(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    options: &RenderOptions,
+    sketch: bool,
+    source_render_config: SourceRenderConfig,
+) -> Result<Vec<u8>, String> {
+    let diagram = target::from_graph::export(
+        graph,
+        result,
+        labels,
+        styles,
+        options,
+        sketch,
+        source_render_config,
+    )?;
     target::d2svg::render_cli_target(&diagram, options, sketch)
 }
 
@@ -4692,7 +4773,15 @@ pub fn target_hash_input(
     options: &RenderOptions,
     sketch: bool,
 ) -> Vec<u8> {
-    target_hash_bytes(graph, result, labels, styles, options, sketch)
+    target_hash_input_with_source_config(
+        graph,
+        result,
+        labels,
+        styles,
+        options,
+        sketch,
+        SourceRenderConfig::default(),
+    )
 }
 
 /// Hashes a complete target byte stream with D2's FNV-1a 32 contract.

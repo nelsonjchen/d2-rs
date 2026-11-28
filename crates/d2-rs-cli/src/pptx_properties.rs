@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-// d2cli/main.go:630–644: stdout uses the input basename; a file output uses
+// d2cli/main.go:676–687: stdout uses the input basename; a file output uses
 // its own basename. This is presentation metadata, independent of board labels.
 pub(super) fn pptx_document_properties(
     input: &str,
@@ -35,6 +35,10 @@ pub(super) fn pptx_document_properties(
         // Test hook for complete-package contracts captured under a fixed
         // account. Ordinary CLI metadata still follows Go's user.Current.
         creator: std::env::var("D2RS_TEST_PPTX_CREATOR").unwrap_or_else(|_| current_username()),
+        version: super::command_line::CLI_VERSION
+            .trim_end()
+            .trim_start_matches('v')
+            .to_owned(),
         ..Default::default()
     }
 }
@@ -155,6 +159,14 @@ mod tests {
             };
             assert!(core.contains(&format!("<dc:title>{title}</dc:title>")));
             assert!(core.contains(&format!("<dc:subject>{title}</dc:subject>")));
+            // d2cli/main.go:687 passes version.OnlyNumbers() to PowerPoint.
+            let mut app = String::new();
+            archive
+                .by_name("docProps/app.xml")
+                .unwrap()
+                .read_to_string(&mut app)
+                .unwrap();
+            assert!(app.contains("<AppVersion>0.10.0</AppVersion>"));
             assert!(archive.by_name("ppt/slides/slide2.xml").is_ok());
         }
         assert!(!directory.join("-").exists());

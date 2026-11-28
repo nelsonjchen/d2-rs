@@ -78,6 +78,14 @@ struct HashPoint {
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
+struct TargetMotionBox {
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct TargetShape {
     id: String,
@@ -85,6 +93,10 @@ pub(crate) struct TargetShape {
     shape_type: String,
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     classes: GoSlice<String>,
+    #[serde(rename = "motionLabelTopLeft", skip_serializing_if = "Option::is_none")]
+    motion_label_top_left: Option<HashIntPoint>,
+    #[serde(rename = "motionLabelBox", skip_serializing_if = "Option::is_none")]
+    motion_label_box: Option<TargetMotionBox>,
     pos: HashIntPoint,
     width: i64,
     height: i64,
@@ -176,6 +188,10 @@ pub(crate) struct TargetShape {
 #[serde(default)]
 pub(crate) struct TargetConnection {
     id: String,
+    #[serde(rename = "motionTip", skip_serializing_if = "String::is_empty")]
+    motion_tip: String,
+    #[serde(rename = "motionDashOffset", skip_serializing_if = "go_float_is_zero")]
+    motion_dash_offset: GoFloat,
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     classes: GoSlice<String>,
     src: String,
@@ -312,6 +328,10 @@ struct TargetConfig {
     animate_interval: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     animate_duration: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale: Option<GoFloat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    force_appendix: Option<bool>,
     sketch: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     isometric: Option<bool>,
@@ -1396,6 +1416,35 @@ mod tests {
         assert!(empty.ends_with(r#"{"sketch":null,"themeID":null,"darkThemeID":null,"pad":null,"center":null,"layoutEngine":null}"#));
         assert!(!nil.contains("themeID"));
     }
+
+    #[test]
+    fn source_and_supplied_render_config_hash_in_go_field_order() {
+        // d2target.Config and Diagram.Bytes in D2 v0.10.0.
+        let source_render_config = crate::SourceRenderConfig {
+            animate_interval: Some(80),
+            animate_duration: Some(0),
+            scale: Some(2.0),
+            force_appendix: Some(false),
+        };
+        let options = RenderOptions {
+            scale: Some(0.5),
+            force_appendix: true,
+            ..Default::default()
+        };
+        let config =
+            crate::HashConfig::from_graph(&Graph::default(), &options, false, source_render_config);
+        let config_json = serde_json::to_vec(&config).unwrap();
+        let expected = br#"{"animateInterval":80,"animateDuration":0,"scale":2,"forceAppendix":false,"sketch":false,"themeID":0,"darkThemeID":null,"pad":null,"center":null,"layoutEngine":null}"#;
+        assert_eq!(config_json, expected);
+
+        let target = TargetDiagram::decode_json(
+            br#"{"config":{"themeID":0,"forceAppendix":false,"scale":2.0,"animateDuration":0,"sketch":false,"animateInterval":80}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(target.hash_input().unwrap().ends_with(expected));
+    }
+
     #[cfg(feature = "oracle-fixtures")]
     #[test]
     fn original_get_board_accepts_wrapper_or_bare_name_without_source() {

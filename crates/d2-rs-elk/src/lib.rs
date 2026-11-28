@@ -259,14 +259,14 @@ pub fn layout_elk_graph_with_force_pipeline(
     graph: &mut ElkGraph,
     options: ElkOptions,
 ) -> Result<(), LayeringError> {
-    layout_native_loop_json(graph, options, ElkAlgorithm::Force)
+    layout_compound_json(graph, options, ElkAlgorithm::Force)
 }
 /// Runs source Stress initialization and localized majorization natively.
 pub fn layout_elk_graph_with_stress_pipeline(
     graph: &mut ElkGraph,
     options: ElkOptions,
 ) -> Result<(), LayeringError> {
-    layout_native_loop_json(graph, options, ElkAlgorithm::Stress)
+    layout_compound_json(graph, options, ElkAlgorithm::Stress)
 }
 /// Runs native SPoRE overlap removal with source tree growth.
 pub fn layout_elk_graph_with_spore_overlap_pipeline(
@@ -287,20 +287,28 @@ pub fn layout_elk_graph_with_mrtree_pipeline(
     graph: &mut ElkGraph,
     options: ElkOptions,
 ) -> Result<(), LayeringError> {
-    layout_native_loop_json(graph, options, ElkAlgorithm::MrTree)
+    layout_compound_json(graph, options, ElkAlgorithm::MrTree)
 }
 
-fn layout_native_loop_json(
+/// Runs the source Radial provider with native wedge placement and compactors.
+pub fn layout_elk_graph_with_radial_pipeline(
+    graph: &mut ElkGraph,
+    options: ElkOptions,
+) -> Result<(), LayeringError> {
+    layout_compound_json(graph, options, ElkAlgorithm::Radial)
+}
+
+fn layout_compound_json(
     graph: &mut ElkGraph,
     options: ElkOptions,
     algorithm: ElkAlgorithm,
 ) -> Result<(), LayeringError> {
     wire_coordinates::layout(graph, algorithm, |graph| {
-        layout_native_loop_wire(graph, options, algorithm)
+        layout_compound_wire(graph, options, algorithm)
     })
 }
 
-fn layout_native_loop_wire(
+fn layout_compound_wire(
     graph: &mut ElkGraph,
     options: ElkOptions,
     algorithm: ElkAlgorithm,
@@ -318,26 +326,15 @@ fn layout_native_loop_wire(
                     placement,
                 ),
                 ElkAlgorithm::MrTree => mrtree::layout(graph, options, placement),
-                _ => unreachable!("native self-loop provider"),
+                ElkAlgorithm::Radial => radial_layout::layout(graph, options, placement),
+                _ => unreachable!("native compound routing provider"),
             },
         )
     })
 }
 
-fn layout_native_loop_for_d2(
-    graph: &mut ElkGraph,
-    options: ElkOptions,
-) -> Result<(), LayeringError> {
-    layout_native_loop_wire(graph, options, options.algorithm)
-}
-/// Runs the source Radial provider with native wedge placement and compactors.
-pub fn layout_elk_graph_with_radial_pipeline(
-    graph: &mut ElkGraph,
-    options: ElkOptions,
-) -> Result<(), LayeringError> {
-    layout_utility_wire(graph, options, |graph, options| {
-        compound::layout(graph, options, ElkAlgorithm::Radial, radial_layout::layout)
-    })
+fn layout_compound_for_d2(graph: &mut ElkGraph, options: ElkOptions) -> Result<(), LayeringError> {
+    layout_compound_wire(graph, options, options.algorithm)
 }
 fn layout_utility_wire(
     graph: &mut ElkGraph,
@@ -4045,8 +4042,11 @@ pub fn layout_with_options(
             elk_options,
             layout_elk_graph_with_random_pipeline,
         ),
-        ElkAlgorithm::Force | ElkAlgorithm::Stress | ElkAlgorithm::MrTree => {
-            layout_with_wire_pipeline(graph, options, elk_options, layout_native_loop_for_d2)
+        ElkAlgorithm::Force
+        | ElkAlgorithm::Stress
+        | ElkAlgorithm::MrTree
+        | ElkAlgorithm::Radial => {
+            layout_with_wire_pipeline(graph, options, elk_options, layout_compound_for_d2)
         }
         ElkAlgorithm::SporeOverlap => layout_with_wire_pipeline(
             graph,
@@ -4059,12 +4059,6 @@ pub fn layout_with_options(
             options,
             elk_options,
             layout_elk_graph_with_spore_compaction_pipeline,
-        ),
-        ElkAlgorithm::Radial => layout_with_wire_pipeline(
-            graph,
-            options,
-            elk_options,
-            layout_elk_graph_with_radial_pipeline,
         ),
     }
 }

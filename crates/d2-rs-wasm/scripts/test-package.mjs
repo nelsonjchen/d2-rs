@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 
 // Exercise package self-references in a fresh process, so the export map and
 // module cache follow the same rules as an installed package.
@@ -148,6 +149,14 @@ layers: {details: { y } }`;
     const first = await d2.compile(source, { fontRegular: font, fontBold: font, fontSemibold: font });
     assert.equal(first.diagram.fontFamily, "custom");
     const before = await d2.render(first.diagram);
+    // The D2.js worker accepts Uint8Array views from another realm and sends
+    // only the bytes in the view, as it does for a local typed array.
+    const foreignFont = runInNewContext("new Uint8Array(buffer, offset, length)", {
+      buffer: font.buffer, offset: font.byteOffset, length: font.byteLength,
+    });
+    const foreignOptions = { fontRegular: foreignFont, fontBold: font, fontSemibold: font };
+    assert.deepEqual(await d2.compile(source, foreignOptions), first);
+    assert.equal(await d2.renderSVG(source, foreignOptions), before);
     const details = first.diagram.layers[0];
     const beforeLayer = await d2.render(details);
     const saved = JSON.stringify(first.diagram);

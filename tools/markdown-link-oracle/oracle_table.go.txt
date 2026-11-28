@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MPL-2.0
+package extension
+
+import (
+	"fmt"
+
+	gast "github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/extension/ast"
+	"github.com/yuin/goldmark/v2/parser"
+	"github.com/yuin/goldmark/v2/text"
+)
+
+func OracleTableParagraph(source []byte, segments []text.Segment, inline bool) any {
+	root := gast.NewDocument()
+	p := gast.NewParagraph()
+	p.SetSource(segments)
+	root.AppendChild(p)
+	pc := parser.NewContext()
+	reader := text.NewReader(source, text.NewDecoder())
+	defaultTableParagraphTransformer.Transform(p, reader, pc)
+	if inline {
+		err := gast.Walk(root, func(n gast.Node, entering bool) (gast.WalkStatus, error) {
+			if entering && n.Kind() == ast.KindTableCell {
+				parser.OracleParsePrepared(source, n, pc)
+			}
+			return gast.WalkContinue, nil
+		})
+		if err != nil {
+			panic(err)
+		}
+		defaultTableASTTransformer.Transform(root, reader, pc)
+	}
+	var snapshot func(gast.Node) any
+	snapshot = func(n gast.Node) any {
+		switch n.(type) {
+		case *ast.Table, *ast.TableHeader, *ast.TableRow, *ast.TableCell, *gast.Document:
+			children := make([]any, 0, n.ChildCount())
+			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+				children = append(children, snapshot(c))
+			}
+			result := map[string]any{"kind": n.Kind().String(), "pos": n.Pos(), "count": n.ChildCount(), "children": children}
+			if c, ok := n.(*ast.TableCell); ok {
+				result["alignment"] = int(c.Alignment)
+				result["lines"] = append([]text.Segment{}, c.Source()...)
+			}
+			return result
+		default:
+			return parser.OracleTree(n, source)
+		}
+	}
+	escaped := []any{}
+	if v := pc.Get(escapedPipeCellListKey); v != nil {
+		for _, e := range v.([]*escapedPipeCell) {
+			escaped = append(escaped, map[string]any{"cell": snapshot(e.Cell), "positions": e.Pos, "transformed": e.Transformed})
+		}
+	}
+	return map[string]any{"tree": snapshot(root), "paragraph": snapshot(p), "attached": p.Parent() != nil, "escaped": escaped, "source": fmt.Sprintf("%x", source)}
+}
+
+func OracleTable(source []byte, segment text.Segment, alignmentValues []int, kind string) any {
+	reader := text.NewReader(source, text.NewDecoder())
+	if kind == "tabledelimiter" {
+		return defaultTableParagraphTransformer.parseDelimiter(segment, reader)
+	}
+	var alignments []ast.Alignment
+	if alignmentValues != nil {
+		alignments = make([]ast.Alignment, len(alignmentValues))
+		for i, v := range alignmentValues {
+			alignments[i] = ast.Alignment(v)
+		}
+	}
+	pc := parser.NewContext()
+	row := defaultTableParagraphTransformer.parseRow(segment, alignments, kind == "tablerowheader", reader, pc)
+	cells := []any{}
+	ids := map[*ast.TableCell]int{}
+	for n := row.FirstChild(); n != nil; n = n.NextSibling() {
+		c := n.(*ast.TableCell)
+		ids[c] = len(cells)
+		cells = append(cells, map[string]any{"alignment": int(c.Alignment), "pos": c.Pos(), "lines": append([]text.Segment{}, c.Source()...)})
+	}
+	var escaped any
+	if v := pc.Get(escapedPipeCellListKey); v != nil {
+		entries := []any{}
+		for _, entry := range v.([]*escapedPipeCell) {
+			entries = append(entries, map[string]any{"cell": ids[entry.Cell], "positions": entry.Pos, "transformed": entry.Transformed})
+		}
+		escaped = entries
+	}
+	return map[string]any{"cells": cells, "pos": row.Pos(), "count": row.ChildCount(), "escaped": escaped, "source": fmt.Sprintf("%x", source)}
+}

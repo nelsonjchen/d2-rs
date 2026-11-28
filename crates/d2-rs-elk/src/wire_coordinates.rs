@@ -1,7 +1,8 @@
 // Copyright (c) 2026 The elk-go Authors.
 // SPDX-License-Identifier: EPL-2.0
-//! JSON coordinate transfer and input normalization for native self-loops.
+//! JSON coordinate transfer and input normalization for native routes.
 
+use crate::compound;
 use crate::property::{flag, node_flag};
 use crate::{ElkAlgorithm, ElkEdge, ElkGraph, ElkNode, ElkPoint, LayeringError, utility::option};
 use serde_json::Value;
@@ -165,13 +166,25 @@ impl Coordinates {
         }
     }
 
-    fn supplied_owner(&self, edge: &ElkEdge) -> Option<Frame> {
+    fn supplied_endpoints(&self, edge: &ElkEdge) -> Option<(usize, usize)> {
+        if edge.sections.is_empty()
+            || edge
+                .layout_options
+                .as_ref()
+                .is_some_and(|options| flag(options, "noLayout", false))
+        {
+            return None;
+        }
         let ([source], [target]) = (edge.sources.as_slice(), edge.targets.as_slice()) else {
             return None;
         };
         let shape_node = |id| self.nodes.get(id).or_else(|| self.ports.get(id));
-        let &owner = shape_node(source)?;
-        if owner == 0 || shape_node(target) != Some(&owner) || edge.sections.is_empty() {
+        Some((*shape_node(source)?, *shape_node(target)?))
+    }
+
+    fn supplied_loop_owner(&self, edge: &ElkEdge) -> Option<Frame> {
+        let (owner, target) = self.supplied_endpoints(edge)?;
+        if owner == 0 || owner != target {
             return None;
         }
         let frame = self.frames[owner];
@@ -180,12 +193,42 @@ impl Coordinates {
             return None;
         }
         let options = edge.layout_options.as_ref().unwrap_or(&Value::Null);
-        if flag(options, "noLayout", false)
-            || (frame.inside_loops && flag(options, "insideSelfLoops.yo", false))
-        {
+        if frame.inside_loops && flag(options, "insideSelfLoops.yo", false) {
             return None;
         }
         Some(frame)
+    }
+
+    fn is_supplied_compound(&self, edge: &ElkEdge) -> bool {
+        let Some((source, target)) = self.supplied_endpoints(edge) else {
+            return false;
+        };
+        if self.frames[source].disabled || self.frames[target].disabled {
+            return false;
+        }
+        let parent = |node: usize| self.frames[node].parent;
+        let container = compound::common_owner(source, target, parent);
+        compound::projecting_owner(source, target, container, parent)
+            .is_some_and(|owner| self.frames[owner].algorithm.routes_native_compound_edges())
+    }
+
+    fn normalize_shapes(&self, nodes: &mut [ElkNode]) {
+        for node in nodes {
+            let frame = self.frames[self.nodes[&node.id]];
+            node.x -= frame.shape_offset.x;
+            node.y -= frame.shape_offset.y;
+            if frame.root_shapes {
+                for port in &mut node.ports {
+                    port.x -= frame.origin.x;
+                    port.y -= frame.origin.y;
+                }
+                for label in &mut node.labels {
+                    label.x -= frame.origin.x;
+                    label.y -= frame.origin.y;
+                }
+            }
+            self.normalize_shapes(&mut node.children);
+        }
     }
 
     fn visit_edges(&self, graph: &mut ElkGraph, mut visit: impl FnMut(Frame, &mut ElkEdge)) {
@@ -284,14 +327,28 @@ pub(crate) fn layout(
         false,
     );
     let mut context = Coordinates::new(graph, algorithm);
+    let normalize_compound = flag(&graph.layout_options, compound::ROUTE_OPTION, false)
+        && graph
+            .edges_in_source_order()
+            .into_iter()
+            .any(|edge| context.is_supplied_compound(edge));
+    if normalize_compound {
+        context.normalize_shapes(&mut graph.children);
+    }
     let mut originals = Vec::new();
     context.visit_edges(graph, |parent, edge| {
-        let owner = retain_loops.then(|| context.supplied_owner(edge)).flatten();
+        let owner = retain_loops
+            .then(|| context.supplied_loop_owner(edge))
+            .flatten();
         if let Some(owner) = owner {
-            // The provider measures the supplied loop against the owner's
-            // input position, which can itself be in ROOT coordinates.
+            // With compound normalization the owner is already parent-local.
+            let shape_offset = if normalize_compound {
+                ElkPoint::default()
+            } else {
+                owner.shape_offset
+            };
             let offset = difference(
-                owner.shape_offset,
+                shape_offset,
                 parent.edge_offset(context.frames[owner.parent]),
             );
             translate_edge(edge, offset, true);

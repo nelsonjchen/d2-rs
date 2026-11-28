@@ -14,7 +14,7 @@ use super::color::{self, ConnectionGradient, Matrix, PathEndpoints, define_gradi
 use super::connection::{self, ConnectionPath, CrossingConnection, PathCommand};
 use super::element::{ThemableElement, Theme, resolve_theme_color};
 use super::geo::{self, Point, Vector};
-use super::label::{self, Position};
+use super::label::Position;
 use super::shape;
 use super::svgpath;
 use super::svgtext::{escape_text, format_float, scoped_id, svg_id};
@@ -936,6 +936,7 @@ fn connection_path<'a>(
         dst_arrow: &c.dst_arrow,
         src_width: stroke_width(c.src.as_str()),
         dst_width: stroke_width(c.dst.as_str()),
+        motion_tip: &c.motion_tip,
     }
 }
 
@@ -1957,12 +1958,7 @@ pub(crate) fn draw_shape(
         } else {
             sh.get_inner_box()
         };
-        let label_tl = position.get_point_on_box(
-            &b,
-            label::PADDING,
-            s.label_width as f64,
-            s.label_height as f64,
-        );
+        let label_tl = s.label_top_left(position, &b);
         if position.is_border() {
             let shape_pos = sketch.then_some(tl);
             label_mask = make_border_label_mask(

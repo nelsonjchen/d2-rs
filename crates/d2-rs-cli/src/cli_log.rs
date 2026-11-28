@@ -75,6 +75,22 @@ pub(crate) fn warn(message: &str) {
     pretty("\x1b[33mWARN \x1b[0m", message);
 }
 
+/// MCP uses Go's TextHandler on stderr, with local milliseconds and a quoted
+/// error attribute. This log uses the wall clock even for reproducible exports.
+pub(crate) fn mcp_session_error(error: &str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let time = timestamp(now.as_secs() as i64, false);
+    let (date_time, zone) = time.split_at(19);
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "time={date_time}.{:03}{zone} level=ERROR msg=\"server session ended with error\" error={}",
+        now.subsec_millis(),
+        d2_rs_core::quote_go_bytes(error.as_bytes()),
+    );
+}
+
 fn pretty(level: &str, message: &str) {
     // Explicit reproducible-clock control, shared with document exporters.
     // Ordinary invocations retain Go's local wall clock.
