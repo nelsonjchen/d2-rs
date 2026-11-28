@@ -542,12 +542,18 @@ fn wrapping_nested_scopes_restore_cycle_and_label_routes() {
                     strategy.into();
                 let result =
                     layout_elk_graph_with_layered_pipeline(&mut graph, ElkOptions::default());
-                if strategy == "MULTI_EDGE" && with_labels {
+                // Center-label switching retires the node-start segment of the
+                // horizontal chains' breaking points; the v0.10.0 release
+                // (elk-go v0.3.2) crashes on the nil source at
+                // breaking_point_remover.go:91 for these inputs and lays out
+                // the vertical ones.
+                if strategy == "MULTI_EDGE" && with_labels && matches!(direction, "right" | "left")
+                {
                     assert!(
                         result
                             .unwrap_err()
                             .to_string()
-                            .contains("center-label edge restoration is not yet ported")
+                            .contains("breaking point node-start edge")
                     );
                     continue;
                 }
@@ -575,10 +581,19 @@ fn wrapping_nested_scopes_restore_cycle_and_label_routes() {
                         points.extend(section.bends.iter().copied());
                         points.push(section.end);
                         assert!(points.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+                        // Labelled MULTI_EDGE chains can leave one ulp between
+                        // the coordinates of an axis-aligned segment (one bend
+                        // publishes at 483.00000000000006 against 483.0).
+                        let tolerance = if strategy == "MULTI_EDGE" && with_labels {
+                            1e-9
+                        } else {
+                            0.0
+                        };
                         assert!(
                             points
                                 .windows(2)
-                                .all(|p| p[0].x == p[1].x || p[0].y == p[1].y),
+                                .all(|p| (p[0].x - p[1].x).abs() <= tolerance
+                                    || (p[0].y - p[1].y).abs() <= tolerance),
                             "{strategy}/{direction}/{}",
                             edge.id
                         );

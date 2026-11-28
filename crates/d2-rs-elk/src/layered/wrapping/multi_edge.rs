@@ -561,24 +561,38 @@ fn drop_dummies(
     Ok(changed)
 }
 
-pub(crate) fn remove_breaking_points(arena: &mut LayeredArena, graph: LGraphId) {
+pub(crate) fn remove_breaking_points(
+    arena: &mut LayeredArena,
+    graph: LGraphId,
+) -> Result<(), LayeringError> {
     for layer in arena.graphs[graph as usize].layers.clone() {
         for node in arena.layers[layer as usize].nodes.clone() {
             let Some(id) = info_for(arena, node, false) else {
                 continue;
             };
             if arena.breaking_points.infos[id].next.is_none() {
-                remove_breaking_point(arena, id);
+                remove_breaking_point(arena, id)?;
             }
         }
     }
+    Ok(())
 }
 
-fn remove_breaking_point(arena: &mut LayeredArena, id: usize) {
+fn remove_breaking_point(arena: &mut LayeredArena, id: usize) -> Result<(), LayeringError> {
     let info = arena.breaking_points.infos[id].clone();
+    // breaking_point_remover.go:79: polyline routing also passes through
+    // both breaking-point dummies' positions.
+    let polyline = arena.graphs[arena.nodes[info.start as usize].graph as usize].polyline_routing;
+    let node_position = |node: LNodeId| Point {
+        x: arena.nodes[node as usize].position_x,
+        y: arena.nodes[node as usize].position_y,
+    };
     let mut bends = arena.edges[info.node_start_edge as usize]
         .bend_points
         .clone();
+    if polyline {
+        bends.push(node_position(info.start));
+    }
     bends.extend(
         arena.edges[info.start_end_edge as usize]
             .bend_points
@@ -586,6 +600,9 @@ fn remove_breaking_point(arena: &mut LayeredArena, id: usize) {
             .rev()
             .copied(),
     );
+    if polyline {
+        bends.push(node_position(info.end));
+    }
     bends.extend(
         arena.edges[info.original_edge as usize]
             .bend_points
@@ -595,7 +612,9 @@ fn remove_breaking_point(arena: &mut LayeredArena, id: usize) {
     arena.edges[info.original_edge as usize].bend_points = bends;
     let source = arena.edges[info.node_start_edge as usize]
         .source_port
-        .unwrap();
+        .ok_or(LayeringError::BreakingPointWithoutSource(
+            info.node_start_edge,
+        ))?;
     set_edge_source_port(arena, info.original_edge, source);
     let mut junctions = arena.edges[info.original_edge as usize]
         .junction_points
@@ -618,8 +637,9 @@ fn remove_breaking_point(arena: &mut LayeredArena, id: usize) {
     detach_node(arena, info.end);
     detach_node(arena, info.start);
     if let Some(prev) = info.prev {
-        remove_breaking_point(arena, prev);
+        remove_breaking_point(arena, prev)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -714,7 +734,7 @@ mod tests {
             process_breaking_points(&mut arena, root).unwrap();
             assert!(arena.graphs[root as usize].layers.len() < 9);
             join_long_edges(&mut arena, root).unwrap();
-            remove_breaking_points(&mut arena, root);
+            remove_breaking_points(&mut arena, root).unwrap();
             restore_reversed_edges_for_layout(&mut arena, root);
             assert_eq!(
                 arena.edges.iter().filter(|e| e.active).count(),

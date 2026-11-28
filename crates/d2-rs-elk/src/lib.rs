@@ -60,8 +60,8 @@ pub use layered::{
     order_layers_by_barycenter_with_model_order, pack_disconnected_components, pack_nested_graphs,
     place_layers_bk, place_layers_bk_with_alignment, place_layers_simple,
     postprocess_north_south_ports, preprocess_north_south_ports, refresh_implicit_port_positions,
-    route_orthogonal_edges, route_polyline_edges, sort_layers_by_input_model_order,
-    split_deep_cross_hierarchy_edges, split_long_edges,
+    route_layered_edges, route_orthogonal_edges, route_polyline_edges,
+    sort_layers_by_input_model_order, split_deep_cross_hierarchy_edges, split_long_edges,
 };
 pub use model::{ElkEdge, ElkEdgeSection, ElkGraph, ElkId, ElkLabel, ElkNode, ElkPoint, ElkPort};
 
@@ -1837,14 +1837,21 @@ fn reserve_loop_margins(arena: &mut LayeredArena, graph_id: LGraphId) -> Result<
                 };
                 let spacing =
                     arena.graphs[arena.nodes[node_id as usize].graph as usize].edge_label_spacing;
+                // placeOrthogonalRoutedLabels aligns the label with the
+                // routing slot, which is the bends' coordinate. The port
+                // anchors on the node border are not bends: with a negative
+                // nodeSelfLoop spacing the slot lies inside the node.
+                let bends = points
+                    .get(1..points.len().saturating_sub(1))
+                    .unwrap_or_default();
                 if side == PortSide::North {
-                    let baseline = points
+                    let baseline = bends
                         .iter()
                         .map(|point| point.y)
                         .fold(f64::INFINITY, f64::min);
                     Some((baseline - spacing - height, baseline - spacing))
                 } else {
-                    let baseline = points
+                    let baseline = bends
                         .iter()
                         .map(|point| point.y)
                         .fold(f64::NEG_INFINITY, f64::max);
@@ -2239,7 +2246,7 @@ fn run_root_scope_pipeline(
     trace_arena!("sizing", "calculate_graph_bounds", arena);
     if includes_children {
         let edge_edge_spacing = arena.graphs[root as usize].edge_edge_spacing_between_layers;
-        route_orthogonal_edges(
+        route_layered_edges(
             arena,
             root,
             options.node_spacing,
@@ -2250,7 +2257,7 @@ fn run_root_scope_pipeline(
         layered::for_each_separate_component(arena, root, |arena, component| {
             let edge_edge_spacing =
                 arena.graphs[component as usize].edge_edge_spacing_between_layers;
-            route_orthogonal_edges(
+            route_layered_edges(
                 arena,
                 component,
                 options.node_spacing,
@@ -2273,7 +2280,7 @@ fn run_root_scope_pipeline(
     trace_arena!("self_loops", "restore_edges_after_routing", arena);
     if layered::wrapping::is_multi_edge(arena, root) {
         join_long_edges(arena, root)?;
-        layered::wrapping::remove_breaking_points(arena, root);
+        layered::wrapping::remove_breaking_points(arena, root)?;
     }
     postprocess_north_south_ports(arena, root);
     trace_phase!("routing", "north_south_port_postprocessor");
@@ -2424,7 +2431,7 @@ fn finish_nested_graph_scope(
     trace_phase!("nested", "calculate_graph_bounds");
     trace_arena!("nested", "calculate_graph_bounds", arena);
     let edge_edge_spacing = arena.graphs[graph_id as usize].edge_edge_spacing_between_layers;
-    route_orthogonal_edges(
+    route_layered_edges(
         arena,
         graph_id,
         rank_spacing,
@@ -2438,7 +2445,7 @@ fn finish_nested_graph_scope(
     trace_arena!("self_loops", "restore_edges_after_routing", arena);
     if layered::wrapping::is_multi_edge(arena, graph_id) {
         join_long_edges(arena, graph_id)?;
-        layered::wrapping::remove_breaking_points(arena, graph_id);
+        layered::wrapping::remove_breaking_points(arena, graph_id)?;
     }
     postprocess_north_south_ports(arena, graph_id);
     trace_phase!("nested", "north_south_port_postprocessor");

@@ -342,6 +342,9 @@ pub struct LGraph {
     pub favor_straight_edges: bool,
     /// Whether ELK's default BK edge-straightening threshold is enabled.
     pub bk_edge_straightening: bool,
+    /// Whether `elk.edgeRouting` selects elk-go's PolylineEdgeRouter (and
+    /// the polyline variants of its routing-dependent processors).
+    pub polyline_routing: bool,
     /// Target aspect ratio used by the simple connected-component row placer.
     pub aspect_ratio: f64,
     /// Gap between packed connected components.
@@ -1065,6 +1068,8 @@ impl LayeredArena {
             model_order_barycenter::Options::parse(&graph.layout_options);
         arena.graphs[root as usize].wrapping = wrapping::Options::parse(&graph.layout_options);
         arena.graphs[root as usize].merge_edges = parse_merge_edges(&graph.layout_options);
+        arena.graphs[root as usize].polyline_routing =
+            parse_polyline_routing(&graph.layout_options);
         arena.graphs[root as usize].consider_model_order =
             parse_consider_model_order(&graph.layout_options);
         arena.graphs[root as usize].cycle_breaking_model_order =
@@ -1407,12 +1412,6 @@ impl LayeredArena {
             ));
         }
 
-        if !pending.is_empty() && wrapping::is_multi_edge(self, graph_id) {
-            return Err(LayeringError::Import(
-                "elk-wrappingStrategy=MULTI_EDGE: center-label edge restoration is not yet ported"
-                    .into(),
-            ));
-        }
         pending.stable_sort_by_key(|entry| edge_visit_order[&entry.1]);
         for (
             edge_id,
@@ -1942,6 +1941,7 @@ impl LayeredArena {
                 parse_bk_edge_straightening(nested_options),
             );
             self.graphs[nested as usize].includes_children = nested_includes_children;
+            self.graphs[nested as usize].polyline_routing = parse_polyline_routing(nested_options);
             self.graphs[nested as usize].layering_strategy =
                 parse_layering_strategy(nested_options);
             self.graphs[nested as usize].coffman_graham_layer_bound =
@@ -4924,6 +4924,15 @@ fn parse_favor_straight_edges(options: &serde_json::Value) -> bool {
         })
 }
 
+/// `elk.edgeRouting`: provider.go selects PolylineEdgeRouter for POLYLINE.
+fn parse_polyline_routing(options: &serde_json::Value) -> bool {
+    options
+        .get("elk.edgeRouting")
+        .or_else(|| options.get("org.eclipse.elk.edgeRouting"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|routing| routing.eq_ignore_ascii_case("POLYLINE"))
+}
+
 fn parse_bk_edge_straightening(options: &serde_json::Value) -> bool {
     options
         .get("elk.layered.nodePlacement.bk.edgeStraightening")
@@ -4983,6 +4992,11 @@ pub enum LayeringError {
     /// ELK cannot sort a fixed-order port that has no side.
     #[error("layered: cannot sort a port with undefined side")]
     PortWithUndefinedSide,
+    /// A breaking point's node-start segment was retired before
+    /// BreakingPointRemover ran (center-label switching can do this). elk-go
+    /// dereferences its nil source at breaking_point_remover.go:91 and crashes.
+    #[error("layered: breaking point node-start edge {0} has no source")]
+    BreakingPointWithoutSource(LEdgeId),
 }
 
 pub(crate) fn owner_in_graph(
@@ -7053,7 +7067,10 @@ pub(crate) fn merge_hyperedge_dummies(
         &format!("graphs[{graph}]"),
         &arena.graphs[graph as usize].has_hyperedges.to_string(),
     );
-    if !arena.graphs[graph as usize].has_hyperedges {
+    // Only OrthogonalEdgeRouter's ProcessorConfiguration schedules the
+    // HyperedgeDummyMerger (p5edges/orthogonal_edge_router.go:34).
+    if !arena.graphs[graph as usize].has_hyperedges || arena.graphs[graph as usize].polyline_routing
+    {
         return Ok(());
     }
     hyperedge_merger::merge(arena, graph)
@@ -7110,7 +7127,9 @@ pub fn remove_center_edge_label_dummies(
         if !layer_ids.contains(&layer_id) {
             continue;
         }
-        join_edge_segments_at_dummy(arena, dummy)?;
+        // label_dummy_remover.go:59: JoinLongEdgeAt(..., routing == POLYLINE).
+        let add_unnecessary = arena.graphs[graph_id as usize].polyline_routing;
+        join_edge_segments_at_dummy_with(arena, dummy, add_unnecessary)?;
         arena.layers[layer_id as usize]
             .nodes
             .retain(|node| *node != dummy);
@@ -7125,6 +7144,20 @@ fn join_edge_segments_at_dummy(
     arena: &mut LayeredArena,
     dummy: LNodeId,
 ) -> Result<(), LayeringError> {
+    join_edge_segments_at_dummy_with(arena, dummy, false)
+}
+
+/// `JoinLongEdgeAt` with its `addUnnecessary` argument: when set, each
+/// surviving edge first receives the dummy's first-port anchor as a bend.
+fn join_edge_segments_at_dummy_with(
+    arena: &mut LayeredArena,
+    dummy: LNodeId,
+    add_unnecessary: bool,
+) -> Result<(), LayeringError> {
+    let unnecessary = arena.nodes[dummy as usize]
+        .ports
+        .first()
+        .map(|port| absolute_port_anchor(arena, *port));
     let west = arena.nodes[dummy as usize]
         .ports
         .iter()
@@ -7183,6 +7216,9 @@ fn join_edge_segments_at_dummy(
         }
         arena.edges[surviving as usize].target = target;
         arena.edges[surviving as usize].target_port = target_port;
+        if add_unnecessary && let Some(point) = unnecessary {
+            arena.edges[surviving as usize].bend_points.push(point);
+        }
         arena.edges[surviving as usize]
             .bend_points
             .extend(dropped_bends);
@@ -7803,6 +7839,411 @@ fn route_polyline_edges_with_mode(
     }
     arena.graphs[graph_id as usize].width = x_position;
     Ok(())
+}
+
+const POLYLINE_SLOPED_EDGE_ZONE_WIDTH: f64 = 2.0;
+const POLYLINE_SELF_LOOP_CORNER_DISTANCE: f64 = 10.0;
+const POLYLINE_SELF_LOOP_CORNER_TOLERANCE: f64 = 0.01;
+
+/// Go's `math.Min`: NaN wins.
+fn go_min(first: f64, second: f64) -> f64 {
+    if first.is_nan() || second.is_nan() {
+        f64::NAN
+    } else {
+        first.min(second)
+    }
+}
+
+/// Go's `math.Max`: NaN wins.
+fn go_max(first: f64, second: f64) -> f64 {
+    if first.is_nan() || second.is_nan() {
+        f64::NAN
+    } else {
+        first.max(second)
+    }
+}
+
+/// Pinned Go arm64 fuses `x*y + z` into FMADD wherever an add consumes a
+/// multiply; amd64 and wasm keep the two roundings.
+fn polyline_mul_add(first: f64, second: f64, addend: f64) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        first.mul_add(second, addend)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        first * second + addend
+    }
+}
+
+/// Routes D2's layered phase 5 with the router `elk.edgeRouting` selects.
+pub fn route_layered_edges(
+    arena: &mut LayeredArena,
+    graph_id: LGraphId,
+    node_spacing: f64,
+    edge_spacing: f64,
+    edge_node_spacing: f64,
+) -> Result<(), LayeringError> {
+    if arena
+        .graphs
+        .get(graph_id as usize)
+        .is_some_and(|graph| graph.polyline_routing)
+    {
+        return route_elk_polyline_layers(arena, graph_id, node_spacing, edge_spacing);
+    }
+    route_orthogonal_edges(
+        arena,
+        graph_id,
+        node_spacing,
+        edge_spacing,
+        edge_node_spacing,
+    )
+}
+
+/// elk-go v0.3.2 `p5edges/polyline_edge_router.go` `PolylineEdgeRouter.Process`.
+fn route_elk_polyline_layers(
+    arena: &mut LayeredArena,
+    graph_id: LGraphId,
+    node_spacing: f64,
+    edge_spacing: f64,
+) -> Result<(), LayeringError> {
+    if graph_id as usize >= arena.graphs.len() {
+        return Err(LayeringError::UnknownGraph(graph_id));
+    }
+    let sloped_zone_width = POLYLINE_SLOPED_EDGE_ZONE_WIDTH;
+    let edge_space_factor = go_min(1.0, edge_spacing / node_spacing);
+    let slope_factor = POLYLINE_LAYER_SPACE_FACTOR * edge_space_factor;
+    let mut created_junction_points = BTreeSet::<(u64, u64)>::new();
+    let layer_ids = arena.graphs[graph_id as usize].layers.clone();
+    let mut x_position = 0.0;
+    if let Some(&first_layer) = layer_ids.first() {
+        let y_difference = polyline_west_in_layer_y_difference(arena, first_layer);
+        x_position = slope_factor * y_difference;
+    }
+    for (layer_index, &layer_id) in layer_ids.iter().enumerate() {
+        let nodes = arena.layers[layer_id as usize].nodes.clone();
+        let external_layer = all_external_west_or_east_ports(arena, &nodes);
+        if external_layer && x_position > 0.0 {
+            x_position -= node_spacing;
+        }
+        let layer_width = layer_width(arena, layer_id);
+        arena.layers[layer_id as usize].width = layer_width;
+        place_nodes_horizontally(arena, layer_id, x_position, layer_width);
+        let mut maximum_vertical_difference: f64 = 0.0;
+        for &node_id in &nodes {
+            let mut maximum_current_output_difference: f64 = 0.0;
+            for edge_id in arena.node_outgoing_edges(node_id) {
+                let (Some(source_port), Some(target_port)) = (
+                    arena.edges[edge_id as usize].source_port,
+                    arena.edges[edge_id as usize].target_port,
+                ) else {
+                    continue;
+                };
+                let mut source_position = absolute_port_anchor(arena, source_port).y;
+                let mut target_position = absolute_port_anchor(arena, target_port).y;
+                let target_node = arena.ports[target_port as usize].node;
+                let self_loop = arena.ports[source_port as usize].node == target_node;
+                if arena.nodes[node_id as usize].layer == arena.nodes[target_node as usize].layer
+                    && !self_loop
+                {
+                    polyline_in_layer_edge(
+                        arena,
+                        edge_id,
+                        x_position,
+                        slope_factor * (source_position - target_position).abs(),
+                    );
+                    if arena.ports[source_port as usize].side == PortSide::West {
+                        source_position = 0.0;
+                        target_position = 0.0;
+                    }
+                }
+                maximum_current_output_difference = go_max(
+                    maximum_current_output_difference,
+                    (target_position - source_position).abs(),
+                );
+            }
+            if matches!(
+                arena.nodes[node_id as usize].node_type,
+                LayeredNodeType::Normal
+                    | LayeredNodeType::Label
+                    | LayeredNodeType::LongEdge
+                    | LayeredNodeType::NorthSouthPort
+                    | LayeredNodeType::BreakingPoint
+            ) {
+                polyline_process_node(
+                    arena,
+                    node_id,
+                    x_position,
+                    sloped_zone_width,
+                    &mut created_junction_points,
+                );
+            }
+            maximum_vertical_difference = go_max(
+                maximum_vertical_difference,
+                maximum_current_output_difference,
+            );
+        }
+        let has_next = layer_index + 1 < layer_ids.len();
+        if has_next {
+            let next_difference =
+                polyline_west_in_layer_y_difference(arena, layer_ids[layer_index + 1]);
+            maximum_vertical_difference = go_max(maximum_vertical_difference, next_difference);
+        }
+        let layer_spacing = if !external_layer && has_next {
+            polyline_mul_add(slope_factor, maximum_vertical_difference, node_spacing)
+        } else {
+            slope_factor * maximum_vertical_difference
+        };
+        x_position += layer_width + layer_spacing;
+    }
+    arena.graphs[graph_id as usize].width = x_position;
+    Ok(())
+}
+
+fn polyline_process_node(
+    arena: &mut LayeredArena,
+    node_id: LNodeId,
+    layer_left_position: f64,
+    maximum_acceptable_difference: f64,
+    created_junction_points: &mut BTreeSet<(u64, u64)>,
+) {
+    let Some(layer_id) = arena.nodes[node_id as usize].layer else {
+        return;
+    };
+    let layer_right_position = layer_left_position + arena.layers[layer_id as usize].width;
+    let north_south_origin = (arena.nodes[node_id as usize].node_type
+        == LayeredNodeType::NorthSouthPort)
+        .then(|| {
+            arena
+                .north_south_port_dummies
+                .iter()
+                .find(|dummy| dummy.node == node_id)
+                .map(|dummy| dummy.origin_port)
+        })
+        .flatten();
+    let ports = arena.nodes[node_id as usize].ports.clone();
+    for port_id in ports {
+        let mut absolute_anchor = absolute_port_anchor(arena, port_id);
+        if let Some(origin) = north_south_origin {
+            absolute_anchor.x = absolute_port_anchor(arena, origin).x;
+            arena.nodes[node_id as usize].position_x = absolute_anchor.x;
+        }
+        let bend_x = match arena.ports[port_id as usize].side {
+            PortSide::East => layer_right_position,
+            PortSide::West => layer_left_position,
+            _ => continue,
+        };
+        let bend_point = Point {
+            x: bend_x,
+            y: absolute_anchor.y,
+        };
+        if (absolute_anchor.x - bend_point.x).abs() <= maximum_acceptable_difference
+            && !polyline_is_in_layer_dummy(arena, node_id)
+        {
+            continue;
+        }
+        let port = &arena.ports[port_id as usize];
+        let connected = port
+            .incoming_edges
+            .iter()
+            .chain(port.outgoing_edges.iter())
+            .copied()
+            .filter(|edge| arena.edges[*edge as usize].active)
+            .collect::<Vec<_>>();
+        let add_junction_point = connected.len() > 1;
+        for edge_id in connected {
+            let edge = &arena.edges[edge_id as usize];
+            let other_port = if edge.source_port == Some(port_id) {
+                edge.target_port
+            } else {
+                edge.source_port
+            };
+            let Some(other_port) = other_port else {
+                continue;
+            };
+            if (absolute_port_anchor(arena, other_port).y - bend_point.y).abs()
+                > POLYLINE_MINIMUM_VERTICAL_DIFFERENCE
+            {
+                polyline_add_bend_point(
+                    arena,
+                    edge_id,
+                    bend_point,
+                    add_junction_point,
+                    port_id,
+                    created_junction_points,
+                );
+            }
+        }
+    }
+}
+
+fn polyline_in_layer_edge(
+    arena: &mut LayeredArena,
+    edge_id: LEdgeId,
+    layer_position: f64,
+    edge_spacing: f64,
+) {
+    let (Some(source_port), Some(target_port)) = (
+        arena.edges[edge_id as usize].source_port,
+        arena.edges[edge_id as usize].target_port,
+    ) else {
+        return;
+    };
+    let source_y = absolute_port_anchor(arena, source_port).y;
+    let middle_y = (source_y + absolute_port_anchor(arena, target_port).y) / 2.0;
+    let bend_x = if arena.ports[source_port as usize].side == PortSide::East {
+        let source_node = arena.ports[source_port as usize].node;
+        let layer_width = arena.nodes[source_node as usize]
+            .layer
+            .map_or(0.0, |layer| arena.layers[layer as usize].width);
+        layer_position + layer_width + edge_spacing
+    } else {
+        layer_position - edge_spacing
+    };
+    insert_bend_at_front(
+        &mut arena.edges[edge_id as usize].bend_points,
+        Point {
+            x: bend_x,
+            y: middle_y,
+        },
+    );
+}
+
+fn polyline_west_in_layer_y_difference(arena: &LayeredArena, layer_id: LayerId) -> f64 {
+    let mut maximum: f64 = 0.0;
+    for &node_id in &arena.layers[layer_id as usize].nodes {
+        for edge_id in arena.node_outgoing_edges(node_id) {
+            let edge = &arena.edges[edge_id as usize];
+            let (Some(source_port), Some(target_port)) = (edge.source_port, edge.target_port)
+            else {
+                continue;
+            };
+            let target_node = arena.ports[target_port as usize].node;
+            if arena.nodes[target_node as usize].layer == Some(layer_id)
+                && arena.ports[source_port as usize].side == PortSide::West
+            {
+                maximum = go_max(
+                    maximum,
+                    (absolute_port_anchor(arena, target_port).y
+                        - absolute_port_anchor(arena, source_port).y)
+                        .abs(),
+                );
+            }
+        }
+    }
+    maximum
+}
+
+fn polyline_edge_is_in_layer(arena: &LayeredArena, edge_id: LEdgeId) -> bool {
+    let edge = &arena.edges[edge_id as usize];
+    let (Some(source_port), Some(target_port)) = (edge.source_port, edge.target_port) else {
+        return false;
+    };
+    let source = arena.ports[source_port as usize].node;
+    let target = arena.ports[target_port as usize].node;
+    source != target && arena.nodes[source as usize].layer == arena.nodes[target as usize].layer
+}
+
+fn polyline_add_bend_point(
+    arena: &mut LayeredArena,
+    edge_id: LEdgeId,
+    bend_point: Point,
+    add_junction_point: bool,
+    current_port: LPortId,
+    created_junction_points: &mut BTreeSet<(u64, u64)>,
+) {
+    let edge = &arena.edges[edge_id as usize];
+    let self_loop = match (edge.source_port, edge.target_port) {
+        (Some(source), Some(target)) => {
+            arena.ports[source as usize].node == arena.ports[target as usize].node
+        }
+        _ => false,
+    };
+    if (!polyline_edge_is_in_layer(arena, edge_id)
+        && absolute_port_anchor(arena, current_port) == bend_point)
+        || self_loop
+    {
+        return;
+    }
+    let source_is_current = edge.source_port == Some(current_port);
+    let edge = &mut arena.edges[edge_id as usize];
+    if source_is_current {
+        insert_bend_at_front(&mut edge.bend_points, bend_point);
+    } else {
+        edge.bend_points.push(bend_point);
+    }
+    if add_junction_point
+        && created_junction_points.insert((bend_point.x.to_bits(), bend_point.y.to_bits()))
+    {
+        edge.junction_points.push(bend_point);
+    }
+}
+
+fn polyline_is_in_layer_dummy(arena: &LayeredArena, node_id: LNodeId) -> bool {
+    if arena.nodes[node_id as usize].node_type != LayeredNodeType::LongEdge {
+        return false;
+    }
+    arena.nodes[node_id as usize].ports.iter().any(|port_id| {
+        let port = &arena.ports[*port_id as usize];
+        port.incoming_edges
+            .iter()
+            .chain(port.outgoing_edges.iter())
+            .any(|edge_id| polyline_edge_is_in_layer(arena, *edge_id))
+    })
+}
+
+/// `PolylineSelfLoopRouter.cutCorners` (loops/routing/polyline_router.go:71).
+/// The first and last points are endpoints and are not returned.
+fn cut_polyline_corners(points: &[Point], distance: f64) -> Vec<Point> {
+    if points.len() <= 2 {
+        return Vec::new();
+    }
+    let near_zero_to_zero = |mut point: Point| {
+        if (-POLYLINE_SELF_LOOP_CORNER_TOLERANCE..=POLYLINE_SELF_LOOP_CORNER_TOLERANCE)
+            .contains(&point.x)
+        {
+            point.x = 0.0;
+        }
+        if (-POLYLINE_SELF_LOOP_CORNER_TOLERANCE..=POLYLINE_SELF_LOOP_CORNER_TOLERANCE)
+            .contains(&point.y)
+        {
+            point.y = 0.0;
+        }
+        point
+    };
+    let java_signum = |value: f64| {
+        if value > 0.0 {
+            1.0
+        } else if value < 0.0 {
+            -1.0
+        } else {
+            value
+        }
+    };
+    let mut result = Vec::with_capacity(2 * (points.len() - 2));
+    for index in 1..points.len() - 1 {
+        let (previous, corner, next) = (points[index - 1], points[index], points[index + 1]);
+        let offset1 = near_zero_to_zero(Point {
+            x: previous.x - corner.x,
+            y: previous.y - corner.y,
+        });
+        let offset2 = near_zero_to_zero(Point {
+            x: next.x - corner.x,
+            y: next.y - corner.y,
+        });
+        let mut effective_distance = distance;
+        effective_distance = go_min(effective_distance, (offset1.x + offset1.y).abs() / 2.0);
+        effective_distance = go_min(effective_distance, (offset2.x + offset2.y).abs() / 2.0);
+        result.push(Point {
+            x: corner.x + java_signum(offset1.x) * effective_distance,
+            y: corner.y + java_signum(offset1.y) * effective_distance,
+        });
+        result.push(Point {
+            x: corner.x + java_signum(offset2.x) * effective_distance,
+            y: corner.y + java_signum(offset2.y) * effective_distance,
+        });
+    }
+    result
 }
 
 /// Runs elk-go's interleaved P5 node placement and orthogonal routing loop.
@@ -8839,6 +9280,21 @@ fn edge_route_points_in_frame(
             return Err(LayeringError::PortWithUndefinedSide);
         }
         route.extend([target_outer, target]);
+        if arena.graphs[node.graph as usize].polyline_routing {
+            // selfloop_router.go:40 RoutePolyline: the orthogonal bends,
+            // framed by the node-local port anchors, with their corners cut.
+            let end = route.len() - 1;
+            let mut with_endpoints = Vec::with_capacity(route.len());
+            with_endpoints.push(local_anchor(edge.source_port, true));
+            with_endpoints.extend_from_slice(&route[1..end]);
+            with_endpoints.push(local_anchor(edge.target_port, false));
+            let bends = cut_polyline_corners(&with_endpoints, POLYLINE_SELF_LOOP_CORNER_DISTANCE);
+            let (first, final_point) = (route[0], route[end]);
+            route.clear();
+            route.push(first);
+            route.extend(bends);
+            route.push(final_point);
+        }
         let last = route.len() - 1;
         for point in &mut route[1..last] {
             point.x = if !node_local
@@ -9007,7 +9463,11 @@ fn edge_route_points_in_frame(
                                 arena.nodes[node as usize].node_type
                                     == LayeredNodeType::ExternalPort
                             });
-                        if !crosses_hierarchy_boundary {
+                        // Without HierarchicalPortOrthogonalEdgeRouter (polyline
+                        // routing), compound.go:840 keeps the hierarchy-port bend.
+                        if !crosses_hierarchy_boundary
+                            || arena.graphs[root as usize].polyline_routing
+                        {
                             joined.push(source_point);
                         }
                     }
@@ -9016,12 +9476,16 @@ fn edge_route_points_in_frame(
                 last_point = Some(bends.last().copied().unwrap_or(source_point));
                 last_segment_target = Some(segment.target);
             }
-            if joined.last().is_none_or(|last: &Point| {
-                (last.x - target_anchor.x).abs() > 1e-9 || (last.y - target_anchor.y).abs() > 1e-9
-            }) {
-                joined.push(target_anchor);
+            // CompoundGraphPostprocessor keeps every joined bend, and the
+            // section always ends at the target anchor, even where the final
+            // bend coincides with it (compound.go:829).
+            joined.push(target_anchor);
+            // compound.go joins bends verbatim. The orthogonal pipeline drops
+            // collinear joints left by its hierarchy-port alignment; polyline
+            // routes keep every bend, including collinear ones.
+            if !arena.graphs[root as usize].polyline_routing {
+                remove_collinear_route_points(&mut joined, &edge.junction_points);
             }
-            remove_collinear_route_points(&mut joined, &edge.junction_points);
             if source_publication {
                 let offset = coordinates::hierarchy_edge_offset_y(arena, edge);
                 let offset_x = flow.as_ref().map_or_else(
@@ -9329,7 +9793,11 @@ fn remove_collinear_route_points(points: &mut Vec<Point>, junctions: &[Point]) {
         let next = points[index + 1];
         let collinear = (previous.x == current.x && current.x == next.x)
             || (previous.y == current.y && current.y == next.y);
-        if collinear && !junctions.contains(&current) {
+        // A bend that coincides with its neighbour is not a collinear interior
+        // point: compound.go joins segment bends verbatim, so a zero-length
+        // segment survives into the route (and fails render validation).
+        let zero_length = current == previous || current == next;
+        if collinear && !zero_length && !junctions.contains(&current) {
             points.remove(index);
             index = index.saturating_sub(1).max(1);
         } else {
@@ -18681,6 +19149,136 @@ mod tests {
         assert_eq!(arena.nodes[1].position_x, 36.0);
         assert_eq!(arena.graphs[root as usize].width, 46.0);
         assert_eq!(arena.edges[0].bend_points, vec![Point { x: 10.0, y: 0.0 }]);
+    }
+
+    /// elk-go v0.3.2 p5edges/polyline_edge_router_test.go
+    /// TestPolylineEdgeRouterRoutesAcrossLayersAndReservesSlopeSpace.
+    #[test]
+    fn elk_polyline_router_reserves_slope_space_between_layers() {
+        let mut source = node("source");
+        source.width = 10.0;
+        source.height = 10.0;
+        source.ports.push(ElkPort {
+            id: "source.port".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            layout_options: json!({"org.eclipse.elk.port.side": "EAST"}),
+        });
+        let mut target = node("target");
+        target.width = 10.0;
+        target.height = 10.0;
+        target.ports.push(ElkPort {
+            id: "target.port".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            layout_options: json!({"org.eclipse.elk.port.side": "WEST"}),
+        });
+        let elk = graph(vec![source, target], vec![("source.port", "target.port")]);
+        let (mut arena, root) = LayeredArena::from_elk_graph(&elk).unwrap();
+        arena.nodes[1].position_y = 30.0;
+        assign_longest_path_layers(&mut arena, root).unwrap();
+        super::route_elk_polyline_layers(&mut arena, root, 20.0, 10.0).unwrap();
+        assert_eq!(arena.nodes[1].position_x, 36.0);
+        assert_eq!(arena.graphs[root as usize].width, 46.0);
+        assert_eq!(arena.edges[0].bend_points, vec![Point { x: 10.0, y: 0.0 }]);
+    }
+
+    /// elk-go v0.3.2 TestPolylineEdgeRouterAddsThreePointsForInLayerEdge:
+    /// the in-layer bend sits 0.4 * min(1, 10/20) * |dy| beyond the layer.
+    #[test]
+    fn elk_polyline_router_adds_three_points_for_in_layer_edge() {
+        let mut source = node("source");
+        source.width = 20.0;
+        source.height = 20.0;
+        source.ports.push(ElkPort {
+            id: "source.port".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            layout_options: json!({"org.eclipse.elk.port.side": "EAST"}),
+        });
+        let mut target = node("target");
+        target.width = 20.0;
+        target.height = 20.0;
+        target.ports.push(ElkPort {
+            id: "target.port".into(),
+            x: 0.0,
+            y: 30.0,
+            width: 0.0,
+            height: 0.0,
+            layout_options: json!({"org.eclipse.elk.port.side": "EAST"}),
+        });
+        let elk = graph(vec![source, target], vec![]);
+        let (mut arena, root) = LayeredArena::from_elk_graph(&elk).unwrap();
+        assign_longest_path_layers(&mut arena, root).unwrap();
+        arena.edges.push(super::LEdge {
+            source: 0,
+            target: 1,
+            source_port: Some(0),
+            target_port: Some(1),
+            reversed: false,
+            active: true,
+            bend_points: Vec::new(),
+            junction_points: Vec::new(),
+            hierarchy_segments: Vec::new(),
+        });
+        arena.ports[0].outgoing_edges.push(0);
+        arena.ports[1].incoming_edges.push(0);
+        super::route_elk_polyline_layers(&mut arena, root, 20.0, 10.0).unwrap();
+        assert_eq!(
+            arena.edges[0].bend_points,
+            vec![
+                Point { x: 20.0, y: 0.0 },
+                Point { x: 26.0, y: 15.0 },
+                Point { x: 20.0, y: 30.0 },
+            ]
+        );
+    }
+
+    /// elk-go v0.3.2 loops/routing/polyline_router_test.go
+    /// TestCutPolylineCornersMatchesUpstream.
+    #[test]
+    fn polyline_self_loop_corners_match_upstream() {
+        let p = |x: f64, y: f64| Point { x, y };
+        let input = [
+            p(0.0, 0.0),
+            p(100.0, 0.0),
+            p(100.0, 100.0),
+            p(-100.0, 100.0),
+            p(-100.0, -100.0),
+            p(0.0, -100.0),
+        ];
+        assert_eq!(
+            super::cut_polyline_corners(&input, 10.0),
+            vec![
+                p(90.0, 0.0),
+                p(100.0, 10.0),
+                p(100.0, 90.0),
+                p(90.0, 100.0),
+                p(-90.0, 100.0),
+                p(-100.0, 90.0),
+                p(-100.0, -90.0),
+                p(-90.0, -100.0),
+            ]
+        );
+        assert_eq!(
+            super::cut_polyline_corners(&input, 80.0),
+            vec![
+                p(50.0, 0.0),
+                p(100.0, 50.0),
+                p(100.0, 50.0),
+                p(50.0, 100.0),
+                p(-20.0, 100.0),
+                p(-100.0, 20.0),
+                p(-100.0, -50.0),
+                p(-50.0, -100.0),
+            ]
+        );
     }
 
     #[test]
