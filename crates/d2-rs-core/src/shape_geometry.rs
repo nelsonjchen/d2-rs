@@ -57,7 +57,8 @@ pub fn inner_box(shape: ShapeKind, outer: Rect, cloud_aspect: f64) -> Rect {
             } else {
                 cloud_aspect
             };
-            let (dx, dy, w, h) = if aspect > (1.0 + 0.819 / 0.548) / 2.0 {
+            let (dx, dy, w, h) = if aspect > f64::from_bits(0x3ff3f4c9cf6a82ce) {
+                // Go's exact constant (1 + 0.819/0.548) / 2.
                 (0.085, 0.409, 0.819, 0.548)
             } else if aspect < (1.0 + 0.549 / 0.820) / 2.0 {
                 (0.228, 0.179, 0.549, 0.820)

@@ -108,6 +108,11 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
         }
     }
 
+    /// Whether the next accepted commit constructs a new request.
+    pub(super) fn request_pending(&self) -> bool {
+        self.new_request_pending
+    }
+
     pub(super) fn begin_unbound_request(&mut self) {
         self.new_request_pending = true;
     }

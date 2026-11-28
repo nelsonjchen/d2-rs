@@ -102,6 +102,35 @@ impl GapReductionOutcome {
 
 pub(super) type GapTrialSnapshot = super::trial_geometry::TrialGeometrySnapshot;
 
+/// gap_noop_replay.go: once two consecutive real outer commits ran from an
+/// unchanged state, were accepted, left every checkpointed field exactly as
+/// they found it and charged equal work, every later commit after an
+/// operation that changed nothing starts from that same state and
+/// checkpoint content and would repeat them exactly. A replay charges those
+/// units at once (`WorkGuard::add` fails exactly where the steps would) and
+/// records the acceptance. Any other outcome ends the streak.
+#[derive(Default)]
+struct GapNoopReplay {
+    streak: u32,
+    units: i64,
+}
+impl GapNoopReplay {
+    fn replayable(&self) -> bool {
+        self.streak >= 2
+    }
+    fn finish(&mut self, fixed_point: bool, units: i64) {
+        if !fixed_point || units <= 0 {
+            *self = Self::default();
+            return;
+        }
+        if self.streak > 0 && units != self.units {
+            self.streak = 0;
+        }
+        self.streak += 1;
+        self.units = units;
+    }
+}
+
 impl ArenaGraph {
     pub(super) fn gap_herd_node(&self, node: NodeId) -> NodeId {
         // gapreduction.go301–333 reads the actual vessel's HerdAssignment.
@@ -1631,6 +1660,7 @@ impl ArenaGraph {
                 })
         });
         let mut changed = false;
+        let mut noops = GapNoopReplay::default();
         for node in nodes {
             // Recovered `Nodes.GapNormalization` excludes both tree-owned
             // nodes and hierarchy members before constructing its
@@ -1642,6 +1672,27 @@ impl ArenaGraph {
             {
                 continue;
             }
+            // gapReductionPrelude: with no connected node ahead the reduction
+            // returns before its first geometry change or work charge.
+            let prelude_noop = self
+                .nearest_connected_ahead(node, horizontal, forwards)
+                .is_none();
+            if prelude_noop && noops.replayable() {
+                // The skipped iteration would charge its operation step and
+                // then exactly the fixed-point commit's units.
+                work.check_context(self)?;
+                if self.cell_size == 0.0 {
+                    self.compute_cell_size();
+                }
+                #[cfg(feature = "diagnostic-traces")]
+                self.trace_gap_pass("before", node, horizontal, forwards);
+                work.guard.add(1 + noops.units)?;
+                changed = true;
+                #[cfg(feature = "diagnostic-traces")]
+                self.trace_gap_pass("after", node, horizontal, forwards);
+                continue;
+            }
+            let begin = (!work.request_pending()).then(|| self.geometry_fingerprint());
             // Nodes.GapNormalization wraps each node attempt in an outer
             // AffectContainers transaction. Commit refits ordinary
             // containers even when reduceGapToNeighbors made no inner move;
@@ -1682,30 +1733,55 @@ impl ArenaGraph {
                 work,
                 &mut candidate_checkpoint,
             )?;
+            drop(candidate_checkpoint);
+            let operation_unchanged = !work.request_pending()
+                && begin
+                    .as_ref()
+                    .is_some_and(|begin| begin.same(&self.geometry_fingerprint()));
+            if operation_unchanged && noops.replayable() {
+                work.guard.add(noops.units)?;
+                changed = true;
+                #[cfg(feature = "diagnostic-traces")]
+                self.trace_gap_pass("after", node, horizontal, forwards);
+                continue;
+            }
             // Transaction.Commit runs repositionContainers followed by
             // Graph.SyncClusters/SyncSequences for every queued operation,
             // including a gap attempt whose inner reduction was a no-op.
             // The publication is observable for half-pixel aggregate ties,
             // so keep it outside the `moved` branch.
             let _ = moved;
+            let used_before = work.guard.used();
             // Transaction.Commit performs this refit before its final
             // SyncClusters/SyncSequences publication.
             work.check_context(self)?;
-            if !work.refit_containers(self, checkpoint)? {
-                checkpoint.rollback(self);
-                continue;
-            }
-            self.sync_clusters();
-            self.sync_sequences();
-            work.check_context(self)?;
-            if work.validate_commit(self, checkpoint)? {
-                work.refresh_geometry_request(self, checkpoint)?;
-                changed = true;
+            let mut accepted = false;
+            let refit = work.refit_containers(self, checkpoint)?;
+            if refit {
+                self.sync_clusters();
+                self.sync_sequences();
+                work.check_context(self)?;
+                if work.validate_commit(self, checkpoint)? {
+                    work.refresh_geometry_request(self, checkpoint)?;
+                    changed = true;
+                    accepted = true;
+                } else {
+                    checkpoint.rollback(self);
+                }
             } else {
                 checkpoint.rollback(self);
             }
+            let fixed_point = operation_unchanged
+                && accepted
+                && !work.request_pending()
+                && begin
+                    .as_ref()
+                    .is_some_and(|begin| begin.same(&self.geometry_fingerprint()));
+            noops.finish(fixed_point, work.guard.used() - used_before);
             #[cfg(feature = "diagnostic-traces")]
-            self.trace_gap_pass("after", node, horizontal, forwards);
+            if refit {
+                self.trace_gap_pass("after", node, horizontal, forwards);
+            }
         }
         Ok(changed)
     }

@@ -566,6 +566,19 @@ fn place_inner(graph: &mut ArenaGraph, selected: &[usize], work: &Work<'_>) -> R
 }
 fn place_all_inner(graph: &mut ArenaGraph, work: &Work<'_>) -> Result<(), Error> {
     let mut placed = Vec::new();
+    // v0.10.0 placement.go: reserve fixed captions up front so a movable
+    // label sees them regardless of the order their owners are visited.
+    for id in graph.graph_node_order() {
+        work.step()?;
+        let value = &graph.nodes[id.0 as usize];
+        if !value.is_invisible
+            && value.label_position_fixed
+            && let Some(size) = value.label_size
+        {
+            placed.push(node::node_label_rect(graph, id, value.label_position, size));
+        }
+    }
+    let fixed_captions = placed.len();
     for id in graph.member_edge_indices() {
         work.step()?;
         if graph.edge_records[id].source_arrowhead_label.is_some() {
@@ -584,7 +597,7 @@ fn place_all_inner(graph: &mut ArenaGraph, work: &Work<'_>) -> Result<(), Error>
             placed.push(label_box(graph, id, label.position, work)?);
         }
     }
-    node_stage::place(graph, &mut placed, work)?;
+    node_stage::place(graph, &mut placed, fixed_captions, work)?;
     place_edges(
         graph,
         &graph.member_edge_indices().collect::<Vec<_>>(),

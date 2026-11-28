@@ -31,11 +31,7 @@ pub(super) fn bundle(
         let href = imgbundler::decode_href(raw);
         match raster_asset::resolve(&href, &base, &policy)? {
             raster_asset::Outcome::Data(resolved) => {
-                let uri = format!(
-                    "data:{};base64,{}",
-                    resolved.mime,
-                    base64::engine::general_purpose::STANDARD.encode(&resolved.bytes)
-                );
+                let uri = compact_data_uri(resolved.mime, &resolved.bytes);
                 imgbundler::replacement(&uri, &mut budget.lock().unwrap())?;
                 Ok(Some(AssetData {
                     bytes: resolved.bytes,
@@ -50,11 +46,7 @@ pub(super) fn bundle(
         .assets
         .iter()
         .map(|(href, bytes)| {
-            let uri = format!(
-                "data:{};base64,{}",
-                loaded.content_types[href],
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            );
+            let uri = compact_data_uri(&loaded.content_types[href], bytes);
             (href.clone(), format!("<image href=\"{uri}\"").into_bytes())
         })
         .collect();
@@ -79,6 +71,50 @@ pub(super) fn bundle(
     }
 }
 
+/// imageasset.go CompactDataURIContext (imgbundler.go:376): SVG XML is
+/// percent-encoded when that is shorter than base64; other images and longer
+/// encodings keep the base64 data URI.
+fn compact_data_uri(mime: &str, bytes: &[u8]) -> String {
+    let base64_bytes = 5 + mime.len() + 8 + bytes.len().div_ceil(3) * 4;
+    if mime == "image/svg+xml" {
+        const PREFIX: &str = "data:image/svg+xml,";
+        // imageURIByte: characters safe to copy literally into an XML attribute.
+        let literal = |c: u8| c.is_ascii_alphanumeric() || b"-._~!$()*+,;=:@/".contains(&c);
+        let mut size = PREFIX.len() + bytes.len();
+        let mut shorter = true;
+        for &c in bytes {
+            if !literal(c) {
+                if size + 2 >= base64_bytes {
+                    shorter = false;
+                    break;
+                }
+                size += 2;
+            }
+        }
+        if shorter {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            let mut uri = String::with_capacity(size);
+            uri.push_str(PREFIX);
+            for &c in bytes {
+                if literal(c) {
+                    uri.push(c as char);
+                } else {
+                    uri.push('%');
+                    uri.push(HEX[usize::from(c >> 4)] as char);
+                    uri.push(HEX[usize::from(c & 15)] as char);
+                }
+            }
+            return uri;
+        }
+    }
+    let mut uri = String::with_capacity(base64_bytes);
+    uri.push_str("data:");
+    uri.push_str(mime);
+    uri.push_str(";base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut uri);
+    uri
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +132,27 @@ mod tests {
         );
     }
     #[test]
+    fn compact_svg_data_uri_matches_imageasset_threshold() {
+        // lib/imageasset/imageasset_test.go: literal URI bytes win, XML
+        // syntax costs two bytes each, and base64 wins once it is shorter.
+        assert_eq!(
+            compact_data_uri("image/svg+xml", b"M0,0L1,1"),
+            "data:image/svg+xml,M0,0L1,1"
+        );
+        assert_eq!(
+            compact_data_uri("image/svg+xml", b"<a b=\"c\"/>"),
+            "data:image/svg+xml,%3Ca%20b=%22c%22/%3E"
+        );
+        assert!(
+            compact_data_uri("image/svg+xml", "\u{65e5}\u{672c}".as_bytes())
+                .starts_with("data:image/svg+xml;base64,")
+        );
+        assert_eq!(
+            compact_data_uri("image/png", b"M0"),
+            "data:image/png;base64,TTA="
+        );
+    }
+    #[test]
     fn document_budget_adapter_preserves_duplicate_local_references() {
         let root = std::env::temp_dir().join(format!("d2-imgbundler-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -108,10 +165,7 @@ mod tests {
             source,
         );
         assert!(errors.is_empty(), "{errors:?}");
-        let uri = format!(
-            "data:image/svg+xml;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(data)
-        );
+        let uri = compact_data_uri("image/svg+xml", data);
         assert_eq!(
             out,
             format!("<svg><image href=\"{uri}\"/><image href=\"{uri}\"/></svg>").as_bytes()

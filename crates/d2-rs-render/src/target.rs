@@ -976,6 +976,7 @@ impl TargetDiagram {
         let mut graph = Graph::default();
         graph.target_routes_exported = true;
         let mut result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,

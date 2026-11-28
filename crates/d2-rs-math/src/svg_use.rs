@@ -116,7 +116,7 @@ pub fn compile(
         context(cancel)?;
         if &raw[start..end] != "visible" {
             return Err(format!(
-                "d2svgimport: {source}: element <use> supports only overflow=\"visible\" inside a clipping resource"
+                "d2svgimport: {source}: element <use> supports only overflow=\"visible\""
             ));
         }
     }

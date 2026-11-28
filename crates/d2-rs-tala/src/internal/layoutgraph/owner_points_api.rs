@@ -36,22 +36,49 @@ pub(super) struct OwnerNodePointSnapshot {
     value: Option<Point>,
 }
 impl OwnerNodePointSnapshot {
-    pub(super) fn captured_value(&self) -> Option<Point> { self.value }
+    pub(super) fn captured_value(&self) -> Option<Point> {
+        self.value
+    }
+    /// Same binding (arena, scope and allocation) holding the same bits.
+    pub(super) fn same_state(&self, other: &Self) -> bool {
+        self.header.arena == other.header.arena
+            && self.header.scope == other.header.scope
+            && self.header.same_allocation(&other.header)
+            && match (self.value, other.value) {
+                (Some(a), Some(b)) => {
+                    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 impl ArenaGraph {
     /// Materialize an inline production TopLeft before entering the pointer
     /// kernel. Existing explicit bindings retain their allocation unchanged.
-    pub(super) fn materialize_owner_node_point(&mut self, node: NodeId) -> Result<bool, OwnerTopologyError> {
+    pub(super) fn materialize_owner_node_point(
+        &mut self,
+        node: NodeId,
+    ) -> Result<bool, OwnerTopologyError> {
         self.require_topology_node(node)?;
-        if self.shared_topology.points.contains_key(&node) { return Ok(false); }
-        self.shared_topology.points.insert(node, self.nodes[node.0 as usize].position.map(SharedOwnerPoint::new));
+        if self.shared_topology.points.contains_key(&node) {
+            return Ok(false);
+        }
+        self.shared_topology.points.insert(
+            node,
+            self.nodes[node.0 as usize]
+                .position
+                .map(SharedOwnerPoint::new),
+        );
         Ok(true)
     }
     pub(super) fn release_materialized_owner_node_point(&mut self, node: NodeId) {
         let value = self.position(node);
         self.shared_topology.points.remove(&node);
         self.nodes[node.0 as usize].position = value;
-        if let Some(value) = value { self.nodes[node.0 as usize].rect.origin = value; }
+        if let Some(value) = value {
+            self.nodes[node.0 as usize].rect.origin = value;
+        }
     }
     fn validate_owner_point(&self, point: &OwnerNodePoint) -> Result<(), OwnerTopologyError> {
         if Some(point.arena) != self.topology_arena_id() {
@@ -109,9 +136,18 @@ impl ArenaGraph {
         self.validate_owner_point(point)?;
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_value("D2RS_TRACE_OWNER_POINT_MUTATION").is_some()
-            && let Some(backing) = point.point.as_ref() {
-            for (node, bound) in self.shared_topology.points.iter().collect::<std::collections::BTreeMap<_, _>>() {
-                if bound.as_ref().is_some_and(|bound| bound.same_allocation(backing)) {
+            && let Some(backing) = point.point.as_ref()
+        {
+            for (node, bound) in self
+                .shared_topology
+                .points
+                .iter()
+                .collect::<std::collections::BTreeMap<_, _>>()
+            {
+                if bound
+                    .as_ref()
+                    .is_some_and(|bound| bound.same_allocation(backing))
+                {
                     self.trace_owner_point_write(node, "write", point.get(), Some(value));
                 }
             }
@@ -157,17 +193,40 @@ impl ArenaGraph {
     }
     #[cfg(feature = "diagnostic-traces")]
     #[track_caller]
-    fn trace_owner_point_write(&self, node: NodeId, operation: &str, previous: Option<Point>, next: Option<Point>) {
-        if crate::internal::trace_env_value("D2RS_TRACE_OWNER_POINT_MUTATION")
-            .is_some_and(|ids| ids.split(',').any(|id| id.parse::<i64>().ok() == Some(self.nodes[node.0 as usize].tala_id)))
-        {
-            eprintln!("OWNER_POINT_MUTATION operation={} caller={} canonical={} tala={} previous={:?} next={:?}", operation, std::panic::Location::caller(), node.0, self.nodes[node.0 as usize].tala_id, previous, next);
+    fn trace_owner_point_write(
+        &self,
+        node: NodeId,
+        operation: &str,
+        previous: Option<Point>,
+        next: Option<Point>,
+    ) {
+        if crate::internal::trace_env_value("D2RS_TRACE_OWNER_POINT_MUTATION").is_some_and(|ids| {
+            ids.split(',')
+                .any(|id| id.parse::<i64>().ok() == Some(self.nodes[node.0 as usize].tala_id))
+        }) {
+            eprintln!(
+                "OWNER_POINT_MUTATION operation={} caller={} canonical={} tala={} previous={:?} next={:?}",
+                operation,
+                std::panic::Location::caller(),
+                node.0,
+                self.nodes[node.0 as usize].tala_id,
+                previous,
+                next
+            );
         }
     }
     #[track_caller]
     pub(super) fn translate_owner_point(&mut self, node: NodeId, dx: f64, dy: f64) {
         #[cfg(feature = "diagnostic-traces")]
-        self.trace_owner_point_write(node, "translate", self.position(node), self.position(node).map(|point| Point { x: point.x + dx, y: point.y + dy }));
+        self.trace_owner_point_write(
+            node,
+            "translate",
+            self.position(node),
+            self.position(node).map(|point| Point {
+                x: point.x + dx,
+                y: point.y + dy,
+            }),
+        );
         if let Some(point) = self.shared_topology.points.get(&node) {
             point
                 .as_ref()

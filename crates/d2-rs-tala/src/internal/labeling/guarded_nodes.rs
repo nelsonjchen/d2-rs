@@ -90,6 +90,7 @@ fn label_score(
     icon: Option<Rect>,
     ancestors: &[NodeId],
     placed: &[Option<Rect>],
+    fixed_captions: usize,
     work: &Work<'_>,
 ) -> Result<usize, Error> {
     let mut siblings_count = node_count(graph, rect, siblings, 5.0, false, work)?;
@@ -102,13 +103,18 @@ fn label_score(
         4.0,
         work,
     )?;
-    let labels = boxes_count(rect, placed.iter().copied(), 5.0, work)?;
+    // A fixed caption's padding can touch another caption without covering
+    // it; inside a frame, wide automatic captions beside a fixed icon compare
+    // the fixed captions' actual text.
+    let labels = boxes_count(rect, placed[..fixed_captions].iter().copied(), 0.0, work)?
+        + boxes_count(rect, placed[fixed_captions..].iter().copied(), 5.0, work)?;
     Ok(siblings_count + ancestors_count + edges + labels * 2)
 }
 
 pub(super) fn place(
     graph: &mut ArenaGraph,
     placed: &mut Vec<Option<Rect>>,
+    fixed_captions: usize,
     work: &Work<'_>,
 ) -> Result<(), Error> {
     for id in graph.graph_node_order() {
@@ -150,17 +156,8 @@ pub(super) fn place(
                 for position in preferences.flatten() {
                     work.step()?;
                     let rect = icon_box(graph, id, position);
-                    let value = &graph.nodes[id.0 as usize];
-                    let fixed = if value.label_position_fixed {
-                        value.label_size.map(|size| {
-                            node::node_label_rect(graph, id, value.label_position, size)
-                                .expect("validated position")
-                        })
-                    } else {
-                        None
-                    };
-                    let nodes = node_count(graph, rect, &siblings, 0.0, false, work)?
-                        + boxes_count(rect, fixed.into_iter().map(Some), 0.0, work)?;
+                    // The node's own fixed caption is already in `placed`.
+                    let nodes = node_count(graph, rect, &siblings, 0.0, false, work)?;
                     let edges = edge_count(
                         graph,
                         rect,
@@ -204,6 +201,17 @@ pub(super) fn place(
             )
         });
         let shape = value.shape;
+        // HasWideCaptionWithFixedIcon on a node inside a frame.
+        let fixed_split = if value.container.is_some()
+            && value.has_icon
+            && value.shape != ShapeKind::Image
+            && value.icon_position_fixed
+            && size.width > value.rect.size.width
+        {
+            fixed_captions
+        } else {
+            0
+        };
         let tranches = node::preference_tranches(shape, value.is_container);
         best_score = f64::INFINITY;
         let mut best_position = LabelPosition::Unset;
@@ -218,8 +226,16 @@ pub(super) fn place(
                 let Some(rect) = label_candidate(graph, id, position, size) else {
                     continue;
                 };
-                let score =
-                    label_score(graph, rect, &siblings, icon, &ancestors, placed, work)? as f64;
+                let score = label_score(
+                    graph,
+                    rect,
+                    &siblings,
+                    icon,
+                    &ancestors,
+                    placed,
+                    fixed_split,
+                    work,
+                )? as f64;
                 #[cfg(feature = "diagnostic-traces")]
                 node::trace_label_node_candidate(
                     "candidate",
@@ -263,8 +279,16 @@ pub(super) fn place(
                     ) else {
                         continue;
                     };
-                    let score =
-                        label_score(graph, rect, &siblings, icon, &ancestors, placed, work)? as f64;
+                    let score = label_score(
+                        graph,
+                        rect,
+                        &siblings,
+                        icon,
+                        &ancestors,
+                        placed,
+                        fixed_split,
+                        work,
+                    )? as f64;
                     #[cfg(feature = "diagnostic-traces")]
                     node::trace_label_node_candidate(
                         "tiebreak",

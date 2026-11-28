@@ -162,7 +162,9 @@ pub fn geometry(
     children: usize,
     cancel: Option<&d2_rs_core::CancellationToken>,
 ) -> Result<([f64; 4], [u8; 2]), String> {
-    context(cancel)?;
+    // image.go compileEmbeddedImage validates the element before any
+    // cancellation point; the first one is in the data URI scan.
+    let _ = cancel;
     let error = |reason: String| format!("d2svgimport: {source}: {reason}");
     if children != 0 {
         return Err(error(

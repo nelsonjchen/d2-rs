@@ -252,6 +252,17 @@ fn restore_layout_result(graph: &Graph, cached: &CachedLayoutResult) -> Option<L
                 .map(|target| (target, *label))
         })
         .collect();
+    result.content_aspect_ratios = cached
+        .result
+        .content_aspect_ratios
+        .iter()
+        .filter_map(|(id, ratio)| {
+            node_ids
+                .get(cached.node_ids.get(id.0 as usize)?)
+                .copied()
+                .map(|target| (target, *ratio))
+        })
+        .collect();
     result.sequence_lifelines = cached
         .result
         .sequence_lifelines
@@ -515,7 +526,10 @@ impl LayoutDispatcher {
         // the containing default graph, which must invoke the core engine.
         let use_grid_adapter = synthetic_flat_grid || (grid_diagram_root && object_flat_grid);
         if use_grid_adapter {
-            let result = grid::layout_with_cancellation(graph, options, cancellation)?;
+            let router = tala_grid_router(options, cancellation);
+            let router =
+                matches!(engine, EngineKind::Tala).then_some(&router as &grid::GridRouter<'_>);
+            let result = grid::layout_with_cancellation(graph, options, cancellation, router)?;
             return Ok(result);
         }
         // An implicit document-root grid is dispatched by d2grid before the
@@ -624,9 +638,15 @@ impl LayoutDispatcher {
                         .nodes()
                         .any(|(_, node)| node.grid_rows.is_some() || node.grid_columns.is_some())
                 {
-                    result =
-                        grid::apply_scopes_with_cancellation(graph, result, cancellation, false)
-                            .map_err(LayoutDispatchError::Tala)?;
+                    let router = tala_grid_router(options, cancellation);
+                    result = grid::apply_scopes_with_cancellation(
+                        graph,
+                        result,
+                        cancellation,
+                        false,
+                        Some(&router),
+                    )
+                    .map_err(LayoutDispatchError::Tala)?;
                     reroute_nested_grid_external_edges(graph, &mut result, options, cancellation)?;
                 }
                 if graph.nodes().any(|(id, _)| graph.is_sequence_diagram(id)) {
@@ -667,7 +687,7 @@ impl LayoutDispatcher {
                             false,
                         )?
                     } else {
-                        grid::layout_with_cancellation(graph, options, cancellation)?
+                        grid::layout_with_cancellation(graph, options, cancellation, None)?
                     };
                     return Ok(result);
                 }
@@ -734,9 +754,14 @@ impl LayoutDispatcher {
                     )?;
                 }
                 if has_grid_scope(graph) {
-                    result =
-                        grid::apply_scopes_with_cancellation(graph, result, cancellation, true)
-                            .map_err(LayoutDispatchError::Tala)?;
+                    result = grid::apply_scopes_with_cancellation(
+                        graph,
+                        result,
+                        cancellation,
+                        true,
+                        None,
+                    )
+                    .map_err(LayoutDispatchError::Tala)?;
                     #[cfg(feature = "diagnostic-traces")]
                     if diagnostic_env_enabled("DAGRE_DEBUG_NESTED") {
                         eprintln!("AFTER_GRID_ROUTES {:?}", result.routes);
@@ -801,6 +826,7 @@ impl LayoutDispatcher {
                             result,
                             cancellation,
                             true,
+                            None,
                         )
                         .map_err(LayoutDispatchError::Elk)?;
                     }
@@ -1325,12 +1351,15 @@ fn layout_root_grid_with_nested_cells(
 
     result = layout_nested_grid_cells(graph, result, options, None, engine.clone(), cancellation)?;
     let fallback_router = !matches!(engine, EngineKind::Tala);
+    let router = tala_grid_router(options, cancellation);
+    let router = (!fallback_router).then_some(&router as &grid::GridRouter<'_>);
     result = grid::apply_scopes_except(
         graph,
         result,
         cancellation,
         fallback_router,
         inside_grid_cell(graph),
+        router,
     )
     .map_err(LayoutDispatchError::Tala)?;
 
@@ -1909,7 +1938,7 @@ fn layout_elk_with_nested_grids(
     )?;
     #[cfg(feature = "diagnostic-traces")]
     grid::trace_grid_snapshot(graph, &nested, None, "elk-pre-grid-scopes");
-    nested = grid::apply_scopes_with_cancellation(graph, nested, cancellation, true)
+    nested = grid::apply_scopes_with_cancellation(graph, nested, cancellation, true, None)
         .map_err(LayoutDispatchError::Elk)?;
     // LayoutNested resolves special grid cells before d2grid sizes the root.
     // A detached GridDiagram has no enclosing ordinary ELK invocation; its
@@ -2118,6 +2147,9 @@ fn collapse_nested_grid_scopes(
         result.sequence_lifelines.push(line);
     }
     result.removed_edges.extend(&nested.removed_edges);
+    result
+        .content_aspect_ratios
+        .extend(&nested.content_aspect_ratios);
     let mut restored = Vec::new();
     for (edge_id, edge) in graph.edges() {
         if result.removed_edges.contains(&edge_id) {
@@ -2311,9 +2343,15 @@ fn layout_tala_with_nested_grids(
     )?;
     #[cfg(feature = "diagnostic-traces")]
     grid::trace_grid_snapshot(graph, &initial, None, "layout-final-pre-grid");
-    let mut nested =
-        grid::apply_scopes_except(graph, initial, cancellation, false, inside_grid_cell(graph))
-            .map_err(LayoutDispatchError::Tala)?;
+    let mut nested = grid::apply_scopes_except(
+        graph,
+        initial,
+        cancellation,
+        false,
+        inside_grid_cell(graph),
+        Some(&tala_grid_router(options, cancellation)),
+    )
+    .map_err(LayoutDispatchError::Tala)?;
     reroute_nested_grid_external_edges(graph, &mut nested, options, cancellation)?;
 
     let visible_ids = graph
@@ -2433,6 +2471,9 @@ fn layout_tala_with_nested_grids(
         }
     }
     result.removed_edges.extend(&nested.removed_edges);
+    result
+        .content_aspect_ratios
+        .extend(&nested.content_aspect_ratios);
     for (edge_id, edge) in graph.edges() {
         if result.removed_edges.contains(&edge_id) {
             continue;
@@ -2567,6 +2608,9 @@ fn reroute_sequence_actor_crossings(
         }
         if let Some(label) = result.node_labels.get(original) {
             local.node_labels.insert(id, *label);
+        }
+        if let Some(ratio) = result.content_aspect_ratios.get(original) {
+            local.content_aspect_ratios.insert(id, *ratio);
         }
     }
     for (index, original) in edges.iter().enumerate() {
@@ -2987,6 +3031,107 @@ fn append_fixed_sequence_lifelines(
         // unlabeled lifeline.
         route_graph.set_edge_min_dimensions(id, Some(10.0), Some(10.0));
     }
+}
+
+fn tala_grid_router<'a>(
+    options: &'a LayoutOptions,
+    cancellation: Option<&'a CancellationToken>,
+) -> impl Fn(
+    &Graph,
+    &mut LayoutResult,
+    Option<NodeId>,
+    &[(EdgeId, &d2_rs_core::Edge)],
+) -> Result<(), CoreLayoutError>
++ 'a {
+    move |graph, result, scope, edges| {
+        route_direct_grid_edges_with_tala(graph, result, scope, edges, options, cancellation)
+    }
+}
+
+/// d2grid.PlaceCells receives TALA's RouteEdges from d2cli's RouterResolver.
+/// At that point LayoutNested has extracted every cell's contents, so the
+/// router's graph holds the placed cells as leaves and the direct edges only.
+fn route_direct_grid_edges_with_tala(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    scope: Option<NodeId>,
+    edges: &[(EdgeId, &d2_rs_core::Edge)],
+    options: &LayoutOptions,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), CoreLayoutError> {
+    let cells = graph
+        .nodes()
+        .filter_map(|(id, node)| {
+            (node.parent == scope && result.boxes.contains_key(&id)).then_some(id)
+        })
+        .collect::<Vec<_>>();
+    let selected = edges.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    let selected_set = selected.iter().copied().collect::<BTreeSet<_>>();
+    let mut route_graph = graph.clone();
+    for &id in &cells {
+        let rect = result.boxes[&id];
+        let Some(node) = route_graph.node_mut(id) else {
+            continue;
+        };
+        node.size = rect.size;
+        node.locked_position = node.locked_position.map(|_| rect.origin);
+        if let Some(label) = result.node_labels.get(&id) {
+            node.label_position = label.position;
+            node.label_size = label.size;
+            node.font_size = label.font_size;
+            node.icon_position = label.icon_position;
+            if route_graph.node_font_size_declarations.contains_key(&id) {
+                route_graph
+                    .node_font_size_declarations
+                    .insert(id, label.font_size);
+            }
+        }
+        route_graph.set_initial_position(id, Some(rect.origin));
+    }
+    for &id in &selected {
+        route_graph.set_edge_route(id, Vec::new());
+    }
+    let excluded = graph
+        .edges()
+        .map(|(id, _)| id)
+        .filter(|id| !selected_set.contains(id))
+        .collect::<BTreeSet<_>>();
+    let (mut projected, _, old_edges) =
+        project_graph_in_edge_order(&route_graph, &cells, false, Some(&selected), &excluded);
+    // The grid graph's root is the grid itself, and its extracted cells have
+    // no children left for the router to treat as containers.
+    projected.root_grid_rows = None;
+    projected.root_grid_columns = None;
+    projected.root_sequence_diagram = false;
+    projected.container_flags.fill(false);
+    let routed_selected = (0..old_edges.len())
+        .map(|index| EdgeId(index as u32))
+        .collect::<Vec<_>>();
+    let routed = LayoutDispatcher
+        .route_edges_selected_with_cancellation(
+            &projected,
+            EngineKind::Tala,
+            options,
+            &routed_selected,
+            cancellation,
+        )
+        .map_err(|error| match error {
+            LayoutDispatchError::Tala(error) | LayoutDispatchError::Elk(error) => error,
+            other => CoreLayoutError::EngineValidation(other.to_string()),
+        })?;
+    for (edge_id, projected_id) in old_edges.iter().copied().zip(routed_selected) {
+        if let Some(route) = routed.routes.get(&projected_id) {
+            copy_route_kind(result, edge_id, &routed, projected_id);
+            result.routes.insert(edge_id, route.clone());
+        }
+        if let Some(label) = routed.edge_labels.get(&projected_id).cloned() {
+            result.edge_labels.insert(edge_id, label);
+            if routed.edge_label_percentage_commits.contains(&projected_id) {
+                result.edge_label_percentage_commits.insert(edge_id);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reroute_selected_grid_edges(
@@ -3518,6 +3663,7 @@ fn nearest_sequence_scope(graph: &Graph, id: NodeId) -> Option<NodeId> {
 
 fn empty_layout_result(options: &LayoutOptions) -> LayoutResult {
     LayoutResult {
+        content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),
         synthetic_root: None,
@@ -3885,6 +4031,11 @@ fn remap_result(
         .into_iter()
         .filter_map(|(id, label)| node_ids.get(id.0 as usize).copied().map(|id| (id, label)))
         .collect();
+    result.content_aspect_ratios = result
+        .content_aspect_ratios
+        .into_iter()
+        .filter_map(|(id, ratio)| node_ids.get(id.0 as usize).copied().map(|id| (id, ratio)))
+        .collect();
     result.routes = result
         .routes
         .into_iter()
@@ -3976,6 +4127,11 @@ fn merge_nested_result(
     for (id, label) in nested.node_labels {
         if let Some(original_id) = node_ids.get(id.0 as usize).copied() {
             result.node_labels.insert(original_id, label);
+        }
+    }
+    for (id, ratio) in nested.content_aspect_ratios {
+        if let Some(original_id) = node_ids.get(id.0 as usize).copied() {
+            result.content_aspect_ratios.insert(original_id, ratio);
         }
     }
     for id in nested.edge_label_percentage_commits {
@@ -7191,12 +7347,18 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert_eq!(
-                result.edge_labels[&edge].position,
-                LabelPosition::InsideMiddleCenter,
-                "{engine:?}"
-            );
-            assert_eq!(result.edge_labels[&edge].percentage, 0.0, "{engine:?}");
+            // d2grid.RouteEdges centers the label; TALA's RouteEdges, which
+            // d2cli selects for the tala engine, places it itself (the v0.10.0
+            // release SVG for this graph matches).
+            let expected = if matches!(engine, EngineKind::Tala) {
+                LabelPosition::UnlockedTop
+            } else {
+                LabelPosition::InsideMiddleCenter
+            };
+            assert_eq!(result.edge_labels[&edge].position, expected, "{engine:?}");
+            if !matches!(engine, EngineKind::Tala) {
+                assert_eq!(result.edge_labels[&edge].percentage, 0.0, "{engine:?}");
+            }
         }
     }
 

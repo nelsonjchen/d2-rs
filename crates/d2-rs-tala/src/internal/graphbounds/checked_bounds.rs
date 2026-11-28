@@ -155,8 +155,8 @@ impl ArenaGraph {
                     let extends = match side {
                         0 => label_point.x < low.x,
                         1 => label_point.y < low.y,
-                        2 => label_point.x > high.x,
-                        _ => label_point.y > high.y,
+                        2 => label_point.x + label.size.width > high.x,
+                        _ => label_point.y + label.size.height > high.y,
                     };
                     if !extends {
                         continue;

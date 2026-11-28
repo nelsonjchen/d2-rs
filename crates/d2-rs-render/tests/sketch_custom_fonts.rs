@@ -20,6 +20,7 @@ fn sketch_markdown_uses_custom_family_fallback_metrics() {
         }]
     });
     let result = LayoutResult {
+        content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),
         synthetic_root: None,

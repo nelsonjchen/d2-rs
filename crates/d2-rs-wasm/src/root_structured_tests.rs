@@ -87,5 +87,7 @@ fn root_connection_render_faults_follow_successful_compile() {
             successful += 1;
         }
     }
-    assert_eq!((faults, successful), (72, 23));
+    // The v0.10.0 capture compiles 107 of the 125 sources (see the test
+    // above); 84 of those renders fault in Go and 23 succeed.
+    assert_eq!((faults, successful), (84, 23));
 }

@@ -183,6 +183,121 @@ impl ArenaGraph {
     /// `consider_children` adds the largest child margin on each side before
     /// the circle scale and promotes the ordinary shape floor to 74 when a
     /// movable child icon needs room.
+    /// The single-child tail of v0.10.0 `Graph.containerPadding`: a centered
+    /// authored title reserves room above its only child, and an authored
+    /// frame size can narrow the ordinary gutters around an isolated tile.
+    fn reserve_single_child_spacing(&self, container: NodeId, spacing: &mut Insets) {
+        let rectangular = |shape: ShapeKind| {
+            matches!(
+                shape,
+                ShapeKind::Rectangle
+                    | ShapeKind::Square
+                    | ShapeKind::RealSquare
+                    | ShapeKind::Image
+                    | ShapeKind::Text
+                    | ShapeKind::Code
+                    | ShapeKind::Class
+                    | ShapeKind::SqlTable
+            )
+        };
+        let node = &self.nodes[container.0 as usize];
+        let only_child = self
+            .containers
+            .with_header_entry(&Some(container), |children| {
+                children
+                    .filter(|children| children.len() == 1)
+                    .and_then(|children| children.get(0))
+                    .flatten()
+            });
+        let Some(child) = only_child.map(|child| &self.nodes[child.0 as usize]) else {
+            return;
+        };
+        if rectangular(node.shape)
+            && !node.has_icon
+            && node.label_position_fixed
+            && node.label_position == LabelPosition::InsideMiddleCenter
+            && let Some(title) = node.label_size
+            && rectangular(child.shape)
+            && !child.is_container
+            && child.fixed_top_left.is_none()
+            && !child.has_icon
+            && !child.is_3d
+            && !child.is_multiple
+            && (child.label_size.is_none()
+                || !Self::label_position_is_outside(child.label_position))
+        {
+            let has_siblings = self
+                .containers
+                .with_header_entry(&node.container, |siblings| {
+                    siblings.is_some_and(|siblings| siblings.len() > 1)
+                });
+            // reserveCenteredTitle
+            let fitted = Self::shape_dimensions_to_fit_node(node, child.rect.size, *spacing);
+            let title_top_left = Point {
+                x: (fitted.width - title.width) / 2.0,
+                y: (fitted.height - title.height) / 2.0,
+            };
+            let overlaps = title_top_left.x < spacing.left + child.rect.size.width
+                && spacing.left < title_top_left.x + title.width
+                && title_top_left.y < spacing.top + child.rect.size.height
+                && spacing.top < title_top_left.y + title.height;
+            if overlaps {
+                let below_title = (title_top_left.y + title.height + 5.0).ceil();
+                if has_siblings && fitted.height - below_title - child.rect.size.height >= 5.0 {
+                    spacing.top = below_title;
+                    spacing.bottom = fitted.height - below_title - child.rect.size.height;
+                } else {
+                    spacing.top = (child.rect.size.height + spacing.bottom + title.height + 10.0)
+                        .max(below_title);
+                }
+            }
+        }
+        if node.desired_width.is_none() && node.desired_height.is_none() {
+            return;
+        }
+        // fitAuthoredGutters
+        let label_inside = |position: LabelPosition| {
+            !Self::label_position_is_outside(position) && !label_position_is_border(position)
+        };
+        if !rectangular(node.shape)
+            || matches!(node.shape, ShapeKind::Circle | ShapeKind::RealSquare)
+            || node.has_icon
+            || !node.edges.is_empty()
+            || !node.nears.is_empty()
+            || (node.label_size.is_some() && !Self::label_position_is_outside(node.label_position))
+        {
+            return;
+        }
+        if !rectangular(child.shape)
+            || child.is_container
+            || child.fixed_top_left.is_some()
+            || child.has_icon
+            || child.is_multiple
+            || child.is_3d
+            || !child.edges.is_empty()
+            || !child.nears.is_empty()
+        {
+            return;
+        }
+        if let Some(label) = child.label_size
+            && (!label_inside(child.label_position)
+                || label.width > child.rect.size.width
+                || label.height > child.rect.size.height)
+        {
+            return;
+        }
+        if let Some(width) = node.desired_width {
+            let gap = 20.0_f64.max(((width - child.rect.size.width) / 2.0).floor());
+            spacing.left = spacing.left.min(gap);
+            spacing.right = spacing.right.min(gap);
+        }
+        if let Some(height) = node.desired_height {
+            let gap = 20.0_f64.max(((height - child.rect.size.height) / 2.0).floor());
+            spacing.top = spacing.top.min(gap);
+            spacing.bottom = spacing.bottom.min(gap);
+        }
+    }
+
     pub(super) fn shape_fit_padding_with_children(
         &self,
         container: NodeId,
@@ -223,7 +338,13 @@ impl ArenaGraph {
         } else {
             60.0
         };
-        if node.has_icon && node.shape != ShapeKind::Image {
+        if node.has_icon
+            && node.shape != ShapeKind::Image
+            && !(node.icon_position_fixed
+                && node
+                    .icon_position
+                    .is_some_and(Self::label_position_is_outside))
+        {
             padding_floor = 74.0;
         }
         let mut spacing = Insets::uniform(60.0);
@@ -304,6 +425,7 @@ impl ArenaGraph {
         spacing.right = spacing.right.max(explicit.right).max(padding_floor);
         spacing.bottom = spacing.bottom.max(explicit.bottom).max(padding_floor);
         spacing.left = spacing.left.max(explicit.left).max(padding_floor);
+        self.reserve_single_child_spacing(container, &mut spacing);
         if crate::internal::trace_env_enabled("TALA_TRACE_PADDING_ALL") {
             eprintln!(
                 "PADDING_ALL_RUST id={} shape={:?} size={:?} label={:?} position={:?} content_insets={:?} node_padding={:?} explicit={:?} spacing={:?} consider_children={}",
@@ -1261,6 +1383,24 @@ impl ArenaGraph {
             },
         })
     }
+}
+
+fn label_position_is_border(position: LabelPosition) -> bool {
+    matches!(
+        position,
+        LabelPosition::BorderTopLeft
+            | LabelPosition::BorderTopCenter
+            | LabelPosition::BorderTopRight
+            | LabelPosition::BorderLeftTop
+            | LabelPosition::BorderLeftMiddle
+            | LabelPosition::BorderLeftBottom
+            | LabelPosition::BorderRightTop
+            | LabelPosition::BorderRightMiddle
+            | LabelPosition::BorderRightBottom
+            | LabelPosition::BorderBottomLeft
+            | LabelPosition::BorderBottomCenter
+            | LabelPosition::BorderBottomRight
+    )
 }
 
 #[cfg(test)]

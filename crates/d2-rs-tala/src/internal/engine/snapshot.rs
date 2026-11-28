@@ -1794,6 +1794,7 @@ fn layout_result_for_seed(
         value: SeedLayout {
             graph,
             result: LayoutResult {
+                content_aspect_ratios: Default::default(),
                 removed_edges,
                 source_edge_storage: d2_rs_core::SourceEdgeStorage::Replaced,
                 synthetic_root: None,
@@ -1899,9 +1900,7 @@ fn build_compact_hierarchy_candidate(
     // Compact placement uses the same rank copyback as ordinary placement.
     // The compound version needs Go's nested rank fitting and orientation
     // transforms before its result can be compared against the incumbent.
-    if input.nodes.iter().any(|node| node.parent.is_some())
-        || !has_compactable_ranks(&incumbent.value.graph, cancellation)
-    {
+    if !has_compactable_ranks(&incumbent.value.graph, cancellation) {
         return Ok(None);
     }
     // Replay on a seed worker so the full layout retains the same stack and
@@ -2700,6 +2699,7 @@ fn route_existing_impl(
     let score = evaluation::evaluate_layout(input, &boxes, &routes);
 
     Ok(LayoutResult {
+        content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: d2_rs_core::SourceEdgeStorage::Replaced,
         synthetic_root: None,

@@ -72,8 +72,14 @@ func TestD2RSXMLDocument(t *testing.T) {
 					}
 					nodes = append(nodes, map[string]any{"name": e.name, "attributes": map[string]any{"values": e.attrs, "order": e.attrOrder, "metadata": e.metadata, "id": e.id}, "children": children, "parent": parent, "text": text})
 				}
-				ids := map[string]int{}
+				// A duplicate ID keeps its key with a nil, ambiguous target
+				// (import.go:448); record it as null, not element 0.
+				ids := map[string]any{}
 				for id, e := range i.ids {
+					if e == nil {
+						ids[id] = nil
+						continue
+					}
 					ids[id] = indices[e]
 				}
 				output = map[string]any{"namespace": i.elementNamespace, "elements": nodes, "ids": ids, "counts": [4]int{i.parsedElements, i.parsedAttributes, i.parsedAttrBytes, i.stylesheetBytes}}

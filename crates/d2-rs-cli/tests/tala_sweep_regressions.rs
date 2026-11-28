@@ -74,6 +74,8 @@ fn assert_rectangles(actual: &[[String; 4]], expected: &[[&str; 4]]) {
 
 #[test]
 fn undirected_edge_with_source_arrowhead_ranks_from_its_target() {
+    // Expected geometry regenerated from the official D2 v0.10.0 release CLI
+    // (linux/arm64, .reference/bin/d2-v0.10.0-release), same arguments.
     // `--` keeps SrcArrow false, so the adapter does not reverse it, but the
     // explicit source arrowhead makes HasSourceArrow true. makeSimpleDAG and
     // isSource/isSink read it through DirectedEndpoints as n2 -> n0.
@@ -82,23 +84,23 @@ fn undirected_edge_with_source_arrowhead_ranks_from_its_target() {
         "1",
     );
     let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 637 700");
+    assert_eq!(actual.view_box, "0 0 462 633");
     assert_rectangles(
         &actual.rectangles,
         &[
-            ["173", "156", "262", "186"],
-            ["117", "0", "62", "66"],
-            ["0", "432", "62", "66"],
-            ["314", "216", "61", "66"],
-            ["233", "216", "61", "66"],
+            ["0", "0", "250", "272"],
+            ["60", "365", "62", "66"],
+            ["198", "365", "62", "66"],
+            ["60", "60", "61", "66"],
+            ["129", "146", "61", "66"],
         ],
     );
     assert_eq!(
         actual.routes,
         [
-            "M 263 214 L 263 43 S 263 33 253 33 L 181 33",
-            "M 263 284 L 263 455 S 263 465 253 465 L 66 465",
-            "M 115 33 L 41 33 S 31 33 31 43 L 31 428",
+            "M 127 179 L 101 179 S 91 179 91 189 L 91 363",
+            "M 192 179 L 214 179 S 224 179 224 189 L 224 361",
+            "M 124 398 L 194 398",
         ]
     );
 }
@@ -264,6 +266,8 @@ fn consumed_step_sequence_edges_stay_out_of_root_cross_graph_routing() {
 
 #[test]
 fn hierarchy_container_child_keeps_its_hierarchy_offset() {
+    // Expected geometry regenerated from the official D2 v0.10.0 release CLI
+    // (linux/arm64, .reference/bin/d2-v0.10.0-release), same arguments.
     // n1 is placed by PlaceHierarchies, so placeNodes skips
     // placeNodesOrthogonally and its SyncNestedGeometry: n1.c0 keeps the
     // centred 61px offset and lines up with n4 instead of sitting at the
@@ -274,24 +278,24 @@ fn hierarchy_container_child_keeps_its_hierarchy_offset() {
         "1",
     );
     let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 857 695");
+    assert_eq!(actual.view_box, "0 0 827 634");
     assert_rectangles(
         &actual.rectangles,
         &[
-            ["322", "307", "181", "186"],
-            ["0", "0", "232", "188"],
-            ["382", "61", "63", "66"],
-            ["593", "61", "62", "66"],
-            ["382", "367", "61", "66"],
-            ["60", "61", "112", "66"],
+            ["292", "246", "181", "186"],
+            ["0", "0", "232", "186"],
+            ["352", "60", "63", "66"],
+            ["563", "183", "62", "66"],
+            ["352", "306", "61", "66"],
+            ["60", "60", "112", "66"],
         ],
     );
     assert_eq!(
         actual.routes,
         [
-            "M 447 94 L 589 94",
-            "M 378 94 L 176 94",
-            "M 445 400 L 614 400 S 624 400 624 390 L 624 131",
+            "M 417 93 L 584 93 S 594 93 594 103 L 594 179",
+            "M 348 93 L 176 93",
+            "M 415 339 L 584 339 S 594 339 594 329 L 594 253",
         ]
     );
 }
@@ -312,6 +316,8 @@ fn consumed_step_sequence_edges_stay_out_of_grid_scope_routing() {
 
 #[test]
 fn hierarchy_container_child_keeps_its_offset_for_multiple_shapes() {
+    // Expected geometry regenerated from the official D2 v0.10.0 release CLI
+    // (linux/arm64, .reference/bin/d2-v0.10.0-release), same arguments.
     // The multiple n1.c0 is 10px taller than its drawn box; re-centring it
     // in n1 would move it, and through packing n0 and n2, by 10px.
     let svg = render_tala(
@@ -321,27 +327,27 @@ fn hierarchy_container_child_keeps_its_offset_for_multiple_shapes() {
         "1",
     );
     let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 944 971");
+    assert_eq!(actual.view_box, "0 0 832 982");
     assert_rectangles(
         &actual.rectangles,
         &[
-            ["80", "463", "663", "306"],
-            ["80", "0", "191", "196"],
-            ["23", "307", "62", "66"],
-            ["381", "523", "262", "186"],
-            ["150", "60", "61", "66"],
-            ["140", "70", "61", "66"],
-            ["140", "643", "61", "66"],
-            ["441", "583", "61", "66"],
-            ["522", "583", "61", "66"],
+            ["27", "474", "603", "306"],
+            ["27", "0", "191", "196"],
+            ["0", "297", "62", "66"],
+            ["268", "534", "262", "186"],
+            ["97", "60", "61", "66"],
+            ["87", "70", "61", "66"],
+            ["87", "534", "61", "66"],
+            ["328", "594", "61", "66"],
+            ["409", "594", "61", "66"],
         ],
     );
     assert_eq!(
         actual.routes,
         [
-            "M 138 676 L 61 676 S 51 676 51 666 L 51 377",
-            "M 170 641 L 170 140",
-            "M 51 305 L 51 113 S 51 103 61 103 L 136 103",
+            "M 85 567 L 54 567 S 44 567 44 557 L 44 367",
+            "M 117 532 L 117 140",
+            "M 44 295 L 44 113 S 44 103 54 103 L 83 103",
         ]
     );
 }

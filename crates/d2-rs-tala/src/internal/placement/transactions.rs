@@ -1642,7 +1642,13 @@ impl ArenaGraph {
         let explicit = node.node_padding;
         let padding_floor = if node.shape == ShapeKind::Circle {
             15.0
-        } else if node.has_icon && node.shape != ShapeKind::Image {
+        } else if node.has_icon
+            && node.shape != ShapeKind::Image
+            && !(node.icon_position_fixed
+                && node
+                    .icon_position
+                    .is_some_and(Self::label_position_is_outside))
+        {
             74.0
         } else {
             60.0
@@ -7077,7 +7083,13 @@ impl ArenaGraph {
         } else {
             60.0
         };
-        if node.has_icon && node.shape != ShapeKind::Image {
+        if node.has_icon
+            && node.shape != ShapeKind::Image
+            && !(node.icon_position_fixed
+                && node
+                    .icon_position
+                    .is_some_and(Self::label_position_is_outside))
+        {
             padding_floor = 74.0;
         }
         let mut spacing = Insets::uniform(60.0);

@@ -162,6 +162,7 @@ mod tests {
         near.canvas_position = Some(CanvasPosition::BottomRight);
         graph.add_node(near);
         let result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,
@@ -229,6 +230,7 @@ mod tests {
         graph.node_mut(first).unwrap().near = Some(second);
         graph.node_mut(second).unwrap().near = Some(first);
         let result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,

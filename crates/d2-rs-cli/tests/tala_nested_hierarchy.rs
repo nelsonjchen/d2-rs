@@ -385,14 +385,14 @@ fn container_self_loops_do_not_disqualify_an_outer_hierarchy() {
     // Pinned hierarchy/eligibility.go:65-68 skips nonstructural self-loops
     // when checking for internal container connections. The loop still
     // reserves space and routes normally. Complete geometry/routes from
-    // pinned Go, seed 3, cover both containers and every leaf and edge.
+    // the v0.10.0 release, seed 3, cover both containers and every leaf and edge.
     let svg = render_tala_seed_three(
         "direction: down\nc0: {n0}\nc1: {n1}\nn2\nc0.n0 -> c0.n0\nc0.n0 -> c1.n1\nc0.n0 -> n2\nc1.n1 -> n2\n",
     );
     let document = roxmltree::Document::parse(&svg).unwrap();
     assert_eq!(
         document.root_element().attribute("viewBox"),
-        Some("0 0 531 880")
+        Some("0 0 501 880")
     );
     let rectangles = document
         .descendants()
@@ -403,10 +403,10 @@ fn container_self_loops_do_not_disqualify_an_outer_hierarchy() {
     assert_eq!(
         rectangles,
         [
-            ["117", "0", "212", "216"],
+            ["87", "0", "212", "216"],
             ["0", "336", "182", "186"],
-            ["207", "612", "62", "66"],
-            ["207", "90", "62", "66"],
+            ["177", "612", "62", "66"],
+            ["177", "90", "62", "66"],
             ["60", "396", "62", "66"],
         ]
     );
@@ -423,10 +423,10 @@ fn container_self_loops_do_not_disqualify_an_outer_hierarchy() {
     assert_eq!(
         routes,
         [
-            "M 205 107 L 187 107 S 177 107 177 97 L 177 70 S 177 60 187 60 L 213 60 S 223 60 223 70 L 223 86",
-            "M 205 131 L 98 131 S 88 131 88 141 L 88 392",
-            "M 238 158 L 238 608",
-            "M 91 464 L 91 635 S 91 645 101 645 L 203 645",
+            "M 175 107 L 157 107 S 147 107 147 97 L 147 70 S 147 60 157 60 L 183 60 S 193 60 193 70 L 193 86",
+            "M 175 131 L 114 131 S 104 131 104 141 L 104 392",
+            "M 210 158 L 210 608",
+            "M 91 464 L 91 635 S 91 645 101 645 L 173 645",
         ]
     );
 }
@@ -528,13 +528,13 @@ fn outside_edges_leave_nested_hierarchy_sources_and_sinks_available() {
     // Pinned hierarchy/discovery.go: assign abducts the parent edges before
     // descending. layoutgraph/layout.go reconnects their child incidences to
     // the container, so they cannot disqualify its inner source and sink.
-    // These complete rectangles and routes are from the pinned Go CLI, seed 3.
+    // These complete rectangles and routes are from the v0.10.0 release CLI, seed 3.
     let source = "k.a -> k.b\nk.b -> k.c\np -> k.a\nk.a -> k.d\nk.e -> q\nk.b -> k.e\n";
     let svg = render_tala_seed_three(source);
     let document = roxmltree::Document::parse(&svg).unwrap();
     assert_eq!(
         document.root_element().attribute("viewBox"),
-        Some("0 0 666 988")
+        Some("0 0 546 988")
     );
     let rectangles = document
         .descendants()
@@ -545,14 +545,14 @@ fn outside_edges_leave_nested_hierarchy_sources_and_sinks_available() {
     assert_eq!(
         rectangles,
         [
-            ["0", "160", "464", "498"],
-            ["240", "0", "53", "66"],
-            ["240", "720", "54", "66"],
-            ["240", "220", "53", "66"],
-            ["147", "376", "53", "66"],
+            ["0", "160", "344", "498"],
+            ["160", "0", "53", "66"],
+            ["160", "720", "54", "66"],
+            ["174", "220", "53", "66"],
+            ["117", "376", "53", "66"],
             ["60", "532", "53", "66"],
-            ["350", "376", "54", "66"],
-            ["234", "532", "53", "66"],
+            ["230", "376", "54", "66"],
+            ["174", "532", "53", "66"],
         ]
     );
     let routes = document
@@ -568,12 +568,12 @@ fn outside_edges_leave_nested_hierarchy_sources_and_sinks_available() {
     assert_eq!(
         routes,
         [
-            "M 238 253 L 183 253 S 173 253 173 263 L 173 372",
-            "M 145 409 L 96 409 S 86 409 86 419 L 86 528",
-            "M 266 68 L 266 216",
-            "M 295 253 L 367 253 S 377 253 377 263 L 377 372",
-            "M 263 600 L 263 716",
-            "M 202 409 L 250 409 S 260 409 260 419 L 260 528",
+            "M 172 253 L 153 253 S 143 253 143 263 L 143 372",
+            "M 115 409 L 96 409 S 86 409 86 419 L 86 528",
+            "M 193 68 L 193 216",
+            "M 229 253 L 247 253 S 257 253 257 263 L 257 372",
+            "M 194 600 L 194 716",
+            "M 172 409 L 190 409 S 200 409 200 419 L 200 528",
         ]
     );
 }

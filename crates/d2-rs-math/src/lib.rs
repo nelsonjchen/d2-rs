@@ -9132,9 +9132,13 @@ mod original_amscd_contract {
                 .descendants()
                 .any(|node| node.attribute("data-mml-node") == Some("merror"))
             {
+                // v0.10.0 admits font-family (d2svgimport/style.go:21), so the
+                // merror box now stops at the frozen text fallback, as the
+                // release CLI reports for `x: |latex \begin{CD}A@>f>B\end{CD}|`
+                // in PNG and PDF exports.
                 assert_eq!(
                     import_scene_svg(&actual).unwrap_err(),
-                    "element <g> has unsupported style property \"font-family\""
+                    "frozen MathJax <text> fallback supports only one U+00B5 micro sign"
                 );
             }
         }

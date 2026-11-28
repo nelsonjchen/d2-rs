@@ -476,3 +476,260 @@ impl ArenaGraph {
         self.pending_cluster_vessel_positions = snapshot.pending_cluster_vessel_positions;
     }
 }
+
+fn same_f64(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits()
+}
+fn same_point(a: Point, b: Point) -> bool {
+    same_f64(a.x, b.x) && same_f64(a.y, b.y)
+}
+fn same_optional_point(a: Option<Point>, b: Option<Point>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_point(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+fn same_size(a: Size, b: Size) -> bool {
+    same_f64(a.width, b.width) && same_f64(a.height, b.height)
+}
+impl TrialNodeGeometry {
+    /// Bit-for-bit equality of every field `restore` writes.
+    fn same_bits(&self, other: &Self) -> bool {
+        same_optional_point(self.position, other.position)
+            && same_point(self.rect.origin, other.rect.origin)
+            && same_size(self.rect.size, other.rect.size)
+            && same_optional_point(
+                self.unpositioned_scope_translation,
+                other.unpositioned_scope_translation,
+            )
+            && self.scope_translation_materialized == other.scope_translation_materialized
+            && self.transaction_anchor_tala_id == other.transaction_anchor_tala_id
+            && same_optional_point(
+                self.transaction_anchor_offset,
+                other.transaction_anchor_offset,
+            )
+            && self.transaction_position_was_nil == other.transaction_position_was_nil
+    }
+}
+fn same_geometry_list(a: &[TrialNodeGeometry], b: &[TrialNodeGeometry]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_bits(b))
+}
+fn same_geometry_map(
+    a: &BTreeMap<i64, Vec<TrialNodeGeometry>>,
+    b: &BTreeMap<i64, Vec<TrialNodeGeometry>>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((ka, a), (kb, b))| ka == kb && same_geometry_list(a, b))
+}
+
+/// gap_noop_replay.go graphGeometryFingerprint: what a geometry checkpoint
+/// captures and restores, for exact before/after comparison. Floats compare
+/// bit for bit, top-left bindings and member headers by allocation, and the
+/// projection maps by their generation stamps (equal stamps, equal
+/// contents). Cluster and sequence vessel bounds are compared as packing
+/// reads them, which also covers serialized vessels of inactive groups.
+pub(super) struct GeometryFingerprint {
+    nodes: Vec<(NodeId, TrialNodeGeometry)>,
+    owner_points: Vec<Option<super::shared_topology::OwnerNodePointSnapshot>>,
+    members: Option<super::shared_topology::OwnerGeometryMembersSnapshot>,
+    node_order: Vec<NodeId>,
+    tree_orientations: Vec<(super::owner_tree_map::OwnerTreeId, i64)>,
+    cluster_policies: Vec<(ClusterArrangement, ClusterArrangement, f64)>,
+    owner_cluster_policies: Vec<(super::owner_groups::OwnerGroupId, String, String, f64)>,
+    cluster_vessel_sizes: Vec<Size>,
+    group_bounds: Vec<(Option<Point>, Size)>,
+    external_containers: Vec<TrialNodeGeometry>,
+    external_container_children: BTreeMap<i64, Vec<TrialNodeGeometry>>,
+    external_aggregate_children: BTreeMap<i64, Vec<TrialNodeGeometry>>,
+    generations: [u64; 6],
+    sized_edge_abductions_present: bool,
+    pending_cluster_vessel_positions: BTreeMap<usize, Point>,
+}
+
+impl GeometryFingerprint {
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.nodes.len() == other.nodes.len()
+            && self
+                .nodes
+                .iter()
+                .zip(&other.nodes)
+                .all(|((a, ga), (b, gb))| a == b && ga.same_bits(gb))
+            && self.owner_points.len() == other.owner_points.len()
+            && self
+                .owner_points
+                .iter()
+                .zip(&other.owner_points)
+                .all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => a.same_state(b),
+                    (None, None) => true,
+                    _ => false,
+                })
+            && match (&self.members, &other.members) {
+                (Some(a), Some(b)) => a.same_state(b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.node_order == other.node_order
+            && self.tree_orientations == other.tree_orientations
+            && self.cluster_policies.len() == other.cluster_policies.len()
+            && self
+                .cluster_policies
+                .iter()
+                .zip(&other.cluster_policies)
+                .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && same_f64(a.2, b.2))
+            && self.owner_cluster_policies.len() == other.owner_cluster_policies.len()
+            && self
+                .owner_cluster_policies
+                .iter()
+                .zip(&other.owner_cluster_policies)
+                .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && same_f64(a.3, b.3))
+            && self.cluster_vessel_sizes.len() == other.cluster_vessel_sizes.len()
+            && self
+                .cluster_vessel_sizes
+                .iter()
+                .zip(&other.cluster_vessel_sizes)
+                .all(|(&a, &b)| same_size(a, b))
+            && self.group_bounds.len() == other.group_bounds.len()
+            && self
+                .group_bounds
+                .iter()
+                .zip(&other.group_bounds)
+                .all(|(&(pa, sa), &(pb, sb))| same_optional_point(pa, pb) && same_size(sa, sb))
+            && same_geometry_list(&self.external_containers, &other.external_containers)
+            && same_geometry_map(
+                &self.external_container_children,
+                &other.external_container_children,
+            )
+            && same_geometry_map(
+                &self.external_aggregate_children,
+                &other.external_aggregate_children,
+            )
+            && self.generations == other.generations
+            && self.sized_edge_abductions_present == other.sized_edge_abductions_present
+            && self.pending_cluster_vessel_positions.len()
+                == other.pending_cluster_vessel_positions.len()
+            && self
+                .pending_cluster_vessel_positions
+                .iter()
+                .zip(&other.pending_cluster_vessel_positions)
+                .all(|((ka, &a), (kb, &b))| ka == kb && same_point(a, b))
+    }
+}
+
+impl ArenaGraph {
+    /// GeometryImage.Capture over the fields `trial_geometry_snapshot`
+    /// captures. Read-only and uncharged, like the Go image.
+    pub(super) fn geometry_fingerprint(&self) -> GeometryFingerprint {
+        use super::binpack_traversal::PackingNodeRef;
+        let selected = self.trial_geometry_node_ids();
+        let mut owner_cluster_policies = Vec::new();
+        if let Ok(map) = self.owner_graph_group_map(
+            super::shared_topology::OwnerGraphId(0),
+            super::owner_groups::OwnerGroupKind::Cluster,
+        ) {
+            let mut seen = BTreeSet::new();
+            for group in self
+                .owner_group_map_values(&map)
+                .expect("geometry cluster map")
+                .flatten()
+            {
+                if !seen.insert(group) {
+                    continue;
+                }
+                let policy = self
+                    .owner_cluster_policy(group)
+                    .expect("geometry cluster policy");
+                owner_cluster_policies.push((
+                    group,
+                    policy.arrangement,
+                    policy.desired_arrangement,
+                    policy.padding,
+                ));
+            }
+        }
+        let receiver = super::shared_topology::OwnerGraphId(0);
+        let mut tree_orientations = BTreeMap::new();
+        if let Ok(map) = self.owner_graph_node_to_tree_map(receiver) {
+            for key in map.live_keys() {
+                if let Some(Some(tree)) = self
+                    .owner_graph_node_to_tree_entry(receiver, key)
+                    .expect("geometry NodeToTree entry")
+                {
+                    tree_orientations.insert(
+                        tree,
+                        self.owner_tree(tree)
+                            .expect("geometry Tree allocation")
+                            .fields()
+                            .orientation,
+                    );
+                }
+            }
+        }
+        let group_bounds = (0..self.clusters.len())
+            .map(PackingNodeRef::Cluster)
+            .chain((0..self.sequences.len()).map(PackingNodeRef::Sequence))
+            .map(|group| {
+                let (point, size, _) = self.packing_bounds_geometry(group);
+                (point, size)
+            })
+            .collect();
+        GeometryFingerprint {
+            owner_points: selected
+                .iter()
+                .map(|&node| {
+                    self.owner_node_point(node)
+                        .ok()
+                        .map(|point| point.snapshot())
+                })
+                .collect(),
+            nodes: selected
+                .into_iter()
+                .map(|node| {
+                    (
+                        node,
+                        TrialNodeGeometry::capture(&self.nodes[node.0 as usize]),
+                    )
+                })
+                .collect(),
+            members: self
+                .geometry_members_snapshot(super::shared_topology::OwnerGraphId(0))
+                .ok(),
+            node_order: self.node_order.clone(),
+            tree_orientations: tree_orientations.into_iter().collect(),
+            cluster_policies: self
+                .clusters
+                .iter()
+                .map(|cluster| {
+                    (
+                        cluster.arrangement,
+                        cluster.desired_arrangement,
+                        cluster.padding,
+                    )
+                })
+                .collect(),
+            owner_cluster_policies,
+            cluster_vessel_sizes: self.cluster_vessel_sizes.clone(),
+            group_bounds,
+            external_containers: trial_external_geometry(&self.transaction_external_containers),
+            external_container_children: trial_external_map_geometry(
+                &self.transaction_external_container_children,
+            ),
+            external_aggregate_children: trial_external_map_geometry(
+                &self.transaction_external_aggregate_children,
+            ),
+            generations: [
+                self.sized_adjacent_overrides.generation(),
+                self.sized_cluster_distance_boxes.generation(),
+                self.sized_edge_abductions.generation(),
+                self.sized_projected_obstructions.generation(),
+                self.sized_projected_obstruction_sets.generation(),
+                self.sized_collapsed_symmetry_neighbors.generation(),
+            ],
+            sized_edge_abductions_present: self.sized_edge_abductions_present,
+            pending_cluster_vessel_positions: self.pending_cluster_vessel_positions.clone(),
+        }
+    }
+}

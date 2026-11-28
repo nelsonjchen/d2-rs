@@ -63,7 +63,7 @@ pub fn validate_rules(
         if !regular.is_empty() && !stops.is_empty() {
             return Err(format!(
                 "d2svgimport: {source}: stylesheet rule .{} mixes stop-only and rendering properties",
-                rule.class
+                rule.classes.join(", .")
             ));
         }
         if !stops.is_empty() {
@@ -99,7 +99,7 @@ mod tests {
                 validate_rules(
                     "math",
                     &[Rule {
-                        class: "unused".into(),
+                        classes: vec!["unused".into()],
                         declarations: values,
                     }],
                     &BTreeMap::new(),

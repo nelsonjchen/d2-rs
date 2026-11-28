@@ -370,13 +370,13 @@ impl ArenaGraph {
                             - LABEL_PADDING * if topmost { 1.0 } else { 2.0 })
                         .floor();
                     }
-                    if label_top_left.x > bottom_right.x {
+                    if label_top_left.x + label.size.width > bottom_right.x {
                         bottom_right.x = (label_top_left.x
                             + label.size.width
                             + LABEL_PADDING * if rightmost { 1.0 } else { 2.0 })
                         .ceil();
                     }
-                    if label_top_left.y > bottom_right.y {
+                    if label_top_left.y + label.size.height > bottom_right.y {
                         bottom_right.y = (label_top_left.y
                             + label.size.height
                             + LABEL_PADDING * if bottommost { 1.0 } else { 2.0 })
@@ -534,12 +534,12 @@ impl ArenaGraph {
                         let outside_padding = LABEL_PADDING * if topmost { 1.0 } else { 2.0 };
                         top_left.y = (label_top_left.y - outside_padding).floor();
                     }
-                    if label_top_left.x > bottom_right.x {
+                    if label_top_left.x + label.size.width > bottom_right.x {
                         let outside_padding = LABEL_PADDING * if rightmost { 1.0 } else { 2.0 };
                         bottom_right.x =
                             (label_top_left.x + label.size.width + outside_padding).ceil();
                     }
-                    if label_top_left.y > bottom_right.y {
+                    if label_top_left.y + label.size.height > bottom_right.y {
                         let outside_padding = LABEL_PADDING * if bottommost { 1.0 } else { 2.0 };
                         bottom_right.y =
                             (label_top_left.y + label.size.height + outside_padding).ceil();

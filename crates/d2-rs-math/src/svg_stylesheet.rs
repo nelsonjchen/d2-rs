@@ -247,12 +247,10 @@ pub fn parse(
             declarations.insert(property, value.into());
         }
         context(cancel)?;
-        for class in classes {
-            rules.push(Rule {
-                class,
-                declarations: declarations.clone(),
-            });
-        }
+        rules.push(Rule {
+            classes,
+            declarations,
+        });
         offset += 1;
     }
 }

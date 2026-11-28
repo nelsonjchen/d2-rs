@@ -791,6 +791,20 @@ pub(super) struct OwnerGeometryMembersSnapshot {
     visible: Vec<Option<NodeId>>,
 }
 
+impl OwnerGeometryMembersSnapshot {
+    /// Same receiver, field, header (arena, scope, slice descriptor) and
+    /// visible slots.
+    pub(super) fn same_state(&self, other: &Self) -> bool {
+        self.receiver == other.receiver
+            && self.field.same_field(&other.field)
+            && self.header.arena == other.header.arena
+            && self.header.scope == other.header.scope
+            && ((self.header.slice.is_nil() && other.header.slice.is_nil())
+                || self.header.slice.same_header(&other.header.slice))
+            && self.visible == other.visible
+    }
+}
+
 impl OwnerMemberHeader {
     pub(super) fn is_nil(&self) -> bool {
         self.slice.is_nil()

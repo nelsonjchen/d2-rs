@@ -34,6 +34,7 @@ fn winner(graph: ArenaGraph) -> SeedCandidate<SeedLayout> {
         value: SeedLayout {
             graph,
             result: LayoutResult {
+                content_aspect_ratios: Default::default(),
                 removed_edges: Default::default(),
                 source_edge_storage: Default::default(),
                 synthetic_root: None,

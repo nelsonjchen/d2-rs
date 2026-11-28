@@ -1262,7 +1262,9 @@ pub(crate) fn positioned_node_label_obstacles(graph: &ArenaGraph, node: NodeId) 
             obstacles.push(rect);
         }
     }
-    if !value.label_position_fixed
+    // v0.10.0 placeNewEdges adds nodeCaptionObstacle for every visible
+    // labeled node, fixed or not.
+    if !value.is_invisible
         && let Some(size) = value.label_size
         && let Some(rect) = node_label_rect(graph, node, value.label_position, size)
     {

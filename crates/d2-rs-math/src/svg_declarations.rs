@@ -34,10 +34,42 @@ pub(crate) const PROPERTIES: &[&str] = &[
     "isolation",
     "mix-blend-mode",
 ];
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+/// stylesheet.go stylesheetRule: one or more simple class selectors with
+/// equal specificity, so source order determines the cascade.
+#[derive(Debug, PartialEq)]
 pub struct Rule {
-    pub class: String,
+    pub classes: Vec<String>,
     pub declarations: BTreeMap<String, String>,
+}
+impl Rule {
+    /// stylesheet.go stylesheetRule.matches.
+    pub fn matches(&self, classes: &HashSet<String>) -> bool {
+        self.classes.iter().any(|class| classes.contains(class))
+    }
+}
+/// The oracle hooks project a rule as its comma-joined class list.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RuleRecord {
+    class: String,
+    declarations: BTreeMap<String, String>,
+}
+impl serde::Serialize for Rule {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RuleRecord {
+            class: self.classes.join(","),
+            declarations: self.declarations.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+impl<'de> serde::Deserialize<'de> for Rule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let record = RuleRecord::deserialize(deserializer)?;
+        Ok(Rule {
+            classes: record.class.split(',').map(str::to_owned).collect(),
+            declarations: record.declarations,
+        })
+    }
 }
 fn context(cancel: Option<&d2_rs_core::CancellationToken>) -> Result<(), String> {
     match cancel.and_then(d2_rs_core::CancellationToken::error) {
@@ -133,7 +165,7 @@ pub fn collect(
         if index & 255 == 0 {
             context(cancel)?;
         }
-        if classes.contains(&rule.class) {
+        if rule.matches(classes) {
             declarations.extend(rule.declarations.clone());
         }
     }
@@ -265,7 +297,12 @@ mod tests {
                 .unwrap()
                 .iter()
                 .map(|r| Rule {
-                    class: r["class"].as_str().unwrap().into(),
+                    classes: r["class"]
+                        .as_str()
+                        .unwrap()
+                        .split(',')
+                        .map(str::to_owned)
+                        .collect(),
                     declarations: serde_json::from_value(r["declarations"].clone()).unwrap(),
                 })
                 .collect();

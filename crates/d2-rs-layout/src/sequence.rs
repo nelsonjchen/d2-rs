@@ -1480,6 +1480,7 @@ fn layout_inner(
         })
         .collect();
     let mut result = LayoutResult {
+        content_aspect_ratios: Default::default(),
         removed_edges: actor_layouts
             .values()
             .flat_map(|local| local.removed_edges.iter().copied())

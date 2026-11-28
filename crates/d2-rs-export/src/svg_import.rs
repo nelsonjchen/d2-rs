@@ -535,7 +535,6 @@ fn validate_token_attributes(source: &str) -> Result<(), String> {
     };
     let mut stack: Vec<String> = Vec::new();
     let mut namespace = None;
-    let mut ids = HashSet::new();
     let mut seen_root = false;
     let mut envelope_errors = super::svg_import_envelope::scan(source)
         .errors
@@ -582,7 +581,6 @@ fn validate_token_attributes(source: &str) -> Result<(), String> {
                 seen_root = true;
                 let mut expanded = HashSet::new();
                 let mut names = HashSet::new();
-                let mut node_id = None;
                 for attribute in attributes {
                     let key = attribute.name.as_str();
                     let ns = attribute.namespace.as_str();
@@ -665,12 +663,10 @@ fn validate_token_attributes(source: &str) -> Result<(), String> {
                         {
                             return Err(format!("element <{name}> has invalid id"));
                         }
-                        node_id = Some(attribute.value.clone());
                     }
                 }
-                if node_id.is_some_and(|id| !ids.insert(id)) {
-                    return Err("duplicate id".into());
-                }
+                // import.go:448 keeps a duplicated ID as an ambiguous target;
+                // only a later reference to it fails.
                 stack.push(name);
             }
             _ => {}
@@ -776,7 +772,6 @@ pub(crate) fn validate_attributes(source: &str) -> Result<(), String> {
         }
     };
     let mut namespace = None;
-    let mut ids = HashSet::new();
     let mut element_names = HashMap::new();
     for node in document.descendants() {
         if envelope_errors
@@ -824,7 +819,6 @@ pub(crate) fn validate_attributes(source: &str) -> Result<(), String> {
             return Err(format!("root element must be <svg>, got <{name}>"));
         }
         let mut names = HashMap::new();
-        let mut node_id = None;
         for attribute in node.attributes() {
             if metadata_attribute(&name, attribute)? {
                 continue;
@@ -867,12 +861,9 @@ pub(crate) fn validate_attributes(source: &str) -> Result<(), String> {
                 {
                     return Err(format!("element <{name}> has invalid id"));
                 }
-                node_id = Some(id);
             }
         }
-        if node_id.is_some_and(|id| !ids.insert(id)) {
-            return Err("duplicate id".into());
-        }
+        // import.go:448: duplicated IDs are ambiguous, not errors.
         element_names.insert(node.id(), name.clone());
     }
     if let Some((_, error)) = envelope_errors.next() {

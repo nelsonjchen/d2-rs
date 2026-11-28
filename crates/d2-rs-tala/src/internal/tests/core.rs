@@ -9,7 +9,8 @@ use crate::{
 };
 
 fn node(name: &str, width: f64, height: f64) -> Node {
-    Node { elk_layer_constraint: String::new(),
+    Node {
+        elk_layer_constraint: String::new(),
         d2_near_key: None,
         external_id: name.into(),
         size: Size { width, height },
@@ -4286,14 +4287,16 @@ fn nonisolated_tree_root_edge_remains_available_to_ordinary_stages() {
         .replace(RoutePoints::literal(&(root_route.clone())));
     arena.edge_records[internal_edge.0 as usize]
         .route
-        .replace(RoutePoints::literal(
-            &[Point { x: 400.0, y: 130.0 }, Point { x: 500.0, y: 130.0 }],
-        ));
+        .replace(RoutePoints::literal(&[
+            Point { x: 400.0, y: 130.0 },
+            Point { x: 500.0, y: 130.0 },
+        ]));
     arena.edge_records[ordinary_edge.0 as usize]
         .route
-        .replace(RoutePoints::literal(
-            &[Point { x: 100.0, y: 30.0 }, Point { x: 300.0, y: 30.0 }],
-        ));
+        .replace(RoutePoints::literal(&[
+            Point { x: 100.0, y: 30.0 },
+            Point { x: 300.0, y: 30.0 },
+        ]));
 
     routing::balance_edge_segments(&mut arena);
 
@@ -4819,7 +4822,7 @@ fn node_label_placement_uses_recovered_source_order() {
 }
 
 #[test]
-fn persistent_label_obstacles_keep_icons_and_discard_fixed_labels() {
+fn persistent_label_obstacles_keep_icons_and_fixed_captions() {
     let mut input = Graph::default();
     let mut fixed = node("fixed", 100.0, 100.0);
     fixed.label_size = Some(Size {
@@ -4845,12 +4848,25 @@ fn persistent_label_obstacles_keep_icons_and_discard_fixed_labels() {
 
     let fixed_obstacles = labels::positioned_node_label_obstacles(&arena, fixed);
     let automatic_obstacles = labels::positioned_node_label_obstacles(&arena, automatic);
-    assert_eq!(fixed_obstacles.len(), 1, "only the icon persists");
+    // v0.10.0 placeNewEdges keeps nodeCaptionObstacle for every visible
+    // labeled node, fixed captions included, after the node's icon.
+    assert_eq!(
+        fixed_obstacles.len(),
+        2,
+        "the icon and the fixed caption persist"
+    );
     assert_eq!(
         fixed_obstacles[0].size,
         Size {
             width: 50.0,
             height: 50.0,
+        }
+    );
+    assert_eq!(
+        fixed_obstacles[1].size,
+        Size {
+            width: 30.0,
+            height: 20.0,
         }
     );
     assert_eq!(automatic_obstacles.len(), 1, "the placed label persists");
@@ -11290,12 +11306,12 @@ fn dejitter_allows_proposed_segments_inside_endpoint_ancestors() {
     arena.set_position(adjacent, Point { x: 242.0, y: 110.0 });
     arena.edge_records[edge.0 as usize]
         .route
-        .replace(RoutePoints::literal(
-            &[Point { x: 300.0, y: 350.0 },
-                Point { x: 300.0, y: 250.0 },
-                Point { x: 262.0, y: 250.0 },
-                Point { x: 262.0, y: 150.0 }],
-        ));
+        .replace(RoutePoints::literal(&[
+            Point { x: 300.0, y: 350.0 },
+            Point { x: 300.0, y: 250.0 },
+            Point { x: 262.0, y: 250.0 },
+            Point { x: 262.0, y: 150.0 },
+        ]));
 
     assert!(routing::dejitter(&mut arena));
     assert_eq!(arena.position(endpoint), Some(Point { x: 242.0, y: 330.0 }));

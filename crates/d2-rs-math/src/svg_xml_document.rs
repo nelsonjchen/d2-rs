@@ -725,7 +725,17 @@ mod tests {
                 continue;
             }
             if let Ok(document) = result {
-                let expected: Document = serde_json::from_value(row["output"].clone()).unwrap();
+                // The capture records an ambiguous (duplicated) ID as null;
+                // the parser keeps it under the usize::MAX sentinel.
+                let mut output = row["output"].clone();
+                if let Some(ids) = output.get_mut("ids").and_then(|v| v.as_object_mut()) {
+                    for value in ids.values_mut() {
+                        if value.is_null() {
+                            *value = serde_json::json!(usize::MAX);
+                        }
+                    }
+                }
+                let expected: Document = serde_json::from_value(output).unwrap();
                 assert_eq!(document, expected, "{row}");
             }
         }

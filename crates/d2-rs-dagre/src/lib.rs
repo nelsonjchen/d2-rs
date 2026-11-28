@@ -772,6 +772,7 @@ pub fn layout_with_options_and_rank_trace_with_cancellation(
         .map(|(id, points)| (*id, graph.edge_is_curve(*id) || points.len() >= 4))
         .collect();
     Ok(LayoutResult {
+        content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),
         synthetic_root: None,
@@ -874,6 +875,7 @@ pub fn route_edges_selected_with_options(
         .map(|(id, points)| (*id, graph.edge_is_curve(*id) || points.len() >= 4))
         .collect();
     Ok(LayoutResult {
+        content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),
         synthetic_root: None,

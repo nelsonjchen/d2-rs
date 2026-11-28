@@ -3019,6 +3019,12 @@ pub struct LayoutResult {
     pub edge_label_percentage_commits: BTreeSet<EdgeId>,
     /// Final node-label and icon state keyed by input node ID.
     pub node_labels: BTreeMap<NodeId, NodeLabelState>,
+    /// Cloud content aspect ratios committed by grid container fits
+    /// (d2graph Object.SizeToContent during d2grid fitContainer). They
+    /// replace the compiler value in the exported target.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub content_aspect_ratios: BTreeMap<NodeId, f64>,
     /// Candidate-selection diagnostics.
     pub report: LayoutReport,
 }

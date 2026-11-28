@@ -56,7 +56,7 @@ pub struct RenderOpts {
     pub custom_fonts: d2_rs_text::d2fonts::CustomFonts,
 }
 
-pub(crate) const VERSION: &str = "v0.9.0";
+pub(crate) const VERSION: &str = "v0.10.0";
 
 /// d2svg.RenderMultiboard.
 pub(crate) fn render_multiboard(

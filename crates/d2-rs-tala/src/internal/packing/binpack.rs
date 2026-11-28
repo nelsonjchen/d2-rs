@@ -2929,11 +2929,12 @@ mod bounds_contract_tests {
             height: 13.3,
         });
         node.label_position = LabelPosition::OutsideRightMiddle;
-        // The label starts at 105, within the modifier-expanded right edge115.
-        // Source bounds therefore do not expand through the label's far edge.
+        // The label starts at 105, within the modifier-expanded right edge 115,
+        // but its far edge reaches 144.4. Go v0.10.0 Node.boundingBoxValues
+        // tests that far edge and adds the 5px boundary padding.
         assert_eq!(
             graph.bin_pack_unanchored_bounds(&[NodeId(0)]),
-            Some((Point { x: 0.0, y: -7.5 }, Point { x: 115.0, y: 80.0 }))
+            Some((Point { x: 0.0, y: -7.5 }, Point { x: 150.0, y: 80.0 }))
         );
     }
 

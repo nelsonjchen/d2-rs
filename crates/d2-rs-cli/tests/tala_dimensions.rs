@@ -532,10 +532,12 @@ fn rejected_transposes_restore_cluster_policy_before_alignment() {
 
 #[test]
 fn hierarchy_shuffle_appends_abducted_edges_after_existing_incidences() {
+    // Expected geometry regenerated from the official D2 v0.10.0 release CLI
+    // (linux/arm64, .reference/bin/d2-v0.10.0-release), same arguments.
     // D413 job 198. Pinned layoutgraph/layout.go abductEdges reconnects each
     // descendant endpoint after the ancestor's existing Edges. graph.go's
     // SplitSubgraphs BFS consumes that order before hierarchy/placement.go's
-    // seeded shuffle. Rectangles and complete routes are from the pinned CLI.
+    // seeded shuffle. Rectangles and complete routes are from the v0.10.0 release CLI.
     let source = "a->b.c->d{style.stroke-width:8;target-arrowhead.shape:diamond;target-arrowhead.style.filled:true}\nf->b{style{}}\ng->b{style.stroke-width:8;target-arrowhead.shape:diamond;target-arrowhead.style.filled:true}";
     for seed in [1, 2, 3] {
         let mut process = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
@@ -571,21 +573,21 @@ fn hierarchy_shuffle_appends_abducted_edges_after_existing_incidences() {
             .collect::<Vec<_>>();
         let expected_rectangles = if seed == 2 {
             [
-                ["346", "0", "53", "66"],
-                ["114", "156", "173", "186"],
-                ["173", "432", "54", "66"],
-                ["175", "0", "51", "66"],
+                ["286", "0", "53", "66"],
+                ["84", "156", "173", "186"],
+                ["144", "402", "54", "66"],
+                ["145", "0", "51", "66"],
                 ["0", "0", "54", "66"],
-                ["174", "216", "53", "66"],
+                ["144", "216", "53", "66"],
             ]
         } else {
             [
-                ["346", "0", "53", "66"],
-                ["111", "156", "173", "186"],
-                ["172", "432", "54", "66"],
+                ["287", "0", "53", "66"],
+                ["82", "156", "173", "186"],
+                ["141", "402", "54", "66"],
                 ["0", "0", "51", "66"],
-                ["171", "0", "54", "66"],
-                ["171", "216", "53", "66"],
+                ["141", "0", "54", "66"],
+                ["142", "216", "53", "66"],
             ]
         };
         assert_eq!(rectangles, expected_rectangles, "seed {seed}");
@@ -601,17 +603,17 @@ fn hierarchy_shuffle_appends_abducted_edges_after_existing_incidences() {
             .collect::<Vec<_>>();
         let expected_routes = if seed == 2 {
             [
-                "M 372 71 L 372 239 S 372 249 362 249 L 240 249",
-                "M 200 287 L 200 419",
-                "M 200 68 L 200 152",
-                "M 27 71 L 27 239 S 27 249 37 249 L 101 249",
+                "M 312 71 L 312 239 S 312 249 302 249 L 210 249",
+                "M 170 287 L 170 389",
+                "M 170 68 L 170 152",
+                "M 27 71 L 27 239 S 27 249 37 249 L 71 249",
             ]
         } else {
             [
-                "M 372 71 L 372 239 S 372 249 362 249 L 237 249",
-                "M 198 287 L 198 419",
-                "M 25 68 L 25 239 S 25 249 35 249 L 107 249",
-                "M 198 71 L 198 143",
+                "M 313 71 L 313 239 S 313 249 303 249 L 208 249",
+                "M 168 287 L 168 389",
+                "M 25 68 L 25 239 S 25 249 35 249 L 78 249",
+                "M 168 71 L 168 143",
             ]
         };
         assert_eq!(routes, expected_routes, "seed {seed}");

@@ -954,7 +954,7 @@ fn root_bin_pack_preserves_per_subgraph_boundary_label_padding() {
         })
         .collect::<Vec<_>>();
     let mut arena = ArenaGraph::from_input(&input);
-    for (node, position) in roots.iter().copied().zip([
+    let positions = [
         Point {
             x: 127.0,
             y: 1150.0,
@@ -967,43 +967,21 @@ fn root_bin_pack_preserves_per_subgraph_boundary_label_padding() {
             y: 1031.0,
         },
         Point { x: 0.0, y: 564.0 },
-    ]) {
+    ];
+    for (node, position) in roots.iter().copied().zip(positions) {
         arena.set_position(node, position);
     }
 
     arena.bin_pack_scope(None, false);
 
+    // Go packing.Pack keeps the original arrangement once the full caption
+    // widths contribute to the before and after scores.
     assert_eq!(
         roots
             .into_iter()
             .map(|node| arena.position(node).unwrap())
             .collect::<Vec<_>>(),
-        vec![
-            Point {
-                x: 127.0,
-                y: 1150.0,
-            },
-            Point {
-                x: 111.0,
-                y: 1454.0,
-            },
-            Point {
-                x: -877.0,
-                y: 1104.0,
-            },
-            Point {
-                x: -877.0,
-                y: 1668.0,
-            },
-            Point {
-                x: -410.0,
-                y: 1668.0,
-            },
-            Point {
-                x: -410.0,
-                y: 1960.0,
-            },
-        ]
+        positions,
     );
 }
 
@@ -2507,16 +2485,16 @@ fn component_graph_area_includes_rounded_routes_and_positioned_edge_labels() {
             },
         );
         let edge = &mut arena.edge_records[edge_id.0 as usize];
-        edge.route.replace(RoutePoints::literal(
-            &[Point {
-                    x: 10.49,
-                    y: -10.49,
-                },
-                Point {
-                    x: 120.49,
-                    y: -10.49,
-                }],
-        ));
+        edge.route.replace(RoutePoints::literal(&[
+            Point {
+                x: 10.49,
+                y: -10.49,
+            },
+            Point {
+                x: 120.49,
+                y: -10.49,
+            },
+        ]));
         let size = Size {
             width: 240.0,
             height: 33.4,
@@ -2558,26 +2536,28 @@ fn component_graph_area_includes_rounded_routes_and_positioned_edge_labels() {
 
 #[test]
 fn component_graph_area_preserves_live_and_carried_outside_labels() {
+    // Go Graph.Area includes the far edge of Node.boundingBoxValues' label
+    // rectangle in the unrounded packing area.
     for (position, side, expected_bits) in [
         (
             LabelPosition::OutsideTopCenter,
             ExternalSide::Top,
-            4677942594614727802,
+            4678597458242673049,
         ),
         (
             LabelPosition::OutsideBottomCenter,
             ExternalSide::Bottom,
-            4677934892535775232,
+            4678589101954301952,
         ),
         (
             LabelPosition::OutsideLeftMiddle,
             ExternalSide::Left,
-            4677947542417052796,
+            4679971957728555828,
         ),
         (
             LabelPosition::OutsideRightMiddle,
             ExternalSide::Right,
-            4677944788140425216,
+            4679970088558788608,
         ),
     ] {
         for carried in [false, true] {
@@ -3055,9 +3035,10 @@ fn routed_bin_pack_moves_routes_once_and_rejects_segment_obstructions() {
     arena.set_position(obstruction, Point { x: 50.0, y: 50.0 });
     arena.edge_records[edge.0 as usize]
         .route
-        .replace(RoutePoints::literal(
-            &[Point { x: 20.0, y: 60.0 }, Point { x: 100.0, y: 60.0 }],
-        ));
+        .replace(RoutePoints::literal(&[
+            Point { x: 20.0, y: 60.0 },
+            Point { x: 100.0, y: 60.0 },
+        ]));
 
     let packed = vec![vec![obstruction]];
     assert!(arena.bin_pack_blocks_routes(&[source, target], &packed, &[], None));
@@ -3087,12 +3068,12 @@ fn routed_bin_pack_inventory_excludes_diagonal_legs() {
     let arena = ArenaGraph::from_input(&input);
     arena.edge_records[edge.0 as usize]
         .route
-        .replace(RoutePoints::literal(
-            &[Point::default(),
-                Point { x: 10.0, y: 10.0 },
-                Point { x: 30.0, y: 10.0 },
-                Point { x: 30.0, y: 40.0 }],
-        ));
+        .replace(RoutePoints::literal(&[
+            Point::default(),
+            Point { x: 10.0, y: 10.0 },
+            Point { x: 30.0, y: 10.0 },
+            Point { x: 30.0, y: 40.0 },
+        ]));
 
     assert_eq!(
         arena.bin_pack_routed_edge_segments(&[source, target]),
@@ -3879,9 +3860,10 @@ fn routed_bin_pack_preserves_the_container_side_used_by_its_route() {
 
     arena.edge_records[edge.0 as usize]
         .route
-        .replace(RoutePoints::literal(
-            &[Point { x: 100.0, y: 50.0 }, Point { x: 150.0, y: 50.0 }],
-        ));
+        .replace(RoutePoints::literal(&[
+            Point { x: 100.0, y: 50.0 },
+            Point { x: 150.0, y: 50.0 },
+        ]));
     assert_eq!(
         arena.bin_pack_movement_permissions(Some(root), true),
         (true, false, true, true)
@@ -3889,9 +3871,10 @@ fn routed_bin_pack_preserves_the_container_side_used_by_its_route() {
 
     arena.edge_records[edge.0 as usize]
         .route
-        .replace(RoutePoints::literal(
-            &[Point { x: 50.0, y: 100.0 }, Point { x: 50.0, y: 150.0 }],
-        ));
+        .replace(RoutePoints::literal(&[
+            Point { x: 50.0, y: 100.0 },
+            Point { x: 50.0, y: 150.0 },
+        ]));
     assert_eq!(
         arena.bin_pack_movement_permissions(Some(root), true),
         (true, true, true, false)
@@ -3899,9 +3882,10 @@ fn routed_bin_pack_preserves_the_container_side_used_by_its_route() {
 
     arena.edge_records[edge.0 as usize]
         .route
-        .replace(RoutePoints::literal(
-            &[Point { x: 100.0, y: 50.0 }, Point { x: 150.0, y: 75.0 }],
-        ));
+        .replace(RoutePoints::literal(&[
+            Point { x: 100.0, y: 50.0 },
+            Point { x: 150.0, y: 75.0 },
+        ]));
     assert_eq!(
         arena.bin_pack_movement_permissions(Some(root), true),
         (false, false, false, false)
@@ -4177,7 +4161,9 @@ fn combine_subgraphs_retains_temporary_root_order_separately_from_master() {
 /// retained tree nodes unplaced and their sentinel edges unrouted.
 #[test]
 fn container_with_retained_tree_sentinel_is_not_a_hierarchy_candidate() {
-    let fixture: serde_json::Value = serde_json::from_str(d2_rs_testdata::oracle_fixture!("tests/fixtures/tree-sentinel-hierarchy-eligibility-v090.json"))
+    let fixture: serde_json::Value = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
+        "tests/fixtures/tree-sentinel-hierarchy-eligibility-v090.json"
+    ))
     .unwrap();
     let input: Graph = serde_json::from_value(fixture["graph"].clone()).unwrap();
     let node_named = |name: &str| {
@@ -4199,10 +4185,18 @@ fn container_with_retained_tree_sentinel_is_not_a_hierarchy_candidate() {
     // PreprocessTrees retains `a -> tree`, `a -> root` as an isolated
     // branching tree whose sentinel is `finally.a`.
     assert!(pipeline.graph.is_tree_sentinel(node_named("finally.a")));
-    assert!(!pipeline.graph.is_hierarchical_container(node_named("finally")));
+    assert!(
+        !pipeline
+            .graph
+            .is_hierarchical_container(node_named("finally"))
+    );
     pipeline.run_preprocess_hierarchies();
     assert!(
-        pipeline.graph.nodes.iter().all(|node| node.hierarchy.is_none()),
+        pipeline
+            .graph
+            .nodes
+            .iter()
+            .all(|node| node.hierarchy.is_none()),
         "the root component contains an ineligible container and must not form a hierarchy"
     );
 

@@ -361,7 +361,12 @@ pub fn compile_elements(
                     document.elements[index].children.len(),
                     cancel,
                 )?;
-                if output.elements[index].declarations.contains_key("overflow") && aspect[1] == 1 {
+                // image.go:62: only a trimmed "visible" overflow without slice fit.
+                if output.elements[index]
+                    .declarations
+                    .get("overflow")
+                    .is_some_and(|raw| raw.trim() != "visible" || aspect[1] == 1)
+                {
                     return Err(format!(
                         "d2svgimport: {source}: unsupported overflow on <image>"
                     ));
@@ -457,7 +462,7 @@ pub fn compile_elements(
                 if let Some(raw) = attrs.get("overflow") {
                     if trim_space(raw, cancel)? != "visible" {
                         return Err(format!(
-                            "d2svgimport: {source}: element <use> supports only overflow=\"visible\" inside a clipping resource"
+                            "d2svgimport: {source}: element <use> supports only overflow=\"visible\""
                         ));
                     }
                 }

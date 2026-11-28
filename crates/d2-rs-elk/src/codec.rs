@@ -911,7 +911,8 @@ fn source_shape_inner_insets(shape: ShapeKind, width: f64, height: f64) -> Inset
         }
         ShapeKind::Cloud => {
             let aspect = width / height.max(1.0);
-            let (x, y, w, h) = if aspect > (1.0 + 0.819 / 0.548) / 2.0 {
+            let (x, y, w, h) = if aspect > f64::from_bits(0x3ff3f4c9cf6a82ce) {
+                // Go's exact constant (1 + 0.819/0.548) / 2.
                 (0.085, 0.409, 0.819, 0.548)
             } else if aspect < (1.0 + 0.549 / 0.820) / 2.0 {
                 (0.228, 0.179, 0.549, 0.820)

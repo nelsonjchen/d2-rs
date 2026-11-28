@@ -14,6 +14,16 @@ use d2_rs_core::{
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+/// The router d2cli's RouterResolver selects for direct grid-cell edges:
+/// TALA's standalone RouteEdges, or None for d2grid.RouteEdges.
+pub(crate) type GridRouter<'a> = dyn Fn(
+        &Graph,
+        &mut LayoutResult,
+        Option<NodeId>,
+        &[(EdgeId, &d2_rs_core::Edge)],
+    ) -> Result<(), LayoutError>
+    + 'a;
+
 /// Default distance between grid cells in either axis.
 pub const DEFAULT_GAP: f64 = 40.0;
 /// Default padding between the grid and its container border.
@@ -35,8 +45,9 @@ const CLOUD_SQUARE_INNER_X: f64 = 0.167;
 const CLOUD_SQUARE_INNER_Y: f64 = 0.335;
 const CLOUD_SQUARE_INNER_WIDTH: f64 = 0.663;
 const CLOUD_SQUARE_INNER_HEIGHT: f64 = 0.663;
-const CLOUD_WIDE_ASPECT_BOUNDARY: f64 =
-    (1.0 + CLOUD_WIDE_INNER_WIDTH / CLOUD_WIDE_INNER_HEIGHT) / 2.0;
+// (1 + 0.819/0.548) / 2. Go evaluates the boundary as an exact constant
+// expression, one ulp above the f64 arithmetic result.
+const CLOUD_WIDE_ASPECT_BOUNDARY: f64 = f64::from_bits(0x3ff3f4c9cf6a82ce);
 const CLOUD_TALL_ASPECT_BOUNDARY: f64 =
     (1.0 + CLOUD_TALL_INNER_WIDTH / CLOUD_TALL_INNER_HEIGHT) / 2.0;
 const DOCUMENT_PATH_HEIGHT: f64 = 18.925;
@@ -52,6 +63,12 @@ const DEFAULT_ARC_DEPTH: f64 = 24.0;
 const CALLOUT_TIP_HEIGHT: f64 = 45.0;
 const C4_HEAD_RADIUS_FACTOR: f64 = 0.22;
 const C4_BODY_TOP_FACTOR: f64 = 0.8;
+const C4_VERTICAL_PADDING: f64 = 0.03;
+const C4_MINIMUM_HEIGHT_RATIO: f64 = 0.95;
+const PERSON_SHOULDER_WIDTH_FACTOR: f64 = 20.2 / 68.3;
+/// lib/shape personCrownFraction: the head is at least as wide as the space
+/// between the shoulders from this height of the outline down.
+const PERSON_CROWN_FRACTION: f64 = 8. / 77.4;
 // These bounds are part of d2grid's observable search behavior.  Keep them
 // here, rather than replacing the bounded search with an unbounded optimizer:
 // the first acceptable division and the attempt budget affect the chosen
@@ -94,7 +111,7 @@ pub fn apply_scopes(
     result: LayoutResult,
     _options: &LayoutOptions,
 ) -> Result<LayoutResult, LayoutError> {
-    apply_scopes_with_cancellation(graph, result, None, false)
+    apply_scopes_with_cancellation(graph, result, None, false, None)
 }
 
 pub(crate) fn apply_scopes_with_cancellation(
@@ -102,8 +119,16 @@ pub(crate) fn apply_scopes_with_cancellation(
     result: LayoutResult,
     cancellation: Option<&CancellationToken>,
     route_crossings: bool,
+    router: Option<&GridRouter<'_>>,
 ) -> Result<LayoutResult, LayoutError> {
-    apply_scopes_except(graph, result, cancellation, route_crossings, |_| false)
+    apply_scopes_except(
+        graph,
+        result,
+        cancellation,
+        route_crossings,
+        |_| false,
+        router,
+    )
 }
 
 /// [`apply_scopes`] without the grid scopes for which `settled` holds.
@@ -117,6 +142,7 @@ pub(crate) fn apply_scopes_except(
     cancellation: Option<&CancellationToken>,
     route_crossings: bool,
     settled: impl Fn(NodeId) -> bool,
+    router: Option<&GridRouter<'_>>,
 ) -> Result<LayoutResult, LayoutError> {
     validate(graph)?;
     let mut scopes = graph
@@ -196,6 +222,7 @@ pub(crate) fn apply_scopes_except(
                 route_crossings,
             },
             cancellation,
+            router,
         )?;
         if let Some(label) = result.node_labels.get(&scope).copied() {
             detached_root_labels.insert(scope, label);
@@ -243,6 +270,7 @@ pub(crate) fn apply_scopes_except(
                     route_crossings: false,
                 },
                 cancellation,
+                router,
             )?;
             #[cfg(feature = "diagnostic-traces")]
             trace_grid_snapshot(graph, &result, None, "grid");
@@ -763,10 +791,20 @@ fn apply_scope(
     children: Vec<NodeId>,
     config: GridScopeConfig,
     cancellation: Option<&CancellationToken>,
+    router: Option<&GridRouter<'_>>,
 ) -> Result<(), LayoutError> {
     let cells = prepare_grid_objects(graph, result, scope, &children);
     if config.dynamic_axis.is_some() {
-        return apply_dynamic_scope(graph, result, scope, children, config, cells, cancellation);
+        return apply_dynamic_scope(
+            graph,
+            result,
+            scope,
+            children,
+            config,
+            cells,
+            cancellation,
+            router,
+        );
     }
     // The document root is synthetic in D2 and does not draw a container
     // border. Object grid scopes retain the 60px content inset, while the
@@ -870,6 +908,9 @@ fn apply_scope(
         .map_or(desired_size, |node| {
             grid_shape_size(node, desired_size, existing_size)
         });
+    if let Some(scope) = scope {
+        record_grid_content_aspect_ratio(graph, result, scope, desired_size);
+    }
     if let Some(scope) = scope
         && let Some(rect) = result.boxes.get_mut(&scope)
     {
@@ -996,6 +1037,7 @@ fn apply_scope(
             container_origin: origin,
         },
         cancellation,
+        router,
     )?;
     update_grid_crossings(graph, result, scope, config.route_crossings);
     Ok(())
@@ -1024,6 +1066,7 @@ fn apply_dynamic_scope(
     config: GridScopeConfig,
     cells: Vec<Option<GridCellMeasurement>>,
     cancellation: Option<&CancellationToken>,
+    router: Option<&GridRouter<'_>>,
 ) -> Result<(), LayoutError> {
     let horizontal_gap = config
         .horizontal_gap
@@ -1257,6 +1300,15 @@ fn apply_dynamic_scope(
                 )
             },
         );
+        record_grid_content_aspect_ratio(
+            graph,
+            result,
+            scope,
+            Size {
+                width: desired_width,
+                height: desired_height,
+            },
+        );
         if let Some(rect) = result.boxes.get_mut(&scope) {
             rect.size.width = fitted_size.width;
             rect.size.height = fitted_size.height;
@@ -1331,6 +1383,7 @@ fn apply_dynamic_scope(
             container_origin: origin,
         },
         cancellation,
+        router,
     )?;
     update_grid_crossings(graph, result, scope, config.route_crossings);
     Ok(())
@@ -1356,6 +1409,9 @@ pub(super) fn grid_shape_size(node: &d2_rs_core::Node, content: Size, existing: 
             .map_or(existing.height, |declared| declared.height);
         size.height = size.height.max(declared_height);
     }
+    if node.shape == d2_rs_core::ShapeKind::C4Person {
+        size = fit_c4_person_body(size, content.height);
+    }
     if matches!(
         node.shape,
         d2_rs_core::ShapeKind::Circle | d2_rs_core::ShapeKind::RealSquare
@@ -1363,7 +1419,9 @@ pub(super) fn grid_shape_size(node: &d2_rs_core::Node, content: Size, existing: 
         let side = size.width.max(size.height);
         size.width = side;
         size.height = side;
-    } else if !node.fixed_width && !node.fixed_height {
+    } else if !(node.fixed_width && node.fixed_height) {
+        // SizeToContent limits only person and oval aspect ratios, and only
+        // when at least one dimension is not authored.
         match node.shape {
             d2_rs_core::ShapeKind::Oval => {
                 size = limit_shape_aspect(size.width, size.height, OVAL_ASPECT_LIMIT)
@@ -1371,13 +1429,52 @@ pub(super) fn grid_shape_size(node: &d2_rs_core::Node, content: Size, existing: 
             d2_rs_core::ShapeKind::Person => {
                 size = limit_shape_aspect(size.width, size.height, PERSON_ASPECT_LIMIT)
             }
-            d2_rs_core::ShapeKind::C4Person => {
-                size = limit_shape_aspect(size.width, size.height, C4_PERSON_ASPECT_LIMIT)
-            }
             _ => {}
         }
     }
     size
+}
+
+/// lib/shape FitC4PersonBody: keep the grid content below the head after
+/// applying authored minimum dimensions.
+fn fit_c4_person_body(size: Size, content_height: f64) -> Size {
+    const USABLE_HEIGHT: f64 = 1.0 - 2.0 * C4_VERTICAL_PADDING;
+    const HEAD_FRACTION: f64 = C4_HEAD_RADIUS_FACTOR * (1.0 + C4_BODY_TOP_FACTOR);
+    let width = size
+        .width
+        .max(size.height / C4_PERSON_ASPECT_LIMIT)
+        .max(content_height / (USABLE_HEIGHT * C4_PERSON_ASPECT_LIMIT - HEAD_FRACTION))
+        .ceil();
+    let height = size
+        .height
+        .max(width * C4_MINIMUM_HEIGHT_RATIO)
+        .max((content_height + HEAD_FRACTION * width) / USABLE_HEIGHT)
+        .ceil();
+    Size { width, height }
+}
+
+/// d2grid's fitContainer calls Object.SizeToContent with the padded content
+/// rectangle. For a cloud, that call replaces Object.ContentAspectRatio with
+/// the ratio of the inner box selected for the rectangle.
+fn record_grid_content_aspect_ratio(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    scope: NodeId,
+    content: Size,
+) {
+    if graph
+        .node(scope)
+        .is_some_and(|node| node.shape == d2_rs_core::ShapeKind::Cloud)
+    {
+        result
+            .content_aspect_ratios
+            .insert(scope, cloud_content_aspect_ratio(content));
+    }
+}
+
+fn cloud_content_aspect_ratio(content: Size) -> f64 {
+    let (_, _, width, height) = cloud_inner_factors_and_size(content);
+    (content.width * width) / (content.height * height)
 }
 
 fn shape_dimensions_to_fit(shape: d2_rs_core::ShapeKind, content: Size) -> Size {
@@ -1472,7 +1569,15 @@ fn shape_dimensions_to_fit(shape: d2_rs_core::ShapeKind, content: Size) -> Size 
             };
             ceil_size(width, base_height)
         }
-        d2_rs_core::ShapeKind::Person => Size { width, height },
+        d2_rs_core::ShapeKind::Person => {
+            // GridDimensionsToFit reserves the crown above the shoulders,
+            // then personDimensionsToFit adds both shoulders.
+            let height = height / (1.0 - PERSON_CROWN_FRACTION);
+            let shoulder =
+                width * PERSON_SHOULDER_WIDTH_FACTOR / (1.0 - 2.0 * PERSON_SHOULDER_WIDTH_FACTOR);
+            let fitted = limit_shape_aspect(width + 2.0 * shoulder, height, PERSON_ASPECT_LIMIT);
+            ceil_size(fitted.width, fitted.height)
+        }
         d2_rs_core::ShapeKind::C4Person => {
             let total_width = width / 0.9;
             let head_radius = total_width * C4_HEAD_RADIUS_FACTOR;
@@ -1578,8 +1683,9 @@ fn shape_inside_placement(shape: d2_rs_core::ShapeKind, box_size: Size, content:
             y: package_top_height(box_size),
         },
         d2_rs_core::ShapeKind::Person => Point {
-            x: box_size.width * (20.2 / 68.3),
-            y: 0.0,
+            x: box_size.width * PERSON_SHOULDER_WIDTH_FACTOR,
+            // shape.GridContentBox starts below the crown.
+            y: PERSON_CROWN_FRACTION * box_size.height,
         },
         d2_rs_core::ShapeKind::C4Person => {
             let head_radius = box_size.width * C4_HEAD_RADIUS_FACTOR;
@@ -1649,10 +1755,13 @@ fn shape_inner_box(shape: d2_rs_core::ShapeKind, box_size: Size, content: Size) 
             width: box_size.width,
             height: box_size.height - callout_tip_height(box_size.height),
         },
-        d2_rs_core::ShapeKind::Person => Size {
-            width: box_size.width * (1.0 - 2.0 * (20.2 / 68.3)),
-            height: box_size.height,
-        },
+        d2_rs_core::ShapeKind::Person => {
+            let shoulder = PERSON_SHOULDER_WIDTH_FACTOR * box_size.width;
+            Size {
+                width: box_size.width - 2.0 * shoulder,
+                height: box_size.height - PERSON_CROWN_FRACTION * box_size.height,
+            }
+        }
         d2_rs_core::ShapeKind::C4Person => {
             let head_radius = box_size.width * C4_HEAD_RADIUS_FACTOR;
             let body_top = head_radius + head_radius * C4_BODY_TOP_FACTOR;
@@ -1664,6 +1773,20 @@ fn shape_inner_box(shape: d2_rs_core::ShapeKind, box_size: Size, content: Size) 
         d2_rs_core::ShapeKind::Package => Size {
             width: box_size.width,
             height: box_size.height - package_top_height(box_size),
+        },
+        // lib/shape documentInnerBox excludes the wave below the path.
+        d2_rs_core::ShapeKind::Document => Size {
+            width: box_size.width,
+            height: box_size.height * DOCUMENT_INNER_BOTTOM / DOCUMENT_PATH_HEIGHT,
+        },
+        // lib/shape pageInnerBox reserves the folded corner on short pages.
+        d2_rs_core::ShapeKind::Page => Size {
+            width: if box_size.height < 3.0 * PAGE_CORNER_HEIGHT {
+                box_size.width - PAGE_CORNER_WIDTH
+            } else {
+                box_size.width
+            },
+            height: box_size.height,
         },
         _ => box_size,
     }
@@ -2165,6 +2288,15 @@ fn grid_scope_padding(
         .label_size
         .map(|size| size.height + 2.0 * LABEL_PADDING)
         .unwrap_or(0.0);
+    // label.Position.ReserveBorderHalf keeps the inner half of a label or
+    // icon centered on the border clear of the cells.
+    reserve_border_half(&mut padding, label_position, label_width, label_height);
+    if node.has_icon
+        && node.shape != d2_rs_core::ShapeKind::Image
+        && let Some(icon_position) = icon_position
+    {
+        reserve_border_half(&mut padding, icon_position, MAX_ICON_SIZE, MAX_ICON_SIZE);
+    }
     // `Object.Spacing` reserves the label's own band first.  d2grid then
     // adds symmetric overflow when a top/bottom label is wider than the
     // rectangular cell area (or when a side label is taller).  Omitting this
@@ -2184,6 +2316,12 @@ fn grid_scope_padding(
                 | LabelPosition::OutsideBottomLeft
                 | LabelPosition::OutsideBottomCenter
                 | LabelPosition::OutsideBottomRight
+                | LabelPosition::BorderTopLeft
+                | LabelPosition::BorderTopCenter
+                | LabelPosition::BorderTopRight
+                | LabelPosition::BorderBottomLeft
+                | LabelPosition::BorderBottomCenter
+                | LabelPosition::BorderBottomRight
         )
     {
         let overflow = (label_width - content.width) / 2.0;
@@ -2202,6 +2340,12 @@ fn grid_scope_padding(
                 | LabelPosition::OutsideRightTop
                 | LabelPosition::OutsideRightMiddle
                 | LabelPosition::OutsideRightBottom
+                | LabelPosition::BorderLeftTop
+                | LabelPosition::BorderLeftMiddle
+                | LabelPosition::BorderLeftBottom
+                | LabelPosition::BorderRightTop
+                | LabelPosition::BorderRightMiddle
+                | LabelPosition::BorderRightBottom
         )
     {
         let overflow = (label_height - content.height) / 2.0;
@@ -2257,7 +2401,51 @@ fn grid_scope_padding(
     padding.bottom = padding.bottom.max(vertical);
     padding.left = padding.left.max(horizontal);
     padding.right = padding.right.max(horizontal);
+    reserve_grid_padding(node.shape, content.height, &mut padding);
     padding
+}
+
+/// lib/label Position.ReserveBorderHalf.
+fn reserve_border_half(space: &mut Insets, position: LabelPosition, width: f64, height: f64) {
+    match position {
+        LabelPosition::BorderTopLeft
+        | LabelPosition::BorderTopCenter
+        | LabelPosition::BorderTopRight => space.top = space.top.max(height / 2.0),
+        LabelPosition::BorderBottomLeft
+        | LabelPosition::BorderBottomCenter
+        | LabelPosition::BorderBottomRight => space.bottom = space.bottom.max(height / 2.0),
+        LabelPosition::BorderLeftTop
+        | LabelPosition::BorderLeftMiddle
+        | LabelPosition::BorderLeftBottom => space.left = space.left.max(width / 2.0),
+        LabelPosition::BorderRightTop
+        | LabelPosition::BorderRightMiddle
+        | LabelPosition::BorderRightBottom => space.right = space.right.max(width / 2.0),
+        _ => {}
+    }
+}
+
+/// lib/shape ReserveGridPadding: corners that small explicit grid gaps can
+/// expose on shapes whose labels normally supply their own padding.
+fn reserve_grid_padding(shape: d2_rs_core::ShapeKind, content_height: f64, padding: &mut Insets) {
+    match shape {
+        d2_rs_core::ShapeKind::Page => {
+            if content_height + padding.top + padding.bottom >= 3.0 * PAGE_CORNER_HEIGHT
+                && padding.top < PAGE_CORNER_HEIGHT
+            {
+                padding.right = padding.right.max(PAGE_CORNER_WIDTH);
+            }
+        }
+        d2_rs_core::ShapeKind::Cloud => {
+            // Cloud and child origins and extents round independently on
+            // export, so the ideal content rectangle keeps 2px of room.
+            const ROUNDING_ROOM: f64 = 2.0;
+            padding.top = padding.top.max(ROUNDING_ROOM);
+            padding.bottom = padding.bottom.max(ROUNDING_ROOM);
+            padding.left = padding.left.max(ROUNDING_ROOM);
+            padding.right = padding.right.max(ROUNDING_ROOM);
+        }
+        _ => {}
+    }
 }
 
 fn move_grid_child(
@@ -2340,6 +2528,7 @@ fn route_grid_cells(
     scope: Option<NodeId>,
     mut placement: GridRoutePlacement<'_>,
     cancellation: Option<&CancellationToken>,
+    router: Option<&GridRouter<'_>>,
 ) -> Result<(), LayoutError> {
     let mut edges = graph
         .edges()
@@ -2351,6 +2540,20 @@ fn route_grid_cells(
         })
         .collect::<Vec<_>>();
     let original_area = placement.area;
+    // d2cli RouterResolver gives TALA's RouteEdges to d2grid.PlaceCells;
+    // the other engines use d2grid.RouteEdges.
+    let route = |graph: &Graph,
+                 result: &mut LayoutResult,
+                 edges: &[(EdgeId, &d2_rs_core::Edge)]|
+     -> Result<(), LayoutError> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+        match router {
+            Some(router) => router(graph, result, scope, edges),
+            None => routing::route_edges(graph, result, edges, original_area.origin, cancellation),
+        }
+    };
     let has_loops =
         placement.children.len() > 1 && edges.iter().any(|(_, edge)| edge.source == edge.target);
     if has_loops {
@@ -2358,11 +2561,13 @@ fn route_grid_cells(
             .iter()
             .copied()
             .partition(|(_, edge)| edge.source == edge.target);
-        routing::route_edges(graph, result, &loops, original_area.origin, cancellation)?;
+        // d2grid routeCells routes the loops alone, spaces them, then routes
+        // the remaining links with the engine's selected router.
+        route(graph, result, &loops)?;
         reserve_loop_tracks(graph, result, &loops, &mut placement);
-        routing::route_edges(graph, result, &links, original_area.origin, cancellation)?;
+        route(graph, result, &links)?;
     } else if !edges.is_empty() {
-        routing::route_edges(graph, result, &edges, original_area.origin, cancellation)?;
+        route(graph, result, &edges)?;
     }
     if let Some(scope) = scope.filter(|_| placement.config.route_crossings) {
         edges.extend(route_grid_crossings(
@@ -2610,6 +2815,7 @@ fn fit_routed_grid(
             height: area.size.height + padding.top + padding.bottom,
         };
         let node = graph.node(scope).unwrap();
+        record_grid_content_aspect_ratio(graph, result, scope, desired);
         let rect = result.boxes.get_mut(&scope).unwrap();
         let size = grid_shape_size(node, desired, rect.size);
         rect.size = size;
@@ -3359,13 +3565,14 @@ fn shift_subtree(
 /// explicit pair grows along the row axis. The root box is resized around the
 /// cells while preserving its existing dimensions when they are large enough.
 pub fn layout(graph: &Graph, options: &LayoutOptions) -> Result<LayoutResult, LayoutError> {
-    layout_with_cancellation(graph, options, None)
+    layout_with_cancellation(graph, options, None, None)
 }
 
 pub(crate) fn layout_with_cancellation(
     graph: &Graph,
     options: &LayoutOptions,
     cancellation: Option<&CancellationToken>,
+    router: Option<&GridRouter<'_>>,
 ) -> Result<LayoutResult, LayoutError> {
     validate(graph)?;
     // Grid layout does not run a seed race. This is report metadata only;
@@ -3465,6 +3672,7 @@ pub(crate) fn layout_with_cancellation(
             );
         }
         let mut result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,
@@ -3516,6 +3724,7 @@ pub(crate) fn layout_with_cancellation(
             },
             margins,
             cancellation,
+            router,
         )?;
         apply_grid_label_states(graph, &mut result, root, &children);
         #[cfg(feature = "diagnostic-traces")]
@@ -3563,6 +3772,7 @@ pub(crate) fn layout_with_cancellation(
         );
     }
     let mut result = LayoutResult {
+        content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),
         synthetic_root: None,
@@ -3623,6 +3833,7 @@ pub(crate) fn layout_with_cancellation(
             route_crossings: false,
         },
         cancellation,
+        router,
     )?;
     for (id, edge) in graph.edges() {
         if let (Some(source), Some(target)) = (
@@ -3991,6 +4202,7 @@ mod tests {
         // deliberately has no boxes for those internals, as in D2's
         // extracted SequenceDiagram graph.
         let result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,
@@ -4045,6 +4257,7 @@ mod tests {
             )
         });
         let result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,
@@ -4171,6 +4384,7 @@ mod tests {
                     route_crossings: false,
                 },
                 None,
+                None,
             )
             .unwrap();
             assert_eq!(packing.node_labels[&sequence].position, placeholder);
@@ -4200,6 +4414,7 @@ mod tests {
             ));
         }
         let result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,
@@ -4340,6 +4555,7 @@ mod tests {
         let output = apply_scopes(
             &graph,
             LayoutResult {
+                content_aspect_ratios: Default::default(),
                 removed_edges: Default::default(),
                 source_edge_storage: Default::default(),
                 synthetic_root: None,
@@ -4450,6 +4666,7 @@ mod tests {
         });
         let edge = graph.add_edge(Edge { source, target });
         let mut result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,
@@ -4489,6 +4706,7 @@ mod tests {
                 horizontal_gap: None,
                 route_crossings: false,
             },
+            None,
             None,
         )
         .unwrap();
@@ -4639,6 +4857,50 @@ mod tests {
         );
         assert_eq!(shift.x, 91.0);
         assert_eq!(shift.y, 163.5);
+    }
+
+    #[test]
+    fn grid_container_fit_matches_pinned_shape_helpers() {
+        // Expected values come from the pinned lib/shape helpers at v0.10.0.
+        let size = |width, height| Size { width, height };
+        assert_eq!(
+            super::cloud_content_aspect_ratio(size(262.0, 86.0)),
+            4.55308945849601
+        );
+        assert_eq!(
+            super::cloud_content_aspect_ratio(size(100.0, 120.0)),
+            0.5579268292682927
+        );
+        let person = shape_dimensions_to_fit(ShapeKind::Person, size(146.0, 172.0));
+        assert_eq!(person, size(358.0, 238.0));
+        let shift = grid_shape_shift(ShapeKind::Person, person, person);
+        assert_eq!(shift.x, 105.87994143484627);
+        assert_eq!(shift.y, 24.599483204134366);
+        assert_eq!(
+            super::fit_c4_person_body(size(200.0, 150.0), 300.0),
+            size(296.0, 444.0)
+        );
+        assert_eq!(
+            super::shape_inner_box(ShapeKind::Document, size(266.0, 395.0), size(0.0, 0.0)),
+            size(266.0, 292.2060766182299)
+        );
+        let mut padding = d2_rs_core::Insets {
+            top: 0.0,
+            right: 3.0,
+            bottom: 0.0,
+            left: 1.0,
+        };
+        super::reserve_grid_padding(ShapeKind::Cloud, 100.0, &mut padding);
+        assert_eq!(
+            (padding.top, padding.right, padding.bottom, padding.left),
+            (2.0, 3.0, 2.0, 2.0)
+        );
+        let mut padding = d2_rs_core::Insets::uniform(0.0);
+        super::reserve_grid_padding(ShapeKind::Page, 100.0, &mut padding);
+        assert_eq!(padding.right, 20.8164);
+        let mut padding = d2_rs_core::Insets::uniform(0.0);
+        super::reserve_border_half(&mut padding, LabelPosition::BorderLeftMiddle, 30.0, 10.0);
+        assert_eq!((padding.left, padding.top), (15.0, 0.0));
     }
 
     #[test]
@@ -4843,6 +5105,7 @@ mod tests {
             Point { x: 60.0, y: 40.0 },
         ];
         let mut result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,

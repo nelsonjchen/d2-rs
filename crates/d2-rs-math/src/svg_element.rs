@@ -301,7 +301,7 @@ mod tests {
         ))
         .unwrap();
         let rules = vec![Rule {
-            class: "a".into(),
+            classes: vec!["a".into()],
             declarations: std::collections::BTreeMap::from([("fill".into(), "red".into())]),
         }];
         for row in rows.as_array().unwrap() {

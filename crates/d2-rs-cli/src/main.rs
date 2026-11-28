@@ -7598,7 +7598,7 @@ mod tests {
             (route.as_slice(), "dagre", "147160669"),
             (label.as_slice(), "dagre", "4076045687"),
             (label.as_slice(), "elk", "3808600835"),
-            (label.as_slice(), "tala", "4076045687"),
+            (label.as_slice(), "tala", "4075874136"),
             (elk_container.as_slice(), "elk", "1902065081"),
             (dagre_lanes.as_slice(), "dagre", "2405017235"),
             (grid_crossing.as_slice(), "dagre", "358427907"),
@@ -10481,7 +10481,8 @@ layers: {
         )
         .unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("href=\"data:image/svg+xml;base64,"));
+        // imgbundler.go:376 CompactDataURIContext percent-encodes this short SVG.
+        assert!(output.contains("href=\"data:image/svg+xml,%3Csvg"));
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -10545,7 +10546,7 @@ layers: {
         .unwrap();
         server.join().unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("href=\"data:image/svg+xml;base64,"));
+        assert!(output.contains("href=\"data:image/svg+xml,%3Csvg"));
         assert!(!output.contains(&format!("href=\"{icon_url}\"")));
         let _ = std::fs::remove_dir_all(base);
     }
@@ -11164,7 +11165,7 @@ layers: {
         .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(!output.contains("href=\"icon.svg\""));
-        assert!(output.contains("data:image/svg+xml;base64,"));
+        assert!(output.contains("data:image/svg+xml,%3Csvg"));
         let (svg, preview) = render_source_format_with_preview(
             b"a: {shape: image; icon: icon.svg}\n",
             &[
@@ -11181,12 +11182,12 @@ layers: {
         assert!(
             String::from_utf8(svg)
                 .unwrap()
-                .contains("data:image/svg+xml;base64,")
+                .contains("data:image/svg+xml,%3Csvg")
         );
         assert!(
             String::from_utf8(preview.unwrap())
                 .unwrap()
-                .contains("data:image/svg+xml;base64,")
+                .contains("data:image/svg+xml,%3Csvg")
         );
         let _ = std::fs::remove_dir_all(base);
     }

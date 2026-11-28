@@ -3874,9 +3874,12 @@ fn target_hash_shape_for_stage(
         } else {
             None
         },
-        content_aspect_ratio: style
-            .content_aspect_ratio_bits
-            .map(f64::from_bits)
+        // d2grid's container fit replaces the compiler's cloud ratio.
+        content_aspect_ratio: result
+            .content_aspect_ratios
+            .get(&id)
+            .copied()
+            .or_else(|| style.content_aspect_ratio_bits.map(f64::from_bits))
             .map(GoFloat),
         label: label_text,
         font_size: style
@@ -3925,6 +3928,7 @@ pub fn target_legend_metadata(
     let mut graph = source.graph.clone();
     graph.target_theme_id = theme_id;
     let result = LayoutResult {
+        content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),
         synthetic_root: None,
@@ -5257,6 +5261,7 @@ mod tests {
             target: second_cell,
         });
         let result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,
@@ -5347,6 +5352,7 @@ mod tests {
         };
         graph.set_edge_label(edge, Some(label.clone()));
         let mut result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,
@@ -5394,6 +5400,7 @@ mod tests {
         graph.node_mut(a).unwrap().parent = Some(group);
         graph.node_mut(b).unwrap().parent = Some(group);
         let result = LayoutResult {
+            content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
             synthetic_root: None,
@@ -5514,6 +5521,7 @@ mod tooltip_target_handoff_source_contract {
             }
             let (graph, labels, styles) = lowered.unwrap();
             let result = LayoutResult {
+                content_aspect_ratios: Default::default(),
                 removed_edges: Default::default(),
                 source_edge_storage: Default::default(),
                 synthetic_root: None,
@@ -5994,6 +6002,7 @@ mod lifeline_source_order_fallback_contract {
                 row["lines"]["edges"].as_array().unwrap().len()
             );
             let result = LayoutResult {
+                content_aspect_ratios: Default::default(),
                 boxes,
                 routes,
                 removed_edges: Default::default(),
@@ -6193,6 +6202,7 @@ mod empty_config_target_bytes_source_contract {
             let actual = target_hash_input(
                 &graph,
                 &LayoutResult {
+                    content_aspect_ratios: Default::default(),
                     removed_edges: Default::default(),
                     source_edge_storage: Default::default(),
                     synthetic_root: None,
