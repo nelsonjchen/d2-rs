@@ -28,6 +28,15 @@ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// This compatibility entry point is not a stable application API. Use
 /// [`crate::Engine::layout`] for production layout.
 pub fn layout_snapshot(input: &Graph, seed: i64, stage: LayoutStage) -> LayoutSnapshot {
+    layout_snapshot_with_spacing(input, seed, stage, false)
+}
+
+fn layout_snapshot_with_spacing(
+    input: &Graph,
+    seed: i64,
+    stage: LayoutStage,
+    compact_spacing: bool,
+) -> LayoutSnapshot {
     let _transactions = limits::AutolayoutTransactionScope::enter();
     #[cfg(feature = "diagnostic-traces")]
     crate::internal::call_counts::count!(Layout);
@@ -169,7 +178,7 @@ pub fn layout_snapshot(input: &Graph, seed: i64, stage: LayoutStage) -> LayoutSn
     pipeline.trace_node_stage("PreprocessTrees");
     stage_boundary!("PreprocessTrees");
     pipeline.run_preprocess_containers();
-    pipeline.run_preprocess_hierarchies();
+    pipeline.run_preprocess_hierarchies_with_spacing(compact_spacing);
     cancellation_boundary!();
     pipeline.trace_node_stage("PreprocessHierarchies");
     stage_boundary!("PreprocessHierarchies");
@@ -1687,6 +1696,7 @@ fn layout_result_for_seed(
     input: &Graph,
     seed: i64,
     cancellation: Option<&CancellationToken>,
+    compact_spacing: bool,
 ) -> Result<SeedCandidate<SeedLayout>, LayoutError> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return Err(cancellation
@@ -1695,7 +1705,7 @@ fn layout_result_for_seed(
             .unwrap_or(LayoutError::Cancelled));
     }
     let mut snapshot = with_cancellation(cancellation, || {
-        layout_snapshot(input, seed, LayoutStage::Normalize)
+        layout_snapshot_with_spacing(input, seed, LayoutStage::Normalize, compact_spacing)
     });
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return Err(cancellation
@@ -1830,6 +1840,105 @@ fn candidate_is_better<T>(candidate: &SeedCandidate<T>, incumbent: &SeedCandidat
     }
 }
 
+/// A second member, a long route, or an unlabeled single edge means spacing
+/// can change. Match Go's check on the completed graph before doing any replay.
+fn has_compactable_ranks(graph: &ArenaGraph, cancellation: Option<&CancellationToken>) -> bool {
+    let mut boundaries = BTreeMap::new();
+    for node in graph
+        .graph_node_order_cow()
+        .iter()
+        .map(|node| &graph.nodes[node.0 as usize])
+    {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return false;
+        }
+        if let Some(hierarchy) = &node.hierarchy
+            && !node.is_invisible
+            && boundaries
+                .insert((hierarchy.id, hierarchy.level()), (0usize, false))
+                .is_some()
+        {
+            return true;
+        }
+    }
+    if boundaries.is_empty() {
+        return false;
+    }
+    for edge in graph.member_edges() {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return false;
+        }
+        let (Some(from), Some(to)) = (
+            &graph.nodes[edge.from.0 as usize].hierarchy,
+            &graph.nodes[edge.to.0 as usize].hierarchy,
+        ) else {
+            continue;
+        };
+        if from.id != to.id || from.level() == to.level() {
+            continue;
+        }
+        if from.level().abs_diff(to.level()) > 1 {
+            return true;
+        }
+        let boundary = boundaries
+            .entry((from.id, from.level().min(to.level())))
+            .or_default();
+        boundary.0 += 1;
+        boundary.1 |= edge.label.is_some();
+    }
+    boundaries
+        .values()
+        .any(|&(edges, labeled)| edges == 1 && !labeled)
+}
+
+fn build_compact_hierarchy_candidate(
+    input: &std::sync::Arc<Graph>,
+    incumbent: &SeedCandidate<SeedLayout>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
+    // Compact placement uses the same rank copyback as ordinary placement.
+    // The compound version needs Go's nested rank fitting and orientation
+    // transforms before its result can be compared against the incumbent.
+    if input.nodes.iter().any(|node| node.parent.is_some())
+        || !has_compactable_ranks(&incumbent.value.graph, cancellation)
+    {
+        return Ok(None);
+    }
+    // Replay on a seed worker so the full layout retains the same stack and
+    // cancellation behavior as the ordinary attempt.
+    let input = std::sync::Arc::clone(input);
+    let worker_cancellation = cancellation.cloned();
+    let mut candidate = race_seed_candidates_with_cancellation(
+        &[incumbent.seed],
+        1,
+        cancellation.cloned(),
+        move |_, seed| layout_result_for_seed(&input, seed, worker_cancellation.as_ref(), true),
+    )?
+    .winner;
+    if candidate.score.compare(incumbent.score) != CandidateOrdering::Less
+        || candidate.score.area >= incumbent.score.area
+    {
+        return Ok(None);
+    }
+    let (before, after) = with_cancellation(cancellation, || {
+        let context = gap_guard::ActiveContext::new();
+        let before = quality::inspect_owner(&incumbent.value.graph, OwnerGraphId(0), &context)?;
+        let after = quality::inspect_owner(&candidate.value.graph, OwnerGraphId(0), &context)?;
+        Ok::<_, limits::Error>((before, after))
+    })
+    .map_err(|error| LayoutError::EngineValidation(error.to_string()))?;
+    if after.crossings > before.crossings
+        || after.interior_crossings > before.interior_crossings
+        || after.route_obstructions > before.route_obstructions
+        || after.node_overlaps > before.node_overlaps
+        || after.text_occlusions > before.text_occlusions
+    {
+        return Ok(None);
+    }
+    candidate.index = incumbent.index;
+    Ok(Some(candidate))
+}
+
 fn race_seed_layouts(
     input: &Graph,
     seeds: &[i64],
@@ -1845,7 +1954,8 @@ fn race_seed_layouts(
         cancellation.clone(),
         move |index, seed| {
             let input = std::sync::Arc::clone(&worker_input);
-            let mut candidate = layout_result_for_seed(&input, seed, worker_cancellation.as_ref())?;
+            let mut candidate =
+                layout_result_for_seed(&input, seed, worker_cancellation.as_ref(), false)?;
             candidate.index = index;
             Ok(candidate)
         },
@@ -1895,6 +2005,10 @@ fn race_seed_layouts(
         })? {
             winner = refined;
         }
+    } else if let Some(compact) = consider_optional_proposal(cancellation.as_ref(), || {
+        build_compact_hierarchy_candidate(&input, &winner, cancellation.as_ref())
+    })? {
+        winner = compact;
     }
     let routes_refined = routing::supports_route_refinements(&input)
         && consider_optional_proposal(cancellation.as_ref(), || {

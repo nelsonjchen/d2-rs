@@ -70,7 +70,7 @@ impl Compiler {
                 ));
                 return;
             }
-            let map = self.ensure_map(field);
+            let map = self.open_field_map(field);
             let mut context = context.read().clone();
             context.scope_map = Some(map);
             self.compile_edges_inner(Shared::new(context))

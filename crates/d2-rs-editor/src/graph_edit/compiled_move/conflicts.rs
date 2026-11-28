@@ -131,6 +131,7 @@ pub(super) fn rename(
                 current_root,
                 &target,
                 &format_path(&target),
+                None,
                 ignored,
                 &included,
             );

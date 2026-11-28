@@ -170,12 +170,7 @@ impl ArenaGraph {
             .owner_container_map(OwnerGraphId(0))
             .expect("transaction receiver Containers");
         let mut overlap_index = None;
-        let mut primary = Vec::new();
-        // Only a FixedTopLeft node yields an origin. Plain node fields are
-        // unchanged until this read-only scan returns; resolve them once,
-        // including a dense copy of every Box size for the overlap scans.
-        let mut any_fixed = None;
-        let mut sizes = None;
+        let mut pass = None;
         for (container, _) in map.live_entries() {
             guard.step()?;
             if let Some(context) = context {
@@ -193,17 +188,8 @@ impl ArenaGraph {
                     || original_point(container),
                     overlap_index
                         .get_or_insert_with(|| RefitOverlapIndex::new(overlaps, self.nodes.len())),
-                    *any_fixed.get_or_insert_with(|| {
-                        self.nodes.iter().any(|node| node.fixed_top_left.is_some())
-                    }),
-                    sizes.get_or_insert_with(|| {
-                        self.nodes
-                            .iter()
-                            .map(|node| node.rect.size)
-                            .collect::<Vec<_>>()
-                    }),
                     ignore_container_escape,
-                    &mut primary,
+                    &mut pass,
                     guard,
                 )? {
                     return Ok(false);
@@ -286,8 +272,9 @@ fn parent(graph: &ArenaGraph, node: PackingNodeRef, active: bool) -> Option<Pack
 }
 fn refit_delta(
     graph: &ArenaGraph,
-    a_id: NodeId,
-    b_id: NodeId,
+    (a_id, pa): (NodeId, Point),
+    (b_id, pb): (NodeId, Point),
+    incidents: &[Option<EdgeId>],
     guard: &mut limits::WorkGuard<'_>,
 ) -> Result<f64, limits::Error> {
     let a = PackingNodeRef::Node(a_id);
@@ -295,7 +282,7 @@ fn refit_delta(
     let mut connected = false;
     let mut width = f64::NEG_INFINITY;
     let mut height = f64::NEG_INFINITY;
-    for edge in graph.packing_segment_incidents(a) {
+    for &edge in incidents {
         guard.step()?;
         let edge = edge.ok_or_else(|| {
             limits::Error::Invalid(
@@ -320,10 +307,7 @@ fn refit_delta(
     }
     let ma = &graph.nodes[a_id.0 as usize];
     let mb = &graph.nodes[b_id.0 as usize];
-    let (pa, sa) = (graph.position(a_id), ma.rect.size);
-    let (pb, sb) = (graph.position(b_id), mb.rect.size);
-    let pa = pa.expect(NIL);
-    let pb = pb.expect(NIL);
+    let (sa, sb) = (ma.rect.size, mb.rect.size);
     let d = graph.spacing_delta_for_geometry(
         pa,
         sa,
@@ -387,19 +371,17 @@ fn refit_container_bad_state(
     node_id: NodeId,
     original_point: impl FnOnce() -> Option<Point>,
     overlaps: &RefitOverlapIndex<'_>,
-    any_fixed: bool,
-    sizes: &[Size],
     ignore_container_escape: bool,
-    primary: &mut Vec<NodeId>,
+    pass: &mut Option<RefitPass>,
     guard: &mut limits::WorkGuard<'_>,
 ) -> Result<bool, limits::Error> {
     let node = PackingNodeRef::Node(node_id);
-    if graph.position(node_id).is_none() {
+    let Some(point) = graph.position(node_id) else {
         return Err(limits::Error::Invalid(
             "layout invariant violated: transaction bad-state check received an incomplete node"
                 .into(),
         ));
-    }
+    };
     guard.step()?;
     if raw_group(graph, node, OwnerGroupKind::Cluster) {
         return guard.finish().map(|()| false);
@@ -409,33 +391,14 @@ fn refit_container_bad_state(
     }
     let container = physical(node).is_some_and(|n| graph.nodes[n.0 as usize].is_container);
     let owning = parent(graph, node, true);
-    // Graph.Nodes, read once for the origin search and the overlap scan,
-    // into the caller's buffer.
-    transaction_primary_into(graph, primary);
-    let primary = &*primary;
-    // Only a fixed node yields an origin: without any FixedTopLeft node in
-    // the graph, every candidate of the search below returns None.
-    let origin = if any_fixed {
-        primary.iter().copied().find_map(|id| {
-            // Only a fixed node yields an origin, so test that before the
-            // parent walk; every check here is a pure read.
-            let n = PackingNodeRef::Node(id);
-            if graph.nodes[id.0 as usize].fixed_top_left.is_none()
-                || parent(graph, n, true) != owning
-            {
-                return None;
-            }
-            let fixed = graph.nodes[id.0 as usize].fixed_top_left?;
-            let p = transaction_node_geometry(graph, id).0?;
-            Some(Point {
-                x: p.x - fixed.x,
-                y: p.y - fixed.y,
-            })
-        })
-    } else {
-        None
-    };
-    let point = graph.position(node_id).expect(NIL);
+    let pass = pass.get_or_insert_with(|| RefitPass::capture(graph));
+    let origin = pass.fixed_origins.iter().find_map(|&(id, origin)| {
+        if parent(graph, PackingNodeRef::Node(id), true) == owning {
+            origin
+        } else {
+            None
+        }
+    });
     if origin.is_some_and(|origin| point.x < origin.x || point.y < origin.y) {
         return Ok(true);
     }
@@ -484,10 +447,9 @@ fn refit_container_bad_state(
         }
         guard.finish()?;
     }
-    let p = graph.position(node_id).expect(NIL);
     let size = graph.nodes[node_id.0 as usize].rect.size;
-    let right = p.x + size.width;
-    let bottom = p.y + size.height;
+    let right = point.x + size.width;
+    let bottom = point.y + size.height;
     let mut except = RefitNodeSet::new(graph);
     for exception in exceptions {
         guard.step()?;
@@ -500,36 +462,36 @@ fn refit_container_bad_state(
     for &other in overlaps.row(node_id) {
         except.insert(PackingNodeRef::Node(other));
     }
-    // `interacts(node, other)` against the moved node's bounds. Nothing in
-    // the loop mutates the graph, so each node's geometry is read once.
-    let near = |q: Point, s: Size| {
-        !(p.x > q.x + s.width + 500.
-            || p.x + size.width + 500. < q.x
-            || p.y > q.y + s.height + 500.
-            || p.y + size.height + 500. < q.y)
-    };
-    for &other_id in primary {
+    let mut incidents = None;
+    // Keep the scan charge even for self and unpositioned member slots.
+    for &(other_id, bounds) in &pass.members {
         guard.step()?;
-        let other = PackingNodeRef::Node(other_id);
-        if other == node {
+        if other_id == node_id {
             continue;
         }
-        // `sizes[i]` is `graph.nodes[i].rect.size`; the point stays live.
-        let (q, s) = (graph.position(other_id), sizes[other_id.0 as usize]);
-        let Some(q) = q else {
+        let Some(bounds) = bounds else {
             continue;
         };
-        if !near(q, s)
+        if point.x > bounds.right + 500.
+            || right + 500. < bounds.point.x
+            || point.y > bounds.bottom + 500.
+            || bottom + 500. < bounds.point.y
             || overlaps.out_of_range_contains(node_id, other_id)
-            || except.contains(&other)
+            || except.contains(&PackingNodeRef::Node(other_id))
         {
             continue;
         }
-        let d = refit_delta(graph, node_id, other_id, guard)?;
-        if p.x < q.x + s.width + d
-            && right + d > q.x
-            && p.y < q.y + s.height + d
-            && bottom + d > q.y
+        let d = refit_delta(
+            graph,
+            (node_id, point),
+            (other_id, bounds.point),
+            incidents.get_or_insert_with(|| graph.packing_segment_incidents(node)),
+            guard,
+        )?;
+        if point.x < bounds.right + d
+            && right + d > bounds.point.x
+            && point.y < bounds.bottom + d
+            && bottom + d > bounds.point.y
         {
             return Ok(true);
         }
@@ -537,24 +499,55 @@ fn refit_container_bad_state(
     guard.finish().map(|()| false)
 }
 
-fn transaction_primary_into(graph: &ArenaGraph, primary: &mut Vec<NodeId>) {
-    primary.clear();
-    primary.extend(
-        graph
-            .owner_graph_members_read(super::shared_topology::OwnerGraphId(0))
-            .expect("transaction receiver Nodes")
-            .borrowed_slot_readers()
-            .readers()
-            .map(|slot| slot.get().expect(NIL)),
-    );
+#[derive(Clone, Copy)]
+struct RefitBounds {
+    point: Point,
+    right: f64,
+    bottom: f64,
 }
 
-// Transaction.Graph.Nodes contains canonical node pointers, including retained
-// vessels. It never contains packing's virtual cluster/sequence references.
-// Read these concrete nodes directly, preserving each live owner-point read.
-#[inline(always)]
-fn transaction_node_geometry(graph: &ArenaGraph, node: NodeId) -> (Option<Point>, Size) {
-    (graph.position(node), graph.nodes[node.0 as usize].rect.size)
+// Like Go's transaction_marks.go container pass, capture box extrema after
+// wrapping, when neither membership nor positions change during validation.
+struct RefitPass {
+    members: Vec<(NodeId, Option<RefitBounds>)>,
+    fixed_origins: Vec<(NodeId, Option<Point>)>,
+}
+
+impl RefitPass {
+    fn capture(graph: &ArenaGraph) -> Self {
+        let members = graph
+            .owner_graph_members_read(OwnerGraphId(0))
+            .expect("transaction receiver Nodes");
+        let mut fixed_origins = Vec::new();
+        let members = members
+            .borrowed_slot_readers()
+            .readers()
+            .map(|slot| {
+                let id = slot.get().expect(NIL);
+                let node = &graph.nodes[id.0 as usize];
+                let point = graph.position(id);
+                if let Some(fixed) = node.fixed_top_left {
+                    fixed_origins.push((
+                        id,
+                        point.map(|point| Point {
+                            x: point.x - fixed.x,
+                            y: point.y - fixed.y,
+                        }),
+                    ));
+                }
+                let bounds = point.map(|point| RefitBounds {
+                    point,
+                    right: point.x + node.rect.size.width,
+                    bottom: point.y + node.rect.size.height,
+                });
+                (id, bounds)
+            })
+            .collect();
+        Self {
+            members,
+            fixed_origins,
+        }
+    }
 }
 
 // allDescendantNodesGuarded (graph.go:955–1032) keeps a seen set and a

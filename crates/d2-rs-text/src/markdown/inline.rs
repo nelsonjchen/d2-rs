@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0 AND MIT
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
-// Goldmark v2.1.16 parser/code_span.go and v1.8.5 ast/inline.go. MIT terms in notices.
+// Goldmark v2.1.16 parser/code_span.go and ast/inline.go. MIT terms in notices.
 use super::{
-    bytes::Bytes,
     reader_api::ReaderCursor,
     text::{Index, Segment, SourceRanges, is_space},
 };
@@ -12,7 +11,11 @@ use std::borrow::Cow;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Text {
+    // AST text holds only source offsets. Keep the segment field for callers
+    // that slice the source of fenced code info strings.
     pub segment: Segment,
+    #[serde(default, skip_serializing_if = "<[u8]>::is_empty")]
+    owned: Box<[u8]>,
     pub raw: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub soft_line_break: bool,
@@ -27,58 +30,45 @@ fn is_false(value: &bool) -> bool {
 impl Text {
     pub fn new(segment: Segment) -> Self {
         Self {
-            segment,
+            segment: Segment::new(segment.start, segment.stop),
             ..Self::default()
         }
     }
 
-    /// Goldmark Text.Merge; unlike the parent append helper this checks rawness,
-    /// source newlines and right-hand padding, and copies right-hand break flags.
-    pub fn merge(&mut self, node: &InlineNode, source: &Bytes) -> bool {
-        let InlineNode::Text(other) = node else {
-            return false;
-        };
-        if self.segment.stop != other.segment.start
-            || other.segment.padding != 0
-            || source.bytes()[usize::try_from(self.segment.stop - 1).unwrap()] == b'\n'
-            || self.raw != other.raw
-        {
-            return false;
+    pub fn from_owned(bytes: Box<[u8]>) -> Self {
+        Self {
+            owned: bytes,
+            ..Self::default()
         }
-        self.segment.stop = other.segment.stop;
-        self.soft_line_break = other.soft_line_break;
-        self.hard_line_break = other.hard_line_break;
-        true
     }
-}
 
-pub fn merge_or_append_text_segment(children: &mut Vec<InlineNode>, segment: Segment) {
-    if let Some(InlineNode::Text(last)) = children.last_mut()
-        && last.segment.stop == segment.start
-        && !last.soft_line_break
-    {
-        last.segment = last.segment.with_stop(segment.stop);
-        return;
+    pub fn index(&self) -> Option<Index> {
+        let index = self.segment.index();
+        (index != Index::default()).then_some(index)
     }
-    children.push(InlineNode::Text(Text::new(segment)));
-}
 
-pub fn merge_or_replace_text_segment(
-    children: &mut Vec<InlineNode>,
-    index: usize,
-    segment: Segment,
-) {
-    assert!(index < children.len());
-    if index > 0
-        && let InlineNode::Text(previous) = &mut children[index - 1]
-        && previous.segment.stop == segment.start
-        && !previous.soft_line_break
-    {
-        previous.segment = previous.segment.with_stop(segment.stop);
-        children.remove(index);
-        return;
+    pub fn bytes<'a>(&'a self, source: &'a [u8]) -> &'a [u8] {
+        match self.index() {
+            Some(index) => index.bytes(source),
+            None => &self.owned,
+        }
     }
-    children[index] = InlineNode::Text(Text::new(segment));
+
+    pub fn decoded<'a>(&'a self, source: &'a [u8]) -> Cow<'a, [u8]> {
+        super::html::decode_inline_value(self.bytes(source))
+    }
+
+    pub(super) fn append_contiguous(&mut self, segment: Segment) -> bool {
+        if !self.soft_line_break
+            && self
+                .index()
+                .is_some_and(|index| index.stop == segment.start)
+        {
+            self.segment = Segment::new(self.segment.start, segment.stop);
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1219,7 +1219,7 @@ impl<'a> SizedOptimizer<'a> {
                 if let Some(scorer) = scorer {
                     scorer.score_owner_routes(
                         self.graph,
-                        cache,
+                        None,
                         frame.owner(),
                         canonical,
                         Some(frame),
@@ -1229,7 +1229,7 @@ impl<'a> SizedOptimizer<'a> {
                     self.graph.sized_edge_length_with_owner_routes_checked(
                         node,
                         true,
-                        cache,
+                        None,
                         frame.owner(),
                         canonical,
                         Some(frame),
@@ -1386,37 +1386,38 @@ impl<'a> SizedOptimizer<'a> {
             self.graph.nodes[node.0 as usize].edges.len()
         };
         let symmetry_cost = self.cell_size * edge_count as f64;
-        // Candidate movement changes boxes but not the Graph.Containers walk
-        // that supplies edge obstructions. Materialize the ordered inventory
-        // once per node, as the sized compactor already does, instead of
-        // rebuilding container chains for every candidate point.
-        let mut obstruction_cache = vec![Vec::new(); self.graph.edge_records.len()];
-        for edge in self.graph.active_edge_ids(node) {
-            let adjacent = self.graph.active_adjacent(node, edge);
-            obstruction_cache[edge.0 as usize] = self
-                .graph
-                .edge_obstruction_nodes(node, adjacent)
-                .into_iter()
-                .filter(|obstruction| {
-                    *obstruction != node
-                        && *obstruction != adjacent
-                        && !self.graph.is_descendant_of(node, *obstruction)
-                        && !self.graph.is_descendant_of(adjacent, *obstruction)
-                })
-                .collect();
-        }
+        // Owner scores already use the receiver's ordered Containers sets
+        // through the score frame. Workspace-only scores share one local
+        // inventory across the candidate points.
+        let obstruction_cache = (owner_session.is_none()
+            && !crate::internal::trace_env_enabled("TALA_TRACE_DISABLE_OBSTRUCTION_CACHE"))
+        .then(|| {
+            let mut cache = vec![Vec::new(); self.graph.edge_records.len()];
+            for edge in self.graph.active_edge_ids(node) {
+                let adjacent = self.graph.active_adjacent(node, edge);
+                cache[edge.0 as usize] = self
+                    .graph
+                    .edge_obstruction_nodes(node, adjacent)
+                    .into_iter()
+                    .filter(|obstruction| {
+                        *obstruction != node
+                            && *obstruction != adjacent
+                            && !self.graph.is_descendant_of(node, *obstruction)
+                            && !self.graph.is_descendant_of(adjacent, *obstruction)
+                    })
+                    .collect();
+            }
+            cache
+        });
         let mut score = |optimizer: &Self| -> Result<f64, OptimizationError> {
             // Keep the baseline operation order used by Go's mustImprove
             // path: score the edge, add column crossings, then subtract the
             // symmetry credit.  Writing this as one expression permits a
             // different reassociation/rounding on a few non-integral scores.
-            let cache =
-                (!crate::internal::trace_env_enabled("TALA_TRACE_DISABLE_OBSTRUCTION_CACHE"))
-                    .then_some(&obstruction_cache[..]);
             let graph = &optimizer.graph;
             let mut baseline = optimizer.candidate_edge_length(
                 node,
-                cache,
+                obstruction_cache.as_deref(),
                 &mut owner_session,
                 owner_guard.as_deref_mut(),
                 false,
@@ -1524,16 +1525,10 @@ impl<'a> SizedOptimizer<'a> {
             } else {
                 self.graph.move_active_node_abs_with_children(node, point);
             }
-            // TALA's route-obstruction scan follows Graph.Containers order.
-            // Its alternate-route state is accumulated during that scan, so
-            // an x-sorted candidate list changes which alternates are tested.
-            let cache =
-                (!crate::internal::trace_env_enabled("TALA_TRACE_DISABLE_OBSTRUCTION_CACHE"))
-                    .then_some(&obstruction_cache[..]);
             let owner_authoritative = movement.is_some();
             let edge_length = self.candidate_edge_length(
                 node,
-                cache,
+                obstruction_cache.as_deref(),
                 &mut movement.as_mut().map(|m| m.session()),
                 owner_guard.as_deref_mut(),
                 owner_authoritative,

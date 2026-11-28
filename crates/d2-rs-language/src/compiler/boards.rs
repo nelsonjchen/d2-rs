@@ -558,7 +558,16 @@ impl Compiler {
             });
             return;
         };
-        let source = self.arena.last_ref(field).unwrap().ast().unwrap();
+        let Node::Field(board) = self.arena.node(field) else {
+            unreachable!()
+        };
+        let source = board
+            .references
+            .as_ref()
+            .and_then(|references| references.last())
+            .and_then(|reference| reference.read().ast())
+            .or_else(|| board.name.unbox())
+            .expect("board has no name");
         // Go's walker checks ctx.Err before dereferencing a typed nil *Map.
         // A prior budget halt is not a context error and must not hide it.
         let Some(base) = base else {
@@ -679,12 +688,12 @@ impl Compiler {
         }
     }
 
-    pub(super) fn open_glob_path_map(&mut self, field: NodeId) -> NodeId {
+    pub(super) fn open_field_map(&mut self, field: NodeId) -> NodeId {
         if let Some(map) = self.arena.map(field) {
             return map;
         }
         let map = self.ensure_map(field);
-        if let Some(base) = self.glob_board_base(field) {
+        if let Some(base) = self.board_base(field) {
             self.overlay_board(Some(base), field);
         }
         self.arena.map(field).unwrap_or(map)
@@ -724,11 +733,25 @@ impl Compiler {
         false
     }
 
-    pub(super) fn glob_board_base(&self, field: NodeId) -> Option<NodeId> {
+    pub(super) fn board_base(&self, field: NodeId) -> Option<NodeId> {
+        let group = self.arena.parent_map(field)?;
+        if !self.is_board_group(group) {
+            return None;
+        }
+        let parent_board = self.arena.parent_map(group)?;
+        // A quoted wrapper can make a literal object look like a board to the
+        // arena's structural classifier. Check the groups back to the root.
+        let mut ancestor = parent_board;
+        while !self.arena.root(ancestor) {
+            let parent_group = self.arena.parent_map(ancestor)?;
+            if !self.is_board_group(parent_group) {
+                return None;
+            }
+            ancestor = self.arena.parent_map(parent_group)?;
+        }
         match self.arena.board_kind(field) {
             "scenario" => {}
             "step" => {
-                let group = self.arena.parent_map(field)?;
                 let Node::Map(group) = self.arena.node(group) else {
                     unreachable!()
                 };
@@ -746,9 +769,7 @@ impl Compiler {
             }
             _ => return None,
         }
-        self.arena
-            .parent_board(field)
-            .and_then(|id| self.arena.map(id))
+        Some(parent_board)
     }
 
     pub(super) fn overlay_classes(&mut self, map: NodeId) {

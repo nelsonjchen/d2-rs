@@ -49,7 +49,10 @@ fn overrides(
     .into()
 }
 
-pub(super) fn project(options: &Map<String, Value>, config: Option<&DiagramConfig>) -> Value {
+pub(super) fn project(
+    options: &Map<String, Value>,
+    config: Option<&DiagramConfig>,
+) -> Map<String, Value> {
     let mut output: Map<String, Value> = FIELDS
         .into_iter()
         .map(|key| {
@@ -83,5 +86,5 @@ pub(super) fn project(options: &Map<String, Value>, config: Option<&DiagramConfi
     ] {
         output.insert(key.into(), overrides(output[key].as_object(), source));
     }
-    Value::Object(output)
+    output
 }

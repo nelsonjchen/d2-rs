@@ -74,6 +74,14 @@ fn rename_returns_the_generated_literal_name() {
 }
 
 #[test]
+fn rename_updates_references_to_quoted_keywords() {
+    // d2graph.Key and HasChild preserve a quoted keyword as a literal object.
+    let renamed = d2_rs_editor::rename_object("\"shape\" -> x\n", "\"shape\"", "y").unwrap();
+    assert_eq!(renamed.key, "y");
+    assert_eq!(renamed.source, "y -> x\n");
+}
+
+#[test]
 fn rename_resolves_literal_names_against_siblings() {
     let renamed = d2_rs_editor::rename_object("b\nbox: {a}\n", "box.a", "b").unwrap();
     assert_eq!(renamed.key, "b");

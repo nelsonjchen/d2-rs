@@ -178,7 +178,7 @@ impl Compiler {
                         "cannot index into array",
                     ));
                 }
-                let map = self.ensure_map(field);
+                let map = self.open_field_map(field);
                 self.create_edge(map, &id, context, glob, out)?
             }
             return Ok(());
@@ -326,7 +326,7 @@ impl Compiler {
                         "cannot index into array",
                     ));
                 }
-                let map = self.ensure_map(field);
+                let map = self.open_field_map(field);
                 edges.extend(self.create_edge_pair(map, &id, context, glob, source, dest)?)
             }
             return Ok(edges);
@@ -420,7 +420,7 @@ impl Compiler {
                         "cannot index into array",
                     ));
                 }
-                let map = self.ensure_map(field);
+                let map = self.open_field_map(field);
                 self.query_edge(map, &id, context, glob, out)?
             }
             return Ok(());

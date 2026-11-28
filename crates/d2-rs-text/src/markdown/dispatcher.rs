@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0 AND MIT
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
-// Goldmark v1.8.5 parser/parser.go parseBlock and ast/inline.go text merging.
+// Goldmark v2.1.16 parser/parser.go parseBlock and mergeOrAppendTextSegment.
 use super::{
     arena::NodeId,
     block_reader::BlockReader,
@@ -20,9 +20,8 @@ impl Context {
         let n = self.arena.node(id);
         match &n.data {
             NodeKind::Document => 0,
-            NodeKind::Text(t) => t.segment.start,
+            NodeKind::Text(t) => t.index().map_or(-1, |index| index.start),
             NodeKind::Paragraph(p) => p.lines.first().map_or(-1, |s| s.start),
-            NodeKind::ReferenceDefinition(p) => p.lines.first().map_or(-1, |s| s.start),
             NodeKind::Link(v) | NodeKind::Image(v) => v.position,
             NodeKind::Emphasis { position, .. } | NodeKind::Strikethrough { position } => *position,
             _ => n.position.unwrap_or(-1),
@@ -38,17 +37,16 @@ impl Context {
             _ => n.position = Some(value),
         }
     }
-    pub fn merge_or_append_text_segment(&mut self, parent: NodeId, segment: Segment) {
+    pub fn merge_or_append_text_segment(&mut self, parent: NodeId, segment: Segment) -> NodeId {
         if let Some(previous) = self.arena.node(parent).last
             && let NodeKind::Text(text) = &mut self.arena.node_mut(previous).data
-            && text.segment.stop == segment.start
-            && !text.soft_line_break
+            && text.append_contiguous(segment)
         {
-            text.segment = text.segment.with_stop(segment.stop);
-        } else {
-            let node = self.arena.insert(NodeKind::Text(Text::new(segment)));
-            self.arena.append_child(parent, node);
+            return previous;
         }
+        let node = self.arena.insert(NodeKind::Text(Text::new(segment)));
+        self.arena.append_child(parent, node);
+        node
     }
     /// Inline parsing over an already constructed block's line segments. Block
     /// discovery and paragraph transformations precede this entry point.
@@ -68,7 +66,9 @@ impl Context {
         block.reset(lines);
         'retry: loop {
             let (line, _) = block.peek_line();
-            let Some(line) = line else { break };
+            let Some(line) = line.filter(|line| !line.is_empty()) else {
+                break;
+            };
             let (length, hard, visible, soft) = {
                 let bytes = line.bytes();
                 let len = bytes.len();
@@ -190,15 +190,42 @@ impl Context {
             } else {
                 diff.trim_right_space(&source.bytes())
             };
-            let node = self.arena.insert(NodeKind::Text(Text {
-                soft_line_break: soft,
-                hard_line_break: hard,
-                ..Text::new(segment)
-            }));
-            self.arena.append_child(parent, node);
+            let node = self.merge_or_append_text_segment(parent, segment);
+            let NodeKind::Text(text) = &mut self.arena.node_mut(node).data else {
+                unreachable!();
+            };
+            text.soft_line_break = soft;
+            text.hard_line_break = hard;
             block.advance_line();
         }
         self.process_delimiters(None);
         self.close_link_block();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::{document::parse_document, text::Index};
+
+    #[test]
+    fn line_end_reuses_text_before_a_failed_inline_trigger() {
+        // Goldmark v2.1.16 parseBlock merges the tail after the failed "!"
+        // trigger, then puts the break flag on the reused text node.
+        for (source, hard) in [
+            (b"a!b  \nc".as_slice(), true),
+            (b"a!b\nc".as_slice(), false),
+        ] {
+            let (context, root) = parse_document(source);
+            let paragraph = context.arena.node(root).first.unwrap();
+            let paragraph = context.arena.node(paragraph);
+            assert_eq!(paragraph.child_count, 2);
+            let NodeKind::Text(text) = &context.arena.node(paragraph.first.unwrap()).data else {
+                panic!("expected text before the line break");
+            };
+            assert_eq!(text.index(), Some(Index::new(0, 3)));
+            assert_eq!(text.hard_line_break, hard);
+            assert_eq!(text.soft_line_break, !hard);
+        }
     }
 }

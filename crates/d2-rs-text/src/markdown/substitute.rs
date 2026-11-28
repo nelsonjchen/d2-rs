@@ -210,12 +210,14 @@ fn collect_text_nodes(
             return check_context(check);
         }
         NodeKind::Text(text) => {
-            let source_value = text.segment.value(source);
-            let original = String::from_utf8_lossy(&source_value);
+            let Some(index) = text.index() else {
+                return check_context(check);
+            };
+            let original = String::from_utf8_lossy(index.bytes(source));
             let (replaced, used) = matcher.replace(&original, *remaining, check)?;
             *remaining -= used;
             if original != replaced {
-                replacements.push((text.segment, replaced));
+                replacements.push((Segment::new(index.start, index.stop), replaced));
             }
         }
         _ => {}

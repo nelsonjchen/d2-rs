@@ -422,6 +422,44 @@ fn mcp_root_checks_requested_and_opened_file_types() {
 }
 
 #[test]
+fn mcp_text_bounds_dense_canvas_and_inserted_label_rows() {
+    let multiline_label = "\\n".repeat(63);
+    let expanded = format!(
+        "box: \"\"; box.width: 12000; box.height: 13500\n\
+         seq: {{shape: sequence_diagram; a -> b: \"initializing...{multiline_label}reply\"}}"
+    );
+    let replies = transcript(
+        d2(),
+        initialize().into_iter().chain([
+            call(
+                2,
+                "render",
+                json!({"source":"a: {width: 20000; height: 20000}","format":"txt"}),
+            ),
+            call(3, "render", json!({"source":expanded,"format":"txt"})),
+            call(4, "render", json!({"source":"a -> b","format":"txt"})),
+        ]),
+    );
+    for id in [2, 3] {
+        assert_eq!(
+            replies[&id]["result"],
+            json!({
+                "isError": true,
+                "content": [{"type":"text","text":"text canvas exceeds limit of 1048576 cells"}],
+                "structuredContent": {"ok":false,"diagnostics":[],"warnings":[]},
+            })
+        );
+    }
+    assert_eq!(replies[&4]["result"]["structuredContent"]["ok"], true);
+    assert!(
+        replies[&4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("┌")
+    );
+}
+
+#[test]
 fn mcp_render_returns_the_requested_media_and_correct_board() {
     use base64::Engine as _;
     let replies = transcript(

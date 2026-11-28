@@ -68,6 +68,138 @@ fn lsp_only_writes_framed_responses_and_completes_shutdown() {
     }
 }
 
+// D2 v0.10.0 TestL74_ColorPresentation and TestTransparentColorPresentation.
+#[test]
+fn lsp_color_presentation_returns_d2_literals_and_preserves_the_edit_range() {
+    let uri = "untitled:colors";
+    let range = json!({"start":{"line":0,"character":17},"end":{"line":0,"character":20}});
+    let presentation = |id, red, green, blue, alpha| {
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/colorPresentation","params":{
+            "textDocument":{"uri":uri},"range":range,
+            "color":{"red":red,"green":green,"blue":blue,"alpha":alpha}
+        }})
+    };
+    let mut child = d2()
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        let mut send = |body: &str| {
+            write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        };
+        for message in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+                "textDocument":{"uri":uri,"version":1,"text":"\"😀\".style.fill: red\nb: {"}
+            }}),
+            presentation(2, 1.0, 0.0, 0.0, 0.5),
+            presentation(3, -0.1, 0.5, 1.1, 1.0),
+            presentation(4, 1.0, 0.0, 0.0, -0.0),
+            json!({"jsonrpc":"2.0","id":7,"method":"textDocument/colorPresentation","params":{
+                "textDocument":{"uri":uri},"range":range,"color":{"blue":[]}
+            }}),
+        ] {
+            send(&message.to_string());
+        }
+        // Keep the JSON token spellings and duplicate keys that Value discards.
+        for (id, fields) in [
+            (8, r#""RANGE":{"start":{"LINE":2E00}}"#),
+            (9, r#""color":{"blue":-1e400}"#),
+            (
+                10,
+                concat!(
+                    r#""position":{"line":-0},"color":{"alpha":1,"blue":0.5},"color":{"red":1},"#,
+                    r#""range":{"end":{"line":2}},"range":{"end":{"character":4}}"#,
+                ),
+            ),
+            (11, r#""color":{"red":[]},"color":{"red":1}"#),
+            (12, r#""position":{"line":4e-0}"#),
+        ] {
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/colorPresentation","params":{{"textDocument":{{"uri":"{uri}"}},{fields}}}}}"#
+            ));
+        }
+        send(&format!(
+            r#"{{"jsonrpc":"2.0","id":13,"params":{{"textDocument":{{"uri":"{uri}"}},"range":{{"end":{{"character":1e400}}}}}},"method":"textDocument/colorPresentation"}}"#
+        ));
+        for message in [
+            json!({"jsonrpc":"2.0","method":"textDocument/didClose",
+                "params":{"textDocument":{"uri":uri}}}),
+            presentation(5, 0.0, 0.0, 1.0, 1.0),
+            json!({"jsonrpc":"2.0","id":6,"method":"shutdown"}),
+            json!({"jsonrpc":"2.0","method":"exit"}),
+        ] {
+            send(&message.to_string());
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let mut reader = Cursor::new(output.stdout);
+    let mut replies = std::collections::BTreeMap::new();
+    while !reader.fill_buf().unwrap().is_empty() {
+        let message = read_frame(&mut reader);
+        if let Some(id) = message["id"].as_u64() {
+            assert!(replies.insert(id, message).is_none());
+        }
+    }
+    assert_eq!(replies.len(), 13);
+    for (id, label) in [(2, "\"#ff0000\""), (3, "\"#0080ff\""), (4, "transparent")] {
+        assert_eq!(
+            replies[&id]["result"],
+            json!([{"label":label,"textEdit":{"range":range,"newText":label}}])
+        );
+    }
+    assert_eq!(
+        replies[&5]["error"],
+        json!({"code":-32602,"message":"document is not open"})
+    );
+    assert_eq!(replies[&6]["result"], Value::Null);
+    assert_eq!(
+        replies[&7]["error"],
+        json!({"code":-32602,"message":
+            "json: cannot unmarshal array into Go struct field colorPresentationParams.color.blue of type float64"})
+    );
+    for (id, error) in [
+        (
+            8,
+            "number 2E00 into Go struct field colorPresentationParams.RANGE.start.LINE of type int",
+        ),
+        (
+            9,
+            "number -1e400 into Go struct field colorPresentationParams.color.blue of type float64",
+        ),
+        (
+            11,
+            "array into Go struct field colorPresentationParams.color.red of type float64",
+        ),
+        (
+            12,
+            "number 4e-0 into Go struct field textDocumentPositionParams.position.line of type int",
+        ),
+        (
+            13,
+            "number 1e400 into Go struct field colorPresentationParams.range.end.character of type int",
+        ),
+    ] {
+        assert_eq!(
+            replies[&id]["error"],
+            json!({"code":-32602,"message":format!("json: cannot unmarshal {error}")})
+        );
+    }
+    assert_eq!(
+        replies[&10]["result"],
+        json!([{"label":"\"#ff0080\"","textEdit":{
+            "range":{"start":{"line":0,"character":0},"end":{"line":2,"character":4}},
+            "newText":"\"#ff0080\""
+        }}])
+    );
+}
+
 // D2 v0.10.0 d2lsp/lspserver/ast_test.go, TestDocumentLinks and
 // TestInterpolatedAttributes, plus the release's URI escaping and UTF-16 ranges.
 #[test]
@@ -85,6 +217,11 @@ fn lsp_links_follow_open_imports_and_literal_urls() {
     let links = |id| {
         json!({"jsonrpc":"2.0","id":id,"method":"textDocument/documentLink",
             "params":{"textDocument":{"uri":main.as_str()}}})
+    };
+    let definition = |id, line| {
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/definition",
+            "params":{"textDocument":{"uri":main.as_str()},
+                       "position":{"line":line,"character":5}}})
     };
     let mut child = d2()
         .arg("lsp")
@@ -109,9 +246,12 @@ fn lsp_links_follow_open_imports_and_literal_urls() {
                 ),
             ),
             links(2),
+            definition(6, 0),
+            definition(7, 1),
             json!({"jsonrpc":"2.0","method":"textDocument/didClose",
                 "params":{"textDocument":{"uri":overlay.as_str()}}}),
             links(3),
+            definition(8, 1),
             json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
                 "textDocument":{"uri":main.as_str(),"version":2},
                 "contentChanges":[{"text":"a.link: https://example.org/updated"}]
@@ -136,7 +276,7 @@ fn lsp_links_follow_open_imports_and_literal_urls() {
             assert!(replies.insert(id, message).is_none());
         }
     }
-    assert_eq!(replies.len(), 5);
+    assert_eq!(replies.len(), 8);
     assert_eq!(
         replies[&1]["result"]["capabilities"]["documentLinkProvider"],
         json!({"resolveProvider":false})
@@ -162,6 +302,103 @@ fn lsp_links_follow_open_imports_and_literal_urls() {
         json!([link(0, 8, 35, "https://example.org/updated")])
     );
     assert_eq!(replies[&5]["result"], Value::Null);
+    assert_eq!(
+        replies[&1]["result"]["capabilities"]["definitionProvider"],
+        true
+    );
+    // D2 v0.10.0 TestImportedDefinitions/L50_Import opens the imported
+    // document at the origin. It also accepts an unsaved open buffer.
+    let location = |uri: &str| {
+        json!({"uri":uri, "range":{
+            "start":{"line":0,"character":0},"end":{"line":0,"character":0}
+        }})
+    };
+    assert_eq!(
+        replies[&6]["result"],
+        location(&format!("{base}/on%20disk%20%5Bx%5D%21.d2"))
+    );
+    assert_eq!(replies[&7]["result"], location(overlay.as_str()));
+    assert_eq!(replies[&8]["result"], Value::Null);
+}
+
+// D2 v0.10.0 TestKeywordHover, with a recovering parse and a UTF-16 key range.
+#[test]
+fn lsp_keyword_hover_follows_document_versions_and_client_markup() {
+    let uri = "untitled:hover";
+    let hover = |id| {
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/hover",
+            "params":{"textDocument":{"uri":uri}, "position":{"line":0,"character":7}}})
+    };
+    let change = |version, text| {
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]
+        }})
+    };
+    let mut child = d2()
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        for message in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "capabilities":{"textDocument":{"hover":{"contentFormat":["plaintext"]}}}
+            }}),
+            json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+                "textDocument":{"uri":uri,"version":1,"text":"\"😀\".SHApe: circle\nb: {"}
+            }}),
+            hover(2),
+            change(2, "\"😀\".LiNK: layers.example\nb: {"),
+            hover(3),
+            change(1, "a"),
+            hover(4),
+            change(3, "\"😀\".\"link\": layers.example\nb: {"),
+            hover(5),
+            json!({"jsonrpc":"2.0","id":6,"method":"shutdown"}),
+            json!({"jsonrpc":"2.0","method":"exit"}),
+        ] {
+            let body = message.to_string();
+            write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let mut reader = Cursor::new(output.stdout);
+    let mut replies = std::collections::BTreeMap::new();
+    while !reader.fill_buf().unwrap().is_empty() {
+        let message = read_frame(&mut reader);
+        if let Some(id) = message["id"].as_u64() {
+            assert!(replies.insert(id, message).is_none());
+        }
+    }
+    assert_eq!(replies.len(), 6);
+    assert_eq!(replies[&1]["result"]["capabilities"]["hoverProvider"], true);
+    let plaintext = |value, end| {
+        json!({"contents":{"kind":"plaintext","value":value},"range":{
+            "start":{"line":0,"character":5}, "end":{"line":0,"character":end}
+        }})
+    };
+    assert_eq!(
+        replies[&2]["result"],
+        plaintext(
+            "shape (attribute)\n\nWhat the node looks like, such as `cylinder`, `person`, `queue`, `sql_table`, `class` or `sequence_diagram`. Default `rectangle`.",
+            10
+        )
+    );
+    assert_eq!(
+        replies[&3]["result"],
+        plaintext(
+            "link (attribute)\n\nURL to open when the shape is clicked, or a board path such as `layers.detail`.",
+            9
+        )
+    );
+    assert_eq!(replies[&3]["result"], replies[&4]["result"]);
+    assert_eq!(replies[&5]["result"], Value::Null);
+    assert_eq!(replies[&6]["result"], Value::Null);
 }
 
 #[test]

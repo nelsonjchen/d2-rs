@@ -392,9 +392,9 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
         NodeKind::Document | NodeKind::Container => render_children(context, node, source, output),
         NodeKind::Text(text) => {
             if text.raw {
-                escape_raw(&segment_text(text.segment, source), output);
+                escape_raw(text.bytes(source), output);
             } else {
-                escape_text(&segment_text(text.segment, source), output);
+                escape_text(text.bytes(source), output);
             }
             if text.hard_line_break {
                 output.push_str("<br />\n");
@@ -458,7 +458,7 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
                 && let NodeKind::Text(text) = &context.arena.node(info).data
             {
                 output.push_str(" class=\"language-");
-                escape_attr(&segment_text(text.segment, source), output);
+                escape_attr(text.bytes(source), output);
                 output.push('"');
             }
             output.push('>');

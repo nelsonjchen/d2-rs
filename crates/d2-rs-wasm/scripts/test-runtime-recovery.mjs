@@ -142,6 +142,17 @@ try {
   const { formatted_source, ...target } = JSON.parse(serialized.data.targetJson);
   assert.equal(formatted_source, healthy.data.fs.index);
   assert.deepEqual(target, healthy.data.target);
+
+  worker.postMessage({ ...request, id: 4, serializedTarget: "request" });
+  const direct = (await once(worker, "message", { signal }))[0];
+  assert.equal(direct.id, 4);
+  assert.equal(direct.type, "result");
+  assert.deepEqual(JSON.parse(direct.data), {
+    fs: { index: healthy.data.source },
+    inputPath: healthy.data.inputPath,
+    options: healthy.data.options,
+    target: { ...target, formatted_source },
+  });
 } finally {
   await worker.terminate();
 }

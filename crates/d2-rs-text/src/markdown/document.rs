@@ -7,6 +7,7 @@ use super::{
     arena::NodeId,
     block::is_thematic_break,
     block_reader::BlockReader,
+    bytes::Bytes,
     context::{Context, NodeKind},
     dispatcher::InlineOptions,
     inline::Text,
@@ -115,18 +116,29 @@ fn quote_allows_lazy_continuation(
         && !super::html_block::can_interrupt_paragraph(line)
 }
 
-fn append_inline(context: &mut Context, node: NodeId, source: &[u8]) {
+// Goldmark completes block parsing and registers all reference definitions
+// before parsing any inline block.
+fn append_block_inlines(context: &mut Context, node: NodeId, source: &Bytes) {
     let lines = match &context.arena.node(node).data {
-        NodeKind::Paragraph(paragraph) => paragraph.lines.clone(),
-        NodeKind::Heading { lines, .. } => lines.clone(),
-        NodeKind::TextBlock { lines, .. } => lines.clone(),
-        NodeKind::TableCell { lines, .. } => lines.clone(),
-        _ => return,
+        NodeKind::Paragraph(paragraph) => &paragraph.lines,
+        NodeKind::Heading { lines, .. }
+        | NodeKind::TextBlock { lines, .. }
+        | NodeKind::TableCell { lines, .. } => lines,
+        _ => {
+            let mut child = context.arena.node(node).first;
+            while let Some(id) = child {
+                append_block_inlines(context, id, source);
+                child = context.arena.node(id).next;
+            }
+            return;
+        }
     };
-    let mut reader = BlockReader::new(source, Some(&lines));
-    // D2 enables Goldmark's strikethrough extension for every rendered
-    // Markdown label. Keep the lower-level dispatcher option explicit so its
-    // direct tests can still model a caller that has disabled the extension.
+    if lines.is_empty() {
+        return;
+    }
+    let lines = lines.clone();
+    let mut reader = BlockReader::with_source(source.clone(), None);
+    // D2 enables Goldmark's strikethrough extension for every Markdown label.
     context.parse_inline_block(
         node,
         &mut reader,
@@ -139,11 +151,11 @@ fn append_inline(context: &mut Context, node: NodeId, source: &[u8]) {
     );
 }
 
-fn finish_paragraph(context: &mut Context, node: NodeId, reader: &impl BlockCursor, source: &[u8]) {
-    let source_bytes = super::bytes::Bytes::new(source);
-    context.transform_paragraph_references(node, &source_bytes);
+fn finish_paragraph(context: &mut Context, node: NodeId, reader: &impl BlockCursor) {
+    let source = reader.source();
+    context.transform_paragraph_references(node, &source);
     if context.arena.node(node).parent.is_some() {
-        context.transform_paragraph_table(node, &source_bytes);
+        context.transform_paragraph_table(node, &source);
     }
     if context.arena.node(node).parent.is_some() {
         context.close_paragraph(node, reader);
@@ -209,7 +221,6 @@ fn append_list_item_content(
         context.set_node_position(node, segment.start + offset);
         context.set_block_blank_previous_lines(node, blank_before);
         context.arena.append_child(item, node);
-        append_inline(context, node, source);
         return append_list_continuation(context, item, reader, source, false).1;
     }
     if super::block::indent_width(&bytes, reader.line_offset()).0 <= 3
@@ -380,7 +391,6 @@ fn append_list_item_content(
                 context.arena.append_child(item, heading);
                 context.close_paragraph(paragraph, reader);
                 context.close_setext_heading(heading, reader);
-                append_inline(context, heading, source);
                 reader.advance_to_eol();
                 reader.advance_line();
                 return append_list_continuation(context, item, reader, source, false).1;
@@ -395,12 +405,12 @@ fn append_list_item_content(
                 || is_thematic_break(&bytes, reader.line_offset())
                 || super::html_block::can_interrupt_paragraph(&bytes)
             {
-                finish_paragraph(context, paragraph, reader, source);
+                finish_paragraph(context, paragraph, reader);
                 return append_list_item_content(context, item, reader, source, false);
             }
         }
         if super::list::parse_list_item(&next.bytes()).1 != super::list::ListItemType::NotList {
-            finish_paragraph(context, paragraph, reader, source);
+            finish_paragraph(context, paragraph, reader);
             return parse_list(context, item, reader, source, false)
                 .map(|(_, blank)| blank)
                 .unwrap_or(false);
@@ -411,7 +421,7 @@ fn append_list_item_content(
         reader.advance_to_eol();
         reader.advance_line();
     }
-    finish_paragraph(context, paragraph, reader, source);
+    finish_paragraph(context, paragraph, reader);
     false
 }
 
@@ -535,48 +545,8 @@ fn parse_list(
         }
     }
     context.close_list(list);
-    append_list_inlines(context, list, source);
     context.skip_list_parser = false;
     Some((list, blank_before_item))
-}
-
-fn append_list_inlines(context: &mut Context, list: NodeId, source: &[u8]) {
-    let mut items = Vec::new();
-    let mut item = context.arena.node(list).first;
-    while let Some(item_id) = item {
-        items.push(item_id);
-        item = context.arena.node(item_id).next;
-    }
-    for item_id in items {
-        let mut child = context.arena.node(item_id).first;
-        let mut children = Vec::new();
-        while let Some(child_id) = child {
-            children.push(child_id);
-            child = context.arena.node(child_id).next;
-        }
-        for child_id in children {
-            // Blocks opened eagerly (such as headings) already own their
-            // inline nodes. Tight paragraph replacement creates a new block.
-            if context.arena.node(child_id).child_count == 0 {
-                append_inline(context, child_id, source);
-            }
-        }
-    }
-}
-
-fn append_table_inlines(context: &mut Context, node: NodeId, source: &[u8]) {
-    if matches!(context.arena.node(node).data, NodeKind::TableCell { .. }) {
-        append_inline(context, node, source);
-    }
-    let mut child = context.arena.node(node).first;
-    let mut children = Vec::new();
-    while let Some(child_id) = child {
-        children.push(child_id);
-        child = context.arena.node(child_id).next;
-    }
-    for child_id in children {
-        append_table_inlines(context, child_id, source);
-    }
 }
 
 fn nested_blockquote_segment(
@@ -861,7 +831,6 @@ fn append_quote_contents(
         });
         context.set_node_position(heading, quoted_lines[0].start);
         context.arena.append_child(blockquote, heading);
-        append_inline(context, heading, source);
         if quoted_lines.len() > 2 {
             append_quote_contents(context, blockquote, quoted_lines[2..].to_vec(), source);
         }
@@ -912,7 +881,6 @@ fn append_quote_contents(
         if let (Some(heading), _) = context.open_atx_heading(&mut quote_reader, first_offset) {
             context.set_node_position(heading, quoted_lines[0].start + first_offset);
             context.arena.append_child(blockquote, heading);
-            append_inline(context, heading, source);
             if quoted_lines.len() > 1 {
                 append_quote_contents(context, blockquote, quoted_lines[1..].to_vec(), source);
             }
@@ -942,8 +910,7 @@ fn append_quote_contents(
         }));
         context.arena.append_child(blockquote, paragraph);
         let reader = Reader::new(source);
-        finish_paragraph(context, paragraph, &reader, source);
-        append_inline(context, paragraph, source);
+        finish_paragraph(context, paragraph, &reader);
     }
 }
 
@@ -969,7 +936,6 @@ pub fn parse_document(source: &[u8]) -> (Context, NodeId) {
             context.set_node_position(node, segment.start + offset);
             context.arena.append_child(root, node);
             reader.advance_line();
-            append_inline(&mut context, node, source);
             continue;
         }
         // A blockquote marker is only a block opener when its indentation is
@@ -1135,7 +1101,7 @@ pub fn parse_document(source: &[u8]) -> (Context, NodeId) {
             reader.advance_to_eol();
             reader.advance_line();
         }
-        let source_bytes = super::bytes::Bytes::new(source);
+        let source_bytes = reader.source();
         context.transform_paragraph_references(paragraph, &source_bytes);
         if context.arena.node(paragraph).parent.is_some() {
             context.transform_paragraph_table(paragraph, &source_bytes);
@@ -1149,18 +1115,16 @@ pub fn parse_document(source: &[u8]) -> (Context, NodeId) {
             reader.advance_to_eol();
             context.close_setext_heading(heading, &reader);
             reader.advance_line();
-            append_inline(&mut context, heading, source);
             continue;
         }
         if context.arena.node(paragraph).parent.is_some() {
             context.close_paragraph(paragraph, &reader);
         }
-        append_inline(&mut context, paragraph, source);
         if reader.peek_line().0.is_none() {
             break;
         }
     }
-    append_table_inlines(&mut context, root, source);
+    append_block_inlines(&mut context, root, &reader.source());
     context.transform_table_escaped_pipes(source);
     (context, root)
 }

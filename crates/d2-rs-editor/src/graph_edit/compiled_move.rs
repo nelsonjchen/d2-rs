@@ -35,12 +35,34 @@ struct Reference {
     scope_ast: Option<Shared<Map>>,
 }
 
-fn field(arena: &ir::Arena, mut map: ir::NodeId, path: &[String]) -> Option<ir::NodeId> {
+fn field(arena: &ir::Arena, map: ir::NodeId, path: &[String]) -> Option<ir::NodeId> {
+    field_with_path(arena, map, path, None)
+}
+
+fn field_with_path(
+    arena: &ir::Arena,
+    mut map: ir::NodeId,
+    path: &[String],
+    spelling: Option<&Shared<KeyPath>>,
+) -> Option<ir::NodeId> {
     // Graph.HasChild uses lower-cased object IDs, not IR's Unicode simple
-    // folding or its separate property namespace. A terminal reserved name
-    // other than style resolves to the current object, even if it was quoted.
+    // folding or its separate property namespace. Graph.Key preserves the
+    // literal identity of a quoted keyword before HasChild handles properties.
+    let spelling = spelling.and_then(|path| path.read().path.clone());
     for (index, part) in path.iter().enumerate() {
-        if index + 1 == path.len() && part != "style" && is_reserved_keyword(part) {
+        if index + 1 == path.len()
+            && part != "style"
+            && is_reserved_keyword(part)
+            && !spelling
+                .as_ref()
+                .and_then(|path| path.get(index))
+                .is_some_and(|slot| {
+                    slot.read().as_ref().is_some_and(|name| {
+                        let name = name.read();
+                        name.unquoted_string.is_none() && name.scalar_string() == *part
+                    })
+                })
+        {
             return arena.parent(map);
         }
         let ir::Node::Map(parent) = arena.node(map) else {
@@ -108,7 +130,7 @@ fn unique_path(
     requested: &[String],
     spelling: &str,
 ) -> Vec<String> {
-    unique_path_with_policy(arena, root, requested, spelling, None, &[])
+    unique_path_with_policy(arena, root, requested, spelling, None, None, &[])
 }
 
 fn unique_path_with_policy(
@@ -116,13 +138,14 @@ fn unique_path_with_policy(
     root: ir::NodeId,
     requested: &[String],
     spelling: &str,
+    source_path: Option<&Shared<KeyPath>>,
     ignored: Option<ir::NodeId>,
     included: &[String],
 ) -> Vec<String> {
     let mut stem = requested.to_vec();
     // generateUniqueKey removes a numeric suffix from the supplied spelling,
     // then starts again at the unsuffixed key. Quoted numbers stay quoted.
-    if field(arena, root, requested).is_some_and(|id| Some(id) != ignored)
+    if field_with_path(arena, root, requested, source_path).is_some_and(|id| Some(id) != ignored)
         && let Some((prefix, suffix)) = spelling.rsplit_once(' ')
         && suffix.parse::<i64>().is_ok()
         && let Ok(path) = checked_object_path(prefix)
@@ -132,7 +155,7 @@ fn unique_path_with_policy(
     let mut selected = stem.clone();
     let last = selected.len() - 1;
     for suffix in 2u64.. {
-        if field(arena, root, &selected).is_none_or(|id| Some(id) == ignored)
+        if field_with_path(arena, root, &selected, source_path).is_none_or(|id| Some(id) == ignored)
             && !included.contains(&format_path(&selected))
         {
             return selected;
@@ -224,7 +247,7 @@ pub(super) fn rename(
             .read()
             .string_ida()
             .ok_or_else(|| fail("key does not exist".into()))?;
-        let object = field(&compiler.arena, board_root, &requested)
+        let object = field_with_path(&compiler.arena, board_root, &requested, Some(path))
             .ok_or_else(|| fail("key does not exist".into()))?;
         let last = requested.len() - 1;
         requested[last] = new_name.to_owned();
@@ -233,6 +256,7 @@ pub(super) fn rename(
             board_root,
             &requested,
             &format_path(&requested),
+            None,
             Some(object),
             &[],
         );
@@ -531,7 +555,15 @@ pub(super) fn prepare(
     let selected = if destination_is_edge {
         requested.clone()
     } else {
-        unique_path(&compiler.arena, root, requested, requested_spelling)
+        unique_path_with_policy(
+            &compiler.arena,
+            root,
+            requested,
+            requested_spelling,
+            requested_key.key.as_ref(),
+            None,
+            &[],
+        )
     };
     let cross_scope = old[..old.len() - 1] != selected[..selected.len() - 1];
     if cross_scope && !include_descendants && !options.board_path.is_empty() {
@@ -559,7 +591,7 @@ pub(super) fn prepare(
             compile_with_options(root_ast.clone(), options).map_err(GraphEditError::Move)?;
     }
     let arena = &compiler.arena;
-    let object = field(arena, root, old)
+    let object = field_with_path(arena, root, old, old_key.key.as_ref())
         .ok_or_else(|| fail("key referenced by from does not exist".into()))?;
     let refs = references(arena, object);
     if !options.board_path.is_empty()

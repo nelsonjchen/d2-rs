@@ -3223,6 +3223,8 @@ struct HashShape {
     stroke_dash: GoFloat,
     #[serde(rename = "strokeWidth")]
     stroke_width: i64,
+    #[serde(rename = "strokeWidthOffset", skip_serializing_if = "go_float_is_zero")]
+    stroke_width_offset: GoFloat,
     #[serde(rename = "borderRadius")]
     border_radius: i64,
     fill: String,
@@ -3298,6 +3300,8 @@ struct HashConnection {
     stroke_dash: GoFloat,
     #[serde(rename = "strokeWidth")]
     stroke_width: i64,
+    #[serde(rename = "strokeWidthOffset", skip_serializing_if = "go_float_is_zero")]
+    stroke_width_offset: GoFloat,
     stroke: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     fill: Option<String>,
@@ -3842,6 +3846,7 @@ fn target_hash_shape_for_stage(
             },
         )
         .round() as i64,
+        stroke_width_offset: GoFloat(0.0),
         border_radius: parse_hash_f64(style.border_radius.as_deref(), 0.0).round() as i64,
         fill,
         fill_pattern: style.fill_pattern,
@@ -4076,6 +4081,7 @@ fn target_hash_connection(
         opacity: GoFloat(parse_hash_f64(style.opacity.as_deref(), 1.0)),
         stroke_dash: GoFloat(dash),
         stroke_width: parse_hash_f64(style.stroke_width.as_deref(), 2.0).round() as i64,
+        stroke_width_offset: GoFloat(0.0),
         stroke: style.stroke.unwrap_or_else(|| {
             if rules.c4 {
                 "AA4"
@@ -4230,6 +4236,7 @@ fn target_hash_lifelines(
                     6.0,
                 )),
                 stroke_width: 2,
+                stroke_width_offset: GoFloat(0.0),
                 stroke: style
                     .and_then(|style| style.stroke.clone())
                     .unwrap_or_else(|| {
@@ -4281,6 +4288,7 @@ fn target_hash_root(graph: &Graph, options: &RenderOptions) -> HashShape {
         opacity: GoFloat(0.0),
         stroke_dash: GoFloat(0.0),
         stroke_width: 0,
+        stroke_width_offset: GoFloat(0.0),
         border_radius: 0,
         fill: if options.transparent_background {
             "transparent".to_owned()
@@ -4547,6 +4555,61 @@ pub fn target_diagram_json_with_source_config(
     sketch: bool,
     source_render_config: SourceRenderConfig,
 ) -> Result<Vec<u8>, String> {
+    export_target_diagram_json(
+        graph,
+        result,
+        labels,
+        styles,
+        options,
+        sketch,
+        source_render_config,
+        false,
+    )
+}
+
+/// Export a compiled incoming step sample, including its fractional stroke widths.
+pub fn target_tween_sample_json(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    options: &RenderOptions,
+    sketch: bool,
+) -> Result<Vec<u8>, String> {
+    export_target_diagram_json(
+        graph,
+        result,
+        labels,
+        styles,
+        options,
+        sketch,
+        SourceRenderConfig::default(),
+        true,
+    )
+}
+
+fn sampled_stroke_width(input: Option<&str>, width: &mut i64, offset: &mut GoFloat) {
+    let Some(exact) = input
+        .and_then(|input| input.parse::<f64>().ok())
+        .filter(|width| width.is_finite())
+    else {
+        return;
+    };
+    let rounded = exact.round_ties_even();
+    *width = rounded as i64;
+    *offset = GoFloat(exact - rounded);
+}
+
+fn export_target_diagram_json(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    options: &RenderOptions,
+    sketch: bool,
+    source_render_config: SourceRenderConfig,
+    sample: bool,
+) -> Result<Vec<u8>, String> {
     let legend = match graph.legend.as_ref() {
         None => None,
         Some(legend) => match legend.source_graph.as_deref() {
@@ -4560,9 +4623,18 @@ pub fn target_diagram_json_with_source_config(
     let shapes = target_node_ids(graph)
         .into_iter()
         .filter_map(|id| {
-            let shape = target_hash_shape(graph, result, labels, styles, id)?;
-            if shape.stroke_width == 2 && styles.get(&id).is_some_and(|s| s.stroke_width.is_some())
-            {
+            let mut shape = target_hash_shape(graph, result, labels, styles, id)?;
+            let width = styles
+                .get(&id)
+                .and_then(|style| style.stroke_width.as_deref());
+            if sample {
+                sampled_stroke_width(
+                    width,
+                    &mut shape.stroke_width,
+                    &mut shape.stroke_width_offset,
+                );
+            }
+            if shape.stroke_width == 2 && width.is_some() {
                 explicit_default_stroke_widths.insert(shape.id.clone(), true);
             }
             Some(shape)
@@ -4570,10 +4642,30 @@ pub fn target_diagram_json_with_source_config(
         .collect::<Vec<_>>();
     let mut connections = graph
         .edges()
-        .filter_map(|(id, _)| target_hash_connection(graph, result, id))
+        .filter_map(|(id, _)| {
+            let mut connection = target_hash_connection(graph, result, id)?;
+            if sample {
+                sampled_stroke_width(
+                    graph.edge_style(id).stroke_width.as_deref(),
+                    &mut connection.stroke_width,
+                    &mut connection.stroke_width_offset,
+                );
+            }
+            Some(connection)
+        })
         .collect::<Vec<_>>();
     connections.extend(target_hash_lifelines(graph, result, styles));
-    let root = target_hash_root(graph, options);
+    let mut root = target_hash_root(graph, options);
+    if sample {
+        sampled_stroke_width(
+            graph
+                .root_style
+                .as_ref()
+                .and_then(|style| style.stroke_width.as_deref()),
+            &mut root.stroke_width,
+            &mut root.stroke_width_offset,
+        );
+    }
     let (font_family, mono_font_family) = target_font_families(graph, options, sketch)?;
     let mut diagram = serde_json::Map::new();
     diagram.insert("name".into(), Value::String(String::new()));

@@ -24,7 +24,7 @@ thread_local! {
     static PUBLIC_FONTS: RefCell<Option<CustomFonts>> = const { RefCell::new(None) };
 }
 
-fn register_fonts_and_initialize_ruler(fonts: &CustomFonts) -> Result<(), String> {
+pub(super) fn register_fonts_and_initialize_ruler(fonts: &CustomFonts) -> Result<(), String> {
     PUBLIC_FONTS.with(|state| {
         let mut current = state.borrow_mut();
         if current.as_ref() == Some(fonts) {
@@ -436,6 +436,41 @@ pub(super) fn prepare(json: &str) -> Result<String, String> {
 }
 
 pub(super) fn prepare_compile(json: &str, svg: bool) -> Result<String, String> {
+    let PreparedRequest {
+        files,
+        path,
+        options,
+        ..
+    } = prepare_request(json, svg)?;
+    let mut source_options = Map::new();
+    source_options.insert("path".into(), Value::String(path.clone()));
+    source_options.insert("files".into(), serde_json::to_value(&files).unwrap());
+    source_options.extend(compile_source_options(&options));
+    serde_json::to_string(&serde_json::json!({"fs":files,"inputPath":path,"options":options,"sourceOptions":source_options}))
+        .map_err(|e| e.to_string())
+}
+
+pub(super) struct PreparedRequest {
+    pub(super) files: BTreeMap<String, String>,
+    pub(super) path: String,
+    pub(super) options: Map<String, Value>,
+    fonts: CustomFonts,
+}
+
+impl PreparedRequest {
+    pub(super) fn into_source_options(
+        self,
+    ) -> Result<(super::SourceLayoutOptions, Map<String, Value>, CustomFonts), String> {
+        let mut source: super::SourceLayoutOptions =
+            serde_json::from_value(Value::Object(compile_source_options(&self.options)))
+                .map_err(|error| format!("invalid options JSON: {error}"))?;
+        source.path = Some(self.path);
+        source.files = self.files.into_iter().collect();
+        Ok((source, self.options, self.fonts))
+    }
+}
+
+pub(super) fn prepare_request(json: &str, svg: bool) -> Result<PreparedRequest, String> {
     let request = decode_request(json)?;
     let Options {
         values: mut options,
@@ -474,14 +509,24 @@ pub(super) fn prepare_compile(json: &str, svg: bool) -> Result<String, String> {
     {
         options.insert("layout".into(), Value::String("elk".into()));
     }
-    let files: BTreeMap<_, _> = files
+    let files = files
         .into_iter()
         .map(|(key, value)| (key, value.unwrap_or_default()))
         .collect();
+    Ok(PreparedRequest {
+        files,
+        path,
+        options,
+        fonts,
+    })
+}
+
+fn compile_source_options(options: &Map<String, Value>) -> Map<String, Value> {
     // Compile only consumes these options. Target and render-only options
     // are returned for Render; passing them to the native source helper here
     // would select boards or reject render-only values during Compile.
-    let mut source_options = serde_json::json!({"path":path,"files":files,"utf16_positions":true});
+    let mut source_options = Map::new();
+    source_options.insert("utf16_positions".into(), Value::Bool(true));
     for (public, native) in [
         ("layout", "engine"),
         ("themeID", "theme_id"),
@@ -494,21 +539,23 @@ pub(super) fn prepare_compile(json: &str, svg: bool) -> Result<String, String> {
         ("fontSemibold", "font_semibold"),
     ] {
         if let Some(value) = options.get(public) {
-            source_options[native] = value.clone();
+            source_options.insert(native.to_owned(), value.clone());
         }
     }
-    source_options["public_render_options"] = Value::Object(
-        super::public_render_options::FIELDS
-            .into_iter()
-            .filter_map(|key| {
-                options
-                    .get(key)
-                    .map(|value| (key.to_owned(), value.clone()))
-            })
-            .collect(),
+    source_options.insert(
+        "public_render_options".into(),
+        Value::Object(
+            super::public_render_options::FIELDS
+                .into_iter()
+                .filter_map(|key| {
+                    options
+                        .get(key)
+                        .map(|value| (key.to_owned(), value.clone()))
+                })
+                .collect(),
+        ),
     );
-    serde_json::to_string(&serde_json::json!({"fs":files,"inputPath":path,"options":options,"sourceOptions":source_options}))
-        .map_err(|e| e.to_string())
+    source_options
 }
 
 pub(super) fn validate_interval(value: Option<&Value>) -> Result<(), String> {

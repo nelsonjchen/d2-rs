@@ -171,7 +171,7 @@ impl Compiler {
             if self.stopped() {
                 break;
             }
-            self.open_glob_path_map(field);
+            self.open_field_map(field);
         }
         let root = self.arena.root_map(map);
         let mut settled = self

@@ -612,6 +612,21 @@ fn document_registers_reference_definitions_before_inline_links() {
 }
 
 #[test]
+fn document_resolves_forward_references_in_earlier_blocks() {
+    use d2_rs_text::markdown::html::render_html;
+
+    let html = render_html(
+        b"# [heading][site]\n\n[paragraph][site]\n\n- [item][site]\n\n[site]: https://example.com\n",
+    );
+    for label in ["heading", "paragraph", "item"] {
+        assert!(
+            html.contains(&format!("<a href=\"https://example.com\">{label}</a>")),
+            "{html}"
+        );
+    }
+}
+
+#[test]
 fn document_parses_list_blocks_inside_blockquotes() {
     let (context, root) = parse_document(b"> - one\n> - two\n");
     let quote = context.arena.node(root).first.unwrap();

@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-use super::render::{BASE_STYLESHEET, RenderOpts, VERSION};
+use super::render::{BASE_STYLESHEET, RenderOpts};
 use crate::target::TargetDiagram;
 
 mod compact;
@@ -120,7 +120,7 @@ pub(crate) fn wrap_timed(
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink""#,
     );
     if opts.omit_version != Some(true) {
-        write!(buf, r#" d2Version="{VERSION}""#).unwrap();
+        buf.push_str(r#" d2Version="v0.10.0""#);
     }
     let alignment = if opts.center == Some(true) {
         "xMidYMid"

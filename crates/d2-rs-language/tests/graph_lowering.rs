@@ -992,6 +992,49 @@ fn lowering_retains_quoted_reserved_endpoint_spelling() {
 }
 
 #[test]
+fn mixed_case_edge_and_position_properties_keep_quoted_names_literal() {
+    // v0.10.0 d2ast.Keyword dispatches unquoted keys in compilePosition,
+    // compileEdgeMap, compileArrowheads and compileStyleField.
+    let parsed = parse(
+        "keywords.d2",
+        br#"Worker: {style.StRoKe: blue; label.NeAr: outside-top-center}
+"STYLE": Caption
+Worker -> "STYLE": {LaBeL: uses; TaRgEt-ArRoWhEaD: {ShApE: diamond; STYLE.FiLL: blue}}
+"#,
+        None,
+    );
+    assert!(parsed.error.is_none(), "{:?}", parsed.error);
+    let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+    let graph = compiler::lower_graph(&compiler, root).unwrap();
+    let node = |name| {
+        graph
+            .nodes()
+            .find(|(_, node)| node.external_id == name)
+            .unwrap()
+    };
+    let (worker, worker_node) = node("Worker");
+    let (literal, _) = node("STYLE");
+    assert_eq!(graph.nodes().count(), 2);
+    assert_eq!(
+        worker_node.label_position,
+        d2_rs_core::LabelPosition::OutsideTopCenter
+    );
+    assert_eq!(graph.node_labels[&literal], "Caption");
+    let (id, edge) = graph.edges().next().unwrap();
+    assert_eq!((edge.source, edge.target), (worker, literal));
+    assert_eq!(
+        graph.edge_labels[id.0 as usize].as_ref().unwrap().text,
+        "uses"
+    );
+    assert_eq!(
+        graph.edge_arrowhead_declarations[id.0 as usize]
+            .target
+            .as_deref(),
+        Some("diamond")
+    );
+}
+
+#[test]
 fn mixed_case_vars_holder_supplies_local_bindings() {
     // d2ir.compileSubstitutionsWalk recognizes an unquoted vars holder by keyword.
     let parsed = parse("vars.d2", b"VaRs: {caption: Greeting}\na: ${caption}", None);

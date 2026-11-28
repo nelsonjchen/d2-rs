@@ -3,6 +3,7 @@
 use crate::public_compile_request;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use d2_rs_render::{RenderOptions, target::TargetDiagram};
+use d2_rs_text::d2fonts::CustomFonts;
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},
@@ -12,6 +13,22 @@ use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 pub(super) fn render(diagram_json: &str, options_json: &str) -> Result<String, String> {
     render_checked(diagram_json, options_json).map_err(|error| error.message)
+}
+
+pub(super) fn render_compiled(
+    diagram_json: &str,
+    options: Map<String, Value>,
+    fonts: CustomFonts,
+) -> Result<String, String> {
+    // Serde wrote this diagram from compiler-owned records. Only the target
+    // projection needs decoding. Request options and fonts already passed
+    // the public request decoder.
+    let diagram =
+        serde_json::from_str(diagram_json).map_err(|_| "invalid JSON input".to_owned())?;
+    if !fonts.regular.is_empty() {
+        public_compile_request::register_fonts_and_initialize_ruler(&fonts)?;
+    }
+    render_prepared(diagram, options, Map::new(), fonts).map_err(|error| error.message)
 }
 
 #[derive(serde::Serialize)]
@@ -45,7 +62,7 @@ pub(super) fn response(diagram_json: &str, options_json: &str) -> String {
 
 fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, RenderError> {
     // Go decodes the whole request before checking whether it has a diagram.
-    let mut options =
+    let options =
         public_compile_request::render_options(options_json).map_err(RenderError::bad_request)?;
     let diagram = TargetDiagram::decode_json(diagram_json.as_bytes())
         .map_err(|_| RenderError::bad_request("invalid JSON input"))?
@@ -61,6 +78,15 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
             RenderError::bad_request(message)
         }
     })?;
+    render_prepared(diagram, options, config, fonts)
+}
+
+fn render_prepared(
+    diagram: TargetDiagram,
+    mut options: Map<String, Value>,
+    config: Map<String, Value>,
+    fonts: CustomFonts,
+) -> Result<String, RenderError> {
     // functions.go:502: validate the original tree before GetBoard and before
     // single-board rendering removes descendants. Invalid unselected boards
     // are still errors at this public boundary.

@@ -2,8 +2,12 @@
 //! Native stdio transport and lifecycle from d2cli/lsp.go and d2lsp/lspserver.
 
 use super::{CommandError, command_line};
+use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::mpsc;
 
@@ -12,6 +16,7 @@ use documents::Documents;
 
 const MAX_HEADER: usize = 4 << 10;
 const MAX_MESSAGE: usize = 16 << 20;
+const COLOR_PRESENTATION: &str = "textDocument/colorPresentation";
 
 pub(super) fn run(args: &[String]) -> Result<Vec<u8>, CommandError> {
     if wants_help(args)? {
@@ -167,21 +172,104 @@ fn write_frame(output: &mut impl Write, value: &impl Serialize) -> io::Result<()
     output.flush()
 }
 
-#[derive(Deserialize)]
-struct Incoming {
+struct Incoming<'a> {
     jsonrpc: String,
-    #[serde(default, deserialize_with = "read_id")]
     id: Option<Value>,
     method: Option<String>,
-    #[serde(default)]
-    params: Value,
+    params: Params<'a>,
 }
 
-fn read_id<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(decoder).map(Some)
+enum Params<'a> {
+    Json(Value),
+    Raw(Option<&'a RawValue>),
 }
 
-impl Incoming {
+impl<'de> Deserialize<'de> for Incoming<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum Field {
+            JsonRpc,
+            Id,
+            Method,
+            Params,
+            #[serde(other)]
+            Unknown,
+        }
+
+        struct Message;
+        impl<'de> Visitor<'de> for Message {
+            type Value = Incoming<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON-RPC object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let (mut jsonrpc, mut id, mut params) = (None, None, None);
+                let mut method: Option<Option<String>> = None;
+                while let Some(field) = map.next_key()? {
+                    match field {
+                        Field::JsonRpc => read_field(&mut map, &mut jsonrpc, "jsonrpc")?,
+                        Field::Id => read_field(&mut map, &mut id, "id")?,
+                        Field::Method => read_field(&mut map, &mut method, "method")?,
+                        Field::Params => {
+                            if params.is_some() {
+                                return Err(de::Error::duplicate_field("params"));
+                            }
+                            // A color request needs the original number tokens and key
+                            // order. Defer decoding when the method has yet to arrive.
+                            params = Some(
+                                if method.as_ref().is_none_or(|method| {
+                                    method.as_deref() == Some(COLOR_PRESENTATION)
+                                }) {
+                                    Params::Raw(Some(map.next_value()?))
+                                } else {
+                                    Params::Json(map.next_value()?)
+                                },
+                            );
+                        }
+                        Field::Unknown => {
+                            map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                let jsonrpc = jsonrpc.ok_or_else(|| de::Error::missing_field("jsonrpc"))?;
+                let method = method.flatten();
+                let color = id.is_some() && method.as_deref() == Some(COLOR_PRESENTATION);
+                let params = match params {
+                    Some(Params::Raw(Some(raw))) if !color => {
+                        Params::Json(serde_json::from_str(raw.get()).map_err(de::Error::custom)?)
+                    }
+                    Some(params) => params,
+                    None if color => Params::Raw(None),
+                    None => Params::Json(Value::Null),
+                };
+                Ok(Incoming {
+                    jsonrpc,
+                    id,
+                    method,
+                    params,
+                })
+            }
+        }
+        decoder.deserialize_map(Message)
+    }
+}
+
+fn read_field<'de, T: Deserialize<'de>, M: MapAccess<'de>>(
+    map: &mut M,
+    slot: &mut Option<T>,
+    name: &'static str,
+) -> Result<(), M::Error> {
+    if slot.is_some() {
+        return Err(de::Error::duplicate_field(name));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
+}
+
+impl Incoming<'_> {
     fn valid(&self) -> bool {
         self.jsonrpc == "2.0"
             && if self.method.as_deref().is_none_or(str::is_empty) {
@@ -197,7 +285,7 @@ impl Incoming {
 #[derive(Serialize)]
 struct RpcError {
     code: i32,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 #[derive(Serialize)]
@@ -214,8 +302,11 @@ struct Failure<'a> {
     error: RpcError,
 }
 
-fn rpc_error(code: i32, message: &'static str) -> RpcError {
-    RpcError { code, message }
+fn rpc_error(code: i32, message: impl Into<Cow<'static, str>>) -> RpcError {
+    RpcError {
+        code,
+        message: message.into(),
+    }
 }
 
 #[derive(Serialize)]
@@ -247,12 +338,10 @@ fn serve(
             frame
         };
         let Some(body) = frame? else { return Ok(false) };
-        let is_object = body.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{');
-        let message = is_object
-            .then(|| serde_json::from_slice::<Incoming>(&body).ok())
-            .flatten()
-            .filter(Incoming::valid);
-        let Some(message) = message else {
+        let Some(message) = serde_json::from_slice::<Incoming>(&body)
+            .ok()
+            .filter(Incoming::valid)
+        else {
             let error = if serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_ok() {
                 rpc_error(-32600, "invalid request")
             } else {
@@ -296,8 +385,8 @@ fn serve(
             }
         } else if method == "exit" {
             return Ok(server.shutdown);
-        } else {
-            server.notify(&method, message.params, output)?;
+        } else if let Params::Json(params) = message.params {
+            server.notify(&method, params, output)?;
         }
     }
 }
@@ -308,16 +397,17 @@ struct Server {
     initialized: bool,
     shutdown: bool,
     watch_dynamic: bool,
+    hover_markdown: bool,
 }
 
 impl Server {
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
-        match method {
+    fn request(&mut self, method: &str, params: Params<'_>) -> Result<Value, RpcError> {
+        match (method, params) {
             _ if self.shutdown => Err(rpc_error(-32600, "server has shut down")),
-            "initialize" if self.initialized => {
+            ("initialize", _) if self.initialized => {
                 Err(rpc_error(-32600, "server already initialized"))
             }
-            "initialize" => {
+            ("initialize", Params::Json(params)) => {
                 if !params.is_null() && !params.is_object() {
                     return Err(rpc_error(-32602, "invalid initialize parameters"));
                 }
@@ -326,6 +416,10 @@ impl Server {
                     .pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self.hover_markdown = params
+                    .pointer("/capabilities/textDocument/hover/contentFormat")
+                    .and_then(Value::as_array)
+                    .is_none_or(|formats| formats.iter().any(|format| format == "markdown"));
                 Ok(json!({
                     "capabilities": {
                         "positionEncoding": "utf-16",
@@ -333,6 +427,8 @@ impl Server {
                         "foldingRangeProvider": true,
                         "documentLinkProvider": { "resolveProvider": false },
                         "documentSymbolProvider": true,
+                        "definitionProvider": true,
+                        "hoverProvider": true,
                         "completionProvider": { "triggerCharacters": [".", ":"] },
                         "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": false } },
                     },
@@ -340,12 +436,15 @@ impl Server {
                 }))
             }
             _ if !self.initialized => Err(rpc_error(-32002, "server not initialized")),
-            "shutdown" => {
+            ("shutdown", _) => {
                 self.shutdown = true;
                 self.documents = Documents::default();
                 Ok(Value::Null)
             }
-            _ => self.documents.request(method, params),
+            (_, Params::Raw(params)) => self.documents.present_color(params),
+            (_, Params::Json(params)) => {
+                self.documents.request(method, params, self.hover_markdown)
+            }
         }
     }
 

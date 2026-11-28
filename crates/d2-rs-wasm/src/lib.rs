@@ -31,6 +31,7 @@ use d2_rs_lib::{
 };
 use d2_rs_render::RenderOptions;
 use d2_rs_tala::{Engine, Graph, LayoutOptions};
+use d2_rs_text::d2fonts::CustomFonts;
 use d2_rs_text::markdown::html::render_markdown_html as render_d2_markdown_html;
 use d2_rs_text::measure::{
     TrueTypeFont, bundled_fuzzy_bubbles_bold, bundled_fuzzy_bubbles_regular,
@@ -226,6 +227,13 @@ pub fn compile_d2_public_target_json(source: &str, options_json: &str) -> Result
         .map_err(|error| js_error(error.public_message()))
 }
 
+/// Compile a D2.js request without sending its virtual files back through JS.
+#[wasm_bindgen]
+pub fn compile_d2_public_request_json(request_json: &str) -> Result<String, JsValue> {
+    compile_d2_public_request_json_impl(request_json)
+        .map_err(|error| js_error(error.public_message()))
+}
+
 /// Decode the original CompileRequest JSON before source/option processing.
 #[wasm_bindgen]
 pub fn prepare_d2_public_compile_request_json(request_json: &str) -> Result<String, JsValue> {
@@ -247,6 +255,13 @@ pub fn render_d2_public_source_svg(
     options_json: &str,
 ) -> Result<Option<String>, JsValue> {
     render_d2_public_source_svg_impl(source, options_json)
+        .map_err(|error| js_error(error.public_message()))
+}
+
+/// Render a D2.js request directly from its virtual files.
+#[wasm_bindgen]
+pub fn render_d2_public_request_svg(request_json: &str) -> Result<Option<String>, JsValue> {
+    render_d2_public_request_svg_impl(request_json)
         .map_err(|error| js_error(error.public_message()))
 }
 
@@ -1869,9 +1884,38 @@ fn compile_d2_target_json_with_policy(
     public: bool,
 ) -> Result<String, SourceCompileError> {
     let options = parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
-    let (mut board_context, parsed_ast) = compile_source_with_ast(source, &options)?;
+    let response = compile_source_target(source, &options, Some(options_json), public)?;
+    serde_json::to_string(&response).map_err(target_encoding_error)
+}
+
+fn compile_d2_public_request_json_impl(request_json: &str) -> Result<String, SourceCompileError> {
+    let (options, public_options, _) =
+        public_compile_request::prepare_request(request_json, false)?.into_source_options()?;
+    let path = options.path.as_deref().expect("prepared input path");
+    let target = compile_source_target(&options.files[path], &options, None, true)?;
+    let files: BTreeMap<_, _> = options.files.iter().collect();
+    serde_json::to_string(&PublicTargetResponse {
+        fs: files,
+        input_path: path,
+        options: public_options,
+        target,
+    })
+    .map_err(target_encoding_error)
+}
+
+fn target_encoding_error(error: serde_json::Error) -> SourceCompileError {
+    SourceCompileError::Other(format!("could not encode target metadata: {error}"))
+}
+
+fn compile_source_target(
+    source: &str,
+    options: &SourceLayoutOptions,
+    raw_options_json: Option<&str>,
+    public: bool,
+) -> Result<TargetResponse, SourceCompileError> {
+    let (mut board_context, parsed_ast) = compile_source_with_ast(source, options)?;
     let initial_usage = board_context.0.variable_expansion_usage().1;
-    let board_paths = target_board_paths(&board_context, &options);
+    let board_paths = target_board_paths(&board_context, options);
     // Go's compileBoard copies the document IR before constructing child
     // Graph.ASTs. The copy shares field names with the parsed AST but clones
     // scalar values, so config extraction and root formatting only update
@@ -1881,17 +1925,22 @@ fn compile_d2_target_json_with_policy(
     } else {
         board_context.0.arena.copy(board_context.1, None)
     };
+    let mode = if public {
+        SourceLayoutMode::PublicCompile
+    } else {
+        SourceLayoutMode::Native
+    };
     let target = options.target.as_deref();
-    let root_layout = layout_source_board(&board_context, &options, target, None, public)?;
-    let mut root = target_metadata(root_layout, &options, target, &board_context)?;
+    let root_layout = layout_source_board(&board_context, options, target, None, mode, true)?;
+    let mut root = target_metadata(root_layout, options, target, &board_context)?;
 
     let mut boards = Vec::with_capacity(board_paths.len());
     layout_child_boards(
         &board_context,
         board_paths,
-        &options,
-        options_json,
-        public,
+        options,
+        raw_options_json,
+        mode,
         initial_usage,
         |path, layout| {
             let key = d2_rs_language::parse_key(path.as_bytes()).map_err(|e| e.to_string())?;
@@ -1915,7 +1964,7 @@ fn compile_d2_target_json_with_policy(
                 &path_boxes[..path_boxes.len() - 2],
             ))
             .map_err(|e| e.to_string())?;
-            let graph = target_metadata(layout, &options, Some(&path), &board_context)?;
+            let graph = target_metadata(layout, options, Some(&path), &board_context)?;
             boards.push(TargetBoard {
                 path_parts,
                 parent_path,
@@ -1941,13 +1990,10 @@ fn compile_d2_target_json_with_policy(
     } else {
         None
     };
-    serde_json::to_string(&TargetResponse {
+    Ok(TargetResponse {
         root,
         boards,
         formatted_source,
-    })
-    .map_err(|error| {
-        SourceCompileError::Other(format!("could not encode target metadata: {error}"))
     })
 }
 
@@ -1975,24 +2021,29 @@ fn layout_child_boards(
     context: &SourceContext,
     paths: Vec<String>,
     options: &SourceLayoutOptions,
-    options_json: &str,
-    public: bool,
+    raw_options_json: Option<&str>,
+    mode: SourceLayoutMode,
     initial_usage: u64,
     mut visit: impl FnMut(String, SourceLayout) -> Result<(), String>,
 ) -> Result<(), SourceCompileError> {
     // The raw binding accepts tuple-style options for a single board. Preserve
     // its multiboard object validation, including values in unrecognized fields.
-    if !paths.is_empty() && !options_json.trim().is_empty() {
+    if let Some(options_json) =
+        raw_options_json.filter(|json| !paths.is_empty() && !json.trim().is_empty())
+    {
         let value: serde_json::Value = serde_json::from_str(options_json)
             .map_err(|error| format!("invalid source options JSON: {error}"))?;
         if !value.is_object() {
             return Err("source options must be a JSON object".to_owned().into());
         }
     }
-    for path in paths {
+    for (index, path) in paths.into_iter().enumerate() {
         // Keep the copy budget each child would have had compiling on its own.
         context.0.restore_variable_expansion_used(initial_usage);
-        let layout = layout_source_board(context, options, Some(&path), None, public)?;
+        // These paths come from board_targets, and each child layout starts
+        // from the same IR and copy budget. The first root check covers all
+        // subsequent children.
+        let layout = layout_source_board(context, options, Some(&path), None, mode, index == 0)?;
         visit(path, layout)?;
     }
     Ok(())
@@ -2003,11 +2054,30 @@ fn render_d2_public_source_svg_impl(
     options_json: &str,
 ) -> Result<Option<String>, SourceCompileError> {
     let options = parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
-    let context = compile_source_context_typed(source, &options)?;
+    render_public_source_svg(source, &options, Some(options_json), None)
+}
+
+fn render_d2_public_request_svg_impl(
+    request_json: &str,
+) -> Result<Option<String>, SourceCompileError> {
+    let (options, _, fonts) =
+        public_compile_request::prepare_request(request_json, true)?.into_source_options()?;
+    let path = options.path.as_deref().expect("prepared input path");
+    render_public_source_svg(&options.files[path], &options, None, Some(fonts))
+}
+
+fn render_public_source_svg(
+    source: &str,
+    options: &SourceLayoutOptions,
+    raw_options_json: Option<&str>,
+    fonts: Option<CustomFonts>,
+) -> Result<Option<String>, SourceCompileError> {
+    let context = compile_source_context_typed(source, options)?;
     let initial_usage = context.0.variable_expansion_usage().1;
-    let paths = target_board_paths(&context, &options);
+    let paths = target_board_paths(&context, options);
     let target = options.target.as_deref();
-    let layout = layout_source_board(&context, &options, target, None, true)?;
+    let mode = SourceLayoutMode::PublicSvg;
+    let layout = layout_source_board(&context, options, target, None, mode, true)?;
     // The SDK's previous compile-to-render path projected authored padding
     // through JavaScript numbers in both the diagram and the render options.
     const MAX_SAFE_JS_INTEGER: u64 = (1 << 53) - 1;
@@ -2027,7 +2097,10 @@ fn render_d2_public_source_svg_impl(
             .unwrap_or(&default_options),
         layout.4.as_ref(),
     );
-    let root = target_diagram_metadata(&layout, &options, target, &context)?;
+    let mut root = target_diagram_metadata(&layout, options, target, &context)?;
+    if fonts.is_some() {
+        root.custom_fonts.clear();
+    }
     drop(layout);
     let diagram = if paths.is_empty() {
         serde_json::to_string(&root)
@@ -2036,24 +2109,29 @@ fn render_d2_public_source_svg_impl(
         layout_child_boards(
             &context,
             paths,
-            &options,
-            options_json,
-            true,
+            options,
+            raw_options_json,
+            mode,
             initial_usage,
             |path, layout| {
                 let parts = d2_rs_language::parse_key(path.as_bytes())
                     .map_err(|error| error.to_string())?
                     .string_ida()
                     .ok_or_else(|| "board path has no components".to_owned())?;
-                let diagram = target_diagram_metadata(&layout, &options, Some(&path), &context)?;
+                let diagram = target_diagram_metadata(&layout, options, Some(&path), &context)?;
                 boards.push((parts, diagram));
                 Ok(())
             },
         )?;
-        serde_json::to_string(&render_diagram_tree(root, boards)?)
+        serde_json::to_string(&render_diagram_tree(root, boards))
     }
     .map_err(|error| error.to_string())?;
     drop(context);
+    if let Some(fonts) = fonts {
+        return target_render::render_compiled(&diagram, render_options, fonts)
+            .map(Some)
+            .map_err(SourceCompileError::from);
+    }
     let render_options =
         serde_json::to_string(&render_options).map_err(|error| error.to_string())?;
     target_render::render(&diagram, &render_options)
@@ -2061,25 +2139,45 @@ fn render_d2_public_source_svg_impl(
         .map_err(SourceCompileError::from)
 }
 
+struct RenderDiagramTree {
+    board: TargetDiagramMetadata,
+    children: BTreeMap<String, Vec<Self>>,
+}
+
+impl serde::Serialize for RenderDiagramTree {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(None)?;
+        self.board.serialize_fields(&mut map)?;
+        for (kind, descendants) in &self.children {
+            map.serialize_entry(kind, descendants)?;
+        }
+        map.end()
+    }
+}
+
 fn render_diagram_tree(
     root: TargetDiagramMetadata,
     boards: Vec<(Vec<String>, TargetDiagramMetadata)>,
-) -> Result<serde_json::Value, String> {
+) -> RenderDiagramTree {
     // Board paths are in preorder. Assemble children before their parent and
     // restore source order in each of the layer, scenario and step arrays.
-    let mut children: HashMap<Vec<String>, BTreeMap<String, Vec<serde_json::Value>>> =
+    let mut children: HashMap<Vec<String>, BTreeMap<String, Vec<RenderDiagramTree>>> =
         HashMap::new();
     let root = (Vec::new(), root);
     let mut diagrams = boards.into_iter().rev().chain(std::iter::once(root));
     loop {
         let (mut path, board) = diagrams.next().expect("root is the final diagram");
-        let mut diagram = serde_json::to_value(board).map_err(|error| error.to_string())?;
-        for (kind, mut descendants) in children.remove(&path).unwrap_or_default() {
+        let mut descendants_by_kind = children.remove(&path).unwrap_or_default();
+        for descendants in descendants_by_kind.values_mut() {
             descendants.reverse();
-            diagram[kind] = serde_json::Value::Array(descendants);
         }
+        let diagram = RenderDiagramTree {
+            board,
+            children: descendants_by_kind,
+        };
         if path.is_empty() {
-            return Ok(diagram);
+            return diagram;
         }
         path.pop();
         let kind = path.pop().expect("board path includes its kind");
@@ -2286,6 +2384,15 @@ struct TargetResponse {
     formatted_source: Option<String>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicTargetResponse<'a> {
+    fs: BTreeMap<&'a String, &'a String>,
+    input_path: &'a str,
+    options: serde_json::Map<String, serde_json::Value>,
+    target: TargetResponse,
+}
+
 fn target_diagram_metadata(
     (graph, layout, labels, styles, config): &SourceLayout,
     options: &SourceLayoutOptions,
@@ -2425,7 +2532,12 @@ fn target_metadata(
     let source_render_options = options
         .public_render_options
         .as_ref()
-        .map(|public_options| public_render_options::project(public_options, config.as_ref()));
+        .map(|public_options| {
+            serde_json::Value::Object(public_render_options::project(
+                public_options,
+                config.as_ref(),
+            ))
+        });
     Ok(TargetMetadata {
         graph,
         layout,
@@ -2624,6 +2736,13 @@ impl serde::Serialize for TargetDiagramMetadata {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
         let mut map = serializer.serialize_map(None)?;
+        self.serialize_fields(&mut map)?;
+        map.end()
+    }
+}
+
+impl TargetDiagramMetadata {
+    fn serialize_fields<M: serde::ser::SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
         map.serialize_entry("name", &self.board_name)?;
         map.serialize_entry("isFolderOnly", &self.is_folder_only)?;
         map.serialize_entry("fontFamily", self.font_family)?;
@@ -2647,7 +2766,7 @@ impl serde::Serialize for TargetDiagramMetadata {
         if !self.custom_fonts.is_empty() {
             map.serialize_entry("customFonts", &self.custom_fonts)?;
         }
-        map.end()
+        Ok(())
     }
 }
 
@@ -2789,8 +2908,16 @@ fn source_layout_typed(
         &options,
         options.target.as_deref(),
         cancellation,
-        false,
+        SourceLayoutMode::Native,
+        true,
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceLayoutMode {
+    Native,
+    PublicCompile,
+    PublicSvg,
 }
 
 fn layout_source_board(
@@ -2798,7 +2925,8 @@ fn layout_source_board(
     options: &SourceLayoutOptions,
     target: Option<&str>,
     cancellation: Option<&CancellationToken>,
-    public: bool,
+    mode: SourceLayoutMode,
+    validate_root_for_target: bool,
 ) -> Result<SourceLayout, SourceCompileError> {
     let root = *root;
     if !compiler.errors.is_empty() {
@@ -2816,7 +2944,7 @@ fn layout_source_board(
                 .map_err(|error| error.to_string())?
         }
     };
-    if graph_root != root {
+    if graph_root != root && validate_root_for_target {
         // d2lib compiles every board before selecting the requested target.
         let used = compiler.variable_expansion_usage().1;
         compiler::board_is_renderable(compiler, root).map_err(SourceCompileError::from)?;
@@ -2827,7 +2955,9 @@ fn layout_source_board(
         .or_else(|| config.as_ref().and_then(|config| config.theme_id));
     let palette = effective_theme_id.and_then(d2_rs_core::theme::palette);
     // d2lib.compileBoard applies the light theme before measuring or laying out the graph.
-    if public && let Some(theme_id) = effective_theme_id.filter(|_| palette.is_none()) {
+    if mode != SourceLayoutMode::Native
+        && let Some(theme_id) = effective_theme_id.filter(|_| palette.is_none())
+    {
         return Err(format!("theme {theme_id} not found").into());
     }
     let caps_lock = palette.is_some_and(|palette| palette.special_rules.caps_lock);
@@ -2837,11 +2967,6 @@ fn layout_source_board(
         .unwrap_or(false);
     let theme_mono = palette.is_some_and(|palette| palette.special_rules.mono);
     let measurer = WasmFontGraphMeasurer::from_options_with_sketch(options, hand_drawn)?;
-    let (mut graph, labels, styles) = compiler::lower_graph_with_measurer_and_labels_theme_options(
-        compiler, graph_root, &measurer, caps_lock, theme_mono,
-    )
-    .map_err(SourceCompileError::from)?;
-    graph.target_theme_id = effective_theme_id;
     // Match d2lib.applyConfigs/applyDefaults: an explicit API option wins,
     // then root vars.d2-config.layout-engine, then the v0.9.0 Dagre default.
     let config_engine = config
@@ -2854,7 +2979,18 @@ fn layout_source_board(
     } else {
         requested_engine.or(config_engine)
     };
-    let engine = if public {
+    // SVG needs the measured graph and style records. Keep TALA's auxiliary
+    // graph data, which its routing and placement refinements also read.
+    let lower_graph = if mode == SourceLayoutMode::PublicSvg && configured_engine != Some("tala") {
+        compiler::lower_render_graph_with_measurer
+    } else {
+        compiler::lower_graph_with_measurer_and_labels_theme_options
+    };
+    let (mut graph, labels, styles) =
+        lower_graph(compiler, graph_root, &measurer, caps_lock, theme_mono)
+            .map_err(SourceCompileError::from)?;
+    graph.target_theme_id = effective_theme_id;
+    let engine = if mode != SourceLayoutMode::Native {
         // d2lib.compileBoard only calls the d2wasm resolver for nonempty
         // Graph.Objects, after graph validation and SetDimensions.
         if graph.nodes.is_empty() {

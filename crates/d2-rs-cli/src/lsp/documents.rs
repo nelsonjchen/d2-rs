@@ -7,15 +7,19 @@ use d2_rs_core::ast::{self, Child, Node as _, Range, Shared};
 use d2_rs_editor::{CompletionKind, PositionEncoding, completion_items};
 use d2_rs_language::{ParseOptions, compiler, format, parse};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod color_presentation;
+mod cursor;
 mod symbols;
 
 const MAX_DOCUMENT: usize = 2 << 20;
@@ -27,6 +31,7 @@ struct Document {
     version: i32,
     text: Arc<str>,
     diagnose_at: Option<Instant>,
+    syntax: OnceCell<Rc<ast::Map>>,
     link_sources: OnceCell<Arc<[LinkSource]>>,
     symbols: OnceCell<Arc<Value>>,
 }
@@ -66,7 +71,7 @@ struct VersionedDocument {
     version: i32,
 }
 
-#[derive(Default, Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
 struct Position {
     line: i64,
     character: i64,
@@ -135,6 +140,7 @@ impl Documents {
                         version: id.version,
                         text: text.text.into(),
                         diagnose_at: None,
+                        syntax: OnceCell::new(),
                         link_sources: OnceCell::new(),
                         symbols: OnceCell::new(),
                     },
@@ -155,6 +161,7 @@ impl Documents {
                 }
                 doc.text = edit.text.into();
                 doc.version = params.text_document.version;
+                doc.syntax.take();
                 doc.link_sources.take();
                 doc.symbols.take();
             }
@@ -351,7 +358,12 @@ impl Documents {
             .collect()
     }
 
-    pub(super) fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    pub(super) fn request(
+        &self,
+        method: &str,
+        params: Value,
+        hover_markdown: bool,
+    ) -> Result<Value, RpcError> {
         if !matches!(
             method,
             "textDocument/formatting"
@@ -360,36 +372,79 @@ impl Documents {
                 | "textDocument/foldingRange"
                 | "textDocument/documentLink"
                 | "textDocument/documentSymbol"
+                | "textDocument/definition"
+                | "textDocument/hover"
         ) {
             return Err(rpc_error(-32601, "method not found"));
         }
-        let params: DocumentParams = serde_json::from_value(params)
+        let document = DocumentParams::deserialize(&params)
             .map_err(|_| rpc_error(-32602, "invalid document parameters"))?;
-        let doc = self
-            .0
-            .get(&params.text_document.uri)
-            .ok_or_else(|| rpc_error(-32602, "document is not open"))?;
-        if doc.text.len() > MAX_DOCUMENT {
+        let Some(doc) = self.request_document(&document.text_document.uri, document.position)?
+        else {
             return Ok(Value::Null);
-        }
-        if params.position.line < 0 || params.position.character < 0 {
-            return Err(rpc_error(-32602, "position must be nonnegative"));
-        }
+        };
         Ok(match method {
-            "textDocument/completion" => complete(doc, params.position),
+            "textDocument/completion" => complete(doc, document.position),
             "textDocument/foldingRange" => {
                 let mut ranges = Vec::new();
-                folds(&doc.parse(true).map, true, &mut ranges);
+                folds(doc.syntax(), true, &mut ranges);
                 Value::Array(ranges)
             }
-            "textDocument/documentLink" => self.links(doc, &params.text_document.uri),
+            "textDocument/documentLink" => self.links(doc, &document.text_document.uri),
             "textDocument/documentSymbol" => doc
                 .symbols
-                .get_or_init(|| Arc::new(symbols::outline(&doc.parse(true).map)))
+                .get_or_init(|| Arc::new(symbols::outline(doc.syntax())))
                 .as_ref()
                 .clone(),
+            "textDocument/definition" => self
+                .import_definition(doc, &document.text_document.uri, document.position)
+                .unwrap_or(Value::Null),
+            "textDocument/hover" => {
+                cursor::keyword_hover(doc.syntax(), document.position, hover_markdown)
+                    .unwrap_or(Value::Null)
+            }
             _ => doc.format(),
         })
+    }
+
+    pub(super) fn present_color(&self, raw: Option<&RawValue>) -> Result<Value, RpcError> {
+        // Go validates the open document and cursor before decoding the edit.
+        let params = color_presentation::Params::decode(raw)?;
+        let (uri, position) = params.document()?;
+        if self.request_document(&uri, position)?.is_none() {
+            return Ok(Value::Null);
+        }
+        params.present()
+    }
+
+    fn request_document(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Option<&Document>, RpcError> {
+        let doc = self
+            .0
+            .get(uri)
+            .ok_or_else(|| rpc_error(-32602, "document is not open"))?;
+        if doc.text.len() > MAX_DOCUMENT {
+            return Ok(None);
+        }
+        if position.line < 0 || position.character < 0 {
+            return Err(rpc_error(-32602, "position must be nonnegative"));
+        }
+        Ok(Some(doc))
+    }
+
+    fn import_definition(&self, doc: &Document, uri: &str, pos: Position) -> Option<Value> {
+        let parent = doc.path.as_deref()?.to_str()?;
+        let import = cursor::nodes_at(doc.syntax(), pos).find_map(|(_, child)| match child {
+            Child::Import(import) => Some(import),
+            _ => None,
+        })?;
+        let path = import_path(parent, &import.read())?;
+        let target = self.import_uri(doc, uri, &path)?;
+        let origin = ast::Position::default();
+        Some(json!({ "uri": target, "range": lsp_range(origin, origin) }))
     }
 
     fn links(&self, doc: &Document, uri: &str) -> Value {
@@ -430,6 +485,10 @@ impl Documents {
 }
 
 impl Document {
+    fn syntax(&self) -> &ast::Map {
+        self.syntax.get_or_init(|| Rc::new(self.parse(true).map))
+    }
+
     fn parse(&self, utf16_positions: bool) -> d2_rs_language::ParseOutput {
         let path = self
             .path
@@ -521,7 +580,7 @@ fn push_uri_part(uri: &mut String, text: &str, allowed: &[u8]) {
 
 fn link_sources(doc: &Document) -> Arc<[LinkSource]> {
     let mut sources = Vec::new();
-    let mut pending = doc.parse(true).map.children();
+    let mut pending = doc.syntax().children();
     pending.reverse();
     while let Some(child) = pending.pop() {
         let source = match &child {

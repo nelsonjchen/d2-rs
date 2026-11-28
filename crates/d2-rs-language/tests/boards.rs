@@ -135,6 +135,40 @@ fn mapless_steps_copy_the_completed_glob_connection() {
 }
 
 #[test]
+fn dotted_boards_inherit_when_their_paths_open_a_map() {
+    let (compiler, root) = compiled(
+        "a\nsteps.first.b\nsteps.second: {c}\nsteps.third.(c -> d)\n\
+         steps.fourth.d -> steps.fourth.g\n\
+         scenarios.branch.e\nlayers.independent.f",
+    );
+    for (path, expected_nodes, expected_edges) in [
+        ("steps.first", &["a", "b"][..], 0),
+        ("steps.second", &["a", "b", "c"][..], 0),
+        ("steps.third", &["a", "b", "c", "d"][..], 1),
+        ("steps.fourth", &["a", "b", "c", "d", "g"][..], 2),
+        ("scenarios.branch", &["a", "e"][..], 0),
+        ("layers.independent", &["f"][..], 0),
+    ] {
+        let board = compiler::resolve_board_target(&compiler, root, path).unwrap();
+        let graph = compiler::lower_graph(&compiler, board).unwrap();
+        let nodes: Vec<_> = graph
+            .nodes()
+            .map(|(_, node)| node.external_id.as_str())
+            .collect();
+        assert_eq!(nodes, expected_nodes, "{path}");
+        assert_eq!(graph.edges().len(), expected_edges, "{path}");
+    }
+}
+
+#[test]
+fn dotted_literal_board_names_do_not_inherit() {
+    let (compiler, root) = compiled("a\n\"steps\".name.child\n\"scenarios\".name.child");
+    assert!(compiler::board_targets(&compiler, root).is_empty());
+    let graph = compiler::lower_graph(&compiler, root).unwrap();
+    assert_eq!(graph.nodes().count(), 7);
+}
+
+#[test]
 fn resolves_nested_board_paths_without_flattening_the_root() {
     let (compiler, root) =
         compiled("root: { label: root }\nlayers: { architecture: { service: { label: api } } }\n");

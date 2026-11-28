@@ -182,7 +182,7 @@ impl Compiler {
                 }
                 if !passthrough
                     && self.arena.map(field).is_none()
-                    && let Some(base) = self.glob_board_base(field)
+                    && let Some(base) = self.board_base(field)
                 {
                     let base = self.applied_key(base, glob);
                     inherited = self
@@ -231,16 +231,14 @@ impl Compiler {
         map
     }
     fn field_path_map(&mut self, field: NodeId, query: &FieldQuery) -> Option<NodeId> {
-        if query.glob.is_some() {
-            if self.awaits_glob_step_base(field) {
-                return None;
-            }
-            let map = self.open_glob_path_map(field);
-            self.enter_glob_step(field);
-            Some(map)
-        } else {
-            Some(self.ensure_map(field))
+        if query.glob.is_some() && self.awaits_glob_step_base(field) {
+            return None;
         }
+        let map = self.open_field_map(field);
+        if query.glob.is_some() {
+            self.enter_glob_step(field);
+        }
+        Some(map)
     }
     fn add_reference(&mut self, field: NodeId, string: Option<ast::Child>, q: &FieldQuery) {
         let Some(context) = &q.context else {
@@ -556,11 +554,7 @@ impl Compiler {
             self.select_fields([field], q, result);
             return Ok(());
         }
-        let nested = if q.glob.is_some() {
-            self.open_glob_path_map(field)
-        } else {
-            self.ensure_map(field)
-        };
+        let nested = self.open_field_map(field);
         frames.push(FieldFrame::Enter(nested, i + 1));
         Ok(())
     }

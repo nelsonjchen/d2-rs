@@ -3,27 +3,43 @@
 //! `scripts/regen-fixtures.py` (see docs/FIXTURES.md).
 #![cfg(feature = "oracle-fixtures")]
 use d2_rs_text::markdown::{
-    bytes::Bytes,
-    inline::{InlineNode, merge_or_append_text_segment, merge_or_replace_text_segment},
+    context::{Context, NodeKind},
+    inline::{CodeSpanValue, Text},
     text::Segment,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(tag = "Kind", rename_all_fields = "PascalCase")]
+enum Child {
+    Text {
+        segment: Segment,
+        owned: bool,
+        soft: bool,
+        hard: bool,
+    },
+    CodeSpan,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Request {
     source: String,
-    children: Vec<InlineNode>,
-    action: String,
-    index: usize,
-    right: InlineNode,
+    children: Vec<Child>,
     segment: Segment,
 }
+
 #[derive(Deserialize)]
 struct Fixture {
     requests: Vec<Request>,
     results: Vec<Value>,
 }
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[test]
 fn pinned_goldmark_text_merge_boundaries() {
     let f: Fixture = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
@@ -37,26 +53,58 @@ fn pinned_goldmark_text_merge_boundaries() {
             .step_by(2)
             .map(|i| u8::from_str_radix(&q.source[i..i + 2], 16).unwrap())
             .collect();
-        let mut children = q.children;
-        let merged = match q.action.as_str() {
-            "merge" => {
-                let InlineNode::Text(t) = &mut children[q.index] else {
-                    panic!("not text")
-                };
-                json!(t.merge(&q.right, &Bytes::new(&source)))
-            }
-            "append" => {
-                merge_or_append_text_segment(&mut children, q.segment);
-                Value::Null
-            }
-            "replace" => {
-                merge_or_replace_text_segment(&mut children, q.index, q.segment);
-                Value::Null
-            }
-            _ => panic!("unknown action"),
-        };
+        let mut context = Context::default();
+        let parent = context.arena.insert(NodeKind::Container);
+        for child in q.children {
+            let node = match child {
+                Child::Text {
+                    segment,
+                    owned,
+                    soft,
+                    hard,
+                } => {
+                    let mut text = if owned {
+                        Text::from_owned(segment.index().bytes(&source).into())
+                    } else {
+                        Text::new(segment)
+                    };
+                    text.soft_line_break = soft;
+                    text.hard_line_break = hard;
+                    NodeKind::Text(text)
+                }
+                Child::CodeSpan => NodeKind::CodeSpan {
+                    value: CodeSpanValue::Source(Default::default()),
+                },
+            };
+            let child = context.arena.insert(node);
+            context.arena.append_child(parent, child);
+        }
+        let previous = context.arena.node(parent).last;
+        let appended = context.merge_or_append_text_segment(parent, q.segment);
+        let mut children = Vec::new();
+        let mut child = context.arena.node(parent).first;
+        while let Some(id) = child {
+            let node = context.arena.node(id);
+            children.push(match &node.data {
+                NodeKind::Text(text) => {
+                    let index = text.index();
+                    json!({
+                        "kind": "Text",
+                        "index": index.unwrap_or_default(),
+                        "raw_hex": hex(text.bytes(&source)),
+                        "decoded_hex": hex(&text.decoded(&source)),
+                        "owned": index.is_none(),
+                        "soft_line_break": text.soft_line_break,
+                        "hard_line_break": text.hard_line_break
+                    })
+                }
+                NodeKind::CodeSpan { .. } => json!({"kind":"CodeSpan"}),
+                _ => unreachable!(),
+            });
+            child = node.next;
+        }
         assert_eq!(
-            json!({"merged":merged,"children":children}),
+            json!({"reused_last": previous == Some(appended), "children": children}),
             expected,
             "case {i}"
         );

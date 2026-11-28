@@ -1526,6 +1526,35 @@ mod tests {
     }
 
     #[test]
+    fn moves_quoted_keywords_as_objects() {
+        let moved = move_object(
+            "box: {\"width\"; \"width\" -> x}\n",
+            "box.\"width\"",
+            "box.y",
+            false,
+        )
+        .unwrap();
+        assert_eq!(moved.source, "box: {y; y -> x}\n");
+
+        let missing = move_object("box: {x}\n", "box.\"width\"", "box.y", false).unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .ends_with("key referenced by from does not exist")
+        );
+
+        let moved = move_object("x -> \"width\"\n", "x", "\"width\"", false).unwrap();
+        assert_eq!(moved.source, "width 2 -> \"width\"\n");
+
+        let reserved = move_object("x -> y\n", "x", "\"width\"", false).unwrap_err();
+        assert!(
+            reserved
+                .to_string()
+                .ends_with("reserved keywords are prohibited in edges")
+        );
+    }
+
+    #[test]
     fn moves_a_nested_object_and_rewrites_key_and_edge_references() {
         let result = move_object(
             "a: {\n  b: { child }\n}\nx: {}\nsource -> a.b.child\n",

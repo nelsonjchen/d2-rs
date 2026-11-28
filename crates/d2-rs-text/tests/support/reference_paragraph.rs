@@ -5,7 +5,7 @@ use d2_rs_text::markdown::{
     bytes::Bytes,
     context::{Context, NodeKind},
     dispatcher::InlineOptions,
-    link::normalize_reference_label,
+    link::{LinkValue, normalize_reference_label},
     paragraph::Paragraph,
     reader::Reader,
     text::Segment,
@@ -37,19 +37,23 @@ fn tree(c: &Context, id: NodeId, source: &Bytes) -> Value {
             data["blank"] = json!(p.blank_previous_lines);
         }
         NodeKind::ReferenceDefinition(p) => {
-            let r = p.reference.borrow();
+            let source = source.bytes();
             data["kind"] = json!("LinkReferenceDefinition");
-            data["lines"] = json!(p.lines);
             data["blank"] = json!(p.blank_previous_lines);
-            data["label"] = json!(r.label.as_ref().map(|v| hex(&v.bytes())));
-            data["destination"] = json!(r.destination.as_ref().map(|v| hex(&v.bytes())));
-            data["title"] = json!(r.title.as_ref().map(|v| hex(&v.bytes())));
+            data["label"] = json!(super::observed_link_value(&p.label, &source, false));
+            data["destination"] = json!(super::observed_link_value(&p.destination, &source, true));
+            data["title"] = json!(
+                p.title
+                    .as_ref()
+                    .and_then(|v| super::observed_link_value(v, &source, false))
+            );
+            data["reference"] = Value::Null;
         }
         _ => unreachable!(),
     }
     data
 }
-pub fn evaluate(source: &[u8], segments: &[Segment], mutate: bool) -> Value {
+fn transform(source: &Bytes, segments: &[Segment]) -> (Context, NodeId, NodeId) {
     let mut c = Context::default();
     let root = c.arena.insert(NodeKind::Document);
     let paragraph = c.arena.insert(NodeKind::Paragraph(Paragraph {
@@ -57,8 +61,38 @@ pub fn evaluate(source: &[u8], segments: &[Segment], mutate: bool) -> Value {
         blank_previous_lines: true,
     }));
     c.arena.append_child(root, paragraph);
+    c.transform_paragraph_references(paragraph, source);
+    (c, root, paragraph)
+}
+
+pub fn extract(source: &[u8], segments: &[Segment]) -> Value {
     let source = Bytes::new(source);
-    c.transform_paragraph_references(paragraph, &source);
+    let (c, root, paragraph) = transform(&source, segments);
+    let source = source.bytes();
+    let mut references = Vec::new();
+    let mut current = c.arena.node(root).first;
+    while let Some(id) = current {
+        if let NodeKind::ReferenceDefinition(p) = &c.arena.node(id).data {
+            references.push(json!({
+                "label": super::observed_link_value(&p.label, &source, false),
+                "destination": super::observed_link_value(&p.destination, &source, true),
+                "title": p.title.as_ref().and_then(|v| super::observed_link_value(v, &source, false)),
+                "pos": c.node_position(id),
+                "blank": p.blank_previous_lines,
+            }));
+        }
+        current = c.arena.node(id).next;
+    }
+    let node = c.arena.node(paragraph);
+    let NodeKind::Paragraph(p) = &node.data else {
+        unreachable!();
+    };
+    json!({"references":references,"remaining":p.lines,"removed":node.parent.is_none(),"source":hex(&source)})
+}
+
+pub fn evaluate(source: &[u8], segments: &[Segment], mutate: bool) -> Value {
+    let source = Bytes::new(source);
+    let (mut c, root, paragraph) = transform(&source, segments);
     let mut keys = vec![
         b"x".to_vec(),
         b"a".to_vec(),
@@ -69,14 +103,14 @@ pub fn evaluate(source: &[u8], segments: &[Segment], mutate: bool) -> Value {
     while let Some(id) = current {
         if let NodeKind::ReferenceDefinition(p) = &c.arena.node(id).data {
             keys.push(normalize_reference_label(
-                &p.reference.borrow().label.as_ref().unwrap().bytes(),
+                &p.label.byte_slice(&source).bytes(),
             ));
         }
         current = c.arena.node(id).next;
     }
     let snap = |c: &Context| {
         let lookups:Vec<_>=keys.iter().map(|key|c.references.get(key).map(|v|{
-            let v=v.borrow();json!({"label":v.label.as_ref().map(|v|hex(&v.bytes())),"destination":v.destination.as_ref().map(|v|hex(&v.bytes())),"title":v.title.as_ref().map(|v|hex(&v.bytes()))})
+            let v=v.borrow();json!({"label":v.label.as_ref().map(|v|hex(&v.bytes())),"destination":v.destination.as_ref().map(|v|hex(&v.bytes())),"title":v.title.as_ref().map(|v|hex(&v.bytes())).unwrap_or_default()})
         })).collect();
         json!({"tree":tree(c,root,&source),"lookups":lookups,"source":hex(&source.bytes())})
     };
@@ -84,11 +118,10 @@ pub fn evaluate(source: &[u8], segments: &[Segment], mutate: bool) -> Value {
     if mutate {
         let mut current = c.arena.node(root).first;
         while let Some(id) = current {
-            if let NodeKind::ReferenceDefinition(p) = &c.arena.node(id).data {
-                let mut r = p.reference.borrow_mut();
-                r.label = Some(Bytes::new(b"renamed"));
-                r.destination = Some(Bytes::new(b"changed"));
-                r.title = None;
+            if let NodeKind::ReferenceDefinition(p) = &mut c.arena.node_mut(id).data {
+                p.label = LinkValue::Owned(Bytes::new(b"renamed"));
+                p.destination = LinkValue::Owned(Bytes::new(b"changed"));
+                p.title = None;
                 break;
             }
             current = c.arena.node(id).next;

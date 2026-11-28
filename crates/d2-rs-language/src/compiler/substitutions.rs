@@ -4,6 +4,7 @@ use super::{
     Compiler,
     edge_creation::error,
     substitution_maps::{SubstitutionOrders, SubstitutionSite},
+    tween::step_scope_count,
 };
 use d2_rs_core::{
     ast::{self, Shared},
@@ -73,6 +74,7 @@ struct SubstitutionFrame {
     next: usize,
     errors_before: usize,
     subbed: bool,
+    imported_step: bool,
 }
 
 enum VariableRead {
@@ -589,7 +591,7 @@ impl Compiler {
     }
 
     fn start_substitution(
-        &self,
+        &mut self,
         node: NodeId,
         vars: VariableScopes,
         resolutions: &mut HashMap<NodeId, ScalarResolution>,
@@ -606,23 +608,40 @@ impl Compiler {
         if !scalar_has_substitution(&scalar.value) {
             return None;
         }
-        let slots = if let Some(value) = &scalar.value.unquoted_string {
+        let value = scalar.value.clone();
+        let slots = if let Some(value) = &value.unquoted_string {
             value.read().value.clone()
-        } else if let Some(value) = &scalar.value.double_quoted_string {
+        } else if let Some(value) = &value.double_quoted_string {
             value.read().value.clone()
         } else {
             None
+        };
+        self.save_tween_binding(primary, &value, vars.maps());
+        let module = self.tweens.sample_scopes.get(&primary);
+        let imported_step = module.is_some()
+            || (self.import_state.stack.len() > 1 && self.arena.tween_origin(primary).is_some());
+        let vars = if let Some(module) = module {
+            let scopes = vars.maps();
+            let live = step_scope_count(&self.arena, scopes).unwrap_or(0);
+            let mut restored = Vec::with_capacity(scopes.len() + module.len());
+            restored.extend_from_slice(&scopes[..live]);
+            restored.extend_from_slice(module);
+            restored.extend_from_slice(&scopes[live..]);
+            VariableScopes::new(restored)
+        } else {
+            vars
         };
         resolutions.insert(primary, ScalarResolution::Resolving);
         Some(SubstitutionFrame {
             node,
             primary,
-            value: scalar.value.clone(),
+            value,
             vars,
             slots,
             next: 0,
             errors_before: self.errors.len(),
             subbed: false,
+            imported_step,
         })
     }
 
@@ -631,12 +650,21 @@ impl Compiler {
         vars: &[NodeId],
         node: NodeId,
         block: &Shared<ast::BlockString>,
+        imported_step: bool,
     ) {
         let source = self.arena.last_ref(node).and_then(|r| r.ast());
         let mut variables = BTreeMap::new();
         let mut seen = HashSet::new();
-        for vars in vars {
-            self.collect_markdown_variables(*vars, &mut variables, &mut seen, source.as_ref());
+        // Imported step scopes take precedence over module and caller
+        // scopes. This collector replaces any entries it has already seen.
+        if imported_step {
+            for scope in vars.iter().rev() {
+                self.collect_markdown_variables(*scope, &mut variables, &mut seen, source.as_ref());
+            }
+        } else {
+            for scope in vars {
+                self.collect_markdown_variables(*scope, &mut variables, &mut seen, source.as_ref());
+            }
         }
         if self.stopped() {
             return;
@@ -681,7 +709,7 @@ impl Compiler {
         let vars = frame.vars.maps();
         let value = &frame.value;
         if let Some(block) = &value.block_string {
-            self.resolve_block_substitutions(vars, node, block);
+            self.resolve_block_substitutions(vars, node, block, frame.imported_step);
             return Ok(());
         }
         let Some(slots) = &frame.slots else {

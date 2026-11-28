@@ -987,12 +987,14 @@ impl ArenaGraph {
         &mut self,
         hierarchy_id: usize,
         rng: &mut go_rng::GoRng,
+        compact_spacing: bool,
     ) -> Option<HierarchyPlacementTrace> {
         let rng_draws_before_build = rng.draw_count();
         let (roots, mut placement) = self.build_hierarchy_placement(hierarchy_id, rng)?;
         let rng_draws_after_build = rng.draw_count();
         let horizontal = self.begin_hierarchy_direction(&roots);
-        let (points, orders, alignments) = placement.place_ranked_nodes_traced(self, horizontal);
+        let (points, orders, alignments) =
+            placement.place_ranked_nodes_traced(self, horizontal, compact_spacing);
         for (node, point) in points {
             self.set_position(node, point);
         }

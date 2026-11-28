@@ -68,7 +68,7 @@ pub enum NodeKind {
         lines: Vec<Segment>,
     },
     Document,
-    ReferenceDefinition(super::paragraph::ReferenceDefinition),
+    ReferenceDefinition(Box<super::paragraph::ReferenceDefinition>),
     Paragraph(super::paragraph::Paragraph),
     RawHtml {
         segments: Vec<Segment>,
@@ -356,10 +356,8 @@ impl Context {
     ) {
         if let Some(previous) = self.arena.node(id).previous
             && let NodeKind::Text(text) = &mut self.arena.node_mut(previous).data
-            && text.segment.stop == segment.start
-            && !text.soft_line_break
+            && text.append_contiguous(segment)
         {
-            text.segment = text.segment.with_stop(segment.stop);
             self.arena.remove_child(parent, id);
             return;
         }

@@ -25,7 +25,22 @@ fn space(c: char) -> bool {
 }
 
 pub(super) fn valid_color(value: &str) -> bool {
-    let gradient = value
+    if let Some((_, _, stops)) = gradient_parts(value) {
+        return stops.iter().all(|stop| {
+            split_gradient_stop(stop).is_some_and(|(color, position)| {
+                (position.is_empty() || parse_gradient_position(position).is_some())
+                    && d2_rs_math::svg_color::parse(color).is_some()
+            })
+        });
+    }
+    named(&lower(value))
+        || value
+            .strip_prefix('#')
+            .is_some_and(|digits| hex(digits, &[3, 6]))
+}
+
+pub(super) fn gradient_parts(value: &str) -> Option<(&'static str, &str, Vec<&str>)> {
+    let (radial, params) = value
         .strip_prefix("linear-gradient(")
         .map(|params| (false, params))
         .or_else(|| {
@@ -34,13 +49,7 @@ pub(super) fn valid_color(value: &str) -> bool {
                 .map(|params| (true, params))
         })
         .and_then(|(radial, params)| params.strip_suffix(')').map(|params| (radial, params)))
-        .filter(|(_, params)| !params.is_empty() && !params.contains('\n'));
-    let Some((radial, params)) = gradient else {
-        return named(&lower(value))
-            || value
-                .strip_prefix('#')
-                .is_some_and(|digits| hex(digits, &[3, 6]));
-    };
+        .filter(|(_, params)| !params.is_empty() && !params.contains('\n'))?;
     // D2 splitParams keeps empty comma-separated entries but omits a final
     // empty buffer, and never rejects an unmatched inner parenthesis itself.
     let mut list = Vec::new();
@@ -60,46 +69,49 @@ pub(super) fn valid_color(value: &str) -> bool {
     if start < params.len() {
         list.push(&params[start..]);
     }
-    let Some(first) = list.first() else {
-        return false;
-    };
-    let first = first.trim_matches(space);
+    let first = list.first()?.trim_matches(space);
     let has_direction = if radial {
         matches!(first, "circle" | "ellipse")
     } else {
         first.ends_with("deg") || first.starts_with("to ")
     };
-    let stops = if has_direction {
-        if list.len() < 2 {
-            return false;
+    let direction = if has_direction {
+        list.remove(0);
+        if list.is_empty() {
+            return None;
         }
-        &list[1..]
+        first
     } else {
-        &list[..]
+        ""
     };
-    stops
-        .iter()
-        .all(|stop| valid_stop(stop.trim_matches(space)))
+    Some((if radial { "radial" } else { "linear" }, direction, list))
+}
+
+pub(super) fn parse_gradient_position(position: &str) -> Option<f64> {
+    let (number, divisor) = position
+        .strip_suffix('%')
+        .map_or((position, 1.0), |p| (p, 100.0));
+    parse_d2_float(number)
+        .filter(|value| value.is_finite())
+        .map(|value| value / divisor)
 }
 
 /// Only whitespace outside a color function separates its offset.
-fn valid_stop(stop: &str) -> bool {
+pub(super) fn split_gradient_stop(stop: &str) -> Option<(&str, &str)> {
+    let stop = stop.trim_matches(space);
     let mut depth = 0;
     for (index, rune) in stop.char_indices() {
         match rune {
             '(' => depth += 1,
-            ')' if depth == 0 => return false,
+            ')' if depth == 0 => return None,
             ')' => depth -= 1,
             _ if depth == 0 && space(rune) => {
-                let position = stop[index..].trim_matches(space);
-                return parse_d2_float(position.strip_suffix('%').unwrap_or(position))
-                    .is_some_and(f64::is_finite)
-                    && d2_rs_math::svg_color::parse(&stop[..index]).is_some();
+                return Some((&stop[..index], stop[index..].trim_matches(space)));
             }
             _ => {}
         }
     }
-    depth == 0 && d2_rs_math::svg_color::parse(stop).is_some()
+    (depth == 0).then_some((stop, ""))
 }
 
 #[cfg(test)]

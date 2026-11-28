@@ -19,6 +19,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 const PREVIEW_BYTES: usize = 2 << 20;
+const MAX_TEXT_CELLS: usize = 1 << 20;
 
 pub(super) fn render(server: &Server, args: &Value) -> Value {
     let theme_id = integer(&args["theme"]);
@@ -188,10 +189,10 @@ fn draw(
             let target = d2_rs_render::target::TargetDiagram::decode_json(&target_json)
                 .map_err(|error| error.to_string())?
                 .ok_or("null target diagram")?;
-            text(d2_rs_export::ascii_target::render(
+            text(d2_rs_export::ascii_target::render_with_cell_limit(
                 &target,
                 "extended",
-                options.scale,
+                MAX_TEXT_CELLS,
             )?)
         }
         "png" => {
@@ -514,7 +515,7 @@ fn png(
         },
     )
     .map_err(|error| error.to_string())?;
-    let bytes = d2_rs_raster::encode_png_default(&frame)?;
+    let bytes = d2_rs_export::encode_png_frame(&frame).map_err(|error| error.to_string())?;
     let mut warnings = Vec::new();
     {
         let snapshot = images.snapshot.lock().unwrap();

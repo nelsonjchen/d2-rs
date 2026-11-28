@@ -340,3 +340,110 @@ fn animated_destination_matches_upstream_cli_exit_status() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn authored_animation_timing_and_overrides_reach_svg_playback() {
+    // Pinned d2cli/tween_test.go TestAnimateDurationOverrides.
+    let source =
+        br#"vars: {charge: 100%; d2-config: {animate-duration: 80ms; animate-interval: 100ms}}
+bar: "${charge}"
+steps: {empty: {vars: {charge: 0%}}}"#;
+    for (environment, flags, timing, midpoint) in [
+        (None, None, 200, true),
+        (Some("160"), None, 260, true),
+        (Some("0"), Some("--animate-duration=80"), 200, true),
+        (Some("160"), Some("--animate-duration=0"), 200, false),
+        (Some("0"), None, 200, false),
+        (None, Some("--target=steps.empty"), 100, false),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_d2-rs"));
+        command
+            .env_remove("D2_ANIMATE_INTERVAL")
+            .env_remove("D2_ANIMATE_DURATION");
+        if let Some(duration) = environment {
+            command.env("D2_ANIMATE_DURATION", duration);
+        }
+        let mut child = command
+            .args(["--layout=dagre", "--stdout-format=svg"])
+            .args(flags)
+            .args(["-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(source).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let svg = String::from_utf8(output.stdout).unwrap();
+        assert!(svg.contains(&format!("{timing}ms steps(1,end) infinite")));
+        assert_eq!(svg.contains(">50%</text>"), midpoint);
+    }
+}
+
+#[test]
+fn sampled_stroke_width_retains_fractional_precision() {
+    // d2ir/tween.go setTweenValue and d2compiler.compileStyleFieldInit.
+    let result = run_animation(
+        &[],
+        "-",
+        "-",
+        Some(
+            "vars: {d2-config: {animate-duration: 80ms}}\nnode.style.stroke-width: 1\nsteps: {thicken: {node.style.stroke-width: 2}}",
+        ),
+    );
+    assert!(result.status.success(), "{result:?}");
+    let svg = String::from_utf8(result.stdout).unwrap();
+    assert!(svg.contains("stroke-width:1.5;"));
+}
+
+#[test]
+fn selected_import_keeps_module_bindings_in_plain_and_markdown_samples() {
+    // Pinned d2ir/tween_test.go TestTweenSelectedImportKeepsLexicalBindings.
+    let root = std::env::temp_dir().join(format!("d2-animation-import-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("input.d2"),
+        r#"vars: {unit: volts; d2-config: {animate-interval: 1s; animate-duration: 80ms}}
+layers: {sensor: @module.layers.panel}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("module.d2"),
+        r#"vars: {unit: watts}
+layers: {panel: {
+  vars: {p: 0}
+  meter: "Reading ${p} ${unit}"
+  steps: {load: {
+    vars: {p: 4; reading: ${p}}
+    note: |md Reading ${reading} ${unit} |
+    group: {vars.unit: kW; note: |md ${reading} ${unit} |}
+  }}
+}}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+        .current_dir(&root)
+        .env_remove("D2_ANIMATE_INTERVAL")
+        .env_remove("D2_ANIMATE_DURATION")
+        .args([
+            "--layout=dagre",
+            "--target=layers.sensor.*",
+            "--stdout-format=svg",
+            "input.d2",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    for value in [0, 2, 4] {
+        assert!(
+            svg.matches(&format!(">Reading {value} watts</text>"))
+                .count()
+                >= 2
+        );
+        assert!(svg.contains(&format!(">{value} kW</text>")));
+    }
+}

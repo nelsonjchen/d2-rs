@@ -11,6 +11,7 @@ use d2_rs_core::{
     CancellationToken, CandidateReport, EdgeId, Graph, Insets, LabelPosition, LayoutError,
     LayoutOptions, LayoutReport, LayoutResult, NodeId, NodeLabelState, Point, Rect, Score, Size,
 };
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Default distance between grid cells in either axis.
@@ -72,6 +73,7 @@ struct GridScopeConfig {
     grid_gap: Option<f64>,
     vertical_gap: Option<f64>,
     horizontal_gap: Option<f64>,
+    route_crossings: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,15 +94,16 @@ pub fn apply_scopes(
     result: LayoutResult,
     _options: &LayoutOptions,
 ) -> Result<LayoutResult, LayoutError> {
-    apply_scopes_with_cancellation(graph, result, None)
+    apply_scopes_with_cancellation(graph, result, None, false)
 }
 
 pub(crate) fn apply_scopes_with_cancellation(
     graph: &Graph,
     result: LayoutResult,
     cancellation: Option<&CancellationToken>,
+    route_crossings: bool,
 ) -> Result<LayoutResult, LayoutError> {
-    apply_scopes_except(graph, result, cancellation, |_| false)
+    apply_scopes_except(graph, result, cancellation, route_crossings, |_| false)
 }
 
 /// [`apply_scopes`] without the grid scopes for which `settled` holds.
@@ -112,6 +115,7 @@ pub(crate) fn apply_scopes_except(
     graph: &Graph,
     mut result: LayoutResult,
     cancellation: Option<&CancellationToken>,
+    route_crossings: bool,
     settled: impl Fn(NodeId) -> bool,
 ) -> Result<LayoutResult, LayoutError> {
     validate(graph)?;
@@ -189,6 +193,7 @@ pub(crate) fn apply_scopes_except(
                 grid_gap: spacing.grid_gap,
                 vertical_gap: spacing.vertical_gap,
                 horizontal_gap: spacing.horizontal_gap,
+                route_crossings,
             },
             cancellation,
         )?;
@@ -235,6 +240,7 @@ pub(crate) fn apply_scopes_except(
                     grid_gap: graph.root_grid_gap,
                     vertical_gap: graph.root_vertical_gap,
                     horizontal_gap: graph.root_horizontal_gap,
+                    route_crossings: false,
                 },
                 cancellation,
             )?;
@@ -991,7 +997,7 @@ fn apply_scope(
         },
         cancellation,
     )?;
-    update_grid_crossings(graph, result, scope);
+    update_grid_crossings(graph, result, scope, config.route_crossings);
     Ok(())
 }
 
@@ -1326,7 +1332,7 @@ fn apply_dynamic_scope(
         },
         cancellation,
     )?;
-    update_grid_crossings(graph, result, scope);
+    update_grid_crossings(graph, result, scope, config.route_crossings);
     Ok(())
 }
 
@@ -2290,20 +2296,34 @@ fn move_grid_child(
     }
 }
 
-pub(crate) fn set_grid_edge_label(
-    graph: &Graph,
-    result: &mut LayoutResult,
-    id: d2_rs_core::EdgeId,
-) {
+fn set_grid_edge_label(graph: &Graph, result: &mut LayoutResult, id: EdgeId) {
     if let Some(mut label) = result
         .edge_labels
         .get(&id)
         .or_else(|| graph.edge_label(id))
+        .filter(|label| !label.text.is_empty())
         .cloned()
     {
         label.position = LabelPosition::InsideMiddleCenter;
         result.edge_labels.insert(id, label);
     }
+}
+
+pub(crate) fn route_restored_edges(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    selected: &[EdgeId],
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), LayoutError> {
+    let edges = selected
+        .iter()
+        .filter_map(|&id| {
+            let edge = graph.edge(id)?;
+            (result.boxes.contains_key(&edge.source) && result.boxes.contains_key(&edge.target))
+                .then_some((id, edge))
+        })
+        .collect::<Vec<_>>();
+    routing::route_edges(graph, result, &edges, Point::default(), cancellation)
 }
 
 struct GridRoutePlacement<'a> {
@@ -2321,7 +2341,7 @@ fn route_grid_cells(
     mut placement: GridRoutePlacement<'_>,
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), LayoutError> {
-    let edges = graph
+    let mut edges = graph
         .edges()
         .filter(|&(_, edge)| {
             [edge.source, edge.target].into_iter().all(|id| {
@@ -2330,9 +2350,6 @@ fn route_grid_cells(
             })
         })
         .collect::<Vec<_>>();
-    if edges.is_empty() {
-        return Ok(());
-    }
     let original_area = placement.area;
     let has_loops =
         placement.children.len() > 1 && edges.iter().any(|(_, edge)| edge.source == edge.target);
@@ -2344,8 +2361,17 @@ fn route_grid_cells(
         routing::route_edges(graph, result, &loops, original_area.origin, cancellation)?;
         reserve_loop_tracks(graph, result, &loops, &mut placement);
         routing::route_edges(graph, result, &links, original_area.origin, cancellation)?;
-    } else {
+    } else if !edges.is_empty() {
         routing::route_edges(graph, result, &edges, original_area.origin, cancellation)?;
+    }
+    if let Some(scope) = scope.filter(|_| placement.config.route_crossings) {
+        edges.extend(route_grid_crossings(
+            graph,
+            result,
+            scope,
+            original_area.origin,
+            cancellation,
+        )?);
     }
     let bounds = if scope.is_some() {
         edges.iter().fold(placement.area, |bounds, &(id, _)| {
@@ -2359,6 +2385,84 @@ fn route_grid_cells(
         fit_routed_grid(graph, result, scope, placement, &edges);
     }
     Ok(())
+}
+
+// Route the extracted edges after loop tracks and child diagrams are in place.
+// Their decorations must take part in this grid's fit before its parent packs it.
+fn route_grid_crossings<'a>(
+    graph: &'a Graph,
+    result: &mut LayoutResult,
+    scope: NodeId,
+    origin: Point,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<(EdgeId, &'a d2_rs_core::Edge)>, LayoutError> {
+    let mut selected = graph
+        .edges()
+        .filter_map(|(id, edge)| {
+            let source = direct_grid_child(graph, edge.source, scope)?;
+            let target = direct_grid_child(graph, edge.target, scope)?;
+            (source != target
+                && (edge.source != source || edge.target != target)
+                && result.boxes.contains_key(&edge.source)
+                && result.boxes.contains_key(&edge.target))
+            .then_some(id)
+        })
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    super::order_grid_crossings(graph, Some(scope), &mut selected);
+    let edges = selected
+        .into_iter()
+        .map(|id| (id, &graph.edges[id.0 as usize]))
+        .collect::<Vec<_>>();
+    let mut route_graph = Cow::Borrowed(graph);
+    let mut local = super::empty_layout_result(&LayoutOptions::default());
+    for &(id, edge) in &edges {
+        if let Some(label) = result.edge_labels.get(&id) {
+            if graph
+                .edge_label(id)
+                .is_none_or(|source| source.text != label.text || source.size != label.size)
+            {
+                route_graph.to_mut().set_edge_label(id, Some(label.clone()));
+            }
+            local.edge_labels.insert(id, label.clone());
+        }
+        for endpoint in [edge.source, edge.target] {
+            local.boxes.entry(endpoint).or_insert_with(|| {
+                if let Some(shape) = super::sequence::routing_shape(graph, endpoint) {
+                    route_graph.to_mut().nodes[endpoint.0 as usize].shape = shape;
+                }
+                if let Some(&label) = result.node_labels.get(&endpoint) {
+                    local.node_labels.insert(endpoint, label);
+                }
+                let mut rect = result.boxes[&endpoint];
+                rect.origin.x -= origin.x;
+                rect.origin.y -= origin.y;
+                rect
+            });
+        }
+    }
+    routing::route_edges(
+        &route_graph,
+        &mut local,
+        &edges,
+        Point::default(),
+        cancellation,
+    )?;
+    for (id, mut route) in local.routes {
+        for point in &mut route {
+            point.x += origin.x;
+            point.y += origin.y;
+        }
+        result.routes.insert(id, route);
+        result.route_curves.insert(id, false);
+    }
+    result.edge_labels.extend(local.edge_labels);
+    result
+        .edge_label_percentage_commits
+        .extend(local.edge_label_percentage_commits);
+    Ok(edges)
 }
 
 fn reserve_loop_tracks(
@@ -2544,7 +2648,12 @@ fn fit_routed_grid(
     }
 }
 
-fn update_grid_crossings(graph: &Graph, result: &mut LayoutResult, scope: Option<NodeId>) {
+fn update_grid_crossings(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    scope: Option<NodeId>,
+    routed_internal: bool,
+) {
     let Some(scope) = scope else {
         return;
     };
@@ -2558,6 +2667,7 @@ fn update_grid_crossings(graph: &Graph, result: &mut LayoutResult, scope: Option
         let target_cell = direct_grid_child(graph, edge.target, scope);
         if source_cell.is_none()
             || source_cell == target_cell
+            || (routed_internal && target_cell.is_some())
             || (source_cell == Some(edge.source) && target_cell == Some(edge.target))
         {
             continue;
@@ -3402,6 +3512,7 @@ pub(crate) fn layout_with_cancellation(
                 grid_gap,
                 vertical_gap: root_vertical_gap,
                 horizontal_gap: root_horizontal_gap,
+                route_crossings: false,
             },
             margins,
             cancellation,
@@ -3509,6 +3620,7 @@ pub(crate) fn layout_with_cancellation(
             grid_gap,
             vertical_gap: root_vertical_gap,
             horizontal_gap: root_horizontal_gap,
+            route_crossings: false,
         },
         cancellation,
     )?;
@@ -4056,6 +4168,7 @@ mod tests {
                     grid_gap: None,
                     vertical_gap: None,
                     horizontal_gap: None,
+                    route_crossings: false,
                 },
                 None,
             )
@@ -4374,6 +4487,7 @@ mod tests {
                 grid_gap: None,
                 vertical_gap: None,
                 horizontal_gap: None,
+                route_crossings: false,
             },
             None,
         )

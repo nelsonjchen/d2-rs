@@ -16,10 +16,10 @@ use d2_rs_text::markdown::{
     block_reader::BlockReader,
     delimiter::DelimiterRun,
     link::{
-        extract_link_references, parse_link_destination, parse_link_reference_definition,
-        parse_link_title,
+        LinkValue, parse_link_destination_range, parse_link_reference_ranges,
+        parse_link_title_ranges,
     },
-    text::Segment,
+    text::{Segment, SourceRanges},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -601,37 +601,93 @@ fn evaluate(q: &Request) -> Value {
         return json!({"segments":value,"line":line,"position":pos,"source":hex(&r.source().bytes())});
     }
     if q.kind == "extract" {
-        let source = d2_rs_text::markdown::bytes::Bytes::new(&source);
-        let mut lines = q.segments.clone();
-        let refs = extract_link_references(source.clone(), &mut lines, true);
-        let refs:Vec<_>=refs.into_iter().map(|r|json!({"label":hex(&r.definition.label),"destination":hex(&r.definition.destination.bytes()),"title":r.definition.title.map(|v|hex(&v)),"lines":r.lines,"blank":r.blank_previous_lines})).collect();
-        return json!({"references":refs,"remaining":lines,"removed":lines.is_empty(),"source":hex(&source.bytes())});
+        return reference_paragraph_support::extract(&source, &q.segments);
     }
     if q.kind == "reference" {
-        let (reference, start, end) = parse_link_reference_definition(&mut r);
-        let reference=reference.map(|v| json!({"label":hex(&v.label),"destination":hex(&v.destination.bytes()),"title":v.title.map(|v|hex(&v)),"first_segment":v.first_segment}));
+        let (reference, start, end) = parse_link_reference_ranges(&mut r);
+        let reference = reference.map(|v| {
+            json!({
+                "label": observed_ranges(&v.label, &source),
+                "destination": observed_ranges(&SourceRanges::from_index(v.destination), &source),
+                "title": v.title.as_ref().and_then(|v| observed_ranges(v, &source)),
+            })
+        });
         let (line, pos) = r.position();
         return json!({"reference":reference,"start":start,"end":end,"line":line,"position":pos,"source":hex(&r.source().bytes()),"peek":r.peek()});
     }
-    let (value, ok) = if q.kind == "title" {
-        let (v, ok) = parse_link_title(&mut r);
-        (v.map(|v| hex(&v)), ok)
+    let value = if q.kind == "title" {
+        parse_link_title_ranges(&mut r)
     } else {
-        let (v, ok) = parse_link_destination(&mut r);
-        (v.map(|v| hex(&v.bytes())), ok)
+        assert_eq!(q.kind, "destination");
+        parse_link_destination_range(&mut r).map(SourceRanges::from_index)
     };
+    let ok = value.is_some();
+    let value = value.as_ref().and_then(|v| observed_ranges(v, &source));
     let (line, pos) = r.position();
     json!({"value":value,"ok":ok,"line":line,"position":pos,"source":hex(&r.source().bytes()),"peek":r.peek()})
 }
-#[test]
-fn pinned_goldmark_link_values() {
-    let f: Fixture =
-        serde_json::from_str(d2_rs_testdata::oracle_fixture!("tests/fixtures/link.json")).unwrap();
+
+fn observed_ranges(value: &SourceRanges, source: &[u8]) -> Option<Value> {
+    (!matches!(value, SourceRanges::Empty)).then(|| {
+        json!({
+            "indices": value.indices(),
+            "raw_hex": hex(&value.bytes(source)),
+            "decoded_hex": hex(&value.decoded(source)),
+            "owned": false,
+        })
+    })
+}
+
+fn observed_link_value(value: &LinkValue, source: &[u8], single_line: bool) -> Option<Value> {
+    match value {
+        LinkValue::Source(ranges) => observed_ranges(ranges, source),
+        LinkValue::Owned(bytes) => {
+            let bytes = hex(&bytes.bytes());
+            Some(json!({
+                "indices": single_line.then_some([d2_rs_text::markdown::text::Index::default()]),
+                "raw_hex": bytes,
+                "decoded_hex": bytes,
+                "owned": true,
+            }))
+        }
+    }
+}
+
+fn compare_link_requests(select_kind: impl Fn(&str) -> bool) {
+    static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
+    let f = FIXTURE.get_or_init(|| {
+        serde_json::from_str(d2_rs_testdata::oracle_fixture!("tests/fixtures/link.json")).unwrap()
+    });
     assert!(!f.requests.is_empty());
     assert_eq!(f.requests.len(), f.results.len());
-    for (i, (q, expected)) in f.requests.iter().zip(f.results).enumerate() {
+    let mut checked = 0;
+    for (i, (q, expected)) in f.requests.iter().zip(&f.results).enumerate() {
+        if !select_kind(&q.kind) {
+            continue;
+        }
         let actual =
             std::panic::catch_unwind(|| evaluate(q)).unwrap_or_else(|_| json!({"panic":true}));
-        assert_eq!(actual, expected, "case {i}");
+        assert_eq!(&actual, expected, "{} case {i}", q.kind);
+        checked += 1;
     }
+    assert!(checked > 0);
+}
+
+fn is_link_value_parse(kind: &str) -> bool {
+    matches!(kind, "destination" | "title" | "reference")
+}
+
+#[test]
+fn pinned_goldmark_link_destinations_titles_and_definitions() {
+    compare_link_requests(is_link_value_parse);
+}
+
+#[test]
+fn pinned_goldmark_reference_extraction() {
+    compare_link_requests(|kind| kind == "extract");
+}
+
+#[test]
+fn pinned_goldmark_link_values() {
+    compare_link_requests(|kind| !is_link_value_parse(kind) && kind != "extract");
 }

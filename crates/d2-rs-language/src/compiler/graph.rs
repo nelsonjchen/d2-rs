@@ -986,7 +986,15 @@ fn source_icon_border_radius(compiler: &Compiler, node: IrNodeId) -> Option<Stri
 }
 
 fn property_text_inherited(compiler: &Compiler, node: IrNodeId, path: &[&str]) -> Option<String> {
-    property_scalar_inherited(compiler, node, path).map(|value| scalar_text(&value))
+    property_scalar_inherited(compiler, node, path).map(|value| {
+        let text = scalar_text(&value);
+        if matches!(path, ["style", "opacity" | "stroke-width"])
+            && let (Some(offset), Ok(number)) = (compiler.tween_offset(&value), text.parse::<f64>())
+        {
+            return (number + offset).to_string();
+        }
+        text
+    })
 }
 
 pub(super) fn normalize_language(value: &str) -> String {
@@ -4460,6 +4468,7 @@ fn lower_graph_with_projection(
     if compiler.graph_class_root.is_none() {
         let mut view = Compiler {
             arena: compiler.arena.fork_storage(),
+            tween_offsets: compiler.tween_offsets.clone(),
             variable_expansion: compiler.variable_expansion.clone(),
             graph_copies_accounted: std::cell::Cell::new(compiler.graph_copies_accounted.get()),
             graph_context: compiler.graph_context.clone(),

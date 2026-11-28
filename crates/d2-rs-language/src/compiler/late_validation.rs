@@ -259,11 +259,7 @@ impl<'a> Board<'a> {
     }
     /// Called only after compileReserved's successful scalar path and nested
     /// position/icon-style work. The reported AST is the current scalar.
-    pub(super) fn security(&mut self, obj: usize, field: NodeId) -> Vec<ast::Error> {
-        let Node::Field(holder) = self.compiler.arena.node(field) else {
-            return Vec::new();
-        };
-        let name = holder.name.scalar_string();
+    pub(super) fn security(&mut self, obj: usize, field: NodeId, name: &str) -> Vec<ast::Error> {
         let Some(primary) = self.compiler.arena.primary(field) else {
             return Vec::new();
         };
@@ -272,8 +268,8 @@ impl<'a> Board<'a> {
         };
         let bytes = scalar.value.scalar_bytes();
         let node = scalar.value.unbox().expect("reserved scalar AST");
-        self.reserved(obj, field, &name);
-        match name.as_str() {
+        self.reserved(obj, field, name);
+        match name {
             "link" => self.objects[obj].link = true,
             "tooltip" => self.objects[obj].tooltip = Some(bytes),
             _ => {}

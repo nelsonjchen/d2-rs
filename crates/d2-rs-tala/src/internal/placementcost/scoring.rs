@@ -5373,12 +5373,15 @@ impl ArenaGraph {
             && projected_obstructions.is_none()
             && full_obstruction_inventory.is_none()
         {
-            let obstruction_sets = if let Some(obstructions) = cached_obstructions {
-                vec![obstructions.to_vec()]
+            let live_sets = if cached_obstructions.is_some() {
+                Vec::new()
             } else {
                 self.scoring_obstruction_sets(node, adjacent, tree_children_restored)
             };
-            'sets: for (set_index, obstructions) in obstruction_sets.iter().enumerate() {
+            let sets = cached_obstructions
+                .into_iter()
+                .chain(live_sets.iter().map(Vec::as_slice));
+            'sets: for (set_index, obstructions) in sets.enumerate() {
                 #[cfg(feature = "diagnostic-traces")]
                 context.observe_obstruction_set(set_index);
                 score_interval!(context, self, "node-obstruction-set", Some(node), set_index)?;

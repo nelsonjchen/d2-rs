@@ -2024,6 +2024,25 @@ fn target_metadata_for_board(
     (name, false)
 }
 
+fn target_source_config(
+    input: &[u8],
+    source_args: &[String],
+    include_config: bool,
+) -> Result<d2_rs_render::SourceRenderConfig, String> {
+    if !include_config {
+        return Ok(Default::default());
+    }
+    Ok(source_config(input, &source_path_from_args(source_args))?
+        .filter(|config| config.animate_interval.is_some() || config.animate_duration.is_some())
+        .map(|config| d2_rs_render::SourceRenderConfig {
+            animate_interval: config.animate_interval,
+            animate_duration: config.animate_duration,
+            scale: config.scale,
+            force_appendix: config.force_appendix,
+        })
+        .unwrap_or_default())
+}
+
 fn source_path_from_args(args: &[String]) -> String {
     args.iter()
         .find_map(|argument| argument.strip_prefix("--path=").map(str::to_owned))
@@ -2187,6 +2206,14 @@ fn compile_board_source(
     input: &[u8],
     path: &str,
 ) -> Result<(compiler::Compiler, d2_rs_core::ir::NodeId), String> {
+    compile_board_source_with_animation(input, path, None)
+}
+
+fn compile_board_source_with_animation(
+    input: &[u8],
+    path: &str,
+    animation: Option<compiler::SourceAnimation>,
+) -> Result<(compiler::Compiler, d2_rs_core::ir::NodeId), String> {
     let parsed = parse(
         path,
         input,
@@ -2198,12 +2225,16 @@ fn compile_board_source(
     if let Some(error) = parsed.error {
         return Err(error.to_string());
     }
-    let (compiler, root) = compile_ir_with_native_imports(
+    let (compiler, root) = compiler::compile_ir_with_source_animation(
         Shared::new(parsed.map),
         compiler::CompileOptions {
             import_opener: Some(filesystem_import_opener()),
             ..Default::default()
         },
+        compiler::CompileLimits::default(),
+        None,
+        Some(Box::new(compiler::imports::native_import_path)),
+        animation,
     )
     .map_err(|error| error.to_string())?;
     if !compiler.errors.is_empty() {
@@ -2481,8 +2512,8 @@ fn source_render_layout_with_theme(
     {
         return Ok(cached);
     }
-    let compiled =
-        source_render_layout_uncached(input, args, requested_theme_id, requested_sketch)?;
+    let (compiled, _) =
+        source_render_layout_uncached(input, args, requested_theme_id, requested_sketch, false)?;
     if let Some(key) = key {
         BOARD_LAYOUTS.with(|slot| {
             if let Some(layouts) = slot.borrow_mut().as_mut() {
@@ -2498,7 +2529,8 @@ fn source_render_layout_uncached(
     args: &[String],
     requested_theme_id: Option<i64>,
     requested_sketch: bool,
-) -> Result<SourceRenderLayout, String> {
+    include_tweens: bool,
+) -> Result<(SourceRenderLayout, Option<(i64, Vec<SourceLayout>)>), String> {
     let mut source_args = Vec::new();
     let mut font_paths = font_paths_from_environment();
     let mut seeds = DEFAULT_SEEDS.to_vec();
@@ -2698,26 +2730,40 @@ fn source_render_layout_uncached(
         compiler::board_is_renderable(compiler, root).map_err(|error| error.to_string())?;
         compiler.restore_variable_expansion_used(used);
     }
-    let (mut graph, labels, mut styles) = match measurer.as_ref() {
-        Some(measurer) => compiler::lower_render_graph_with_measurer(
-            compiler, graph_root, measurer, caps_lock, theme_mono,
-        ),
-        None => compiler::lower_render_graph_with_measurer(
-            compiler,
-            graph_root,
-            &FallbackGraphMeasurer,
-            caps_lock,
-            theme_mono,
-        ),
-    }
-    .map_err(|error| error.to_string())?;
-    graph.target_theme_id = effective_theme_id;
-    graph.tala_seed_data = tala_seed_data;
     let layout_options = d2_rs_tala::LayoutOptions {
         seeds,
         max_concurrency: 0,
     };
-    let result = layout_compiled_graph(&mut graph, &engine, &engine_options, &layout_options)?;
+    let layout_board = |board, seed_data| -> Result<SourceLayout, String> {
+        let (mut graph, labels, styles) = match measurer.as_ref() {
+            Some(measurer) => compiler::lower_render_graph_with_measurer(
+                compiler, board, measurer, caps_lock, theme_mono,
+            ),
+            None => compiler::lower_render_graph_with_measurer(
+                compiler,
+                board,
+                &FallbackGraphMeasurer,
+                caps_lock,
+                theme_mono,
+            ),
+        }
+        .map_err(|error| error.to_string())?;
+        graph.target_theme_id = effective_theme_id;
+        graph.tala_seed_data = seed_data;
+        let result = layout_compiled_graph(&mut graph, &engine, &engine_options, &layout_options)?;
+        Ok((graph, result, labels, styles))
+    };
+    let tween = if include_tweens && let Some(tween) = compiler.step_tween(graph_root) {
+        let samples = tween
+            .frames
+            .iter()
+            .map(|frame| layout_board(*frame, tala_seed_data.clone()))
+            .collect::<Result<_, _>>()?;
+        Some((tween.duration_ms, samples))
+    } else {
+        None
+    };
+    let (mut graph, result, labels, mut styles) = layout_board(graph_root, tala_seed_data)?;
     // d2cli.compile checks the graph returned by d2lib.Compile, which is
     // always the document root even when GetBoard selects a child to render.
     if graph_root == root {
@@ -2754,10 +2800,11 @@ fn source_render_layout_uncached(
             relink_board_link(link, current, &targets, &suffix)
         });
     }
-    Ok(SourceRenderLayout {
+    let authored = SourceRenderLayout {
         layout: (graph, result, labels, styles),
         target_metadata: source_target_hash_metadata_from_compiled(compiler, root, args),
-    })
+    };
+    Ok((authored, tween))
 }
 
 fn layout_compiled_graph(
@@ -2842,21 +2889,44 @@ fn render_source_partial_with_board_targets(
     let (target_root_label, include_config_in_hash) = target_metadata?;
     render_options.target_root_label = target_root_label;
     render_options.include_config_in_hash = include_config_in_hash;
+    let source_config = target_source_config(input, &source_args, include_config_in_hash)?;
     // Discover actual rendered images in SVG order, as imgbundler does.
     let mut options = render_options.clone();
     options.d2svg_hash_input = d2svg_subtree_hash_input(input, args, board_targets, || {
-        d2_rs_render::target_hash_input(&graph, &result, &labels, &styles, &render_options, sketch)
+        d2_rs_render::target_hash_input_with_source_config(
+            &graph,
+            &result,
+            &labels,
+            &styles,
+            &render_options,
+            sketch,
+            source_config,
+        )
     })?;
-    let unbundled =
-        d2_rs_render::render_d2svg(&graph, &result, &labels, &styles, &options, sketch)?;
+    let unbundled = d2_rs_render::render_d2svg_with_source_config(
+        &graph,
+        &result,
+        &labels,
+        &styles,
+        &options,
+        sketch,
+        source_config,
+    )?;
     // imgbundler resolves each unique reference once, in rendered order.
     let (mut svg, failures) = imgbundler_cli::bundle(&source_args, bundle, &unbundled);
     // d2cli renderSingle: appendix.Append after bundling, then a trailing
     // newline.
     if options.force_appendix {
-        svg = d2_rs_render::d2svg_append_appendix(
-            &graph, &result, &labels, &styles, &options, sketch, &svg,
+        let target = d2_rs_render::target_diagram_json_with_source_config(
+            &graph,
+            &result,
+            &labels,
+            &styles,
+            &options,
+            sketch,
+            source_config,
         )?;
+        svg = d2_rs_render::append_d2svg_target_appendix(&target, &options, &svg)?;
     }
     if svg.last().is_some_and(|b| *b != b'\n') {
         svg.push(b'\n');
@@ -2897,6 +2967,8 @@ impl AnimationTarget {
 fn render_source_target_animation(
     input: &[u8],
     args: &[String],
+    include_tweens: bool,
+    gif_assets: bool,
 ) -> Result<AnimationTarget, String> {
     let (source_args, mut render_options, center_explicit, sketch_explicit) =
         extract_render_options(args)?;
@@ -2913,29 +2985,77 @@ fn render_source_target_animation(
         &render_options.dark_theme_overrides,
     )?;
     let sketch = hydrate_render_sketch(input, &source_args, sketch_explicit)?;
+    let (authored, tween) = if include_tweens {
+        source_render_layout_uncached(input, &source_args, render_options.theme_id, sketch, true)?
+    } else {
+        (
+            source_render_layout_with_theme(input, &source_args, render_options.theme_id, sketch)?,
+            None,
+        )
+    };
     let SourceRenderLayout {
         layout: (graph, result, labels, styles),
         target_metadata,
-    } = source_render_layout_with_theme(input, &source_args, render_options.theme_id, sketch)?;
+    } = authored;
     let (target_root_label, include_config_in_hash) = target_metadata?;
     render_options.target_root_label = target_root_label;
     render_options.include_config_in_hash = include_config_in_hash;
-    let target_json = d2_rs_render::target_diagram_json(
+    let source_config = target_source_config(input, &source_args, include_config_in_hash)?;
+    let mut target_json = d2_rs_render::target_diagram_json_with_source_config(
         &graph,
         &result,
         &labels,
         &styles,
         &render_options,
         sketch,
+        source_config,
     )?;
+    if gif_assets {
+        raster_asset::load_into_options(
+            &source_args,
+            &graph,
+            &styles,
+            &mut render_options,
+            Some(raster_asset::GIF_MAX_DECODED_PIXELS),
+        )?;
+    }
+    if let Some((duration_ms, frames)) = tween {
+        let mut samples: Vec<serde_json::Value> = Vec::with_capacity(frames.len());
+        for (graph, result, labels, styles) in frames {
+            if gif_assets {
+                raster_asset::load_into_options(
+                    &source_args,
+                    &graph,
+                    &styles,
+                    &mut render_options,
+                    Some(raster_asset::GIF_MAX_DECODED_PIXELS),
+                )?;
+            }
+            let json = d2_rs_render::target_tween_sample_json(
+                &graph,
+                &result,
+                &labels,
+                &styles,
+                &render_options,
+                sketch,
+            )?;
+            samples.push(serde_json::from_slice(&json).map_err(|error| error.to_string())?);
+        }
+        let mut board: serde_json::Value =
+            serde_json::from_slice(&target_json).map_err(|error| error.to_string())?;
+        board["tweenFrames"] = samples.into();
+        board["tweenDurationMS"] = duration_ms.into();
+        target_json = serde_json::to_vec(&board).map_err(|error| error.to_string())?;
+    }
     Ok(AnimationTarget {
-        hash_input: d2_rs_render::target_hash_input(
+        hash_input: d2_rs_render::target_hash_input_with_source_config(
             &graph,
             &result,
             &labels,
             &styles,
             &render_options,
             sketch,
+            source_config,
         ),
         target_json,
         render_options,
@@ -3058,7 +3178,7 @@ fn d2svg_subtree_hash_input(
         // These are children of an unpruned target, not explicit single-board
         // CLI selections. Keep their descendants in the board-link map.
         board_args.insert(target_position, format!("--target={descendant}.*"));
-        let frame = render_source_target_animation(input, &board_args)?;
+        let frame = render_source_target_animation(input, &board_args, false, false)?;
         boards.push((descendant[prefix.len()..].to_owned(), frame.hash_input));
     }
     Ok(Some(d2_rs_render::recursive_target_hash_input(&boards)))
@@ -4595,9 +4715,17 @@ fn run_multiboard_document(
         log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
         return Ok(Vec::new());
     }
-    if output_format == ExportFormat::Svg && animate_interval.is_some() {
-        let mut d2svg_frames: Vec<(String, Vec<u8>, bool)> = Vec::new();
-        let mut d2svg_options: Option<(d2_rs_render::RenderOptions, bool)> = None;
+    let sampled_gif = output_format == ExportFormat::Gif
+        && reuse_compiled_source(input, input_path, false).is_some_and(|source| {
+            source.compiler.has_step_tweens()
+                && hash_targets.iter().any(|name| {
+                    compiler::resolve_board_target(&source.compiler, source.root, name)
+                        .is_ok_and(|board| source.compiler.step_tween(board).is_some())
+                })
+        });
+    if (output_format == ExportFormat::Svg && animate_interval.is_some()) || sampled_gif {
+        let mut frames: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        let mut animation_options: Option<(d2_rs_render::RenderOptions, bool)> = None;
         // HashID always includes the document root, even when it is a
         // folder-only board that does not produce an animation frame.
         let mut targets = Vec::with_capacity(hash_targets.len() + 1);
@@ -4640,33 +4768,61 @@ fn run_multiboard_document(
             }
             render_args.extend(source_adapter_args.iter().cloned());
             render_args.push(format!("--target={target}"));
-            let frame = render_source_target_animation(input, &render_args)?;
+            let frame = render_source_target_animation(input, &render_args, true, sampled_gif)
+                .map_err(|error| {
+                    if sampled_gif {
+                        format_scene_error(ExportFormat::Gif, frames.len(), error)
+                    } else {
+                        error
+                    }
+                })?;
             let renderable = !((target.is_empty() && !root_renderable)
                 || (!target.is_empty() && !renderable_targets.contains(&target)));
-            d2svg_frames.push((target, frame.target_json, renderable));
-            d2svg_options.get_or_insert((frame.render_options, frame.sketch));
+            frames.push((target, frame.target_json, renderable));
+            if sampled_gif && let Some((options, _)) = &mut animation_options {
+                options.asset_data.extend(frame.render_options.asset_data);
+                options
+                    .unavailable_images
+                    .extend(frame.render_options.unavailable_images);
+            } else {
+                animation_options.get_or_insert((frame.render_options, frame.sketch));
+            }
         }
         // The document root is always the first target, so every animation
         // has at least one frame.
         let (options, sketch) =
-            d2svg_options.ok_or_else(|| "animation has no boards".to_owned())?;
-        let packaged = d2_rs_render::render_d2svg_animated_with(
-            animation_root_target,
-            &d2svg_frames,
-            &options,
-            sketch,
-            animate_interval.unwrap_or(1000),
-            &mut |svg| bundle_animation_board(&source_path_args(input_path), bundle, svg),
-        )?;
-        // d2cli.renderToPaths bundles each rendered frame before
-        // d2animate.Wrap and propagates any resolver error. The native
-        // animation renderer retains image references through wrapping.
-        let (packaged, failures) =
-            imgbundler_cli::bundle(&source_path_args(input_path), bundle, &packaged);
-        if !failures.is_empty() {
-            return Err(report_asset_failures(&failures));
-        }
-        let packaged = finalize_animated_svg_output(packaged, no_xml_tag, omit_version);
+            animation_options.ok_or_else(|| "animation has no boards".to_owned())?;
+        let packaged = if sampled_gif {
+            let json = d2_rs_render::target_diagram_tree_json(animation_root_target, &frames)?;
+            let diagram = d2_rs_render::target::TargetDiagram::decode_json(&json)
+                .map_err(|error| error.to_string())?
+                .ok_or("null animation target")?;
+            d2_rs_export::render_target_gif(
+                &diagram,
+                &options,
+                sketch,
+                animate_interval.unwrap_or(1000),
+            )
+            .map_err(|error| error.to_string())?
+        } else {
+            let packaged = d2_rs_render::render_d2svg_animated_with(
+                animation_root_target,
+                &frames,
+                &options,
+                sketch,
+                animate_interval.unwrap_or(1000),
+                &mut |svg| bundle_animation_board(&source_path_args(input_path), bundle, svg),
+            )?;
+            // d2cli.renderToPaths bundles each rendered frame before
+            // d2animate.Wrap and propagates any resolver error. The native
+            // animation renderer retains image references through wrapping.
+            let (packaged, failures) =
+                imgbundler_cli::bundle(&source_path_args(input_path), bundle, &packaged);
+            if !failures.is_empty() {
+                return Err(report_asset_failures(&failures));
+            }
+            finalize_animated_svg_output(packaged, no_xml_tag, omit_version)
+        };
         if requested_output.as_os_str() == "-" {
             log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
             return Ok(packaged);
@@ -5568,7 +5724,7 @@ fn run_document_with_stdout(
         cli_export_extension(output_path.as_deref().unwrap_or(""))
     };
     // d2cli.Run validates the resolved output format before reading source.
-    const MAX_TWEEN_DURATION_MS: i64 = 600_000; // d2target.MaxTweenDurationMS
+    use compiler::MAX_TWEEN_DURATION_MS;
     if raw_duration.is_some_and(|duration| !(0..=MAX_TWEEN_DURATION_MS).contains(&duration)) {
         return Err(command_line::usage(format!(
             "--animate-duration must be between 0 and {MAX_TWEEN_DURATION_MS} milliseconds"
@@ -5677,13 +5833,39 @@ fn run_document_with_stdout(
         // d2lib.compileInput receives graph and config from the same
         // d2compiler.Compile call. Keep this IR for the board plan rather
         // than parsing/compiling it again after applying source options.
-        let (compiler, root) = compile_board_source(&input, &input_path)?;
+        let retain_children = target
+            .as_deref()
+            .is_none_or(|value| value == "*" || value.ends_with(".*"));
+        let animate_tweens = if !retain_children
+            || !matches!(output_format, ExportFormat::Svg | ExportFormat::Gif)
+        {
+            Some(false)
+        } else if output_format == ExportFormat::Gif {
+            Some(true)
+        } else {
+            raw_interval.map(|interval| interval > 0)
+        };
+        let (compiler, root) = compile_board_source_with_animation(
+            &input,
+            &input_path,
+            Some(compiler::SourceAnimation {
+                enabled: animate_tweens,
+                duration_ms: raw_duration,
+            }),
+        )?;
         let compiled = CompiledSource::new(&input, &input_path, compiler, root);
-        let config = source_config_from_compiled(&compiled.compiler, compiled.root);
+        let mut config = source_config_from_compiled(&compiled.compiler, compiled.root);
+        if let (Some(duration), Ok(config)) = (raw_duration, &mut config) {
+            config.get_or_insert_with(Default::default).animate_duration = Some(duration);
+        }
         remember_source_config(&input, &input_path, &config);
+        let config = config?;
+        // An explicit zero suppresses the source interval. GIF's default
+        // is applied afterwards, including when the chosen interval is zero.
+        let source_interval = config.as_ref().and_then(|config| config.animate_interval);
         let _compiled_source_scope = CompiledSourceScope::enter(compiled.clone());
         let mut compiled_source = Some(compiled);
-        if let Some(config) = config? {
+        if let Some(config) = config {
             if !layout_explicit && let Some(layout_engine) = config.layout_engine {
                 layout = layout_engine;
             }
@@ -5762,6 +5944,11 @@ fn run_document_with_stdout(
                     layout.to_lowercase()
                 ));
             }
+        };
+        let animate_interval = if raw_interval.is_some() {
+            animate_interval
+        } else {
+            validate_animate_interval(source_interval, output_format)?
         };
         if scale == Some(f64::INFINITY) {
             let error = if output_format == ExportFormat::Svg {
@@ -6013,7 +6200,12 @@ fn run_document_with_stdout(
         }
         let animation_context = if output_format == ExportFormat::Svg && animate_interval.is_some()
         {
-            Some(render_source_target_animation(&input, &render_args)?)
+            Some(render_source_target_animation(
+                &input,
+                &render_args,
+                false,
+                false,
+            )?)
         } else {
             None
         };

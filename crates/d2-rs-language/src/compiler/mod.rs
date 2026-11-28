@@ -43,11 +43,12 @@ mod substitutions;
 mod summary;
 #[cfg(feature = "compiler-trace")]
 mod trace;
+mod tween;
 pub use boards::{BoardTargetError, board_targets, board_targets_postorder, resolve_board_target};
 pub use compile::{
     CompileContext, CompileError, CompileLimits, CompileOptions, UntranslatedFeature, compile_ir,
     compile_ir_with_context, compile_ir_with_import_resolver, compile_ir_with_imports,
-    compile_ir_with_limits, compile_ir_with_options,
+    compile_ir_with_limits, compile_ir_with_options, compile_ir_with_source_animation,
 };
 pub use config::{DiagramConfig, extract_config, extract_config_checked};
 use d2_rs_core::{ast::Shared, ir::*};
@@ -65,10 +66,40 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use summary::summarize_ir;
 #[cfg(feature = "compiler-trace")]
 pub use trace::KeyTrace;
+pub use tween::{MAX_TWEEN_DURATION_MS, SourceAnimation, StepTween};
+
+// d2ast.Keyword canonicalizes only unquoted reserved names. Keep the original
+// AST spelling for identifiers and diagnostics.
+fn keyword(name: &d2_rs_core::ast::StringBox) -> Option<&'static str> {
+    use d2_rs_core::ast::keywords::{
+        COMPOSITE_RESERVED_KEYWORDS, SIMPLE_RESERVED_KEYWORDS, STYLE_KEYWORDS,
+    };
+    name.unquoted_string.as_ref()?;
+    name.with_scalar_bytes(|bytes| {
+        let lower;
+        let canonical = if bytes
+            .iter()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+        {
+            bytes
+        } else {
+            lower = go_lowercase(bytes);
+            &lower
+        };
+        SIMPLE_RESERVED_KEYWORDS
+            .iter()
+            .chain(COMPOSITE_RESERVED_KEYWORDS)
+            .chain(STYLE_KEYWORDS)
+            .copied()
+            .find(|key| key.as_bytes() == canonical)
+    })
+}
 
 #[derive(Default)]
 pub struct Compiler {
     context: Option<CompileContext>,
+    tweens: tween::Tweens,
+    tween_offsets: Option<std::rc::Rc<HashMap<usize, f64>>>,
     /// Original cooperative cancellation/deadline cause, ahead of source errors.
     pub context_error: Option<d2_rs_core::LayoutError>,
     glob_expansion: glob_expansion::GlobExpansionBudget,

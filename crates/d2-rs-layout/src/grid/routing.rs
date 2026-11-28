@@ -296,11 +296,17 @@ fn fan_out_caption(
     } else {
         mid.x = go_fmadd(lane, step, (a.x + b.x) / 2.0);
     }
+    // Go inlines Interpolate at the two 15% call sites and fuses the
+    // neighbor product on arm64. The other product rounds first.
+    let terminal = |end: Point, neighbor: Point| Point {
+        x: go_fmadd(neighbor.x, 0.15, end.x * 0.85),
+        y: go_fmadd(neighbor.y, 0.15, end.y * 0.85),
+    };
     *route = vec![
         p,
-        route_label::interpolate(p, route[1], 0.15),
+        terminal(p, route[1]),
         mid,
-        route_label::interpolate(q, route[route.len() - 2], 0.15),
+        terminal(q, route[route.len() - 2]),
         q,
     ];
     let length = route_label::length(route);

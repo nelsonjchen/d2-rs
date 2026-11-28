@@ -951,6 +951,10 @@ impl HierarchyPlacement {
     }
 
     fn crossings_for_level(&self, level: usize) -> usize {
+        self.crossing_segments_for_level(level).0
+    }
+
+    fn crossing_segments_for_level(&self, level: usize) -> (usize, usize) {
         let mut segments = Vec::new();
         let mut descendants = Vec::new();
         for &node in self.by_level.get(&level).into_iter().flatten() {
@@ -969,7 +973,7 @@ impl HierarchyPlacement {
                 }
             }
         }
-        crossings
+        (crossings, segments.len())
     }
 
     fn collect_placement_descendants(&self, node: usize, result: &mut Vec<usize>) {
@@ -1037,10 +1041,14 @@ impl HierarchyPlacement {
     /// returned indices are ordered by the caller's requested level traversal;
     /// directional sort and median neighbor selection follow in the dedicated
     /// vertical-alignment pass.
-    pub(super) fn alignment_leaves(&mut self, graph: &ArenaGraph) -> Vec<HierarchyAlignmentNode> {
+    fn alignment_leaves(
+        &mut self,
+        graph: &ArenaGraph,
+        pad_outside: bool,
+    ) -> Vec<HierarchyAlignmentNode> {
         let mut leaves = Vec::new();
         for nodes in self.by_level.values().cloned().collect::<Vec<_>>() {
-            leaves.extend(self.collect_alignment_leaves(graph, &nodes));
+            leaves.extend(self.collect_alignment_leaves(graph, &nodes, pad_outside));
         }
         for (index, node) in leaves.iter_mut().enumerate() {
             node.root = index;
@@ -1054,6 +1062,7 @@ impl HierarchyPlacement {
         &mut self,
         graph: &ArenaGraph,
         nodes: &[usize],
+        pad_outside: bool,
     ) -> Vec<HierarchyAlignmentNode> {
         let mut leaves = Vec::new();
         for &node in nodes {
@@ -1078,7 +1087,7 @@ impl HierarchyPlacement {
                 continue;
             }
             let descendants =
-                self.collect_alignment_leaves(graph, &self.nodes[node].children.clone());
+                self.collect_alignment_leaves(graph, &self.nodes[node].children.clone(), true);
             if descendants.is_empty() {
                 continue;
             }
@@ -1098,6 +1107,9 @@ impl HierarchyPlacement {
                 self.nodes[child].belows.insert(below);
             }
             leaves.extend(descendants);
+        }
+        if !pad_outside {
+            return leaves;
         }
         if let Some(left) = leaves.first().map(|node| node.placement) {
             let padding = self.placement_container_padding(graph, left);
@@ -1283,12 +1295,13 @@ impl HierarchyPlacement {
     /// alignments, normalizes each to the narrowest one, and takes the median
     /// X coordinate per concrete placement node.
     pub(super) fn aligned_x_coordinates(&mut self, graph: &ArenaGraph) -> BTreeMap<NodeId, f64> {
-        self.aligned_x_coordinates_internal(graph, None)
+        self.aligned_x_coordinates_internal(graph, false, None)
     }
 
     fn aligned_x_coordinates_internal(
         &mut self,
         graph: &ArenaGraph,
+        compact_spacing: bool,
         mut trace: Option<&mut Vec<HierarchyAlignmentState>>,
     ) -> BTreeMap<NodeId, f64> {
         let conflicts = self.mark_alignment_conflicts();
@@ -1301,9 +1314,9 @@ impl HierarchyPlacement {
         let mut runs = Vec::new();
         let mut narrowest = (f64::INFINITY, 0usize, 0.0, 0.0);
         for (run, (vertical, horizontal)) in directions.into_iter().enumerate() {
-            let mut nodes = self.alignment_leaves(graph);
+            let mut nodes = self.alignment_leaves(graph, !compact_spacing);
             self.vertical_align(&mut nodes, vertical, horizontal, &conflicts, Some(graph));
-            self.horizontal_compact(&mut nodes, horizontal);
+            self.horizontal_compact(&mut nodes, horizontal, compact_spacing);
             let min = nodes
                 .iter()
                 .map(|node| node.x)
@@ -1517,7 +1530,12 @@ impl HierarchyPlacement {
 
     /// Recovered `placeNodesByLevel` mutation order. Containers must be fitted
     /// by `placeDescendants` before level height and center are measured.
-    fn place_nodes_by_level(&mut self, graph: &mut ArenaGraph, is_horizontal: bool) {
+    fn place_nodes_by_level(
+        &mut self,
+        graph: &mut ArenaGraph,
+        is_horizontal: bool,
+        compact_spacing: bool,
+    ) {
         let mut y_offset = 0.0;
         for (&level, nodes) in &self.by_level {
             let mut level_height: f64 = 0.0;
@@ -1567,14 +1585,25 @@ impl HierarchyPlacement {
                 level_height = level_height.max(size.height);
                 x_offset += size.width.ceil() + 60.0;
             }
-            let crossings_distance = self.crossings_for_level(level) as f64 * 50.0;
+            let (crossings, segments) = self.crossing_segments_for_level(level);
+            let crossings_distance = crossings as f64 * 50.0;
             let mut max_label_height: f64 = 0.0;
+            let mut next_level_edges = 0;
             // Go's `minimumDistanceToNextLevel` visits every edge on every
             // concrete node in the current level. It therefore includes an
             // adjacent edge's label when the edge enters *or leaves* this
             // level; filtering by the lower endpoint alone drops labels on
             // incoming edges and changes the subsequent level offset.
-            for placement in nodes {
+            let mut descendants = Vec::new();
+            let placements = if compact_spacing {
+                for &node in nodes {
+                    self.collect_placement_descendants(node, &mut descendants);
+                }
+                descendants.as_slice()
+            } else {
+                nodes.as_slice()
+            };
+            for placement in placements {
                 let Some(node) = self.nodes[*placement].graph_node else {
                     continue;
                 };
@@ -1591,11 +1620,14 @@ impl HierarchyPlacement {
                     let Some(&other_placement) = self.node_to_placement.get(&other) else {
                         continue;
                     };
-                    if self.nodes[other_placement]
-                        .level
-                        .abs_diff(self.nodes[*placement].level)
-                        != 1
-                    {
+                    let other_level = self.nodes[other_placement].level;
+                    let current_level = self.nodes[*placement].level;
+                    if compact_spacing {
+                        if other_level != current_level + 1 {
+                            continue;
+                        }
+                        next_level_edges += 1;
+                    } else if other_level.abs_diff(current_level) != 1 {
                         continue;
                     }
                     if let Some(label) = &edge.label {
@@ -1612,17 +1644,29 @@ impl HierarchyPlacement {
                     }
                 }
             }
-            let distance = crossings_distance
-                .max(max_label_height + 50.0)
-                .clamp(50.0, 300.0)
-                .round();
+            let distance = if compact_spacing {
+                if segments == 1 && next_level_edges == 1 && max_label_height == 0.0 {
+                    // ConnectedNodeGap with the port clearances added below.
+                    20.0
+                } else {
+                    crossings_distance
+                        .min(300.0)
+                        .max(max_label_height + 50.0)
+                        .round()
+                }
+            } else {
+                crossings_distance
+                    .max(max_label_height + 50.0)
+                    .clamp(50.0, 300.0)
+                    .round()
+            };
             if crate::internal::trace_env_enabled("TALA_TRACE_HIER_LEVELS") {
                 eprintln!(
                     "HIER_LEVEL_RUST level={} nodes={} level_height={:.1} crossings={} max_label_height={:.1} distance={:.1} y_offset_before={:.1}",
                     level,
                     nodes.len(),
                     level_height,
-                    self.crossings_for_level(level),
+                    crossings,
                     max_label_height,
                     distance,
                     y_offset
@@ -1649,20 +1693,21 @@ impl HierarchyPlacement {
     /// outer `PlaceHierarchies` transaction; this method intentionally owns
     /// only the ranked placement-node stages in their source order.
     pub(super) fn place_ranked_nodes(&mut self, graph: &mut ArenaGraph) -> BTreeMap<NodeId, Point> {
-        self.place_ranked_nodes_internal(graph, false, None, None)
+        self.place_ranked_nodes_internal(graph, false, false, None, None)
     }
 
     pub(super) fn place_ranked_nodes_horizontal(
         &mut self,
         graph: &mut ArenaGraph,
     ) -> BTreeMap<NodeId, Point> {
-        self.place_ranked_nodes_internal(graph, true, None, None)
+        self.place_ranked_nodes_internal(graph, true, false, None, None)
     }
 
     pub(super) fn place_ranked_nodes_traced(
         &mut self,
         graph: &mut ArenaGraph,
         is_horizontal: bool,
+        compact_spacing: bool,
     ) -> (
         BTreeMap<NodeId, Point>,
         Vec<HierarchyOrderState>,
@@ -1673,6 +1718,7 @@ impl HierarchyPlacement {
         let points = self.place_ranked_nodes_internal(
             graph,
             is_horizontal,
+            compact_spacing,
             Some(&mut orders),
             Some(&mut alignments),
         );
@@ -1683,6 +1729,7 @@ impl HierarchyPlacement {
         &mut self,
         graph: &mut ArenaGraph,
         is_horizontal: bool,
+        compact_spacing: bool,
         mut orders: Option<&mut Vec<HierarchyOrderState>>,
         alignments: Option<&mut Vec<HierarchyAlignmentState>>,
     ) -> BTreeMap<NodeId, Point> {
@@ -1709,7 +1756,7 @@ impl HierarchyPlacement {
         if let Some(orders) = orders {
             orders.push(self.order_state(HierarchyOrderStage::AfterGlobalSifting));
         }
-        self.place_nodes_by_level(graph, is_horizontal);
+        self.place_nodes_by_level(graph, is_horizontal, compact_spacing);
         if crate::internal::trace_env_enabled("TALA_TRACE_HIER_DETAIL") {
             eprint!("HIER_DETAIL_RUST after-level");
             for node in &self.nodes {
@@ -1738,7 +1785,7 @@ impl HierarchyPlacement {
             }
             eprintln!();
         }
-        let x = self.aligned_x_coordinates_internal(graph, alignments);
+        let x = self.aligned_x_coordinates_internal(graph, compact_spacing, alignments);
         let mut points = self
             .nodes
             .iter()
@@ -1892,10 +1939,11 @@ impl HierarchyPlacement {
     /// Recovered `horizontalCompaction` / `placeBlock` after vertical
     /// alignment. The four directional alignment runs choose among these
     /// coordinates later; this method preserves one run's block constraints.
-    pub(super) fn horizontal_compact(
+    fn horizontal_compact(
         &self,
         nodes: &mut [HierarchyAlignmentNode],
         horizontal: AlignmentHorizontal,
+        compact_spacing: bool,
     ) {
         let infinity = match horizontal {
             AlignmentHorizontal::Left => f64::INFINITY,
@@ -1917,8 +1965,12 @@ impl HierarchyPlacement {
         }
         for root in 0..nodes.len() {
             if nodes[root].root == root {
-                Self::place_alignment_block(nodes, root, horizontal);
+                Self::place_alignment_block(nodes, root, horizontal, compact_spacing);
             }
+        }
+        if compact_spacing {
+            Self::shift_alignment_blocks(nodes, horizontal);
+            return;
         }
         for index in 0..nodes.len() {
             let root = nodes[index].root;
@@ -1929,10 +1981,83 @@ impl HierarchyPlacement {
         }
     }
 
+    fn shift_alignment_blocks(
+        nodes: &mut [HierarchyAlignmentNode],
+        horizontal: AlignmentHorizontal,
+    ) {
+        // Apply inter-block constraints in sink traversal order, after the
+        // relative positions inside each block class have been finalized.
+        let mut boundaries = vec![Vec::new(); nodes.len()];
+        for (index, node) in nodes.iter().enumerate() {
+            let sink = nodes[node.root].sink;
+            if let Some(previous) = node.previous_sibling
+                && sink != nodes[nodes[previous].root].sink
+            {
+                boundaries[sink].push(index);
+            }
+        }
+        for (sink, boundaries) in boundaries.into_iter().enumerate() {
+            if nodes[nodes[sink].root].sink != sink {
+                continue;
+            }
+            if nodes[sink].shift.is_infinite() {
+                nodes[sink].shift = 0.0;
+            }
+            for index in boundaries {
+                let previous = nodes[index].previous_sibling.unwrap();
+                let previous_root = nodes[previous].root;
+                let current_root = nodes[index].root;
+                let previous_sink = nodes[previous_root].sink;
+                let offset = nodes[sink].shift + nodes[current_root].x - nodes[previous_root].x;
+                let gap = Self::alignment_gap(nodes, previous, index, horizontal);
+                nodes[previous_sink].shift = match horizontal {
+                    AlignmentHorizontal::Left => nodes[previous_sink]
+                        .shift
+                        .min(offset - nodes[previous_root].block_size - gap),
+                    AlignmentHorizontal::Right => nodes[previous_sink]
+                        .shift
+                        .max(offset + nodes[current_root].block_size + gap),
+                };
+            }
+        }
+        for index in 0..nodes.len() {
+            if nodes[index].root == index {
+                nodes[index].x += nodes[nodes[index].sink].shift;
+            }
+        }
+        for index in 0..nodes.len() {
+            nodes[index].x = nodes[nodes[index].root].x;
+        }
+    }
+
+    fn alignment_gap(
+        nodes: &[HierarchyAlignmentNode],
+        previous: usize,
+        current: usize,
+        horizontal: AlignmentHorizontal,
+    ) -> f64 {
+        let spacing = if nodes[previous].is_dummy || nodes[current].is_dummy {
+            50.0
+        } else {
+            60.0
+        };
+        let previous_root = &nodes[nodes[previous].root];
+        let current_root = &nodes[nodes[current].root];
+        match horizontal {
+            AlignmentHorizontal::Left => {
+                spacing + (previous_root.right_pad + current_root.left_pad)
+            }
+            AlignmentHorizontal::Right => {
+                spacing + (previous_root.left_pad + current_root.right_pad)
+            }
+        }
+    }
+
     fn place_alignment_block(
         nodes: &mut [HierarchyAlignmentNode],
         root: usize,
         horizontal: AlignmentHorizontal,
+        compact_spacing: bool,
     ) {
         if nodes[root].x.is_finite() {
             return;
@@ -1942,66 +2067,71 @@ impl HierarchyPlacement {
         loop {
             if let Some(previous) = nodes[current].previous_sibling {
                 let previous_root = nodes[previous].root;
-                Self::place_alignment_block(nodes, previous_root, horizontal);
+                Self::place_alignment_block(nodes, previous_root, horizontal, compact_spacing);
                 if nodes[root].sink == root {
                     nodes[root].sink = nodes[previous_root].sink;
                 }
-                // Go's distanceFromPreviousRoot receives `root` (the block
-                // root), so its dummy-spacing check examines root's own
-                // previous sibling. It does not inspect the currently
-                // traversed aligned member.
-                let padding = if nodes[root].is_dummy
-                    || nodes[root]
-                        .previous_sibling
-                        .is_some_and(|sibling| nodes[sibling].is_dummy)
-                {
-                    50.0
-                } else {
-                    60.0
-                };
-                let delta = match horizontal {
-                    AlignmentHorizontal::Left => {
-                        nodes[previous_root].right_pad + nodes[root].left_pad + padding
-                    }
-                    AlignmentHorizontal::Right => {
-                        nodes[previous_root].left_pad + nodes[root].right_pad + padding
-                    }
-                };
-                if crate::internal::trace_env_enabled("TALA_TRACE_HIER_DETAIL") {
-                    eprintln!(
-                        "HIER_BLOCK_RUST root={root} current={current} prev={previous} prevroot={previous_root} delta={delta:.1} rootx={:.1} prevx={:.1} rootw={:.1} prevw={:.1}",
-                        nodes[root].x,
-                        nodes[previous_root].x,
-                        nodes[root].block_size,
-                        nodes[previous_root].block_size
-                    );
-                }
-                if nodes[root].sink != nodes[previous_root].sink {
-                    let sink = nodes[previous_root].sink;
-                    let candidate = match horizontal {
-                        AlignmentHorizontal::Left => {
-                            nodes[root].x
-                                - nodes[previous_root].x
-                                - nodes[previous_root].block_size
-                                - delta
-                        }
-                        AlignmentHorizontal::Right => {
-                            nodes[root].x - nodes[previous_root].x + nodes[root].block_size + delta
+                let same_sink = nodes[root].sink == nodes[previous_root].sink;
+                if same_sink || !compact_spacing {
+                    let delta = if compact_spacing {
+                        Self::alignment_gap(nodes, previous, current, horizontal)
+                    } else {
+                        let padding = if nodes[root].is_dummy
+                            || nodes[root]
+                                .previous_sibling
+                                .is_some_and(|sibling| nodes[sibling].is_dummy)
+                        {
+                            50.0
+                        } else {
+                            60.0
+                        };
+                        match horizontal {
+                            AlignmentHorizontal::Left => {
+                                nodes[previous_root].right_pad + nodes[root].left_pad + padding
+                            }
+                            AlignmentHorizontal::Right => {
+                                nodes[previous_root].left_pad + nodes[root].right_pad + padding
+                            }
                         }
                     };
-                    nodes[sink].shift = match horizontal {
-                        AlignmentHorizontal::Left => nodes[sink].shift.min(candidate),
-                        AlignmentHorizontal::Right => nodes[sink].shift.max(candidate),
-                    };
-                } else {
-                    nodes[root].x = match horizontal {
-                        AlignmentHorizontal::Left => nodes[root]
-                            .x
-                            .max(nodes[previous_root].x + nodes[previous_root].block_size + delta),
-                        AlignmentHorizontal::Right => nodes[root]
-                            .x
-                            .min(nodes[previous_root].x - nodes[root].block_size - delta),
-                    };
+                    if crate::internal::trace_env_enabled("TALA_TRACE_HIER_DETAIL") {
+                        eprintln!(
+                            "HIER_BLOCK_RUST root={root} current={current} prev={previous} prevroot={previous_root} delta={delta:.1} rootx={:.1} prevx={:.1} rootw={:.1} prevw={:.1}",
+                            nodes[root].x,
+                            nodes[previous_root].x,
+                            nodes[root].block_size,
+                            nodes[previous_root].block_size
+                        );
+                    }
+                    if !same_sink {
+                        let sink = nodes[previous_root].sink;
+                        let candidate = match horizontal {
+                            AlignmentHorizontal::Left => {
+                                nodes[root].x
+                                    - nodes[previous_root].x
+                                    - nodes[previous_root].block_size
+                                    - delta
+                            }
+                            AlignmentHorizontal::Right => {
+                                nodes[root].x - nodes[previous_root].x
+                                    + nodes[root].block_size
+                                    + delta
+                            }
+                        };
+                        nodes[sink].shift = match horizontal {
+                            AlignmentHorizontal::Left => nodes[sink].shift.min(candidate),
+                            AlignmentHorizontal::Right => nodes[sink].shift.max(candidate),
+                        };
+                    } else {
+                        nodes[root].x = match horizontal {
+                            AlignmentHorizontal::Left => nodes[root].x.max(
+                                nodes[previous_root].x + nodes[previous_root].block_size + delta,
+                            ),
+                            AlignmentHorizontal::Right => nodes[root]
+                                .x
+                                .min(nodes[previous_root].x - nodes[root].block_size - delta),
+                        };
+                    }
                 }
             }
             current = nodes[current].aligned_with;

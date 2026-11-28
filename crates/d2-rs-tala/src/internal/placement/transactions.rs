@@ -7875,7 +7875,7 @@ impl ArenaGraph {
                 + 1
         };
         type Endpoint = (NodeId, bool);
-        let mut edges_by_level = BTreeMap::<usize, Vec<(&ArenaEdge, Endpoint, Endpoint)>>::new();
+        let mut edges_by_level = BTreeMap::<usize, Vec<(Endpoint, Endpoint)>>::new();
         for (edge_index, edge) in self.member_edge_entries() {
             score_interval!(context, self, "graph-crossings.edges", None, edge_index)?;
             let sequence_internal = self.sequences.iter().any(|sequence| {
@@ -7905,42 +7905,53 @@ impl ArenaGraph {
                 edges_by_level
                     .entry(from_level)
                     .or_default()
-                    .push((edge, from, to));
+                    .push((from, to));
             }
         }
 
         let mut crossings = 0;
-        for edges in edges_by_level.values() {
+        let mut centers = Vec::new();
+        let stable_geometry = context.stable_owner();
+        for (_level, edges) in &edges_by_level {
+            // Go's GraphEdgeCrossings computes each segment once for the pair
+            // scan. Contexts that can edit live geometry at a poll still need
+            // to read both segments after the pair's poll.
+            centers.clear();
+            if stable_geometry && edges.len() > 1 {
+                centers.extend(edges.iter().map(|&(from, to)| (center(from), center(to))));
+            }
             for index in 0..edges.len().saturating_sub(1) {
                 score_interval!(context, self, "edge-crossings.outer", None, index)?;
-                let left = &edges[index];
-                for (inner_index, right) in edges.iter().skip(index + 1).enumerate() {
+                let (left_from, left_to) = edges[index];
+                let left_centers = centers.get(index).copied();
+                for (inner_index, &(right_from, right_to)) in edges[index + 1..].iter().enumerate()
+                {
                     score_interval!(context, self, "edge-crossings.inner", None, inner_index)?;
-                    if left.1 == right.1
-                        || left.1 == right.2
-                        || left.2 == right.1
-                        || left.2 == right.2
+                    if left_from == right_from
+                        || left_from == right_to
+                        || left_to == right_from
+                        || left_to == right_to
                     {
                         continue;
                     }
-                    let (a, b) = (center(left.1), center(left.2));
-                    let (c, d) = (center(right.1), center(right.2));
+                    let ((a, b), (c, d)) = if let Some(left_centers) = left_centers {
+                        (left_centers, centers[index + 1 + inner_index])
+                    } else {
+                        (
+                            (center(left_from), center(left_to)),
+                            (center(right_from), center(right_to)),
+                        )
+                    };
                     if does_cross(a, b, c, d) {
-                        #[cfg(feature = "diagnostic-traces")]
                         #[cfg(feature = "diagnostic-traces")]
                         if crate::internal::trace_env_enabled("TALA_TRACE_EDGE_CROSSINGS") {
                             eprintln!(
                                 "EDGE_CROSSING_RUST edge={}>{} edge2={}>{} level={}",
-                                self.nodes[left.1.0.0 as usize].tala_id,
-                                self.nodes[left.2.0.0 as usize].tala_id,
-                                self.nodes[right.1.0.0 as usize].tala_id,
-                                self.nodes[right.2.0.0 as usize].tala_id,
-                                edges_by_level
-                                    .iter()
-                                    .find_map(|(level, candidate)| (std::ptr::eq(candidate, edges))
-                                        .then_some(level))
-                                    .copied()
-                                    .unwrap_or_default(),
+                                self.nodes[left_from.0.0 as usize].tala_id,
+                                self.nodes[left_to.0.0 as usize].tala_id,
+                                self.nodes[right_from.0.0 as usize].tala_id,
+                                self.nodes[right_to.0.0 as usize].tala_id,
+                                _level,
                             );
                         }
                         crossings += 1;
@@ -9299,6 +9310,65 @@ mod go_crossing_rounding_tests {
         assert_eq!(total.to_bits(), 0x40e7_8ddf_ac0c_1b16);
     }
 }
+
+#[cfg(test)]
+mod crossing_poll_tests {
+    use super::*;
+
+    #[test]
+    fn crossing_scan_reads_endpoint_moved_at_pair_poll() {
+        struct MoveAtPairPoll {
+            point: super::super::owner_points::SharedOwnerPoint,
+            polls: std::cell::Cell<usize>,
+        }
+        impl limits::Context for MoveAtPairPoll {
+            fn done(&self) -> Option<bool> {
+                None
+            }
+
+            fn error(&self) -> Option<limits::ContextError> {
+                let count = self.polls.get() + 1;
+                self.polls.set(count);
+                if count == 4 {
+                    self.point.set(Point { x: 5.0, y: -5.0 });
+                }
+                None
+            }
+        }
+
+        let mut input = Graph::default();
+        let [a, b, c, d] = [(0.0, 0.0), (10.0, 0.0), (5.0, 5.0), (5.0, 10.0)].map(|(x, y)| {
+            let mut node = crate::Node::new(format!("{x},{y}"), Size::default());
+            node.locked_position = Some(Point { x, y });
+            input.add_node(node)
+        });
+        input.add_edge(crate::Edge {
+            source: a,
+            target: b,
+        });
+        input.add_edge(crate::Edge {
+            source: c,
+            target: d,
+        });
+        let mut arena = ArenaGraph::from_input(&input);
+        assert_eq!(arena.global_edge_crossings(), 0);
+
+        let point = arena.allocate_owner_node_point(arena.position(d));
+        let context = MoveAtPairPoll {
+            point: point.shared_point().unwrap(),
+            polls: std::cell::Cell::new(0),
+        };
+        arena.bind_owner_node_point(d, point).unwrap();
+
+        assert_eq!(
+            arena.global_edge_crossings_checked(ScoreContext::new(&context)),
+            Ok(1)
+        );
+        assert_eq!(context.polls.get(), 6);
+        assert_eq!(arena.global_edge_crossings(), 1);
+    }
+}
+
 #[cfg(test)]
 mod turn_cache_state_key_tests {
     use super::*;

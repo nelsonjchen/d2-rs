@@ -45,16 +45,16 @@ fn pixel(pixels: &[u8], width: u32, x: usize, y: usize) -> &[u8] {
 }
 
 #[test]
-fn sketch_gradient_connection_retains_route_and_local_arrow_paint() {
-    // Pinned d2scenebuild/sketch_connection.go retains the typed paint on
-    // the route and each arrow path, in the arrow's local coordinate frame.
+fn sketch_gradient_connection_uses_route_paint_for_the_arrowhead() {
+    // Released v0.10.0 PNG, d2renderers/d2scenebuild/connection.go:128–194.
+    // The sketch shaft and arrowhead both sample in route coordinates.
     let (width, height, pixels) =
         png("a -> b: edge {style.stroke: \"linear-gradient(red, blue)\"}\n");
     assert_eq!((width, height), (514, 910));
     for (x, y, expected) in [
-        (256, 360, [229, 0, 26]),
-        (255, 540, [31, 0, 224]),
-        (253, 563, [82, 0, 173]),
+        (256, 360, [226, 0, 29]),
+        (255, 540, [38, 0, 217]),
+        (253, 563, [14, 0, 241]),
     ] {
         assert_eq!(pixel(&pixels, width, x, y), expected, "at {x},{y}");
     }

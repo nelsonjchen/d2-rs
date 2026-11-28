@@ -67,14 +67,14 @@ fn append_node(context: &Context, node: NodeId, source: &[u8], output: &mut Stri
     let value = &context.arena.node(node).data;
     match value {
         NodeKind::Text(text) => {
-            append_segment(output, text.segment, source);
+            output.push_str(&String::from_utf8_lossy(text.bytes(source)));
             if text.hard_line_break || text.soft_line_break {
                 output.push('\n');
             }
         }
         NodeKind::AutoLink(link) => {
             if let NodeKind::Text(text) = &context.arena.node(link.value).data {
-                append_segment(output, text.segment, source);
+                output.push_str(&String::from_utf8_lossy(text.bytes(source)));
             }
         }
         // D2's native Markdown ruler does not fetch or reserve space for an

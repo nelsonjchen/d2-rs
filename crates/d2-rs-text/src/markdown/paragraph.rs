@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0 AND MIT
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
-// Goldmark v1.8.5 parser/paragraph.go and ast/block.go.
+// Goldmark v2.1.16 parser/paragraph.go, parser/link_ref.go and ast/block.go.
 use super::{
     arena::NodeId,
+    block_reader::BlockReader,
+    bytes::Bytes,
     context::{Context, NodeKind},
+    link::{LinkValue, parse_link_reference_ranges},
     reader_api::ReaderCursor,
-    text::{Segment, is_space},
+    reference::Reference,
+    text::{Segment, SourceRanges, is_space},
 };
 use serde::{Deserialize, Serialize};
+use std::{cell::RefCell, rc::Rc};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Paragraph {
     pub lines: Vec<Segment>,
@@ -78,78 +83,71 @@ impl Context {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReferenceDefinition {
-    pub reference: super::reference::ReferenceHandle,
-    pub lines: Vec<Segment>,
+    pub label: LinkValue,
+    pub destination: LinkValue,
+    pub title: Option<LinkValue>,
     pub blank_previous_lines: bool,
 }
 
 impl Context {
-    /// Goldmark's reference paragraph transformer, including registration of
-    /// shared AST fields before processing the next definition.
-    pub fn transform_paragraph_references(&mut self, node: NodeId, source: &super::bytes::Bytes) {
-        use super::{
-            block_reader::BlockReader, bytes::Bytes, link::parse_link_reference_definition,
-            reference::Reference,
+    /// Extract leading definitions and register their original lookup values.
+    pub fn transform_paragraph_references(&mut self, node: NodeId, source: &Bytes) {
+        let NodeKind::Paragraph(paragraph) = &mut self.arena.node_mut(node).data else {
+            panic!("not a paragraph");
         };
-        use std::{cell::RefCell, rc::Rc};
-        let NodeKind::Paragraph(paragraph) = &self.arena.node(node).data else {
-            panic!("not a paragraph")
-        };
-        let original_lines = paragraph.lines.clone();
+        let mut lines = std::mem::take(&mut paragraph.lines);
         let blank = paragraph.blank_previous_lines;
-        let mut block = BlockReader::with_source(source.clone(), Some(&original_lines));
+        let mut block = BlockReader::with_source(source.clone(), Some(&lines));
         let mut removes = Vec::new();
         loop {
-            let (definition, start, mut end) = parse_link_reference_definition(&mut block);
-            if start < 0 {
+            let (definition, start, end) = parse_link_reference_ranges(&mut block);
+            let Some(definition) = definition else {
                 break;
-            }
-            let definition = definition.expect("successful definition");
+            };
+            let start = start as usize;
+            let label = LinkValue::Source(definition.label);
+            let destination = LinkValue::Source(SourceRanges::from_index(definition.destination));
+            let title = definition.title.map(LinkValue::Source);
             let reference = Rc::new(RefCell::new(Reference {
-                label: Some(Bytes::new(&definition.label)),
-                destination: Some(definition.destination),
-                title: definition.title.map(|v| Bytes::new(&v)),
+                label: Some(label.byte_slice(source)),
+                destination: Some(destination.byte_slice(source)),
+                title: title.as_ref().map(|value| value.byte_slice(source)),
             }));
-            let ref_node = self
-                .arena
-                .insert(NodeKind::ReferenceDefinition(ReferenceDefinition {
-                    reference: reference.clone(),
-                    lines: vec![definition.first_segment],
+            let ref_node = self.arena.insert(NodeKind::ReferenceDefinition(Box::new(
+                ReferenceDefinition {
+                    label,
+                    destination,
+                    title,
                     blank_previous_lines: start == 0 && blank,
-                }));
+                },
+            )));
             self.references.add(reference);
+            self.set_node_position(ref_node, lines[start].start);
             let parent = self.arena.node(node).parent.expect("unattached paragraph");
             self.arena.insert_before(parent, Some(node), ref_node);
-            let NodeKind::ReferenceDefinition(record) = &mut self.arena.node_mut(ref_node).data
-            else {
-                unreachable!()
-            };
-            for i in start + 1..end {
-                record.lines.push(original_lines[i as usize]);
+            removes.push((start, (end as usize).max(start + 1)));
+        }
+        // Goldmark compacts the backing slice in place. When the paragraph is
+        // removed, its source still has its original length.
+        let mut remaining = lines.len();
+        let mut offset = 0;
+        for (start, end) in removes {
+            if remaining == 0 {
+                break;
             }
-            let last = record.lines.last_mut().unwrap();
-            *last = last.trim_right_space(&source.bytes());
-            if start == end {
-                end += 1;
-            }
-            removes.push((start, end));
+            lines.copy_within(end - offset..remaining, start - offset);
+            remaining -= end - start;
+            offset = end;
+        }
+        if remaining == 0 {
+            let parent = self.arena.node(node).parent.expect("unattached paragraph");
+            self.arena.remove_child(parent, node);
+        } else {
+            lines.truncate(remaining);
         }
         let NodeKind::Paragraph(paragraph) = &mut self.arena.node_mut(node).data else {
             unreachable!()
         };
-        let mut offset = 0;
-        for (start, end) in removes {
-            if paragraph.lines.is_empty() {
-                break;
-            }
-            let suffix = paragraph.lines[(end - offset) as usize..].to_vec();
-            paragraph.lines.truncate((start - offset) as usize);
-            paragraph.lines.extend(suffix);
-            offset = end;
-        }
-        if paragraph.lines.is_empty() {
-            let parent = self.arena.node(node).parent.expect("unattached paragraph");
-            self.arena.remove_child(parent, node);
-        }
+        paragraph.lines = lines;
     }
 }

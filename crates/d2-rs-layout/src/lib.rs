@@ -624,8 +624,9 @@ impl LayoutDispatcher {
                         .nodes()
                         .any(|(_, node)| node.grid_rows.is_some() || node.grid_columns.is_some())
                 {
-                    result = grid::apply_scopes_with_cancellation(graph, result, cancellation)
-                        .map_err(LayoutDispatchError::Tala)?;
+                    result =
+                        grid::apply_scopes_with_cancellation(graph, result, cancellation, false)
+                            .map_err(LayoutDispatchError::Tala)?;
                     reroute_nested_grid_external_edges(graph, &mut result, options, cancellation)?;
                 }
                 if graph.nodes().any(|(id, _)| graph.is_sequence_diagram(id)) {
@@ -733,16 +734,9 @@ impl LayoutDispatcher {
                     )?;
                 }
                 if has_grid_scope(graph) {
-                    result = grid::apply_scopes_with_cancellation(graph, result, cancellation)
-                        .map_err(LayoutDispatchError::Tala)?;
-                    reroute_grid_scope_external_edges(
-                        graph,
-                        &mut result,
-                        options,
-                        cancellation,
-                        false,
-                        EngineKind::Dagre,
-                    )?;
+                    result =
+                        grid::apply_scopes_with_cancellation(graph, result, cancellation, true)
+                            .map_err(LayoutDispatchError::Tala)?;
                     #[cfg(feature = "diagnostic-traces")]
                     if diagnostic_env_enabled("DAGRE_DEBUG_NESTED") {
                         eprintln!("AFTER_GRID_ROUTES {:?}", result.routes);
@@ -806,6 +800,7 @@ impl LayoutDispatcher {
                             layout_graph,
                             result,
                             cancellation,
+                            true,
                         )
                         .map_err(LayoutDispatchError::Elk)?;
                     }
@@ -1329,20 +1324,19 @@ fn layout_root_grid_with_nested_cells(
     }
 
     result = layout_nested_grid_cells(graph, result, options, None, engine.clone(), cancellation)?;
-    result = grid::apply_scopes_except(graph, result, cancellation, inside_grid_cell(graph))
-        .map_err(LayoutDispatchError::Tala)?;
-
-    // Grid child diagrams restore their crossings before the enclosing root
-    // restores its own. This callback also commits DefaultRouter label state
-    // under Dagre/ELK (d2layouts.go:330–382).
-    reroute_grid_scope_external_edges(
+    let fallback_router = !matches!(engine, EngineKind::Tala);
+    result = grid::apply_scopes_except(
         graph,
-        &mut result,
-        options,
+        result,
         cancellation,
-        false,
-        engine.clone(),
-    )?;
+        fallback_router,
+        inside_grid_cell(graph),
+    )
+    .map_err(LayoutDispatchError::Tala)?;
+
+    if !fallback_router {
+        reroute_grid_scope_external_edges(graph, &mut result, options, cancellation, false)?;
+    }
 
     let mut extracted_edges = Vec::new();
     for (edge_id, edge) in graph.edges() {
@@ -1915,16 +1909,8 @@ fn layout_elk_with_nested_grids(
     )?;
     #[cfg(feature = "diagnostic-traces")]
     grid::trace_grid_snapshot(graph, &nested, None, "elk-pre-grid-scopes");
-    nested = grid::apply_scopes_with_cancellation(graph, nested, cancellation)
+    nested = grid::apply_scopes_with_cancellation(graph, nested, cancellation, true)
         .map_err(LayoutDispatchError::Elk)?;
-    reroute_grid_scope_external_edges(
-        graph,
-        &mut nested,
-        options,
-        cancellation,
-        false,
-        EngineKind::Elk,
-    )?;
     // LayoutNested resolves special grid cells before d2grid sizes the root.
     // A detached GridDiagram has no enclosing ordinary ELK invocation; its
     // sequence cells must retain the geometry computed above.
@@ -2132,6 +2118,7 @@ fn collapse_nested_grid_scopes(
         result.sequence_lifelines.push(line);
     }
     result.removed_edges.extend(&nested.removed_edges);
+    let mut restored = Vec::new();
     for (edge_id, edge) in graph.edges() {
         if result.removed_edges.contains(&edge_id) {
             continue;
@@ -2183,53 +2170,11 @@ fn collapse_nested_grid_scopes(
             }
             continue;
         }
-        if let (Some(source), Some(target)) = (
-            result.boxes.get(&edge.source),
-            result.boxes.get(&edge.target),
-        ) {
-            if let Some(error) = cancellation.and_then(CancellationToken::error) {
-                return Err(error);
-            }
-            // LayoutNested routes edges restored across an extracted diagram
-            // with DefaultRouter: centers first, then D2's ordered shape and
-            // label intersections. The rectangle-only approximation loses
-            // those exact endpoints on non-rectangular and half-pixel boxes.
-            // TraceToShape reads each object's committed LabelPosition: the
-            // parent engine's for visible objects and d2grid's for injected
-            // cells (InsideMiddleCenter even when the label overflows), not
-            // the parent engine's defaults recomputed for the cell.
-            let route = d2_rs_dagre::route_straight_edge_with_labels(
-                graph,
-                edge_id,
-                *source,
-                *target,
-                Some(&result.node_labels),
-            )
-            .unwrap_or_else(|| {
-                vec![
-                    layout_boundary_intersection(*source, target.center()),
-                    layout_boundary_intersection(*target, source.center()),
-                ]
-            });
-            #[cfg(feature = "diagnostic-traces")]
-            if diagnostic_env_enabled("DAGRE_DEBUG_NESTED")
-                && graph
-                    .node(edge.source)
-                    .is_some_and(|node| node.external_id == "center.cloud")
-            {
-                eprintln!(
-                    "CROSS_SCOPE_DEFAULT_ROUTE edge={:?} source={:?} target={:?} source_box={:?} target_box={:?} points={:?}",
-                    edge_id,
-                    graph.node(edge.source).map(|node| &node.external_id),
-                    graph.node(edge.target).map(|node| &node.external_id),
-                    source,
-                    target,
-                    route
-                );
-            }
-            result.routes.insert(edge_id, route);
-            set_default_router_edge_label(graph, &mut result, edge_id);
-        }
+        restored.push(edge_id);
+    }
+    if !restored.is_empty() {
+        order_extracted_edges(graph, &mut restored);
+        grid::route_restored_edges(graph, &mut result, &restored, cancellation)?;
     }
     Ok(result)
 }
@@ -2333,53 +2278,6 @@ fn order_lifelines_like_layout_nested(graph: &Graph, result: &mut LayoutResult) 
     result.sequence_lifelines.sort_by_key(rank);
 }
 
-/// d2layouts.DefaultRouter: a non-empty label on a straight-routed edge is
-/// centered on it.
-fn set_default_router_edge_label(graph: &Graph, result: &mut LayoutResult, id: EdgeId) {
-    if let Some(mut label) = result
-        .edge_labels
-        .get(&id)
-        .or_else(|| graph.edge_label(id))
-        .filter(|label| !label.text.is_empty())
-        .cloned()
-    {
-        label.position = LabelPosition::InsideMiddleCenter;
-        result.edge_labels.insert(id, label);
-    }
-}
-
-/// Intersect a center-to-center segment with an object's rectangular layout
-/// box. Cross-scope Dagre edges are published after the parent projection has
-/// moved both endpoints; using centers here would make the renderer shorten
-/// the wire from inside the shapes, unlike D2's final TraceToShape pass.
-fn layout_boundary_intersection(rect: Rect, toward: Point) -> Point {
-    let center = rect.center();
-    let dx = toward.x - center.x;
-    let dy = toward.y - center.y;
-    if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
-        return center;
-    }
-    let horizontal = if dx.abs() > f64::EPSILON {
-        (rect.size.width / 2.0) / dx.abs()
-    } else {
-        f64::INFINITY
-    };
-    let vertical = if dy.abs() > f64::EPSILON {
-        (rect.size.height / 2.0) / dy.abs()
-    } else {
-        f64::INFINITY
-    };
-    let scale = horizontal.min(vertical);
-    Point {
-        // d2geo's `IntersectionPoint` rounds the offset from the segment
-        // start before the target adapter publishes the route. Preserve that
-        // integer border point for cross-scope wires; the renderer applies
-        // the later arrowhead adjustment in floating point.
-        x: (center.x + dx * scale).round(),
-        y: (center.y + dy * scale).round(),
-    }
-}
-
 /// Match d2layouts.LayoutNested's extraction boundary for nested grids.
 ///
 /// The ordinary TALA engine must see a grid object as one already-sized leaf;
@@ -2414,7 +2312,7 @@ fn layout_tala_with_nested_grids(
     #[cfg(feature = "diagnostic-traces")]
     grid::trace_grid_snapshot(graph, &initial, None, "layout-final-pre-grid");
     let mut nested =
-        grid::apply_scopes_except(graph, initial, cancellation, inside_grid_cell(graph))
+        grid::apply_scopes_except(graph, initial, cancellation, false, inside_grid_cell(graph))
             .map_err(LayoutDispatchError::Tala)?;
     reroute_nested_grid_external_edges(graph, &mut nested, options, cancellation)?;
 
@@ -3205,34 +3103,9 @@ fn reroute_selected_grid_edges(
             }
         }
     } else {
-        // Dagre and ELK fall back to d2grid.RouteEdges through DefaultRouter.
-        // It checks the context before routing each restored edge.
-        for edge_id in selected {
-            if let Some(error) = cancellation.and_then(CancellationToken::error) {
-                return Err(error.into());
-            }
-            let Some(edge) = graph
-                .edges()
-                .find_map(|(id, edge)| (id == *edge_id).then_some(edge))
-            else {
-                continue;
-            };
-            let (Some(source), Some(target)) = (
-                result.boxes.get(&edge.source),
-                result.boxes.get(&edge.target),
-            ) else {
-                continue;
-            };
-            let route = d2_rs_dagre::route_straight_edge(&route_graph, *edge_id, *source, *target)
-                .unwrap_or_else(|| vec![source.center(), target.center()]);
-            result
-                .route_curves
-                .insert(*edge_id, graph.edge_is_curve(*edge_id));
-            result.routes.insert(*edge_id, route);
-            set_default_router_edge_label(graph, result, *edge_id);
-        }
+        grid::route_restored_edges(&route_graph, result, selected, cancellation)?;
         #[cfg(feature = "diagnostic-traces")]
-        grid::trace_external_routes(&route_graph, result, selected, None, "reinserted-straight");
+        grid::trace_external_routes(&route_graph, result, selected, None, "reinserted-grid");
     }
     Ok(())
 }
@@ -3247,7 +3120,7 @@ fn reroute_nested_grid_external_edges(
     options: &LayoutOptions,
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), LayoutDispatchError> {
-    reroute_grid_scope_external_edges(graph, result, options, cancellation, true, EngineKind::Tala)
+    reroute_grid_scope_external_edges(graph, result, options, cancellation, true)
 }
 
 fn ordered_grid_routing_scopes(graph: &Graph) -> Vec<NodeId> {
@@ -3344,7 +3217,6 @@ fn reroute_grid_scope_external_edges(
     options: &LayoutOptions,
     cancellation: Option<&CancellationToken>,
     include_root: bool,
-    engine: EngineKind,
 ) -> Result<(), LayoutDispatchError> {
     // LayoutNested completes child diagrams (including their crossing labels)
     // before restoring parent crossings. Parent routing reserves those labels
@@ -3451,6 +3323,22 @@ fn reroute_grid_scope_external_edges(
             route_graph.set_initial_position(NodeId(index as u32), Some(retained_position));
         }
         for (original_id, projected_id) in &edge_map {
+            if let Some(label) = result.edge_labels.get(original_id) {
+                route_graph.set_edge_label(*projected_id, Some(label.clone()));
+                if result.edge_label_percentage_commits.contains(original_id) {
+                    route_graph.set_edge_label_percentage_present(*projected_id, true);
+                }
+            }
+        }
+
+        let selected = original_selected
+            .iter()
+            .filter_map(|id| edge_map.get(id).copied())
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            continue;
+        }
+        for (original_id, projected_id) in &edge_map {
             if let Some(route) = result.routes.get(original_id) {
                 let route = route
                     .iter()
@@ -3461,65 +3349,6 @@ fn reroute_grid_scope_external_edges(
                     .collect();
                 route_graph.set_edge_route(*projected_id, route);
             }
-        }
-
-        for (original_id, projected_id) in &edge_map {
-            if let Some(label) = result.edge_labels.get(original_id) {
-                route_graph.set_edge_label(*projected_id, Some(label.clone()));
-                if result.edge_label_percentage_commits.contains(original_id) {
-                    route_graph.set_edge_label_percentage_present(*projected_id, true);
-                }
-            }
-        }
-
-        if !matches!(engine, EngineKind::Tala) {
-            // LayoutNested restores crossings at every extracted grid scope,
-            // even if both endpoints remain inside one enclosing root cell.
-            // DefaultRouter traces shapes before the enclosing layout shifts
-            // the extracted graph. Shape-border rounding must use that local
-            // frame, including when the later translation is fractional.
-            for original_id in original_selected {
-                if let Some(error) = cancellation.and_then(CancellationToken::error) {
-                    return Err(error.into());
-                }
-                let Some(&projected_id) = edge_map.get(&original_id) else {
-                    continue;
-                };
-                let Some(edge) = graph.edge(original_id) else {
-                    continue;
-                };
-                let (Some(mut source), Some(mut target)) = (
-                    result.boxes.get(&edge.source).copied(),
-                    result.boxes.get(&edge.target).copied(),
-                ) else {
-                    continue;
-                };
-                for rect in [&mut source, &mut target] {
-                    rect.origin.x -= scope_origin.x;
-                    rect.origin.y -= scope_origin.y;
-                }
-                if let Some(mut route) =
-                    d2_rs_dagre::route_straight_edge(&route_graph, projected_id, source, target)
-                {
-                    for point in &mut route {
-                        point.x += scope_origin.x;
-                        point.y += scope_origin.y;
-                    }
-                    result
-                        .route_curves
-                        .insert(original_id, graph.edge_is_curve(original_id));
-                    result.routes.insert(original_id, route);
-                    set_default_router_edge_label(graph, result, original_id);
-                }
-            }
-            continue;
-        }
-        let selected = original_selected
-            .iter()
-            .filter_map(|id| edge_map.get(id).copied())
-            .collect::<Vec<_>>();
-        if selected.is_empty() {
-            continue;
         }
         for edge in &selected {
             route_graph.set_edge_route(*edge, Vec::new());
@@ -6075,6 +5904,128 @@ mod tests {
         assert!(result.boxes[&aa].size.width > result.boxes[&bb].size.width);
         assert_eq!(result.boxes[&a].size.height, result.boxes[&b].size.height);
         assert!(result.boxes[&b].origin.x > result.boxes[&a].origin.x);
+    }
+
+    #[test]
+    fn restored_grid_crossings_share_lanes_in_root_and_nested_grids() {
+        let size = Size {
+            width: 40.0,
+            height: 30.0,
+        };
+        for nested in [false, true] {
+            let mut graph = Graph::default();
+            let scope = if nested {
+                graph.add_node(Node::new("outside", size));
+                Some(graph.add_node(Node {
+                    grid_rows: Some(1),
+                    grid_columns: Some(2),
+                    ..Node::new("grid", size)
+                }))
+            } else {
+                graph.root_grid_rows = Some(1);
+                graph.root_grid_columns = Some(2);
+                None
+            };
+            let name = |id: &str| {
+                if nested {
+                    format!("grid.{id}")
+                } else {
+                    id.to_owned()
+                }
+            };
+            let cell = graph.add_node(Node {
+                parent: scope,
+                ..Node::new(name("a"), size)
+            });
+            graph.set_container_flag(cell, true);
+            let source = graph.add_node(Node {
+                parent: Some(cell),
+                ..Node::new(name("a.child"), size)
+            });
+            let target = graph.add_node(Node {
+                parent: scope,
+                ..Node::new(name("b"), size)
+            });
+            let outgoing = graph.add_edge(d2_rs_core::Edge { source, target });
+            let incoming = graph.add_edge(d2_rs_core::Edge {
+                source: target,
+                target: source,
+            });
+            for engine in [EngineKind::Dagre, EngineKind::Elk] {
+                let result = LayoutDispatcher
+                    .layout(&graph, engine, &LayoutOptions::default())
+                    .unwrap();
+                let outgoing = &result.routes[&outgoing];
+                let incoming = &result.routes[&incoming];
+                assert!(outgoing[0].y < incoming[1].y);
+                assert!(outgoing[1].y < incoming[0].y);
+            }
+        }
+    }
+
+    #[test]
+    fn restored_crossing_caption_fits_before_the_parent_grid_packs() {
+        let size = Size {
+            width: 40.0,
+            height: 30.0,
+        };
+        let mut graph = Graph {
+            root_grid_rows: Some(1),
+            root_grid_columns: Some(2),
+            ..Graph::default()
+        };
+        let scope = graph.add_node(Node {
+            grid_rows: Some(1),
+            grid_columns: Some(2),
+            ..Node::new("grid", size)
+        });
+        let cell = graph.add_node(Node {
+            parent: Some(scope),
+            ..Node::new("grid.a", size)
+        });
+        graph.set_container_flag(cell, true);
+        let source = graph.add_node(Node {
+            parent: Some(cell),
+            ..Node::new("grid.a.child", size)
+        });
+        let target = graph.add_node(Node {
+            parent: Some(scope),
+            ..Node::new("grid.b", size)
+        });
+        let sibling = graph.add_node(Node::new("sibling", size));
+        let crossing = graph.add_edge(Edge { source, target });
+        let caption_size = Size {
+            width: 620.0,
+            height: 20.0,
+        };
+        graph.set_edge_label(
+            crossing,
+            Some(d2_rs_core::EdgeLabel {
+                text: "wide crossing caption".into(),
+                size: caption_size,
+                position: LabelPosition::Unset,
+                percentage: -1.0,
+            }),
+        );
+
+        for engine in [EngineKind::Dagre, EngineKind::Elk] {
+            let result = LayoutDispatcher
+                .layout(&graph, engine, &LayoutOptions::default())
+                .unwrap();
+            let scope_box = result.boxes[&scope];
+            let label = &result.edge_labels[&crossing];
+            let caption = d2_rs_core::route_label::top_left(
+                &result.routes[&crossing],
+                label.position,
+                2.0,
+                label.percentage,
+                caption_size,
+            )
+            .unwrap();
+            assert!(caption.x >= scope_box.origin.x);
+            assert!(caption.x + caption_size.width <= scope_box.right());
+            assert_eq!(result.boxes[&sibling].origin.x, scope_box.right() + 40.0);
+        }
     }
 
     #[test]

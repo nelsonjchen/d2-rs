@@ -69,7 +69,7 @@ impl Compiler {
         self.map_ref_context_stack.pop();
         if created_board {
             if ok {
-                if let Some(base) = self.glob_board_base(node) {
+                if let Some(base) = self.board_base(node) {
                     self.overlay_board(Some(base), node);
                 }
             } else if let Node::Map(map) = self.arena.node(dst)

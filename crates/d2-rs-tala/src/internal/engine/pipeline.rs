@@ -9599,7 +9599,12 @@ impl Pipeline {
         self.completed_stages.push(Stage::PreprocessContainers);
     }
 
+    #[cfg(test)]
     pub(super) fn run_preprocess_hierarchies(&mut self) {
+        self.run_preprocess_hierarchies_with_spacing(false);
+    }
+
+    pub(super) fn run_preprocess_hierarchies_with_spacing(&mut self, compact_spacing: bool) {
         // D2 v0.9.0 hierarchy.Assign has no RNG parameter; only hierarchy.Place
         // receives the pipeline's hierarchy-placement stream.
         self.graph.assign_forced_hierarchies();
@@ -9613,10 +9618,11 @@ impl Pipeline {
         // Assign publishes the automatic and forced memberships before the
         // source Place traversal consumes the shared hierarchy-placement RNG.
         for hierarchy_id in hierarchy_ids {
-            if let Some(trace) = self
-                .graph
-                .apply_hierarchy_placement_traced(hierarchy_id, &mut self.hierarchy_rng)
-            {
+            if let Some(trace) = self.graph.apply_hierarchy_placement_traced(
+                hierarchy_id,
+                &mut self.hierarchy_rng,
+                compact_spacing,
+            ) {
                 self.hierarchy_placements.push(trace);
             }
         }

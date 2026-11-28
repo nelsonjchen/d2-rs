@@ -134,14 +134,10 @@ impl Builder<'_> {
             geometry_children.extend(src_arrow_node);
             geometry_children.extend(dst_arrow_node);
         }
-        // The native sketch CLI still has a contract test for local arrow paint.
-        // Switch sketch along with that test when its v0.10.0 pixels are adopted.
-        if !self.options.sketch
-            && matches!(
-                stroke_paint,
-                Some(Paint::LinearGradient(_) | Paint::RadialGradient(_))
-            )
-        {
+        if matches!(
+            stroke_paint,
+            Some(Paint::LinearGradient(_) | Paint::RadialGradient(_))
+        ) {
             let transform = connection_gradient_transform(c, &route_points(c));
             for node in &mut geometry_children {
                 apply_connection_gradient(node, transform)

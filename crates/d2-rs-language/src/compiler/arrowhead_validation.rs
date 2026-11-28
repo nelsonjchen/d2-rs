@@ -4,6 +4,7 @@ use super::{
     Compiler,
     edge_creation::error,
     graph::{ClassApplication, class_applications_at_root, class_maps_at_root},
+    keyword,
 };
 use d2_rs_core::{
     ast::{
@@ -253,6 +254,13 @@ impl ArrowheadValidation<'_> {
             Node::Map(map) => map.fields.clone().unwrap_or_default(),
             _ => Vec::new(),
         }
+    }
+
+    fn field_keyword(&self, field: NodeId) -> Option<&'static str> {
+        let Node::Field(field) = self.compiler.arena.node(field) else {
+            return None;
+        };
+        keyword(&field.name)
     }
 
     fn unquoted_name(&self, field: NodeId) -> Option<String> {
@@ -740,12 +748,7 @@ impl ArrowheadValidation<'_> {
 
     fn edge_map(&mut self, map: NodeId) {
         for field in self.fields(map) {
-            // compileEdgeMap checks the exact unquoted reserved union before
-            // compileEdgeField. Its diagnostic belongs to the first reference.
-            if !self
-                .unquoted_name(field)
-                .is_some_and(|name| is_reserved_keyword(&name))
-            {
+            let Some(name) = self.field_keyword(field) else {
                 if let Node::Field(node) = self.compiler.arena.node(field)
                     && let Some(reference) = node.references.as_ref().and_then(|refs| refs.first())
                     && let Some(node) = reference.read().ast()
@@ -754,55 +757,26 @@ impl ArrowheadValidation<'_> {
                         .push(error(&node, "edge map keys must be reserved keywords"));
                 }
                 continue;
-            }
-            if self
-                .unquoted_name(field)
-                .as_deref()
-                .is_some_and(|n| lower_equals_keyword(n, "elk-layer-constraint"))
-            {
-                self.key_error(field, "elk-layer-constraint can only be set on shapes");
+            };
+            if STYLE_KEYWORDS.contains(&name) {
+                self.style_requires_holder(field);
                 continue;
             }
-            if let Some(name) = self.unquoted_name(field)
-                && STYLE_KEYWORDS.contains(&name.to_lowercase().as_str())
-            {
-                if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
-                    self.errors
-                        .push(error(&node, format!("{name} must be style.{name}")));
+            if SIMPLE_RESERVED_KEYWORDS.contains(&name) {
+                self.compile_reserved(field, name);
+                continue;
+            }
+            if name == "style" {
+                if let Some(style) = self.compiler.arena.map(field) {
+                    self.style(style);
                 }
-                continue;
-            }
-            if self
-                .unquoted_name(field)
-                .is_some_and(|name| SIMPLE_RESERVED_KEYWORDS.contains(&name.as_str()))
-                && self.reserved_value_boundary(field)
-            {
-                continue;
-            }
-            if self
-                .unquoted_name(field)
-                .is_some_and(|name| SIMPLE_RESERVED_KEYWORDS.contains(&name.as_str()))
-            {
-                self.compile_reserved(field);
-                continue;
-            }
-            // compileEdgeField accepts a style holder by its scalar name.
-            if let Node::Field(node) = self.compiler.arena.node(field)
-                && node.name.scalar_string() == "style"
-                && let Some(style) = self.compiler.arena.map(field)
-            {
-                self.style(style);
-            }
-            if self.unquoted_name(field).is_some_and(|name| {
-                matches!(name.as_str(), "source-arrowhead" | "target-arrowhead")
-            }) {
+            } else if matches!(name, "source-arrowhead" | "target-arrowhead") {
                 let edge = self.object;
-                let source = self.unquoted_name(field).as_deref() == Some("source-arrowhead");
-                self.object = self
-                    .states
-                    .last_mut()
-                    .unwrap()
-                    .arrowhead_attributes(edge, field, source);
+                self.object = self.states.last_mut().unwrap().arrowhead_attributes(
+                    edge,
+                    field,
+                    name == "source-arrowhead",
+                );
                 self.markdown_label(field, false);
                 if let Some(map) = self.compiler.arena.map(field) {
                     self.arrowhead_map(map);
@@ -814,70 +788,46 @@ impl ArrowheadValidation<'_> {
 
     fn arrowhead_map(&mut self, map: NodeId) {
         for field in self.fields(map) {
-            // compileArrowheads case-folds simple-key admission, but style
-            // admission is exact and every accepted key must be unquoted.
-            let name = self.unquoted_name(field);
-            let simple = name.as_ref().is_some_and(|name| {
-                SIMPLE_RESERVED_KEYWORDS
-                    .iter()
-                    .any(|key| lower_equals_keyword(name, key))
-            });
-            if !simple && name.as_deref() != Some("style") {
-                if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
-                    self.errors.push(error(
-                        &node,
-                        "source-arrowhead/target-arrowhead map keys must be reserved keywords",
-                    ));
+            let name = self.field_keyword(field);
+            if let Some(name) = name.filter(|name| SIMPLE_RESERVED_KEYWORDS.contains(name)) {
+                self.compile_reserved(field, name);
+            } else if name == Some("style") {
+                if let Some(style) = self.compiler.arena.map(field) {
+                    self.style(style);
                 }
-                continue;
-            }
-            if simple && self.reserved_value_boundary(field) {
-                continue;
-            }
-            if simple {
-                self.compile_reserved(field);
-                continue;
-            }
-            if let Some("style") = name.as_deref() {
-                let Some(style) = self.compiler.arena.map(field) else {
-                    continue;
-                };
-                self.style(style);
+            } else if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
+                self.errors.push(error(
+                    &node,
+                    "source-arrowhead/target-arrowhead map keys must be reserved keywords",
+                ));
             }
         }
     }
 
-    fn compile_reserved(&mut self, field: NodeId) {
-        if self
-            .unquoted_name(field)
-            .as_deref()
-            .is_some_and(|n| lower_equals_keyword(n, "elk-layer-constraint"))
-        {
+    fn compile_reserved(&mut self, field: NodeId, name: &str) {
+        if lower_equals_keyword(name, "elk-layer-constraint") {
             self.key_error(field, "elk-layer-constraint can only be set on shapes");
             return;
         }
-        if !self.reserved_scalar(field) {
+        if self.reserved_value_boundary(field, name) {
+            return;
+        }
+        if !self.reserved_scalar(field, name) {
             if self.compiler.arena.primary(field).is_none()
-                && self
-                    .unquoted_name(field)
-                    .is_some_and(|name| matches!(name.as_str(), "label" | "icon" | "tooltip"))
+                && matches!(name, "label" | "icon" | "tooltip")
             {
-                self.position(field);
+                self.position(field, name);
             }
             return;
         }
-        let name = match self.compiler.arena.node(field) {
-            Node::Field(node) => node.name.scalar_string(),
-            _ => return,
-        };
-        if matches!(name.as_str(), "label" | "icon" | "tooltip") {
-            self.position(field);
+        if matches!(name, "label" | "icon" | "tooltip") {
+            self.position(field, name);
         }
         if name == "icon"
             && let Some(map) = self.compiler.arena.map(field)
         {
             for child in self.fields(map) {
-                if self.unquoted_name(child).as_deref() == Some("style") {
+                if self.field_keyword(child) == Some("style") {
                     if let Some(style) = self
                         .compiler
                         .arena
@@ -896,15 +846,15 @@ impl ArrowheadValidation<'_> {
                 }
             }
         }
-        self.errors
-            .extend(self.states.last_mut().unwrap().security(self.object, field));
+        self.errors.extend(
+            self.states
+                .last_mut()
+                .unwrap()
+                .security(self.object, field, name),
+        );
     }
 
-    fn reserved_scalar(&mut self, field: NodeId) -> bool {
-        let Node::Field(holder) = self.compiler.arena.node(field) else {
-            return false;
-        };
-        let name = holder.name.scalar_string();
+    fn reserved_scalar(&mut self, field: NodeId, name: &str) -> bool {
         if name == "label" || name == "tooltip" {
             self.markdown_label(field, name == "tooltip");
         }
@@ -952,7 +902,7 @@ impl ArrowheadValidation<'_> {
         {
             Some("link uses an unsafe URL scheme".to_owned())
         } else if matches!(
-            name.as_str(),
+            name,
             "width"
                 | "height"
                 | "top"
@@ -974,13 +924,11 @@ impl ArrowheadValidation<'_> {
                         "non-integer {name} {quoted}: strconv.Atoi: parsing {quoted}: {cause}"
                     ))
                 }
-                Ok(number)
-                    if matches!(name.as_str(), "grid-rows" | "grid-columns") && number <= 0 =>
-                {
+                Ok(number) if matches!(name, "grid-rows" | "grid-columns") && number <= 0 => {
                     Some(format!("{name} must be a positive integer: {quoted}"))
                 }
                 Ok(number)
-                    if matches!(name.as_str(), "grid-rows" | "grid-columns")
+                    if matches!(name, "grid-rows" | "grid-columns")
                         && number > super::late_validation::MAX_GRID_DIMENSION =>
                 {
                     Some(format!(
@@ -988,7 +936,7 @@ impl ArrowheadValidation<'_> {
                         super::late_validation::MAX_GRID_DIMENSION
                     ))
                 }
-                Ok(number) if !matches!(name.as_str(), "width" | "height") && number < 0 => {
+                Ok(number) if !matches!(name, "width" | "height") && number < 0 => {
                     Some(format!("{name} must be a non-negative integer: {quoted}"))
                 }
                 _ => None,
@@ -1015,30 +963,30 @@ impl ArrowheadValidation<'_> {
     // compileReserved's no-primary boundary precedes its scalar switch.
     // Class/constraint composites are accepted; position holders have their
     // own map validation. Object vars bypass compileReserved altogether.
-    fn reserved_value_boundary(&mut self, field: NodeId) -> bool {
+    fn reserved_value_boundary(&mut self, field: NodeId, name: &str) -> bool {
         let Node::Field(holder) = self.compiler.arena.node(field) else {
             return false;
         };
         if holder.primary.is_some() {
             return false;
         }
-        let name = holder.name.scalar_string();
-        if matches!(name.as_str(), "label" | "icon" | "tooltip") {
+        if matches!(name, "label" | "icon" | "tooltip") {
             return false;
         }
+        let spelling = holder.name.scalar_string();
         if holder.composite.is_some() {
-            if !matches!(name.as_str(), "class" | "constraint")
+            if !matches!(name, "class" | "constraint")
                 && let Some(key) = self.compiler.arena.last_primary_key(field)
             {
                 self.errors.push(error(
                     &ast::Child::Key(key),
-                    format!("reserved field {name} does not accept composite"),
+                    format!("reserved field {spelling} does not accept composite"),
                 ));
             }
         } else if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
             self.errors.push(error(
                 &node,
-                format!("reserved field \"{name}\" must have a value"),
+                format!("reserved field \"{spelling}\" must have a value"),
             ));
         }
         true
@@ -1061,19 +1009,20 @@ impl ArrowheadValidation<'_> {
                     let Node::Field(holder) = self.compiler.arena.node(field) else {
                         continue;
                     };
-                    let name = holder.name.scalar_string();
-                    // Source tests the outer classes holder's quotedness in
-                    // its reserved-union guard, not the individual class key.
-                    if !is_reserved_keyword(&name)
+                    let name = keyword(&holder.name);
+                    if name.is_none()
                         && let Some(node) =
                             self.compiler.arena.last_ref(field).and_then(|r| r.ast())
                     {
+                        let spelling = holder.name.scalar_string();
                         self.errors.push(error(
                             &node,
-                            format!("{name} is an invalid class field, must be reserved keyword"),
+                            format!(
+                                "{spelling} is an invalid class field, must be reserved keyword"
+                            ),
                         ));
                     }
-                    if self.unquoted_name(field).as_deref() == Some("class")
+                    if name == Some("class")
                         && let Some(node) =
                             self.compiler.arena.last_ref(field).and_then(|r| r.ast())
                     {
@@ -1252,10 +1201,8 @@ impl ArrowheadValidation<'_> {
                     .iter()
                     .any(|key| lower_equals_keyword(name, key))
         }) {
-            if self.reserved_value_boundary(field) {
-                return;
-            }
-            self.compile_reserved(field);
+            let name = name.as_deref().unwrap();
+            self.compile_reserved(field, name);
             return;
         }
         match self.unquoted_name(field).as_deref() {
@@ -1284,6 +1231,17 @@ impl ArrowheadValidation<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn style_requires_holder(&mut self, field: NodeId) {
+        if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
+            let Node::Field(holder) = self.compiler.arena.node(field) else {
+                unreachable!()
+            };
+            let spelling = holder.name.scalar_string();
+            self.errors
+                .push(error(&node, format!("{spelling} must be style.{spelling}")));
         }
     }
 
@@ -1326,16 +1284,16 @@ impl ArrowheadValidation<'_> {
     // Pinned compileReserved/compilePosition: only an unquoted near child is
     // positional; implicit holder fields with no primary key do not invent
     // errors. Keep source map order and the final primary-key provenance.
-    fn position(&mut self, field: NodeId) {
+    fn position(&mut self, field: NodeId, name: &str) {
         let Node::Field(holder) = self.compiler.arena.node(field) else {
             return;
         };
-        let name = holder.name.scalar_string();
         if holder.primary.is_none() && holder.composite.is_none() {
             if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
+                let spelling = holder.name.scalar_string();
                 self.errors.push(error(
                     &node,
-                    format!("reserved field \"{name}\" must have a value"),
+                    format!("reserved field \"{spelling}\" must have a value"),
                 ));
             }
             return;
@@ -1344,7 +1302,7 @@ impl ArrowheadValidation<'_> {
             return;
         };
         for child in self.fields(map) {
-            if self.unquoted_name(child).as_deref() == Some("near") {
+            if self.field_keyword(child) == Some("near") {
                 let valid = self.compiler.arena.primary(child).is_some_and(|primary| {
                     let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
                         return false;
@@ -1422,20 +1380,20 @@ impl ArrowheadValidation<'_> {
             let Node::Field(node) = self.compiler.arena.node(field) else {
                 continue;
             };
-            let name = node.name.scalar_string();
-            let lower = String::from_utf8_lossy(&go_lowercase(name.as_bytes())).into_owned();
             // Source compileStyleField checks the keyword before primary
             // presence. Quoted names remain invalid even when recognized.
-            if node.name.unquoted_string.is_none() || !STYLE_KEYWORDS.contains(&lower.as_str()) {
+            let Some(name) = keyword(&node.name).filter(|name| STYLE_KEYWORDS.contains(name))
+            else {
                 if let Some(ast) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
+                    let spelling = node.name.scalar_string();
                     self.errors.push(error(
                         &ast,
                         // Go compileStyleField uses a raw %s between literal quotes.
-                        format!("invalid style keyword: \"{name}\""),
+                        format!("invalid style keyword: \"{spelling}\""),
                     ));
                 }
                 continue;
-            }
+            };
             let Some(primary) = self.compiler.arena.primary(field) else {
                 continue;
             };
@@ -1443,16 +1401,7 @@ impl ArrowheadValidation<'_> {
                 continue;
             };
             let value = scalar.value.scalar_string();
-            if !STYLE_KEYWORDS.contains(&name.as_str()) {
-                if let Some(ast) = scalar.value.unbox() {
-                    self.errors
-                        .push(error(&ast, format!("unknown style key: {name}")));
-                }
-                continue;
-            }
-            // compileStyleFieldInit/Style.Apply switches on the exact key,
-            // after the case-insensitive inventory check above.
-            let message = match name.as_str() {
+            let message = match name {
                 "opacity" => d2_rs_core::parse_d2_float(&value)
                     .is_none_or(|number| !number.is_finite() || !(0.0..=1.0).contains(&number))
                     .then_some("expected \"opacity\" to be a number between 0.0 and 1.0"),
@@ -1482,7 +1431,7 @@ impl ArrowheadValidation<'_> {
                 }
                 _ => None,
             };
-            if matches!(name.as_str(), "stroke" | "fill" | "font-color")
+            if matches!(name, "stroke" | "fill" | "font-color")
                 && !super::style_colors::valid_color(&value)
             {
                 if let Some(ast) = scalar.value.unbox() {
@@ -1506,7 +1455,7 @@ impl ArrowheadValidation<'_> {
                     self.errors.push(error(&ast, message));
                 }
             } else if matches!(
-                name.as_str(),
+                name,
                 "shadow"
                     | "3d"
                     | "multiple"
@@ -2283,7 +2232,7 @@ mod tests {
     }
 
     #[test]
-    fn inactive_overwritten_and_case_sensitive_styles_match_source() {
+    fn inactive_overwritten_and_mixed_case_styles_match_source() {
         let cases: &[(&str, &[&str])] = &[
             ("classes: {bad: {style.border-radius: 8.25}}\na\n", &[]),
             (
@@ -2308,7 +2257,10 @@ mod tests {
             ),
             (
                 "a: {style.Border-Radius: 8.25}\n",
-                &["validation.d2:1:26: unknown style key: Border-Radius"],
+                // v0.10.0 compileStyleField passes the canonical keyword to Style.Apply.
+                &[
+                    "validation.d2:1:26: expected \"border-radius\" to be a number greater or equal to 0",
+                ],
             ),
         ];
         for (source, expected) in cases {

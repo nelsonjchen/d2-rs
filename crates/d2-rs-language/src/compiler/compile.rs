@@ -133,6 +133,18 @@ pub fn compile_ir_with_import_resolver(
     context: Option<CompileContext>,
     path_resolver: Option<super::imports::ImportPathResolver>,
 ) -> Result<(Compiler, NodeId), CompileError> {
+    compile_ir_with_source_animation(source, options, limits, context, path_resolver, None)
+}
+
+/// Compile endpoint boards and, when requested, their incoming step samples.
+pub fn compile_ir_with_source_animation(
+    source: Shared<ast::Map>,
+    options: CompileOptions,
+    limits: CompileLimits,
+    context: Option<CompileContext>,
+    path_resolver: Option<super::imports::ImportPathResolver>,
+    animation: Option<super::SourceAnimation>,
+) -> Result<(Compiler, NodeId), CompileError> {
     let mut c = Compiler {
         context,
         import_opener: options.import_opener,
@@ -202,7 +214,15 @@ pub fn compile_ir_with_import_resolver(
         context.scope = Some(source.clone());
         context.scope_ast = Some(source.clone());
     }
+    if let Some(animation) = animation {
+        c.begin_tween_bindings(animation);
+    }
     c.compile_map(root, source.clone(), source);
+    if let Some(animation) = animation
+        && !c.stopped()
+    {
+        c.retain_tween_bindings(root, animation);
+    }
     c.compile_substitutions(root, Vec::new());
     c.spread_deletions = None;
     if !c.stopped() {
@@ -214,6 +234,13 @@ pub fn compile_ir_with_import_resolver(
     if !c.stopped() {
         c.remove_suspended_fields(root);
     }
+    if let Some(animation) = animation
+        && c.errors.is_empty()
+        && !c.stopped()
+    {
+        c.compile_tweens(root, animation);
+    }
+    c.arena.clear_tween_origins();
     c.import_state.pop();
     // Go returns a context cause ahead of accumulated source diagnostics.
     c.stopped();

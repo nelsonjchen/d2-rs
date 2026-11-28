@@ -132,11 +132,13 @@ function mergeRenderOptions(options, config) {
   return { ...fromConfig, ...options, sketch: effectiveSketch };
 }
 
-function prepareCompile(runtime, request, svg = false) {
+function prepareCompile(runtime, request, svg = false, requestJson) {
   const prepare = svg
     ? runtime.prepare_d2_public_svg_request_json
     : runtime.prepare_d2_public_compile_request_json;
-  if (typeof prepare === "function") request = JSON.parse(prepare.call(runtime, JSON.stringify(request)));
+  if (typeof prepare === "function") {
+    request = JSON.parse(prepare.call(runtime, requestJson ?? JSON.stringify(request)));
+  }
   const fs = { ...request.fs };
   const inputPath = request.inputPath ?? "index";
   const source = fs[inputPath];
@@ -155,8 +157,15 @@ function formatSource(runtime, source) {
 }
 
 async function renderSource(runtime, request) {
-  const { fs, inputPath, source, options, optionsJson } = prepareCompile(runtime, request, true);
-  if (typeof runtime.render_d2_public_source_svg === "function") {
+  const directRequest = typeof runtime.render_d2_public_request_svg === "function";
+  let requestJson;
+  if (directRequest) {
+    requestJson = JSON.stringify(request);
+    const svg = runtime.render_d2_public_request_svg(requestJson);
+    if (svg !== undefined) return svg;
+  }
+  const { fs, inputPath, source, options, optionsJson } = prepareCompile(runtime, request, true, requestJson);
+  if (!directRequest && typeof runtime.render_d2_public_source_svg === "function") {
     const svg = runtime.render_d2_public_source_svg(source, optionsJson);
     if (svg !== undefined) return svg;
   }
@@ -171,6 +180,9 @@ async function renderSource(runtime, request) {
 async function handleWorkerRequest(runtime, type, data, serializedTarget = false) {
   switch (type) {
     case "compile": {
+      if (serializedTarget === "request" && typeof runtime.compile_d2_public_request_json === "function") {
+        return runtime.compile_d2_public_request_json(JSON.stringify(data));
+      }
       const { fs, inputPath, source, options, optionsJson } = prepareCompile(runtime, data);
       const targetJson = runtimeMethod(runtime, "compile_d2_public_target_json", "compile_d2_target_json")(
         source, optionsJson,
@@ -661,7 +673,7 @@ class D2 {
         this.pendingRequests.set(id, { resolve, reject, type });
         try {
           const message = { id, type, data };
-          if (serializedTarget) message.serializedTarget = true;
+          if (serializedTarget) message.serializedTarget = serializedTarget;
           this.worker.postMessage(message);
         } catch (error) {
           this.pendingRequests.delete(id);
@@ -717,6 +729,9 @@ class D2 {
   }
 
   async _compile(runtime, request) {
+    if (typeof runtime.compile_d2_public_request_json === "function") {
+      return this._compileWorkerResponse(runtime.compile_d2_public_request_json(JSON.stringify(request)));
+    }
     const { fs, inputPath, source, options, optionsJson: jsonOptions } = prepareCompile(runtime, request);
     let layout;
     let graph;
@@ -776,10 +791,14 @@ class D2 {
   }
 
   _compileWorkerResponse(response) {
+    const serializedRequest = typeof response === "string";
+    if (serializedRequest) response = JSON.parse(response);
     const { fs, inputPath, options, source = fs[inputPath], target, graph, targetJson } = response;
     let targetGraph = target || graph;
     if (typeof targetJson === "string") {
       targetGraph = JSON.parse(targetJson);
+    }
+    if (serializedRequest || typeof targetJson === "string") {
       fs[inputPath] = targetGraph.formatted_source;
       delete targetGraph.formatted_source;
     }
@@ -814,16 +833,13 @@ class D2 {
   compile(input, options = {}) {
     const request = compileRequest(input, options);
     if (this._workerMode) {
-      return this.sendMessage("compile", request, true).then((response) =>
+      // Older workers treat this as the original boolean opt-in and return
+      // their target JSON envelope, which the caller also accepts.
+      return this.sendMessage("compile", request, "request").then((response) =>
         this._compileWorkerResponse(response)
       );
     }
     return this.sendMessage("compile", request);
-  }
-
-  async format(source) {
-    if (typeof source !== "string") throw new Error("format expects a D2 source string");
-    return this.sendMessage("format", source);
   }
 
   async render(diagram, options = {}) {

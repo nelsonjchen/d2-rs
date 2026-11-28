@@ -1,34 +1,58 @@
 // SPDX-License-Identifier: MPL-2.0 AND MIT
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
-// Goldmark v1.8.5 parser/link.go parseLinkDestination and parseLinkTitle.
-use super::{block_reader::BlockReader, bytes::Bytes, closure::find_closure, text::is_space};
+// Goldmark v2.1.16 parser/link.go parseLinkDestination and parseLinkTitle.
+use super::{
+    block_reader::BlockReader,
+    bytes::Bytes,
+    closure::find_closure,
+    text::{Index, SourceRanges, is_space},
+};
+use serde::{Deserialize, Serialize};
+
+const MAX_LINK_DESTINATION_NEST: i32 = 32;
 
 /// Parse on the block reader used by inline links and reference definitions.
-/// The value and success flag are separate: failure may retain an empty slice.
 pub fn parse_link_destination(block: &mut BlockReader<'_>) -> (Option<Bytes>, bool) {
+    let value = parse_link_destination_range(block);
+    (
+        value.map(|range| {
+            block
+                .source()
+                .slice(range.start as usize, range.stop as usize)
+        }),
+        value.is_some(),
+    )
+}
+
+/// The destination's byte range in the original Markdown source.
+pub fn parse_link_destination_range(block: &mut BlockReader<'_>) -> Option<Index> {
     block.skip_spaces();
-    let (line, _) = block.peek_line();
+    let (line, segment) = block.peek_line();
     if block.peek() == b'<' {
         let line = line.expect("missing angle destination line");
         let bytes = line.bytes();
         let mut i = 1;
         while i < bytes.len() {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            let byte = bytes[i];
+            if byte == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
                 i += 2;
                 continue;
             }
-            if bytes[i] == b'>' {
+            if byte == b'<' {
+                return None;
+            }
+            if byte == b'>' {
                 block.advance(i as isize + 1);
-                return (Some(line.slice(1, i)), true);
+                return Some(Index::new(segment.start + 1, segment.start + i as isize));
             }
             i += 1;
         }
-        return (None, false);
+        return None;
     }
     let Some(line) = line else {
         block.advance(0);
-        return (None, false);
+        return None;
     };
     let bytes = line.bytes();
     let mut opened = 0;
@@ -41,6 +65,9 @@ pub fn parse_link_destination(block: &mut BlockReader<'_>) -> (Option<Bytes>, bo
         }
         if byte == b'(' {
             opened += 1;
+            if opened > MAX_LINK_DESTINATION_NEST {
+                return None;
+            }
         } else if byte == b')' {
             opened -= 1;
             if opened < 0 {
@@ -52,41 +79,62 @@ pub fn parse_link_destination(block: &mut BlockReader<'_>) -> (Option<Bytes>, bo
         i += 1;
     }
     block.advance(i as isize);
-    (Some(line.slice(0, i)), i != 0)
+    (i != 0).then(|| Index::new(segment.start, segment.start + i as isize))
 }
 
 pub fn parse_link_title(block: &mut BlockReader<'_>) -> (Option<Vec<u8>>, bool) {
-    block.skip_spaces();
-    let opener = block.peek();
-    if !matches!(opener, b'"' | b'\'' | b'(') {
-        return (None, false);
-    }
-    let closer = if opener == b'(' { b')' } else { opener };
-    block.advance(1);
-    let Some(value) = find_closure(block, opener, closer) else {
-        return (None, false);
-    };
+    let value = parse_link_title_ranges(block);
+    let ok = value.is_some();
     (
-        Some(value.bytes(&block.source().bytes()).into_owned()),
-        true,
+        value.map(|value| value.bytes(&block.source().bytes()).into_owned()),
+        ok,
     )
 }
 
-/// Parsed reference before paragraph extraction and context registration.
+/// The title's source ranges, excluding delimiters and reader-only padding.
+pub fn parse_link_title_ranges(block: &mut BlockReader<'_>) -> Option<SourceRanges> {
+    block.skip_spaces();
+    let opener = block.peek();
+    if !matches!(opener, b'"' | b'\'' | b'(') {
+        return None;
+    }
+    let closer = if opener == b'(' { b')' } else { opener };
+    block.advance(1);
+    find_closure(block, opener, closer)
+}
+
 #[derive(Debug)]
-pub struct LinkReferenceDefinition {
-    pub label: Vec<u8>,
-    pub destination: Bytes,
-    pub title: Option<Vec<u8>>,
-    pub first_segment: super::text::Segment,
+pub struct LinkReferenceRanges {
+    pub label: SourceRanges,
+    pub destination: Index,
+    pub title: Option<SourceRanges>,
+}
+
+/// A link field backed by the Markdown source or replaced with owned bytes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum LinkValue {
+    Source(SourceRanges),
+    Owned(Bytes),
+}
+
+impl LinkValue {
+    pub fn byte_slice(&self, source: &Bytes) -> Bytes {
+        match self {
+            Self::Source(ranges) => match ranges.indices() {
+                [range] => source.slice(range.start as usize, range.stop as usize),
+                _ => Bytes::new(&ranges.bytes(&source.bytes())),
+            },
+            Self::Owned(bytes) => bytes.clone(),
+        }
+    }
 }
 
 /// Goldmark parser/link_ref.go's definition parser. The caller registers a
 /// successful reference and extracts its paragraph lines. Failure deliberately
 /// retains the source reader's partially consumed position.
-pub fn parse_link_reference_definition(
+pub fn parse_link_reference_ranges(
     block: &mut BlockReader<'_>,
-) -> (Option<LinkReferenceDefinition>, isize, isize) {
+) -> (Option<LinkReferenceRanges>, isize, isize) {
     let failed = || (None, -1, -1);
     block.skip_spaces();
     let (line, _) = block.peek_line();
@@ -110,33 +158,33 @@ pub fn parse_link_reference_definition(
     if line.bytes()[pos] != b'[' {
         return failed();
     }
-    let first_segment = block.position().1;
     block.advance(pos as isize + 1);
     let Some(label) = find_closure(block, b'[', b']') else {
         return failed();
     };
-    let label = label.bytes(&block.source().bytes()).into_owned();
-    if label.iter().all(|&b| is_space(b)) || block.peek() != b':' {
+    if label
+        .bytes(&block.source().bytes())
+        .iter()
+        .all(|&b| is_space(b))
+        || block.peek() != b':'
+    {
         return failed();
     }
     block.advance(1);
     block.skip_spaces();
-    let (destination, ok) = parse_link_destination(block);
-    if !ok {
+    let Some(destination) = parse_link_destination_range(block) else {
         return failed();
-    }
-    let destination = destination.expect("successful destination");
+    };
     let (line, _) = block.peek_line();
     let is_newline = line.is_none_or(|v| v.bytes().iter().all(|&b| is_space(b)));
     let end_line = block.position().0;
     let (_, spaces, _) = block.skip_spaces();
     let opener = block.peek();
     let make = |title| {
-        Some(LinkReferenceDefinition {
+        Some(LinkReferenceRanges {
             label,
             destination,
             title,
-            first_segment,
         })
     };
     if !matches!(opener, b'"' | b'\'' | b'(') {
@@ -168,63 +216,7 @@ pub fn parse_link_reference_definition(
             failed()
         };
     }
-    let title = title.bytes(&block.source().bytes()).into_owned();
     (make(Some(title)), start_line, block.position().0 + 1)
-}
-
-#[derive(Debug)]
-pub struct ExtractedReference {
-    pub definition: LinkReferenceDefinition,
-    pub lines: Vec<super::text::Segment>,
-    pub blank_previous_lines: bool,
-}
-
-/// Extract reference nodes in insertion order and update the remaining paragraph
-/// lines. An empty line list tells the AST caller to remove the paragraph. The
-/// caller must register definitions in its reference context in this same order.
-pub fn extract_link_references(
-    source: Bytes,
-    lines: &mut Vec<super::text::Segment>,
-    blank_previous_lines: bool,
-) -> Vec<ExtractedReference> {
-    let mut references = Vec::new();
-    let mut removes = Vec::new();
-    {
-        let mut block = BlockReader::with_source(source.clone(), Some(lines));
-        loop {
-            let (definition, start, mut end) = parse_link_reference_definition(&mut block);
-            if start < 0 {
-                break;
-            }
-            let definition = definition.expect("successful reference definition");
-            let mut reference_lines = vec![definition.first_segment];
-            for i in start + 1..end {
-                reference_lines.push(lines[i as usize]);
-            }
-            let last = reference_lines.last_mut().unwrap();
-            *last = last.trim_right_space(&source.bytes());
-            references.push(ExtractedReference {
-                definition,
-                lines: reference_lines,
-                blank_previous_lines: start == 0 && blank_previous_lines,
-            });
-            if start == end {
-                end += 1;
-            }
-            removes.push((start, end));
-        }
-    }
-    let mut offset = 0;
-    for (start, end) in removes {
-        if lines.is_empty() {
-            break;
-        }
-        let suffix = lines[(end - offset) as usize..].to_vec();
-        lines.truncate((start - offset) as usize);
-        lines.extend(suffix);
-        offset = end;
-    }
-    references
 }
 
 /// Goldmark's byte-preserving full case folding, followed by reference-label

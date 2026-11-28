@@ -2,6 +2,7 @@
 //! IR ownership and parent navigation from pinned d2ir/d2ir.go.
 use super::EdgeId;
 use crate::ast::{self, Child, ScalarBox, Shared, StringBox};
+use std::collections::HashMap;
 
 /// An identity within one IR arena. Removed fields can retain their source
 /// references: arena slots are never recycled while that IR is alive.
@@ -94,6 +95,7 @@ struct Entry {
 pub struct Arena {
     nodes: Vec<Entry>,
     nil_scalar: Option<NodeId>,
+    tween_origins: HashMap<NodeId, NodeId>,
     pub(super) globs: Vec<super::GlobContext>,
     pub(super) field_indexes: std::collections::HashMap<NodeId, super::maps::FieldIndex>,
     pub(super) edge_indexes: std::collections::HashMap<NodeId, super::maps::EdgeIndex>,
@@ -113,6 +115,7 @@ impl Arena {
                 })
                 .collect(),
             nil_scalar: self.nil_scalar,
+            tween_origins: HashMap::new(),
             globs: self.globs.clone(),
             field_indexes: Default::default(),
             edge_indexes: Default::default(),
@@ -180,7 +183,10 @@ impl Arena {
         let id = self.insert(new_parent, Node::Scalar(Scalar::default()));
         match &mut node {
             Node::Scalar(s) => {
-                s.value = ScalarBox::from_child(s.value.unbox().as_ref().map(super::clone_ast))
+                s.value = ScalarBox::from_child(s.value.unbox().as_ref().map(super::clone_ast));
+                if let Some(origin) = self.tween_origin(source) {
+                    self.tween_origins.insert(id, origin);
+                }
             }
             Node::Field(f) => {
                 f.in_edge_fields = false;
@@ -234,6 +240,16 @@ impl Arena {
             self.init_root(id);
         }
         id
+    }
+    /// Preserve the identity of a scalar's saved expression through IR copies.
+    pub fn mark_tween_origin(&mut self, scalar: NodeId) {
+        self.tween_origins.insert(scalar, scalar);
+    }
+    pub fn tween_origin(&self, scalar: NodeId) -> Option<NodeId> {
+        self.tween_origins.get(&scalar).copied()
+    }
+    pub fn clear_tween_origins(&mut self) {
+        self.tween_origins.clear();
     }
     pub fn primary(&self, id: NodeId) -> Option<NodeId> {
         if self.is_nil_scalar(id) {
