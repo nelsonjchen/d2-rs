@@ -69,12 +69,11 @@ impl Canvas {
         }
         let width = usize::try_from(width).map_err(|_| "negative ASCII canvas width")?;
         let height = usize::try_from(height).map_err(|_| "negative ASCII canvas height")?;
-        let cells = width
+        // asciicanvas.New allocates the dense grid; zero max_cells leaves it
+        // unrestricted, as the CLI renders TXT.
+        width
             .checked_mul(height)
             .ok_or("ASCII canvas size overflow")?;
-        if cells > 16 * 1024 * 1024 {
-            return Err("ASCII canvas exceeds native cell limit".into());
-        }
         Ok(Self {
             rows: vec![vec![' '; width]; height],
             chars,

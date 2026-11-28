@@ -165,7 +165,8 @@ impl Arena {
         if f.name.unbox().is_none() {
             return true;
         }
-        let name = f.name.scalar_bytes();
+        // d2ast.Keyword lowercases an unquoted reserved name (`Style`).
+        let name = go_lowercase(&f.name.scalar_bytes());
         let board = BOARD_KEYWORDS.iter().any(|b| b.as_bytes() == name);
         if reserved(&name) && f.name.unquoted_string.is_some() {
             if (triple && !board) || (!triple && (board || name == b"classes" || name == b"vars")) {

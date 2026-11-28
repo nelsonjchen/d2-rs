@@ -61,7 +61,7 @@ impl TargetShape {
         .then_some(progress)
     }
 
-    pub(super) fn sql_row_height(&self) -> f64 {
+    pub(crate) fn sql_row_height(&self) -> f64 {
         let height = self
             .row_reveal
             .map_or(self.height, |reveal| reveal.full_height);

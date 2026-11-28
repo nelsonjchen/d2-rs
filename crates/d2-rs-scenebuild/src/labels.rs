@@ -37,7 +37,7 @@ impl Builder<'_> {
                 s.text.label_width,
                 s.text.label_height,
                 &b,
-                s.stroke_width,
+                s.rendered_stroke_width(),
             )
             .filter(|h| h.width > 0.0 && h.height > 0.0) else {
                 continue;
@@ -296,10 +296,10 @@ pub(crate) fn border_label_mask_box(
     label_width: i64,
     label_height: i64,
     shape_box: &geo::Box,
-    stroke_width: i64,
+    stroke_width: f64,
 ) -> Option<SceneBox> {
     use Position::*;
-    let sw = stroke_width as f64;
+    let sw = stroke_width;
     Some(match position {
         BorderTopLeft | BorderTopCenter | BorderTopRight => SceneBox {
             x: top_left.x - 2.0,

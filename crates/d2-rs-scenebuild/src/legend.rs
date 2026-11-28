@@ -89,6 +89,7 @@ fn legend_connection_icon_target(index: usize, c: &Connection) -> Connection {
     icon.dst_arrow = c.dst_arrow.clone();
     icon.stroke_dash = c.stroke_dash;
     icon.stroke_width = c.stroke_width;
+    icon.stroke_width_offset = c.stroke_width_offset;
     icon.stroke = c.stroke.clone();
     icon.fill = c.fill.clone();
     icon.border_radius = c.border_radius;

@@ -124,6 +124,17 @@ mod tests {
         assert!(
             compile_source_ir(b"steps: { a: 1; b: { x } }", SourceOptions::default(), None).is_ok()
         );
+        // Empty steps also leave stepBase on the board, so the edge between
+        // the steps no longer reaches the emulated nil-base panic.
+        let result = compile_source_ir(
+            b"steps: {1: {}; 8: {}; a -> b; 9: {}}",
+            SourceOptions::default(),
+            None,
+        );
+        assert!(!matches!(
+            result,
+            Err(SourceError::Compiler(compiler::CompileError::NilBoardBase))
+        ));
         // v0.10.0 resets the stale pattern index; no parser fault remains.
         let result = compile_source_ir(b"a: x*${x}a*", SourceOptions::default(), None);
         assert!(!matches!(result, Err(SourceError::Parser(_))));

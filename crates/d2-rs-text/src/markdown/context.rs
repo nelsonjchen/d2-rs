@@ -117,6 +117,9 @@ pub struct Context {
     pub arena: Arena<NodeKind>,
     pub first_delimiter: Option<NodeId>,
     pub last_delimiter: Option<NodeId>,
+    /// lib/textmeasure substitutions.go referenceParserState, present only in
+    /// the substitution parse.
+    pub(crate) reference_inline: Option<super::substitute::ReferenceParserState>,
 }
 
 impl Context {

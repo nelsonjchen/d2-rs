@@ -436,22 +436,6 @@ fn node_link_after_board_validation(
     if parts.first().map(String::as_str) != Some("root") {
         return None;
     }
-    let components = key
-        .path
-        .as_ref()
-        .expect("concrete board key")
-        .iter()
-        .skip(1)
-        .map(|slot| {
-            slot.read()
-                .as_ref()
-                .expect("board component")
-                .read()
-                .clone()
-        })
-        .collect::<Vec<_>>();
-    let target = String::from_utf8(crate::format::format_key_path(&components))
-        .expect("formatted board target is UTF-8");
     let mut document_root = root;
     while !compiler.arena.root(document_root) {
         let Some(parent) = compiler.arena.parent_map(document_root) else {
@@ -459,8 +443,10 @@ fn node_link_after_board_validation(
         };
         document_root = parent;
     }
-    match super::boards::resolve_board_target(compiler, document_root, &target) {
-        Ok(_) if parts != go_graph_ida(compiler, document_root, root) => Some(value),
+    // hasBoard walks the link's IDA by ScalarString, so a board named WIDTH
+    // stays WIDTH rather than the formatter's folded `width`.
+    match super::boards::resolve_board_parts(compiler, document_root, &parts[1..]) {
+        Some(_) if parts != go_graph_ida(compiler, document_root, root) => Some(value),
         _ => None,
     }
 }
@@ -2737,7 +2723,7 @@ fn ensure_sequence_endpoint(
         }
         prefix = append_path(
             Some(prefix.as_str()).filter(|p| !p.is_empty()),
-            std::str::from_utf8(component).ok()?,
+            &endpoint_component(component, scalar.as_bytes())?,
         );
         let child = if let Some(id) = nodes.get(&prefix).copied() {
             id
@@ -2766,6 +2752,20 @@ fn ensure_sequence_endpoint(
     current.map(|id| (id, None))
 }
 
+/// An endpoint is d2graph.objectID text, which keeps the spelling of a quoted
+/// reserved name (`"STYLE"`). Re-parsing that text as an unquoted key folds
+/// the name, so restore the spelling objectID kept (d2graph.go objectID).
+fn endpoint_component(component: &[u8], raw: &[u8]) -> Option<String> {
+    let component = std::str::from_utf8(component).ok()?;
+    if raw != component.as_bytes()
+        && ast::keywords::is_reserved_keyword(component)
+        && d2_rs_core::ir::go_lowercase(raw) == component.as_bytes()
+    {
+        return String::from_utf8(raw.to_vec()).ok();
+    }
+    Some(component.to_owned())
+}
+
 fn resolve_structured_endpoint(
     endpoint: &str,
     nodes: &BTreeMap<String, GraphNodeId>,
@@ -2786,12 +2786,17 @@ fn resolve_structured_endpoint(
     // member paths belong to that object rather than implicit child nodes.
     let parsed = crate::parse::parse_key(endpoint.as_bytes()).ok()?;
     let components = format::key_path(&parsed)?;
+    let parts = parsed.path.as_ref()?;
     let mut prefix = String::new();
     for (index, component) in components.iter().enumerate() {
         if !prefix.is_empty() {
             prefix.push('.');
         }
-        prefix.push_str(std::str::from_utf8(component).ok()?);
+        let raw = parts
+            .get(index)
+            .and_then(|part| part.read().as_ref().map(|part| part.read().scalar_bytes()))
+            .unwrap_or_default();
+        prefix.push_str(&endpoint_component(component, &raw)?);
         if index + 1 == components.len() {
             break;
         }

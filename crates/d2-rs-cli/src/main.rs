@@ -4902,6 +4902,7 @@ fn run_multiboard_document(
             duration_ms,
             sketch,
             structural: layout.eq_ignore_ascii_case("tala"),
+            custom_fonts: options.custom_fonts.clone(),
         });
         let diagram = d2_rs_render::sampled_target_tree(
             animation_root_target,
@@ -4999,8 +5000,9 @@ fn run_multiboard_document(
             render_args.push(format!("--target={target}"));
             prepare_source_gif_board(input, &render_args)
         };
-        // A TALA scenario or step can share its predecessor's authored
-        // coordinates. The whole group's bounds precede scene planning.
+        // A TALA scenario or step can continue its predecessor's layout or
+        // share its authored coordinates. The whole group's bounds precede
+        // scene planning.
         let mut prepared = if layout == "tala"
             && hash_targets.iter().any(|target| {
                 let path = compiled_board_components(target);
@@ -5011,7 +5013,7 @@ fn run_multiboard_document(
                 .enumerate()
                 .map(|(index, target)| prepare(target).map_err(|error| scene_error(index, error)))
                 .collect::<Result<Vec<_>, _>>()?;
-            viewports.group_pinned_boards(&targets, hash_targets, &boards);
+            viewports.group_related_boards(&targets, hash_targets, &boards);
             boards
         } else {
             Vec::new()

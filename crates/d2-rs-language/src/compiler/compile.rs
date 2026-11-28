@@ -466,7 +466,10 @@ impl Compiler {
             let Node::Field(f) = self.arena.node(field) else {
                 unreachable!()
             };
-            if f.name.scalar_bytes() == b"link" && f.name.unquoted_string.is_some() {
+            // d2ast.Keyword: an unquoted `link`, in any case.
+            if f.name.unquoted_string.is_some()
+                && d2_rs_core::ir::go_lowercase(&f.name.scalar_bytes()) == b"link"
+            {
                 self.compile_link(field, &context)
             }
         }
@@ -680,8 +683,7 @@ impl Compiler {
             ))))
         }
         scope.extend(link);
-        let path = ast::KeyPath::from_strings(scope.iter().map(bytes));
-        let value = crate::format::format(&ast::Child::KeyPath(Shared::new(path)));
+        let value = format_board_path(&scope);
         let scalar = self.arena.primary(field).unwrap();
         let Node::Scalar(s) = self.arena.node_mut(scalar) else {
             unreachable!()
@@ -690,4 +692,29 @@ impl Compiler {
             ast::UnquotedString::flat(value),
         ))));
     }
+}
+
+/// d2ir formatBoardPath: `root` and leading underscores locate the board
+/// scope; the rest is formatted as a declaration key, whose keyword scope
+/// keeps board names such as `layers.WIDTH` in their authored case.
+pub(super) fn format_board_path(path: &[Option<ast::Child>]) -> Vec<u8> {
+    let bytes = |p: &Option<ast::Child>| ast::ScalarBox::from_child(p.clone()).scalar_bytes();
+    let mut prefix = Vec::new();
+    let mut path = path;
+    while path.len() > 1
+        && matches!(path[0], Some(ast::Child::Unquoted(_)))
+        && (bytes(&path[0]) == b"_" || (prefix.is_empty() && bytes(&path[0]) == b"root"))
+    {
+        prefix.extend(bytes(&path[0]));
+        prefix.push(b'.');
+        path = &path[1..];
+    }
+    let key = ast::Key {
+        key: Some(Shared::new(ast::KeyPath::from_strings(
+            path.iter().map(bytes),
+        ))),
+        ..Default::default()
+    };
+    prefix.extend(crate::format::format(&ast::Child::Key(Shared::new(key))));
+    prefix
 }

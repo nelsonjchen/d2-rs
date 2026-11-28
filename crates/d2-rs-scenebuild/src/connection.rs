@@ -46,7 +46,7 @@ impl Builder<'_> {
         }
         let mut stroke = self.stroke(
             &c.stroke,
-            c.stroke_width,
+            c.rendered_stroke_width(),
             stroke_dash,
             LineCap::ROUND,
             LineJoin::ROUND,
@@ -177,7 +177,7 @@ impl Builder<'_> {
         if self.options.sketch {
             return self.sketch_arrowhead(c, arrowhead, target, endpoint, tangent);
         }
-        let stroke_width = c.stroke_width as f64;
+        let stroke_width = c.rendered_stroke_width();
         let (width, height) = arrowhead_dimensions(arrowhead, stroke_width);
         let mut ref_x = 1.5 * stroke_width;
         if target {
@@ -486,7 +486,7 @@ impl Builder<'_> {
 /// Anchor the paint to the original route, including a cross section for
 /// straight connections and their markers (d2target.Connection.GradientBounds).
 fn connection_gradient_transform(c: &Connection, points: &[geo::Point]) -> Matrix {
-    let width = c.stroke_width as f64;
+    let width = c.rendered_stroke_width();
     let (_, src_height) = arrowhead_dimensions(&c.src_arrow, width);
     let (_, dst_height) = arrowhead_dimensions(&c.dst_arrow, width);
     let min_size = 1.0_f64.max(width).max(src_height).max(dst_height);
@@ -559,8 +559,8 @@ pub(crate) fn validate_animated_connection(object: &str, c: &Connection) -> Resu
     } else {
         c.stroke_dash
     };
-    validate_dash(object, stroke_dash, c.stroke_width)?;
-    if c.stroke_width == 0 {
+    validate_dash(object, stroke_dash, c.rendered_stroke_width())?;
+    if c.rendered_stroke_width() == 0.0 {
         return Ok(());
     }
     if let Err(e) = animated_connection_timing(c) {
@@ -582,7 +582,7 @@ fn animated_connection_timing(c: &Connection) -> std::result::Result<(f64, i64),
         c.stroke_dash
     };
     let (dash_size, gap_size) =
-        svgpath::get_stroke_dash_attributes(c.stroke_width as f64, stroke_dash);
+        svgpath::get_stroke_dash_attributes(c.rendered_stroke_width(), stroke_dash);
     let period = dash_size + gap_size;
     if !finite(period) || period < 0.0 {
         return Err("must produce a finite non-negative dash period".into());
@@ -763,7 +763,11 @@ pub(crate) fn connection_geometry<'a>(
     c: &'a Connection,
     shapes: Option<&std::collections::HashMap<String, Shape>>,
 ) -> ConnectionPath<'a, impl Fn(usize) -> RoutePoint + use<'a>> {
-    let stroke_width = |id| shapes.and_then(|m| m.get(id)).map_or(0, |s| s.stroke_width) as f64;
+    let stroke_width = |id| {
+        shapes
+            .and_then(|m| m.get(id))
+            .map_or(0.0, Shape::rendered_stroke_width)
+    };
     ConnectionPath {
         point: move |i| {
             let p = route_point(c, i);
@@ -772,7 +776,7 @@ pub(crate) fn connection_geometry<'a>(
         len: c.route().len(),
         is_curve: c.is_curve,
         border_radius: c.border_radius,
-        stroke_width: c.stroke_width as f64,
+        stroke_width: c.rendered_stroke_width(),
         src_arrow: &c.src_arrow,
         dst_arrow: &c.dst_arrow,
         src_width: stroke_width(c.src.as_str()),

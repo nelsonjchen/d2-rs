@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0 AND MIT
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
-// Goldmark v1.8.5 util/util.go, parser/auto_link.go, ast/inline.go.
+// Goldmark v2.1.16 parser/scanner.go, parser/auto_link.go, ast/inline.go.
 use super::{
     arena::NodeId,
     bytes::Bytes,
@@ -12,62 +12,76 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 
-pub fn find_url_index(bytes: &[u8]) -> Option<usize> {
-    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+/// Goldmark v2 ScanURL: a 2-32 character scheme, a colon, then URL bytes.
+pub fn find_url_index(b: &[u8]) -> Option<usize> {
+    if !b.first().is_some_and(u8::is_ascii_alphabetic) {
         return None;
     }
     let mut i = 1;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'-' | b'.'))
-    {
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'-' | b'.')) {
         i += 1;
     }
-    if i == 1 || i > 33 || bytes.get(i) != Some(&b':') {
+    if i == 1 || i > 32 || i >= b.len() || b[i] != b':' {
         return None;
     }
     i += 1;
-    while i < bytes.len() && bytes[i] > 32 && !matches!(bytes[i], b'<' | b'>') {
+    while i < b.len() && b[i] > 32 && !matches!(b[i], b'<' | b'>') {
         i += 1;
     }
     Some(i)
 }
-pub fn find_email_index(bytes: &[u8]) -> Option<usize> {
+
+/// Goldmark v2 ScanEmail: at most 64 local-part bytes, then a domain.
+pub fn find_email_index(b: &[u8]) -> Option<usize> {
+    let limit = b.len().min(64);
     let mut i = 0;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || b"!#$%&'*+-./=?^_`{|}~".contains(&bytes[i]))
-    {
+    while i < limit && (b[i].is_ascii_alphanumeric() || b"!#$%&'*+-./=?^_`{|}~".contains(&b[i])) {
         i += 1;
     }
-    if i == 0 || bytes.get(i) != Some(&b'@') {
+    if i == 0 || b.get(i) != Some(&b'@') {
         return None;
     }
     i += 1;
-    if !bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
+    if i >= b.len() {
         return None;
     }
-    loop {
-        let start = i;
-        i += 1;
-        // Greedy bounded domain component, backing off trailing hyphens just
-        // like the original regexp's required final alphanumeric character.
-        let mut scan = i;
-        while scan < bytes.len()
-            && scan - start < 63
-            && (bytes[scan].is_ascii_alphanumeric() || bytes[scan] == b'-')
-        {
-            scan += 1;
-        }
-        while scan > i && !bytes[scan - 1].is_ascii_alphanumeric() {
-            scan -= 1;
-        }
-        i = scan;
-        if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) {
-            i += 1;
-        } else {
+    let n = scan_domain(&b[i..]);
+    (n != 0).then_some(i + n)
+}
+
+// ScanDomain: dot-separated labels, at most 255 bytes after the first label.
+fn scan_domain(b: &[u8]) -> usize {
+    let mut n = scan_domain_label(b);
+    if n == 0 {
+        return 0;
+    }
+    while n < b.len() && b[n] == b'.' {
+        let m = scan_domain_label(&b[n + 1..]);
+        if m == 0 {
             break;
         }
+        n += 1 + m;
+        if n > 255 {
+            return 0;
+        }
     }
-    Some(i)
+    n
+}
+
+// scanDomainLabel: an alphanumeric start, at most 63 bytes, no trailing '-'.
+fn scan_domain_label(b: &[u8]) -> usize {
+    if !b.first().is_some_and(u8::is_ascii_alphanumeric) {
+        return 0;
+    }
+    let limit = b.len().min(63);
+    let mut i = 1;
+    while i < limit && (b[i].is_ascii_alphanumeric() || b[i] == b'-') {
+        i += 1;
+    }
+    while i > 1 && b[i - 1] == b'-' {
+        i -= 1;
+    }
+    i
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutoLink {

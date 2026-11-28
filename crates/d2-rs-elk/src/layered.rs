@@ -2359,6 +2359,16 @@ impl LayeredArena {
 
     /// Returns incident edges in elk-go's node-port, incoming-then-outgoing order.
     fn node_connected_edges_source_order(&self, node: LNodeId) -> Vec<(LEdgeId, &LEdge)> {
+        self.node_connected_edges_source_order_in(node, None)
+    }
+
+    /// [`Self::node_connected_edges_source_order`], taking the endpoint
+    /// edges from `incidence`, which lists them for `node`'s graph.
+    fn node_connected_edges_source_order_in<'a>(
+        &'a self,
+        node: LNodeId,
+        incidence: Option<&'a BkIncidence>,
+    ) -> Vec<(LEdgeId, &'a LEdge)> {
         let mut connected = Vec::new();
         let mut seen = BTreeSet::new();
         for &port_id in &self.nodes[node as usize].ports {
@@ -2374,14 +2384,16 @@ impl LayeredArena {
         // ELK's implicit ports. The wire pipeline always does materialize them;
         // retain arena order for those endpoint edges so the standalone phase
         // API remains useful on its smaller graph representation.
-        for (edge_id, edge) in self.edges.iter().enumerate() {
-            let edge_id = edge_id as LEdgeId;
-            if edge.active
-                && (edge.source == node || edge.target == node)
-                && !seen.contains(&edge_id)
-            {
-                connected.push((edge_id, edge));
-            }
+        match incidence {
+            Some(incidence) => connected.extend(
+                incidence
+                    .connected(self, node)
+                    .filter(|(edge_id, _)| !seen.contains(edge_id)),
+            ),
+            None => connected.extend(
+                self.connected_edges(node)
+                    .filter(|(edge_id, _)| !seen.contains(edge_id)),
+            ),
         }
         connected
     }
@@ -2490,19 +2502,14 @@ pub(crate) fn restore_pure_loop_port_areas_for_graph(arena: &mut LayeredArena, g
 /// SelfLoopPreprocessor detaches loop edges and freely orderable pure loop
 /// ports before P1-P3. Preserve their arena identity for node-local routing.
 pub(crate) fn hide_self_loops_for_ordering(arena: &mut LayeredArena) {
+    // Hiding a node's loops edits only port adjacency, never an edge's
+    // endpoints or activity, so every node's loops can be grouped up front.
+    let mut loops_by_node = active_self_loops_by_node(arena);
     for node_id in 0..arena.nodes.len() as LNodeId {
-        let loops = arena
-            .edges
-            .iter()
-            .enumerate()
-            .filter_map(|(id, edge)| {
-                (edge.active && edge.source == node_id && edge.target == node_id)
-                    .then_some(id as LEdgeId)
-            })
-            .collect::<BTreeSet<_>>();
-        if loops.is_empty() {
+        let Some(loops) = loops_by_node.remove(&node_id) else {
             continue;
-        }
+        };
+        let loops = loops.into_iter().collect::<BTreeSet<_>>();
         let order_fixed = matches!(
             arena.nodes[node_id as usize].port_constraints,
             PortConstraints::FixedOrder
@@ -2699,7 +2706,34 @@ pub(crate) fn capture_self_loop_routes(arena: &mut LayeredArena, graph: LGraphId
     arena.self_loop_clockwise.extend(routes);
 }
 
+/// Each node's active self-loops, in edge order, from one pass over the edges.
+fn active_self_loops_by_node(arena: &LayeredArena) -> BTreeMap<LNodeId, Vec<LEdgeId>> {
+    let mut loops = BTreeMap::<LNodeId, Vec<LEdgeId>>::new();
+    for (edge_id, edge) in arena.edges.iter().enumerate() {
+        if edge.active && edge.source == edge.target {
+            loops
+                .entry(edge.source)
+                .or_default()
+                .push(edge_id as LEdgeId);
+        }
+    }
+    loops
+}
+
+/// The graphs that contain at least one external-port dummy.
+fn graphs_with_external_ports(arena: &LayeredArena) -> BTreeSet<LGraphId> {
+    arena
+        .external_port_origins
+        .keys()
+        .map(|dummy| arena.nodes[*dummy as usize].graph)
+        .collect()
+}
+
 fn restore_pure_loop_port_areas_impl(arena: &mut LayeredArena, graph: Option<LGraphId>) {
+    // This pass repositions and reorders ports only; edge endpoints, edge
+    // activity and the external dummies stay fixed throughout.
+    let loops_by_node = active_self_loops_by_node(arena);
+    let external_graphs = graphs_with_external_ports(arena);
     for node_id in 0..arena.nodes.len() as LNodeId {
         if graph.is_some_and(|graph| arena.nodes[node_id as usize].graph != graph) {
             continue;
@@ -2713,12 +2747,10 @@ fn restore_pure_loop_port_areas_impl(arena: &mut LayeredArena, graph: Option<LGr
             PortConstraints::FixedOrder
                 | PortConstraints::FixedRatio
                 | PortConstraints::FixedPosition
-        ) || node.nested_graph.is_some_and(|nested| {
-            arena
-                .external_port_origins
-                .keys()
-                .any(|dummy| arena.nodes[*dummy as usize].graph == nested)
-        }) {
+        ) || node
+            .nested_graph
+            .is_some_and(|nested| external_graphs.contains(&nested))
+        {
             continue;
         }
         let ports = &arena.nodes[node_id as usize].ports;
@@ -2739,10 +2771,11 @@ fn restore_pure_loop_port_areas_impl(arena: &mut LayeredArena, graph: Option<LGr
         }
         let mut areas: [[Vec<LPortId>; 3]; 5] =
             std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
-        for edge in arena
-            .edges
-            .iter()
-            .filter(|edge| edge.active && edge.source == node_id && edge.target == node_id)
+        for edge in loops_by_node
+            .get(&node_id)
+            .into_iter()
+            .flatten()
+            .map(|edge_id| &arena.edges[*edge_id as usize])
         {
             let (Some(source), Some(target)) = (edge.source_port, edge.target_port) else {
                 continue;
@@ -3888,6 +3921,35 @@ fn sort_parent_ports_by_external_dummy_order(
     parent_node: LNodeId,
     on_rightmost_layer: bool,
 ) -> Result<(), LayeringError> {
+    let external = graph_external_dummies(arena, child_graph_id);
+    sort_parent_ports_by_external_dummies(
+        arena,
+        child_graph_id,
+        parent_node,
+        on_rightmost_layer,
+        &external,
+    )
+}
+
+/// `external_port_origins` entries whose dummy lives in `graph_id`, in map order.
+fn graph_external_dummies(arena: &LayeredArena, graph_id: LGraphId) -> Vec<(LNodeId, LPortId)> {
+    arena
+        .external_port_origins
+        .iter()
+        .filter(|(dummy_id, _)| arena.nodes[**dummy_id as usize].graph == graph_id)
+        .map(|(&dummy_id, &origin)| (dummy_id, origin))
+        .collect()
+}
+
+/// [`sort_parent_ports_by_external_dummy_order`] given the child graph's
+/// external dummies, as [`graph_external_dummies`] lists them.
+fn sort_parent_ports_by_external_dummies(
+    arena: &mut LayeredArena,
+    child_graph_id: LGraphId,
+    parent_node: LNodeId,
+    on_rightmost_layer: bool,
+    external: &[(LNodeId, LPortId)],
+) -> Result<(), LayeringError> {
     let layer_ids = &arena.graphs[child_graph_id as usize].layers;
     let end_layer_index = if on_rightmost_layer {
         layer_ids.len().checked_sub(1)
@@ -3918,10 +3980,8 @@ fn sort_parent_ports_by_external_dummy_order(
 
     let mut parent_ports = arena.nodes[parent_node as usize].ports.clone();
     // Origin ports represented by an external-port dummy inside the child.
-    let inside_origins = arena
-        .external_port_origins
+    let inside_origins = external
         .iter()
-        .filter(|(dummy_id, _)| arena.nodes[**dummy_id as usize].graph == child_graph_id)
         .map(|(_, origin_port)| *origin_port)
         .collect::<BTreeSet<_>>();
     for (parent_index, port_id) in parent_ports.clone().into_iter().enumerate() {
@@ -5135,6 +5195,9 @@ fn break_cycles_greedy_impl(
         indegree[target] += weight;
     }
 
+    // The greedy pass below changes no edge, so its per-node endpoint edges
+    // come from one pass over the arena.
+    let incidence = BkIncidence::for_nodes(arena, &nodes);
     let mut sources = nodes
         .iter()
         .copied()
@@ -5167,6 +5230,7 @@ fn break_cycles_greedy_impl(
             next_right -= 1;
             update_cycle_neighbors(
                 arena,
+                &incidence,
                 graph_id,
                 node,
                 &node_index,
@@ -5201,6 +5265,7 @@ fn break_cycles_greedy_impl(
             next_left += 1;
             update_cycle_neighbors(
                 arena,
+                &incidence,
                 graph_id,
                 node,
                 &node_index,
@@ -5270,6 +5335,7 @@ fn break_cycles_greedy_impl(
         next_left += 1;
         update_cycle_neighbors(
             arena,
+            &incidence,
             graph_id,
             chosen,
             &node_index,
@@ -5372,6 +5438,7 @@ fn trace_cycle_state(
 #[allow(clippy::too_many_arguments)]
 fn update_cycle_neighbors(
     arena: &LayeredArena,
+    incidence: &BkIncidence,
     graph_id: LGraphId,
     node: LNodeId,
     node_index: &BTreeMap<LNodeId, usize>,
@@ -5381,7 +5448,7 @@ fn update_cycle_neighbors(
     sources: &mut Vec<LNodeId>,
     sinks: &mut Vec<LNodeId>,
 ) {
-    for (edge_id, edge) in arena.node_connected_edges_source_order(node) {
+    for (edge_id, edge) in arena.node_connected_edges_source_order_in(node, Some(incidence)) {
         if !edge.active {
             continue;
         }
@@ -12695,6 +12762,71 @@ struct BarycenterHierarchyContext {
     use_bottom_up: BTreeMap<LGraphId, bool>,
     node_relative_port_ranks: BTreeMap<LGraphId, bool>,
     randoms: BTreeMap<LGraphId, Option<JavaRandom>>,
+    /// GraphInfoHolder.ChildGraphs: each graph's nested graphs, in the arena
+    /// node order the hierarchical counters visit them. Compound membership
+    /// is fixed while P3 runs, so one pass replaces a whole-arena node scan
+    /// per graph visit.
+    child_graphs: Vec<Vec<LGraphId>>,
+    /// External-port dummies `(dummy, parent port)` of each graph, in
+    /// `external_port_origins` order. The dummies are created before P3 and
+    /// none is added or removed while it runs.
+    external_dummies: Vec<Vec<(LNodeId, LPortId)>>,
+}
+
+impl BarycenterHierarchyContext {
+    fn child_graphs_of(arena: &LayeredArena) -> Vec<Vec<LGraphId>> {
+        let mut child_graphs = vec![Vec::new(); arena.graphs.len()];
+        for node in &arena.nodes {
+            if let (Some(child), Some(children)) =
+                (node.nested_graph, child_graphs.get_mut(node.graph as usize))
+            {
+                children.push(child);
+            }
+        }
+        child_graphs
+    }
+
+    fn external_dummies_of(arena: &LayeredArena) -> Vec<Vec<(LNodeId, LPortId)>> {
+        let mut external = vec![Vec::new(); arena.graphs.len()];
+        for (&dummy, &origin) in &arena.external_port_origins {
+            if let Some(dummies) = external.get_mut(arena.nodes[dummy as usize].graph as usize) {
+                dummies.push((dummy, origin));
+            }
+        }
+        external
+    }
+
+    fn external_dummies(&self, arena: &LayeredArena, graph_id: LGraphId) -> &[(LNodeId, LPortId)] {
+        let external = self
+            .external_dummies
+            .get(graph_id as usize)
+            .map_or(&[][..], Vec::as_slice);
+        debug_assert_eq!(
+            external,
+            graph_external_dummies(arena, graph_id).as_slice(),
+            "layered: external-port dummies changed during the hierarchical sweep"
+        );
+        external
+    }
+
+    fn children(&self, arena: &LayeredArena, graph_id: LGraphId) -> &[LGraphId] {
+        let children = self
+            .child_graphs
+            .get(graph_id as usize)
+            .map_or(&[][..], Vec::as_slice);
+        debug_assert_eq!(
+            children,
+            arena
+                .nodes
+                .iter()
+                .filter(|node| node.graph == graph_id)
+                .filter_map(|node| node.nested_graph)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            "layered: P3 compound membership changed during the hierarchical sweep"
+        );
+        children
+    }
 }
 
 fn order_hierarchical_layers_by_barycenter(
@@ -12722,6 +12854,8 @@ fn order_hierarchical_layers_by_barycenter(
         use_bottom_up: BTreeMap::new(),
         node_relative_port_ranks: BTreeMap::new(),
         randoms: BTreeMap::new(),
+        child_graphs: BarycenterHierarchyContext::child_graphs_of(arena),
+        external_dummies: BarycenterHierarchyContext::external_dummies_of(arena),
     };
 
     for (index, graph_id) in plan.breadth_first_graphs.iter().copied().enumerate() {
@@ -12805,7 +12939,7 @@ fn order_hierarchical_layers_by_barycenter(
             arena.graphs[graph_id as usize].consider_model_order
         };
         let source_crossings = if model_order {
-            count_hierarchy_all_p3_crossings(arena, graph_id, &context.use_bottom_up)
+            count_hierarchy_all_p3_crossings(arena, graph_id, &context)
         } else {
             1
         };
@@ -12935,10 +13069,8 @@ fn capture_hierarchy_p3_order(
     hierarchy: &BarycenterHierarchyContext,
 ) -> Vec<P3OrderSnapshot> {
     let mut snapshots = vec![capture_p3_order(arena, graph_id)];
-    for node in arena.nodes.iter().filter(|node| node.graph == graph_id) {
-        if let Some(child) = node.nested_graph
-            && !hierarchy.use_bottom_up.get(&child).copied().unwrap_or(true)
-        {
+    for &child in hierarchy.children(arena, graph_id) {
+        if !hierarchy.use_bottom_up.get(&child).copied().unwrap_or(true) {
             snapshots.extend(capture_hierarchy_p3_order(arena, child, hierarchy));
         }
     }
@@ -12992,8 +13124,7 @@ fn minimize_hierarchical_randomized_scope(
             },
         )?;
         did_sweep = true;
-        let mut crossings =
-            count_hierarchy_all_p3_crossings(arena, graph_id, &hierarchy.use_bottom_up);
+        let mut crossings = count_hierarchy_all_p3_crossings(arena, graph_id, hierarchy);
         #[cfg(feature = "diagnostic-traces")]
         crate::trace::emit_value(
             "ordering",
@@ -13024,7 +13155,7 @@ fn minimize_hierarchical_randomized_scope(
                     hierarchy_first_sweep: Some(false),
                 },
             )?;
-            crossings = count_hierarchy_all_p3_crossings(arena, graph_id, &hierarchy.use_bottom_up);
+            crossings = count_hierarchy_all_p3_crossings(arena, graph_id, hierarchy);
             #[cfg(feature = "diagnostic-traces")]
             crate::trace::emit_value(
                 "ordering",
@@ -13064,12 +13195,32 @@ fn minimize_hierarchical_randomized_scope(
 /// Orders a deferred child's external boundary from the owning node's
 /// current port list before sweeping into it. CrossMinUtil preserves EAST
 /// order and reverses WEST order, independent of coordinate values.
+#[cfg(test)]
 fn sort_external_boundary_from_parent_ports(
     arena: &mut LayeredArena,
     parent: LNodeId,
     child_graph: LGraphId,
     boundary_layer: LayerId,
     forward: bool,
+) {
+    let external = graph_external_dummies(arena, child_graph);
+    sort_external_boundary_from_parent_port_dummies(
+        arena,
+        parent,
+        boundary_layer,
+        forward,
+        &external,
+    );
+}
+
+/// Orders the boundary layer from `external`, the child graph's
+/// `(dummy, parent port)` pairs as [`graph_external_dummies`] lists them.
+fn sort_external_boundary_from_parent_port_dummies(
+    arena: &mut LayeredArena,
+    parent: LNodeId,
+    boundary_layer: LayerId,
+    forward: bool,
+    external: &[(LNodeId, LPortId)],
 ) {
     let side = if forward {
         PortSide::West
@@ -13086,13 +13237,11 @@ fn sort_external_boundary_from_parent_ports(
         ports.reverse();
     }
     let mut by_origin = BTreeMap::new();
-    for (dummy, origin) in &arena.external_port_origins {
-        if arena.nodes[*dummy as usize].graph == child_graph {
-            assert!(
-                by_origin.insert(*origin, *dummy).is_none(),
-                "layered: a parent port must identify one child boundary dummy"
-            );
-        }
+    for (dummy, origin) in external {
+        assert!(
+            by_origin.insert(*origin, *dummy).is_none(),
+            "layered: a parent port must identify one child boundary dummy"
+        );
     }
     let ordered = ports
         .into_iter()
@@ -13148,13 +13297,14 @@ fn sweep_deferred_children(
                     arena.nodes[*first as usize].node_type != LayeredNodeType::ExternalPort
                 })
         });
+        let external = hierarchy.external_dummies(arena, child_graph).to_vec();
         if !randomize_boundary && let Some(boundary_layer) = boundary_layer {
-            sort_external_boundary_from_parent_ports(
+            sort_external_boundary_from_parent_port_dummies(
                 arena,
                 node_id,
-                child_graph,
                 *boundary_layer,
                 forward,
+                &external,
             );
         }
         let node_relative_port_ranks = hierarchy
@@ -13178,7 +13328,7 @@ fn sweep_deferred_children(
         );
         hierarchy.randoms.insert(child_graph, Some(random));
         result?;
-        sort_parent_ports_by_external_dummy_order(arena, child_graph, node_id, forward)?;
+        sort_parent_ports_by_external_dummies(arena, child_graph, node_id, forward, &external)?;
     }
     Ok(())
 }
@@ -13952,7 +14102,7 @@ fn count_p3_all_crossings(arena: &LayeredArena, graph_id: LGraphId) -> usize {
             has_north_south_ports[layer_index] |= node.node_type == LayeredNodeType::NorthSouthPort;
             for port_id in &node.ports {
                 let port = &arena.ports[*port_id as usize];
-                let degree = p3_connected_edges(arena, *port_id).len();
+                let degree = p3_connected_degree(arena, *port_id);
                 if degree > 1 {
                     if port.side == PortSide::East {
                         has_hyper_edges_east[layer_index] = true;
@@ -13997,18 +14147,20 @@ fn count_p3_all_crossings(arena: &LayeredArena, graph_id: LGraphId) -> usize {
 fn count_hierarchy_all_p3_crossings(
     arena: &LayeredArena,
     graph_id: LGraphId,
-    use_bottom_up: &BTreeMap<LGraphId, bool>,
+    hierarchy: &BarycenterHierarchyContext,
 ) -> usize {
     let mut crossings = count_p3_all_crossings(arena, graph_id);
-    for node in arena.nodes.iter().filter(|node| node.graph == graph_id) {
-        let Some(child_graph) = node.nested_graph else {
-            continue;
-        };
+    for &child_graph in hierarchy.children(arena, graph_id) {
         // GraphInfoHolder stores UseBottomUp at initialization. A sweep can
         // change the decider's path counts by reordering in-layer dependencies,
         // but the child must still contribute to its original sweep scope.
-        if !use_bottom_up.get(&child_graph).copied().unwrap_or(true) {
-            crossings += count_hierarchy_all_p3_crossings(arena, child_graph, use_bottom_up);
+        if !hierarchy
+            .use_bottom_up
+            .get(&child_graph)
+            .copied()
+            .unwrap_or(true)
+        {
+            crossings += count_hierarchy_all_p3_crossings(arena, child_graph, hierarchy);
         }
     }
     crossings
@@ -14142,15 +14294,21 @@ impl P3CrossingsCounter {
             Box::new((0..nodes.len()).rev())
         };
         for node_index in node_indices {
-            let mut node_ports = p3_node_ports_on_side(arena, nodes[node_index], side);
+            let node_ports = p3_node_ports_on_side_slice(arena, nodes[node_index], side);
+            debug_assert_eq!(
+                node_ports,
+                p3_node_ports_on_side(arena, nodes[node_index], side).as_slice()
+            );
             let reverse =
                 (side == PortSide::East && !top_down) || (side != PortSide::East && top_down);
-            if reverse {
-                node_ports.reverse();
-            }
-            for port_id in node_ports {
+            let mut place = |port_id: LPortId| {
                 self.port_positions[port_id as usize] = ports.len();
                 ports.push(port_id);
+            };
+            if reverse {
+                node_ports.iter().rev().copied().for_each(&mut place);
+            } else {
+                node_ports.iter().copied().for_each(&mut place);
             }
         }
     }
@@ -14306,6 +14464,35 @@ fn p3_node_ports_on_side(arena: &LayeredArena, node_id: LNodeId, side: PortSide)
         }
     }
     result
+}
+
+/// `p3_connected_edges(arena, port_id).len()` without collecting the edges.
+fn p3_connected_degree(arena: &LayeredArena, port_id: LPortId) -> usize {
+    let port = &arena.ports[port_id as usize];
+    port.incoming_edges
+        .iter()
+        .chain(&port.outgoing_edges)
+        .filter(|edge_id| arena.edges[**edge_id as usize].active)
+        .count()
+}
+
+/// The ports [`p3_node_ports_on_side`] returns, borrowed: the first run of
+/// `side` ports in the node's port list.
+fn p3_node_ports_on_side_slice(
+    arena: &LayeredArena,
+    node_id: LNodeId,
+    side: PortSide,
+) -> &[LPortId] {
+    let ports = &arena.nodes[node_id as usize].ports;
+    let on_side = |port_id: &LPortId| arena.ports[*port_id as usize].side == side;
+    let Some(start) = ports.iter().position(on_side) else {
+        return &[];
+    };
+    let length = ports[start..]
+        .iter()
+        .position(|port_id| !on_side(port_id))
+        .unwrap_or(ports.len() - start);
+    &ports[start..start + length]
 }
 
 fn p3_connected_edges(arena: &LayeredArena, port_id: LPortId) -> Vec<LEdgeId> {
@@ -15151,15 +15338,50 @@ impl BkGraph {
                 node_position.insert(node_id, position);
             }
         }
-        let reversed = bk_reversed(arena, &node_layer);
+        // elk-go reaches a graph's edges through its own layers' nodes and
+        // ports. The arena keeps every nested graph's edges together, so
+        // select this graph's share in one pass, keeping edge order: the
+        // active edges with an endpoint in a layer of this graph. The
+        // orientation vote and the incidence lists only ever look at those.
+        let mut dense_layer = vec![NOT_IN_BK_GRAPH; arena.nodes.len()];
+        for (&node_id, &layer_index) in &node_layer {
+            if let Some(slot) = dense_layer.get_mut(node_id as usize) {
+                *slot = layer_index;
+            }
+        }
+        let layer_of = |node_id: LNodeId| {
+            dense_layer
+                .get(node_id as usize)
+                .copied()
+                .filter(|&layer_index| layer_index != NOT_IN_BK_GRAPH)
+        };
+        let local_edges = arena
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| {
+                edge.active && (layer_of(edge.source).is_some() || layer_of(edge.target).is_some())
+            })
+            .map(|(edge_id, _)| edge_id as LEdgeId)
+            .collect::<Vec<_>>();
+        debug_assert!(
+            node_layer
+                .keys()
+                .all(|node_id| (*node_id as usize) < arena.nodes.len()),
+            "layered: BK layer member outside the node arena"
+        );
+        let reversed = bk_reversed(arena, &local_edges, layer_of);
         Ok(Self {
+            incidence: BkIncidence::new(arena, &local_edges, node_layer.keys().copied()),
             node_layer,
             node_position,
             reversed,
-            incidence: BkIncidence::new(arena),
         })
     }
 }
+
+/// Dense-table marker for an arena node outside the graph being placed.
+const NOT_IN_BK_GRAPH: usize = usize::MAX;
 
 fn build_bk_alignment_in(
     arena: &LayeredArena,
@@ -16784,7 +17006,13 @@ fn candidate_order_is_valid(
     true
 }
 
-fn bk_reversed(arena: &LayeredArena, node_layer: &BTreeMap<LNodeId, usize>) -> bool {
+/// `local_edges` are the active edges with an endpoint in the graph, in edge
+/// order, and `layer_of` gives a node's layer index within the graph.
+fn bk_reversed(
+    arena: &LayeredArena,
+    local_edges: &[LEdgeId],
+    layer_of: impl Fn(LNodeId) -> Option<usize>,
+) -> bool {
     // Some Rust layer builders retain ranks in reverse source order. Infer
     // that orientation from the active semantic edges. External-port edges
     // can point against the main graph flow, so use normal-to-normal edges
@@ -16792,11 +17020,14 @@ fn bk_reversed(arena: &LayeredArena, node_layer: &BTreeMap<LNodeId, usize>) -> b
     let orientation_votes = |normal_nodes_only: bool| {
         let mut forward = 0usize;
         let mut backward = 0usize;
-        for edge in arena.edges.iter().filter(|edge| edge.active) {
-            let Some(&source_layer) = node_layer.get(&edge.source) else {
+        for edge in local_edges
+            .iter()
+            .map(|edge_id| &arena.edges[*edge_id as usize])
+        {
+            let Some(source_layer) = layer_of(edge.source) else {
                 continue;
             };
-            let Some(&target_layer) = node_layer.get(&edge.target) else {
+            let Some(target_layer) = layer_of(edge.target) else {
                 continue;
             };
             if source_layer == target_layer {
@@ -16828,22 +17059,57 @@ fn bk_reversed(arena: &LayeredArena, node_layer: &BTreeMap<LNodeId, usize>) -> b
     backward > forward
 }
 
-/// Active edges incident to each arena node, in ascending edge order: the
-/// sequence `LayeredArena::connected_edges` yields, gathered in one pass over
-/// the edges instead of one pass per node.
+/// Active edges incident to each node of one graph, in ascending edge order:
+/// the sequence `LayeredArena::connected_edges` yields for that node, gathered
+/// in one pass over the graph's edges instead of one arena pass per node.
 struct BkIncidence {
     offsets: Vec<u32>,
     edges: Vec<LEdgeId>,
+    /// The nodes whose lists are complete, the only ones it may be asked for.
+    #[cfg(debug_assertions)]
+    members: BTreeSet<LNodeId>,
 }
 
 impl BkIncidence {
-    fn new(arena: &LayeredArena) -> Self {
+    /// Incidence lists for `nodes`, from one pass over the arena's edges.
+    fn for_nodes(arena: &LayeredArena, nodes: &[LNodeId]) -> Self {
+        let mut member = vec![false; arena.nodes.len()];
+        for &node in nodes {
+            if let Some(slot) = member.get_mut(node as usize) {
+                *slot = true;
+            }
+        }
+        let in_set = |node: LNodeId| member.get(node as usize).copied().unwrap_or(false);
+        let local_edges = arena
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| edge.active && (in_set(edge.source) || in_set(edge.target)))
+            .map(|(edge_id, _)| edge_id as LEdgeId)
+            .collect::<Vec<_>>();
+        Self::new(arena, &local_edges, nodes.iter().copied())
+    }
+
+    /// `local_edges` are the active edges with an endpoint among `members`,
+    /// in edge order.
+    fn new(
+        arena: &LayeredArena,
+        local_edges: &[LEdgeId],
+        members: impl Iterator<Item = LNodeId>,
+    ) -> Self {
+        #[cfg(not(debug_assertions))]
+        let _ = members;
         let mut offsets = vec![0_u32; arena.nodes.len() + 2];
         let endpoints = |edge: &LEdge| {
             let target = (edge.target != edge.source).then_some(edge.target);
             [Some(edge.source), target].into_iter().flatten()
         };
-        for edge in arena.edges.iter().filter(|edge| edge.active) {
+        let local = || {
+            local_edges
+                .iter()
+                .map(|&edge_id| (edge_id, &arena.edges[edge_id as usize]))
+        };
+        for (_, edge) in local() {
             for node in endpoints(edge) {
                 if let Some(count) = offsets.get_mut(node as usize + 2) {
                     *count += 1;
@@ -16854,19 +17120,21 @@ impl BkIncidence {
             offsets[index] += offsets[index - 1];
         }
         let mut edges = vec![0; offsets[offsets.len() - 1] as usize];
-        for (edge_id, edge) in arena.edges.iter().enumerate() {
-            if !edge.active {
-                continue;
-            }
+        for (edge_id, edge) in local() {
             for node in endpoints(edge) {
                 if let Some(next) = offsets.get_mut(node as usize + 1) {
-                    edges[*next as usize] = edge_id as LEdgeId;
+                    edges[*next as usize] = edge_id;
                     *next += 1;
                 }
             }
         }
         offsets.pop();
-        Self { offsets, edges }
+        Self {
+            offsets,
+            edges,
+            #[cfg(debug_assertions)]
+            members: members.collect(),
+        }
     }
 
     fn connected<'a>(
@@ -16874,6 +17142,24 @@ impl BkIncidence {
         arena: &'a LayeredArena,
         node: LNodeId,
     ) -> impl Iterator<Item = (LEdgeId, &'a LEdge)> + 'a {
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                self.members.contains(&node),
+                "layered: BK incidence queried outside its graph"
+            );
+            let expected = arena
+                .connected_edges(node)
+                .map(|(edge_id, _)| edge_id)
+                .collect::<Vec<_>>();
+            let range =
+                self.offsets[node as usize] as usize..self.offsets[node as usize + 1] as usize;
+            assert_eq!(
+                self.edges[range],
+                expected[..],
+                "layered: BK incidence differs"
+            );
+        }
         let range = match (
             self.offsets.get(node as usize),
             self.offsets.get(node as usize + 1),

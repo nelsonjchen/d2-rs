@@ -294,7 +294,7 @@ impl Builder<'_> {
         let fill = self.paint(none_if_empty(fill_raw), &format!("{object} fill"))?;
         let mut stroke = self.stroke(
             stroke_raw,
-            s.stroke_width,
+            s.rendered_stroke_width(),
             s.stroke_dash,
             LineCap::ROUND,
             LineJoin::ROUND,
@@ -518,7 +518,7 @@ impl Builder<'_> {
         let object = format!("shape {}", q(&s.id));
         let stroke = self.stroke(
             &s.stroke,
-            s.stroke_width,
+            s.rendered_stroke_width(),
             s.stroke_dash,
             LineCap::ROUND,
             LineJoin::ROUND,
@@ -1126,8 +1126,8 @@ impl Builder<'_> {
     ) -> Result<Node> {
         let endpoint_name = if target { "dst" } else { "src" };
         let arrow_id = format!("{}:{endpoint_name}-arrowhead", c.id);
-        let drawables =
-            arrowhead_drawables(arrowhead, &c.stroke, c.stroke_width).ok_or_else(|| {
+        let drawables = arrowhead_drawables(arrowhead, &c.stroke, c.rendered_stroke_width())
+            .ok_or_else(|| {
                 unsupported(
                     &format!("connection {}", q(&c.id)),
                     &format!("sketch arrowhead {arrowhead}"),
@@ -1269,16 +1269,16 @@ fn connection_drawable(path: &Path, max_sets: i64, max_ops: i64) -> Result<Drawa
     Ok(combined.expect("at least one painted segment"))
 }
 
-fn arrow_options(stroke: &str, width: i64, seed: f64) -> Options {
+fn arrow_options(stroke: &str, width: f64, seed: f64) -> Options {
     Options {
         stroke: Some(stroke.into()),
-        stroke_width: Some(width as f64),
+        stroke_width: Some(width),
         seed: Some(seed),
         ..Default::default()
     }
 }
 
-fn solid_arrow_options(stroke: &str, fill: &str, width: i64, weight: f64, seed: f64) -> Options {
+fn solid_arrow_options(stroke: &str, fill: &str, width: f64, weight: f64, seed: f64) -> Options {
     Options {
         fill: Some(fill.into()),
         fill_style: Some("solid".into()),
@@ -1287,7 +1287,8 @@ fn solid_arrow_options(stroke: &str, fill: &str, width: i64, weight: f64, seed: 
     }
 }
 
-fn arrowhead_drawables(arrowhead: &str, stroke: &str, width: i64) -> Option<Vec<Drawable>> {
+/// d2sketch.ArrowheadDrawablesWithWidth: fractional widths from animation frames.
+fn arrowhead_drawables(arrowhead: &str, stroke: &str, width: f64) -> Option<Vec<Drawable>> {
     let mut g = generator();
     let diamond = [
         [-20.0, 0.0],

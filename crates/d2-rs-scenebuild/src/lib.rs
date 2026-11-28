@@ -594,8 +594,18 @@ impl<'a> Builder<'a> {
                     "must be finite",
                 ));
             }
-            validate_route_coordinate(&object, &format!("{field}.x"), point.x, c.stroke_width)?;
-            validate_route_coordinate(&object, &format!("{field}.y"), point.y, c.stroke_width)?;
+            validate_route_coordinate(
+                &object,
+                &format!("{field}.x"),
+                point.x,
+                c.rendered_stroke_width(),
+            )?;
+            validate_route_coordinate(
+                &object,
+                &format!("{field}.y"),
+                point.y,
+                c.rendered_stroke_width(),
+            )?;
             if i > 0 {
                 let previous = route[i - 1].as_ref().expect("checked");
                 let (dx, dy) = (point.x - previous.x, point.y - previous.y);
@@ -774,13 +784,13 @@ impl<'a> Builder<'a> {
         let root_fill = self.paint(&root_shape.fill, "root fill")?;
         let root_stroke = self.stroke(
             &root_shape.stroke,
-            root_shape.stroke_width,
+            root_shape.rendered_stroke_width(),
             root_shape.stroke_dash,
             LineCap::BUTT,
             LineJoin::MITER,
             "root stroke",
         )?;
-        let stroke_padding = (root_shape.stroke_width as f64 / 2.0).ceil() as i64;
+        let stroke_padding = (root_shape.rendered_stroke_width() / 2.0).ceil() as i64;
         let Some((background_left, background_top, background_width, background_height)) =
             expand_dimensions(left, top, width, height, stroke_padding)
         else {
@@ -1067,7 +1077,7 @@ impl<'a> Builder<'a> {
         let fill = self.paint(&fill_value, &format!("shape {} fill", q(&s.id)))?;
         let stroke = self.stroke(
             &stroke_value,
-            s.stroke_width,
+            s.rendered_stroke_width(),
             s.stroke_dash,
             LineCap::BUTT,
             LineJoin::ROUND,
@@ -1327,26 +1337,26 @@ impl<'a> Builder<'a> {
     pub(crate) fn stroke(
         &self,
         raw: &str,
-        width: i64,
+        width: f64,
         dash: f64,
         cap: LineCap,
         join: LineJoin,
         description: &str,
     ) -> Result<Option<Stroke>> {
         let paint = self.paint(raw, description)?;
-        let Some(paint) = paint.filter(|_| width > 0) else {
+        let Some(paint) = paint.filter(|_| width > 0.0) else {
             return Ok(None);
         };
         let mut stroke = Stroke {
             paint: Some(paint),
-            width: width as f64,
+            width,
             cap,
             join,
             miter_limit: 4.0,
             ..Default::default()
         };
         if dash != 0.0 {
-            let (dash_size, gap_size) = svgpath::get_stroke_dash_attributes(width as f64, dash);
+            let (dash_size, gap_size) = svgpath::get_stroke_dash_attributes(width, dash);
             stroke.dashes = Some(vec![dash_size, gap_size]);
         }
         Ok(Some(stroke))
@@ -1418,8 +1428,16 @@ fn validate_shape_numbers(object: &str, s: &Shape) -> Result<()> {
             ));
         }
     }
+    if !d2_rs_target::valid_stroke_width_offset(s.stroke_width, s.stroke_width_offset) {
+        return Err(invalid_field(
+            object,
+            "strokeWidthOffset",
+            Some(&fv(s.stroke_width_offset)),
+            "must be subpixel and keep stroke width in range",
+        ));
+    }
     validate_opacity(object, s.opacity)?;
-    validate_dash(object, s.stroke_dash, s.stroke_width)?;
+    validate_dash(object, s.stroke_dash, s.rendered_stroke_width())?;
     if let Some(ratio) = s.content_aspect_ratio {
         if !finite(ratio) || ratio <= 0.0 {
             return Err(invalid_field(
@@ -1443,8 +1461,16 @@ fn validate_connection_numbers(object: &str, c: &Connection) -> Result<()> {
             "must be non-negative",
         ));
     }
+    if !d2_rs_target::valid_stroke_width_offset(c.stroke_width, c.stroke_width_offset) {
+        return Err(invalid_field(
+            object,
+            "strokeWidthOffset",
+            Some(&fv(c.stroke_width_offset)),
+            "must be subpixel and keep stroke width in range",
+        ));
+    }
     validate_opacity(object, c.opacity)?;
-    validate_dash(object, c.stroke_dash, c.stroke_width)?;
+    validate_dash(object, c.stroke_dash, c.rendered_stroke_width())?;
     if !finite(c.border_radius) || c.border_radius < 0.0 {
         return Err(invalid_field(
             object,
@@ -1491,7 +1517,7 @@ pub(crate) fn validate_opacity(object: &str, opacity: f64) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_dash(object: &str, dash: f64, stroke_width: i64) -> Result<()> {
+pub(crate) fn validate_dash(object: &str, dash: f64, stroke_width: f64) -> Result<()> {
     if !finite(dash) || dash < 0.0 {
         return Err(invalid_field(
             object,
@@ -1500,8 +1526,8 @@ pub(crate) fn validate_dash(object: &str, dash: f64, stroke_width: i64) -> Resul
             "must be finite and non-negative",
         ));
     }
-    if dash > 0.0 && stroke_width > 0 {
-        let (dash_size, gap_size) = svgpath::get_stroke_dash_attributes(stroke_width as f64, dash);
+    if dash > 0.0 && stroke_width > 0.0 {
+        let (dash_size, gap_size) = svgpath::get_stroke_dash_attributes(stroke_width, dash);
         if !finite(dash_size) || !finite(gap_size) || dash_size < 0.0 || gap_size < 0.0 {
             return Err(invalid_field(
                 object,
@@ -1543,7 +1569,8 @@ fn validate_text_numbers(object: &str, prefix: &str, text: &Text) -> Result<()> 
 }
 
 fn validate_shape_integer_bounds(object: &str, s: &Shape) -> Result<()> {
-    let half_stroke = s.stroke_width / 2 + s.stroke_width % 2;
+    let extent = d2_rs_target::stroke_width_extent(s.stroke_width, s.stroke_width_offset);
+    let half_stroke = extent / 2 + extent % 2;
     for (name, position, dimension) in [("pos.x", s.pos.x, s.width), ("pos.y", s.pos.y, s.height)] {
         if checked_sub(position, half_stroke, MIN_INT, MAX_INT).is_none() {
             return Err(invalid_field(
@@ -1577,9 +1604,9 @@ fn validate_route_coordinate(
     object: &str,
     field: &str,
     coordinate: f64,
-    stroke_width: i64,
+    stroke_width: f64,
 ) -> Result<()> {
-    let half_stroke = (stroke_width as f64 / 2.0).ceil();
+    let half_stroke = (stroke_width / 2.0).ceil();
     if coordinate.floor() - half_stroke <= MIN_INT as f64
         || coordinate.ceil() + half_stroke >= MAX_INT as f64
     {

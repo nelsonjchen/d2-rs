@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Port of d2lib/ink_transitions.go at D2 v0.10.0: underline and sketch fill
-//! progress between two authored boards.
+//! Port of d2lib/ink_transitions.go at D2 v0.10.0: underline, Markdown strike
+//! and sketch fill progress between two authored boards.
 
 use std::collections::HashMap;
 
+use d2_rs_text::d2fonts::FontStyle;
+use d2_rs_text::markdown_strike::{markdown_strike_changed, plain_markdown_strikes};
+
+use super::super::d2svg::markdown::ruler::{FontFamily, FontSpec, Ruler};
 use super::super::d2svg::{color, paint_validation};
 use super::super::{
     GoFloat, TargetDiagram, TargetMarkdownStrike, TargetShape, TargetSketchFillTransition,
@@ -35,48 +39,147 @@ struct Text<'a> {
     label: &'a str,
     language: &'a str,
     underline: bool,
+    font_family: &'a str,
+    font_size: i64,
+    bold: bool,
+    italic: bool,
 }
 
-/// labelInkPlanner.plan.
-fn plan_label(old: Text<'_>, next: Text<'_>) -> LabelInk {
-    if next.label.is_empty() {
-        return LabelInk::default();
+/// html.EscapeString.
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '\'' => out.push_str("&#39;"),
+            '"' => out.push_str("&#34;"),
+            _ => out.push(ch),
+        }
     }
-    if old.language != next.language {
-        let (plain, marked) = if next.language.is_empty() {
-            (&next, &old)
+    out
+}
+
+/// d2fonts family names as the d2target diagram stores them, including the
+/// families d2cli registers for --font-regular and --font-mono.
+fn board_family(name: Option<&str>, default: FontFamily) -> FontFamily {
+    match name {
+        Some("SourceSansPro") => FontFamily::SourceSansPro,
+        Some("SourceCodePro") => FontFamily::SourceCodePro,
+        Some("HandDrawn") => FontFamily::HandDrawn,
+        Some("custom") => FontFamily::Custom,
+        Some("customMono") => FontFamily::CustomMono,
+        _ => default,
+    }
+}
+
+/// labelInkPlanner.
+struct LabelInkPlanner<'a> {
+    board: &'a TargetDiagram,
+    fonts: &'a d2_rs_text::d2fonts::CustomFonts,
+    ruler: Option<Ruler>,
+}
+
+impl LabelInkPlanner<'_> {
+    /// labelInkPlanner.plainStrikeRanges.
+    fn plain_strike_ranges(&mut self, text: &Text<'_>, spans: &[[usize; 2]]) -> Vec<[f64; 2]> {
+        if spans == [[0, text.label.len()]] {
+            return vec![[0.0, 1.0]];
+        }
+        let mut family = board_family(self.board.font_family.as_deref(), FontFamily::SourceSansPro);
+        // D2_FONT_TO_FAMILY maps only "default" and "mono", and "default"
+        // keeps the board family.
+        if text.font_family.eq_ignore_ascii_case("mono") {
+            family = board_family(
+                self.board.mono_font_family.as_deref(),
+                FontFamily::SourceCodePro,
+            );
+        }
+        let style = if text.bold {
+            FontStyle::Bold
+        } else if text.italic {
+            FontStyle::Italic
         } else {
-            (&old, &next)
+            FontStyle::Regular
         };
-        if !plain.language.is_empty() || marked.language != "markdown" {
+        let fonts = self.fonts;
+        self.ruler
+            .get_or_insert_with(|| {
+                let mut ruler = Ruler::new();
+                ruler.set_custom_fonts(fonts);
+                ruler
+            })
+            .strike_advances(
+                text.label,
+                spans,
+                FontSpec::new(family, text.font_size, style),
+            )
+    }
+
+    /// labelInkPlanner.plan.
+    fn plan(&mut self, old: Text<'_>, next: Text<'_>) -> LabelInk {
+        if next.label.is_empty() {
             return LabelInk::default();
         }
-        let underline = old.underline != next.underline;
-        if !underline && !marked.label.contains(['~', '<']) {
-            return LabelInk::default();
+        if old.language != next.language {
+            let (plain, marked) = if next.language.is_empty() {
+                (&next, &old)
+            } else {
+                (&old, &next)
+            };
+            if !plain.language.is_empty() || marked.language != "markdown" {
+                return LabelInk::default();
+            }
+            let underline = old.underline != next.underline;
+            if !underline && !marked.label.contains(['~', '<']) {
+                return LabelInk::default();
+            }
+            let Some(spans) = plain_markdown_strikes(plain.label, marked.label) else {
+                return LabelInk::default();
+            };
+            if spans.is_empty() && !underline {
+                return LabelInk::default();
+            }
+            let mut change = LabelInk {
+                label: next.label.to_owned(),
+                underline,
+                ..Default::default()
+            };
+            if !spans.is_empty() {
+                if next.language == "markdown" {
+                    // Character data preserves literal punctuation across the Markdown parser.
+                    change.strike_from = format!("<p>{}</p>", escape_html(plain.label));
+                } else {
+                    change.plain_ranges = self.plain_strike_ranges(plain, &spans);
+                    if !change.plain_ranges.is_empty() {
+                        change.strike_from = marked.label.to_owned();
+                    } else if !underline {
+                        return LabelInk::default();
+                    }
+                }
+            }
+            return change;
         }
-        // textmeasure.PlainMarkdownStrikes, which matches the plain words
-        // against the rendered Markdown paragraph, is not ported yet.
-        return LabelInk::default();
+        match next.language {
+            "" | "markdown" => {}
+            _ => return LabelInk::default(),
+        }
+        let mut change = LabelInk::default();
+        if next.language == "markdown"
+            && old.label != next.label
+            && markdown_strike_changed(old.label, next.label)
+        {
+            change.strike_from = old.label.to_owned();
+        }
+        if old.label == next.label || !change.strike_from.is_empty() {
+            change.underline = old.underline != next.underline;
+        }
+        if change.underline || !change.strike_from.is_empty() {
+            change.label = next.label.to_owned();
+        }
+        change
     }
-    match next.language {
-        "" | "markdown" => {}
-        _ => return LabelInk::default(),
-    }
-    // textmeasure.MarkdownStrikeChanged is not ported yet; a strike-only
-    // Markdown edit keeps its endpoint ink.
-    let strike_from = String::new();
-    let mut change = LabelInk {
-        strike_from,
-        ..Default::default()
-    };
-    if old.label == next.label || !change.strike_from.is_empty() {
-        change.underline = old.underline != next.underline;
-    }
-    if change.underline || !change.strike_from.is_empty() {
-        change.label = next.label.to_owned();
-    }
-    change
 }
 
 /// sameSketchFill.
@@ -160,8 +263,14 @@ pub(super) fn plan(
     next: &TargetDiagram,
     sketch: bool,
     pencil_only: bool,
+    fonts: &d2_rs_text::d2fonts::CustomFonts,
 ) -> Option<BoardInk> {
     let mut ink = BoardInk::default();
+    let mut labels = LabelInkPlanner {
+        board: next,
+        fonts,
+        ruler: None,
+    };
     let shapes = shape_map(prev.shape_slice());
     // A step inherits paint samples from its parent or previous sibling. Its
     // predecessor on the playback timeline can instead be a layer or scenario.
@@ -189,16 +298,24 @@ pub(super) fn plan(
         }
         let mut edit = ShapeInk::default();
         if !pencil_only && s.shape_type != "class" && s.shape_type != "sql_table" {
-            edit.label = plan_label(
+            edit.label = labels.plan(
                 Text {
                     label: &old.label,
                     language: &old.language,
                     underline: old.underline,
+                    font_family: &old.font_family,
+                    font_size: old.font_size,
+                    bold: old.bold,
+                    italic: old.italic,
                 },
                 Text {
                     label: &s.label,
                     language: &s.language,
                     underline: s.underline,
+                    font_family: &s.font_family,
+                    font_size: s.font_size,
+                    bold: s.bold,
+                    italic: s.italic,
                 },
             );
         }
@@ -223,16 +340,24 @@ pub(super) fn plan(
             .collect();
         for c in next.connection_slice() {
             if let Some(old) = edges.get(c.id.as_str()) {
-                let mut edit = plan_label(
+                let mut edit = labels.plan(
                     Text {
                         label: &old.label,
                         language: &old.language,
                         underline: old.underline,
+                        font_family: &old.font_family,
+                        font_size: old.font_size,
+                        bold: old.bold,
+                        italic: old.italic,
                     },
                     Text {
                         label: &c.label,
                         language: &c.language,
                         underline: c.underline,
+                        font_family: &c.font_family,
+                        font_size: c.font_size,
+                        bold: c.bold,
+                        italic: c.italic,
                     },
                 );
                 // A plain linked connection label already has a permanent underline.

@@ -50,34 +50,41 @@ impl Viewports {
         }
     }
 
-    pub(super) fn group_pinned_boards(
+    /// markPinnedGIFBoards and gifViewports' link: a scenario shares its
+    /// parent's camera, and a step its predecessor's, when TALA continued
+    /// the layout (`LayoutContinuity`) or both boards honor a top-level pin.
+    /// A folder-only base has no camera to share.
+    pub(super) fn group_related_boards(
         &mut self,
         targets: &[&str],
         all_children: &[String],
         boards: &[GifSourceBoard],
     ) {
-        let pins: BTreeMap<_, _> = targets
+        let indices: BTreeMap<_, _> = targets
             .iter()
-            .zip(boards)
             .enumerate()
-            .filter(|(_, (_, board))| has_absolute_pin(board))
-            .map(|(index, (target, _))| (components(target), index))
+            .map(|(index, target)| (components(target), index))
             .collect();
+        let pinned: Vec<bool> = boards.iter().map(has_absolute_pin).collect();
+        let continued = |index: usize| boards[index].source.layout.0.target_layout_continuity;
+        let folder_only = |index: usize| boards[index].source.layout.0.nodes().next().is_none();
         let mut previous_steps = BTreeMap::new();
         for child in all_children {
             let path = components(child);
             let owner = &path[..path.len() - 2];
-            let index = pins.get(&path).copied();
+            let index = indices.get(&path).copied();
             let previous = match path[path.len() - 2].as_str() {
-                "scenarios" => pins.get(owner).copied(),
-                // An unpinned or folder-only step still ends the previous
-                // relationship. Nested groups maintain their own predecessor.
+                "scenarios" => indices.get(owner).copied(),
+                // Nested groups maintain their own predecessor.
                 "steps" => previous_steps
                     .insert(owner.to_vec(), index)
-                    .unwrap_or_else(|| pins.get(owner).copied()),
+                    .unwrap_or_else(|| indices.get(owner).copied()),
                 _ => None,
             };
-            if let Some((index, base)) = index.zip(previous) {
+            if let Some((index, base)) = index.zip(previous)
+                && !folder_only(base)
+                && (continued(index) || pinned[base] && pinned[index])
+            {
                 let group = *self.groups[base].get_or_insert(base);
                 self.groups[index] = Some(group);
             }

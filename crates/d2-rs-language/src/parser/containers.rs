@@ -353,6 +353,7 @@ impl<R: RuneReader> Parser<R> {
                 }
                 ArrayNodeBox {
                     null: value.null,
+                    suspension: value.suspension,
                     boolean: value.boolean,
                     number: value.number,
                     unquoted_string: value.unquoted_string,

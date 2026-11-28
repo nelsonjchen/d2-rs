@@ -321,11 +321,32 @@ impl Arena {
         }
         self.get_field_linear(map, path)
     }
+    /// d2ir Map.fieldName without variable names: a board keyword written
+    /// inside a shape's map names a literal field there (`x: {layers}`).
+    fn literal_field_name(&self, map: NodeId, name: &StringBox) -> bool {
+        let keyword = |name: &StringBox| {
+            name.unquoted_string.is_some() && name.with_scalar_bytes(reserved_bytes)
+        };
+        if !keyword(name)
+            || !name.with_scalar_bytes(|bytes| {
+                let lower = super::go_lowercase(bytes);
+                crate::ast::keywords::BOARD_KEYWORDS
+                    .iter()
+                    .any(|board| board.as_bytes() == lower.as_slice())
+            })
+            || !self.board_kind(map).is_empty()
+        {
+            return false;
+        }
+        self.parent(map)
+            .is_some_and(|parent| matches!(self.node(parent), Node::Field(f) if !keyword(&f.name)))
+    }
     fn get_field_linear(&self, map: NodeId, path: &[StringBox]) -> Option<NodeId> {
         let (name, rest) = path.split_first()?;
         if underscore(name) {
             return None;
         }
+        let name_unquoted = name.unquoted_string.is_some() && !self.literal_field_name(map, name);
         name.with_scalar_bytes(|name_bytes| {
             let name_reserved = reserved_bytes(name_bytes);
             for id in self.map_fields(map) {
@@ -339,9 +360,7 @@ impl Arena {
                 {
                     continue;
                 }
-                if name_reserved
-                    && f.name.unquoted_string.is_some() != name.unquoted_string.is_some()
-                {
+                if name_reserved && f.name.unquoted_string.is_some() != name_unquoted {
                     continue;
                 }
                 if rest.is_empty() {
@@ -398,7 +417,16 @@ impl Arena {
             map = self.parent_map(map)?;
         }
         let (name, rest) = path.split_first()?;
-        let field = self.lookup_field(map, name)?;
+        let field = if self.literal_field_name(map, name) {
+            let literal = crate::ast::DoubleQuotedString::flat(name.scalar_bytes());
+            let literal = StringBox {
+                double_quoted_string: Some(crate::ast::Shared::new(literal)),
+                ..Default::default()
+            };
+            self.lookup_field(map, &literal)?
+        } else {
+            self.lookup_field(map, name)?
+        };
         if rest.is_empty() {
             return Some(field);
         }

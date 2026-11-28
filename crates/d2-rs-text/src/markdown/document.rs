@@ -918,7 +918,12 @@ fn append_quote_contents(
 /// translated. The return keeps the arena alive with the root NodeId so callers
 /// can inspect the native AST and run later transforms.
 pub fn parse_document(source: &[u8]) -> (Context, NodeId) {
-    let mut context = Context::default();
+    parse_document_with(Context::default(), source)
+}
+
+/// parse_document with a prepared parser context, such as the state of the
+/// substitution parser's extra inline parser.
+pub(crate) fn parse_document_with(mut context: Context, source: &[u8]) -> (Context, NodeId) {
     let root = context.arena.insert(NodeKind::Document);
     let mut reader = Reader::new(source);
     loop {

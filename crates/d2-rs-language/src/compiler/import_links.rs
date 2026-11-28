@@ -82,7 +82,7 @@ impl Compiler {
             }
             let name = f.name.scalar_bytes();
             let unquoted = f.name.unquoted_string.is_some();
-            if name == b"link" && unquoted {
+            if unquoted && d2_rs_core::ir::go_lowercase(&name) == b"link" {
                 if !board.is_empty() {
                     self.errors.push(error(&self.arena.last_ref(field).unwrap().ast().unwrap(),"a board itself cannot be linked; only objects within a board can be linked"));
                     continue;
@@ -122,9 +122,8 @@ impl Compiler {
                     .iter()
                     .chain(link_path[1..].iter())
                     .cloned()
-                    .map(|s| ast::ValueBox::from_child(s).string_box())
                     .collect::<Vec<_>>();
-                self.set_import_link_value(field, crate::format::format_key_path(&extended));
+                self.set_import_link_value(field, super::compile::format_board_path(&extended));
             }
             if name == b"icon"
                 && unquoted

@@ -79,6 +79,17 @@ pub fn resolve_board_target(
         .string_ida()
         .filter(|parts| !parts.is_empty())
         .ok_or_else(|| BoardTargetError::InvalidKey("empty key".into()))?;
+    resolve_board_parts(compiler, root, &parts)
+        .ok_or_else(|| BoardTargetError::NotFound(parts.join(".")))
+}
+
+/// Resolve already split board names (a key's StringIDA), as d2compiler
+/// hasBoard and d2target GetBoard compare them: by exact scalar text.
+pub(super) fn resolve_board_parts(
+    compiler: &Compiler,
+    root: NodeId,
+    parts: &[String],
+) -> Option<NodeId> {
     fn child(compiler: &Compiler, map: NodeId, wrapper: &str, name: &str) -> Option<NodeId> {
         let wrapper_field = compiler
             .arena
@@ -88,9 +99,14 @@ pub fn resolve_board_target(
         };
         field.name.unquoted_string.as_ref()?;
         let wrapper_map = compiler.arena.map(wrapper_field)?;
-        let board = compiler
-            .arena
-            .get_field(wrapper_map, &[ast::raw_string_box(name, true)])?;
+        // GetBoard compares board names exactly (b.Name == name), whatever
+        // their quoting: `layers: {"STEPS"}` is the board named STEPS.
+        let Node::Map(wrapper_node) = compiler.arena.node(wrapper_map) else {
+            return None;
+        };
+        let board = wrapper_node.fields.iter().flatten().copied().find(|id| {
+            matches!(compiler.arena.node(*id), Node::Field(board) if board.name.scalar_string() == name)
+        })?;
         Some(compiler.arena.map(board).unwrap_or(board))
     }
     fn resolve(compiler: &Compiler, map: NodeId, parts: &[String]) -> Option<NodeId> {
@@ -121,7 +137,7 @@ pub fn resolve_board_target(
         }
         None
     }
-    resolve(compiler, root, &parts).ok_or_else(|| BoardTargetError::NotFound(parts.join(".")))
+    resolve(compiler, root, parts)
 }
 
 /// Return every layer/scenario/step board in source order, including mapless fields.

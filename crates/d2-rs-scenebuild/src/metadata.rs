@@ -92,7 +92,7 @@ impl Builder<'_> {
         self.validate_link_fields(object, &s.link, &s.tooltip)?;
         validate_link_tooltip_security(object, &s.link, &s.tooltip)?;
         let (url, target) = link_destination(&s.link);
-        let stroke_width = s.stroke_width as f64;
+        let stroke_width = s.rendered_stroke_width();
         Ok(LinkRegion {
             r#box: SceneBox {
                 x: s.pos.x as f64 - stroke_width,

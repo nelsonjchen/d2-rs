@@ -207,6 +207,8 @@ pub struct Shape {
     pub stroke_dash: f64,
     #[serde(rename = "strokeWidth")]
     pub stroke_width: i64,
+    #[serde(rename = "strokeWidthOffset", skip_serializing_if = "is_zero_f64")]
+    pub stroke_width_offset: f64,
     #[serde(rename = "borderRadius")]
     pub border_radius: i64,
     pub fill: String,
@@ -288,11 +290,30 @@ pub const SHAPE_IMAGE: &str = "image";
 pub const SHAPE_SEQUENCE_DIAGRAM: &str = "sequence_diagram";
 pub const SHAPE_HIERARCHY: &str = "hierarchy";
 
+/// render_validation.go ValidStrokeWidthOffset.
+pub fn valid_stroke_width_offset(width: i64, offset: f64) -> bool {
+    offset > -1.0
+        && offset < 1.0
+        && (width > 0 || width == 0 && offset >= 0.0)
+        && (width < i64::MAX || offset <= 0.0)
+}
+
+/// render_validation.go StrokeWidthExtent: a validated stroke rounded
+/// outward for integer layout bounds.
+pub fn stroke_width_extent(width: i64, offset: f64) -> i64 {
+    if offset > 0.0 { width + 1 } else { width }
+}
+
 pub const THREE_DEE_OFFSET: i64 = 15;
 pub const MULTIPLE_OFFSET: i64 = 10;
 pub const INNER_BORDER_OFFSET: i64 = 5;
 
 impl Shape {
+    /// Shape.RenderedStrokeWidth.
+    pub fn rendered_stroke_width(&self) -> f64 {
+        self.stroke_width as f64 + self.stroke_width_offset
+    }
+
     /// Shape.GetFontColor.
     pub fn font_color(&self) -> String {
         if self.type_ == SHAPE_CLASS || self.type_ == SHAPE_SQL_TABLE {
@@ -329,6 +350,8 @@ pub struct Connection {
     pub stroke_dash: f64,
     #[serde(rename = "strokeWidth")]
     pub stroke_width: i64,
+    #[serde(rename = "strokeWidthOffset", skip_serializing_if = "is_zero_f64")]
+    pub stroke_width_offset: f64,
     pub stroke: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub fill: String,
@@ -358,6 +381,11 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Connection.RenderedStrokeWidth.
+    pub fn rendered_stroke_width(&self) -> f64 {
+        self.stroke_width as f64 + self.stroke_width_offset
+    }
+
     pub fn route(&self) -> &[Option<GeoPoint>] {
         self.route.as_deref().unwrap_or_default()
     }

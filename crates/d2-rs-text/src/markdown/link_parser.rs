@@ -8,7 +8,7 @@ use super::{
     bytes::Bytes,
     closure::find_closure,
     context::{Context, NodeKind},
-    link::{normalize_reference_label, parse_link_destination, parse_link_title},
+    link::{normalize_reference_label, parse_link_destination_range, parse_link_title_ranges},
     text::{Index, is_space},
 };
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,9 @@ use std::{cell::RefCell, rc::Rc};
 pub struct ReferenceLink {
     pub typ: u8,
     pub value: Vec<u8>,
+    /// Goldmark v2 ReferenceLink.Value's first start to last stop.
+    #[serde(skip)]
+    pub value_span: Index,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Link {
@@ -25,6 +28,13 @@ pub struct Link {
     pub title: Option<Bytes>,
     pub reference: Option<Rc<RefCell<ReferenceLink>>>,
     pub position: isize,
+    /// Goldmark v2 Destination.Index(); a reference link shares its
+    /// definition's. Zero when the value is empty or owned.
+    #[serde(skip)]
+    pub destination_index: Index,
+    /// Goldmark v2 Title.Indices().
+    #[serde(skip)]
+    pub title_indices: Vec<Index>,
 }
 impl Default for Link {
     fn default() -> Self {
@@ -33,7 +43,16 @@ impl Default for Link {
             title: None,
             reference: None,
             position: -1,
+            destination_index: Index::default(),
+            title_indices: Vec::new(),
         }
+    }
+}
+/// substitutions.go markdownValueSpan: the first start to the last stop.
+fn ranges_span(indices: &[Index]) -> Index {
+    match (indices.first(), indices.last()) {
+        (Some(first), Some(last)) => Index::new(first.start, last.stop),
+        _ => Index::default(),
     }
 }
 impl Context {
@@ -76,20 +95,24 @@ impl Context {
         if block.peek() == b')' {
             block.advance(1);
         } else {
-            let (destination, ok) = parse_link_destination(block);
-            if !ok {
+            let Some(destination) = parse_link_destination_range(block) else {
                 return None;
-            }
-            data.destination = destination;
+            };
+            data.destination = Some(
+                block
+                    .source()
+                    .slice(destination.start as usize, destination.stop as usize),
+            );
+            data.destination_index = destination;
             block.skip_spaces();
             if block.peek() == b')' {
                 block.advance(1);
             } else {
-                let (title, ok) = parse_link_title(block);
-                if !ok {
+                let Some(title) = parse_link_title_ranges(block) else {
                     return None;
-                }
-                data.title = title.map(|v| Bytes::new(&v));
+                };
+                data.title = Some(Bytes::new(&title.bytes(&block.source().bytes())));
+                data.title_indices = title.indices().to_vec();
                 block.skip_spaces();
                 if block.peek() != b')' {
                     return None;
@@ -110,12 +133,13 @@ impl Context {
     ) -> (Option<NodeId>, bool) {
         let original = block.position().1;
         block.advance(1);
-        let Some(value) = find_closure(block, b'[', b']') else {
+        let Some(closure) = find_closure(block, b'[', b']') else {
             return (None, false);
         };
+        let value_span = ranges_span(closure.indices());
         let source = block.source();
         let source = source.bytes();
-        let mut value = value.bytes(&source);
+        let mut value = closure.bytes(&source);
         let mut typ = 1;
         if value.iter().all(|&b| is_space(b)) {
             value = block
@@ -129,9 +153,11 @@ impl Context {
         if value.len() > 999 {
             return (None, true);
         }
-        let Some(reference) = self.references.get(&normalize_reference_label(&value)) else {
+        let key = normalize_reference_label(&value);
+        let Some(reference) = self.references.get(&key) else {
             return (None, true);
         };
+        let (destination_index, title_indices) = self.references.indices(&key);
         let link = self.arena.insert(NodeKind::Link(Link::default()));
         self.process_link_label(parent, link, last);
         let r = reference.borrow();
@@ -141,8 +167,11 @@ impl Context {
             reference: Some(Rc::new(RefCell::new(ReferenceLink {
                 typ,
                 value: value.into_owned(),
+                value_span,
             }))),
             position: -1,
+            destination_index,
+            title_indices,
         });
         (Some(link), true)
     }
@@ -187,20 +216,18 @@ impl Context {
             block.set_position(saved.0, saved.1);
             let source = block.source();
             let source = source.bytes();
-            let value = block
-                .value_between(Index::new(
-                    self.link_label(last).segment.stop,
-                    segment.start,
-                ))
-                .bytes(&source);
+            let label_index = Index::new(self.link_label(last).segment.stop, segment.start);
+            let value = block.value_between(label_index).bytes(&source);
             if value.is_empty() || value.len() > 999 {
                 self.failed_link_label(last);
                 return None;
             }
-            let Some(reference) = self.references.get(&normalize_reference_label(&value)) else {
+            let key = normalize_reference_label(&value);
+            let Some(reference) = self.references.get(&key) else {
                 self.failed_link_label(last);
                 return None;
             };
+            let (destination_index, title_indices) = self.references.indices(&key);
             let link = self.arena.insert(NodeKind::Link(Link::default()));
             self.process_link_label(parent, link, last);
             let r = reference.borrow();
@@ -210,8 +237,11 @@ impl Context {
                 reference: Some(Rc::new(RefCell::new(ReferenceLink {
                     typ: 3,
                     value: value.into_owned(),
+                    value_span: label_index,
                 }))),
                 position: -1,
+                destination_index,
+                title_indices,
             });
             link
         };

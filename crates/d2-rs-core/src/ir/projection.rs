@@ -114,8 +114,27 @@ impl Arena {
         })
     }
 }
+/// d2ir edgeEndpointAST: a quoted reserved name or `_` keeps its quoting,
+/// every other part is re-spelled as a raw key string.
 fn canonical_path(path: &Option<Vec<Option<Child>>>) -> Shared<ast::KeyPath> {
-    Shared::new(ast::KeyPath::from_strings(path.iter().flatten().map(
-        |node| ast::ScalarBox::from_child(node.clone()).scalar_bytes(),
-    )))
+    let parts = path
+        .iter()
+        .flatten()
+        .map(|node| {
+            let part = ast::ValueBox::from_child(node.clone()).string_box();
+            let name = part.scalar_bytes();
+            if part.unquoted_string.is_none()
+                && (name == b"_"
+                    || std::str::from_utf8(&super::go_lowercase(&name))
+                        .is_ok_and(ast::keywords::is_reserved_keyword))
+            {
+                return Some(Shared::new(part));
+            }
+            Some(Shared::new(ast::raw_string_box(name, true)))
+        })
+        .collect::<Vec<_>>();
+    Shared::new(ast::KeyPath {
+        path: (!parts.is_empty()).then(|| parts.into()),
+        ..Default::default()
+    })
 }

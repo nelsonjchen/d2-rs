@@ -107,6 +107,10 @@ impl Context {
             let start = start as usize;
             let label = LinkValue::Source(definition.label);
             let destination = LinkValue::Source(SourceRanges::from_index(definition.destination));
+            let title_indices = definition
+                .title
+                .as_ref()
+                .map_or_else(Vec::new, |ranges| ranges.indices().to_vec());
             let title = definition.title.map(LinkValue::Source);
             let reference = Rc::new(RefCell::new(Reference {
                 label: Some(label.byte_slice(source)),
@@ -121,7 +125,8 @@ impl Context {
                     blank_previous_lines: start == 0 && blank,
                 },
             )));
-            self.references.add(reference);
+            self.references
+                .add_with_indices(reference, definition.destination, title_indices);
             self.set_node_position(ref_node, lines[start].start);
             let parent = self.arena.node(node).parent.expect("unattached paragraph");
             self.arena.insert_before(parent, Some(node), ref_node);

@@ -718,7 +718,16 @@ impl Compiler {
         if self.stopped() {
             return;
         }
-        if !variables.is_empty() {
+        // resolveMarkdown returns early only without names and without an
+        // escaped `\${` (d2ir/markdown.go).
+        if !variables.is_empty()
+            || block
+                .read()
+                .value
+                .as_bytes()
+                .windows(3)
+                .any(|window| window == b"\\${")
+        {
             let block_value = block.read().value.clone();
             let original = block_value.as_bytes();
             let remaining =

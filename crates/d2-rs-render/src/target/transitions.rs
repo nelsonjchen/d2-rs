@@ -11,6 +11,7 @@ use super::{GoFloat, GoSlice, TargetDiagram};
 mod grid;
 mod ink;
 mod step_opacity;
+mod structural;
 
 /// d2target.MaxTweenFrames.
 const MAX_TWEEN_FRAMES: usize = 120;
@@ -30,6 +31,10 @@ fn tween_frame_count(duration_ms: i64) -> usize {
 pub struct TransitionGraph {
     pub root_grid: bool,
     pub root_sequence: bool,
+    /// The board contains a sequence diagram, at the root or nested.
+    pub any_sequence: bool,
+    /// TALA continued the predecessor's layout (d2target LayoutContinuity).
+    pub layout_continuity: bool,
     /// Graph.Objects order.
     pub objects: Vec<TransitionObject>,
     /// Edges by target ID whose source or destination is a table row
@@ -186,6 +191,7 @@ struct Plan {
     opacity: Option<step_opacity::StepOpacity>,
     /// Logical predecessor required for structural effects.
     from: Option<BoardPath>,
+    structural: Option<structural::StructuralPlan>,
     bounds: Vec<i64>,
     /// Geometry elements per sample.
     cost: i64,
@@ -201,6 +207,42 @@ pub fn sample_board_transitions(
     sketch: bool,
     structural: bool,
 ) -> Result<(), String> {
+    sample_board_transitions_with_fonts(
+        root,
+        graph,
+        duration,
+        board_limit,
+        sketch,
+        structural,
+        &d2_rs_text::d2fonts::CustomFonts::default(),
+    )
+}
+
+/// sampleBoardTransitions with the CLI's custom fonts, which measure the
+/// struck words of a plain label.
+pub fn sample_board_transitions_with_fonts(
+    root: &mut TargetDiagram,
+    graph: &TransitionGraph,
+    duration: i64,
+    board_limit: i64,
+    sketch: bool,
+    structural: bool,
+    fonts: &d2_rs_text::d2fonts::CustomFonts,
+) -> Result<(), String> {
+    // d2lib compileBoard records TALA's continued layouts on the targets
+    // before any transition is planned.
+    fn mark_continuity(root: &mut TargetDiagram, path: &BoardPath, graph: &TransitionGraph) {
+        root.board_at_mut(path).layout_continuity |= graph.layout_continuity;
+        for group in 0..3u8 {
+            let count = root.board_at(path).group_slice(group).len();
+            for (index, child_graph) in graph.group(group).iter().enumerate().take(count) {
+                let mut child = path.clone();
+                child.push((group, index));
+                mark_continuity(root, &child, child_graph);
+            }
+        }
+    }
+    mark_continuity(root, &Vec::new(), graph);
     let mut step_plans: HashMap<BoardPath, Plan> = HashMap::new();
     visit(
         root,
@@ -210,7 +252,15 @@ pub fn sample_board_transitions(
         structural,
         &mut step_plans,
     );
-    sample_planned_transitions(root, duration, board_limit, sketch, false, step_plans)
+    sample_planned_transitions(
+        root,
+        duration,
+        board_limit,
+        sketch,
+        false,
+        step_plans,
+        fonts,
+    )
 }
 
 fn visit(
@@ -221,7 +271,6 @@ fn visit(
     structural: bool,
     step_plans: &mut HashMap<BoardPath, Plan>,
 ) {
-    let _ = (sketch, structural);
     let empty_graph = TransitionGraph::default();
     let step_count = root.board_at(path).group_slice(2).len();
     let mut prev = path.clone();
@@ -241,6 +290,23 @@ fn visit(
             let plan = step_plans.entry(next.clone()).or_default();
             plan.motion = Some(motion);
             plan.cost = cost;
+        } else if structural
+            && !root.board_at(&prev).is_folder_only
+            && !root.board_at(&next).is_folder_only
+            && let Some(plan) = structural::plan_structural_step(
+                root.board_at(&prev),
+                root.board_at(&next),
+                prev_graph,
+                next_graph,
+                sketch,
+            )
+        {
+            // A folder-only endpoint (an emptied step) needs the unported
+            // departure planner, so it never has a structural plan here.
+            let entry = step_plans.entry(next.clone()).or_default();
+            entry.cost = plan.cost;
+            entry.from = Some(prev.clone());
+            entry.structural = Some(plan);
         }
         // The structural TALA plans (planStructuralStep) are not ported yet,
         // so no sequence trace owns a step's message visibility.
@@ -274,6 +340,7 @@ fn sample_planned_transitions(
     sketch: bool,
     pencil_only: bool,
     mut step_plans: HashMap<BoardPath, Plan>,
+    fonts: &d2_rs_text::d2fonts::CustomFonts,
 ) -> Result<(), String> {
     struct Walk<'a> {
         plans: Vec<Plan>,
@@ -283,6 +350,7 @@ fn sample_planned_transitions(
         duration: i64,
         sketch: bool,
         pencil_only: bool,
+        fonts: &'a d2_rs_text::d2fonts::CustomFonts,
     }
     fn walk(root: &mut TargetDiagram, path: &BoardPath, state: &mut Walk<'_>) {
         let board = root.board_at(path);
@@ -318,6 +386,7 @@ fn sample_planned_transitions(
                     board,
                     state.sketch,
                     state.pencil_only,
+                    state.fonts,
                 )
             });
             if plan.motion.is_some()
@@ -367,6 +436,7 @@ fn sample_planned_transitions(
         duration,
         sketch,
         pencil_only,
+        fonts,
     };
     walk(root, &Vec::new(), &mut state);
     let Walk {
@@ -515,7 +585,18 @@ fn sample_plan(root: &mut TargetDiagram, plan: &Plan, duration: i64) {
         let base = opacity_frame.as_ref().unwrap_or(base);
         let mut frame = match &plan.motion {
             Some(motion) => motion.sample(base, ms, duration),
-            None => base.detached_sample(),
+            None => {
+                let mut frame = base.detached_sample();
+                if let Some(structural) = &plan.structural {
+                    if let Some(reveal) = &structural.reveal {
+                        reveal.apply(&mut frame, progress);
+                    }
+                    if let Some(sql_rows) = &structural.sql_rows {
+                        sql_rows.apply(&mut frame, progress);
+                    }
+                }
+                frame
+            }
         };
         if let Some(ink) = &plan.ink {
             ink.apply(&mut frame, progress);
@@ -559,13 +640,9 @@ fn frame_elements(board: &TargetDiagram) -> i64 {
 }
 
 fn lerp(start: f64, end: f64, t: f64) -> GoFloat {
-    // (1-t)*start + t*end. Go fuses the final multiply-add on arm64.
-    let rest = (1.0 - t) * start;
-    #[cfg(target_arch = "aarch64")]
-    let value = t.mul_add(end, rest);
-    #[cfg(not(target_arch = "aarch64"))]
-    let value = rest + t * end;
-    GoFloat(value)
+    // step_opacity.go:137 (1-t)*start + t*end: Go rounds t*end and fuses
+    // the first product on arm64 (FMADDD).
+    GoFloat(d2_rs_core::go_fmadd(1.0 - t, start, t * end))
 }
 
 #[cfg(test)]
@@ -593,6 +670,69 @@ mod tests {
 
     fn step(root: &TargetDiagram) -> &TargetDiagram {
         root.board_at(&[(2, 0)])
+    }
+
+    #[test]
+    fn a_new_wire_is_traced_from_its_source_on_a_continued_layout() {
+        // d2lib planStructuralStep -> planBoardReveal: a connection added
+        // between two stationary shapes grows from its tail, without its
+        // caption, after a first frame that shows the board being left.
+        let edge = serde_json::json!({
+            "id": "(a -> b)[0]", "src": "a", "dst": "b", "srcArrow": "none",
+            "dstArrow": "triangle", "route": [{"x": 50, "y": 20}, {"x": 250, "y": 20}],
+            "opacity": 1, "strokeWidth": 2, "stroke": "#000000", "label": "go",
+            "fontSize": 16, "labelWidth": 10, "labelHeight": 20
+        });
+        let shapes = vec![shape("a", 0, 1.0, false), shape("b", 250, 1.0, false)];
+        let json = serde_json::json!({
+            "name": "", "shapes": shapes.clone(), "connections": [], "root": {"id": "", "type": ""},
+            "steps": [{"name": "s", "shapes": shapes, "connections": [edge],
+                "root": {"id": "", "type": ""}, "layoutContinuity": true}]
+        });
+        let mut root = TargetDiagram::decode_json(&serde_json::to_vec(&json).unwrap())
+            .unwrap()
+            .unwrap();
+        sample_board_transitions(
+            &mut root,
+            &TransitionGraph::default(),
+            300,
+            MAX_RENDER_TARGET_BOARDS,
+            false,
+            true,
+        )
+        .unwrap();
+        let step = step(&root);
+        let frames: Vec<&TargetDiagram> = step
+            .tween_frame_slice()
+            .iter()
+            .map(|frame| frame.as_ref().unwrap())
+            .collect();
+        // min(MaxTweenFrames, ceil(60 fps * 300 ms)) samples.
+        assert_eq!(frames.len(), 18);
+        assert!(frames[0].connection_slice().is_empty());
+        let middle = &frames[9].connection_slice()[0];
+        let route = middle.route.as_deref().unwrap();
+        assert_eq!(route.len(), 2);
+        let tip = route[1].as_ref().unwrap();
+        assert!(tip.x.0 > 50.0 && tip.x.0 < 250.0, "{tip:?}");
+        assert_eq!(middle.motion_tip, "destination");
+        assert!(middle.label.is_empty());
+        assert!(step.layout_continuity);
+        // The same edit without a continued layout has no structural plan.
+        let mut root = TargetDiagram::decode_json(&serde_json::to_vec(&json).unwrap())
+            .unwrap()
+            .unwrap();
+        root.board_at_mut(&[(2, 0)]).layout_continuity = false;
+        sample_board_transitions(
+            &mut root,
+            &TransitionGraph::default(),
+            300,
+            MAX_RENDER_TARGET_BOARDS,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(root.board_at(&[(2, 0)]).tween_frames.is_none());
     }
 
     #[test]

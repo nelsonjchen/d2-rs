@@ -20,7 +20,7 @@ mod measure;
 #[path = "markdown/paint.rs"]
 mod paint;
 #[path = "markdown/ruler.rs"]
-mod ruler;
+pub(crate) mod ruler;
 
 pub(crate) use paint::MarkdownLayout;
 use paint::{ColorRole, PrimitiveKind};

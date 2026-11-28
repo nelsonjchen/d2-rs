@@ -384,6 +384,9 @@ impl Compiler {
             && let Some(primary) = f.primary
             && let Some(parent) = self.arena.parent_field(dst)
         {
+            // v0.10.0 copies the imported primary onto the spreading field
+            // (dstf.Primary_ = impnf.Primary_.Copy(dstf), d2ir/compile.go).
+            let primary = self.arena.copy(primary, Some(parent));
             let Node::Field(f) = self.arena.node_mut(parent) else {
                 unreachable!()
             };

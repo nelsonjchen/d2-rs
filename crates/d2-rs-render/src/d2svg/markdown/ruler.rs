@@ -355,6 +355,14 @@ impl Atlas {
     }
 }
 
+/// Ruler.Dot, prevR and the measured prefix of StrikeAdvances.
+#[derive(Default)]
+struct Pen {
+    dot: (f64, f64),
+    prev: Option<char>,
+    offset: usize,
+}
+
 /// textmeasure.Ruler restricted to the state LayoutMarkdown touches.
 pub(crate) struct Ruler {
     pub line_height_factor: f64,
@@ -461,6 +469,66 @@ impl Ruler {
             bounds = union4(bounds, glyph_bounds);
         }
         (bounds[2] - bounds[0], bounds[3] - bounds[1])
+    }
+
+    /// Ruler.StrikeAdvances: measure a plain run once, keeping kerning across
+    /// span boundaries, and return each span as fractions of the run's
+    /// advance. Invalid or empty spans return no ranges.
+    pub(crate) fn strike_advances(
+        &mut self,
+        text: &str,
+        spans: &[[usize; 2]],
+        font: FontSpec,
+    ) -> Vec<[f64; 2]> {
+        if font.size <= 0 {
+            return Vec::new();
+        }
+        // MeasurePrecise(font, "") loads the atlas and clears the pen.
+        self.atlas(font);
+        let mut pen = Pen::default();
+        let mut out = Vec::with_capacity(spans.len());
+        for &[start, end] in spans {
+            if start < pen.offset
+                || end <= start
+                || end > text.len()
+                || !text.is_char_boundary(start)
+                || !text.is_char_boundary(end)
+            {
+                return Vec::new();
+            }
+            let left = self.advance_to(&mut pen, text, start, font);
+            let right = self.advance_to(&mut pen, text, end, font);
+            if right > left {
+                out.push([left, right]);
+            }
+        }
+        let width = self.advance_to(&mut pen, text, text.len(), font);
+        if width <= 0.0 {
+            return Vec::new();
+        }
+        let mut ranges = Vec::with_capacity(out.len());
+        let mut end = 0.0_f64;
+        for [left, right] in out {
+            let (left, right) = (end.max(left / width), 1f64.min(right / width));
+            if right > left {
+                ranges.push([left, right]);
+                end = right;
+            }
+        }
+        ranges
+    }
+
+    /// drawBuf over text[offset..end], continuing the pen and kerning state.
+    fn advance_to(&mut self, pen: &mut Pen, text: &str, end: usize, font: FontSpec) -> f64 {
+        for r in text[pen.offset..end].chars() {
+            if self.control_rune(r, &mut pen.dot, font) {
+                continue;
+            }
+            self.atlases[&font].measure_rune(pen.prev, r, &mut pen.dot);
+            pen.prev = Some(r);
+        }
+        pen.offset = end;
+        pen.dot.0
     }
 
     /// Ruler.spaceWidth.

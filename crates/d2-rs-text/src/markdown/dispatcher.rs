@@ -112,6 +112,7 @@ impl Context {
                     let trigger = if space || (i == 0 && !punct) { b' ' } else { c };
                     if matches!(trigger, 96 | b'[' | b']' | b'!' | b'<' | b'*' | b'_')
                         || (trigger == b'~' && options.strikethrough)
+                        || (matches!(trigger, b'$' | b'\\') && self.reference_inline.is_some())
                     {
                         block.advance(n);
                         n = 0;
@@ -152,6 +153,7 @@ impl Context {
                                     None => None,
                                 }
                             }
+                            b'$' | b'\\' => self.parse_reference_inline(block),
                             _ => unreachable!(),
                         };
                         if let Some(node) = node {

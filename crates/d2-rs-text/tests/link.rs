@@ -661,16 +661,30 @@ fn compare_link_requests(select_kind: impl Fn(&str) -> bool) {
     assert!(!f.requests.is_empty());
     assert_eq!(f.requests.len(), f.results.len());
     let mut checked = 0;
+    // Report every failing case, counted by kind, before the first mismatch.
+    let mut failures = std::collections::BTreeMap::<&str, usize>::new();
+    let mut first = None;
     for (i, (q, expected)) in f.requests.iter().zip(&f.results).enumerate() {
         if !select_kind(&q.kind) {
             continue;
         }
         let actual =
             std::panic::catch_unwind(|| evaluate(q)).unwrap_or_else(|_| json!({"panic":true}));
-        assert_eq!(&actual, expected, "{} case {i}", q.kind);
+        if &actual != expected {
+            *failures.entry(q.kind.as_str()).or_default() += 1;
+            first.get_or_insert((i, actual, expected));
+        }
         checked += 1;
     }
     assert!(checked > 0);
+    if let Some((i, actual, expected)) = first {
+        let q = &f.requests[i];
+        assert_eq!(
+            &actual, expected,
+            "failures by kind {failures:?}; first: {} case {i}",
+            q.kind
+        );
+    }
 }
 
 fn is_link_value_parse(kind: &str) -> bool {

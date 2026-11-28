@@ -117,9 +117,17 @@ impl Compiler {
         if parts.is_empty() {
             return false;
         }
-        let first = parts[0].read().scalar_bytes();
+        let first = glob_filter_key(&parts[0].read());
         let map = context.read().scope_map.unwrap();
         let value = key.read().value.scalar_box();
+        // ampersandFilter rejects a composite filter before anything else.
+        if value.unbox().is_none() {
+            self.errors.push(error(
+                &ast::Child::Key(key),
+                "glob filters cannot be composites",
+            ));
+            return false;
+        }
         // Go globFilter: owner is the map's parent, or an edge endpoint.
         let mut owner = self.arena.parent(map).unwrap();
         let mut scope = Some(map);
@@ -144,7 +152,7 @@ impl Compiler {
             scope = self.arena.map(node);
             parts.remove(0);
             if parts.len() == 1 {
-                let second = parts[0].read().scalar_bytes();
+                let second = glob_filter_key(&parts[0].read());
                 if matches!(second.as_slice(), b"level" | b"leaf" | b"connected") {
                     return self.filter_property(&second, &value.scalar_bytes(), node, key.clone());
                 }
@@ -179,7 +187,7 @@ impl Compiler {
             }
             None => Vec::new(),
         };
-        let last = parts.last().unwrap().read().scalar_bytes();
+        let last = glob_filter_key(&parts.last().unwrap().read());
         // A missing or position-only label inherits the owner's primary or ID.
         if parts.len() == 1
             && last == b"label"
@@ -203,11 +211,7 @@ impl Compiler {
         }
         if endpoint
             && parts.len() > 1
-            && !(parts.len() == 2
-                && parts[0]
-                    .read()
-                    .scalar_bytes()
-                    .eq_ignore_ascii_case(b"style"))
+            && !(parts.len() == 2 && super::keyword(&parts[0].read()) == Some("style"))
         {
             return false;
         }
@@ -248,7 +252,9 @@ impl Compiler {
                 let Node::Field(f) = self.arena.node(p) else {
                     unreachable!()
                 };
-                if f.name.scalar_bytes() == b"root" {
+                // RelIDA stops at the board root (Field.Root: no parent),
+                // not at a shape that happens to be named root.
+                if self.arena.root(p) {
                     break;
                 }
                 prefix.insert(0, f.name.scalar_bytes());
@@ -318,10 +324,8 @@ impl Compiler {
                 let mut actual = 0;
                 let mut parent = self.arena.parent_field(node);
                 while let Some(p) = parent {
-                    let Node::Field(f) = self.arena.node(p) else {
-                        unreachable!()
-                    };
-                    if f.name.scalar_bytes() == b"root" || !self.arena.board_kind(p).is_empty() {
+                    // NodeBoardKind is a layer for the root field itself.
+                    if self.arena.root(p) || !self.arena.board_kind(p).is_empty() {
                         break;
                     }
                     actual += 1;
@@ -387,26 +391,45 @@ impl Compiler {
             return false;
         }
         let bytes = value.scalar_bytes();
+        let pattern = value.unquoted_string.as_ref().and_then(|us| {
+            us.read()
+                .pattern
+                .as_ref()
+                .map(|p| p.iter().map(|p| p.read().clone()).collect::<Vec<_>>())
+        });
+        // matchesFilterValue: a glob pattern matches each candidate value.
+        let matches = |candidate: &[u8]| match &pattern {
+            Some(pattern) => match_pattern(candidate, pattern),
+            None => candidate == bytes.as_slice(),
+        };
+        if let Some(primary) = &primary
+            && matches(primary)
+        {
+            return true;
+        }
         if let Some(composite) = composite
             && let Node::Array(a) = self.arena.node(composite)
         {
             for v in a.values.iter().flatten() {
                 if let Node::Scalar(s) = self.arena.node(*v)
-                    && s.value.scalar_bytes() == bytes
+                    && matches(&s.value.scalar_bytes())
                 {
                     return true;
                 }
             }
         }
-        let Some(primary) = primary else { return false };
-        if let Some(us) = value.unquoted_string
-            && let Some(pattern) = &us.read().pattern
-        {
-            return match_pattern(
-                &primary,
-                &pattern.iter().map(|p| p.read().clone()).collect::<Vec<_>>(),
-            );
-        }
-        primary == bytes
+        false
     }
+}
+
+/// d2ir globFilterKey: a quoted filter key names no property; an unquoted
+/// reserved keyword matches in any case.
+fn glob_filter_key(name: &ast::StringBox) -> Vec<u8> {
+    if name.unquoted_string.is_none() {
+        return Vec::new();
+    }
+    super::keyword(name).map_or_else(
+        || name.scalar_bytes(),
+        |keyword| keyword.as_bytes().to_vec(),
+    )
 }

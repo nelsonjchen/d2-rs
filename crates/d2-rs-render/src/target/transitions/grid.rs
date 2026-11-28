@@ -3,10 +3,14 @@
 //! grid_motion_edges.go, grid_handoff.go, grid_fold.go and grid_band.go at
 //! D2 v0.10.0.
 //!
-//! The arithmetic follows Go's evaluation order. Go contracts some of these
-//! multiply-adds on arm64; this port has been qualified on amd64 only.
+//! The arithmetic follows Go's evaluation order. Where the arm64 Go compiler
+//! contracts a multiply-add (FMADDD, FMSUBD, FNMSUBD in the v0.10.0 d2lib
+//! disassembly), the port uses d2_rs_core's go_fmadd family, which fuses on
+//! aarch64 only. Division by two compiles to a multiply by 0.5 and fuses too.
 
 use std::collections::{HashMap, HashSet};
+
+use d2_rs_core::{go_fmadd, go_fmsub, go_fnmsub};
 
 use super::super::d2svg::{geo, label, shape};
 use super::super::{
@@ -28,19 +32,24 @@ fn grid_ease(t: f64) -> f64 {
 }
 
 fn grid_lerp_int(a: i64, b: i64, t: f64) -> i64 {
-    (a as f64 + (b as f64 - a as f64) * t).round() as i64
+    go_fmadd(b as f64 - a as f64, t, a as f64).round() as i64
+}
+
+/// 1 - gridEase(t): the inlined product t*t*(3-2t) fuses into FMSUBD.
+fn grid_ease_complement(t: f64) -> f64 {
+    go_fmsub(t * t, 3.0 - 2.0 * t, 1.0)
 }
 
 /// Sample the same gesture forward for entry and backward for exit.
 fn grid_pop(visible: f64) -> (f64, f64) {
     let remaining = 1.0 - visible;
     (
-        1.0 - 0.60 * remaining * remaining,
+        go_fmsub(0.60 * remaining, remaining, 1.0),
         grid_ease(1f64.min(visible / 0.36)),
     )
 }
 
-fn same_slot(a: &TargetShape, b: &TargetShape) -> bool {
+pub(super) fn same_slot(a: &TargetShape, b: &TargetShape) -> bool {
     a.pos == b.pos && a.width == b.width && a.height == b.height
 }
 
@@ -703,13 +712,15 @@ impl GridMotion {
         if let Some(handoffs) = &self.handoffs {
             shapes = handoffs.apply(shapes, elapsed_ms, duration_ms);
             if let Some(visibility) = &mut visibility {
-                let t = grid_ease(grid_phase(
-                    elapsed,
-                    0.0,
-                    GRID_HANDOFF_MS.min(duration_ms) as f64,
-                ));
+                let t_phase = grid_phase(elapsed, 0.0, GRID_HANDOFF_MS.min(duration_ms) as f64);
+                let t = grid_ease(t_phase);
+                // grid_motion.go:371 1 - t fuses with gridEase's last product.
+                let t_square = t_phase * t_phase;
                 for pair in &handoffs.pairs {
-                    visibility.insert(pair.from.id.clone(), 1.0 - t);
+                    visibility.insert(
+                        pair.from.id.clone(),
+                        go_fmsub(t_square, 3.0 - 2.0 * t_phase, 1.0),
+                    );
                     visibility.insert(pair.to.id.clone(), t);
                 }
             }
@@ -768,11 +779,11 @@ impl GridMotion {
         }
         let p = item.pivot.as_ref().expect("membership items have a pivot");
         let (cx, cy) = (
-            p.pos.x as f64 + p.width as f64 / 2.0,
-            p.pos.y as f64 + p.height as f64 / 2.0,
+            go_fmadd(p.width as f64, 0.5, p.pos.x as f64),
+            go_fmadd(p.height as f64, 0.5, p.pos.y as f64),
         );
-        let mut x = cx + (s.pos.x as f64 - cx) * scale;
-        let mut y = cy + (s.pos.y as f64 - cy) * scale;
+        let mut x = go_fmadd(s.pos.x as f64 - cx, scale, cx);
+        let mut y = go_fmadd(s.pos.y as f64 - cy, scale, cy);
         if let Some(parent) = item.parent.as_ref().and_then(|p| self.items.get(p))
             && let (Some(parent_from), Some(parent_to)) = (&parent.from, &parent.to)
         {
@@ -833,9 +844,10 @@ fn scale_motion_shape(mut s: TargetShape, x: f64, y: f64, scale: f64, opacity: f
         s.motion_scale = GoFloat(scale);
     }
     if scale != 1.0 {
-        let stroke = (s.stroke_width as f64 + s.stroke_width_offset.0) * scale;
+        let rendered = s.stroke_width as f64 + s.stroke_width_offset.0;
         s.stroke_width = scaled(s.stroke_width);
-        s.stroke_width_offset = GoFloat(stroke - s.stroke_width as f64);
+        // grid_motion.go:428 FNMSUBD: rendered*scale - width in one rounding.
+        s.stroke_width_offset = GoFloat(go_fnmsub(rendered, scale, s.stroke_width as f64));
     }
     s.border_radius = scaled(s.border_radius);
     s.icon_border_radius = scaled(s.icon_border_radius);
@@ -874,10 +886,11 @@ impl GridBand {
         let (start, end) = GridBand::Open.window(duration);
         // Overlap the end of the slide with the beginning of the pop.
         let settled = 1.max(start + (end - start + 3) / 4);
-        let mut travel = grid_ease(grid_phase(elapsed as f64, 0.0, settled as f64));
+        let travel_phase = grid_phase(elapsed as f64, 0.0, settled as f64);
+        let mut travel = grid_ease(travel_phase);
         let (scale, opacity) = grid_pop(grid_phase(elapsed as f64, start as f64, end as f64));
         if self == GridBand::Close {
-            travel = 1.0 - travel;
+            travel = grid_ease_complement(travel_phase);
         }
         (travel, scale, opacity)
     }
@@ -1205,7 +1218,7 @@ impl GridMotion {
                     nodes,
                     child,
                     id,
-                    start + (end - start) * 0.5f64.max(fit),
+                    go_fmadd(end - start, 0.5f64.max(fit), start),
                 );
             }
         }
@@ -1270,8 +1283,8 @@ impl GridFold {
             return;
         }
         s.motion_label_top_left = Some(HashIntPoint {
-            x: (start.x + (end.x - start.x) * t).round() as i64,
-            y: (start.y + (end.y - start.y) * t).round() as i64,
+            x: go_fmadd(end.x - start.x, t, start.x).round() as i64,
+            y: go_fmadd(end.y - start.y, t, start.y).round() as i64,
         });
     }
 }
@@ -1563,7 +1576,7 @@ impl GridHandoff {
         // authored slot, including the glyphs' ascenders and descenders.
         let travel = 0f64
             .max((shell_label_height as f64).min((shell_height - shell_label_height) as f64 / 2.0));
-        let out = 1.0 - grid_ease(grid_phase(t, 0.18, 0.70));
+        let out = grid_ease_complement(grid_phase(t, 0.18, 0.70));
         let r#in = grid_ease(grid_phase(t, 0.30, 0.82));
         if out > 0.0 {
             shapes.push(handoff_text(
@@ -1666,7 +1679,7 @@ struct EdgePair {
     dst_anchor: String,
 }
 
-fn route_points(e: &TargetConnection) -> Option<Vec<geo::Point>> {
+pub(super) fn route_points(e: &TargetConnection) -> Option<Vec<geo::Point>> {
     e.route
         .as_deref()
         .unwrap_or_default()
@@ -1675,7 +1688,7 @@ fn route_points(e: &TargetConnection) -> Option<Vec<geo::Point>> {
         .collect()
 }
 
-fn set_route(e: &mut TargetConnection, points: &[geo::Point]) {
+pub(super) fn set_route(e: &mut TargetConnection, points: &[geo::Point]) {
     e.route = Some(GoSlice::from(
         points
             .iter()
@@ -1864,8 +1877,8 @@ fn grid_edge_revealed(
 
 fn grid_edge_center(s: &TargetShape) -> geo::Point {
     geo::Point::new(
-        s.pos.x as f64 + s.width as f64 / 2.0,
-        s.pos.y as f64 + s.height as f64 / 2.0,
+        go_fmadd(s.width as f64, 0.5, s.pos.x as f64),
+        go_fmadd(s.height as f64, 0.5, s.pos.y as f64),
     )
 }
 
@@ -1875,7 +1888,7 @@ fn grid_edge_border(s: &TargetShape, dx: f64, dy: f64) -> geo::Point {
         return c;
     }
     let ratio = 0.5 / (dx.abs() / s.width as f64).max(dy.abs() / s.height as f64);
-    let border = geo::Point::new(c.x + dx * ratio, c.y + dy * ratio);
+    let border = geo::Point::new(go_fmadd(dx, ratio, c.x), go_fmadd(dy, ratio, c.y));
     let b = geo::Box::new(
         geo::Point::new(s.pos.x as f64, s.pos.y as f64),
         s.width as f64,
@@ -1886,7 +1899,10 @@ fn grid_edge_border(s: &TargetShape, dx: f64, dy: f64) -> geo::Point {
     shape::trace_to_shape_border(
         outline.as_ref(),
         border,
-        geo::Point::new(c.x + dx * 2.0 * ratio, c.y + dy * 2.0 * ratio),
+        geo::Point::new(
+            go_fmadd(dx * 2.0, ratio, c.x),
+            go_fmadd(dy * 2.0, ratio, c.y),
+        ),
     )
 }
 
@@ -1902,7 +1918,7 @@ fn straight_grid_ports(
     if src_row >= 0.0 {
         a = geo::Point::new(
             src.pos.x as f64,
-            src.pos.y as f64 + src_row * src.height as f64,
+            go_fmadd(src_row, src.height as f64, src.pos.y as f64),
         );
         if facing > 0.0 {
             a.x += src.width as f64;
@@ -1911,7 +1927,7 @@ fn straight_grid_ports(
     if dst_row >= 0.0 {
         b = geo::Point::new(
             dst.pos.x as f64,
-            dst.pos.y as f64 + dst_row * dst.height as f64,
+            go_fmadd(dst_row, dst.height as f64, dst.pos.y as f64),
         );
         if facing < 0.0 {
             b.x += dst.width as f64;
@@ -1931,7 +1947,8 @@ fn straight_grid_ports(
     } else {
         b
     };
-    if (end.x - start.x) * dx + (end.y - start.y) * dy <= 0.0 {
+    // grid_motion_edges.go:262: arm64 rounds the x product and fuses the y one.
+    if go_fmadd(end.y - start.y, dy, (end.x - start.x) * dx) <= 0.0 {
         return None; // The outlines meet or overlap along this segment.
     }
     Some((start, end))
@@ -1965,10 +1982,10 @@ fn grid_row_crossing_route(
             return vec![port, geo::Point::new(port.x, mid_y)];
         }
         let port = geo::Point::new(
-            c.x + side * s.width as f64 / 2.0,
-            s.pos.y as f64 + row * s.height as f64,
+            go_fmadd(side * s.width as f64, 0.5, c.x),
+            go_fmadd(row, s.height as f64, s.pos.y as f64),
         );
-        let x = port.x + side * lead;
+        let x = go_fmadd(side, lead, port.x);
         vec![port, geo::Point::new(x, port.y), geo::Point::new(x, mid_y)]
     };
     let side = if grid_edge_center(src).x > grid_edge_center(dst).x {
@@ -2101,22 +2118,23 @@ impl EdgeLayout {
         if !self.edge.is_curve {
             let u = f * last as f64;
             let j = (u as usize).min(last - 1);
-            return r[j].interpolate(&r[j + 1], u - j as f64);
+            return r[j].interpolate(&r[j + 1], go_fnmsub(f, last as f64, j as f64));
         }
         let u = f * (last / 3) as f64;
         let j = (u as usize).min(last / 3 - 1);
-        let v = u - j as f64;
+        let v = go_fnmsub(f, (last / 3) as f64, j as f64);
         let w = 1.0 - v;
         let k = j * 3;
+        // grid_motion_edges.go:456: arm64 rounds the first term and fuses each
+        // later product into the running sum.
+        let bezier = |p0: f64, p1: f64, p2: f64, p3: f64| {
+            let sum = go_fmadd(3.0 * w * w * v, p1, w * w * w * p0);
+            let sum = go_fmadd(3.0 * w * v * v, p2, sum);
+            go_fmadd(v * v * v, p3, sum)
+        };
         geo::Point::new(
-            w * w * w * r[k].x
-                + 3.0 * w * w * v * r[k + 1].x
-                + 3.0 * w * v * v * r[k + 2].x
-                + v * v * v * r[k + 3].x,
-            w * w * w * r[k].y
-                + 3.0 * w * w * v * r[k + 1].y
-                + 3.0 * w * v * v * r[k + 2].y
-                + v * v * v * r[k + 3].y,
+            bezier(r[k].x, r[k + 1].x, r[k + 2].x, r[k + 3].x),
+            bezier(r[k].y, r[k + 1].y, r[k + 2].y, r[k + 3].y),
         )
     }
 }
@@ -2181,8 +2199,8 @@ impl EdgePair {
         let straight = old.straight && next.straight && same_ports;
         let switches = old.side != next.side && old.switches_row_face(next);
         if straight || switches && same_ports {
-            let src_row = old.src_row + (next.src_row - old.src_row) * t;
-            let dst_row = old.dst_row + (next.dst_row - old.dst_row) * t;
+            let src_row = go_fmadd(next.src_row - old.src_row, t, old.src_row);
+            let dst_row = go_fmadd(next.dst_row - old.dst_row, t, old.dst_row);
             if straight && let Some((start, end)) = straight_grid_ports(src, dst, src_row, dst_row)
             {
                 set_route(e, &[start, end]);
@@ -2236,10 +2254,10 @@ impl EdgePair {
                 old.point_at(i, f, compatible),
                 next.point_at(i, f, compatible),
             );
-            a.x += old_src.x + (old_dst.x - old_src.x) * f;
-            a.y += old_src.y + (old_dst.y - old_src.y) * f;
-            b.x += new_src.x + (new_dst.x - new_src.x) * f;
-            b.y += new_src.y + (new_dst.y - new_src.y) * f;
+            a.x += go_fmadd(old_dst.x - old_src.x, f, old_src.x);
+            a.y += go_fmadd(old_dst.y - old_src.y, f, old_src.y);
+            b.x += go_fmadd(new_dst.x - new_src.x, f, new_src.x);
+            b.y += go_fmadd(new_dst.y - new_src.y, f, new_src.y);
             let mut p = a.interpolate(&b, t);
             if let Some(map) = &map_row_x {
                 p.x = map(old_route[i].x);

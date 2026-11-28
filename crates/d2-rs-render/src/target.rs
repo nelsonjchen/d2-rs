@@ -512,12 +512,24 @@ impl TargetDiagram {
     /// Exact Diagram.Bytes input, including child boards in source traversal
     /// order. No layout, source reconstruction or SVG parsing participates.
     pub fn hash_input(&self) -> Result<Vec<u8>, serde_json::Error> {
+        // One scratch buffer serves every section's json.Marshal output.
+        fn section<T: serde::Serialize + ?Sized>(
+            bytes: &mut Vec<u8>,
+            json: &mut Vec<u8>,
+            value: &T,
+        ) -> Result<(), serde_json::Error> {
+            json.clear();
+            serde_json::to_writer(&mut *json, value)?;
+            escape_go_hash_json_into(bytes, json);
+            Ok(())
+        }
         let mut bytes = Vec::new();
-        bytes.extend(escape_go_hash_json(&serde_json::to_vec(&self.shapes)?));
-        bytes.extend(escape_go_hash_json(&serde_json::to_vec(&self.connections)?));
-        bytes.extend(escape_go_hash_json(&serde_json::to_vec(&self.root)?));
+        let mut json = Vec::new();
+        section(&mut bytes, &mut json, &self.shapes)?;
+        section(&mut bytes, &mut json, &self.connections)?;
+        section(&mut bytes, &mut json, &self.root)?;
         if let Some(config) = &self.config {
-            bytes.extend(escape_go_hash_json(&serde_json::to_vec(config)?));
+            section(&mut bytes, &mut json, config)?;
         }
         if self.tween_duration_ms != 0 {
             use std::io::Write as _;

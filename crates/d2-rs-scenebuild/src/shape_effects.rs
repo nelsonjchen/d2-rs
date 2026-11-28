@@ -592,6 +592,7 @@ fn validate_shape_effect_integer_bounds(object: &str, s: &Shape) -> Result<()> {
         }
         Ok(())
     };
+    let stroke_extent = d2_rs_target::stroke_width_extent(s.stroke_width, s.stroke_width_offset);
     if s.three_dee {
         let offset_y = if s.type_ == SHAPE_HEXAGON {
             THREE_DEE_OFFSET / 2
@@ -601,20 +602,16 @@ fn validate_shape_effect_integer_bounds(object: &str, s: &Shape) -> Result<()> {
         check(
             "pos.x",
             s.pos.x,
-            &[s.width, THREE_DEE_OFFSET, s.stroke_width],
+            &[s.width, THREE_DEE_OFFSET, stroke_extent],
         )?;
-        check("pos.y", s.pos.y, &[-offset_y, -s.stroke_width])?;
+        check("pos.y", s.pos.y, &[-offset_y, -stroke_extent])?;
     }
     if !s.three_dee && s.multiple {
-        check(
-            "pos.x",
-            s.pos.x,
-            &[s.width, MULTIPLE_OFFSET, s.stroke_width],
-        )?;
-        check("pos.y", s.pos.y, &[-MULTIPLE_OFFSET, -s.stroke_width])?;
+        check("pos.x", s.pos.x, &[s.width, MULTIPLE_OFFSET, stroke_extent])?;
+        check("pos.y", s.pos.y, &[-MULTIPLE_OFFSET, -stroke_extent])?;
     }
     if s.shadow {
-        let half_stroke = s.stroke_width / 2 + s.stroke_width % 2;
+        let half_stroke = stroke_extent / 2 + stroke_extent % 2;
         check("pos.x", s.pos.x, &[s.width, half_stroke, SHADOW_SIZE_X])?;
         check("pos.y", s.pos.y, &[s.height, half_stroke, SHADOW_SIZE_Y])?;
     }

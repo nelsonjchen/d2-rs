@@ -3479,25 +3479,61 @@ fn is_false_hash(value: &bool) -> bool {
 
 fn escape_go_hash_json(raw: &[u8]) -> Vec<u8> {
     let mut escaped = Vec::with_capacity(raw.len());
+    escape_go_hash_json_into(&mut escaped, raw);
+    escaped
+}
+
+/// encoding/json's HTML-safe escapes, appended to `out`. Unescaped runs are
+/// copied whole; only `&`, `<`, `>` and the lead byte of U+2028/U+2029 stop
+/// the scan.
+fn escape_go_hash_json_into(out: &mut Vec<u8>, raw: &[u8]) {
+    out.reserve(raw.len());
+    let mut start = 0;
     let mut index = 0;
-    while index < raw.len() {
-        let replacement = match raw[index] {
-            b'&' => Some(br"\u0026".as_slice()),
-            b'<' => Some(br"\u003c".as_slice()),
-            b'>' => Some(br"\u003e".as_slice()),
-            _ if raw[index..].starts_with("\u{2028}".as_bytes()) => Some(br"\u2028".as_slice()),
-            _ if raw[index..].starts_with("\u{2029}".as_bytes()) => Some(br"\u2029".as_slice()),
+    while let Some(offset) = raw[index..]
+        .iter()
+        .position(|&b| matches!(b, b'&' | b'<' | b'>' | 0xe2))
+    {
+        let at = index + offset;
+        let replacement = match raw[at] {
+            b'&' => Some((br"\u0026".as_slice(), 1)),
+            b'<' => Some((br"\u003c".as_slice(), 1)),
+            b'>' => Some((br"\u003e".as_slice(), 1)),
+            _ if raw[at..].starts_with("\u{2028}".as_bytes()) => Some((br"\u2028".as_slice(), 3)),
+            _ if raw[at..].starts_with("\u{2029}".as_bytes()) => Some((br"\u2029".as_slice(), 3)),
             _ => None,
         };
-        if let Some(replacement) = replacement {
-            escaped.extend_from_slice(replacement);
-            index += if raw[index] < 0x80 { 1 } else { 3 };
-        } else {
-            escaped.push(raw[index]);
-            index += 1;
+        index = at + 1;
+        if let Some((replacement, width)) = replacement {
+            out.extend_from_slice(&raw[start..at]);
+            out.extend_from_slice(replacement);
+            start = at + width;
+            index = start;
         }
     }
-    escaped
+    out.extend_from_slice(&raw[start..]);
+}
+
+#[cfg(test)]
+mod escape_go_hash_json_tests {
+    #[test]
+    fn escapes_html_bytes_and_line_separators_only() {
+        let raw = "a&b<c>d\u{2028}e\u{2029}f\u{2027}\u{e2}".as_bytes();
+        let mut tail = raw.to_vec();
+        tail.push(0xe2);
+        assert_eq!(
+            super::escape_go_hash_json(&tail),
+            [
+                br"a\u0026b\u003cc\u003ed\u2028e\u2029f".as_slice(),
+                "\u{2027}\u{e2}".as_bytes(),
+                &[0xe2],
+            ]
+            .concat()
+        );
+        let mut out = b"x".to_vec();
+        super::escape_go_hash_json_into(&mut out, b"plain");
+        assert_eq!(out, b"xplain");
+    }
 }
 
 fn parse_hash_f64(value: Option<&str>, default: f64) -> f64 {
@@ -4832,12 +4868,14 @@ pub fn render_d2svg_animated_with(
 /// d2lib.compileInput's post-layout transition settings: the compiled
 /// animate-duration and whether this export animates (CompileOptions
 /// AnimateTweens or a positive compiled interval).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct BoardTransitions {
     pub duration_ms: i64,
     pub sketch: bool,
     /// Structural plans run for TALA only.
     pub structural: bool,
+    /// --font-regular and its siblings, for measuring plain struck words.
+    pub custom_fonts: d2_rs_text::d2fonts::CustomFonts,
 }
 
 /// The d2graph facts of one laid-out board consulted by the transition
@@ -4851,6 +4889,9 @@ pub fn transition_graph(graph: &Graph) -> target::transitions::TransitionGraph {
     target::transitions::TransitionGraph {
         root_grid: graph.root_grid_rows.is_some() || graph.root_grid_columns.is_some(),
         root_sequence: graph.is_sequence_diagram(NodeId::ROOT),
+        any_sequence: graph.is_sequence_diagram(NodeId::ROOT)
+            || graph.nodes().any(|(id, _)| graph.is_sequence_diagram(id)),
+        layout_continuity: graph.target_layout_continuity,
         objects: graph
             .nodes()
             .map(|(_, node)| target::transitions::TransitionObject {
@@ -4912,13 +4953,14 @@ pub fn sampled_target_tree(
             .collect::<Result<Vec<_>, String>>()?;
         let graph =
             target::transitions::TransitionGraph::tree(&root_parts, boards).unwrap_or_default();
-        target::transitions::sample_board_transitions(
+        target::transitions::sample_board_transitions_with_fonts(
             &mut diagram,
             &graph,
             transitions.duration_ms,
             target::transitions::MAX_RENDER_TARGET_BOARDS,
             transitions.sketch,
             transitions.structural,
+            &transitions.custom_fonts,
         )?;
     }
     Ok(diagram)

@@ -141,7 +141,14 @@ pub fn evaluate(request: Request) -> Value {
                 if op.op == "append" {
                     arena.append_field(map, f)
                 } else if op.op == "insert" {
-                    arena.insert_field(map, op.index, f)
+                    // The hook inserts into m.Fields directly and only marks the
+                    // structure changed (tools/parser-oracle/main.go "insert"),
+                    // so the next indexed lookup rebuilds the field index.
+                    let Node::Map(m) = arena.node_mut(map) else {
+                        panic!()
+                    };
+                    m.fields.get_or_insert_default().insert(op.index, f);
+                    arena.mark_structure_changed(map);
                 } else {
                     let Node::Map(m) = arena.node_mut(map) else {
                         panic!()

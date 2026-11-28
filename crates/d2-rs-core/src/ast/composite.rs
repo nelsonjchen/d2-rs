@@ -35,11 +35,12 @@ ast_box!(MapNodeBox {
     comment: Comment => Comment, block_comment: BlockComment => BlockComment,
     substitution: Substitution => Substitution, import: Import => Import, map_key: Key => Key,
 });
-// Suspension intentionally has no slot in upstream ArrayNodeBox.
+// v0.10.0 ArrayNodeBox has a Suspension slot (d2ast.go ArrayNodeBox).
 ast_box!(ArrayNodeBox {
     comment: Comment => Comment, block_comment: BlockComment => BlockComment,
     substitution: Substitution => Substitution, import: Import => Import,
-    null: Null => Null, boolean: Boolean => Boolean, number: Number => Number,
+    null: Null => Null, suspension: Suspension => Suspension, boolean: Boolean => Boolean,
+    number: Number => Number,
     unquoted_string: UnquotedString => Unquoted, double_quoted_string: DoubleQuotedString => DoubleQuoted,
     single_quoted_string: SingleQuotedString => SingleQuoted, block_string: BlockString => Block,
     array: Array => Array, map: Map => Map,

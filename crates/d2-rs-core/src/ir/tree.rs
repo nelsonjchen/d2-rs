@@ -344,8 +344,9 @@ impl Arena {
             }
             if let Node::Field(field) = self.node(id)
                 && field.name.unquoted_string.is_some()
-                && field.name.scalar_bytes() == b"vars"
+                && super::go_lowercase(&field.name.scalar_bytes()) == b"vars"
             {
+                // d2ast.Keyword: unquoted, in any case (`Vars`).
                 return true;
             }
             let Some(parent) = self.parent(id) else {
