@@ -6,8 +6,8 @@ usage: feature-stress.py <d2-rs> [--go GO] [--sizes 10,100,1000] [--repeat 3] [-
 
 Each family maps n to a dict of input files (input.d2 plus any imports), the
 CLI layout and extra arguments, and the output extension. Rows report median
-CPU and peak RSS ratios and whether outputs are byte-identical (PDF embeds a
-date and is timed only). Flags: over Go, mismatch, Rust failure where Go
+CPU and peak RSS ratios and whether outputs are byte-identical (PDFs in
+scripts/pdfcanon.py's order-free canonical form, without fpdf map order or dates). Flags: over Go, mismatch, Rust failure where Go
 succeeds, Rust timeout, and CPU ratio growing with n. Outputs that differ
 (Go repeats disagreeing, or Rust differing from Go) are resampled, untimed,
 with the seedable-map oracle and classified by scripts/mapseed.py
@@ -18,6 +18,7 @@ mapseed-oracle-missing are flagged under that name.
 import argparse, hashlib, json, os, shutil, statistics, subprocess, sys, tempfile, time
 
 import mapseed
+import pdfcanon
 import references
 
 def objs(n, prefix="o"):
@@ -169,7 +170,10 @@ def run(binary, d, layout, args, ext, timeout, extra_env=None):
             return None
         time.sleep(0.005)
     ok = os.waitstatus_to_exitcode(status) == 0 and os.path.exists(out)
-    digest = hashlib.sha256(open(out, "rb").read()).hexdigest() if ok else None
+    data = open(out, "rb").read() if ok else None
+    if data is not None and out.endswith(".pdf"):
+        data = pdfcanon.canonical(data)  # fpdf map order and clock (scripts/pdfcanon.py)
+    digest = hashlib.sha256(data).hexdigest() if ok else None
     return ok, ru.ru_utime + ru.ru_stime, ru.ru_maxrss / 1024.0, digest, os.waitstatus_to_exitcode(status)
 
 def main():
@@ -209,7 +213,7 @@ def main():
             files = gen(n)
             identity = mapseed.identity(json.dumps(files, sort_keys=True), [f"--layout={layout}", *args, ext])
             resolution = None
-            if ext != "pdf" and all(x is not None and x[0] for x in g + r) and (
+            if all(x is not None and x[0] for x in g + r) and (
                     len({x[3] for x in g + r}) != 1 or registry.known(identity)):
                 def seeded(seed):
                     x = run(oracle.path, d, layout, args, ext, a.timeout, {mapseed.ENV: str(seed)})

@@ -4762,7 +4762,40 @@ pub fn d2svg_append_appendix(
     sketch: bool,
     svg: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let json = target_diagram_json(graph, result, labels, styles, options, sketch)?;
+    d2svg_append_appendix_with_source_config(
+        graph,
+        result,
+        labels,
+        styles,
+        options,
+        sketch,
+        SourceRenderConfig::default(),
+        svg,
+    )
+}
+
+/// [`d2svg_append_appendix`] for a board whose compiled root configuration
+/// enters its hash, as the rendered board's did.
+#[allow(clippy::too_many_arguments)]
+pub fn d2svg_append_appendix_with_source_config(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    options: &RenderOptions,
+    sketch: bool,
+    source_render_config: SourceRenderConfig,
+    svg: &[u8],
+) -> Result<Vec<u8>, String> {
+    let json = target_diagram_json_with_source_config(
+        graph,
+        result,
+        labels,
+        styles,
+        options,
+        sketch,
+        source_render_config,
+    )?;
     target::d2svg::append_cli_appendix(&json, options, svg)
 }
 

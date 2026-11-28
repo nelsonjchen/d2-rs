@@ -19,9 +19,15 @@ args = sys.argv[1:]
 if "fail" in mode:
     sys.stderr.write("err: input.d2:1:1: " + mode + "\\n"); sys.exit(1)
 out = args[-1]
-body = b"%PDF-1.3\\n/XObject <<\\n/Ia 3 0 R\\n/Ib 5 0 R\\n>>\\n" if out.endswith(".pdf") else b"<svg/>"
-if mode == "pdf-swapped":
-    body = b"%PDF-1.3\\n/XObject <<\\n/Ib 5 0 R\\n/Ia 3 0 R\\n>>\\n"
+body = b"<svg/>"
+if out.endswith(".pdf"):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("builder", {builder!r})
+    builder = importlib.util.module_from_spec(spec); spec.loader.exec_module(builder)
+    images, fonts = list(builder.IMAGES), list(builder.FONTS)
+    if mode == "pdf-other-order":
+        images, fonts = images[::-1], fonts[::-1]
+    body = builder.fpdf(images, fonts, image_bytes={{"Ie77b": b"other"}} if mode == "pdf-content" else None)
 if mode == "svg-other":
     body = b"<svg><g/></svg>"
 open(out, "wb").write(body)
@@ -48,7 +54,8 @@ class SurfaceSweepTests(unittest.TestCase):
 
     def fake(self, name, template, **fields):
         path = self.root / name
-        path.write_text(template.format(python=sys.executable, **fields))
+        builder = str(Path(__file__).with_name("test_pdfcanon.py"))
+        path.write_text(template.format(python=sys.executable, builder=builder, **fields))
         path.chmod(0o755)
         return str(path)
 
@@ -77,7 +84,9 @@ class SurfaceSweepTests(unittest.TestCase):
         pdf = SWEEP.case("t", "pdf", "a\n", fmt="pdf")
         self.assertTrue(pdf["clock"])
         self.assertIsNone(self.check(svg, "ok", "ok"))
-        self.assertEqual(self.check(pdf, "ok", "pdf-swapped"), "output-diff")
+        # fpdf map order is not a difference; PDF content is.
+        self.assertIsNone(self.check(pdf, "ok", "pdf-other-order"))
+        self.assertEqual(self.check(pdf, "ok", "pdf-content"), "output-diff")
         self.assertEqual(self.check(svg, "ok", "svg-other"), "output-diff")
         self.assertEqual(self.check(svg, "ok", "stdout"), "stdout-diff")
         self.assertEqual(self.check(svg, "ok", "fail-a"), "exit-diff")

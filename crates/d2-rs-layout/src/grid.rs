@@ -15,11 +15,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// The router d2cli's RouterResolver selects for direct grid-cell edges:
-/// TALA's standalone RouteEdges, or None for d2grid.RouteEdges.
+/// TALA's standalone RouteEdges, or None for d2grid.RouteEdges. It also
+/// routes the crossings restored into an object grid; the point is the cell
+/// area's origin, which d2grid routes in before fitting the container.
 pub(crate) type GridRouter<'a> = dyn Fn(
         &Graph,
         &mut LayoutResult,
         Option<NodeId>,
+        Point,
         &[(EdgeId, &d2_rs_core::Edge)],
     ) -> Result<(), LayoutError>
     + 'a;
@@ -2550,7 +2553,7 @@ fn route_grid_cells(
             return Ok(());
         }
         match router {
-            Some(router) => router(graph, result, scope, edges),
+            Some(router) => router(graph, result, scope, original_area.origin, edges),
             None => routing::route_edges(graph, result, edges, original_area.origin, cancellation),
         }
     };
@@ -2570,13 +2573,23 @@ fn route_grid_cells(
         route(graph, result, &edges)?;
     }
     if let Some(scope) = scope.filter(|_| placement.config.route_crossings) {
-        edges.extend(route_grid_crossings(
-            graph,
-            result,
-            scope,
-            original_area.origin,
-            cancellation,
-        )?);
+        match router {
+            // d2grid's fit receives the engine router's restored crossings.
+            Some(router) => {
+                let crossings = grid_crossings(graph, result, scope);
+                if !crossings.is_empty() {
+                    router(graph, result, Some(scope), original_area.origin, &crossings)?;
+                }
+                edges.extend(crossings);
+            }
+            None => edges.extend(route_grid_crossings(
+                graph,
+                result,
+                scope,
+                original_area.origin,
+                cancellation,
+            )?),
+        }
     }
     let bounds = if scope.is_some() {
         edges.iter().fold(placement.area, |bounds, &(id, _)| {
@@ -2592,15 +2605,13 @@ fn route_grid_cells(
     Ok(())
 }
 
-// Route the extracted edges after loop tracks and child diagrams are in place.
-// Their decorations must take part in this grid's fit before its parent packs it.
-fn route_grid_crossings<'a>(
+/// The edges LayoutNested restores into this grid: they join different cells
+/// and at least one endpoint lies inside a cell, in first-extraction order.
+fn grid_crossings<'a>(
     graph: &'a Graph,
-    result: &mut LayoutResult,
+    result: &LayoutResult,
     scope: NodeId,
-    origin: Point,
-    cancellation: Option<&CancellationToken>,
-) -> Result<Vec<(EdgeId, &'a d2_rs_core::Edge)>, LayoutError> {
+) -> Vec<(EdgeId, &'a d2_rs_core::Edge)> {
     let mut selected = graph
         .edges()
         .filter_map(|(id, edge)| {
@@ -2613,14 +2624,26 @@ fn route_grid_crossings<'a>(
             .then_some(id)
         })
         .collect::<Vec<_>>();
-    if selected.is_empty() {
-        return Ok(Vec::new());
-    }
     super::order_grid_crossings(graph, Some(scope), &mut selected);
-    let edges = selected
+    selected
         .into_iter()
         .map(|id| (id, &graph.edges[id.0 as usize]))
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+// Route the extracted edges after loop tracks and child diagrams are in place.
+// Their decorations must take part in this grid's fit before its parent packs it.
+fn route_grid_crossings<'a>(
+    graph: &'a Graph,
+    result: &mut LayoutResult,
+    scope: NodeId,
+    origin: Point,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<(EdgeId, &'a d2_rs_core::Edge)>, LayoutError> {
+    let edges = grid_crossings(graph, result, scope);
+    if edges.is_empty() {
+        return Ok(edges);
+    }
     let mut route_graph = Cow::Borrowed(graph);
     let mut local = super::empty_layout_result(&LayoutOptions::default());
     for &(id, edge) in &edges {

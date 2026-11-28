@@ -21,15 +21,14 @@ pub fn go_lowercase(bytes: &[u8]) -> Vec<u8> {
         .collect::<String>()
         .into_bytes()
 }
-/// Preserve Go's raw-byte consumption after case conversion, including its
-/// bounds panic when case-equivalent strings have incompatible byte lengths.
-pub fn match_pattern(mut text: &[u8], pattern: &[ByteString]) -> bool {
+/// Pinned v0.10.0 matchPattern: lowercase the text once, then match each
+/// part against the lowered text. Callers exclude reserved keywords.
+pub fn match_pattern(text: &[u8], pattern: &[ByteString]) -> bool {
     if pattern.is_empty() {
         return true;
     }
-    if reserved(text) {
-        return false;
-    }
+    let lowered = go_lowercase(text);
+    let mut text = lowered.as_slice();
     let mut i = 0;
     while i < pattern.len() {
         let part = pattern[i].as_bytes();
@@ -38,22 +37,23 @@ pub fn match_pattern(mut text: &[u8], pattern: &[ByteString]) -> bool {
                 return true;
             }
             let next = go_lowercase(pattern[i + 1].as_bytes());
-            let folded = go_lowercase(text);
             if i + 1 == pattern.len() - 1 {
-                return folded.ends_with(&next);
+                return text.ends_with(&next);
             }
+            // The earliest occurrence leaves the largest suffix to search.
             let index = if next.is_empty() {
                 Some(0)
             } else {
-                folded.windows(next.len()).position(|s| s == next)
+                text.windows(next.len()).position(|s| s == next)
             };
             let Some(index) = index else {
                 return false;
             };
-            text = &text[index + pattern[i + 1].as_bytes().len()..];
+            text = &text[index + next.len()..];
             i += 1;
         } else {
-            if !go_lowercase(text).starts_with(&go_lowercase(part)) {
+            let part = go_lowercase(part);
+            if !text.starts_with(&part) {
                 return false;
             }
             text = &text[part.len()..];

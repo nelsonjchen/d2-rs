@@ -48,44 +48,50 @@ pub struct AlgorithmOptions {
 fn error(name: &str, message: impl std::fmt::Display) -> LayoutError {
     LayoutError::EngineValidation(format!("{name}: {message}"))
 }
-fn number(name: &str, raw: &str) -> Result<f64, LayoutError> {
-    let n = d2_rs_core::parse_d2_float_result(raw).map_err(|e| error(name, e))?;
-    validate_number(name, n)?;
+fn quote(value: &str) -> String {
+    d2_rs_core::quote_go_bytes(value.as_bytes())
+}
+// options.go parseNumber: strconv.ParseFloat, then validateNumber.
+fn number(name: &str, raw: &str) -> Result<f64, String> {
+    let n = d2_rs_core::parse_d2_float_result(raw)
+        .map_err(|reason| format!("strconv.ParseFloat: parsing {}: {reason}", quote(raw)))?;
+    number_reason(name, n)?;
     Ok(n)
 }
-fn validate_number(name: &str, n: f64) -> Result<(), LayoutError> {
+fn number_reason(name: &str, n: f64) -> Result<(), &'static str> {
     if !n.is_finite() {
-        return Err(error(name, "expected a finite number"));
+        return Err("expected a finite number");
     }
     if name == "elk-stressDesiredEdgeLength" && n <= 0. {
-        return Err(error(name, "desired edge length must be positive"));
+        return Err("desired edge length must be positive");
     }
     if n < 0. {
-        return Err(error(name, "expected a nonnegative number"));
+        return Err("expected a nonnegative number");
     }
     Ok(())
 }
-fn enumeration(
-    name: &str,
-    raw: &str,
-    choices: &[&'static str],
-) -> Result<&'static str, LayoutError> {
+// graphOptions reports typed fields as "%s: %w".
+fn validate_number(name: &str, n: f64) -> Result<(), LayoutError> {
+    number_reason(name, n).map_err(|reason| error(name, reason))
+}
+// options.go optionEnum.
+fn enumeration(raw: &str, choices: &[&'static str]) -> Result<&'static str, String> {
     choices
         .iter()
         .copied()
         .find(|v| v.eq_ignore_ascii_case(raw))
-        .ok_or_else(|| {
-            error(
-                name,
-                format!("expected {}", choices.join(" or ").to_lowercase()),
-            )
-        })
+        .ok_or_else(|| format!("expected {}", choices.join(" or ").to_lowercase()))
 }
-fn boolean(name: &str, raw: &str) -> Result<bool, LayoutError> {
-    match raw.to_lowercase().as_str() {
+// strconv.ParseBool(strings.ToLower(value)).
+fn boolean(raw: &str) -> Result<bool, String> {
+    let lower = d2_rs_core::ir::go_lowercase_text(raw);
+    match lower.as_str() {
         "1" | "t" | "true" => Ok(true),
         "0" | "f" | "false" => Ok(false),
-        _ => Err(error(name, "expected a boolean")),
+        _ => Err(format!(
+            "strconv.ParseBool: parsing {}: invalid syntax",
+            quote(&lower)
+        )),
     }
 }
 pub(crate) fn algorithm_name(raw: &str) -> String {
@@ -103,76 +109,80 @@ impl ElkOptions {
     /// Sets a D2 ELK option by CLI name, without changing the options on error.
     pub fn set_option(&mut self, name: &str, value: &str) -> Result<(), LayoutError> {
         let mut o = *self;
+        if name == "elk-algorithm" {
+            o.algorithm = if value.is_empty() {
+                ElkAlgorithm::Layered
+            } else {
+                ElkAlgorithm::parse(&algorithm_name(value))?
+            };
+            *self = o;
+            return Ok(());
+        }
+        // options.go SetOption: fmt.Errorf("%s=%q: %w", name, value, err).
+        o.apply_option(name, value).map_err(|reason| match reason {
+            OptionError::Unknown => {
+                LayoutError::EngineValidation(format!("unknown ELK option {}", quote(name)))
+            }
+            OptionError::Invalid(reason) => {
+                LayoutError::EngineValidation(format!("{name}={}: {reason}", quote(value)))
+            }
+        })?;
+        *self = o;
+        Ok(())
+    }
+    fn apply_option(&mut self, name: &str, value: &str) -> Result<(), OptionError> {
+        let o = self;
         let l = &mut o.layered;
         let a = &mut o.algorithm_options;
         match name {
-            "elk-algorithm" => {
-                o.algorithm = if value.is_empty() {
-                    ElkAlgorithm::Layered
-                } else {
-                    ElkAlgorithm::parse(&algorithm_name(value))?
-                }
-            }
             "elk-nodeNode" => l.node_node = Some(number(name, value)?),
             "elk-edgeNode" => l.edge_node = Some(number(name, value)?),
             "elk-edgeEdge" => l.edge_edge = Some(number(name, value)?),
             "elk-edgeRouting" => {
-                l.edge_routing = Some(enumeration(name, value, &["ORTHOGONAL", "POLYLINE"])?)
+                l.edge_routing = Some(enumeration(value, &["ORTHOGONAL", "POLYLINE"])?)
             }
             "elk-wrappingStrategy" => {
-                l.wrapping_strategy = Some(enumeration(
-                    name,
-                    value,
-                    &["OFF", "SINGLE_EDGE", "MULTI_EDGE"],
-                )?)
+                l.wrapping_strategy =
+                    Some(enumeration(value, &["OFF", "SINGLE_EDGE", "MULTI_EDGE"])?)
             }
-            "elk-forceNodeModelOrder" => l.force_node_model_order = boolean(name, value)?,
-            "elk-feedbackEdges" => l.feedback_edges = boolean(name, value)?,
-            "elk-mergeEdges" => l.merge_edges = boolean(name, value)?,
+            "elk-forceNodeModelOrder" => l.force_node_model_order = boolean(value)?,
+            "elk-feedbackEdges" => l.feedback_edges = boolean(value)?,
+            "elk-mergeEdges" => l.merge_edges = boolean(value)?,
             "elk-forceModel" => {
-                a.force_model = Some(enumeration(
-                    name,
-                    value,
-                    &["FRUCHTERMAN_REINGOLD", "EADES"],
-                )?)
+                a.force_model = Some(enumeration(value, &["FRUCHTERMAN_REINGOLD", "EADES"])?)
             }
             "elk-forceRepulsion" => a.force_repulsion = Some(number(name, value)?),
             "elk-stressDesiredEdgeLength" => {
                 a.stress_desired_edge_length = Some(number(name, value)?)
             }
             "elk-mrtreeSearchOrder" => {
-                a.mrtree_search_order = Some(enumeration(name, value, &["DFS", "BFS"])?)
+                a.mrtree_search_order = Some(enumeration(value, &["DFS", "BFS"])?)
             }
             "elk-mrtreeWeighting" => {
-                a.mrtree_weighting = Some(enumeration(
-                    name,
-                    value,
-                    &["MODEL_ORDER", "DESCENDANTS", "FAN"],
-                )?)
+                a.mrtree_weighting =
+                    Some(enumeration(value, &["MODEL_ORDER", "DESCENDANTS", "FAN"])?)
             }
             "elk-radialRadius" => a.radial_radius = Some(number(name, value)?),
             "elk-radialWedgeCriteria" => {
-                a.radial_wedge_criteria =
-                    Some(enumeration(name, value, &["NODE_SIZE", "LEAF_NUMBER"])?)
+                a.radial_wedge_criteria = Some(enumeration(value, &["NODE_SIZE", "LEAF_NUMBER"])?)
             }
             "elk-radialCompactor" => {
                 a.radial_compactor = Some(enumeration(
-                    name,
                     value,
                     &["NONE", "RADIAL_COMPACTION", "WEDGE_COMPACTION"],
                 )?)
             }
-            "elk-padding" => o.padding_sides = Some(read_padding(value)?),
+            "elk-padding" => o.padding_sides = Some(padding(value)?),
             "elk-nodeNodeBetweenLayers"
             | "elk-edgeNodeBetweenLayers"
             | "elk-edgeEdgeBetweenLayers"
             | "elk-nodeSelfLoop" => {
+                // strconv.Atoi(value), then n < 0.
                 let n = value
                     .parse::<i64>()
-                    .map_err(|_| error(name, "expected a nonnegative integer"))?;
-                if n < 0 {
-                    return Err(error(name, "expected a nonnegative integer"));
-                }
+                    .ok()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| "expected a nonnegative integer".to_owned())?;
                 match name {
                     "elk-nodeNodeBetweenLayers" => o.node_spacing = n as f64,
                     "elk-edgeNodeBetweenLayers" => o.edge_node_spacing = n as f64,
@@ -180,29 +190,49 @@ impl ElkOptions {
                     _ => o.self_loop_spacing = n as f64,
                 }
             }
-            _ => return Err(error(name, "unknown ELK option")),
+            _ => return Err(OptionError::Unknown),
         }
-        *self = o;
         Ok(())
     }
 }
+enum OptionError {
+    Unknown,
+    Invalid(String),
+}
+impl From<String> for OptionError {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+/// layout.go readPadding, unwrapped as layoutWith reports the configured
+/// option string.
 pub(crate) fn read_padding(raw: &str) -> Result<GraphPadding, LayoutError> {
+    padding(raw).map_err(LayoutError::EngineValidation)
+}
+fn padding(raw: &str) -> Result<GraphPadding, String> {
     let mut p = GraphPadding::default();
     for part in raw
         .trim_matches(|c: char| "()[]{}\"' \t\r\n".contains(c))
         .split([',', ';'])
         .filter(|s| !s.is_empty())
     {
-        let (name, raw) = part
-            .split_once('=')
-            .ok_or_else(|| error("elk-padding", "expected side=nonnegative-number"))?;
-        let n = number("elk-padding", raw.trim())?;
-        match name.trim().to_lowercase().as_str() {
+        let (name, raw) = part.split_once('=').unwrap_or((part, ""));
+        let n = d2_rs_core::parse_d2_float_result(raw.trim())
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.)
+            .filter(|_| part.contains('='))
+            .ok_or_else(|| {
+                format!(
+                    "invalid elk-padding field {}: expected side=nonnegative-number",
+                    quote(part)
+                )
+            })?;
+        match d2_rs_core::ir::go_lowercase_text(name.trim()).as_str() {
             "top" => p.top = n,
             "right" => p.right = n,
             "bottom" => p.bottom = n,
             "left" => p.left = n,
-            _ => return Err(error("elk-padding", format!("unknown side {name:?}"))),
+            _ => return Err(format!("unknown elk-padding side {}", quote(name))),
         }
     }
     Ok(p)
@@ -232,21 +262,35 @@ const NAMES: &[&str] = &[
     "elk-padding",
 ];
 pub(crate) fn graph_options(graph: &Graph, mut o: ElkOptions) -> Result<ElkOptions, LayoutError> {
-    if let Some(p) = &graph.layout_engine_options.elk_padding {
-        o.set_option("elk-padding", p)?;
-    }
     for &name in NAMES {
         if let Some(v) = graph.d2_config_data.get(name) {
             let raw = match v {
                 Value::String(s) => s.clone(),
                 Value::Bool(_) | Value::Number(_) => v.to_string(),
-                _ => return Err(error(name, "expects a scalar value")),
+                _ => {
+                    return Err(LayoutError::EngineValidation(format!(
+                        "{name} expects a scalar value"
+                    )));
+                }
             };
             // Keep elk-go's empty-graph algorithm resolution behavior.
             if name == "elk-algorithm" && graph.nodes().next().is_none() {
                 continue;
             }
-            o.set_option(name, &raw)?;
+            o.set_option(name, &raw).map_err(|error| {
+                // Go's SetOption keeps any algorithm name; elk-go rejects an
+                // unknown one inside the engine (elkgo.go:102, LayoutJSON).
+                if name == "elk-algorithm" {
+                    ["layout ELK graph", "native ELK layout failed"]
+                        .into_iter()
+                        .fold(error, |source, context| LayoutError::Context {
+                            context,
+                            source: Box::new(source),
+                        })
+                } else {
+                    error
+                }
+            })?;
         }
     }
     for (name, n) in [
@@ -283,6 +327,13 @@ pub(crate) fn graph_options(graph: &Graph, mut o: ElkOptions) -> Result<ElkOptio
         if let Some(raw) = raw {
             o.set_option(name, raw)?;
         }
+    }
+    // layoutWith parses the configured padding text after graphOptions;
+    // diagram data replaces it.
+    if !graph.d2_config_data.contains_key("elk-padding")
+        && let Some(p) = &graph.layout_engine_options.elk_padding
+    {
+        o.padding_sides = Some(read_padding(p)?);
     }
     Ok(o)
 }

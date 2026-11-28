@@ -14,6 +14,9 @@ SCRIPT = Path(__file__).with_name("perf-bench.py")
 spec = importlib.util.spec_from_file_location("perf_bench", SCRIPT)
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
+_canon_spec = importlib.util.spec_from_file_location("test_pdfcanon", Path(__file__).with_name("test_pdfcanon.py"))
+pdf_builder = importlib.util.module_from_spec(_canon_spec)
+_canon_spec.loader.exec_module(pdf_builder)
 
 
 class PerfBenchTests(unittest.TestCase):
@@ -24,9 +27,9 @@ class PerfBenchTests(unittest.TestCase):
     def outcome(self, fmt, go, rust):
         return bench.compare_samples(fmt, go, rust)["outcome"]
 
-    def test_non_pdf_go_disagreement_without_the_seeded_oracle_never_matches(self):
+    def test_go_disagreement_without_the_seeded_oracle_never_matches(self):
         first, second = {"out.svg": "a"}, {"out.svg": "b"}
-        for fmt in ("svg", "png", "gif", "pptx", "txt"):
+        for fmt in ("svg", "png", "gif", "pptx", "txt", "pdf"):
             with self.subTest(fmt=fmt):
                 go = self.samples(first, second, first)
                 with redirect_stderr(io.StringIO()):
@@ -44,7 +47,7 @@ class PerfBenchTests(unittest.TestCase):
             return bench.compare_samples(fmt, go, rust, lambda seed: table.get(seed, go["output_hashes"][0]),
                                          oracle, (1, 2, 3, 4), known)
 
-    def test_non_pdf_go_disagreement_is_resolved_only_by_a_seeded_output(self):
+    def test_go_disagreement_is_resolved_only_by_a_seeded_output(self):
         first, second, other = {"out.svg": "a"}, {"out.svg": "b"}, {"out.svg": "c"}
         go = self.samples(first, second, first)
         result = self.seeded("svg", go, self.samples(second, second, second), {3: second})
@@ -61,31 +64,30 @@ class PerfBenchTests(unittest.TestCase):
         self.assertEqual(self.seeded("svg", go, self.samples(second), {1: None, 3: second})["mapseed"]["seed_failures"],
                          [1])
 
-    def test_non_pdf_requires_every_rust_repeat_to_equal_the_single_go_output(self):
+    def test_every_format_requires_every_rust_repeat_to_equal_the_single_go_output(self):
         same, other = {"out.png": "a"}, {"out.png": "b"}
         go = self.samples(same, same, same)
-        self.assertEqual(bench.compare_samples("png", go, self.samples(same, same, same)),
-                         {"outcome": "match", "go_variants": 1})
-        self.assertEqual(self.outcome("png", go, self.samples(same, other, same)), "mismatch")
-        self.assertEqual(self.outcome("png", go, self.samples(other, other, other)), "mismatch")
+        for fmt in ("png", "pdf"):
+            with self.subTest(fmt=fmt):
+                self.assertEqual(bench.compare_samples(fmt, go, self.samples(same, same, same)),
+                                 {"outcome": "match", "go_variants": 1})
+                self.assertEqual(self.outcome(fmt, go, self.samples(same, other, same)), "mismatch")
+                self.assertEqual(self.outcome(fmt, go, self.samples(other, other, other)), "mismatch")
 
-    def test_pdf_accepts_any_observed_go_variant_and_counts_variants(self):
-        first, second = {"out.pdf": "map-order-1"}, {"out.pdf": "map-order-2"}
-        go = self.samples(first, second, first)
-        self.assertEqual(bench.compare_samples("pdf", go, self.samples(first, first, second)),
-                         {"outcome": "match", "go_variants": 2})
-        self.assertEqual(self.outcome("pdf", go, self.samples(first, {"out.pdf": "unseen"}, first)), "mismatch")
+    def pdf_inventory(self, data):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "out.pdf").write_bytes(data)
+            return bench.output_inventory(Path(directory))
 
-    def test_pdf_resamples_when_the_timed_go_runs_miss_rusts_variant(self):
-        first, second = {"out.pdf": "map-order-1"}, {"out.pdf": "map-order-2"}
-        go = self.samples(first, first)
-        result = self.seeded("pdf", go, self.samples(second, second), {2: second, 3: None})
-        self.assertEqual((result["outcome"], result["go_variants"]), ("mapseed-match", 2))
-        self.assertEqual(result["mapseed"]["mapseed_seeds"], [2])
-        self.assertEqual(result["mapseed"]["seed_failures"], [3])
-        self.assertEqual(self.seeded("pdf", go, self.samples(first, second), {2: second})["outcome"], "mismatch")
-        self.assertEqual(self.seeded("pdf", go, self.samples({"out.pdf": "unseen"}), {2: second})["outcome"],
-                         "go-nondeterministic-no-rust-match")
+    def test_go_pdf_map_orders_collapse_to_one_variant_and_content_changes_do_not(self):
+        images, fonts = list(pdf_builder.IMAGES), list(pdf_builder.FONTS)
+        go = self.samples(self.pdf_inventory(pdf_builder.fpdf(images, fonts)),
+                          self.pdf_inventory(pdf_builder.fpdf(images[::-1], fonts[::-1], date=b"20261129000102")),
+                          self.pdf_inventory(pdf_builder.fpdf(images[1:] + images[:1], fonts, date=b"20261129000103")))
+        rust = self.samples(self.pdf_inventory(pdf_builder.fpdf(images[::-1], fonts, date=b"19991231235959")))
+        self.assertEqual(bench.compare_samples("pdf", go, rust), {"outcome": "match", "go_variants": 1})
+        changed = self.samples(self.pdf_inventory(pdf_builder.fpdf(images, fonts, image_bytes={"Ie77b": b"other"})))
+        self.assertEqual(bench.compare_samples("pdf", go, changed), {"outcome": "mismatch", "go_variants": 1})
 
     def test_multi_file_outputs_compare_complete_inventories(self):
         full = {"out/index.svg": "root", "out/one.svg": "child", "out/manifest.json": "manifest"}
@@ -124,7 +126,11 @@ class PerfBenchTests(unittest.TestCase):
             nonlocal calls
             calls += 1
             # Each job makes 6 calls (warm-up, then 2 repeats; Go before Rust): call 11 is the second Go PDF.
-            out.write_bytes(b"order-2" if out.suffix == ".pdf" and calls == 11 else b"order-1")
+            images, fonts = list(pdf_builder.IMAGES), list(pdf_builder.FONTS)
+            if out.suffix == ".pdf":
+                out.write_bytes(pdf_builder.fpdf(images[::-1] if calls == 11 else images, fonts))
+            else:
+                out.write_bytes(b"order-1")
             return 0, 0.01, 0.01, 1000
 
         jobs = [(1, "case", "a", "dagre", "svg", ()), (1, "case", "a", "dagre", "pdf", ())]
@@ -140,9 +146,9 @@ class PerfBenchTests(unittest.TestCase):
                 bench.main()
             data = json.loads(report.read_text())
         self.assertEqual([(r["format"], r["outcome"], r["go_variants"], r["identical"]) for r in data["rows"]],
-                         [("svg", "match", 1, True), ("pdf", "match", 2, True)])
+                         [("svg", "match", 1, True), ("pdf", "match", 1, True)])
         self.assertEqual(data["summary"]["dagre"]["outcomes"], {"match": 2})
-        self.assertEqual(data["summary"]["dagre"]["max_pdf_go_variants"], 2)
+        self.assertEqual(data["summary"]["dagre"]["max_pdf_go_variants"], 1)
 
     def test_export_gate_covers_every_format_and_engine(self):
         with tempfile.TemporaryDirectory() as directory:

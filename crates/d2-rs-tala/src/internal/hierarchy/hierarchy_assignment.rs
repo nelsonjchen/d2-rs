@@ -1073,6 +1073,17 @@ impl ArenaGraph {
                 &mut item.layout_margins.right,
                 &mut item.layout_margins.bottom,
             );
+            // v0.10.0 hierarchy/placement.go transpose: container fitting runs
+            // in the transposed frame, so desired sizes, label dimensions and
+            // label/icon sides transpose with the box.
+            std::mem::swap(&mut item.desired_width, &mut item.desired_height);
+            if let Some(label) = item.label_size.as_mut() {
+                std::mem::swap(&mut label.width, &mut label.height);
+                item.label_position = transposed_label_position(item.label_position);
+            }
+            if item.has_icon {
+                item.icon_position = item.icon_position.map(transposed_label_position);
+            }
             if let Some(mut point) = self.position(node) {
                 std::mem::swap(&mut point.x, &mut point.y);
                 self.set_position(node, point);
@@ -1080,12 +1091,16 @@ impl ArenaGraph {
         }
     }
 
-    /// Node.mirror (layoutgraph/node.go:2086–2130), including loop offsets.
+    /// v0.10.0 `mirrorRankBlocks` (hierarchy/placement.go): reversing rank
+    /// order mirrors each direct block (Node.mirror, including loop offsets)
+    /// and moves its contents with it, so a container keeps its interior
+    /// arrangement.
     fn mirror_hierarchy_nodes(&mut self, roots: &[NodeId], x: bool, y: bool) {
-        for node in self.hierarchy_nodes_bfs(roots) {
+        for &node in roots {
             let Some(mut point) = self.position(node) else {
                 continue;
             };
+            let before = point;
             let item = &self.nodes[node.0 as usize];
             let offset = |side: i64| {
                 item.loop_offsets
@@ -1101,6 +1116,27 @@ impl ArenaGraph {
                 point.y = -point.y - item.rect.size.height + offset(4) - offset(6);
             }
             self.set_position(node, point);
+            let (dx, dy) = (point.x - before.x, point.y - before.y);
+            if (dx == 0.0 && dy == 0.0) || !self.nodes[node.0 as usize].is_container {
+                continue;
+            }
+            // Node.MoveWithChildren on each child: the child and every
+            // descendant translate by the block's displacement.
+            let mut stack = self
+                .containers
+                .get(&Some(node))
+                .unwrap_or_default()
+                .to_vec();
+            while let Some(descendant) = stack.pop() {
+                if let Some(mut position) = self.position(descendant) {
+                    position.x += dx;
+                    position.y += dy;
+                    self.set_position(descendant, position);
+                }
+                if self.nodes[descendant.0 as usize].is_container {
+                    stack.extend(self.containers.get(&Some(descendant)).unwrap_or_default());
+                }
+            }
         }
     }
 
@@ -1164,5 +1200,43 @@ impl ArenaGraph {
                 },
             );
         }
+    }
+}
+
+/// lib/label `Position.Transposed`: reflection across the main diagonal.
+fn transposed_label_position(position: d2_rs_core::LabelPosition) -> d2_rs_core::LabelPosition {
+    use d2_rs_core::LabelPosition::*;
+    match position {
+        OutsideTopLeft => OutsideLeftTop,
+        OutsideLeftTop => OutsideTopLeft,
+        OutsideTopCenter => OutsideLeftMiddle,
+        OutsideLeftMiddle => OutsideTopCenter,
+        OutsideTopRight => OutsideLeftBottom,
+        OutsideLeftBottom => OutsideTopRight,
+        OutsideBottomLeft => OutsideRightTop,
+        OutsideRightTop => OutsideBottomLeft,
+        OutsideBottomCenter => OutsideRightMiddle,
+        OutsideRightMiddle => OutsideBottomCenter,
+        OutsideBottomRight => OutsideRightBottom,
+        OutsideRightBottom => OutsideBottomRight,
+        BorderTopLeft => BorderLeftTop,
+        BorderLeftTop => BorderTopLeft,
+        BorderTopCenter => BorderLeftMiddle,
+        BorderLeftMiddle => BorderTopCenter,
+        BorderTopRight => BorderLeftBottom,
+        BorderLeftBottom => BorderTopRight,
+        BorderBottomLeft => BorderRightTop,
+        BorderRightTop => BorderBottomLeft,
+        BorderBottomCenter => BorderRightMiddle,
+        BorderRightMiddle => BorderBottomCenter,
+        BorderBottomRight => BorderRightBottom,
+        BorderRightBottom => BorderBottomRight,
+        InsideTopCenter => InsideMiddleLeft,
+        InsideMiddleLeft => InsideTopCenter,
+        InsideTopRight => InsideBottomLeft,
+        InsideBottomLeft => InsideTopRight,
+        InsideMiddleRight => InsideBottomCenter,
+        InsideBottomCenter => InsideMiddleRight,
+        other => other,
     }
 }

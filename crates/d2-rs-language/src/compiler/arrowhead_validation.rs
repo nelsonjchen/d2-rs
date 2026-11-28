@@ -175,29 +175,6 @@ pub(super) fn validate_legend_attributes(
     errors
 }
 
-// Go's strings.ToLower comparison against an ASCII keyword. Keep its Unicode
-// mapping for non-ASCII input; the common ASCII path needs no allocation.
-fn lower_equals_keyword(name: &str, keyword: &str) -> bool {
-    if name.is_ascii() {
-        name.eq_ignore_ascii_case(keyword)
-    } else {
-        go_lowercase(name.as_bytes()) == keyword.as_bytes()
-    }
-}
-
-#[cfg(test)]
-mod lower_keyword_tests {
-    use super::lower_equals_keyword;
-
-    #[test]
-    fn matches_go_lowercase_without_using_unicode_case_folding() {
-        assert!(lower_equals_keyword("STROKE", "stroke"));
-        assert!(lower_equals_keyword("K", "k"));
-        assert!(!lower_equals_keyword("ſ", "s"));
-        assert!(!lower_equals_keyword("STROKES", "stroke"));
-    }
-}
-
 struct ArrowheadValidation<'a> {
     compiler: &'a Compiler,
     errors: Vec<ast::Error>,
@@ -261,24 +238,6 @@ impl ArrowheadValidation<'_> {
             return None;
         };
         keyword(&field.name)
-    }
-
-    fn unquoted_name(&self, field: NodeId) -> Option<String> {
-        let Node::Field(field) = self.compiler.arena.node(field) else {
-            return None;
-        };
-        field.name.unquoted_string.as_ref()?;
-        Some(field.name.scalar_string())
-    }
-
-    fn object_reserved(&self, field: NodeId) -> bool {
-        self.unquoted_name(field).is_some_and(|name| {
-            is_reserved_keyword(&name)
-                || SIMPLE_RESERVED_KEYWORDS
-                    .iter()
-                    .chain(STYLE_KEYWORDS)
-                    .any(|key| lower_equals_keyword(&name, key))
-        })
     }
 
     fn board(
@@ -397,6 +356,22 @@ impl ArrowheadValidation<'_> {
         }
     }
 
+    // Go fieldErrorNode: the last key that set the field, or else (as for
+    // constraint in constraint.x) its last reference.
+    fn field_error_node(&self, field: NodeId) -> Option<ast::Child> {
+        self.compiler
+            .arena
+            .last_primary_key(field)
+            .map(ast::Child::Key)
+            .or_else(|| self.compiler.arena.last_ref(field).and_then(|r| r.ast()))
+    }
+
+    fn field_error(&mut self, field: NodeId, message: impl Into<String>) {
+        if let Some(node) = self.field_error_node(field) {
+            self.errors.push(error(&node, message));
+        }
+    }
+
     fn validate_keys(&mut self, map: NodeId, board_root: NodeId) {
         let mut frames = vec![self.key_frame(map, 0, false)];
         while let Some(frame) = frames.last_mut() {
@@ -414,21 +389,8 @@ impl ArrowheadValidation<'_> {
                 ..
             } = frame;
             let in_sequence = *in_sequence;
-            let name = self.unquoted_name(field);
-            if matches!(name.as_deref(), Some("layers" | "scenarios" | "steps")) {
-                continue;
-            }
-            if name.as_deref().is_some_and(|name| {
-                is_reserved_keyword(&String::from_utf8_lossy(&go_lowercase(name.as_bytes())))
-            }) {
-                self.validate_reserved_key(
-                    field,
-                    *map,
-                    board_root,
-                    shape,
-                    (width, height),
-                    name.as_deref().unwrap(),
-                );
+            if let Some(name) = self.field_keyword(field) {
+                self.validate_reserved_key(field, *map, board_root, shape, (width, height), name);
                 continue;
             }
             if shape == "image" && !in_sequence {
@@ -481,10 +443,7 @@ impl ArrowheadValidation<'_> {
     ) {
         let (width, height) = dimensions;
         if matches!(shape, "circle" | "square")
-            && matches!(
-                String::from_utf8_lossy(&go_lowercase(keyword.as_bytes())).as_ref(),
-                "width" | "height"
-            )
+            && matches!(keyword, "width" | "height")
             && width.is_some()
             && height.is_some()
             && width != height
@@ -517,7 +476,7 @@ impl ArrowheadValidation<'_> {
                     );
                 }
             }
-            "constraint" if shape != "sql_table" => self.key_error(
+            "constraint" if shape != "sql_table" => self.field_error(
                 field,
                 "\"constraint\" keyword can only be used in \"sql_table\" shapes",
             ),
@@ -605,13 +564,14 @@ impl ArrowheadValidation<'_> {
                 frames.pop();
                 continue;
             }
-            if self.unquoted_name(field).as_deref() == Some("shape") {
+            let name = self.field_keyword(field);
+            if matches!(name, Some("shape" | "layers" | "scenarios" | "steps")) {
                 continue;
             }
-            let reserved = self.object_reserved(field);
             // compileField handles reserved attributes before rejecting child
             // objects inside class fields or SQL columns.
-            if !reserved && let Some(kind @ ("class" | "sql_table")) = frame.parent_shape.as_deref()
+            if name.is_none()
+                && let Some(kind @ ("class" | "sql_table")) = frame.parent_shape.as_deref()
             {
                 if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
                     let message = if kind == "class" {
@@ -623,10 +583,11 @@ impl ArrowheadValidation<'_> {
                 }
                 continue;
             }
-            self.object_style_field(field);
-            if reserved {
+            if let Some(name) = name {
+                self.object_style_field(field, name);
                 continue;
             }
+            self.markdown_label(field, false);
             let parent = self.object;
             let child = self.states.last_mut().unwrap().child(parent, field);
             self.states.last_mut().unwrap().set_label(child, field);
@@ -795,17 +756,19 @@ impl ArrowheadValidation<'_> {
                 if let Some(style) = self.compiler.arena.map(field) {
                     self.style(style);
                 }
-            } else if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
-                self.errors.push(error(
-                    &node,
-                    "source-arrowhead/target-arrowhead map keys must be reserved keywords",
-                ));
+            } else {
+                if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
+                    self.errors.push(error(
+                        &node,
+                        "source-arrowhead/target-arrowhead map keys must be reserved keywords",
+                    ));
+                }
             }
         }
     }
 
     fn compile_reserved(&mut self, field: NodeId, name: &str) {
-        if lower_equals_keyword(name, "elk-layer-constraint") {
+        if name == "elk-layer-constraint" {
             self.key_error(field, "elk-layer-constraint can only be set on shapes");
             return;
         }
@@ -976,10 +939,10 @@ impl ArrowheadValidation<'_> {
         let spelling = holder.name.scalar_string();
         if holder.composite.is_some() {
             if !matches!(name, "class" | "constraint")
-                && let Some(key) = self.compiler.arena.last_primary_key(field)
+                && let Some(node) = self.field_error_node(field)
             {
                 self.errors.push(error(
-                    &ast::Child::Key(key),
+                    &node,
                     format!("reserved field {spelling} does not accept composite"),
                 ));
             }
@@ -1113,7 +1076,7 @@ impl ArrowheadValidation<'_> {
             .filter_map(|scope| {
                 self.fields(scope)
                     .into_iter()
-                    .find(|field| self.unquoted_name(*field).as_deref() == Some("shape"))
+                    .find(|field| self.field_keyword(*field) == Some("shape"))
                     .and_then(|field| self.compiler.arena.primary(field))
                     .and_then(|primary| match self.compiler.arena.node(primary) {
                         Node::Scalar(scalar) => Some(
@@ -1127,9 +1090,7 @@ impl ArrowheadValidation<'_> {
     }
 
     fn object_shape(&mut self, map: NodeId) {
-        // compileMap looks up the first unquoted shape with GetField's
-        // EqualFold comparison. Its later field loop skips only literal
-        // "shape", so capitalized spellings can produce a second diagnostic.
+        // compileMap validates shape before the other fields.
         if let Some(field) = self.compiler.graph_field(map, &["shape"]) {
             if let Node::Field(holder) = self.compiler.arena.node(field)
                 && holder.composite.is_some()
@@ -1141,17 +1102,13 @@ impl ArrowheadValidation<'_> {
                     ));
                 }
             } else {
-                self.object_style_field(field);
+                self.object_style_field(field, "shape");
             }
         }
     }
 
-    fn object_style_field(&mut self, field: NodeId) {
-        let name = self.unquoted_name(field);
-        if name
-            .as_deref()
-            .is_some_and(|n| lower_equals_keyword(n, "elk-layer-constraint"))
-        {
+    fn object_style_field(&mut self, field: NodeId, name: &str) {
+        if name == "elk-layer-constraint" {
             let parent = self.compiler.arena.parent_map(field).unwrap();
             if !self.compiler.arena.board_kind(parent).is_empty() {
                 self.key_error(field, "elk-layer-constraint can only be set on shapes");
@@ -1181,43 +1138,29 @@ impl ArrowheadValidation<'_> {
             }
             return;
         }
-        if let Some(name) = &name
-            && STYLE_KEYWORDS
-                .iter()
-                .any(|keyword| lower_equals_keyword(name, keyword))
-        {
-            if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
-                self.errors
-                    .push(error(&node, format!("{name} must be style.{name}")));
-            }
+        if STYLE_KEYWORDS.contains(&name) {
+            self.style_requires_holder(field);
             return;
         }
-        if !self.object_reserved(field) {
-            self.markdown_label(field, false);
-        }
-        if name.as_deref().is_some_and(|name| {
-            !lower_equals_keyword(name, "vars")
-                && SIMPLE_RESERVED_KEYWORDS
-                    .iter()
-                    .any(|key| lower_equals_keyword(name, key))
-        }) {
-            let name = name.as_deref().unwrap();
+        if name != "vars" && SIMPLE_RESERVED_KEYWORDS.contains(&name) {
             self.compile_reserved(field, name);
             return;
         }
-        match self.unquoted_name(field).as_deref() {
-            Some("classes") => self.class_definitions(field),
-            Some("source-arrowhead" | "target-arrowhead") => {
+        match name {
+            "classes" => self.class_definitions(field),
+            "source-arrowhead" | "target-arrowhead" => {
                 if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
-                    let name = self.unquoted_name(field).unwrap();
-                    let quoted = crate::parser::quote_input(name.as_bytes());
+                    let Node::Field(holder) = self.compiler.arena.node(field) else {
+                        unreachable!()
+                    };
+                    let quoted = crate::parser::quote_input(&holder.name.scalar_bytes());
                     self.errors.push(error(
                         &node,
                         format!("{quoted} can only be used on connections"),
                     ));
                 }
             }
-            Some("style") => {
+            "style" => {
                 if let Some(style) = self
                     .compiler
                     .arena
@@ -1354,12 +1297,7 @@ impl ArrowheadValidation<'_> {
         }
         if matches!(self.compiler.arena.node(map),Node::Map(map) if !map.edges.as_ref().is_none_or(Vec::is_empty))
         {
-            if let Some(node) = self
-                .compiler
-                .arena
-                .last_primary_key(field)
-                .map(ast::Child::Key)
-            {
+            if let Some(node) = self.field_error_node(field) {
                 self.errors.push(error(&node, "unexpected edges in map"));
             }
         }

@@ -5116,7 +5116,9 @@ outer: { a; b; a -> b }
         );
         assert_eq!(
             call(r#"{"index":"a"}"#, "index", "(a)", "[]"),
-            "empty map key: \"(a)\""
+            // v0.10.0 parseEdgeGroup rejects a group without a connection,
+            // and ParseMapKey reports parse errors before the empty key.
+            "failed to parse map key \"(a)\": 1:1: edge groups must contain a connection"
         );
     }
 
@@ -5214,36 +5216,17 @@ mod public_graph_object_tests;
 mod board_fault_tests {
     use super::*;
     #[test]
-    fn nil_board_base_returns_a_recoverable_error() {
-        let source = "steps: { a: 1; b: { x } }";
-        let error = compile_d2_target_json_impl(source, "{}").unwrap_err();
-        assert_eq!(
-            error.lines().next(),
-            Some(
-                "panic recovered: runtime error: invalid memory address or nil pointer dereference"
-            )
-        );
-        let response: serde_json::Value =
-            serde_json::from_str(&get_obj_order(Some(source.into()))).unwrap();
-        assert_eq!(response["error"]["code"], 500);
-        assert_eq!(response["error"]["message"], error);
-        // parse.go:1262 faults before Compile can turn ParseError.Errors into
-        // diagnostic JSON. wrapWASMCall transports the recovered fault as 500.
+    fn former_go_panics_compile_as_in_v0_10_0() {
+        // v0.10.0 stepBase skips a mapless step (d2ir/compile.go stepBase),
+        // so a step after a scalar step builds on the board.
+        assert!(compile_d2_target_json_impl("steps: { a: 1; b: { x } }", "{}").is_ok());
+        // v0.10.0 parse.go resets the stale lastPatternIndex; the input now
+        // fails with an ordinary compile diagnostic instead of a recovered panic.
         let source = "a: x*${x}a*";
-        let expected = "panic recovered: runtime error: slice bounds out of range [2:1]";
         let fault = compile_d2_target_json_typed(source, "{}").unwrap_err();
-        assert!(matches!(fault, SourceCompileError::Other(_)));
-        assert_eq!(fault.public_message(), expected);
-        let response: serde_json::Value =
-            serde_json::from_str(&get_obj_order(Some(source.into()))).unwrap();
-        assert_eq!(response["error"]["code"], 500);
-        assert_eq!(response["error"]["message"], expected);
-        let options = serde_json::json!({
-            "path": "index.d2", "files": {"broken.d2": source}
-        });
-        let fault = compile_d2_target_json_typed("...@broken", &options.to_string()).unwrap_err();
-        assert!(matches!(fault, SourceCompileError::Other(_)));
-        assert_eq!(fault.public_message(), expected);
+        assert!(!matches!(fault, SourceCompileError::Other(_)));
+        let message = fault.public_message();
+        assert!(message.contains("could not resolve variable"), "{message}");
         assert!(compile_d2_target_json_impl("a -> b", "{}").is_ok());
     }
 }

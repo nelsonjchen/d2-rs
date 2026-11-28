@@ -240,6 +240,49 @@ impl Compiler {
         }
         Some(map)
     }
+    /// Go Map.fieldName with variable names enabled: whether `name` is kept
+    /// as a literal (double-quoted) name in `map`.
+    fn literal_field_name(&self, map: NodeId, name: &ast::StringBox) -> bool {
+        let Some(keyword) = super::keyword(name) else {
+            return false;
+        };
+        let board = BOARD_KEYWORDS.contains(&keyword);
+        if (!board && keyword != "classes") || !self.arena.board_kind(map).is_empty() {
+            return false;
+        }
+        let in_shape = board
+            && self.arena.parent(map).is_some_and(|parent| {
+                matches!(self.arena.node(parent), Node::Field(f) if super::keyword(&f.name).is_none())
+            });
+        in_shape || self.in_variable_data(map)
+    }
+    /// Go Map.inVariableData.
+    pub(super) fn in_variable_data(&self, map: NodeId) -> bool {
+        let mut child: Option<NodeId> = None;
+        let mut current = self.arena.parent_field(map);
+        while let Some(field) = current {
+            let Node::Field(f) = self.arena.node(field) else {
+                unreachable!()
+            };
+            if super::keyword(&f.name) == Some("vars") {
+                if let Some(child) = child
+                    && let Node::Field(c) = self.arena.node(child)
+                    && c.name.unbox().is_some()
+                {
+                    let name = c.name.scalar_string();
+                    return !name.eq_ignore_ascii_case("d2-config")
+                        && !name.eq_ignore_ascii_case("d2-legend");
+                }
+                return true;
+            }
+            if !self.arena.board_kind(field).is_empty() {
+                break;
+            }
+            child = Some(field);
+            current = self.arena.parent_field(field);
+        }
+        false
+    }
     fn add_reference(&mut self, field: NodeId, string: Option<ast::Child>, q: &FieldQuery) {
         let Some(context) = &q.context else {
             return;
@@ -309,6 +352,7 @@ impl Compiler {
                                 panic!("expected field");
                             };
                             if f.name.unbox().is_none()
+                                || super::keyword(&f.name).is_some()
                                 || !match_pattern(&f.name.scalar_bytes(), pattern)
                             {
                                 continue;
@@ -451,6 +495,18 @@ impl Compiler {
         }
         let child = head.unbox().expect("nil path string");
         let raw = head.scalar_bytes();
+        // Go Map.fieldName: outside their declaration contexts, board
+        // keywords name shapes and keywords in variable data name variables.
+        let head = if self.literal_field_name(map, &head) {
+            let mut literal = ast::DoubleQuotedString::flat(raw.clone());
+            literal.range = child.range();
+            ast::StringBox {
+                double_quoted_string: Some(Shared::new(literal)),
+                ..Default::default()
+            }
+        } else {
+            head
+        };
         let lower = go_lowercase(&raw);
         let lower = std::str::from_utf8(&lower).unwrap();
         let unquoted = head.unquoted_string.is_some();
@@ -469,6 +525,7 @@ impl Compiler {
             && lower != "vars"
             && !COMPOSITE_RESERVED_KEYWORDS.contains(&lower)
             && i + 1 < path_len
+            && !self.in_variable_data(map)
         {
             return Err(error(format!(
                 "\"{text}\" must be the last part of the key"
@@ -486,6 +543,23 @@ impl Compiler {
             return Err(error(format!(
                 "{text} must be declared at a board root scope"
             )));
+        }
+        if unquoted
+            && BOARD_KEYWORDS.contains(&lower)
+            && i + 1 == path_len
+            && q.context.as_ref().is_some_and(|context| {
+                context.read().edge.as_ref().is_some_and(|edge| {
+                    let edge = edge.read();
+                    [&edge.src, &edge.dst]
+                        .into_iter()
+                        .flatten()
+                        .any(|endpoint| endpoint.ptr_eq(&q.path))
+                })
+            })
+        {
+            return Err(error(
+                "edge with board keyword alone doesn't make sense".into(),
+            ));
         }
         let found = if q.indexed {
             self.arena

@@ -173,6 +173,13 @@ impl<R: RuneReader> Parser<R> {
             return;
         }
         self.commit();
+        if key.edges.as_ref().is_none_or(|edges| edges.is_empty()) {
+            self.error(
+                group_start,
+                self.position,
+                "edge groups must contain a connection",
+            );
+        }
         let (r, newlines) = self.peek_not_space();
         if r.is_none() || newlines > 0 {
             self.rewind();

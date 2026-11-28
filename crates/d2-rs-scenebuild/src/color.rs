@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! color.go (builder.paint) and d2renderers/internal/scenepaint/gradient.go,
 //! over lib/color ParseGradient (master, with canonical stop positions) and
-//! csscolorparser v0.1.8 (d2-rs-math svg_color).
+//! csscolorparser v0.2.0 (d2-rs-math svg_color).
 
 use d2_rs_scene::{
     GradientStop, LinearGradient, Matrix, Nrgba, Paint, PaintUnits, Point, RadialGradient,
@@ -15,17 +15,10 @@ use crate::util::*;
 type SResult<T> = std::result::Result<T, String>;
 use crate::Builder;
 
-/// csscolorparser.Parse followed by Color.RGBA255 (`uint8(c*255 + 0.5)`,
-/// fused on ARM64 and converted through a signed 32-bit register).
+/// csscolorparser.Parse followed by Color.RGBA255 (`uint8(clamp(c)*255 + 0.5)`).
 pub(crate) fn parse_css_color(value: &str) -> SResult<Nrgba> {
-    let color = d2_rs_math::svg_color::parse_result(value)?;
-    let byte = |v: f64| go_fmadd(v, 255.0, 0.5) as i32 as u8;
-    Ok(Nrgba::new(
-        byte(color[0]),
-        byte(color[1]),
-        byte(color[2]),
-        byte(color[3]),
-    ))
+    let [r, g, b, a] = d2_rs_math::svg_color::rgba255(d2_rs_math::svg_color::parse_result(value)?);
+    Ok(Nrgba::new(r, g, b, a))
 }
 
 impl Builder<'_> {

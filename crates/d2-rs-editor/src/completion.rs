@@ -297,22 +297,25 @@ fn keyword_context(text: &[u8], map: &ast::Map, line: i64, column: i64, utf16: b
         let mut last_part = String::new();
         let path_len = key_parts.as_ref().map_or(0, Vec::len);
         if let Some(parts) = key_parts.as_ref().filter(|parts| !parts.is_empty()) {
-            let Some(first) = parts[0]
+            // v0.10.0 keeps scanning a key whose first part is quoted.
+            if let Some(first) = parts[0]
                 .as_ref()
                 .filter(|part| part.unquoted_string.is_some())
-            else {
-                continue;
-            };
-            first_part = first.scalar_string();
+            {
+                first_part = first.scalar_string();
+            }
             if path_len > 1
                 && let Some(last) = parts[path_len - 1]
                     .as_ref()
                     .filter(|part| part.unquoted_string.is_some())
             {
                 last_part = last.scalar_string();
-                let text = line_text(key_range.end.line);
-                let dot_column = column_byte_offset(text, column, utf16);
-                if holder(&last_part) && is_after_dot(text, dot_column) {
+                // The cursor must sit just after the last key part's dot.
+                let end = last.unbox().map(|child| ast::Node::range(&child).end);
+                if holder(&last_part)
+                    && end.is_some_and(|end| line == end.line && column == end.column + 1)
+                    && is_after_dot(line_text(line), line_column as usize)
+                {
                     return format!("{last_part}.");
                 }
             }

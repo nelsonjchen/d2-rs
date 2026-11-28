@@ -11,28 +11,33 @@ Registries (enumerated from the pinned source where it has a table):
   elk        every elk-go algorithm id (short, qualified, cased, unknown) and every
              d2elklayout diagramOptions entry with valid, edge and invalid values,
              through the CLI flag and vars.d2-config.data, on a flat and a compound board
-  config     every vars.d2-config key (validateConfigs) with valid, edge and invalid values,
+  config     every vars.d2-config key (validateConfigs) with valid, edge and invalid values
+             (SVG, plus PNG, PDF, PPTX and GIF for the keys that reach those exports),
              data.dagre-nodesep/edgesep, and flag-versus-source precedence
   cli        new CLI surface: --allow-local-files, --allow-private-network, --animate-duration,
              D2_STDOUT_FORMAT, d2 fmt Markdown/stdin/--check/--diff, subcommand help
   syntax     relaxed syntax, hash labels, keyword variable names, reserved-key casing
              (render, d2 fmt - and d2 validate per input)
   globs      board globs and recursive edge selectors (curated)
-  lsp        d2 lsp sessions: lifecycle errors and every textDocument method
+  lsp        d2 lsp sessions: lifecycle errors, every textDocument method, and the
+             position methods at every line's start, token, middle, end and past it
   mcp        d2 mcp sessions: tools/list, guide, check, render (png svg txt), resources, bad arguments
 Generators (seeded by --seed, --count cases each):
   anim       step interpolation combos (numeric, color, gradient, opacity, decoration, variables)
   crossings  crossing-gap geometry (dash, sketch, stroke-width, gradient, animated, transparent)
   motion     grid and TALA step motion
+  motion-export  the same motion boards as PPTX or GIF
   boardglobs board globs across layers, scenarios and steps
 
 Each case runs Go and d2-rs in the same absolute working directory (recreated
 between runs) and compares the exit code, the complete stdout, the normalized
 stderr (temp paths and durations masked) and every file the run leaves in the
-directory, PDF and PPTX bytes included (as written): those run against the
-clock oracle (build-cli-clock-oracle.py) with SOURCE_DATE_EPOCH and are
-resampled under --clock-mapseed-seeds, since go-pdf/fpdf v0.12.0 putimages
-(fpdf.go:4742) numbers image objects in Go map order. A differing case is rerun
+directory. PPTX bytes compare as written and PDFs (files and PDF stdout) in
+scripts/pdfcanon.py's order-free canonical form, since go-pdf/fpdf v0.12.0
+numbers image and font objects and orders the /XObject and /Font dicts in Go
+map order (fpdf.go:4742, :4842) and stamps the wall clock. PDF and PPTX cases
+run against the clock oracle (build-cli-clock-oracle.py) with
+SOURCE_DATE_EPOCH and resample under --clock-mapseed-seeds. A differing case is rerun
 under Go and resampled with the seedable-map oracle (scripts/mapseed.py):
 mapseed-match and known-mapseed pass. Protocol sessions compare responses by
 request id and the last diagnostics per URI. Findings go to --out as
@@ -43,6 +48,7 @@ import argparse, base64, concurrent.futures as cf, hashlib, itertools, json, os,
 from pathlib import Path
 
 import mapseed
+import pdfcanon
 import references
 
 EPOCH = "946782245"
@@ -267,6 +273,8 @@ CONFIG_VALUES = {
     "theme-id": ["1", "terminal", "Terminal", "\"Dark Mauve\"", "bogus"],
     "dark-theme-id": ["200", "dark-mauve", "bogus"],
 }
+# Keys whose value reaches PPTX and GIF export (scale, padding, appendix, sketch, theme, timing).
+CONFIG_EXPORT_KEYS = ("scale", "pad", "force-appendix", "sketch", "theme-id", "center", "animate-duration", "animate-interval")
 OVERRIDES = {"valid": "{B1: red; N7: \"#abc\"; AA4: \"#123456\"}", "lower": "{b1: red; n2: blue}",
              "bad-code": "{Q1: red}", "bad-color": "{B1: notacolor}", "scalar": "red", "empty": "{}"}
 
@@ -279,12 +287,16 @@ def config_cases():
             fmts.append("pdf")
         if key == "animate-interval":
             fmts.append("gif")
+        if key in CONFIG_EXPORT_KEYS:
+            fmts += [f for f in ("pptx", "gif") if f not in fmts]
         for value in values:
             for fmt in fmts:
                 src = f"vars: {{d2-config: {{{key}: {value}}}}}\n" + CONFIG_BOARD
                 extra = []
                 if key == "animate-duration":
                     extra = ["--animate-interval=600"]
+                elif fmt == "gif" and key != "animate-interval":
+                    extra = fmt_args(fmt)
                 out.append(case("config", f"{key}-{value}-{fmt}".replace('"', "").replace(" ", "_"), src, extra, fmt))
         out.append(case("config", f"{key}-needs-value", f"vars: {{d2-config: {{{key}: {{x: 1}}}}}}\n" + CONFIG_BOARD))
         out.append(case("config", f"{key}-in-layer", "layers: {l: {vars: {d2-config: {" + key + ": " + values[0] + "}}; z}}\n" + CONFIG_BOARD))
@@ -305,7 +317,9 @@ def config_cases():
                               ("--animate-duration", "animate-duration", "100", "700"), ("--layout", "layout-engine", "elk", "dagre")):
         arg = [flag] if fv is None else [f"{flag}={fv}"]
         extra = ["--animate-interval=600"] if key == "animate-duration" else []
-        for fmt in ("svg", "png"):
+        for fmt in ("svg", "png", "pptx", "gif"):
+            if fmt == "gif" and key not in ("animate-interval", "animate-duration"):
+                continue
             out.append(case("config", f"precedence-{key}-{fmt}", f"vars: {{d2-config: {{{key}: {sv}}}}}\n" + CONFIG_BOARD, [*arg, *extra], fmt))
     return out
 
@@ -561,6 +575,16 @@ def lsp_sessions():
                                      {"method": "textDocument/references", "params": {"textDocument": {"uri": lib_uri}, "position": {"line": 0, "character": 0}, "context": {"includeDeclaration": True}}},
                                      {"method": "textDocument/definition", "params": {"textDocument": {"uri": uri}, "position": pos(LSP_DOC, "@lib", 1)}},
                                      {"method": "shutdown"}, {"method": "exit", "notify": True}]
+    # Every method at every line's start, first token, middle, end and past the end.
+    positions = []
+    for line, text in enumerate(LSP_DOC.split("\n")):
+        indent = len(text) - len(text.lstrip())
+        positions += [{"line": line, "character": c} for c in sorted({0, indent, len(text) // 2, len(text), len(text) + 3})]
+    positions.append({"line": LSP_DOC.count("\n") + 5, "character": 0})
+    for method, extra in (("hover", {}), ("definition", {}), ("completion", {}), ("prepareRename", {}),
+                          ("references", {"context": {"includeDeclaration": True}}), ("rename", {"newName": "q"})):
+        sessions[f"positions-{method}"] = [*base, *(req(f"textDocument/{method}", position=p, **extra) for p in positions),
+                                           {"method": "shutdown"}, {"method": "exit", "notify": True}]
     return sessions
 
 
@@ -798,6 +822,15 @@ def motion_case(rng, i):
     return case("motion", f"motion-{i:03d}-{kind}-{layout}-{fmt}", "\n".join(lines) + "\n", args, fmt)
 
 
+def motion_export_case(rng, i):
+    """A motion board exported as PPTX or GIF (motion_case draws SVG most of the time)."""
+    c = motion_case(rng, i)
+    fmt = rng.choice(["pptx", "gif"])
+    argv = [*c["argv"][:-1], f"out.{fmt}"]
+    name = c["name"].rsplit("-", 1)[0].replace("motion-", "motionx-", 1) + f"-{fmt}"
+    return case("motion-export", name, c["files"]["input.d2"], argv=argv)
+
+
 def boardglob_case(rng, i):
     lines = ["a -> b", "c: {d}"]
     kinds = ["layers", "scenarios", "steps"]
@@ -825,7 +858,8 @@ def boardglob_case(rng, i):
     return case("boardglobs", f"bglob-{i:03d}-{fmt}", "\n".join(lines) + "\n", args, fmt)
 
 
-GENERATORS = {"anim": anim_case, "crossings": crossing_case, "motion": motion_case, "boardglobs": boardglob_case}
+GENERATORS = {"anim": anim_case, "crossings": crossing_case, "motion": motion_case, "motion-export": motion_export_case,
+              "boardglobs": boardglob_case}
 REGISTRIES = {"themes": themes_cases, "elk": elk_cases, "config": config_cases, "cli": cli_cases, "syntax": syntax_cases,
               "globs": globs_cases, "lsp": lsp_cases, "mcp": mcp_cases}
 
@@ -859,6 +893,8 @@ def normalize(text, root):
 
 def normalize_stdout(data, root):
     """Stdout bytes as compared: text log lines masked like stderr; binary output as written."""
+    if data.startswith(b"%PDF-"):
+        return pdfcanon.canonical(data)
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -882,7 +918,10 @@ def inventory(root):
     out = {}
     for p in sorted(root.rglob("*")):
         if p.is_file():
-            out[str(p.relative_to(root))] = hashlib.sha256(p.read_bytes()).hexdigest()
+            data = p.read_bytes()
+            if p.suffix.lower() == ".pdf":
+                data = pdfcanon.canonical(data)
+            out[str(p.relative_to(root))] = hashlib.sha256(data).hexdigest()
     return out
 
 

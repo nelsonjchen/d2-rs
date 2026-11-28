@@ -7924,7 +7924,10 @@ impl ArenaGraph {
         let mut crossings = 0;
         let mut centers = Vec::new();
         let stable_geometry = context.stable_owner();
-        for (_level, edges) in &edges_by_level {
+        for (level, edges) in &edges_by_level {
+            // The level names a crossing only in diagnostic traces.
+            #[cfg(not(feature = "diagnostic-traces"))]
+            let _ = level;
             // Go's GraphEdgeCrossings computes each segment once for the pair
             // scan. Contexts that can edit live geometry at a poll still need
             // to read both segments after the pair's poll.
@@ -7963,7 +7966,7 @@ impl ArenaGraph {
                                 self.nodes[left_to.0.0 as usize].tala_id,
                                 self.nodes[right_from.0.0 as usize].tala_id,
                                 self.nodes[right_to.0.0 as usize].tala_id,
-                                _level,
+                                level,
                             );
                         }
                         crossings += 1;

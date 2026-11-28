@@ -804,12 +804,14 @@ retains its Unicode delimiter table under the same Chroma MIT terms.
 `style.go` entry parsing/inheritance/synthesis, `colour.go` colour handling and
 `formatters/svg/svg.go` StyleEntryToSVG. Same MIT terms and copyright as above.
 
-## csscolorparser v0.1.8 acceptance rules
+## csscolorparser v0.2.0
 
-Gradient-stop syntax validation in `crates/d2-rs-language/src/compiler/style_colors.rs`
-calls the csscolorparser v0.1.8 `Parse` port in `crates/d2-rs-math/src/svg_color.rs`
-(`parse_result`), translated from the pinned original Go dependency
-`github.com/mazznoer/csscolorparser v0.1.8/colorparser.go` with its error values.
+`crates/d2-rs-math/src/svg_color.rs` translates the csscolorparser v0.2.0 `Parse`
+(`parser.go`, `param.go`, `calc.go`, `utils.go`, `color.go`, `lab.go`) and
+`Color.RGBA255` from the original Go dependency
+`github.com/mazznoer/csscolorparser v0.2.0` required by D2 v0.10.0, with its
+error values. Gradient-stop validation, SVG import, scene building and
+rendering use it.
 
 MIT License
 

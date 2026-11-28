@@ -235,7 +235,46 @@ impl Compiler {
             }),
         )
     }
+    // Go removeFieldsWithoutReferences: createEdge makes an edge's common
+    // prefix without references, for the edge's keys to add theirs. Remove
+    // the empty ones it left behind; every later pass reads references.
+    fn remove_fields_without_references(&mut self, map: NodeId) {
+        let mut i = 0;
+        loop {
+            let Node::Map(m) = self.arena.node(map) else {
+                unreachable!()
+            };
+            let Some(&field) = m.fields.as_ref().and_then(|fields| fields.get(i)) else {
+                return;
+            };
+            let child = self.arena.map(field);
+            if let Some(child) = child {
+                self.remove_fields_without_references(child);
+            }
+            let Node::Field(f) = self.arena.node(field) else {
+                unreachable!()
+            };
+            let keep = f.references.as_ref().is_some_and(|r| !r.is_empty())
+                || f.primary.is_some()
+                || (f.composite.is_some()
+                    && child.is_none_or(|child| {
+                        let Node::Map(m) = self.arena.node(child) else {
+                            unreachable!()
+                        };
+                        m.fields.as_ref().is_some_and(|f| !f.is_empty())
+                            || m.edges.as_ref().is_some_and(|e| !e.is_empty())
+                    }));
+            if keep {
+                i += 1;
+            } else {
+                self.arena.remove_field(map, i);
+            }
+        }
+    }
     pub(super) fn compile_substitutions(&mut self, map: NodeId, vars: Vec<NodeId>) {
+        if self.unreferenced_fields {
+            self.remove_fields_without_references(map);
+        }
         enum Frame {
             Enter(NodeId, VariableScopes, Option<ast::Child>),
             Fields(NodeId, VariableScopes, usize),
@@ -486,6 +525,7 @@ impl Compiler {
         sub: &Shared<ast::Substitution>,
         scope: usize,
         mut resolving: Option<&mut SubstitutionState>,
+        fallback: bool,
     ) -> Result<Option<NodeId>, VariableRead> {
         let substitution = sub.read();
         let Some(path) = &substitution.path else {
@@ -497,6 +537,15 @@ impl Compiler {
             let Some(field) = self
                 .arena
                 .get_field_indexed(vars, std::slice::from_ref(&*name))
+                .or_else(|| {
+                    fallback
+                        .then(|| flipped_reserved_name(&name))
+                        .flatten()
+                        .and_then(|flipped| {
+                            self.arena
+                                .get_field_indexed(vars, std::slice::from_ref(&flipped))
+                        })
+                })
             else {
                 return Ok(None);
             };
@@ -727,18 +776,27 @@ impl Compiler {
             };
             let spread = sub.read().spread;
             let mut resolved = None;
-            for (scope, &map) in vars.iter().enumerate() {
-                if let Some(field) =
-                    self.lookup_substitution(map, node, &sub, scope, Some(state))?
-                {
-                    if quoted
-                        || !self.arena.primary(field).is_some_and(|primary| {
-                            matches!(self.arena.node(primary), Node::Scalar(s) if s.value.null.is_some())
-                        })
-                    {
-                        resolved = Some((field, scope));
+            // Go findVariable searches every scope for the original spelling
+            // before accepting the other spelling of a reserved name.
+            'passes: for fallback in [false, true] {
+                for (scope, &map) in vars.iter().enumerate() {
+                    if let Some(field) = self.lookup_substitution(
+                        map,
+                        node,
+                        &sub,
+                        scope,
+                        Some(&mut *state),
+                        fallback,
+                    )? {
+                        if quoted
+                            || !self.arena.primary(field).is_some_and(|primary| {
+                                matches!(self.arena.node(primary), Node::Scalar(s) if s.value.null.is_some())
+                            })
+                        {
+                            resolved = Some((field, scope));
+                        }
+                        break 'passes;
                     }
-                    break;
                 }
             }
             let name = ast::ByteString::from(
@@ -1101,16 +1159,18 @@ impl Compiler {
                         if let Some(sub) = slot.read().substitution.clone()
                             && sub.read().spread
                         {
-                            for (i, vars) in vars.iter().enumerate() {
-                                if let Ok(Some(field)) =
-                                    self.lookup_substitution(*vars, node, &sub, i, None)
-                                {
-                                    if let Node::Field(f) = self.arena.node(field)
-                                        && let Some(c) = f.composite
+                            'passes: for fallback in [false, true] {
+                                for (i, vars) in vars.iter().enumerate() {
+                                    if let Ok(Some(field)) = self
+                                        .lookup_substitution(*vars, node, &sub, i, None, fallback)
                                     {
-                                        stack.push(c);
+                                        if let Node::Field(f) = self.arena.node(field)
+                                            && let Some(c) = f.composite
+                                        {
+                                            stack.push(c);
+                                        }
+                                        break 'passes;
                                     }
-                                    break;
                                 }
                             }
                         }
@@ -1121,4 +1181,25 @@ impl Compiler {
         }
         false
     }
+}
+
+/// Go lookupVariableField's fallback key: a reserved name with its other
+/// quoting (unquoted and quoted bindings were historically distinct).
+fn flipped_reserved_name(name: &ast::StringBox) -> Option<ast::StringBox> {
+    let bytes = name.scalar_bytes();
+    let lower = d2_rs_core::ir::go_lowercase(&bytes);
+    if !std::str::from_utf8(&lower).is_ok_and(d2_rs_core::ast::keywords::is_reserved_keyword) {
+        return None;
+    }
+    Some(if name.unquoted_string.is_some() {
+        ast::StringBox {
+            double_quoted_string: Some(Shared::new(ast::DoubleQuotedString::flat(bytes))),
+            ..Default::default()
+        }
+    } else {
+        ast::StringBox {
+            unquoted_string: Some(Shared::new(ast::UnquotedString::flat(bytes))),
+            ..Default::default()
+        }
+    })
 }

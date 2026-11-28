@@ -10,10 +10,18 @@ pub struct ResolvedEdge {
     pub common: Option<Vec<Option<Child>>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidUnderscore;
+pub struct InvalidUnderscore {
+    /// An endpoint ran out of path components before the other endpoint's
+    /// underscores were consumed (pinned resolve's first check).
+    pub exhausted: bool,
+}
 impl std::fmt::Display for InvalidUnderscore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid underscore")
+        f.write_str(if self.exhausted {
+            "field key must contain more than underscores"
+        } else {
+            "invalid underscore"
+        })
     }
 }
 impl std::error::Error for InvalidUnderscore {}
@@ -41,6 +49,11 @@ impl EdgeId {
         let mut common = Vec::new();
         let count = count_underscores(&id.src_path).max(count_underscores(&id.dst_path));
         for _ in 0..count {
+            if id.src_path.as_ref().is_none_or(Vec::is_empty)
+                || id.dst_path.as_ref().is_none_or(Vec::is_empty)
+            {
+                return Err(InvalidUnderscore { exhausted: true });
+            }
             for path in [&mut id.src_path, &mut id.dst_path] {
                 let values = path.as_mut().expect("nil edge endpoint path");
                 if underscore(&values[0]) {
@@ -55,7 +68,9 @@ impl EdgeId {
                     values.insert(0, f.name.unbox());
                 }
             }
-            map = arena.parent_map(map).ok_or(InvalidUnderscore)?;
+            map = arena
+                .parent_map(map)
+                .ok_or(InvalidUnderscore { exhausted: false })?;
         }
         while id.src_path.as_ref().map_or(0, Vec::len) > 1
             && id.dst_path.as_ref().map_or(0, Vec::len) > 1

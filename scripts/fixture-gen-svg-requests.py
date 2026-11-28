@@ -45,6 +45,68 @@ def color() -> list:
     for name in ["oklab", "oklch", "lab", "lch"]:
         for lightness in ["1e10", "1e20", "1e100", "-1e10", "-1e20", "-1e100"]:
             values.append(f"{name}({lightness} 1 30)")
+    return values + color_v020()
+
+
+# csscolorparser v0.2.0 (pinned since D2 v0.10.0) syntax: `none` channels,
+# relative `from` colors, calc() expressions and color() spaces. Appended after
+# the v0.9.0 rows so those keep their order.
+COLOR_FUNCTIONS = ["rgb", "rgba", "hsl", "hsla", "hwb", "hsv", "lab", "lch", "oklab", "oklch"]
+COLOR_CHANNELS = {"rgb": "r g b", "rgba": "r g b", "hsl": "h s l", "hsla": "h s l", "hwb": "h w b", "hsv": "h s v",
+                  "lab": "l a b", "lch": "l c h", "oklab": "l a b", "oklch": "l c h"}
+COLOR_SPACES = ["srgb", "srgb-linear", "xyz", "xyz-d50", "xyz-d65", "display-p3", "a98-rgb", "rec2020", "bogus", ""]
+COLOR_ORIGINS = ["red", "#336699", "#ff000080", "transparent", "rgb(10 200 30)", "hsl(120 50% 50%)", "lab(50 40 -20)",
+                 "oklch(0.6 0.1 200)", "color(srgb 0.2 0.4 0.6)", "rgb(300 -20 1e308)", "rgb(from red r g b)", "bad", "none"]
+
+
+def color_v020() -> list:
+    values = ["none", "NONE", "rgb(none none none)", "rgb(none 0 0 / none)", "hsl(none 50% 50%)", "lab(50% none 180deg)",
+              "oklch(none none none / none)", "rgb(1 2 3 4)", "rgb(1, 2, 3, 4)", "rgb(1 2 3 4 5)", "hsva(0 0% 0% / 1)",
+              "hsva(1 1 1)", "bogus(1 2 3)", "abc(1 2 3)", "rgb (1 2 3)", "RGB(1 2 3)", "Rgb(From red r g b)"]
+    for expression in ["1", "255 / 2", "1 + 2 * 3", "(1 + 2) * 3", "-r", "+1", "1 - -1", "2 * (3 + (4 - 1))", "1 / 0",
+                       "0 / 0", "-1 / 0", "1e308 * 10", "50%", "50% + 10", "1 2", "1 +", "(1", "1)", "", "calc(1)",
+                       "calc(calc(1 + 2) * 3)", "1 % 2", "1.2.3", "inf", "-inf", "nan", "pi", "e", "1deg", "2 * 3deg"]:
+        values += [f"rgb(calc({expression}) 0 0)", f"hsl(calc({expression}) 50% 50%)",
+                   f"rgb(0 0 0 / calc({expression}))", f"oklch(0.5 0.1 calc({expression}))"]
+    values += ["rgb(" + "calc(" * depth + "1" + ")" * depth + " 0 0)" for depth in (1, 2, 8, 16, 32, 33, 64)]
+    for space in COLOR_SPACES:
+        for fields in ["1 0 0", "0.1 0.2 0.3", "50% 25% 0%", "-0.2 1.5 0.3", "none 0.5 1", "1 2", "1 2 3 4", "1, 2, 3",
+                       "calc(0.5 + 0.25) 0 0"]:
+            for alpha in ["", " / .5", " / 50%", " / none"]:
+                values.append(f"color({space} {fields}{alpha})")
+    values += ["color()", "color(srgb)", "color( srgb 1 0 0 )", "color(SRGB 1 0 0)", "color(1,2,3)", "color(from red)"]
+    for name in COLOR_FUNCTIONS:
+        channels = COLOR_CHANNELS[name]
+        first, second, third = channels.split()
+        for origin in COLOR_ORIGINS:
+            values += [f"{name}(from {origin} {channels})", f"{name}(from {origin} {channels} / alpha)",
+                       f"{name}(from {origin} calc({first} * 0.5) {second} {third})",
+                       f"{name}(from {origin} {third} {first} {second})", f"{name}(from {origin} {first} 50% {third})",
+                       f"{name}(from {origin} none {second} {third} / calc(alpha * 0.5))"]
+        values += [f"{name}(from)", f"{name}(from red)", f"{name}(from red {first} {second})",
+                   f"{name}(from red x y z)", f"{name}(from red {channels} {channels})", f"{name}(from from red {channels})"]
+    for space in COLOR_SPACES[:6]:
+        for origin in COLOR_ORIGINS[:6]:
+            channels = "x y z" if space.startswith("xyz") else "r g b"
+            values += [f"color(from {origin} {space} {channels})", f"color(from {origin} {space} {channels} / alpha)"]
+    nested = "red"
+    for depth in range(1, 42):
+        nested = f"rgb(from {nested} r g b)"
+        if depth in (2, 8, 16, 32, 40, 41):
+            values.append(nested)
+    rng = random.Random(20200)
+    terms = ["1", "0.5", "50%", "-2", "1e3", "none", "{c}", "calc({c} + 1)", "calc({c} * 2 - 0.1)", "calc(({c}))"]
+    for _ in range(300):
+        name = rng.choice(COLOR_FUNCTIONS)
+        channels = COLOR_CHANNELS[name].split()
+        templates = [rng.choice(terms) for _ in channels]
+        alpha = rng.choice(["", " / alpha", " / calc(alpha / 2)", " / 0.5", " / none"])
+        if rng.random() < 0.7:
+            parts = [t.format(c=channel) for t, channel in zip(templates, channels)]
+            values.append(f"{name}(from {rng.choice(COLOR_ORIGINS)} {' '.join(parts)}{alpha})")
+        else:
+            parts = [t.format(c="1") for t in templates]
+            values.append(f"{name}({' '.join(parts)}{alpha.replace('alpha', '1')})")
     return values
 
 

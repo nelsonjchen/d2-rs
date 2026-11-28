@@ -8,13 +8,13 @@ over --flag (wall or peak RSS ratio) with --repeat interleaved runs and
 reports medians. Each implementation writes the same output file name in
 its own directory, because PPTX embeds that name. Outputs are hashed so a
 speed-up cannot hide a parity change, with perf-bench.py's compare_samples
-rules: non-PDF Go repeats must agree and equal every Rust repeat, and a
-non-PDF Go disagreement is resolved only by the seedable-map oracle
+rules: Go repeats must agree and equal every Rust repeat, and a Go
+disagreement is resolved only by the seedable-map oracle
 (--go-mapseed, --mapseed-seeds; scripts/mapseed.py): mapseed-match or
 known-mapseed when every Rust repeat equals a seeded Go output, else
-go-nondeterministic-no-rust-match or mapseed-oracle-missing. Rust PDFs must
-equal an observed Go PDF with only the CreationDate/ModDate digits masked.
-If the timed samples miss Rust's PDF, the same untimed map-seed check runs.
+go-nondeterministic-no-rust-match or mapseed-oracle-missing. PDFs are hashed
+in scripts/pdfcanon.py's order-free canonical form (perf_bench.output_bytes),
+which removes fpdf's Go map order and clock and keeps every other byte.
 Writes a JSON report and prints a per-format summary, outcome counts
 and every row still slower or larger than Go.
 

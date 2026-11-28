@@ -360,15 +360,24 @@ impl ArenaGraph {
                 let arrowhead_labels = input.edge_arrowhead_labels(id);
                 let mut arrowheads = input.edge_arrowheads(id);
                 let arrows = input.edge_arrows(id);
-                // The Go adapter materializes default identities even when
-                // there is no authored arrowhead record. This matters to
-                // cluster signatures and shared-port shape comparisons.
-                arrowheads
-                    .source
-                    .get_or_insert_with(|| if arrows.source { "triangle" } else { "none" }.into());
-                arrowheads
-                    .target
-                    .get_or_insert_with(|| if arrows.target { "triangle" } else { "none" }.into());
+                // v0.10.0 adapter.go translateArrowhead: an endpoint has an
+                // arrowhead only when the edge syntax enables it; the authored
+                // record then picks its shape (default triangle). A record on
+                // an endpoint without an arrow keeps only its label. The
+                // default identities matter to cluster signatures and
+                // shared-port shape comparisons.
+                for (shape, enabled) in [
+                    (&mut arrowheads.source, arrows.source),
+                    (&mut arrowheads.target, arrows.target),
+                ] {
+                    if enabled {
+                        shape.get_or_insert_with(|| "triangle".into());
+                    } else if shape.as_deref().is_none_or(|value| !value.is_empty()) {
+                        // A raw graph-JSON "" record has no D2 adapter pass and
+                        // stays as decoded.
+                        *shape = Some("none".into());
+                    }
+                }
                 let table_columns = input.edge_table_columns(id);
                 let main_label = input.edge_label(id).cloned();
                 let style = input.edge_style(id);
@@ -456,21 +465,17 @@ impl ArenaGraph {
                         |points| RoutePoints::decoded(points.iter().copied()),
                     ),
                     is_curve: input.edge_is_curve(id),
-                    // D2's TALA adapter applies explicit arrowhead records
-                    // before HasSourceArrow/HasTargetArrow classify direction.
-                    // Keep syntax flags in the public graph for other stages.
+                    // HasSourceArrow/HasTargetArrow read the translated
+                    // arrowheads. Keep syntax flags in the public graph for
+                    // other stages.
                     source_arrow: arrowheads
                         .source
                         .as_deref()
-                        .map_or(input.edge_arrows(id).source, |shape| {
-                            !shape.is_empty() && shape != "none"
-                        }),
+                        .is_some_and(|shape| !shape.is_empty() && shape != "none"),
                     target_arrow: arrowheads
                         .target
                         .as_deref()
-                        .map_or(input.edge_arrows(id).target, |shape| {
-                            !shape.is_empty() && shape != "none"
-                        }),
+                        .is_some_and(|shape| !shape.is_empty() && shape != "none"),
                     source_arrowhead: arrowheads.source,
                     target_arrowhead: arrowheads.target,
                     label: main_label,
@@ -3149,19 +3154,18 @@ mod identity_tests {
         let mut input = Graph::default();
         let from = input.add_node(crate::Node::new("a", Size::default()));
         let to = input.add_node(crate::Node::new("b", Size::default()));
-        // The language adapter resolves a label-only arrowhead record to
-        // triangle. TALA classifies that endpoint independently of the arrow
-        // written in the edge expression (adapter.go / HasSourceArrow).
+        // v0.10.0 adapter.go translateArrowhead: the edge expression enables
+        // each endpoint; an authored record only picks the enabled shape.
         for (syntax, source, target, expected) in [
             ((false, true), None, None, (false, true)),
-            ((false, true), Some("triangle"), None, (true, true)),
+            ((false, true), Some("triangle"), None, (false, true)),
             ((true, true), Some("none"), None, (false, true)),
             ((true, true), None, Some("none"), (true, false)),
             (
                 (false, false),
                 Some("filled-diamond"),
                 Some("unfilled-triangle"),
-                (true, true),
+                (false, false),
             ),
             ((true, true), Some(""), Some(""), (false, false)),
         ] {
@@ -3199,11 +3203,19 @@ mod identity_tests {
             );
             assert_eq!(
                 edge.source_arrowhead.as_deref(),
-                source.or(Some(if syntax.0 { "triangle" } else { "none" }))
+                Some(if syntax.0 {
+                    source.unwrap_or("triangle")
+                } else {
+                    "none"
+                })
             );
             assert_eq!(
                 edge.target_arrowhead.as_deref(),
-                target.or(Some(if syntax.1 { "triangle" } else { "none" }))
+                Some(if syntax.1 {
+                    target.unwrap_or("triangle")
+                } else {
+                    "none"
+                })
             );
             assert_eq!(input.edge_arrowheads(id).source.as_deref(), source);
             assert_eq!(input.edge_arrowheads(id).target.as_deref(), target);

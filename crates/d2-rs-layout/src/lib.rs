@@ -638,16 +638,25 @@ impl LayoutDispatcher {
                         .nodes()
                         .any(|(_, node)| node.grid_rows.is_some() || node.grid_columns.is_some())
                 {
+                    // Object grids route their restored crossings with TALA
+                    // inside their own fit; only the root grid's remain.
                     let router = tala_grid_router(options, cancellation);
                     result = grid::apply_scopes_with_cancellation(
                         graph,
                         result,
                         cancellation,
-                        false,
+                        true,
                         Some(&router),
                     )
                     .map_err(LayoutDispatchError::Tala)?;
-                    reroute_nested_grid_external_edges(graph, &mut result, options, cancellation)?;
+                    reroute_grid_scope_external_edges(
+                        graph,
+                        &mut result,
+                        options,
+                        cancellation,
+                        true,
+                        false,
+                    )?;
                 }
                 if graph.nodes().any(|(id, _)| graph.is_sequence_diagram(id)) {
                     result = sequence::apply_nested_scopes_with_cancellation(
@@ -1350,22 +1359,20 @@ fn layout_root_grid_with_nested_cells(
     }
 
     result = layout_nested_grid_cells(graph, result, options, None, engine.clone(), cancellation)?;
-    let fallback_router = !matches!(engine, EngineKind::Tala);
-    let router = tala_grid_router(options, cancellation);
-    let router = (!fallback_router).then_some(&router as &grid::GridRouter<'_>);
+    // Every engine's router places direct edges and restored crossings
+    // before the grid container is fitted around them.
+    let tala_router = tala_grid_router(options, cancellation);
+    let router =
+        matches!(engine, EngineKind::Tala).then_some(&tala_router as &grid::GridRouter<'_>);
     result = grid::apply_scopes_except(
         graph,
         result,
         cancellation,
-        fallback_router,
+        true,
         inside_grid_cell(graph),
         router,
     )
     .map_err(LayoutDispatchError::Tala)?;
-
-    if !fallback_router {
-        reroute_grid_scope_external_edges(graph, &mut result, options, cancellation, false)?;
-    }
 
     let mut extracted_edges = Vec::new();
     for (edge_id, edge) in graph.edges() {
@@ -2347,12 +2354,12 @@ fn layout_tala_with_nested_grids(
         graph,
         initial,
         cancellation,
-        false,
+        true,
         inside_grid_cell(graph),
         Some(&tala_grid_router(options, cancellation)),
     )
     .map_err(LayoutDispatchError::Tala)?;
-    reroute_nested_grid_external_edges(graph, &mut nested, options, cancellation)?;
+    reroute_grid_scope_external_edges(graph, &mut nested, options, cancellation, true, false)?;
 
     let visible_ids = graph
         .nodes()
@@ -3040,11 +3047,33 @@ fn tala_grid_router<'a>(
     &Graph,
     &mut LayoutResult,
     Option<NodeId>,
+    Point,
     &[(EdgeId, &d2_rs_core::Edge)],
 ) -> Result<(), CoreLayoutError>
 + 'a {
-    move |graph, result, scope, edges| {
-        route_direct_grid_edges_with_tala(graph, result, scope, edges, options, cancellation)
+    move |graph, result, scope, origin, edges| {
+        let direct = edges.iter().all(|(_, edge)| {
+            [edge.source, edge.target]
+                .into_iter()
+                .all(|id| graph.node(id).is_some_and(|node| node.parent == scope))
+        });
+        if direct {
+            return route_direct_grid_edges_with_tala(
+                graph,
+                result,
+                scope,
+                edges,
+                options,
+                cancellation,
+            );
+        }
+        // d2grid's fit routes the crossings restored by InjectNested with the
+        // same router before it sizes the container (d2layouts.go:375-396).
+        reroute_grid_scope_crossings(graph, result, options, cancellation, scope, Some(origin))
+            .map_err(|error| match error {
+                LayoutDispatchError::Tala(error) | LayoutDispatchError::Elk(error) => error,
+                other => CoreLayoutError::EngineValidation(other.to_string()),
+            })
     }
 }
 
@@ -3259,13 +3288,14 @@ fn reroute_selected_grid_edges(
 /// restored edges through TALA after grid placement. The grid adapter's simple
 /// straight route is only the fallback for edges whose endpoints both remain
 /// direct grid children.
+#[cfg(test)]
 fn reroute_nested_grid_external_edges(
     graph: &Graph,
     result: &mut LayoutResult,
     options: &LayoutOptions,
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), LayoutDispatchError> {
-    reroute_grid_scope_external_edges(graph, result, options, cancellation, true)
+    reroute_grid_scope_external_edges(graph, result, options, cancellation, true, true)
 }
 
 fn ordered_grid_routing_scopes(graph: &Graph) -> Vec<NodeId> {
@@ -3362,22 +3392,38 @@ fn reroute_grid_scope_external_edges(
     options: &LayoutOptions,
     cancellation: Option<&CancellationToken>,
     include_root: bool,
+    object_scopes: bool,
 ) -> Result<(), LayoutDispatchError> {
     // LayoutNested completes child diagrams (including their crossing labels)
     // before restoring parent crossings. Parent routing reserves those labels
     // as obstacles, so arena/preorder traversal can expose an unset position.
-    let mut scopes = ordered_grid_routing_scopes(graph)
-        .into_iter()
-        .map(Some)
-        .collect::<Vec<_>>();
+    let mut scopes = if object_scopes {
+        ordered_grid_routing_scopes(graph)
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     if include_root && (graph.root_grid_rows.is_some() || graph.root_grid_columns.is_some()) {
         scopes.push(None);
     }
-    if scopes.is_empty() {
-        return Ok(());
-    }
-
     for scope in scopes {
+        reroute_grid_scope_crossings(graph, result, options, cancellation, scope, None)?;
+    }
+    Ok(())
+}
+
+/// Route one grid scope's restored crossings with TALA's RouteEdges.
+fn reroute_grid_scope_crossings(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    options: &LayoutOptions,
+    cancellation: Option<&CancellationToken>,
+    scope: Option<NodeId>,
+    frame: Option<Point>,
+) -> Result<(), LayoutDispatchError> {
+    {
         let members = graph
             .nodes()
             .filter_map(|(id, _)| {
@@ -3387,7 +3433,7 @@ fn reroute_grid_scope_external_edges(
             })
             .collect::<Vec<_>>();
         if members.is_empty() {
-            continue;
+            return Ok(());
         }
         let member_set = members.iter().copied().collect::<BTreeSet<_>>();
         let mut original_selected = Vec::new();
@@ -3418,7 +3464,7 @@ fn reroute_grid_scope_external_edges(
         // crossing, LayoutNested restores nothing in this scope: skip building the
         // routing projection it would discard.
         if original_selected.is_empty() {
-            continue;
+            return Ok(());
         }
         let (mut route_graph, node_ids, edge_ids) = project_graph(graph, &members, false);
         if let Some(scope) = scope {
@@ -3433,9 +3479,11 @@ fn reroute_grid_scope_external_edges(
             .enumerate()
             .map(|(index, id)| (*id, EdgeId(index as u32)))
             .collect::<BTreeMap<_, _>>();
-        let scope_origin = scope
-            .and_then(|scope| result.boxes.get(&scope).map(|rect| rect.origin))
-            .unwrap_or_default();
+        let scope_origin = frame.unwrap_or_else(|| {
+            scope
+                .and_then(|scope| result.boxes.get(&scope).map(|rect| rect.origin))
+                .unwrap_or_default()
+        });
 
         for (index, original_id) in node_ids.iter().copied().enumerate() {
             let Some(rect) = result.boxes.get(&original_id).copied() else {
@@ -3481,7 +3529,7 @@ fn reroute_grid_scope_external_edges(
             .filter_map(|id| edge_map.get(id).copied())
             .collect::<Vec<_>>();
         if selected.is_empty() {
-            continue;
+            return Ok(());
         }
         for (original_id, projected_id) in &edge_map {
             if let Some(route) = result.routes.get(original_id) {

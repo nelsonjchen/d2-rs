@@ -108,6 +108,9 @@ pub struct Compiler {
     variable_expansion_error: Option<String>,
     pub(super) halted: bool,
     pub(super) nil_board_base: bool,
+    // Go unreferencedFields: an edge's common prefix was left without
+    // references (see remove_fields_without_references).
+    pub(super) unreferenced_fields: bool,
     pub(super) parser_fault: Option<crate::parser::ParserFault>,
     pub(super) reported_composite_cycles: HashSet<usize>,
     // compileLabel leaves Language unchanged for a plain-string label. When a

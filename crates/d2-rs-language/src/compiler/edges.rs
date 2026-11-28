@@ -106,7 +106,8 @@ impl Compiler {
                 .clone();
             context = Shared::new(next);
             let edge_ast = context.read().edge.clone().unwrap();
-            let edges = if id.index.is_some() || id.glob || clearing {
+            let select_existing = id.index.is_some() || id.glob || clearing;
+            let edges = if select_existing {
                 let mut edges = self.query_edges(scope, &id, &context);
                 if self.stopped() {
                     return;
@@ -207,10 +208,13 @@ impl Compiler {
                     } else if let Some(map) = &value.map {
                         let dst = self.ensure_edge_map(edge);
                         self.map_ref_context_stack.push(context.clone());
-                        self.compile_map(
+                        // A primary assignment can change the label that the
+                        // selected edge's filters just matched.
+                        self.compile_map_with_checks(
                             dst,
                             map.clone(),
                             context.read().scope_ast.clone().unwrap(),
+                            !select_existing || primary.unbox().is_none(),
                         );
                         self.map_ref_context_stack.pop();
                     } else if value.scalar_box().unbox().is_some() && value.suspension.is_none() {

@@ -4024,7 +4024,16 @@ pub fn layout_with_options(
     if let Some(value) = configured.elk_self_loop_spacing {
         elk_options.self_loop_spacing = value as f64;
     }
-    elk_options = options::graph_options(graph, elk_options)?;
+    // d2cli elkLayout applies changed flags with SetOption before Layout;
+    // Layout's xdefer names every later option error.
+    let in_layout = |source| LayoutError::Context {
+        context: "failed to ELK layout",
+        source: Box::new(source),
+    };
+    for (name, value) in &configured.elk_flag_options {
+        elk_options.set_option(name, value).map_err(in_layout)?;
+    }
+    elk_options = options::graph_options(graph, elk_options).map_err(in_layout)?;
     validate_options(elk_options)?;
     match elk_options.algorithm {
         ElkAlgorithm::Layered => layout_with_layered_pipeline(graph, options, elk_options),

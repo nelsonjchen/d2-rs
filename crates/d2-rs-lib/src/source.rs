@@ -119,20 +119,14 @@ pub fn compile_source_ir(
 mod tests {
     use super::*;
     #[test]
-    fn nil_board_base_is_a_typed_error() {
-        let result =
-            compile_source_ir(b"steps: { a: 1; b: { x } }", SourceOptions::default(), None);
-        assert!(matches!(
-            result,
-            Err(SourceError::Compiler(compiler::CompileError::NilBoardBase))
-        ));
+    fn former_go_panics_compile_as_in_v0_10_0() {
+        // v0.10.0 stepBase skips a mapless step.
+        assert!(
+            compile_source_ir(b"steps: { a: 1; b: { x } }", SourceOptions::default(), None).is_ok()
+        );
+        // v0.10.0 resets the stale pattern index; no parser fault remains.
         let result = compile_source_ir(b"a: x*${x}a*", SourceOptions::default(), None);
-        assert!(matches!(
-            result,
-            Err(SourceError::Parser(
-                d2_rs_language::parser::ParserFault::SliceBounds { start: 2, end: 1 }
-            ))
-        ));
+        assert!(!matches!(result, Err(SourceError::Parser(_))));
         assert!(compile_source_ir(b"a -> b", SourceOptions::default(), None).is_ok());
     }
 }

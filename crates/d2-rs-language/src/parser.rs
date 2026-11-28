@@ -610,11 +610,14 @@ mod tests {
                         json!(p.parse_import(spread))
                     }
                     "sub" => {
+                        // The hook reads the prefix and calls parseSubstitution,
+                        // whose callers consume the opening brace.
                         let spread = r["spread"].as_bool().unwrap_or(false);
+                        let start = p.position;
                         for _ in 0..if spread { 4 } else { 1 } {
                             p.read();
                         }
-                        json!(p.parse_substitution(spread))
+                        json!(p.substitution_body(start, spread))
                     }
                     _ => panic!("invalid fixture mode"),
                 };

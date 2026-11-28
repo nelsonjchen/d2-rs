@@ -519,8 +519,7 @@ impl BoardOutputWorkspace {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("create board output parent: {error}"))?;
+        go_mkdir_all(parent).map_err(|error| format!("create board output parent: {error}"))?;
         // os.MkdirTemp(parent, ".d2-board-output-"): a fresh 0700 directory
         // named with os.nextRandom, the decimal form of a random uint32.
         let mut attempt = 0u32;
@@ -657,7 +656,11 @@ impl Drop for BoardOutputWorkspace {
 fn validate_root(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("inspect board output root: {error}")),
+        Err(error) => Err(format!(
+            "inspect board output root: lstat {}: {}",
+            path.display(),
+            go_errno_text(&error)
+        )),
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(format!(
             "board output root {:?} must be a real directory",
@@ -782,6 +785,49 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     Ok(())
+}
+
+/// A syscall.Errno's text: the C library message with Go's lower-case
+/// first letter.
+pub(crate) fn go_errno_text(error: &std::io::Error) -> String {
+    #[cfg(windows)]
+    return d2_rs_core::windows_io::error_message(error);
+    #[cfg(not(windows))]
+    let text = error.to_string();
+    let text = text.split(" (os error ").next().unwrap_or(&text);
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(chars).collect::<String>()
+    })
+}
+
+/// os.MkdirAll(dir, 0o755): a PathError naming the directory that failed.
+pub(crate) fn go_mkdir_all(path: &std::path::Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let go_error =
+        |error: &std::io::Error| format!("mkdir {}: {}", path.display(), go_errno_text(error));
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => return Err(format!("mkdir {}: not a directory", path.display())),
+        Err(_) => {}
+    }
+    if let Some(parent) = path.parent() {
+        go_mkdir_all(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    match builder.create(path) {
+        Ok(()) => Ok(()),
+        // Mkdir lost a race, or the path is a directory reached another way.
+        Err(_) if path.is_dir() => Ok(()),
+        Err(error) => Err(go_error(&error)),
+    }
 }
 
 #[cfg(test)]

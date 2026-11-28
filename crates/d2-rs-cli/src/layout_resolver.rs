@@ -28,7 +28,16 @@ impl LayoutResolver {
     pub(crate) fn resolve(&self, name: &str) -> Result<ResolvedLayout, String> {
         let engine = match name.to_ascii_lowercase().as_str() {
             "dagre" => EngineKind::Dagre,
-            "elk" => EngineKind::Elk,
+            "elk" => {
+                // d2cli elkLayout: a changed flag that SetOption rejects is a
+                // usage error, returned when ELK is resolved.
+                let mut elk = d2_rs_elk::ElkOptions::default();
+                for (option, value) in &self.bound.settings.elk_flag_options {
+                    elk.set_option(option, value)
+                        .map_err(super::command_line::usage)?;
+                }
+                EngineKind::Elk
+            }
             "tala" => EngineKind::Tala,
             _ => return Err(super::layout_not_found(name)),
         };

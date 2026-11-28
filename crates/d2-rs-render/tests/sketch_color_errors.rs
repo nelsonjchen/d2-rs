@@ -6,12 +6,9 @@ fn sketch_double_oval_propagates_css_color_parser_errors() {
     // renderSketchOverlay -> lib/color.Luminance -> csscolorparser.Parse.
     // Unlike Oval, it does not pass the rendered gradient URL instead.
     for (fill, error) in [
-        ("linear-gradient(red, blue)", "Invalid format"),
-        ("radial-gradient(#00ff00, #ff00ff)", "Invalid format"),
-        (
-            "linear-gradient(red, green, blue)",
-            "Invalid color format, linear-gradient(red, green, blue)",
-        ),
+        ("linear-gradient(red, blue)", "invalid function"),
+        ("radial-gradient(#00ff00, #ff00ff)", "invalid function"),
+        ("linear-gradient(red, green, blue)", "invalid function"),
     ] {
         let input = serde_json::json!({
             "shapes": [{

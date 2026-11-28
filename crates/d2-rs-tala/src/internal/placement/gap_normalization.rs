@@ -102,35 +102,6 @@ impl GapReductionOutcome {
 
 pub(super) type GapTrialSnapshot = super::trial_geometry::TrialGeometrySnapshot;
 
-/// gap_noop_replay.go: once two consecutive real outer commits ran from an
-/// unchanged state, were accepted, left every checkpointed field exactly as
-/// they found it and charged equal work, every later commit after an
-/// operation that changed nothing starts from that same state and
-/// checkpoint content and would repeat them exactly. A replay charges those
-/// units at once (`WorkGuard::add` fails exactly where the steps would) and
-/// records the acceptance. Any other outcome ends the streak.
-#[derive(Default)]
-struct GapNoopReplay {
-    streak: u32,
-    units: i64,
-}
-impl GapNoopReplay {
-    fn replayable(&self) -> bool {
-        self.streak >= 2
-    }
-    fn finish(&mut self, fixed_point: bool, units: i64) {
-        if !fixed_point || units <= 0 {
-            *self = Self::default();
-            return;
-        }
-        if self.streak > 0 && units != self.units {
-            self.streak = 0;
-        }
-        self.streak += 1;
-        self.units = units;
-    }
-}
-
 impl ArenaGraph {
     pub(super) fn gap_herd_node(&self, node: NodeId) -> NodeId {
         // gapreduction.go301–333 reads the actual vessel's HerdAssignment.
@@ -1660,7 +1631,6 @@ impl ArenaGraph {
                 })
         });
         let mut changed = false;
-        let mut noops = GapNoopReplay::default();
         for node in nodes {
             // Recovered `Nodes.GapNormalization` excludes both tree-owned
             // nodes and hierarchy members before constructing its
@@ -1677,7 +1647,7 @@ impl ArenaGraph {
             let prelude_noop = self
                 .nearest_connected_ahead(node, horizontal, forwards)
                 .is_none();
-            if prelude_noop && noops.replayable() {
+            if prelude_noop && work.noops.replayable() {
                 // The skipped iteration would charge its operation step and
                 // then exactly the fixed-point commit's units.
                 work.check_context(self)?;
@@ -1686,7 +1656,7 @@ impl ArenaGraph {
                 }
                 #[cfg(feature = "diagnostic-traces")]
                 self.trace_gap_pass("before", node, horizontal, forwards);
-                work.guard.add(1 + noops.units)?;
+                work.guard.add(1 + work.noops.units)?;
                 changed = true;
                 #[cfg(feature = "diagnostic-traces")]
                 self.trace_gap_pass("after", node, horizontal, forwards);
@@ -1738,8 +1708,8 @@ impl ArenaGraph {
                 && begin
                     .as_ref()
                     .is_some_and(|begin| begin.same(&self.geometry_fingerprint()));
-            if operation_unchanged && noops.replayable() {
-                work.guard.add(noops.units)?;
+            if operation_unchanged && work.noops.replayable() {
+                work.guard.add(work.noops.units)?;
                 changed = true;
                 #[cfg(feature = "diagnostic-traces")]
                 self.trace_gap_pass("after", node, horizontal, forwards);
@@ -1777,7 +1747,8 @@ impl ArenaGraph {
                 && begin
                     .as_ref()
                     .is_some_and(|begin| begin.same(&self.geometry_fingerprint()));
-            noops.finish(fixed_point, work.guard.used() - used_before);
+            work.noops
+                .finish(fixed_point, work.guard.used() - used_before);
             #[cfg(feature = "diagnostic-traces")]
             if refit {
                 self.trace_gap_pass("after", node, horizontal, forwards);

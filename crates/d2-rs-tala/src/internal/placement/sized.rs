@@ -22,6 +22,8 @@ mod median;
 pub(super) mod movement_adapter;
 #[path = "sized_point_shuffle.rs"]
 mod point_shuffle;
+#[path = "sized_quiet.rs"]
+mod quiet;
 #[path = "sized_rollback.rs"]
 mod rollback;
 use super::optimizer_scoring_work as scoring_work;
@@ -277,6 +279,7 @@ pub(super) struct SizedOptimizer<'a> {
     mutation_scratch: super::owner_score_session::OwnerOptimizerMutationSnapshot,
     spatial_index: super::optimizer_spatial_index::OptimizerSpatialIndex,
     placement_scratch: generation::PlacementScratch,
+    quiet: quiet::SizedQuiet,
 }
 
 impl<'a> SizedOptimizer<'a> {
@@ -399,6 +402,7 @@ impl<'a> SizedOptimizer<'a> {
             mutation_scratch: Default::default(),
             spatial_index: Default::default(),
             placement_scratch: Default::default(),
+            quiet: Default::default(),
         }
     }
 
@@ -1874,6 +1878,29 @@ impl<'a> SizedOptimizer<'a> {
                 && point.y < other_position.y + other.rect.size.height + delta
                 && point.y + node_size.height + delta > other_position.y
         })
+    }
+
+    /// The version naming the optimizer's current state (sized_quiet.rs).
+    fn quiet_stamp(&mut self, owner_session: &Option<&mut OwnerScoreSession>) -> u64 {
+        let owner = owner_session.as_deref().map(OwnerScoreSession::owner);
+        self.quiet.stamp(self.graph, owner)
+    }
+
+    /// optimizer_quiet.go skipSwapSearch: a swap search known to find
+    /// nothing still shuffles every graph node index, and still publishes the
+    /// workspace positions to the owner as the search does when it ends.
+    fn skip_swap_search(
+        &mut self,
+        owner_session: Option<&mut OwnerScoreSession>,
+    ) -> Result<(), OptimizationError> {
+        let mut candidates = self.nodes.clone();
+        self.rng.shuffle(&mut candidates);
+        if let Some(session) = owner_session {
+            session
+                .update_current_member_positions(self.graph)
+                .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
+        }
+        Ok(())
     }
 
     fn best_swap_candidate(
@@ -3410,7 +3437,27 @@ impl<'a> SizedOptimizer<'a> {
                 self.sync_herd_fences_with_owner(owner_session.as_deref_mut())?;
                 changed = true;
             } else {
-                let candidate = self.best_swap_candidate(node, owner_session.as_deref_mut())?;
+                // optimizer_quiet.go swapCandidateUnlessQuiet: a search known
+                // to find nothing in this exact state only makes its draws.
+                let swap_stamp = self.quiet_stamp(&owner_session);
+                let skip_swap = self.quiet.swap_known_empty(node, swap_stamp);
+                if skip_swap {
+                    self.quiet.count("skip-swap");
+                }
+                let candidate = if skip_swap && !quiet::verify() {
+                    self.skip_swap_search(owner_session.as_deref_mut())?;
+                    None
+                } else {
+                    let candidate = self.best_swap_candidate(node, owner_session.as_deref_mut())?;
+                    let unchanged =
+                        candidate.is_none() && self.quiet_stamp(&owner_session) == swap_stamp;
+                    if skip_swap {
+                        assert!(unchanged, "skipped sized swap search finds a candidate");
+                    } else if unchanged {
+                        self.quiet.record_no_swap(node, swap_stamp);
+                    }
+                    candidate
+                };
                 let trace_fallback = trace_sized_graph_scope(self.graph)
                     && crate::internal::trace_env_enabled("TALA_TRACE_SIZED_FALLBACK")
                     && (crate::internal::trace_env_enabled("TALA_TRACE_SIZED_FALLBACK_ALL")
@@ -3550,12 +3597,36 @@ impl<'a> SizedOptimizer<'a> {
                     // Recovered Graph.transpose rejects a node when it is
                     // either the original or current endpoint of any supplied
                     // EdgeAbduction before checking edge count or rotation.
-                    let transposed = !participates_in_abduction
-                        && self.graph.transpose_node_with_owner_routes(
-                            node,
-                            edge_abduction_mode,
-                            owner_session.as_deref_mut(),
-                        )?;
+                    // optimizer_quiet.go transposeUnlessQuiet: a transpose
+                    // that failed in this exact state without changing it
+                    // fails again.
+                    let transposed = if participates_in_abduction {
+                        false
+                    } else {
+                        let transpose_stamp = self.quiet_stamp(&owner_session);
+                        let skip_transpose =
+                            self.quiet.transpose_known_failed(node, transpose_stamp);
+                        if skip_transpose {
+                            self.quiet.count("skip-transpose");
+                        }
+                        if skip_transpose && !quiet::verify() {
+                            false
+                        } else {
+                            let transposed = self.graph.transpose_node_with_owner_routes(
+                                node,
+                                edge_abduction_mode,
+                                owner_session.as_deref_mut(),
+                            )?;
+                            let unchanged =
+                                !transposed && self.quiet_stamp(&owner_session) == transpose_stamp;
+                            if skip_transpose {
+                                assert!(unchanged, "skipped sized transpose changes the state");
+                            } else if unchanged {
+                                self.quiet.record_no_transpose(node, transpose_stamp);
+                            }
+                            transposed
+                        }
+                    };
                     if trace_fallback {
                         eprintln!(
                             "SIZED_FALLBACK_RUST node={} transpose={} pos={:?}",

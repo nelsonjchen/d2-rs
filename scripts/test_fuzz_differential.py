@@ -79,9 +79,28 @@ class FuzzDriverTests(unittest.TestCase):
             summary, _, _ = self.fuzz_with(root, "B", seeded=False)
             self.assertEqual(summary["findings"], {"mapseed-oracle-missing": 2})
 
-    def test_pdf_rejects_the_live_clock_oracle(self):
-        with self.assertRaisesRegex(SystemExit, "clock-injected"):
-            FUZZ.main(["d2-rs", "--format=pdf", "--jobs=0"])
+    def test_pdf_outputs_hash_in_canonical_form(self):
+        spec = importlib.util.spec_from_file_location("test_pdfcanon", Path(__file__).with_name("test_pdfcanon.py"))
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        images, fonts = list(builder.IMAGES), list(builder.FONTS)
+        variants = {"go": builder.fpdf(images, fonts), "go2": builder.fpdf(images[::-1], fonts[::-1], date=b"20261129010203"),
+                    "rust": builder.fpdf(images[1:] + images[:1], fonts, date=b"19991231235959"),
+                    "changed": builder.fpdf(images, fonts, image_bytes={"Ice34": b"other"})}
+        digests = {}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "input.d2").write_text("a -> b\n")
+            for name, data in variants.items():
+                (root / f"{name}.pdf").write_bytes(data)
+                cli = root / f"cli-{name}"
+                cli.write_text(f"#!{sys.executable}\nimport shutil, sys\nshutil.copyfile({str(root / (name + '.pdf'))!r}, sys.argv[-1])\n")
+                cli.chmod(0o755)
+                code, _, digests[name] = FUZZ.run(cli, root, "dagre", name, "pdf")
+                self.assertEqual(code, 0)
+        self.assertEqual(digests["go"], digests["go2"])
+        self.assertEqual(digests["go"], digests["rust"])
+        self.assertNotEqual(digests["go"], digests["changed"])
 
     def test_pinned_go_panics_are_unscored_and_retain_rust_outcome(self):
         self.assertTrue(FUZZ.go_crashed(2, "warn: option ignored\npanic: nil pointer"))

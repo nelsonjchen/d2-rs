@@ -250,19 +250,12 @@ mod tests {
     }
 
     #[test]
-    fn pinned_go_pattern_index_fault_after_substitution() {
-        // Pinned parse.go:1262 still panics; d2js wrapWASMCall recovers it.
+    fn pattern_index_resets_after_substitution() {
+        // v0.10.0 parse.go resets a stale lastPatternIndex once a
+        // substitution starts a shorter fragment; the old panic is gone and
+        // the release reports the unresolved variable at compile time.
         let result = parse("pattern-fuzz.d2", b"a: x*${x}a*", None);
-        let error = result.error.unwrap();
-        assert_eq!(
-            error.fault,
-            Some(crate::parser::ParserFault::SliceBounds { start: 2, end: 1 })
-        );
-        assert!(error.errors.as_ref().is_none_or(Vec::is_empty));
-        assert_eq!(
-            error.to_string(),
-            "panic recovered: runtime error: slice bounds out of range [2:1]"
-        );
+        assert!(result.error.as_ref().is_none_or(|e| e.is_empty()));
         assert!(parse("healthy.d2", b"a -> b", None).error.is_none());
     }
 

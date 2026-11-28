@@ -179,7 +179,13 @@ impl Compiler {
                     ));
                 }
                 let map = self.open_field_map(field);
-                self.create_edge(map, &id, context, glob, out)?
+                let created = self.create_edge(map, &id, context, glob, out);
+                if matches!(self.arena.node(field), Node::Field(f) if f.references.as_ref().is_none_or(Vec::is_empty))
+                {
+                    // The edge failed, or its globs matched nothing.
+                    self.unreferenced_fields = true;
+                }
+                created?
             }
             return Ok(());
         }
@@ -190,24 +196,30 @@ impl Compiler {
             } else {
                 edge_ast(context).read().dst.clone().unwrap()
             };
-            let at = |i| {
-                original
-                    .read()
-                    .path
-                    .as_ref()
-                    .unwrap()
-                    .get(i)
-                    .unwrap()
-                    .read()
-                    .as_ref()
-                    .unwrap()
-                    .read()
-                    .unbox()
-                    .unwrap()
+            // Go checkEdgeKeyword: resolve only changes the front of a path,
+            // so the resolved path ends as the authored key does. A component
+            // added from an enclosing field reports the whole key.
+            let at = |i: usize| {
+                let k = {
+                    let key = original.read();
+                    let authored = key.path.as_ref().unwrap();
+                    (authored.len() + i).checked_sub(path.len()).map(|k| {
+                        authored
+                            .get(k)
+                            .unwrap()
+                            .read()
+                            .as_ref()
+                            .unwrap()
+                            .read()
+                            .unbox()
+                            .unwrap()
+                    })
+                };
+                k.unwrap_or_else(|| ast::Child::KeyPath(original.clone()))
             };
             if let Some(i) = path.iter().position(|p| {
                 matches!(p, Some(ast::Child::Unquoted(_))) && {
-                    let text = scalar(p);
+                    let text = go_lowercase(&scalar(p));
                     SIMPLE_RESERVED_KEYWORDS
                         .iter()
                         .chain(RESERVED_KEYWORD_HOLDERS)
@@ -215,18 +227,6 @@ impl Compiler {
                 }
             }) {
                 return Err(error(&at(i), "reserved keywords are prohibited in edges"));
-            }
-            if let Some(i) = path.iter().position(|p| {
-                matches!(p, Some(ast::Child::Unquoted(_))) && {
-                    let text = go_lowercase(&scalar(p));
-                    BOARD_KEYWORDS.iter().any(|k| k.as_bytes() == text)
-                }
-            }) && i + 1 == path.len()
-            {
-                return Err(error(
-                    &at(i),
-                    "edge with board keyword alone doesn't make sense",
-                ));
             }
         }
         let edge = edge_ast(context);

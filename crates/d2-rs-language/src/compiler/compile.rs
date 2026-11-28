@@ -293,7 +293,7 @@ impl Compiler {
         self.compile_map_with_checks(dst, source, scope, true);
     }
 
-    fn compile_map_with_checks(
+    pub(super) fn compile_map_with_checks(
         &mut self,
         dst: NodeId,
         source: Shared<ast::Map>,

@@ -550,6 +550,69 @@ pub(super) struct GeometryFingerprint {
 }
 
 impl GeometryFingerprint {
+    /// Diagnostic: the first field group that differs.
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) fn difference(&self, other: &Self) -> Option<&'static str> {
+        let nodes = self.nodes.len() == other.nodes.len()
+            && self
+                .nodes
+                .iter()
+                .zip(&other.nodes)
+                .all(|((a, ga), (b, gb))| a == b && ga.same_bits(gb));
+        if !nodes {
+            return Some("nodes");
+        }
+        let points = self.owner_points.len() == other.owner_points.len()
+            && self
+                .owner_points
+                .iter()
+                .zip(&other.owner_points)
+                .all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => a.same_state(b),
+                    (None, None) => true,
+                    _ => false,
+                });
+        if !points {
+            return Some("owner_points");
+        }
+        let members = match (&self.members, &other.members) {
+            (Some(a), Some(b)) => a.same_state(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !members {
+            return Some("members");
+        }
+        if self.node_order != other.node_order {
+            return Some("node_order");
+        }
+        if self.tree_orientations != other.tree_orientations {
+            return Some("tree_orientations");
+        }
+        if !same_geometry_list(&self.external_containers, &other.external_containers) {
+            return Some("external_containers");
+        }
+        if !same_geometry_map(
+            &self.external_container_children,
+            &other.external_container_children,
+        ) {
+            return Some("external_container_children");
+        }
+        if !same_geometry_map(
+            &self.external_aggregate_children,
+            &other.external_aggregate_children,
+        ) {
+            return Some("external_aggregate_children");
+        }
+        if self.generations != other.generations {
+            return Some("generations");
+        }
+        if !self.same(other) {
+            return Some("policies/bounds/pending");
+        }
+        None
+    }
+
     pub(super) fn same(&self, other: &Self) -> bool {
         self.nodes.len() == other.nodes.len()
             && self

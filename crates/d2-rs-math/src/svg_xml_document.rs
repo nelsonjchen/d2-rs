@@ -200,6 +200,55 @@ fn skip_declaration_space(
     }
     Ok(())
 }
+/// encoding/xml Decoder.name/nsname: the run of name bytes (ASCII name
+/// characters and every byte >= 0x80) at `start` must be a valid XML name;
+/// nsname also rejects more than one colon. Returns the syntax error offset,
+/// the end of the run.
+fn go_name_error(input: &str, start: usize, namespaced: bool) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut end = start;
+    while bytes.get(end).is_some_and(|&byte| {
+        byte >= 0x80 || byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.' | b'-')
+    }) {
+        end += 1;
+    }
+    let name = input.get(start..end)?;
+    let invalid = !crate::image_svg::go_xml_names::valid(name)
+        || (namespaced && name.matches(':').count() > 1);
+    invalid.then_some(end)
+}
+/// encoding/xml reads `<!` not followed by `-` or `[` as a directive up to the
+/// unquoted `>` that closes its nesting depth (skipping nested comments).
+fn go_directive_closes(rest: &[u8]) -> bool {
+    let mut quote = 0u8;
+    let mut depth = 0usize;
+    let mut i = 3;
+    while i < rest.len() {
+        let b = rest[i];
+        if quote == 0 && b == b'>' && depth == 0 {
+            return true;
+        }
+        if b == quote {
+            quote = 0;
+        } else if quote != 0 {
+        } else if b == b'\'' || b == b'"' {
+            quote = b;
+        } else if b == b'>' {
+            depth = depth.saturating_sub(1);
+        } else if b == b'<' {
+            if rest[i + 1..].starts_with(b"!--") {
+                let Some(close) = rest[i + 4..].windows(3).position(|w| w == b"-->") else {
+                    return false;
+                };
+                i += 4 + close + 3;
+                continue;
+            }
+            depth += 1;
+        }
+        i += 1;
+    }
+    false
+}
 fn doctype(raw: &str, start: usize) -> bool {
     // Original helper caps both the raw declaration and prolog scan. No
     // internal subset, entity expansion, system-only locator or DTD resolution.
@@ -238,7 +287,9 @@ fn doctype(raw: &str, start: usize) -> bool {
             && system == b"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd")
 }
 fn resolve(name: &str, bindings: &BTreeMap<String, String>, attribute: bool) -> (String, String) {
-    if attribute && name == "xmlns" {
+    // encoding/xml translate leaves an unprefixed `xmlns` name, element or
+    // attribute, in the empty namespace.
+    if name == "xmlns" {
         return (String::new(), name.into());
     }
     if let Some((prefix, local)) = name.split_once(':') {
@@ -398,6 +449,14 @@ fn parse_decoded(
         context(cancel)?;
         let start = reader.buffer_position() as usize;
         let event = reader.read_event().map_err(|_| {
+            let rest = &input.as_bytes()[start..];
+            if rest.starts_with(b"<!")
+                && rest.len() > 2
+                && !matches!(rest[2], b'-' | b'[')
+                && go_directive_closes(rest)
+            {
+                return error("unsupported XML directive or DTD".into());
+            }
             let mut at = reader.buffer_position() as usize;
             if input.as_bytes()[start..].starts_with(b"<!--") {
                 if let Some(position) = input[start + 4..].find("--") {
@@ -409,6 +468,9 @@ fn parse_decoded(
         let end = reader.buffer_position() as usize;
         match event {
             Event::Start(node) | Event::Empty(node) => {
+                if let Some(at) = go_name_error(input, start + 1, true) {
+                    return Err(error(format!("invalid XML near byte {at}")));
+                }
                 let mut raw_attrs = Vec::new();
                 for item in node.attributes().with_checks(false) {
                     let item = item.map_err(|reason| {
@@ -420,6 +482,13 @@ fn parse_decoded(
                         };
                         error(format!("invalid XML near byte {at}"))
                     })?;
+                    let key_at =
+                        (item.key.as_ref().as_ptr() as usize).wrapping_sub(input.as_ptr() as usize);
+                    if key_at < input.len() {
+                        if let Some(at) = go_name_error(input, key_at, true) {
+                            return Err(error(format!("invalid XML near byte {at}")));
+                        }
+                    }
                     let name = std::str::from_utf8(item.key.as_ref())
                         .map_err(|_| error(format!("invalid XML near byte {end}")))?
                         .to_owned();
@@ -514,6 +583,9 @@ fn parse_decoded(
                 }
             }
             Event::End(node) => {
+                if let Some(at) = go_name_error(input, start + 2, true) {
+                    return Err(error(format!("invalid XML near byte {at}")));
+                }
                 declaration_allowed = false;
                 if stack.is_empty() {
                     return Err(error(format!("unexpected closing element near byte {end}")));
@@ -579,7 +651,13 @@ fn parse_decoded(
                 seen_declaration = true;
                 declaration_allowed = false;
             }
-            Event::PI(_) => return Err(error("XML processing instructions are forbidden".into())),
+            Event::PI(_) => {
+                // Decoder.name reads the target first; it has no colon rule.
+                if let Some(at) = go_name_error(input, start + 2, false) {
+                    return Err(error(format!("invalid XML near byte {at}")));
+                }
+                return Err(error("XML processing instructions are forbidden".into()));
+            }
             Event::DocType(_) => {
                 if !document.elements.is_empty()
                     || !stack.is_empty()

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Unmeasured object state for compileBoard's late validation passes.
 //! Mirrors compileMap/EnsureChild creation order, not measured layout order.
-use super::{Compiler, edge_creation::error, graph};
+use super::{Compiler, edge_creation::error, graph, keyword};
 use d2_rs_core::{
     ast::{self, Child, Node as _, Shared, StringBox, keywords::*},
     ir::{Node, NodeId, equal_fold, go_lowercase},
@@ -498,7 +498,7 @@ impl<'a> Board<'a> {
                 }
                 Frame::BeginFields(obj, map) => {
                     if let Some(shape) = self.compiler.graph_field(map, &["shape"])
-                        && matches!(self.compiler.arena.node(shape),Node::Field(field) if field.composite.is_none() && field.name.scalar_bytes()==b"shape")
+                        && matches!(self.compiler.arena.node(shape),Node::Field(field) if field.composite.is_none())
                     {
                         self.reserved(obj, shape, "shape");
                     }
@@ -513,34 +513,12 @@ impl<'a> Board<'a> {
                     let Node::Field(node) = self.compiler.arena.node(field) else {
                         continue;
                     };
-                    let name = node.name.clone();
-                    let text = name.scalar_string();
-                    let unquoted = name.unquoted_string.is_some();
-                    if unquoted && (text == "shape" || BOARD_KEYWORDS.contains(&text.as_str())) {
-                        continue;
-                    }
-                    let lower = unquoted.then(|| go_lowercase(text.as_bytes()));
-                    if unquoted
-                        && STYLE_KEYWORDS
-                            .iter()
-                            .any(|keyword| Some(keyword.as_bytes()) == lower.as_deref())
-                    {
-                        continue;
-                    }
-                    if unquoted
-                        && matches!(
-                            text.as_str(),
-                            "classes" | "vars" | "style" | "source-arrowhead" | "target-arrowhead"
-                        )
-                    {
-                        continue;
-                    }
-                    if unquoted
-                        && SIMPLE_RESERVED_KEYWORDS
-                            .iter()
-                            .any(|keyword| Some(keyword.as_bytes()) == lower.as_deref())
-                    {
-                        self.reserved(obj, field, &text);
+                    if let Some(name) = keyword(&node.name) {
+                        if !matches!(name, "shape" | "vars")
+                            && SIMPLE_RESERVED_KEYWORDS.contains(&name)
+                        {
+                            self.reserved(obj, field, name);
+                        }
                         continue;
                     }
                     if self.objects[obj].parent.is_some_and(|parent| {
@@ -548,6 +526,7 @@ impl<'a> Board<'a> {
                     }) {
                         continue;
                     }
+                    let name = node.name.clone();
                     let child = self.ensure(obj, &name);
                     self.label(child, field);
                     frames.push(Frame::AfterField(child, field));

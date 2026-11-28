@@ -224,7 +224,14 @@ pub(super) fn object_at(
                             })
                             .map(|v| scalar_text(&v))
                             .unwrap_or_else(|| name.clone());
-                        let value = if value == name { String::new() } else { value };
+                        // compileSQLTable: a column without an explicit label defaults
+                        // it to its ID, which is not a type.
+                        let value = if !super::has_explicit_label(compiler, column) && value == name
+                        {
+                            String::new()
+                        } else {
+                            value
+                        };
                         let constraints = field_values(compiler, column, &["constraint"]);
                         columns.push(SourceSqlColumn {
                             name: SourceSqlText {

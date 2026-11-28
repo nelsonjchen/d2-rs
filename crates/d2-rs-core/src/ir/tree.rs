@@ -325,7 +325,12 @@ impl Arena {
         let Node::Field(field) = self.node(field) else {
             unreachable!()
         };
-        match field.name.scalar_bytes().as_slice() {
+        // Go NodeBoardKind switches on d2ast.Keyword: unquoted names only,
+        // compared after strings.ToLower.
+        if field.name.unquoted_string.is_none() {
+            return "";
+        }
+        match super::go_lowercase(&field.name.scalar_bytes()).as_slice() {
             b"layers" => "layer",
             b"scenarios" => "scenario",
             b"steps" => "step",

@@ -50,8 +50,10 @@ impl<'a> SketchFillTransition<'a> {
         if progress == 1.0 {
             return Cow::Borrowed(self.to);
         }
-        let (Some(from), Some(to)) = (svg_color::parse(self.from), svg_color::parse(self.to))
-        else {
+        let (Some(from), Some(to)) = (
+            svg_color::parse_rgba(self.from),
+            svg_color::parse_rgba(self.to),
+        ) else {
             // Preserve unresolved theme tokens for both light and dark themes.
             return Cow::Borrowed(if progress < 0.5 { self.from } else { self.to });
         };
@@ -59,9 +61,10 @@ impl<'a> SketchFillTransition<'a> {
     }
 }
 
-fn interpolate_hex(from: [f64; 4], to: [f64; 4], progress: f64) -> String {
-    let [r1, g1, b1, a1] = from.map(|c| (c * 255.0).round());
-    let [r2, g2, b2, a2] = to.map(|c| (c * 255.0).round());
+/// lib/color InterpolateHex over ParseRGBA bytes.
+fn interpolate_hex(from: [u8; 4], to: [u8; 4], progress: f64) -> String {
+    let [r1, g1, b1, a1] = from.map(f64::from);
+    let [r2, g2, b2, a2] = to.map(f64::from);
     let alpha = go_fmadd(a2 - a1, progress, a1);
     let weight = if a1 != a2 && alpha > 0.0 {
         progress * a2 / alpha

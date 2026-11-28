@@ -435,9 +435,26 @@ fn compile_and_publish<F>(
     if !error.is_empty() {
         eprintln!("{error}");
     }
+    // watch.go:472-475 sends compile's resolved renderOpts.Scale, which
+    // source config fills when no flag or $SCALE set it, only with an SVG.
+    let scale = if svg.is_empty() {
+        None
+    } else if config.scale_explicit {
+        config.scale
+    } else {
+        std::fs::read(&config.input_path)
+            .ok()
+            .and_then(|input| {
+                super::source_config(&input, &config.input_path)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|configured| configured.scale)
+            .filter(|scale| *scale > 0.0)
+    };
     let message = json!({
         "svg": svg,
-        "scale": config.scale,
+        "scale": scale,
         "err": error,
     })
     .to_string();
@@ -1125,6 +1142,8 @@ struct WatchConfig {
     port: u16,
     browser: Option<String>,
     scale: Option<f64>,
+    /// `--scale` or `$SCALE` was supplied, so source config cannot set it.
+    scale_explicit: bool,
     img_cache: bool,
     render_args: Vec<String>,
 }
@@ -1138,6 +1157,7 @@ impl WatchConfig {
             .map_err(|error| format!("invalid PORT value {port_value:?}: {error}"))?;
         let mut browser = std::env::var("BROWSER").ok();
         let mut scale = parse_scale_env()?;
+        let mut scale_explicit = super::go_env("SCALE").is_some();
         let mut img_cache = std::env::var("IMG_CACHE")
             .ok()
             .map(|value| parse_bool(&value, "IMG_CACHE"))
@@ -1191,6 +1211,7 @@ impl WatchConfig {
                         .parse::<f64>()
                         .map_err(|error| format!("invalid scale value {value:?}: {error}"))?;
                     scale = (parsed.is_finite() && parsed > 0.0).then_some(parsed);
+                    scale_explicit = true;
                     render_flags.push(format!("--scale={value}"));
                 }
                 _ if is_value_flag(flag) => {
@@ -1256,6 +1277,7 @@ impl WatchConfig {
             port,
             browser,
             scale,
+            scale_explicit,
             img_cache,
             render_args,
         })

@@ -41,6 +41,7 @@ import time
 import shutil
 
 import mapseed
+import pdfcanon
 import references
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -249,11 +250,15 @@ def run(binary, source, options, timeout, directory, epoch=None, fixtures=None, 
         if path.suffix == ".svg":
             data = normalize(data)
             text_files[path.relative_to(directory).as_posix()] = data.decode(errors="replace")
+        elif path.suffix == ".pdf":
+            data = pdfcanon.canonical(data)  # fpdf Go map order and dates (scripts/pdfcanon.py)
         files[path.relative_to(directory).as_posix()] = hashlib.sha256(data).hexdigest()
     output = log_bytes(logs[0])
     if process.returncode == 0 and "--stdout" in options and output:
         try: validate_output(logs[0], output, "." + fmt)
         except (ValueError, OSError, ET.ParseError, zipfile.BadZipFile, zlib.error) as error: invalid.append(f"stdout: {error}")
+    if "--stdout" in options and output.startswith(b"%PDF-"):
+        output = pdfcanon.canonical(output)
     if process.returncode == 0 and not command and fmt in ("png", "pdf", "pptx", "gif"):
         if not output and "--stdout" in options or not files and "--stdout" not in options: invalid.append("missing export output")
     return {"exit": process.returncode, "stdout": output, "stderr": log_bytes(logs[1]),

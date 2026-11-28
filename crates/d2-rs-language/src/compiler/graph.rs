@@ -267,7 +267,7 @@ fn field_name(compiler: &Compiler, field: IrNodeId) -> Option<String> {
 fn is_metadata_name(name: &str) -> bool {
     // d2ast.SimpleReservedKeywords does not reserve d2-config. Configuration
     // is extracted only from vars.d2-config; elsewhere it is an object name.
-    if matches!(
+    matches!(
         name,
         "style"
             | "shape"
@@ -294,22 +294,7 @@ fn is_metadata_name(name: &str) -> bool {
             | "classes"
             | "class"
             | "vars"
-    ) {
-        return true;
-    }
-    // compileField lowercases only the SimpleReservedKeywords lookup;
-    // holder dispatch (style/classes) and compileReserved remain case-sensitive.
-    // Avoid allocating for the common, already-lowercase ASCII object name.
-    if name
-        .bytes()
-        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
-    {
-        return false;
-    }
-    let lower = d2_rs_core::ir::go_lowercase(name.as_bytes());
-    ast::keywords::SIMPLE_RESERVED_KEYWORDS
-        .iter()
-        .any(|keyword| lower == keyword.as_bytes())
+    )
 }
 
 fn is_metadata_field(compiler: &Compiler, field: IrNodeId) -> bool {
@@ -324,17 +309,11 @@ fn is_metadata_field(compiler: &Compiler, field: IrNodeId) -> bool {
     let Some(name) = field_name(compiler, field) else {
         return true;
     };
-    if is_metadata_name(&name) {
-        return true;
-    }
-    // `class` is an object attribute, but it remains a valid top-level node
-    // name (`class: {shape: class}`).  Only treat it as metadata once it is
-    // inside a non-root object map.
-    name == "class"
-        && compiler
-            .arena
-            .parent_map(field)
-            .is_some_and(|map| !compiler.arena.root(map))
+    is_metadata_name(&name)
+        || (name
+            .bytes()
+            .any(|b| !b.is_ascii() || b.is_ascii_uppercase())
+            && super::keyword(&field_node.name).is_some_and(is_metadata_name))
 }
 
 fn property_scalar_in_map(compiler: &Compiler, map: IrNodeId, path: &[&str]) -> Option<ScalarBox> {
@@ -944,7 +923,7 @@ fn collect_near_assignments(
             continue;
         };
         let name = field_node.name.scalar_string();
-        if name == "near" && field_node.name.unquoted_string.is_some() {
+        if name.eq_ignore_ascii_case("near") && field_node.name.unquoted_string.is_some() {
             if let Some(primary) = compiler.arena.primary(field)
                 && let IrNode::Scalar(scalar) = compiler.arena.node(primary)
             {
@@ -1972,7 +1951,10 @@ fn is_board_wrapper(compiler: &Compiler, field: IrNodeId, name: &str) -> bool {
     // intentionally quote-insensitive in Go. It cannot classify graph fields:
     // a child under quoted "layers" is still an ordinary object. The walk
     // already stops at actual unquoted board-wrapper fields themselves.
-    unquoted && matches!(name, "layers" | "scenarios" | "steps")
+    unquoted
+        && ast::keywords::BOARD_KEYWORDS
+            .iter()
+            .any(|keyword| name.eq_ignore_ascii_case(keyword))
 }
 
 /// Walk graph-visible fields with an explicit use-site prefix.
@@ -5571,13 +5553,8 @@ fn lower_graph_in_class_context(
             );
             (id, None)
         });
-        // d2graph.addSQLTableColumnIndices returns before assigning either
-        // port when both endpoints resolve to the same SQL table.
-        let (source_column, target_column) = if source == target {
-            (None, None)
-        } else {
-            (source_column, target_column)
-        };
+        // d2graph.addSQLTableColumnIndices assigns both ports independently,
+        // including when both endpoints resolve to the same SQL table.
         let graph_edge = graph.add_edge(GraphEdge { source, target });
         let classes = target_class_names(compiler, edge);
         if !classes.is_empty() {

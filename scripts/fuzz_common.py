@@ -1,4 +1,8 @@
-"""Shared, byte-exact SVG outcome capture for fuzzing and reduction."""
+"""Shared, byte-exact outcome capture for fuzzing and reduction.
+
+PDFs are hashed in pdfcanon's order-free canonical form after validation:
+fpdf orders image and font objects by Go map iteration and stamps the clock.
+"""
 import hashlib
 import io
 import json
@@ -11,6 +15,8 @@ import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+
+import pdfcanon
 
 EMPTY_INVENTORY = hashlib.sha256(b"{}").hexdigest()
 
@@ -102,6 +108,8 @@ def run(binary, directory, layout, name, output_format="svg", render_flags=(), e
                 raise ValueError("output budget exceeded")
             data = path.read_bytes()
             _validate_output(path, data)
+            if path.suffix.lower() == ".pdf":
+                data = pdfcanon.canonical(data)
             inventory[path.relative_to(output).as_posix()] = hashlib.sha256(data).hexdigest()
         # d2cli/main.go renderWithPNGEncoderToPaths deliberately writes no
         # file for a folder-only diagram, including an empty source. Compare

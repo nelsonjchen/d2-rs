@@ -737,6 +737,8 @@ fn swap_stage_direct_mirrors_an_allocated_sequence_vessel() {
 
 #[test]
 fn grid_internal_crossing_is_routed_by_its_grid_not_after_constant_nears() {
+    // Expected geometry regenerated from the official D2 v0.10.0 release CLI
+    // (linux/arm64, .reference/bin/d2-v0.10.0-release), same arguments.
     // r.y.z -> r.u.v crosses into r.u's sequence diagram, but both endpoints
     // are inside grid r. r's own LayoutNested call restores and routes it;
     // the root call (which also places the legend k) never sees it.
@@ -746,10 +748,10 @@ fn grid_internal_crossing_is_routed_by_its_grid_not_after_constant_nears() {
         "1",
     );
     let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 1194 1035");
+    assert_eq!(actual.view_box, "0 0 1194 1095");
     assert_eq!(
         actual.routes[0],
-        "M 460 118 L 460 10 S 460 0 450 0 L 132 0 S 122 0 122 10 L 122 139"
+        "M 460 178 L 460 70 S 460 60 450 60 L 132 60 S 122 60 122 70 L 122 199"
     );
 }
 
@@ -1051,17 +1053,18 @@ fn align_axes_refits_a_container_whose_child_escaped_after_placement() {
         "n1: {\n  c0: { label: \"api admin queue\"; label.near: outside-left-bottom; style.3d: true; width: 80 }\n}\nn2: {\n}\nn3: { shape: person; label: \"auth mail admin\" }\nn4: {\n}\nn5: { shape: oval; label: \"worker user\" }\nn3 -> n5\nn3 -- n4.c0: web { target-arrowhead.shape: cf-many-required }\nn4.c0 <- n1.c0\nn5 -> n1.c1: api { target-arrowhead.shape: arrow; label.near: bottom-right; style.shadow: true }\n",
         "1",
     );
+    // Expected geometry from the official D2 v0.10.0 release CLI (linux/arm64).
     let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 808 654");
+    assert_eq!(actual.view_box, "0 0 760 654");
     assert_rectangles(
         &actual.rectangles,
         &[
-            ["204", "160", "342", "267"],
-            ["544", "13", "62", "66"],
+            ["211", "160", "347", "267"],
+            ["480", "13", "62", "66"],
             ["0", "237", "181", "186"],
-            ["391", "306", "80", "61"],
+            ["403", "306", "80", "61"],
             ["60", "297", "61", "66"],
-            ["401", "220", "61", "66"],
+            ["337", "220", "61", "66"],
         ],
     );
 }
@@ -1308,9 +1311,10 @@ fn edge_direction_reads_a_cluster_member_container_as_nil() {
 
 #[test]
 fn diamond_border_trace_keeps_the_rounded_top_corner() {
-    // The routed segment ends at the diamond's top corner (91,686). The
-    // rounded corner is a flat cubic; Go's line coefficient fuses its first
-    // product on arm64, which keeps the double root at t=1 inside the curve.
+    // The routed segment ends near the diamond's rounded top corner. That
+    // corner is a flat cubic; Go's line coefficient fuses its first product
+    // on arm64, which keeps the double root at t=1 inside the curve. Under
+    // v0.10.0 hierarchy placement the segment ends at (94.8,684.8).
     let svg = render_tala(
         "grid-rows: 3\nn0: { label: \"cdn auth\"; label.near: outside-right-bottom }\n\
          n1: {\n  c0: {\n    c0: { shape: queue; label: \"cdn\" }\n  }\n}\nn2: {\n}\n\
@@ -1321,13 +1325,14 @@ fn diamond_border_trace_keeps_the_rounded_top_corner() {
          n1.c0.c0 -> n1.c0.c1: cache { source-arrowhead.shape: box; label.near: bottom-right }\n",
         "1",
     );
+    // Expected values from the official D2 v0.10.0 release CLI (linux/arm64).
     let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 1105 1134");
+    assert_eq!(actual.view_box, "0 0 1102 1134");
     assert!(
         actual
             .routes
             .iter()
-            .any(|route| route == "M 599.681749 527.192039 L 94.818251 684.807961"),
+            .any(|route| route == "M 598.182745 527.195227 L 94.817255 684.804773"),
         "{:?}",
         actual.routes
     );

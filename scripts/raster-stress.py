@@ -16,6 +16,7 @@ mapseed-oracle-missing are flagged under that name.
 import argparse, hashlib, os, shutil, statistics, subprocess, sys, tempfile, time
 
 import mapseed
+import pdfcanon
 import references
 
 def chain(n, attrs="", direction="down"):
@@ -137,7 +138,10 @@ def run(binary, src_dir, args, ext, timeout, extra_env=None):
         time.sleep(0.005)
     wall = time.monotonic() - start
     ok = os.waitstatus_to_exitcode(status) == 0 and os.path.exists(out)
-    digest = hashlib.sha256(open(out, "rb").read()).hexdigest() if ok else None
+    data = open(out, "rb").read() if ok else None
+    if data is not None and out.endswith(".pdf"):
+        data = pdfcanon.canonical(data)  # fpdf map order and clock (scripts/pdfcanon.py)
+    digest = hashlib.sha256(data).hexdigest() if ok else None
     return ok, ru.ru_utime + ru.ru_stime, wall, ru.ru_maxrss / 1024.0, digest
 
 def main():
@@ -176,7 +180,7 @@ def main():
             g, r = samples["go"], samples["rust"]
             identity = mapseed.identity(gen(n), ["--layout=dagre", *args, ext])
             resolution = None
-            if ext != "pdf" and all(x is not None and x[0] for x in g + r) and (
+            if all(x is not None and x[0] for x in g + r) and (
                     len({x[4] for x in g + r}) != 1 or registry.known(identity)):
                 def seeded(seed):
                     x = run(oracle.path, d, args, ext, a.timeout, {mapseed.ENV: str(seed)})

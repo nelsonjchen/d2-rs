@@ -43,8 +43,7 @@ impl TargetShape {
             && self.rendered_stroke_width() > 0.0
             && !self.stroke.is_empty()
             && !super::color::is_gradient(&self.stroke)
-            && !d2_rs_math::svg_color::parse_result(&self.stroke)
-                .is_ok_and(|rgba| (rgba[3] * 255.0).round() == 0.0)
+            && !d2_rs_math::svg_color::parse_rgba(&self.stroke).is_some_and(|rgba| rgba[3] == 0)
             && self.border_radius == 0
             && self.stroke_dash.0 == 0.0
             && self.link.is_empty()

@@ -33,6 +33,7 @@ d2-rs-core.workspace = true
 d2-rs-language.workspace = true
 d2-rs-editor.workspace = true
 d2-rs-layout.workspace = true
+d2-rs-elk.workspace = true
 d2-rs-text.workspace = true
 d2-rs-math.workspace = true
 d2-rs-scenebuild.workspace = true
@@ -62,7 +63,6 @@ unicode-normalization = "=0.1.25"
 [dev-dependencies]
 d2-rs-testdata.workspace = true
 zip.workspace = true
-d2-rs-elk.workspace = true
 png.workspace = true
 gif.workspace = true
 roxmltree.workspace = true

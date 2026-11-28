@@ -55,6 +55,7 @@ mod structured_raster_tests;
 mod subtree_output_tests;
 
 mod board_output;
+use board_output::go_mkdir_all;
 mod cli_log;
 mod command_line;
 mod deadline;
@@ -2032,15 +2033,7 @@ fn target_source_config(
     if !include_config {
         return Ok(Default::default());
     }
-    Ok(source_config(input, &source_path_from_args(source_args))?
-        .filter(|config| config.animate_interval.is_some() || config.animate_duration.is_some())
-        .map(|config| d2_rs_render::SourceRenderConfig {
-            animate_interval: config.animate_interval,
-            animate_duration: config.animate_duration,
-            scale: config.scale,
-            force_appendix: config.force_appendix,
-        })
-        .unwrap_or_default())
+    source_render_config(input, source_args)
 }
 
 fn source_path_from_args(args: &[String]) -> String {
@@ -2082,6 +2075,35 @@ fn hydrate_render_center(
         return Ok(center);
     };
     Ok(configured.center.unwrap_or(center))
+}
+
+/// d2lib.Compile stores the root's compiled d2target.Config, whose
+/// source-only render settings enter Diagram.Bytes and so the board hash.
+fn source_render_config(
+    input: &[u8],
+    source_args: &[String],
+) -> Result<d2_rs_render::SourceRenderConfig, String> {
+    // d2compiler.Compile replaces the source animate-duration with
+    // CompileOptions.AnimateDuration (--animate-duration or its variable).
+    let duration = ANIMATE_DURATION_OVERRIDE.with(std::cell::Cell::get);
+    let Some(configured) = source_config(input, &source_path_from_args(source_args))? else {
+        return Ok(d2_rs_render::SourceRenderConfig {
+            animate_duration: duration,
+            ..Default::default()
+        });
+    };
+    Ok(d2_rs_render::SourceRenderConfig {
+        animate_interval: configured.animate_interval,
+        animate_duration: duration.or(configured.animate_duration),
+        scale: configured.scale,
+        force_appendix: configured.force_appendix,
+    })
+}
+
+thread_local! {
+    /// The document's --animate-duration or $D2_ANIMATE_DURATION.
+    static ANIMATE_DURATION_OVERRIDE: std::cell::Cell<Option<i64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn hydrate_render_sketch(
@@ -3505,13 +3527,14 @@ fn render_source_format_with_pptx_properties(
                 .map_err(|error| error.to_string())
             }
             // PLAN S6: the byte-identical d2svg port.
-            ExportFormat::Svg => d2_rs_render::render_d2svg(
+            ExportFormat::Svg => d2_rs_render::render_d2svg_with_source_config(
                 &graph,
                 &result,
                 &labels,
                 &styles,
                 &render_options,
                 sketch,
+                source_render_config(input, &source_args)?,
             )
             .map(|svg| imgbundle_d2svg(&source_args, bundle, svg)),
             ExportFormat::Png if png_pixel_scale.is_some() => d2_rs_export::render_png_at_scale(
@@ -3578,23 +3601,25 @@ fn render_source_format_with_pptx_properties(
             // embeds its images, and main.go appendRasterPreview appends the
             // appendix.
             preview_options.scale = Some(preview_options.scale.unwrap_or(1.0));
-            let svg = d2_rs_render::render_d2svg(
+            let svg = d2_rs_render::render_d2svg_with_source_config(
                 &graph,
                 &result,
                 &labels,
                 &styles,
                 &preview_options,
                 sketch,
+                source_render_config(input, &source_args)?,
             )?;
             let svg = imgbundler_cli::raster_preview(&svg, &preview_options)?;
             Some(if preview_appendix {
-                d2_rs_render::d2svg_append_appendix(
+                d2_rs_render::d2svg_append_appendix_with_source_config(
                     &graph,
                     &result,
                     &labels,
                     &styles,
                     &preview_options,
                     sketch,
+                    source_render_config(input, &source_args)?,
                     &svg,
                 )?
             } else {
@@ -4549,8 +4574,7 @@ fn run_multiboard_document(
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+            go_mkdir_all(parent)?;
         }
         write_document_file(&requested_output, &packaged, output_format)
             .map_err(|error| format!("could not write {}: {error}", requested_output.display()))?;
@@ -4707,8 +4731,7 @@ fn run_multiboard_document(
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+            go_mkdir_all(parent)?;
         }
         write_document_file(&requested_output, &packaged, output_format)
             .map_err(|error| format!("could not write {}: {error}", requested_output.display()))?;
@@ -4831,8 +4854,7 @@ fn run_multiboard_document(
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+            go_mkdir_all(parent)?;
         }
         write_document_file(&requested_output, &packaged, output_format)
             .map_err(|error| format!("could not write {}: {error}", requested_output.display()))?;
@@ -4984,8 +5006,7 @@ fn run_multiboard_document(
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+            go_mkdir_all(parent)?;
         }
         write_document_file(&requested_output, &packaged, output_format)
             .map_err(|error| format!("could not write {}: {error}", requested_output.display()))?;
@@ -5245,8 +5266,7 @@ fn run_multiboard_document(
             write_ascii_file(&output, &rendered)?;
         } else {
             if let Some(parent) = output.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+                go_mkdir_all(parent)?;
             }
             write_document_file(&output, &rendered, output_format)
                 .map_err(|error| format!("could not write {}: {error}", output.display()))?;
@@ -5355,6 +5375,10 @@ fn run_document_with_stdout(
         })
         .transpose()?
         .flatten();
+    // main.go:351-356: an unset flag and environment variable leave source
+    // config (vars.d2-config.scale and force-appendix) in effect.
+    let mut scale_explicit = go_env("SCALE").is_some();
+    let mut force_appendix_explicit = go_env("D2_FORCE_APPENDIX").is_some();
     let mut salt = None;
     let mut theme_arg = None;
     let mut dark_theme_arg = None;
@@ -5489,8 +5513,10 @@ fn run_document_with_stdout(
             omit_version = true;
         } else if let Some(value) = argument.strip_prefix("--force-appendix=") {
             force_appendix = parse_bool_flag(value, "force-appendix")?;
+            force_appendix_explicit = true;
         } else if argument == "--force-appendix" {
             force_appendix = true;
+            force_appendix_explicit = true;
         } else if let Some(value) = argument.strip_prefix("--bundle=") {
             bundle = parse_bool_flag(value, "bundle")?;
         } else if argument == "--bundle" || argument == "-b" {
@@ -5524,6 +5550,7 @@ fn run_document_with_stdout(
                 .parse::<f64>()
                 .map_err(|error| format!("invalid scale value {value:?}: {error}"))?;
             scale = (parsed > 0.0).then_some(parsed);
+            scale_explicit = true;
         } else if argument == "--scale" {
             index += 1;
             let value = args
@@ -5533,6 +5560,7 @@ fn run_document_with_stdout(
                 .parse::<f64>()
                 .map_err(|error| format!("invalid scale value {value:?}: {error}"))?;
             scale = (parsed > 0.0).then_some(parsed);
+            scale_explicit = true;
         } else if let Some(value) = argument.strip_prefix("--salt=") {
             if value.is_empty() {
                 return Err("salt must not be empty".into());
@@ -5731,6 +5759,7 @@ fn run_document_with_stdout(
         )));
     }
     let animate_interval = validate_animate_interval(raw_interval, output_format)?;
+    ANIMATE_DURATION_OVERRIDE.with(|duration| duration.set(raw_duration));
     let destination = output_path
         .as_deref()
         .map(PathBuf::from)
@@ -5769,6 +5798,13 @@ fn run_document_with_stdout(
             "warn: --dark-theme cannot be used while exporting to another format other than .svg"
         );
         dark_theme_id = None;
+    }
+    // main.go:435-451: the target key is parsed before the input is read.
+    if let Some(raw) = target.as_deref().filter(|raw| !matches!(*raw, "*" | "")) {
+        let key = raw.strip_suffix(".*").unwrap_or(raw);
+        if d2_rs_language::parse_key(key.as_bytes()).is_err() {
+            return Err(command_line::usage(format!("invalid target: {raw}")));
+        }
     }
     let _deadline_scope = deadline::Scope::document(timeout.and_then(deadline::duration));
     let compile_started = std::time::Instant::now();
@@ -5895,6 +5931,14 @@ fn run_document_with_stdout(
             }
             if sketch.is_none() {
                 sketch = config.sketch;
+            }
+            // d2lib applyConfigs, then main.go:581-587: a nonpositive or NaN
+            // source scale keeps the automatic sentinel.
+            if !scale_explicit && let Some(configured_scale) = config.scale {
+                scale = (configured_scale > 0.0).then_some(configured_scale);
+            }
+            if !force_appendix_explicit && let Some(configured) = config.force_appendix {
+                force_appendix = configured;
             }
         }
         // d2cli.compile's textLayout resolver substitutes ELK after resolving
@@ -6345,6 +6389,10 @@ fn run_document_with_stdout(
                         && !file_bytes.ends_with(b"\n")
                     {
                         file_bytes.push(b'\n');
+                    }
+                    // main.go:1126 and the raster branches create the parent.
+                    if let Some(parent) = path.parent() {
+                        go_mkdir_all(parent)?;
                     }
                     write_document_file(&path, &file_bytes, output_format)
                         .map_err(|error| format!("could not write {}: {error}", path.display()))?;
@@ -6815,7 +6863,7 @@ const BUNDLED_LAYOUTS: &[(&str, &str)] = &[
     ("dagre", "The directed graph layout library Dagre"),
     (
         "elk",
-        "Eclipse Layout Kernel (ELK) with the Layered algorithm.",
+        "Eclipse Layout Kernel (ELK), using the layered algorithm by default.",
     ),
     (
         "tala",
@@ -6856,11 +6904,11 @@ fn run_layout_command(args: &[String]) -> Result<Vec<u8>, String> {
     };
     let long_help = match layout.as_str() {
         "dagre" => format!(
-            "dagre is a directed graph layout algorithm implemented natively in Go by Dagro.\nSee https://d2lang.com/tour/dagre for more.\n\nDagro implements the Dagre 3.1.1 layout surface used by D2: https://github.com/d2lang/dagro.\n\nFlags correspond to ones found at https://github.com/dagrejs/dagre/wiki.\n\nFlags:\n{}\n",
+            "dagre is a directed graph layout algorithm implemented natively in Go by Dagro.\nSee https://d2lang.com/tour/dagre for more.\n\nDagro implements the Dagre 3.1.1 layout surface used by D2: https://github.com/d2lang/dagro.\n\nSet dagre-nodesep and dagre-edgesep in vars.d2-config.data to specify spacing in pixels.\nDiagram data takes precedence over the corresponding command-line flags.\n\nFlags correspond to ones found at https://github.com/dagrejs/dagre/wiki.\n\nFlags:\n{}\n",
             command_line::layout_flags("dagre")
         ),
         "elk" => format!(
-            "ELK is a layout engine offered by Eclipse.\nOriginally written in Java, D2's ELK.js 0.12.0 layout profile is bundled through the native Go elk-go port. Layered remains the default.\nSee https://d2lang.com/tour/elk for more.\n\nFlags correspond to ones found at https://www.eclipse.org/elk/reference.html.\n\nFlags:\n{}\n",
+            "ELK is a layout engine offered by Eclipse.\nOriginally written in Java, D2's ELK.js 0.12.0 layout profile is bundled through the native Go elk-go port. Layered remains the default.\nSee https://d2lang.com/tour/elk for more.\n\nSet the algorithm and its layout options in vars.d2-config.data\nusing the flag name without \"--\" (for example, elk-mergeEdges: true).\nDiagram data takes precedence over the flag. These option values are case-insensitive.\nSet elk-layer-constraint on an individual shape to first, last or none.\n\nFlags correspond to ones found at https://eclipse.dev/elk/reference.html.\n\nFlags:\n{}\n",
             command_line::layout_flags("elk")
         ),
         "tala" => format!(

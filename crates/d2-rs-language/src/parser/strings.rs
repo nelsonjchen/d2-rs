@@ -477,18 +477,13 @@ impl<R: RuneReader> Parser<R> {
             if r == '*' {
                 let pieces = pattern.get_or_insert_default();
                 if !decoded.is_empty() {
-                    let Some(tail) = decoded.as_bytes().get(last_pattern..) else {
-                        // Pinned parse.go:1262 panics after a substitution
-                        // clears the builder but leaves lastPatternIndex.
-                        // Surface wrapWASMCall's recovered fault without unwind.
-                        self.errors.fault = Some(super::ParserFault::SliceBounds {
-                            start: last_pattern,
-                            end: decoded.len(),
-                        });
-                        self.halted = true;
-                        return None;
-                    };
-                    pieces.push(tail.to_vec().into());
+                    // An interpolation can start a shorter text fragment
+                    // between wildcards. A prior offset outside it belongs to
+                    // the old fragment (v0.10.0 parse.go:1336-1341).
+                    if last_pattern > decoded.len() {
+                        last_pattern = 0;
+                    }
+                    pieces.push(decoded.as_bytes()[last_pattern..].to_vec().into());
                 }
                 pieces.push("*".into());
                 last_pattern = decoded.len() + 1;

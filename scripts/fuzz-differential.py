@@ -18,12 +18,15 @@ input files under --out with a JSONL index:
   error-diff     both failed with different first error lines (paths masked)
   go/rust-invalid-output  exit 0 without complete, valid SVG output
 
+PDF boards are hashed in scripts/pdfcanon.py's order-free canonical form
+(fuzz_common.run), which removes fpdf's Go map order and the wall-clock
+dates, so the stock release oracle serves PDF fuzzing too.
+
 Inputs where pinned Go panics or dies on a signal have no oracle result. They
 are retained in skips.jsonl with Rust's outcome, but do not count as findings.
 
 An exit-diff, output-diff or error-diff is first resampled with the
-seedable-map oracle (--go-mapseed, default the --go path plus -mapseed; for
-PDF a clock+mapseed build from build-cli-clock-oracle.py --mapseed) under
+seedable-map oracle (--go-mapseed, default the --go path plus -mapseed) under
 --mapseed-seeds (default 1-16) and classified by scripts/mapseed.py. A
 mapseed-match or known-mapseed is an outcome, not a finding; a
 go-nondeterministic-no-rust-match or mapseed-oracle-missing is a finding of
@@ -184,11 +187,6 @@ def load_scripts(cases, upstream):
 
 def main(argv=None):
     o = parse_args(argv)
-    if o.format == "pdf" and Path(o.go).resolve() == Path(references.GO_ORACLE).resolve():
-        raise SystemExit(
-            "PDF fuzzing requires --go with the clock-injected pinned oracle "
-            "from scripts/build-cli-clock-oracle.py"
-        )
     rng = random.Random(o.seed)
     os.makedirs(o.out, exist_ok=True)
     scripts = load_scripts(o.cases, o.upstream)

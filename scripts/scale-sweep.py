@@ -6,7 +6,8 @@ Run with uv run --no-project python scripts/scale-sweep.py. Defaults cover
 interleaved samples. Filter --families/--sizes/--engines/--formats for a
 bounded investigation. Generated inputs and retained outputs live beside
 the JSON report under oracle-cache/reports/scale-sweep, never in the tree.
-PDF output is measured but is not compared with Go (embedded timestamps).
+PDF output compares in scripts/pdfcanon.py's order-free canonical form (fpdf
+map order and dates removed).
 A parity mismatch (Go samples disagreeing, or Rust differing from Go) is
 resampled, untimed, with the seedable-map oracle and classified by
 scripts/mapseed.py (--go-mapseed, --mapseed-seeds, --record-mapseed): a
@@ -37,6 +38,7 @@ import xml.etree.ElementTree as ET
 import zlib
 
 import mapseed
+import pdfcanon
 import references
 
 FAMILIES = ("chain", "fanout", "grid", "sparse", "dense", "nested", "sequence", "sql", "long-label")
@@ -282,12 +284,19 @@ def run_sample(binary, engine, fmt, source, directory, args, remaining):
                 validate_output(output, fmt)
                 if set(inventory(directory)) != {output.name, "stderr.txt"}:
                     raise ValueError("unexpected output inventory")
-                with output.open("rb") as stream:
-                    sample["hash"] = hashlib.file_digest(stream, "sha256").hexdigest()
+                sample["hash"] = output_hash(output, fmt)
             except (OSError, ValueError, ET.ParseError, zlib.error) as error:
                 sample["outcome"] = "invalid-output"
                 sample["validation_error"] = str(error)
     return sample
+
+
+def output_hash(output, fmt):
+    """sha256 of the output; PDFs in pdfcanon's canonical form (fpdf map order, dates)."""
+    if fmt == "pdf":
+        return hashlib.sha256(pdfcanon.canonical(output.read_bytes())).hexdigest()
+    with output.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def seeded_hash(oracle, engine, fmt, source, directory, args, seed):
@@ -302,8 +311,7 @@ def seeded_hash(oracle, engine, fmt, source, directory, args, seed):
         if result.returncode or not output.is_file() or not output.stat().st_size:
             return None
         validate_output(output, fmt)
-        with output.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
+        return output_hash(output, fmt)
     except (OSError, ValueError, ET.ParseError, zlib.error, subprocess.TimeoutExpired):
         return None
 
@@ -354,13 +362,11 @@ def finish_row(row):
     else:
         status = "measured"
     # Compare every sample. A later match must not hide a mismatch or an
-    # intermittently missing/corrupt file. PDFs are explicitly incomparable.
-    row["identical"] = None
-    if row["format"] != "pdf":
-        row["identical"] = (status == "measured" and len({s["hash"] for s in go + rust}) == 1
-                            and go[0]["hash"] is not None)
-        if status == "measured" and not row["identical"]:
-            status = "parity-mismatch"
+    # intermittently missing/corrupt file. PDFs hash in canonical form.
+    row["identical"] = (status == "measured" and len({s["hash"] for s in go + rust}) == 1
+                        and go[0]["hash"] is not None)
+    if status == "measured" and not row["identical"]:
+        status = "parity-mismatch"
     for key in ("wall", "cpu", "rss"):
         row[key + "_ratio"] = (row["rust"][key] / row["go"][key]
                                 if go and rust and row["go"][key] and row["rust"][key] is not None else None)
@@ -392,7 +398,7 @@ def trends(rows):
 
 def table(rows):
     sizes = sorted({r["size"] for r in rows})
-    lines = ["Cells: Rust/Go wall / CPU / RSS; ! output mismatch; PDF bytes not compared.", "",
+    lines = ["Cells: Rust/Go wall / CPU / RSS; ! output mismatch; PDFs compared canonically.", "",
              "| family | engine/format | " + " | ".join(map(str, sizes)) + " |",
              "|---|---|" + "---|" * len(sizes)]
     for family, engine, fmt in sorted({(r["family"], r["engine"], r["format"]) for r in rows}):

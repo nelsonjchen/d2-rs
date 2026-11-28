@@ -1522,6 +1522,10 @@ pub struct LayoutEngineOptions {
     pub elk_self_loop_spacing: Option<i64>,
     /// ELK container padding expression, interpreted by the source adapter.
     pub elk_padding: Option<String>,
+    /// Further ELK options from command-line flags (d2cli/layout_elk.go
+    /// elkLayoutFlags), by CLI name with pflag's textual value, in the order
+    /// the resolver applies them. Diagram data takes precedence.
+    pub elk_flag_options: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

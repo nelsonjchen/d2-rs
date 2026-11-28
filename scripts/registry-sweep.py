@@ -6,7 +6,8 @@ usage: registry-sweep.py <d2-rs> [--go GO] [--only shapes,styles,arrows,flags,sp
 
 A case passes when both exit codes match and, if both succeed, the complete
 output inventory matches (one file, or every board of a multi-board output
-directory; PDF is skipped for bytes). Missing or empty output is
+directory; PDFs in scripts/pdfcanon.py's order-free canonical form, which
+removes fpdf's Go map order and clock). Missing or empty output is
 go/rust-invalid-output. A differing case is first resampled with
 the seedable-map oracle and classified by scripts/mapseed.py (--go-mapseed,
 --mapseed-seeds, --record-mapseed): mapseed-match and known-mapseed pass.
@@ -166,7 +167,7 @@ def run(binary, d, args, fmt, name, extra_env=None):
         if out.is_file():
             if not out.stat().st_size:
                 raise ValueError("empty output")
-            return 0, err, hashlib.sha256(out.read_bytes()).hexdigest()
+            return 0, err, hashlib.sha256(perf_bench.output_bytes(out)).hexdigest()
         if out.with_suffix("").is_dir():
             inventory = perf_bench.output_inventory(out.with_suffix(""))
             if inventory:
@@ -177,11 +178,11 @@ def run(binary, d, args, fmt, name, extra_env=None):
 
 
 def key(result, fmt):
-    """What the kinds compare: success and output bytes (not PDF), or the first error line."""
+    """What the kinds compare: success and output bytes (PDF canonical), or the first error line."""
     code, err, digest = result
     if code in ("timeout", "invalid-output") or isinstance(code, int) and code < 0:
         return ("unusable", code)
-    return ("ok", digest if fmt != "pdf" else None) if code == 0 else ("error", re.sub(r"\s+", " ", err))
+    return ("ok", digest) if code == 0 else ("error", re.sub(r"\s+", " ", err))
 
 
 def mapseed_oracle(go, path=None):
@@ -206,7 +207,7 @@ def check(job):
     else:
         if "invalid-output" in (g[0], r[0]): kind = "go-invalid-output" if g[0] == "invalid-output" else "rust-invalid-output"
         elif (g[0] == 0) != (r[0] == 0): kind = "exit-diff"
-        elif g[0] == 0 and g[2] != r[2] and fmt != "pdf": kind = "output-diff"
+        elif g[0] == 0 and g[2] != r[2]: kind = "output-diff"
         elif g[0] != 0 and re.sub(r"\s+", " ", g[1]) != re.sub(r"\s+", " ", r[1]): kind = "error-diff"
         else: kind = None
         known = registry.known(mapseed.identity(body, [*args, fmt]))

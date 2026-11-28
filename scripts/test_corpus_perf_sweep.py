@@ -13,6 +13,9 @@ SCRIPT = Path(__file__).with_name("corpus-perf-sweep.py")
 spec = importlib.util.spec_from_file_location("corpus_perf_sweep", SCRIPT)
 sweep = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sweep)
+_canon_spec = importlib.util.spec_from_file_location("test_pdfcanon", Path(__file__).with_name("test_pdfcanon.py"))
+pdf_builder = importlib.util.module_from_spec(_canon_spec)
+_canon_spec.loader.exec_module(pdf_builder)
 
 
 def row(fmt, engine, wall_ratio, rss_ratio, go_exit=0):
@@ -124,32 +127,38 @@ class CorpusPerfSweepTests(unittest.TestCase):
         def fake_run(binary, engine, source, output, extra=()):
             nonlocal calls
             calls += 1
-            output.write_bytes(b"other Go order" if calls == 3 else b"first Go order")
+            images, fonts = list(pdf_builder.IMAGES), list(pdf_builder.FONTS)
+            if fmt == "pdf":
+                output.write_bytes(pdf_builder.fpdf(images[::-1] if calls == 3 else images, fonts))
+            else:
+                output.write_bytes(b"other Go order" if calls == 3 else b"first Go order")
             return 0, 0.01, 0.01, 1000
 
         with patch.object(sweep.perf_bench, "run", fake_run), tempfile.TemporaryDirectory() as tmp:
             return sweep.run_job(("case", "a", "dagre", fmt, ()),
                                  (("go", Path("go")), ("rust", Path("rust"))), Path(tmp), 2)
 
-    def test_pdf_rust_can_match_any_observed_go_sample(self):
+    def test_pdf_go_map_orders_collapse_and_match_rust(self):
         result = self.run_with_second_go_sample_different("pdf")
         self.assertTrue(result["identical"])
-        self.assertEqual((result["outcome"], result["go_variants"]), ("match", 2))
+        self.assertEqual((result["outcome"], result["go_variants"]), ("match", 1))
 
-    def test_pdf_rust_variant_unseen_in_go_is_a_mismatch(self):
+    def test_pdf_rust_content_change_is_a_mismatch(self):
         calls = 0
 
         def fake_run(binary, engine, source, output, extra=()):
             nonlocal calls
             calls += 1
-            output.write_bytes({2: b"unseen order", 3: b"other Go order"}.get(calls, b"first Go order"))
+            images, fonts = list(pdf_builder.IMAGES), list(pdf_builder.FONTS)
+            changed = {"I1a58": b"other"} if calls == 2 else None
+            output.write_bytes(pdf_builder.fpdf(images[::-1] if calls == 3 else images, fonts, image_bytes=changed))
             return 0, 0.01, 0.01, 1000
 
         with patch.object(sweep.perf_bench, "run", fake_run), tempfile.TemporaryDirectory() as tmp:
             result = sweep.run_job(("case", "a", "dagre", "pdf", ()),
                                    (("go", Path("go")), ("rust", Path("rust"))), Path(tmp), 2)
         self.assertFalse(result["identical"])
-        self.assertEqual((result["outcome"], result["go_variants"]), ("mismatch", 2))
+        self.assertEqual((result["outcome"], result["go_variants"]), ("mismatch", 1))
 
     def test_report_rows_carry_outcomes_and_pdf_go_variants(self):
         calls = 0
@@ -158,7 +167,11 @@ class CorpusPerfSweepTests(unittest.TestCase):
             nonlocal calls
             calls += 1
             # Pass 1 makes calls 1-4; in pass 2 the second Go repeat of each job differs.
-            output.write_bytes(b"other order" if calls in (7, 11) else b"order")
+            if output.suffix == ".pdf":
+                images = list(pdf_builder.IMAGES)
+                output.write_bytes(pdf_builder.fpdf(images[::-1] if calls == 11 else images, list(pdf_builder.FONTS)))
+            else:
+                output.write_bytes(b"other order" if calls in (7, 11) else b"order")
             return 0, 0.01, 0.01, 1000
 
         jobs = [("case", "a", "dagre", "svg", ()), ("case", "a", "dagre", "pdf", ())]
@@ -172,9 +185,9 @@ class CorpusPerfSweepTests(unittest.TestCase):
                 sweep.main()
             rows = json.loads(report.read_text())["rows"]
         self.assertEqual([(r["format"], r["repeat"], r["outcome"], r["go_variants"]) for r in rows],
-                         [("svg", 2, "mapseed-oracle-missing", 2), ("pdf", 2, "match", 2)])
+                         [("svg", 2, "mapseed-oracle-missing", 2), ("pdf", 2, "match", 1)])
         lines = [call.args[0] for call in printed.call_args_list if call.args]
-        self.assertIn("outcomes {'mapseed-oracle-missing': 1, 'match': 1}; max PDF Go variants 2", lines)
+        self.assertIn("outcomes {'mapseed-oracle-missing': 1, 'match': 1}; max PDF Go variants 1", lines)
         self.assertIn("FAIL mapseed-oracle-missing: svg dagre case", lines)
 
     def test_non_pdf_go_disagreement_without_the_seeded_oracle_is_not_matched(self):

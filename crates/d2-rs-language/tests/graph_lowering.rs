@@ -654,7 +654,7 @@ orders.user_id -> users.id
 }
 
 #[test]
-fn lowering_sql_table_self_loops_omit_column_ports() {
+fn lowering_sql_table_self_loops_assign_column_ports() {
     // Pinned d2graph/d2graph.go addSQLTableColumnIndices returns immediately
     // for src == dst, including edges between different columns of one table.
     let parsed = parse(
@@ -674,17 +674,22 @@ users.parent_id -> other.id
     let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
     let graph = compiler::lower_graph(&compiler, root).unwrap();
     assert_eq!(graph.edges().count(), 6);
-    for (id, edge) in graph.edges() {
-        let expected = if edge.source == edge.target {
-            d2_rs_core::EdgeTableColumns::default()
-        } else {
-            d2_rs_core::EdgeTableColumns {
-                source: Some(1),
-                target: Some(0),
-            }
-        };
-        assert_eq!(graph.edge_table_columns(id), expected);
-    }
+    // v0.10.0 d2graph.addSQLTableColumnIndices assigns each endpoint's port
+    // independently, including on self-loops.
+    let ports = |source, target| d2_rs_core::EdgeTableColumns { source, target };
+    let expected = [
+        ports(Some(0), Some(1)),
+        ports(Some(1), Some(0)),
+        ports(None, Some(0)),
+        ports(Some(0), None),
+        ports(None, None),
+        ports(Some(1), Some(0)),
+    ];
+    let actual = graph
+        .edges()
+        .map(|(id, _)| graph.edge_table_columns(id))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -992,15 +997,18 @@ fn lowering_retains_quoted_reserved_endpoint_spelling() {
 }
 
 #[test]
-fn mixed_case_edge_and_position_properties_keep_quoted_names_literal() {
-    // v0.10.0 d2ast.Keyword dispatches unquoted keys in compilePosition,
-    // compileEdgeMap, compileArrowheads and compileStyleField.
+fn mixed_case_graph_properties_keep_quoted_names_literal() {
+    // v0.10.0 d2compiler.TestReservedKeyCaseBeforeAndAfterFormat exercises
+    // canonical dispatch across the object, style, class, and edge maps.
     let parsed = parse(
         "keywords.d2",
-        br#"Worker: {style.StRoKe: blue; label.NeAr: outside-top-center}
+        br##"ClAsSeS: {Panel: {sHaPe: circle}}
+Worker: {ClAsS: Panel; StYlE: {StRoKe: blue}; LaBeL.NeAr: outside-top-center}
 "STYLE": Caption
-Worker -> "STYLE": {LaBeL: uses; TaRgEt-ArRoWhEaD: {ShApE: diamond; STYLE.FiLL: blue}}
-"#,
+Worker -> "STYLE": {LaBeL: uses; TaRgEt-ArRoWhEaD: {ShApE: diamond}}
+Anchor
+Marker.NeAr: Anchor
+"##,
         None,
     );
     assert!(parsed.error.is_none(), "{:?}", parsed.error);
@@ -1014,11 +1022,15 @@ Worker -> "STYLE": {LaBeL: uses; TaRgEt-ArRoWhEaD: {ShApE: diamond; STYLE.FiLL: 
     };
     let (worker, worker_node) = node("Worker");
     let (literal, _) = node("STYLE");
-    assert_eq!(graph.nodes().count(), 2);
+    let (anchor, _) = node("Anchor");
+    let (_, marker) = node("Marker");
+    assert_eq!(graph.nodes().count(), 4);
+    assert_eq!(worker_node.shape, d2_rs_core::ShapeKind::Circle);
     assert_eq!(
         worker_node.label_position,
         d2_rs_core::LabelPosition::OutsideTopCenter
     );
+    assert_eq!(marker.near, Some(anchor));
     assert_eq!(graph.node_labels[&literal], "Caption");
     let (id, edge) = graph.edges().next().unwrap();
     assert_eq!((edge.source, edge.target), (worker, literal));
@@ -1474,13 +1486,13 @@ fn lowering_preserves_edges_between_columns_of_the_same_table() {
     assert_eq!(graph.edges().len(), 1);
     let (edge_id, edge) = graph.edges().next().unwrap();
     assert_eq!(edge.source, edge.target);
-    // Pinned d2graph.addSQLTableColumnIndices ignores column ports on a
-    // self-loop; the edge and its label still survive graph lowering.
+    // Pinned d2graph.addSQLTableColumnIndices assigns column ports on a
+    // self-loop; the edge and its label also survive graph lowering.
     assert_eq!(
         graph.edge_table_columns(edge_id),
         d2_rs_core::EdgeTableColumns {
-            source: None,
-            target: None,
+            source: Some(0),
+            target: Some(1),
         }
     );
     assert_eq!(graph.edge_label(edge_id).unwrap().text, "parent");
@@ -1536,10 +1548,11 @@ fn structured_member_resolution_preserves_quoted_path_components() {
         let (id, edge) = graph.edges().next().unwrap();
         assert_eq!(edge.source, edge.target);
         let columns = graph.edge_table_columns(id);
-        // Quoting preserves object identity. Both shapes omit member ports
-        // on self-loops (d2graph.addSQLTableColumnIndices, src == dst).
-        assert_eq!(columns.source, None);
-        assert_eq!(columns.target, None);
+        // Quoting preserves object identity. Only SQL tables receive member
+        // ports, including on self-loops (d2graph.addSQLTableColumnIndices).
+        let expected = (shape == "sql_table").then_some((0, 1));
+        assert_eq!(columns.source, expected.map(|ports| ports.0));
+        assert_eq!(columns.target, expected.map(|ports| ports.1));
     }
 }
 

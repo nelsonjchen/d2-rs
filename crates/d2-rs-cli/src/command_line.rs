@@ -55,6 +55,53 @@ fn boolean(value: &str) -> Option<bool> {
     }
 }
 
+/// d2cli/layout_elk.go elkLayoutFlags, in registration order. Their bool
+/// values are lower-cased before strconv.ParseBool (elkBoolValue).
+const ELK_FLAG_OPTIONS: &[&str] = &[
+    "elk-nodeNode",
+    "elk-edgeNode",
+    "elk-edgeEdge",
+    "elk-edgeRouting",
+    "elk-wrappingStrategy",
+    "elk-forceNodeModelOrder",
+    "elk-feedbackEdges",
+    "elk-mergeEdges",
+    "elk-forceModel",
+    "elk-forceRepulsion",
+    "elk-stressDesiredEdgeLength",
+    "elk-mrtreeSearchOrder",
+    "elk-mrtreeWeighting",
+    "elk-radialRadius",
+    "elk-radialWedgeCriteria",
+    "elk-radialCompactor",
+];
+
+fn flag_boolean(flag: &Flag, value: &str) -> Option<bool> {
+    if ELK_FLAG_OPTIONS.contains(&flag.name.as_str()) {
+        boolean(&d2_rs_core::ir::go_lowercase_text(value))
+    } else {
+        boolean(value)
+    }
+}
+
+/// pflag float64Value.String: strconv.FormatFloat(v, 'g', -1, 64).
+fn go_format_g(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "+Inf" } else { "-Inf" }.into();
+    }
+    let scientific = format!("{value:e}");
+    let (mantissa, exponent) = scientific.split_once('e').expect("scientific float");
+    let exponent: i32 = exponent.parse().expect("float exponent");
+    if (-4..6).contains(&exponent) {
+        return format!("{value}");
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
+}
+
 pub fn validate_lsp_stdio(value: &str) -> Result<(), String> {
     boolean(value)
         .map(|_| ())
@@ -121,7 +168,7 @@ fn validate(flag: &Flag, value: &str) -> Result<(), String> {
     // pflag v1.1.0 replaces strconv errors for scalar flags. Int64Slice
     // still exposes the underlying diagnostic and names the failing item.
     let reason = match flag.kind.as_str() {
-        "Bool" if boolean(value).is_none() => "must be true or false",
+        "Bool" if flag_boolean(flag, value).is_none() => "must be true or false",
         "Int64" if integer(value, true).is_err() => "must be an integer",
         "Float64" if d2_rs_core::parse_d2_float_result(value).is_err() => "must be a number",
         "Int64Slice" => {
@@ -661,6 +708,8 @@ pub fn engine_option(
     };
     let value = if let Some(value) = explicit {
         value.to_owned()
+    } else if flag.kind == "Bool" {
+        "true".to_owned()
     } else {
         *index += 1;
         args.get(*index).cloned().ok_or_else(|| {
@@ -670,10 +719,11 @@ pub fn engine_option(
         })?
     };
     validate(flag, &value)?;
-    let value = if flag.kind == "Int64" {
-        integer(&value, true).unwrap().to_string()
-    } else {
-        value
+    let value = match flag.kind.as_str() {
+        "Int64" => integer(&value, true).unwrap().to_string(),
+        "Bool" => flag_boolean(flag, &value).unwrap().to_string(),
+        "Float64" => go_format_g(d2_rs_core::parse_d2_float_result(&value).unwrap()),
+        _ => value,
     };
     Ok(Some((name.to_owned(), value)))
 }
@@ -696,6 +746,16 @@ pub fn set_engine_option(
         }
         "elk-nodeSelfLoop" => settings.elk_self_loop_spacing = Some(value.parse().unwrap()),
         "elk-padding" => settings.elk_padding = Some(value),
+        // pflag keeps each flag's last value; elkLayout applies changed
+        // flags in registration order.
+        name if ELK_FLAG_OPTIONS.contains(&name) => {
+            let options = &mut settings.elk_flag_options;
+            options.retain(|(existing, _)| existing != name);
+            options.push((name.to_owned(), value));
+            options.sort_by_key(|(existing, _)| {
+                ELK_FLAG_OPTIONS.iter().position(|flag| flag == existing)
+            });
+        }
         _ => unreachable!("validated bundled engine option"),
     }
 }
@@ -805,10 +865,13 @@ pub fn version_boundary(args: &[String]) -> Result<Boundary, String> {
             if flag.name != "version" {
                 let forwarded = match flag.kind.as_str() {
                     "Int64" => integer(&value, true).unwrap().to_string(),
+                    "Float64" if ELK_FLAG_OPTIONS.contains(&flag.name.as_str()) => {
+                        go_format_g(d2_rs_core::parse_d2_float_result(&value).unwrap())
+                    }
                     "Float64" => d2_rs_core::parse_d2_float_result(&value)
                         .unwrap()
                         .to_string(),
-                    "Bool" => boolean(&value).unwrap().to_string(),
+                    "Bool" => flag_boolean(flag, &value).unwrap().to_string(),
                     // pflag int64SliceValue.Set: strings.Split on "," and
                     // strconv.ParseInt(item, 0, 64) for each item.
                     "Int64Slice" => value

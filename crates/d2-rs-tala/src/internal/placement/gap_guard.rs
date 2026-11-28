@@ -14,6 +14,36 @@ use crate::internal::{ArenaGraph, GeometryCheckpoint, NodeId, PlacementCostSnaps
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// gap_noop_replay.go: once two consecutive real outer commits ran from an
+/// unchanged state, were accepted, left every checkpointed field exactly as
+/// they found it and charged equal work, every later commit after an
+/// operation that changed nothing starts from that same state and
+/// checkpoint content and would repeat them exactly. A replay charges those
+/// units at once (`WorkGuard::add` fails exactly where the steps would) and
+/// records the acceptance. Any other outcome ends the streak. The state lives
+/// on the stage work: nothing changes the graph between its passes.
+#[derive(Default)]
+pub(super) struct GapNoopReplay {
+    streak: u32,
+    pub(super) units: i64,
+}
+impl GapNoopReplay {
+    pub(super) fn replayable(&self) -> bool {
+        self.streak >= 2
+    }
+    pub(super) fn finish(&mut self, fixed_point: bool, units: i64) {
+        if !fixed_point || units <= 0 {
+            *self = Self::default();
+            return;
+        }
+        if self.streak > 0 && units != self.units {
+            self.streak = 0;
+        }
+        self.streak += 1;
+        self.units = units;
+    }
+}
+
 pub(super) const MAX_TRANSACTION_WORK_UNITS: i64 = 1_000_000_000;
 
 pub(super) struct ActiveContext {
@@ -90,6 +120,7 @@ pub(super) struct GapWork<'guard, 'context> {
     capture_costs: bool,
     anchored_overlaps: Option<AnchoredGapOverlaps>,
     new_request_pending: bool,
+    pub(super) noops: GapNoopReplay,
 }
 
 impl<'guard, 'context> GapWork<'guard, 'context> {
@@ -105,6 +136,7 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
             capture_costs,
             anchored_overlaps: None,
             new_request_pending: false,
+            noops: GapNoopReplay::default(),
         }
     }
 

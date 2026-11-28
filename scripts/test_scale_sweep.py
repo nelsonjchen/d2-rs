@@ -71,10 +71,26 @@ class ScaleSweepTests(unittest.TestCase):
         self.assertEqual(resolved({}, ("go-a",) * 3, "rust")["status"], "parity-mismatch")
         self.assertEqual(resolved({2: "go-b"}, oracle_exists=False)["status"], "mapseed-oracle-missing")
 
-    def test_pdf_comparison_is_explicitly_incomparable(self):
+    def test_pdf_hashes_compare_like_every_format(self):
         result = row([sample()] * 3, [sample(digest="different")] * 3, fmt="pdf")
-        self.assertEqual(result["status"], "measured")
-        self.assertIsNone(result["identical"])
+        self.assertEqual(result["status"], "parity-mismatch")
+        self.assertFalse(result["identical"])
+        self.assertTrue(row([sample()] * 3, [sample()] * 3, fmt="pdf")["identical"])
+
+    def test_pdf_output_hash_is_canonical(self):
+        spec = importlib.util.spec_from_file_location("test_pdfcanon", Path(__file__).with_name("test_pdfcanon.py"))
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        images, fonts = list(builder.IMAGES), list(builder.FONTS)
+        with tempfile.TemporaryDirectory() as directory:
+            hashes = []
+            for data in (builder.fpdf(images, fonts), builder.fpdf(images[::-1], fonts[::-1], date=b"20261129000000"),
+                         builder.fpdf(images, fonts, image_bytes={"Ie77b": b"other"})):
+                path = Path(directory) / "out.pdf"
+                path.write_bytes(data)
+                hashes.append(sweep.output_hash(path, "pdf"))
+        self.assertEqual(hashes[0], hashes[1])
+        self.assertNotEqual(hashes[0], hashes[2])
 
     def test_medians_and_growth_expose_rising_ratio_below_go(self):
         small = row([sample()] * 3, [sample(wall=.2), sample(wall=.4), sample(wall=.9)])

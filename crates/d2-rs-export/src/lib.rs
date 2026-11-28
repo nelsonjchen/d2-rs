@@ -37,8 +37,6 @@ mod gif_quantize;
 pub use gif_quantize::palette as gif_median_cut_palette;
 mod go_png;
 mod go_zip;
-#[cfg(all(test, feature = "oracle-fixtures"))]
-use d2_rs_math::image_svg::go_xml_names;
 mod paged_admission;
 mod pdf_document;
 mod pdf_font;
@@ -51,10 +49,6 @@ pub use document_links::page_fill as document_page_fill;
 pub use paged_admission::{GifBoard, GifFontResources, GifTarget};
 pub use pptx::PptxDocumentProperties;
 mod svg_import;
-#[cfg(all(test, feature = "oracle-fixtures"))]
-use d2_rs_math::image_svg::svg_import_envelope;
-#[cfg(all(test, feature = "oracle-fixtures"))]
-mod svg_import_geometry;
 
 /// Admit an acquired image before retaining it in a raster resolver cache.
 /// PNG container/configuration checks mirror imageasset.probeRaster before

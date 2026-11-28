@@ -120,60 +120,100 @@ impl Compiler {
         let first = parts[0].read().scalar_bytes();
         let map = context.read().scope_map.unwrap();
         let value = key.read().value.scalar_box();
-        if matches!(first.as_slice(), b"src" | b"dst") && parts.len() > 1 {
+        // Go globFilter: owner is the map's parent, or an edge endpoint.
+        let mut owner = self.arena.parent(map).unwrap();
+        let mut scope = Some(map);
+        let mut path = path;
+        let mut key = key;
+        let mut context = context;
+        let mut parts = parts;
+        let endpoint = matches!(first.as_slice(), b"src" | b"dst") && parts.len() > 1;
+        if endpoint {
             let Some(edge) = self.arena.parent_edge(map) else {
                 return false;
             };
             let boxes = self.filter_endpoint(edge, first == b"src");
-            let root = self.arena.root_map(map);
-            let Some(node) = self.arena.get_field_indexed(root, &boxes) else {
+            // Edge IDs are relative to the edge's own map.
+            let Some(edge_map) = self.arena.parent_map(edge) else {
                 return false;
             };
-            let Some(node_map) = self.arena.map(node) else {
+            let Some(node) = self.arena.get_field_indexed(edge_map, &boxes) else {
                 return false;
             };
-            let second = parts[1].read().scalar_bytes();
-            let bytes = value.scalar_bytes();
-            if parts.len() == 2 && self.filter_property(&second, &bytes, node, key.clone()) {
-                return true;
+            owner = node;
+            scope = self.arena.map(node);
+            parts.remove(0);
+            if parts.len() == 1 {
+                let second = parts[0].read().scalar_bytes();
+                if matches!(second.as_slice(), b"level" | b"leaf" | b"connected") {
+                    return self.filter_property(&second, &value.scalar_bytes(), node, key.clone());
+                }
             }
-            let prop_path = Shared::new(ast::KeyPath {
-                path: Some(path.read().path.as_ref().unwrap().suffix(1)),
+            let suffix = path.read().path.as_ref().unwrap().suffix(1);
+            path = Shared::new(ast::KeyPath {
+                path: Some(suffix),
                 ..Default::default()
             });
-            let prop_key = Shared::new(ast::Key {
-                key: Some(prop_path.clone()),
-                value: key.read().value.clone(),
+            let filter_value = key.read().value.clone();
+            key = Shared::new(ast::Key {
+                key: Some(path.clone()),
+                value: filter_value,
                 ..Default::default()
             });
-            let prop_context = Shared::new(RefContext {
-                key: Some(prop_key.clone()),
-                scope_map: Some(node_map),
-                scope_ast: context.read().scope_ast.clone(),
+            let scope_ast = context.read().scope_ast.clone();
+            context = Shared::new(RefContext {
+                key: Some(key.clone()),
+                scope_map: scope,
+                scope_ast,
                 ..Default::default()
             });
-            let found = self.ensure_fields(node_map, prop_path, prop_context, false);
-            return found.error.is_none()
-                && found
-                    .fields
-                    .into_iter()
-                    .any(|f| self.filter_field_value(f, prop_key.clone()));
         }
-        let found = self.ensure_fields(map, path, context.clone(), false);
-        if let Some(err) = found.error {
-            self.errors.push(err);
+        let fields = match scope {
+            Some(scope) => {
+                let found = self.ensure_fields(scope, path.clone(), context.clone(), false);
+                if let Some(err) = found.error {
+                    self.errors.push(err);
+                    return false;
+                }
+                found.fields
+            }
+            None => Vec::new(),
+        };
+        let last = parts.last().unwrap().read().scalar_bytes();
+        // A missing or position-only label inherits the owner's primary or ID.
+        if parts.len() == 1
+            && last == b"label"
+            && fields
+                .first()
+                .is_none_or(|&f| self.arena.primary(f).is_none())
+        {
+            let Some(label) = self.filter_label(owner) else {
+                return false;
+            };
+            return self.filter_scalar(Some(label), None, key);
+        }
+        if !fields.is_empty() {
+            for f in fields {
+                let matches = self.filter_field_value(f, key.clone());
+                if endpoint == matches {
+                    return matches;
+                }
+            }
+            return !endpoint;
+        }
+        if endpoint
+            && parts.len() > 1
+            && !(parts.len() == 2
+                && parts[0]
+                    .read()
+                    .scalar_bytes()
+                    .eq_ignore_ascii_case(b"style"))
+        {
             return false;
-        }
-        if !found.fields.is_empty() {
-            return found
-                .fields
-                .into_iter()
-                .all(|f| self.filter_field_value(f, key.clone()));
         }
         if value.unbox().is_some() && value.scalar_bytes() == b"*" {
             return false;
         }
-        let last = parts.last().unwrap().read().scalar_bytes();
         let default: Option<&[u8]> = match last.as_slice() {
             b"shape" => Some(b"rectangle"),
             b"border-radius" | b"stroke-dash" => Some(b"0"),
@@ -187,16 +227,16 @@ impl Compiler {
             return self.filter_scalar(Some(default.to_vec()), None, key);
         }
         if last == b"label" {
-            let node = self.arena.parent(map).unwrap();
-            let Some(label) = self.filter_label(node) else {
+            let Some(label) = self.filter_label(owner) else {
                 return false;
             };
             return self.filter_scalar(Some(label), None, key);
         }
         if matches!(last.as_slice(), b"src" | b"dst") {
-            let Some(edge) = self.arena.parent_edge(map) else {
+            let Node::Edge(_) = self.arena.node(owner) else {
                 return false;
             };
+            let edge = owner;
             let mut parts: Vec<Vec<u8>> = self
                 .filter_endpoint(edge, last == b"src")
                 .iter()
@@ -220,9 +260,8 @@ impl Compiler {
             }
             return parts.join(&b'.') == value.scalar_bytes();
         }
-        let parent = self.arena.parent(map).unwrap();
-        matches!(self.arena.node(parent), Node::Field(_))
-            && self.filter_property(&last, &value.scalar_bytes(), parent, key)
+        matches!(self.arena.node(owner), Node::Field(_))
+            && self.filter_property(&last, &value.scalar_bytes(), owner, key)
     }
     fn filter_endpoint(&self, edge: NodeId, src: bool) -> Vec<ast::StringBox> {
         let Node::Edge(e) = self.arena.node(edge) else {

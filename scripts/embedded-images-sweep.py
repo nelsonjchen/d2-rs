@@ -29,6 +29,7 @@ import zlib
 from PIL import Image
 
 import mapseed
+import pdfcanon
 import os
 import references
 from fuzz_common import _validate_output
@@ -120,9 +121,8 @@ def source_for(path, transport, shape, animated):
 
 def normalized(data, suffix):
     if suffix == ".pdf":
-        # Same-width substitution keeps offsets intact; dates are the only PDF normalization.
-        return re.sub(rb'/(CreationDate|ModDate) \(D:[^)]*\)',
-                      lambda m: re.sub(rb'\d', b'0', m[0]), data)
+        # fpdf map order and the clock are the only PDF normalization (scripts/pdfcanon.py).
+        return pdfcanon.canonical(data)
     return data
 
 

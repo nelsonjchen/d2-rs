@@ -6,16 +6,17 @@ corpus is fixed: the largest N cases plus a spread of smaller ones, and
 exports covering SVG, PNG, GIF, PDF, PPTX, text and every engine. Each
 (case, engine, implementation) runs --repeat times; medians are reported.
 Outputs are compared byte for byte, so a speed-up can never hide a parity
-change: non-PDF Go repeats must agree with each other and with every Rust
-repeat. A non-PDF Go-vs-Go disagreement is resolved only by the seedable-map
+change: Go repeats must agree with each other and with every Rust repeat.
+A Go-vs-Go disagreement is resolved only by the seedable-map
 oracle (--go-mapseed, default the --go path plus -mapseed; untimed runs under
 --mapseed-seeds, default 1-16): every Rust repeat equal to a seeded Go output
 is mapseed-match (or known-mapseed), Rust equal to none is
 go-nondeterministic-no-rust-match, and a missing oracle is
-mapseed-oracle-missing; only mapseed-match and known-mapseed pass. A Rust PDF
-must equal one observed Go PDF after masking only the CreationDate/ModDate
-digits (Go's PDF resource order follows map iteration). If the timed samples
-miss Rust's PDF, use the same untimed map-seed check.
+mapseed-oracle-missing; only mapseed-match and known-mapseed pass. PDFs
+compare in scripts/pdfcanon.py's canonical form: fpdf numbers image and font
+objects and orders the /XObject and /Font dicts in Go map order, and stamps
+the wall clock, so object order, xref offsets and date digits are removed
+(the xref is still checked for consistency) and every other byte is kept.
 Writes a JSON report and prints a per-engine summary with outcome counts.
 
 usage: perf-bench.py --rust <d2-rs> --output <report.json> [--cases 12]
@@ -37,6 +38,7 @@ import time
 from pathlib import Path
 
 import mapseed
+import pdfcanon
 import references
 
 ENGINES = ("dagre", "elk", "tala")
@@ -118,15 +120,16 @@ def run(binary, engine, source, out, extra=()):
 
 
 def output_bytes(path):
-    """Ignore only PDF clock digits, retaining every other byte and offset.
+    """Bytes as compared: PDFs in pdfcanon's order-free canonical form.
 
-    Mirrors the date masking in the CLI's PDF contract. Keep each
-    field's length so PDF cross-reference offsets remain part of the check.
+    fpdf leaves catalogSort off, so Go PDF object numbers, resource dict order
+    and xref offsets follow map iteration; pdfcanon.canonical renumbers the
+    objects canonically, sorts the resource dicts, zeroes the date digits
+    (keeping their length) and keeps every other byte. Other formats are raw.
     """
     data = path.read_bytes()
     if path.suffix.lower() == ".pdf":
-        data = re.sub(rb"(/(?:CreationDate|ModDate) \(D:)([^)]*)(\))",
-                      lambda m: m[1] + re.sub(rb"[0-9]", b"0", m[2]) + m[3], data)
+        data = pdfcanon.canonical(data)
     return data
 
 
@@ -169,14 +172,12 @@ def compare_samples(fmt, go, rust, resample=None, oracle=None, seeds=mapseed.DEF
     resample(seed) captures the seeded oracle's output; oracle is the
     mapseed.Oracle it runs. Multi-file outputs compare as complete inventories.
 
-    Non-PDF formats: every Go repeat must equal every other Go repeat and
-    every Rust repeat; a Rust output equal only to a stock Go repeat never
-    resolves a Go disagreement. PDF only: pinned lib/pdf leaves fpdf
-    catalogSort disabled, so resource order follows Go map iteration and
-    varies between Go runs; each Rust repeat must equal one observed Go
-    repeat, compared after output_bytes masks the CreationDate/ModDate digits.
-    If the timed samples miss Rust's PDF, try the same comparison with
-    untimed seeded captures.
+    Every format, PDF included: every Go repeat must equal every other Go
+    repeat and every Rust repeat; a Rust output equal only to a stock Go
+    repeat never resolves a Go disagreement. PDF hashes are taken over
+    output_bytes' canonical form, which already removes fpdf's map order and
+    clock, so a remaining PDF Go disagreement is real and goes through the
+    same map-seed resolution as any other format.
     """
     go_variants = _variants(go["output_hashes"])
     result = {"outcome": "match", "go_variants": len(go_variants)}
@@ -185,9 +186,9 @@ def compare_samples(fmt, go, rust, resample=None, oracle=None, seeds=mapseed.DEF
     if not _complete(rust):
         return {**result, "outcome": "rust-failed"}
     rust_outputs = rust["output_hashes"]
-    if (fmt == "pdf" or len(go_variants) == 1) and all(output in go_variants for output in rust_outputs):
+    if len(go_variants) == 1 and all(output in go_variants for output in rust_outputs):
         return result
-    if (fmt == "pdf" and resample is not None) or (fmt != "pdf" and len(go_variants) > 1):
+    if len(go_variants) > 1:
         resolution = mapseed.resolve(go["output_hashes"], rust_outputs,
                                      resample or (lambda seed: None), oracle, seeds, known,
                                      usable=lambda output: bool(output))

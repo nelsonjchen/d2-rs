@@ -159,10 +159,10 @@ fn collect_board_targets(
         // preorder traversal and CLI postorder visit layers, scenarios, steps,
         // independently of the wrappers' textual declaration order.
         fields.stable_sort_by_key(|id| match compiler.arena.node(*id) {
-            Node::Field(field) => match field.name.scalar_string().as_str() {
-                "layers" => 0,
-                "scenarios" => 1,
-                "steps" => 2,
+            Node::Field(field) => match go_lowercase(&field.name.scalar_bytes()).as_slice() {
+                b"layers" => 0,
+                b"scenarios" => 1,
+                b"steps" => 2,
                 _ => 3,
             },
             _ => 3,
@@ -173,7 +173,10 @@ fn collect_board_targets(
             };
             let wrapper_name = wrapper_field.name.scalar_string();
             if wrapper_field.name.unquoted_string.is_none()
-                || !matches!(wrapper_name.as_str(), "layers" | "scenarios" | "steps")
+                || !matches!(
+                    go_lowercase(wrapper_name.as_bytes()).as_slice(),
+                    b"layers" | b"scenarios" | b"steps"
+                )
             {
                 continue;
             }
@@ -190,11 +193,20 @@ fn collect_board_targets(
                 };
                 let board_map = compiler.arena.map(board).unwrap_or(board);
                 // Board names are key components, not dot-separated paths.
-                let suffix = String::from_utf8(crate::format::format_key_path(&[
-                    wrapper_field.name.clone(),
-                    board_field.name.clone(),
-                ]))
-                .expect("formatted board path is UTF-8");
+                let mut suffix =
+                    crate::format::format_key_path(std::slice::from_ref(&wrapper_field.name));
+                suffix.push(b'.');
+                // Go names board outputs by Field.Name. The key formatter
+                // lowercases a reserved word, so keep its authored case.
+                let raw = board_field.name.scalar_bytes();
+                let formatted =
+                    crate::format::format_key_path(std::slice::from_ref(&board_field.name));
+                if formatted != raw && formatted.eq_ignore_ascii_case(&raw) {
+                    suffix.extend(raw);
+                } else {
+                    suffix.extend(formatted);
+                }
+                let suffix = String::from_utf8(suffix).expect("formatted board path is UTF-8");
                 let path = match prefix {
                     Some(prefix) => format!("{prefix}.{suffix}"),
                     None => suffix,
@@ -224,9 +236,12 @@ impl Compiler {
             return false;
         };
         field_node.name.unquoted_string.is_some()
-            && field_node
-                .name
-                .with_scalar_bytes(|name| matches!(name, b"layers" | b"scenarios" | b"steps"))
+            && field_node.name.with_scalar_bytes(|name| {
+                matches!(
+                    go_lowercase(name).as_slice(),
+                    b"layers" | b"scenarios" | b"steps"
+                )
+            })
             && self
                 .arena
                 .parent_map(field)
@@ -300,7 +315,7 @@ impl Compiler {
                 })
     }
 
-    fn map_globs(&self, map: NodeId) -> impl Iterator<Item = GlobId> + '_ {
+    pub(super) fn map_globs(&self, map: NodeId) -> impl Iterator<Item = GlobId> + '_ {
         let Node::Map(map) = self.arena.node(map) else {
             unreachable!()
         };
@@ -364,7 +379,7 @@ impl Compiler {
             .is_some_and(|map| self.is_board_group(map))
     }
 
-    fn glob_scope(&self, glob: GlobId) -> NodeId {
+    pub(super) fn glob_scope(&self, glob: GlobId) -> NodeId {
         self.arena
             .glob(glob)
             .context
@@ -473,7 +488,7 @@ impl Compiler {
         self.glob_context_stack.push(globs);
     }
 
-    fn inherited_globs(&mut self, map: NodeId, previous: Vec<GlobId>) -> Vec<GlobId> {
+    pub(super) fn inherited_globs(&mut self, map: NodeId, previous: Vec<GlobId>) -> Vec<GlobId> {
         if previous.is_empty() {
             return previous;
         }
@@ -673,14 +688,19 @@ impl Compiler {
                 let Node::Map(m) = self.arena.node(map) else {
                     unreachable!()
                 };
-                if let Some(index) = m.fields.as_ref().unwrap().iter().position(|f| *f == field) {
-                    let base = if index == 0 {
-                        self.arena
-                            .parent_board(field)
-                            .and_then(|b| self.arena.map(b))
-                    } else {
-                        self.arena.map(m.fields.as_ref().unwrap()[index - 1])
-                    };
+                let fields = m.fields.as_ref().unwrap();
+                if let Some(index) = fields.iter().position(|f| *f == field) {
+                    // Go stepBase: the closest preceding step with a map, or
+                    // else the containing board. A mapless step is no board.
+                    let base = fields[..index]
+                        .iter()
+                        .rev()
+                        .find_map(|&id| self.arena.map(id))
+                        .or_else(|| {
+                            self.arena
+                                .parent_board(field)
+                                .and_then(|b| self.arena.map(b))
+                        });
                     self.overlay_board(base, field);
                 }
             }
