@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import http.cookiejar
 import json
 import os
 import queue
@@ -14,12 +15,14 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "d2-rs"
+BINARY = Path(os.environ.get("D2_RS_BINARY", ROOT / "target" / "debug" / "d2-rs"))
 
 
 def read_exact(connection: socket.socket, length: int) -> bytes:
@@ -54,12 +57,15 @@ def read_text_frame(connection: socket.socket) -> str:
     return payload.decode("utf-8")
 
 
-def connect_websocket(host: str, port: int) -> socket.socket:
+def connect_websocket(host: str, port: int, token: str) -> socket.socket:
     connection = socket.create_connection((host, port), timeout=10)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
+    # d2cli/watch.go authorizeRequest: every route requires the access cookie
+    # that the tokenized URL sets (d2-watch-<port>).
     request = (
         f"GET /watch HTTP/1.1\r\nHost: {host}:{port}\r\n"
         "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Cookie: d2-watch-{port}={token}\r\n"
         f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     )
     connection.sendall(request.encode("ascii"))
@@ -71,7 +77,7 @@ def connect_websocket(host: str, port: int) -> socket.socket:
     return connection
 
 
-def wait_for_address(process: subprocess.Popen[str], lines: queue.Queue[str]) -> tuple[str, int]:
+def wait_for_address(process: subprocess.Popen[str], lines: queue.Queue[str]) -> tuple[str, int, str]:
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -80,10 +86,15 @@ def wait_for_address(process: subprocess.Popen[str], lines: queue.Queue[str]) ->
             line = lines.get(timeout=0.25)
         except queue.Empty:
             continue
-        if line.startswith("listening on http://"):
-            address = line.removeprefix("listening on http://").strip()
-            host, port = address.rsplit(":", 1)
-            return host.strip("[]"), int(port)
+        # watch.go: "listening on http://<addr>/?token=<token>" (success: prefix).
+        _, found, url = line.partition("listening on ")
+        if found and url.startswith("http://"):
+            parsed = urllib.parse.urlsplit(url.strip())
+            token = urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
+            if not token:
+                raise RuntimeError(f"watch URL carries no access token: {url!r}")
+            host, port = parsed.netloc.rsplit(":", 1)
+            return host.strip("[]"), int(port), token
     raise TimeoutError("watch server did not report its listening address")
 
 
@@ -94,7 +105,9 @@ def main() -> None:
         directory = Path(temporary)
         source = directory / "main.d2"
         imported = directory / "import_lib.d2"
-        output_path = directory / "rendered.png"
+        requested_output = directory / "rendered.png"
+        # A multiboard input writes one file per board under rendered/.
+        output_path = directory / "rendered" / "index.png"
         source.write_text(
             "...@import_lib\nlayers: { preview: { layer-node: in-layer } }\n",
             encoding="utf-8",
@@ -112,7 +125,7 @@ def main() -> None:
                 "--browser=0",
                 "--stdout-format=png",
                 str(source),
-                str(output_path),
+                str(requested_output),
             ],
             cwd=ROOT,
             env=environment,
@@ -129,23 +142,33 @@ def main() -> None:
         reader.start()
         websocket: socket.socket | None = None
         try:
-            host, port = wait_for_address(process, lines)
+            host, port, token = wait_for_address(process, lines)
             root_url = f"http://{host}:{port}/"
-            with urllib.request.urlopen(root_url, timeout=10) as response:
+            try:
+                with urllib.request.urlopen(root_url, timeout=10):
+                    raise RuntimeError("preview served a page without the access token")
+            except urllib.error.HTTPError as error:
+                if error.code != 403:
+                    raise
+            # The tokenized URL sets the access cookie and redirects to the page.
+            opener = urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+            )
+            with opener.open(f"{root_url}?token={token}", timeout=10) as response:
                 page = response.read().decode("utf-8")
             if "d2-svg-container" not in page:
                 raise RuntimeError("preview root page omitted the SVG container")
-            with urllib.request.urlopen(f"{root_url}static/watch.js", timeout=10) as response:
+            with opener.open(f"{root_url}static/watch.js", timeout=10) as response:
                 if b"new WebSocket" not in response.read():
                     raise RuntimeError("preview static client was not served")
-            with urllib.request.urlopen(f"{root_url}static/watch.css", timeout=10) as response:
+            with opener.open(f"{root_url}static/watch.css", timeout=10) as response:
                 if b"#d2-err" not in response.read():
                     raise RuntimeError("preview stylesheet was not served")
-            with urllib.request.urlopen(f"{root_url}static/favicon.ico", timeout=10) as response:
+            with opener.open(f"{root_url}static/favicon.ico", timeout=10) as response:
                 if not response.read().startswith(b"\x00\x00\x01\x00"):
                     raise RuntimeError("preview favicon was not served")
 
-            websocket = connect_websocket(host, port)
+            websocket = connect_websocket(host, port, token)
             first = json.loads(read_text_frame(websocket))
             if first["err"] or "before-watch" not in first["svg"]:
                 raise RuntimeError(f"initial preview compile failed: {first['err']}")
@@ -187,8 +210,8 @@ def main() -> None:
             else:
                 raise TimeoutError("preview did not recover after fixing imported source")
 
-            with urllib.request.urlopen(
-                f"http://{host}:{port}/layers/preview/index.svg", timeout=10
+            with opener.open(
+                f"http://{host}:{port}/preview", timeout=10
             ) as response:
                 if "d2-svg-container" not in response.read().decode("utf-8"):
                     raise RuntimeError("board preview route did not return the page")

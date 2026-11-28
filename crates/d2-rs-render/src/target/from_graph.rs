@@ -276,6 +276,7 @@ pub(crate) fn export(
         root,
         legend,
         explicit_default_stroke_widths,
+        layout_continuity: graph.target_layout_continuity,
         ..Default::default()
     })
 }

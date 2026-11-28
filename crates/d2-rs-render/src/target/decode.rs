@@ -138,6 +138,11 @@ impl<T> Deref for GoSlice<T> {
         &self.storage[..self.len]
     }
 }
+impl<T> std::ops::DerefMut for GoSlice<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.storage[..self.len]
+    }
+}
 impl<'a, T> IntoIterator for &'a GoSlice<T> {
     type Item = &'a T;
     type IntoIter = std::slice::Iter<'a, T>;

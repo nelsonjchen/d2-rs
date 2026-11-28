@@ -17,7 +17,7 @@ pub mod connection;
 pub(crate) mod element;
 pub(crate) mod fonts;
 pub mod markup;
-mod paint_validation;
+pub(crate) mod paint_validation;
 pub(crate) mod render;
 pub(crate) mod svgframe;
 pub(crate) mod svgtext;
@@ -167,13 +167,24 @@ pub fn render_cli_animated_with(
     let diagram = TargetDiagram::decode_json(json)
         .map_err(|error| error.to_string())?
         .ok_or("null target diagram")?;
+    render_cli_animated_target_with(&diagram, options, sketch, interval_ms, process)
+}
+
+/// d2cli's animated SVG for an already assembled target tree.
+pub fn render_cli_animated_target_with(
+    diagram: &TargetDiagram,
+    options: &crate::RenderOptions,
+    sketch: bool,
+    interval_ms: i64,
+    process: &mut impl FnMut(Vec<u8>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
     let mut opts = cli_opts(options, sketch);
-    target_validation::validate(&diagram)?;
+    target_validation::validate(diagram)?;
     if interval_ms <= 0 {
         return Err("animation interval must be positive".into());
     }
     opts.master_id = diagram.hash_id(opts.salt.as_deref())?;
-    let timeline = animate::timeline(&diagram, interval_ms, true);
+    let timeline = animate::timeline(diagram, interval_ms, true);
     let mut boards = Vec::with_capacity(timeline.len());
     let mut durations = Vec::with_capacity(timeline.len());
     for (board, duration) in timeline {
@@ -185,7 +196,7 @@ pub fn render_cli_animated_with(
         boards.push(svg);
         durations.push(duration);
     }
-    animate::wrap_timed(&diagram, &boards, &opts, &durations, true)
+    animate::wrap_timed(diagram, &boards, &opts, &durations, true)
 }
 
 /// d2cli RenderOpts from the hydrated CLI render options.

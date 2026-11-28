@@ -2248,29 +2248,33 @@ impl ArenaGraph {
             fixed_moved |= self.nodes[moved_node.0 as usize].fixed_top_left.is_some()
                 && self.nodes[moved_node.0 as usize].position != raw_position;
         }
-        let bad_state_overlap =
-            self.transaction_has_bad_state_overlap_for_nodes(existing_overlaps, &moved);
-        let spacing_became_exact =
-            self.existing_spacing_overlap_became_exact(existing_overlaps, existing_exact_overlaps);
-        let containment_valid = self.transaction_containment_is_valid();
-        // The swap preserves child-box minima, but label-aware refitting can
-        // move an ancestor behind its container's fixed origin. Go validates
-        // that post-refit frame even when the fixed node itself did not move.
-        let fixed_origin_valid = self.transaction_fixed_origin_is_valid();
         // Source Transaction.Commit has no graph-size admission guard.
         // Completed SwapStuff checks the real graph bounds after all trials,
         // so an otherwise valid oversized swap must still be scored here.
-        let valid = !bad_state_overlap
-            && !spacing_became_exact
-            && !fixed_moved
-            && containment_valid
-            && fixed_origin_valid;
+        // The checks only read the trial geometry, so like Commit (containers
+        // first, then overlaps) the first failing one decides.
+        let valid = !fixed_moved
+            && self.transaction_containment_is_valid()
+            // The swap preserves child-box minima, but label-aware refitting
+            // can move an ancestor behind its container's fixed origin. Go
+            // validates that post-refit frame even when the fixed node itself
+            // did not move.
+            && self.transaction_fixed_origin_is_valid()
+            && !self.transaction_has_bad_state_overlap_for_nodes(existing_overlaps, &moved)
+            && !self
+                .existing_spacing_overlap_became_exact(existing_overlaps, existing_exact_overlaps);
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_value("TALA_TRACE_SWAP_DETAIL").is_some_and(|target| {
             target == "all"
                 || target == self.nodes[node.0 as usize].tala_id.to_string()
                 || target == self.nodes[candidate.0 as usize].tala_id.to_string()
         }) {
+            let bad_state_overlap =
+                self.transaction_has_bad_state_overlap_for_nodes(existing_overlaps, &moved);
+            let spacing_became_exact = self
+                .existing_spacing_overlap_became_exact(existing_overlaps, existing_exact_overlaps);
+            let containment_valid = self.transaction_containment_is_valid();
+            let fixed_origin_valid = self.transaction_fixed_origin_is_valid();
             let within_max_size = self.is_within_max_size();
             eprintln!(
                 "SWAP_CAND_RUST node={} node_id={} cand={} candidate_id={} smart={} valid={} max={} bad={} exact={} fixed={} contain={} origin={} moved={:?}",

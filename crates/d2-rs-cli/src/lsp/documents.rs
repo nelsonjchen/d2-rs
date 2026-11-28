@@ -19,8 +19,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod color_presentation;
+mod colors;
 mod cursor;
+mod near;
+mod renamecheck;
+mod semantic;
 mod symbols;
+mod variables;
 
 const MAX_DOCUMENT: usize = 2 << 20;
 const EDIT_DELAY: Duration = Duration::from_millis(150);
@@ -56,8 +61,6 @@ pub(super) struct Documents(BTreeMap<String, Document>);
 #[serde(rename_all = "camelCase")]
 struct DocumentParams {
     text_document: DocumentId,
-    #[serde(default)]
-    position: Position,
 }
 
 #[derive(Deserialize)]
@@ -361,60 +364,67 @@ impl Documents {
     pub(super) fn request(
         &self,
         method: &str,
-        params: Value,
+        raw: Option<&RawValue>,
         hover_markdown: bool,
+        document_changes: bool,
     ) -> Result<Value, RpcError> {
         if !matches!(
             method,
             "textDocument/formatting"
                 | "textDocument/documentFormatting"
                 | "textDocument/completion"
+                | "textDocument/hover"
+                | "textDocument/documentSymbol"
                 | "textDocument/foldingRange"
                 | "textDocument/documentLink"
-                | "textDocument/documentSymbol"
                 | "textDocument/definition"
-                | "textDocument/hover"
+                | "textDocument/references"
+                | "textDocument/prepareRename"
+                | "textDocument/rename"
+                | "textDocument/documentColor"
+                | "textDocument/colorPresentation"
         ) {
             return Err(rpc_error(-32601, "method not found"));
         }
-        let document = DocumentParams::deserialize(&params)
-            .map_err(|_| rpc_error(-32602, "invalid document parameters"))?;
-        let Some(doc) = self.request_document(&document.text_document.uri, document.position)?
-        else {
+        // Go decodes textDocumentPositionParams before any method-specific type.
+        let params = color_presentation::Params::decode(raw)?;
+        let (uri, position) = params.document()?;
+        let Some(doc) = self.request_document(&uri, position)? else {
             return Ok(Value::Null);
         };
         Ok(match method {
-            "textDocument/completion" => complete(doc, document.position),
-            "textDocument/foldingRange" => {
-                let mut ranges = Vec::new();
-                folds(doc.syntax(), true, &mut ranges);
-                Value::Array(ranges)
-            }
-            "textDocument/documentLink" => self.links(doc, &document.text_document.uri),
+            "textDocument/formatting" | "textDocument/documentFormatting" => doc.format(),
+            "textDocument/completion" => complete(doc, position),
+            "textDocument/colorPresentation" => params.present()?,
             "textDocument/documentSymbol" => doc
                 .symbols
                 .get_or_init(|| Arc::new(symbols::outline(doc.syntax())))
                 .as_ref()
                 .clone(),
-            "textDocument/definition" => self
-                .import_definition(doc, &document.text_document.uri, document.position)
-                .unwrap_or(Value::Null),
-            "textDocument/hover" => {
-                cursor::keyword_hover(doc.syntax(), document.position, hover_markdown)
-                    .unwrap_or(Value::Null)
+            "textDocument/foldingRange" => {
+                let mut ranges = Vec::new();
+                folds(doc.syntax(), true, &mut ranges);
+                Value::Array(ranges)
             }
-            _ => doc.format(),
+            "textDocument/documentLink" => self.links(doc, &uri),
+            "textDocument/documentColor" => colors::colors(doc.syntax()),
+            _ => {
+                if method == "textDocument/hover"
+                    && let Some(hover) =
+                        cursor::keyword_hover(doc.syntax(), position, hover_markdown)
+                {
+                    return Ok(hover);
+                }
+                let request = semantic::Request {
+                    uri: &uri,
+                    doc,
+                    pos: position,
+                    markdown: hover_markdown,
+                    document_changes,
+                };
+                return self.semantic(method, &request, &params);
+            }
         })
-    }
-
-    pub(super) fn present_color(&self, raw: Option<&RawValue>) -> Result<Value, RpcError> {
-        // Go validates the open document and cursor before decoding the edit.
-        let params = color_presentation::Params::decode(raw)?;
-        let (uri, position) = params.document()?;
-        if self.request_document(&uri, position)?.is_none() {
-            return Ok(Value::Null);
-        }
-        params.present()
     }
 
     fn request_document(
@@ -435,13 +445,10 @@ impl Documents {
         Ok(Some(doc))
     }
 
-    fn import_definition(&self, doc: &Document, uri: &str, pos: Position) -> Option<Value> {
+    /// links.go importLocation.
+    fn import_location(&self, doc: &Document, uri: &str, import: &ast::Import) -> Option<Value> {
         let parent = doc.path.as_deref()?.to_str()?;
-        let import = cursor::nodes_at(doc.syntax(), pos).find_map(|(_, child)| match child {
-            Child::Import(import) => Some(import),
-            _ => None,
-        })?;
-        let path = import_path(parent, &import.read())?;
+        let path = import_path(parent, import)?;
         let target = self.import_uri(doc, uri, &path)?;
         let origin = ast::Position::default();
         Some(json!({ "uri": target, "range": lsp_range(origin, origin) }))
@@ -486,7 +493,28 @@ impl Documents {
 
 impl Document {
     fn syntax(&self) -> &ast::Map {
+        self.syntax_rc_ref()
+    }
+
+    fn syntax_rc_ref(&self) -> &Rc<ast::Map> {
         self.syntax.get_or_init(|| Rc::new(self.parse(true).map))
+    }
+
+    fn syntax_rc(&self) -> Rc<ast::Map> {
+        Rc::clone(self.syntax_rc_ref())
+    }
+
+    /// renamecheck.go renameFile: a closed import read from disk.
+    fn closed(path: &str, text: String) -> Self {
+        Self {
+            path: Some(PathBuf::from(path)),
+            version: 0,
+            text: text.into(),
+            diagnose_at: None,
+            syntax: OnceCell::new(),
+            link_sources: OnceCell::new(),
+            symbols: OnceCell::new(),
+        }
     }
 
     fn parse(&self, utf16_positions: bool) -> d2_rs_language::ParseOutput {

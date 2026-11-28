@@ -12,6 +12,8 @@ use std::fmt;
 
 const DOCUMENT_PARAMS: &str = "textDocumentPositionParams";
 const COLOR_PARAMS: &str = "colorPresentationParams";
+const REFERENCE_PARAMS: &str = "referenceParams";
+const RENAME_PARAMS: &str = "renameParams";
 
 pub(super) struct Params<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
 
@@ -117,6 +119,48 @@ impl<'a> Params<'a> {
             "label": label,
             "textEdit": {"range": {"start": start, "end": end}, "newText": label}
         }]))
+    }
+
+    /// referenceParams.Context.IncludeDeclaration.
+    pub(super) fn include_declaration(&self) -> Result<bool, RpcError> {
+        let mut include = false;
+        for (field, value) in &self.0 {
+            if !equal_fold(field.as_bytes(), b"context") {
+                continue;
+            }
+            for (name, value) in Self::object(
+                value,
+                REFERENCE_PARAMS,
+                &[field],
+                "struct { IncludeDeclaration bool \"json:\\\"includeDeclaration\\\"\" }",
+            )?
+            .0
+            {
+                if !equal_fold(name.as_bytes(), b"includeDeclaration") || value.get() == "null" {
+                    continue;
+                }
+                include = match value.get() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(type_error(value, REFERENCE_PARAMS, &[field, &name], "bool"));
+                    }
+                };
+            }
+        }
+        Ok(include)
+    }
+
+    /// renameParams.NewName.
+    pub(super) fn new_name(&self) -> Result<String, RpcError> {
+        let mut new_name = String::new();
+        for (field, value) in &self.0 {
+            if equal_fold(field.as_bytes(), b"newName") && value.get() != "null" {
+                new_name = serde_json::from_str(value.get())
+                    .map_err(|_| type_error(value, RENAME_PARAMS, &[field], "string"))?;
+            }
+        }
+        Ok(new_name)
     }
 
     fn object(

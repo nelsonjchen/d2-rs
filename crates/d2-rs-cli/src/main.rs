@@ -54,6 +54,7 @@ mod structured_raster_tests;
 #[cfg(all(test, feature = "oracle-fixtures"))]
 mod subtree_output_tests;
 
+mod board_continuity;
 mod board_output;
 use board_output::go_mkdir_all;
 mod cli_log;
@@ -2785,7 +2786,51 @@ fn source_render_layout_uncached(
     } else {
         None
     };
-    let (mut graph, result, labels, mut styles) = layout_board(graph_root, tala_seed_data)?;
+    let (mut graph, mut result, labels, mut styles) = layout_board(graph_root, tala_seed_data)?;
+    // d2lib compileBoard (d2.go:256-263): TALA relates a step or scenario
+    // board to the already continued board it follows. Boards with step
+    // tweens chain through their samples in Go; that chain is not ported, so
+    // they keep the ordinary layout.
+    if engine == EngineKind::Tala
+        && graph_root != root
+        && tween.is_none()
+        && compiler.step_tween(graph_root).is_none()
+        && let Some(previous_target) = board_continuity::predecessor_target(
+            &compiler::board_targets(compiler, root),
+            graph_root,
+        )
+    {
+        let mut previous_args = Vec::with_capacity(args.len() + 1);
+        let mut skip_value = false;
+        for argument in args {
+            if skip_value {
+                skip_value = false;
+            } else if argument == "--target" {
+                skip_value = true;
+            } else if !argument.starts_with("--target=") {
+                previous_args.push(argument.clone());
+            }
+        }
+        previous_args.push(format!("--target={previous_target}"));
+        let previous = source_render_layout_with_theme(
+            input,
+            &previous_args,
+            requested_theme_id,
+            requested_sketch,
+        )?;
+        let (previous_graph, previous_result, previous_labels, previous_styles) = &previous.layout;
+        graph.target_layout_continuity = d2_rs_tala::board_continuity::continue_board(
+            &board_continuity::continuity_board(
+                previous_graph,
+                previous_result,
+                previous_labels,
+                previous_styles,
+            ),
+            previous_result,
+            &board_continuity::continuity_board(&graph, &result, &labels, &styles),
+            &mut result,
+        );
+    }
     // d2cli.compile checks the graph returned by d2lib.Compile, which is
     // always the document root even when GetBoard selects a child to render.
     if graph_root == root {
@@ -2965,6 +3010,7 @@ fn render_source_partial_with_board_targets(
 struct AnimationTarget {
     hash_input: Vec<u8>,
     target_json: Vec<u8>,
+    transition_graph: d2_rs_render::target::transitions::TransitionGraph,
     render_options: d2_rs_render::RenderOptions,
     sketch: bool,
 }
@@ -3070,6 +3116,7 @@ fn render_source_target_animation(
         target_json = serde_json::to_vec(&board).map_err(|error| error.to_string())?;
     }
     Ok(AnimationTarget {
+        transition_graph: d2_rs_render::transition_graph(&graph),
         hash_input: d2_rs_render::target_hash_input_with_source_config(
             &graph,
             &result,
@@ -4738,16 +4785,25 @@ fn run_multiboard_document(
         log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
         return Ok(Vec::new());
     }
+    // d2lib.compileInput samples post-layout step transitions whenever the
+    // compiled animate-duration is positive and the export animates.
+    let transition_ms = source_config(input, input_path)
+        .ok()
+        .flatten()
+        .and_then(|config| config.animate_duration)
+        .filter(|duration| *duration > 0);
     let sampled_gif = output_format == ExportFormat::Gif
-        && reuse_compiled_source(input, input_path, false).is_some_and(|source| {
-            source.compiler.has_step_tweens()
-                && hash_targets.iter().any(|name| {
-                    compiler::resolve_board_target(&source.compiler, source.root, name)
-                        .is_ok_and(|board| source.compiler.step_tween(board).is_some())
-                })
-        });
+        && (transition_ms.is_some()
+            || reuse_compiled_source(input, input_path, false).is_some_and(|source| {
+                source.compiler.has_step_tweens()
+                    && hash_targets.iter().any(|name| {
+                        compiler::resolve_board_target(&source.compiler, source.root, name)
+                            .is_ok_and(|board| source.compiler.step_tween(board).is_some())
+                    })
+            }));
     if (output_format == ExportFormat::Svg && animate_interval.is_some()) || sampled_gif {
         let mut frames: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        let mut transition_graphs = Vec::new();
         let mut animation_options: Option<(d2_rs_render::RenderOptions, bool)> = None;
         // HashID always includes the document root, even when it is a
         // folder-only board that does not produce an animation frame.
@@ -4801,6 +4857,7 @@ fn run_multiboard_document(
                 })?;
             let renderable = !((target.is_empty() && !root_renderable)
                 || (!target.is_empty() && !renderable_targets.contains(&target)));
+            transition_graphs.push((target.clone(), frame.transition_graph));
             frames.push((target, frame.target_json, renderable));
             if sampled_gif && let Some((options, _)) = &mut animation_options {
                 options.asset_data.extend(frame.render_options.asset_data);
@@ -4815,11 +4872,18 @@ fn run_multiboard_document(
         // has at least one frame.
         let (options, sketch) =
             animation_options.ok_or_else(|| "animation has no boards".to_owned())?;
+        let transitions = transition_ms.map(|duration_ms| d2_rs_render::BoardTransitions {
+            duration_ms,
+            sketch,
+            structural: layout.eq_ignore_ascii_case("tala"),
+        });
+        let diagram = d2_rs_render::sampled_target_tree(
+            animation_root_target,
+            &frames,
+            transition_graphs,
+            transitions,
+        )?;
         let packaged = if sampled_gif {
-            let json = d2_rs_render::target_diagram_tree_json(animation_root_target, &frames)?;
-            let diagram = d2_rs_render::target::TargetDiagram::decode_json(&json)
-                .map_err(|error| error.to_string())?
-                .ok_or("null animation target")?;
             d2_rs_export::render_target_gif(
                 &diagram,
                 &options,
@@ -4828,9 +4892,8 @@ fn run_multiboard_document(
             )
             .map_err(|error| error.to_string())?
         } else {
-            let packaged = d2_rs_render::render_d2svg_animated_with(
-                animation_root_target,
-                &frames,
+            let packaged = d2_rs_render::render_d2svg_animated_target_with(
+                &diagram,
                 &options,
                 sketch,
                 animate_interval.unwrap_or(1000),
@@ -7324,6 +7387,14 @@ fn watch_error_detail(error: String, input_path: Option<&str>) -> String {
             human_path(Path::new(input_path))
         );
         if let Some(detail) = error.strip_prefix(&prefix) {
+            return detail.to_owned();
+        }
+        // d2cli.compile returns the bare error; only run() reports a partial write.
+        let partial = format!(
+            "err: failed to fully compile (partial render written) {}: ",
+            human_path(Path::new(input_path))
+        );
+        if let Some(detail) = error.strip_prefix(&partial) {
             return detail.to_owned();
         }
     }

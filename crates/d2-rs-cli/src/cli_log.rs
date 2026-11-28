@@ -64,6 +64,22 @@ pub(crate) fn command_debug(message: &str) {
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
+/// util-go cmdlog leveled writers (`info:`, `err:`, `success:`, `warn:`):
+/// prefixWriter decorates every line, leaving an empty line as the bare prefix.
+pub(crate) fn command(prefix: &str, message: &str) {
+    let mut text = String::new();
+    for line in message.split_terminator('\n') {
+        text.push_str(prefix);
+        text.push(':');
+        if !line.is_empty() {
+            text.push(' ');
+            text.push_str(line);
+        }
+        text.push('\n');
+    }
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
+
 /// lib/log.Debug through the leveled PrettyHandler (stdout, cyan level).
 pub(crate) fn debug(message: &str) {
     if debug_enabled() {
@@ -88,6 +104,39 @@ pub(crate) fn mcp_session_error(error: &str) {
         "time={date_time}.{:03}{zone} level=ERROR msg=\"server session ended with error\" error={}",
         now.subsec_millis(),
         d2_rs_core::quote_go_bytes(error.as_bytes()),
+    );
+}
+
+/// The MCP server's slog TextHandler at Error level: a message and one
+/// attribute, quoted only when log/slog's needsQuoting requires it.
+pub(crate) fn mcp_error(message: &str, key: &str, value: &str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let time = timestamp(now.as_secs() as i64, false);
+    let (date_time, zone) = time.split_at(19);
+    let text = |s: &str| {
+        let quote = s.is_empty()
+            || s.chars().any(|c| {
+                c == ' '
+                    || c == '='
+                    || c == '"'
+                    || c == '\u{fffd}'
+                    || c.is_whitespace()
+                    || c.is_control()
+            });
+        if quote {
+            d2_rs_core::quote_go_bytes(s.as_bytes())
+        } else {
+            s.to_owned()
+        }
+    };
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "time={date_time}.{:03}{zone} level=ERROR msg={} {key}={}",
+        now.subsec_millis(),
+        text(message),
+        text(value),
     );
 }
 

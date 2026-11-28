@@ -21,6 +21,8 @@ Registries (enumerated from the pinned source where it has a table):
   globs      board globs and recursive edge selectors (curated)
   lsp        d2 lsp sessions: lifecycle errors, every textDocument method, and the
              position methods at every line's start, token, middle, end and past it
+  lspx       d2 lsp cursor documents from the Go lspserver tests: every position method per document,
+             plus Go encoding/json -32602 parameter errors
   mcp        d2 mcp sessions: tools/list, guide, check, render (png svg txt), resources, bad arguments
 Generators (seeded by --seed, --count cases each):
   anim       step interpolation combos (numeric, color, gradient, opacity, decoration, variables)
@@ -588,6 +590,146 @@ def lsp_sessions():
     return sessions
 
 
+# Cursor documents for lspx: "¦" marks the request position. Inputs are taken from
+# d2lsp/lspserver/{navigation,rename,near,variable_definition,analysis}_test.go
+# at v0.10.0, plus boards, globs, imports and non-BMP text.
+LSPX_DOCS = {
+    "def-shape": "x\ny\nx¦ -> y",
+    "def-nested": "a: {b}\na.b¦ -> c",
+    "def-parent": "y\na: {x -> _.y¦}",
+    "def-parent-marker": "y\na: {x -> ¦_.y}",
+    "def-class": "classes: {service: {shape: page}}\nx.class: serv¦ice",
+    "def-class-array": "classes: {a: {}; b: {}}\nx.class: [a; ¦b]",
+    "def-variable": "vars: {env: prod}\nx: ${e¦nv}",
+    "def-nested-variable": "vars: {a: {b: value}}\nx: ${a.¦b}",
+    "def-partial": "x\nbroken: @missing\nx¦ -> y",
+    "def-keyword": "x.sh¦ape: diamond",
+    "def-class-in-board": "classes: {svc: {}}\nlayers: {detail: {\n  classes: {svc: {}}\n  x.class: s¦vc\n}}",
+    "def-variable-in-board": "vars: {env: root}\nlayers: {detail: {\n  vars: {env: board}\n  x: ${e¦nv}\n}}",
+    "def-imported": "...@other\ns¦ervice -> client",
+    "def-import": "...@ot¦her\nservice -> client",
+    "var-nested": "vars.one: root\nbox: {vars.one: local; x: ${o¦ne}}",
+    "var-dotted": "vars.one: root\nbox.vars.one: local\nbox.child.x: ${o¦ne}",
+    "var-edge-label": "vars.one: root\nbox: {vars.one: local; a -> b: ${o¦ne}}",
+    "var-extend-outer": "vars.one: root\nbox.vars.one: \"${o¦ne}-local\"",
+    "var-array": "vars.one: root\nbox: {vars.one: local; a.tooltip: [${o¦ne}]}",
+    "var-board": "vars.one: root\nscenarios.s: {vars.one: board; box: {vars.one: local; x: ${o¦ne}}}",
+    "var-path": "vars.db.host: outer\nbox.vars.db.host: local\nbox.x: ${db.h¦ost}",
+    "var-spread": "vars.template: {a}\nbox: {vars.template: {b}; ...${tem¦plate}}",
+    "var-exact-spelling": "vars.style: root\nbox: {vars.\"style\": local; x: ${st¦yle}}",
+    "var-quoted-spelling": "vars.\"style\": root\nbox: {vars.style: local; x: ${\"st¦yle\"}}",
+    "var-local-fallback": "box: {vars.style: local; x: ${\"st¦yle\"}}",
+    "refs-scopes": "x¦\nx.a\na.x\nx -> y",
+    "refs-case": "API -> db\na¦pi.shape: hexagon",
+    "refs-glob": "a¦\n*.style.fill: red",
+    "refs-glob-cursor": "a\n¦*.style.fill: red",
+    "refs-scenario-copies": "a¦ -> b\nscenarios: {bright: {\n  a.style.fill: red\n}}",
+    "refs-edge": "a -¦> b\n(a -> b)[0].style.stroke: red",
+    "refs-steps": "a¦ -> b\nsteps: {1: {a.style.fill: red}; 2: {a -> c}}",
+    "hover-shape": "cluster: {orders: Orders {shape: cylinder}}\ncluster.or¦ders -> api",
+    "hover-broken": "¦]\n{\n(a ->)[:\n[",
+    "hover-variable": "vars: {e¦nv: prod}",
+    "hover-class": "classes: {s¦vc: {shape: page}}",
+    "hover-board": "layers: {det¦ail: {a}}",
+    "hover-label-attr": "a: {label: Alpha; shape: circle}\na¦ -> b",
+    "near-nested": "¦a\nnote: {near: a}",
+    "near-forward": "note.near: ¦a\na",
+    "near-path-prefix": "notes.a\ntext.near: no¦tes.a",
+    "near-scoped": "a\nbox.a\nbox.note.near: ¦a",
+    "near-board-keyword": "box.steps\nnote.near: box.st¦eps",
+    "near-class": "¦a\nclasses: {p: {near: a}}\nnote.class: p",
+    "near-block-prefix": "a.z\nnote.near: | ¦a.z |",
+    "near-block-leaf": "a.z\nnote.near: |\n  a.¦z\n|",
+    "near-folded-prefix": "a.z\nnote.near: ¦a.\\\n  z",
+    "near-folded-leaf": "a.z\nnote.near: a.\\\n  ¦z",
+    "near-escaped": "a.\"z#\".c\nnote.near: 'a.z\\#.c¦'",
+    "near-quoted": "a\nnote.near: \"¦a\"",
+    "near-attribute": "¦right\nnote.icon.near: right\nnote.label.near: right",
+    "near-board": "a\nlayers.child: {a; note.near: ¦a}",
+    "near-constant": "¦server\nnote.near: top-left",
+    "near-constant-var": "¦server\nvars.corner: top-left\nnote.near: ${corner}",
+    "near-constant-scenario": "¦server\nscenarios.one: {note.near: top-left}",
+    "near-computed": "vars.t: a\n¦a\nnote.near: ${t}",
+    "rename-taken": "¦a\ntaken\nb: {a}",
+    "rename-removed": "¦a\nzz: null\na -> b",
+    "rename-suspended": "¦a\nb: {zz: suspend}",
+    "rename-keyword-shape": "¦x -> y\ny.style: {fill: red}",
+    "nonbmp": "日本😀: {label: 😀}\n日本😀 -> ¦b\nb.style.fill: \"#00ff00\"",
+    "nonbmp-cursor": "😀😀 -> b\n😀¦😀.style.stroke: blue",
+    "colors": "x.style.fill: red\ny.style: {stroke: \"#0000ff\"; font-color: 'rgb(255 0 0 / 50%)'}\nz.style.fill: ${c}\n¦w.style.fill: notacolor",
+    "glob-board": "a\n**.style.fill: red\nlayers: {l: {¦a}}",
+    "escaped-key": "a\\.b¦ -> c",
+    "quoted-key": "\"a b\"¦ -> c",
+    "selective-import": "x: @other.service\n¦service -> client",
+}
+LSPX_OTHER = "# exported shapes\nservice: Service\n"
+
+
+def lspx_sessions():
+    uri = "file://{root}/main.d2"
+    init = {"method": "initialize", "params": {"processId": None, "rootUri": "file://{root}",
+                                                 "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}},
+                                                                  "textDocument": {"hover": {"contentFormat": ["markdown", "plaintext"]}}}}}
+    sessions = {}
+    for name, marked in LSPX_DOCS.items():
+        before, _, after = marked.partition("¦")
+        text = before + after
+        line = before.count("\n")
+        col = len(before[before.rfind("\n") + 1:].encode("utf-16-le")) // 2
+        p = {"line": line, "character": col}
+        td = {"textDocument": {"uri": uri}}
+        opened = {"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "d2", "version": 1, "text": text}},
+                  "notify": True, "wait": 0.5}
+        reqs = [
+            {"method": "textDocument/hover", "params": {**td, "position": p}},
+            {"method": "textDocument/definition", "params": {**td, "position": p}},
+            {"method": "textDocument/references", "params": {**td, "position": p, "context": {"includeDeclaration": True}}},
+            {"method": "textDocument/references", "params": {**td, "position": p, "context": {"includeDeclaration": False}}},
+            {"method": "textDocument/prepareRename", "params": {**td, "position": p}},
+            {"method": "textDocument/rename", "params": {**td, "position": p, "newName": "zz"}},
+            {"method": "textDocument/rename", "params": {**td, "position": p, "newName": "taken"}},
+            {"method": "textDocument/rename", "params": {**td, "position": p, "newName": "style"}},
+            {"method": "textDocument/documentColor", "params": td},
+            {"method": "textDocument/completion", "params": {**td, "position": p}},
+        ]
+        sessions[name] = (text, [init, {"method": "initialized", "params": {}, "notify": True}, opened, *reqs,
+                                 {"method": "shutdown"}, {"method": "exit", "notify": True}])
+    # -32602 parameter decoding (Go encoding/json messages) and the plain changes edit.
+    td = {"textDocument": {"uri": uri}}
+    bad = [
+        {"method": "textDocument/hover", "params": {**td, "position": {"line": "a", "character": 0}}},
+        {"method": "textDocument/hover", "params": {"textDocument": {"uri": 5}, "position": {"line": 0, "character": 0}}},
+        {"method": "textDocument/hover", "params": {"textDocument": "x"}},
+        {"method": "textDocument/hover", "params": {"TextDocument": {"URI": uri}, "Position": {"Line": 1.5, "character": 0}}},
+        {"method": "textDocument/references", "params": {**td, "position": {"line": 0, "character": 0}, "context": {"includeDeclaration": "yes"}}},
+        {"method": "textDocument/references", "params": {**td, "position": {"line": 0, "character": 0}, "context": 3}},
+        {"method": "textDocument/rename", "params": {**td, "position": {"line": 0, "character": 0}, "newName": 3}},
+        {"method": "textDocument/rename", "params": {**td, "position": {"line": 0, "character": 0}, "newName": ""}},
+        {"method": "textDocument/rename", "params": {**td, "position": {"line": 0, "character": 0}, "newName": "a\nb"}},
+        {"method": "textDocument/rename", "params": {**td, "position": {"line": 0, "character": 0}, "newName": "_"}},
+        {"method": "textDocument/rename", "params": {**td, "position": {"line": 0, "character": 0}, "newName": "NuLl"}},
+        {"method": "textDocument/rename", "params": {**td, "position": {"line": 0, "character": 0}, "newName": "a.\"b\""}},
+        {"method": "textDocument/rename", "params": {**td, "position": {"line": 0, "character": 0}, "newName": "$"}},
+        {"method": "textDocument/documentColor"},
+        {"method": "textDocument/definition", "params": None},
+    ]
+    text = "x -> y\n"
+    opened = {"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "d2", "version": 1, "text": text}},
+              "notify": True, "wait": 0.5}
+    plain = {"method": "initialize", "params": {"capabilities": {}}}
+    sessions["params"] = (text, [init, {"method": "initialized", "params": {}, "notify": True}, opened, *bad,
+                                 {"method": "shutdown"}, {"method": "exit", "notify": True}])
+    sessions["plain-changes"] = (text, [plain, {"method": "initialized", "params": {}, "notify": True}, opened,
+                                        {"method": "textDocument/rename", "params": {**td, "position": {"line": 0, "character": 0}, "newName": "q"}},
+                                        {"method": "textDocument/hover", "params": {**td, "position": {"line": 0, "character": 0}}},
+                                        {"method": "shutdown"}, {"method": "exit", "notify": True}])
+    return sessions
+
+
+def lspx_cases():
+    return [case("lspx", name, text, files={"main.d2": text, "other.d2": LSPX_OTHER}, argv=["lsp"], kind="lsp", session=s)
+            for name, (text, s) in lspx_sessions().items()]
+
 def mcp_sessions():
     init = {"method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "sweep", "version": "0"}}}
     base = [init, {"method": "notifications/initialized", "params": {}, "notify": True}]
@@ -861,7 +1003,7 @@ def boardglob_case(rng, i):
 GENERATORS = {"anim": anim_case, "crossings": crossing_case, "motion": motion_case, "motion-export": motion_export_case,
               "boardglobs": boardglob_case}
 REGISTRIES = {"themes": themes_cases, "elk": elk_cases, "config": config_cases, "cli": cli_cases, "syntax": syntax_cases,
-              "globs": globs_cases, "lsp": lsp_cases, "mcp": mcp_cases}
+              "globs": globs_cases, "lsp": lsp_cases, "lspx": lspx_cases, "mcp": mcp_cases}
 
 
 def all_cases(groups, seed, count):

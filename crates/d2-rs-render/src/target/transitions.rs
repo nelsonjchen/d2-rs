@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Post-layout step transitions sampled into render targets.
+//! Port of d2lib/grid_steps.go at D2 v0.10.0: the board walk that plans each
+//! step's transition from its predecessor after layout, the sample schedule
+//! shared by every planner, and the per-sample composition.
+
+use std::collections::HashMap;
+
+use super::{GoFloat, GoSlice, TargetDiagram};
+
+mod grid;
+mod ink;
+mod step_opacity;
+
+/// d2target.MaxTweenFrames.
+const MAX_TWEEN_FRAMES: usize = 120;
+/// d2lib.maxBoardSampleElements.
+const MAX_BOARD_SAMPLE_ELEMENTS: i64 = 1_000_000;
+/// d2target.MaxRenderTargetBoards.
+pub const MAX_RENDER_TARGET_BOARDS: i64 = 16_384;
+
+/// d2target.TweenFrameCount: 25 fps up to the per-transition frame limit.
+fn tween_frame_count(duration_ms: i64) -> usize {
+    MAX_TWEEN_FRAMES.min(((duration_ms + 39) / 40) as usize)
+}
+
+/// The facts of one compiled board's d2graph.Graph that the transition
+/// planners consult, in the same board tree shape as the render target.
+#[derive(Clone, Debug, Default)]
+pub struct TransitionGraph {
+    pub root_grid: bool,
+    pub root_sequence: bool,
+    /// Graph.Objects order.
+    pub objects: Vec<TransitionObject>,
+    /// Edges by target ID whose source or destination is a table row
+    /// (SrcTableColumnIndex, DstTableColumnIndex).
+    pub row_edges: HashMap<String, (bool, bool)>,
+    pub layers: Vec<TransitionGraph>,
+    pub scenarios: Vec<TransitionGraph>,
+    pub steps: Vec<TransitionGraph>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TransitionObject {
+    pub abs_id: String,
+    pub id: String,
+    /// Index into `objects`; None for a child of the root.
+    pub parent: Option<usize>,
+    pub grid: bool,
+    pub constant_near: bool,
+}
+
+impl TransitionGraph {
+    fn group(&self, group: u8) -> &[TransitionGraph] {
+        match group {
+            0 => &self.layers,
+            1 => &self.scenarios,
+            _ => &self.steps,
+        }
+    }
+
+    /// Place boards by their target path, as the animated target tree does.
+    pub fn tree(
+        root_parts: &[String],
+        boards: Vec<(Vec<String>, TransitionGraph)>,
+    ) -> Option<TransitionGraph> {
+        let mut nodes: Vec<(Vec<String>, Option<TransitionGraph>)> = boards
+            .into_iter()
+            .filter(|(parts, _)| parts.starts_with(root_parts))
+            .map(|(parts, graph)| (parts[root_parts.len()..].to_vec(), Some(graph)))
+            .collect();
+        fn build(
+            nodes: &mut [(Vec<String>, Option<TransitionGraph>)],
+            index: usize,
+        ) -> TransitionGraph {
+            let parts = nodes[index].0.clone();
+            let mut graph = nodes[index].1.take().unwrap_or_default();
+            for (kind, slot) in ["layers", "scenarios", "steps"].into_iter().zip(0u8..) {
+                let children: Vec<usize> = (0..nodes.len())
+                    .filter(|&i| {
+                        let child = &nodes[i].0;
+                        child.len() == parts.len() + 2
+                            && child[..parts.len()] == parts[..]
+                            && child[parts.len()] == kind
+                    })
+                    .collect();
+                let built = children.into_iter().map(|i| build(nodes, i)).collect();
+                match slot {
+                    0 => graph.layers = built,
+                    1 => graph.scenarios = built,
+                    _ => graph.steps = built,
+                }
+            }
+            graph
+        }
+        let root = nodes.iter().position(|(parts, _)| parts.is_empty())?;
+        Some(build(&mut nodes, root))
+    }
+}
+
+/// A board's position in the target tree: (group, index) from the root, with
+/// groups 0 layers, 1 scenarios and 2 steps.
+type BoardPath = Vec<(u8, usize)>;
+
+impl TargetDiagram {
+    fn group_slice(&self, group: u8) -> &[Option<TargetDiagram>] {
+        match group {
+            0 => self.layers.as_deref(),
+            1 => self.scenarios.as_deref(),
+            _ => self.steps.as_deref(),
+        }
+        .unwrap_or_default()
+    }
+
+    fn group_slice_mut(&mut self, group: u8) -> &mut [Option<TargetDiagram>] {
+        match group {
+            0 => self.layers.as_deref_mut(),
+            1 => self.scenarios.as_deref_mut(),
+            _ => self.steps.as_deref_mut(),
+        }
+        .unwrap_or_default()
+    }
+
+    fn board_at(&self, path: &[(u8, usize)]) -> &TargetDiagram {
+        path.iter().fold(self, |board, &(group, index)| {
+            board.group_slice(group)[index]
+                .as_ref()
+                .expect("validated board")
+        })
+    }
+
+    fn board_at_mut(&mut self, path: &[(u8, usize)]) -> &mut TargetDiagram {
+        path.iter().fold(self, |board, &(group, index)| {
+            board.group_slice_mut(group)[index]
+                .as_mut()
+                .expect("validated board")
+        })
+    }
+
+    fn tween_frame_slice(&self) -> &[Option<TargetDiagram>] {
+        self.tween_frames.as_deref().unwrap_or_default()
+    }
+
+    fn shape_slice(&self) -> &[super::TargetShape] {
+        self.shapes.as_deref().unwrap_or_default()
+    }
+
+    fn connection_slice(&self) -> &[super::TargetConnection] {
+        self.connections.as_deref().unwrap_or_default()
+    }
+
+    /// A shallow copy of the board without its child boards or samples, as
+    /// grid_steps.go writes `sample := *base` and clears those fields.
+    fn detached_sample(&self) -> TargetDiagram {
+        TargetDiagram {
+            name: self.name.clone(),
+            config: self.config.clone(),
+            is_folder_only: self.is_folder_only,
+            description: self.description.clone(),
+            font_family: self.font_family.clone(),
+            mono_font_family: self.mono_font_family.clone(),
+            shapes: self.shapes.clone(),
+            connections: self.connections.clone(),
+            explicit_default_stroke_widths: self.explicit_default_stroke_widths.clone(),
+            root: self.root.clone(),
+            legend: self.legend.clone(),
+            layers: None,
+            scenarios: None,
+            steps: None,
+            tween_frames: None,
+            tween_duration_ms: 0,
+            tween_frame_ends_ms: None,
+            grid_motion: false,
+            layout_continuity: self.layout_continuity,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Plan {
+    board: BoardPath,
+    /// An explicitly emptied step is drawable after this board.
+    empty_after: Option<BoardPath>,
+    motion: Option<grid::GridMotion>,
+    ink: Option<ink::BoardInk>,
+    opacity: Option<step_opacity::StepOpacity>,
+    /// Logical predecessor required for structural effects.
+    from: Option<BoardPath>,
+    bounds: Vec<i64>,
+    /// Geometry elements per sample.
+    cost: i64,
+}
+
+/// d2lib.sampleBoardTransitions: compare successive drawable boards after
+/// layout and sample their transitions into each later board's TweenFrames.
+pub fn sample_board_transitions(
+    root: &mut TargetDiagram,
+    graph: &TransitionGraph,
+    duration: i64,
+    board_limit: i64,
+    sketch: bool,
+    structural: bool,
+) -> Result<(), String> {
+    let mut step_plans: HashMap<BoardPath, Plan> = HashMap::new();
+    visit(
+        root,
+        &Vec::new(),
+        graph,
+        sketch,
+        structural,
+        &mut step_plans,
+    );
+    sample_planned_transitions(root, duration, board_limit, sketch, false, step_plans)
+}
+
+fn visit(
+    root: &mut TargetDiagram,
+    path: &BoardPath,
+    graph: &TransitionGraph,
+    sketch: bool,
+    structural: bool,
+    step_plans: &mut HashMap<BoardPath, Plan>,
+) {
+    let _ = (sketch, structural);
+    let empty_graph = TransitionGraph::default();
+    let step_count = root.board_at(path).group_slice(2).len();
+    let mut prev = path.clone();
+    let mut prev_graph = graph;
+    for i in 0..step_count {
+        let mut next = path.clone();
+        next.push((2, i));
+        let next_graph = graph.steps.get(i).unwrap_or(&empty_graph);
+        if let Some((motion, cost)) = grid::plan_grid_step(
+            root.board_at(&prev),
+            root.board_at(&next),
+            prev_graph,
+            next_graph,
+        ) {
+            root.board_at_mut(&prev).is_folder_only = false;
+            root.board_at_mut(&next).is_folder_only = false;
+            let plan = step_plans.entry(next.clone()).or_default();
+            plan.motion = Some(motion);
+            plan.cost = cost;
+        }
+        // The structural TALA plans (planStructuralStep) are not ported yet,
+        // so no sequence trace owns a step's message visibility.
+        let has_sequence = false;
+        let (prev_board, next_board) = (root.board_at(&prev), root.board_at(&next));
+        if !prev_board.is_folder_only && !next_board.is_folder_only && !has_sequence {
+            if let Some(opacity) =
+                step_opacity::plan(prev_board, next_board, &prev, prev_graph, next_graph)
+            {
+                step_plans.entry(next.clone()).or_default().opacity = Some(opacity);
+            }
+        }
+        prev = next;
+        prev_graph = next_graph;
+    }
+    for group in 0..3u8 {
+        let count = root.board_at(path).group_slice(group).len();
+        for index in 0..count {
+            let mut child = path.clone();
+            child.push((group, index));
+            let child_graph = graph.group(group).get(index).unwrap_or(&empty_graph);
+            visit(root, &child, child_graph, sketch, structural, step_plans);
+        }
+    }
+}
+
+fn sample_planned_transitions(
+    root: &mut TargetDiagram,
+    duration: i64,
+    board_limit: i64,
+    sketch: bool,
+    pencil_only: bool,
+    mut step_plans: HashMap<BoardPath, Plan>,
+) -> Result<(), String> {
+    struct Walk<'a> {
+        plans: Vec<Plan>,
+        available: i64,
+        previous: Option<BoardPath>,
+        step_plans: &'a mut HashMap<BoardPath, Plan>,
+        duration: i64,
+        sketch: bool,
+        pencil_only: bool,
+    }
+    fn walk(root: &mut TargetDiagram, path: &BoardPath, state: &mut Walk<'_>) {
+        let board = root.board_at(path);
+        state.available -= 1 + board.tween_frame_slice().len() as i64;
+        if board.is_folder_only
+            && let Some(plan) = state.step_plans.get(path)
+            && plan.empty_after.is_some()
+            && plan.empty_after == state.previous
+        {
+            // A deletion or subsequent hold makes the empty canvas visible.
+            root.board_at_mut(path).is_folder_only = false;
+        }
+        let board = root.board_at(path);
+        if !board.is_folder_only {
+            let mut plan = state.step_plans.remove(path).unwrap_or_default();
+            if plan.from.is_some() && plan.from != state.previous {
+                // A nested layer/scenario can interrupt cumulative step playback.
+                // Only draw a structural transition from the board on screen.
+                plan = Plan::default();
+            }
+            if plan
+                .opacity
+                .as_ref()
+                .is_some_and(|opacity| Some(&opacity.from) != state.previous.as_ref())
+            {
+                // A matching ID in an intervening independent board may
+                // describe a different object and a different starting opacity.
+                plan.opacity = None;
+            }
+            plan.ink = state.previous.as_ref().and_then(|previous| {
+                ink::plan(
+                    root.board_at(previous),
+                    board,
+                    state.sketch,
+                    state.pencil_only,
+                )
+            });
+            if plan.motion.is_some()
+                || plan.ink.is_some()
+                || plan.opacity.is_some()
+                || plan.from.is_some()
+            {
+                plan.board = path.clone();
+                let tween_count = board.tween_frame_slice().len();
+                let mut count = tween_count;
+                if plan.from.is_some() {
+                    // Give a short arrival or landing enough distinct samples to
+                    // show its acceleration. The existing per-board and total
+                    // geometry limits still apply when many steps play together.
+                    count = MAX_TWEEN_FRAMES.min(((60 * state.duration + 999) / 1000) as usize);
+                } else if plan.ink.is_some() || plan.opacity.is_some() {
+                    count = tween_frame_count(state.duration);
+                }
+                if let Some(motion) = &plan.motion {
+                    plan.bounds = motion.sample_boundaries(state.duration, count);
+                } else {
+                    plan.cost = plan.cost.max(frame_elements(board));
+                    for frame in board.tween_frame_slice().iter().flatten() {
+                        plan.cost = plan.cost.max(frame_elements(frame));
+                    }
+                    plan.bounds = ink_boundaries(board, state.duration, count);
+                }
+                state.plans.push(plan);
+                state.available += tween_count as i64;
+            }
+            state.previous = Some(path.clone());
+        }
+        for group in 0..3u8 {
+            let count = root.board_at(path).group_slice(group).len();
+            for index in 0..count {
+                let mut child = path.clone();
+                child.push((group, index));
+                walk(root, &child, state);
+            }
+        }
+    }
+    let mut state = Walk {
+        plans: Vec::new(),
+        available: board_limit,
+        previous: None,
+        step_plans: &mut step_plans,
+        duration,
+        sketch,
+        pencil_only,
+    };
+    walk(root, &Vec::new(), &mut state);
+    let Walk {
+        mut plans,
+        available,
+        ..
+    } = state;
+    if plans.is_empty() {
+        return Ok(());
+    }
+    if available < plans.len() as i64 {
+        return Err(format!(
+            "animation needs at least one sample per transition within the limit of {board_limit} total boards"
+        ));
+    }
+    fit_board_samples(&mut plans, available, MAX_BOARD_SAMPLE_ELEMENTS)?;
+    for plan in &plans {
+        sample_plan(root, plan, duration);
+    }
+    Ok(())
+}
+
+/// Keep both the pencil schedule and the timing of any precompiled grid moves.
+/// If their union exceeds the per-board budget, reserve half the sample slots
+/// for pencil strokes across the duration and spread the rest over grid events.
+fn ink_boundaries(board: &TargetDiagram, duration: i64, count: usize) -> Vec<i64> {
+    let uniform: Vec<i64> = (0..=count as i64)
+        .map(|i| i * duration / count as i64)
+        .collect();
+    let ends = board.tween_frame_ends_ms.as_deref().unwrap_or_default();
+    if ends.is_empty() {
+        return uniform;
+    }
+    let mut bounds = uniform.clone();
+    bounds.extend(ends.iter().copied().filter(|&end| end < duration));
+    bounds.sort_unstable();
+    bounds.dedup();
+    if bounds.len() <= MAX_TWEEN_FRAMES + 1 {
+        return bounds;
+    }
+    let mut anchors: Vec<i64> = uniform
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i % 2 == 0 || i == count)
+        .map(|(_, &ms)| ms)
+        .collect();
+    let add_within_budget = |times: &[i64], anchors: &mut Vec<i64>| {
+        let missing: Vec<i64> = times
+            .iter()
+            .copied()
+            .filter(|&ms| ms < duration && anchors.binary_search(&ms).is_err())
+            .collect();
+        let keep = missing.len().min(MAX_TWEEN_FRAMES + 1 - anchors.len());
+        for i in 0..keep {
+            anchors.push(missing[i * missing.len() / keep]);
+        }
+        anchors.sort_unstable();
+    };
+    add_within_budget(ends, &mut anchors);
+    add_within_budget(&uniform, &mut anchors);
+    anchors
+}
+
+/// Reserve one starting sample per transition. Share the remaining slots in
+/// proportion to the desired schedules, accounting for the geometry each
+/// sample copies before allocating frames.
+fn fit_board_samples(
+    plans: &mut [Plan],
+    available: i64,
+    geometry_limit: i64,
+) -> Result<(), String> {
+    let mut extra_needed = 0i64;
+    let mut geometry_left = geometry_limit;
+    let mut extra_geometry = 0i64;
+    for plan in plans.iter() {
+        let extra = plan.bounds.len() as i64 - 2;
+        extra_needed += extra;
+        geometry_left -= plan.cost;
+        extra_geometry += extra * plan.cost;
+    }
+    if geometry_left < 0 {
+        return Err(format!(
+            "animation exceeds the limit of {geometry_limit} sampled geometry elements"
+        ));
+    }
+    let extra_available = extra_needed.min(available - plans.len() as i64);
+    let mut remainder = 0i64;
+    for plan in plans.iter_mut() {
+        let wanted = plan.bounds.len() as i64 - 1;
+        let mut count = wanted;
+        if extra_available < extra_needed {
+            let share = (wanted - 1) * extra_available + remainder;
+            count = 1 + share / extra_needed;
+            remainder = share % extra_needed;
+        }
+        if geometry_left < extra_geometry {
+            count = count.min(1 + (wanted - 1) * geometry_left / extra_geometry);
+        }
+        geometry_left -= (count - 1) * plan.cost;
+        extra_geometry -= (wanted - 1) * plan.cost;
+        // Thin the existing nonuniform schedule so quick pops still receive
+        // more samples per second than the rest of a long step.
+        if count < wanted {
+            for i in 1..=count {
+                plan.bounds[i as usize] = plan.bounds[(i * wanted / count) as usize];
+            }
+            plan.bounds.truncate(count as usize + 1);
+        }
+    }
+    Ok(())
+}
+
+/// boardTransitionPlan.sample.
+fn sample_plan(root: &mut TargetDiagram, plan: &Plan, duration: i64) {
+    let board = root.board_at(&plan.board);
+    let samples = board.tween_frame_slice();
+    let ends = board.tween_frame_ends_ms.as_deref().unwrap_or_default();
+    let mut frames = Vec::with_capacity(plan.bounds.len() - 1);
+    for &ms in &plan.bounds[..plan.bounds.len() - 1] {
+        // Reuse intermediate paint and variable values when the same step
+        // also has an authored property tween.
+        let mut base = board;
+        if !samples.is_empty() {
+            // Uniform style sample j starts at floor(j*duration/n).
+            let j = if ends.is_empty() {
+                (((ms + 1) * samples.len() as i64 - 1) / board.tween_duration_ms) as usize
+            } else {
+                ends.partition_point(|&end| end < ms + 1)
+            };
+            if let Some(Some(sample)) = samples.get(j) {
+                base = sample;
+            }
+        }
+        let progress = ms as f64 / duration as f64;
+        if let Some(from) = &plan.from
+            && ms == 0
+        {
+            // The first visible frame is exactly the board being left.
+            frames.push(Some(root.board_at(from).detached_sample()));
+            continue;
+        }
+        let opacity_frame = plan
+            .opacity
+            .as_ref()
+            .map(|opacity| opacity.sample(base, progress));
+        let base = opacity_frame.as_ref().unwrap_or(base);
+        let mut frame = match &plan.motion {
+            Some(motion) => motion.sample(base, ms, duration),
+            None => base.detached_sample(),
+        };
+        if let Some(ink) = &plan.ink {
+            ink.apply(&mut frame, progress);
+        }
+        frames.push(Some(frame));
+    }
+    let layout_continuity = plan.from.is_some();
+    let grid_motion = plan.motion.is_some();
+    let board = root.board_at_mut(&plan.board);
+    board.grid_motion |= grid_motion;
+    board.tween_frames = Some(GoSlice::from(frames));
+    board.tween_duration_ms = duration;
+    board.tween_frame_ends_ms = Some(GoSlice::from(plan.bounds[1..].to_vec()));
+    // A structural plan also proves the two authored boards share world
+    // coordinates. Keep that camera when a raster export fits its frames.
+    board.layout_continuity |= layout_continuity;
+}
+
+/// d2sequence.IsLifelineEnd on a connection's destination. The synthetic
+/// lifeline end has no rendered shape and an ID ending in
+/// `-lifeline-end-<hash>`.
+fn is_lifeline(e: &super::TargetConnection, shapes: &HashMap<&str, &super::TargetShape>) -> bool {
+    !shapes.contains_key(e.dst.as_str())
+        && e.dst
+            .rfind("-lifeline-end-")
+            .is_some_and(|at| !e.dst[at + "-lifeline-end-".len()..].is_empty())
+}
+
+/// gridFrameElements.
+fn frame_elements(board: &TargetDiagram) -> i64 {
+    let shapes = board.shape_slice();
+    let connections = board.connection_slice();
+    let mut n = (shapes.len() + connections.len()) as i64;
+    for shape in shapes {
+        n += shape.columns.as_deref().map_or(0, <[_]>::len) as i64;
+    }
+    for connection in connections {
+        n += connection.route.as_deref().map_or(0, <[_]>::len) as i64;
+    }
+    n
+}
+
+fn lerp(start: f64, end: f64, t: f64) -> GoFloat {
+    // (1-t)*start + t*end. Go fuses the final multiply-add on arm64.
+    let rest = (1.0 - t) * start;
+    #[cfg(target_arch = "aarch64")]
+    let value = t.mul_add(end, rest);
+    #[cfg(not(target_arch = "aarch64"))]
+    let value = rest + t * end;
+    GoFloat(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(id: &str, x: i64, opacity: f64, underline: bool) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "type": "rectangle", "pos": {"x": x, "y": 0}, "width": 50, "height": 40,
+            "opacity": opacity, "strokeWidth": 2, "fill": "#ffffff", "stroke": "#000000",
+            "label": id, "fontSize": 16, "labelWidth": 10, "labelHeight": 20,
+            "underline": underline, "labelPosition": "INSIDE_MIDDLE_CENTER"
+        })
+    }
+
+    fn tree(root: Vec<serde_json::Value>, step: Vec<serde_json::Value>) -> TargetDiagram {
+        let json = serde_json::json!({
+            "name": "", "shapes": root, "connections": [], "root": {"id": "", "type": ""},
+            "steps": [{"name": "s", "shapes": step, "connections": [], "root": {"id": "", "type": ""}}]
+        });
+        TargetDiagram::decode_json(&serde_json::to_vec(&json).unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn step(root: &TargetDiagram) -> &TargetDiagram {
+        root.board_at(&[(2, 0)])
+    }
+
+    #[test]
+    fn opacity_change_is_sampled_on_the_step_clock() {
+        let mut root = tree(
+            vec![shape("a", 0, 1.0, false)],
+            vec![shape("a", 0, 0.5, false)],
+        );
+        sample_board_transitions(
+            &mut root,
+            &TransitionGraph::default(),
+            100,
+            MAX_RENDER_TARGET_BOARDS,
+            false,
+            false,
+        )
+        .unwrap();
+        let step = step(&root);
+        assert_eq!(step.tween_duration_ms, 100);
+        assert_eq!(step.tween_frame_ends_ms.as_deref().unwrap(), &[33, 66, 100]);
+        let frames: Vec<f64> = step
+            .tween_frame_slice()
+            .iter()
+            .map(|frame| frame.as_ref().unwrap().shape_slice()[0].opacity.0)
+            .collect();
+        assert_eq!(frames[0], 1.0);
+        assert!((frames[1] - 0.835).abs() < 1e-12);
+        assert!(!step.grid_motion && !step.layout_continuity);
+    }
+
+    #[test]
+    fn unchanged_steps_and_zero_duration_add_no_samples() {
+        let mut root = tree(
+            vec![shape("a", 0, 1.0, false)],
+            vec![shape("a", 0, 1.0, false)],
+        );
+        sample_board_transitions(
+            &mut root,
+            &TransitionGraph::default(),
+            100,
+            MAX_RENDER_TARGET_BOARDS,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(step(&root).tween_frames.is_none());
+    }
+
+    #[test]
+    fn underline_toggle_reveals_the_underline() {
+        let mut root = tree(
+            vec![shape("a", 0, 1.0, false)],
+            vec![shape("a", 0, 1.0, true)],
+        );
+        sample_board_transitions(
+            &mut root,
+            &TransitionGraph::default(),
+            80,
+            MAX_RENDER_TARGET_BOARDS,
+            false,
+            false,
+        )
+        .unwrap();
+        let progress: Vec<f64> = step(&root)
+            .tween_frame_slice()
+            .iter()
+            .map(|frame| {
+                frame.as_ref().unwrap().shape_slice()[0]
+                    .underline_progress
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        assert_eq!(progress, [0.0, 0.5]);
+    }
+
+    #[test]
+    fn grid_reorder_moves_cells_between_their_slots() {
+        let mut root = tree(
+            vec![shape("a", 0, 1.0, false), shape("b", 100, 1.0, false)],
+            vec![shape("b", 0, 1.0, false), shape("a", 100, 1.0, false)],
+        );
+        let object = |id: &str| TransitionObject {
+            abs_id: id.into(),
+            id: id.into(),
+            ..Default::default()
+        };
+        let board = TransitionGraph {
+            root_grid: true,
+            objects: vec![object("a"), object("b")],
+            ..Default::default()
+        };
+        let graph = TransitionGraph {
+            steps: vec![board.clone()],
+            ..board
+        };
+        sample_board_transitions(
+            &mut root,
+            &graph,
+            300,
+            MAX_RENDER_TARGET_BOARDS,
+            false,
+            false,
+        )
+        .unwrap();
+        let step = step(&root);
+        assert!(step.grid_motion);
+        let ends = step.tween_frame_ends_ms.as_deref().unwrap();
+        assert_eq!(*ends.last().unwrap(), 300);
+        assert_eq!(ends.len(), step.tween_frame_slice().len());
+        // Midway, both cells travel toward each other's slot in the old paint order.
+        let middle = step.tween_frame_slice()[ends.len() / 2].as_ref().unwrap();
+        let ids: Vec<&str> = middle.shape_slice().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        let a = &middle.shape_slice()[0];
+        assert!(a.pos.x > 0 && a.pos.x < 100);
+    }
+}

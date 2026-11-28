@@ -222,9 +222,11 @@ fn assigned_near_pair_matches_recovered_two_node_placement() {
 
 #[test]
 fn horizontal_hierarchy_level_spacing_uses_edge_label_width() {
-    // Pinned hierarchy/placement.go passes isHorizontal to
+    // hierarchy/placement.go passes isHorizontal to
     // minimumDistanceToNextLevel. The D2 label is 10 x 21, so using its
-    // height after transposing the nodes adds 11 pixels to every rank.
+    // height after transposing the nodes would add 11 pixels to the first
+    // rank gap. Since v0.10.0 only edges into the next level count, so the
+    // labelled 0 -> 1 edge no longer widens the gap below level 1.
     let mut input = Graph::default();
     let mut parent_node = node("N", 59.0, 81.0);
     parent_node.direction = Some(Direction::Right);
@@ -303,8 +305,8 @@ fn horizontal_hierarchy_level_spacing_uses_edge_label_width() {
     }
     assert_eq!(points[&choice].x - points[&backtick].x, 151.0);
     assert_eq!(points[&t].x - points[&backtick].x, 171.0);
-    assert_eq!(points[&enter].x - points[&backtick].x, 342.0);
-    assert_eq!(points[&d].x - points[&backtick].x, 370.0);
+    assert_eq!(points[&enter].x - points[&backtick].x, 332.0);
+    assert_eq!(points[&d].x - points[&backtick].x, 360.0);
 }
 
 #[test]

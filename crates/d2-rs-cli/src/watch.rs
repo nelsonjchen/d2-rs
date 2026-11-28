@@ -216,6 +216,8 @@ where
     let cancellation = CancellationToken::new();
     let signal_cancellation = cancellation.clone();
     ctrlc::set_handler(move || {
+        // util-go xmain.State.Main logs the signal before cancelling run.
+        super::cli_log::command("warn", "received signal interrupt: shutting down...");
         INTERRUPTED.store(true, Ordering::Release);
         signal_cancellation.cancel();
     })
@@ -257,7 +259,7 @@ where
         })
         .map_err(|error| format!("could not start preview server: {error}"))?;
 
-    eprintln!("listening on {url}");
+    super::cli_log::command("success", &format!("listening on {url}"));
     let mut active_target = String::new();
     let remote_cache = config
         .img_cache
@@ -267,6 +269,14 @@ where
     if watchable(Path::new(&config.input_path)) {
         dependencies.insert(absolute_watch_path(Path::new(&config.input_path)));
     }
+    // watch.go:253, before the first requestCompile.
+    super::cli_log::command(
+        "info",
+        &format!(
+            "compiling {}...",
+            super::human_path(Path::new(&config.input_path))
+        ),
+    );
     compile_and_publish(
         &config,
         &active_target,
@@ -333,9 +343,10 @@ where
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                eprintln!("detected change in {changed_paths}: recompiling...");
-            } else {
-                eprintln!("preview board changed; recompiling");
+                super::cli_log::command(
+                    "info",
+                    &format!("detected change in {changed_paths}: recompiling..."),
+                );
             }
             active_target = requested_target;
             compile_and_publish(
@@ -433,7 +444,7 @@ fn compile_and_publish<F>(
         }
     };
     if !error.is_empty() {
-        eprintln!("{error}");
+        super::cli_log::command("err", &error);
     }
     // watch.go:472-475 sends compile's resolved renderOpts.Scale, which
     // source config fills when no flag or $SCALE set it, only with an SVG.
@@ -478,7 +489,10 @@ fn publish(shared: &Arc<PreviewState>, message: String) {
         // d2cli/watch.go:619–637: this log is also the preview update signal.
         let count = clients.len();
         let suffix = if count == 1 { "" } else { "s" };
-        eprintln!("broadcasting update to {count} client{suffix}");
+        super::cli_log::command(
+            "info",
+            &format!("broadcasting update to {count} client{suffix}"),
+        );
     }
 }
 
@@ -1044,7 +1058,9 @@ fn open_preview(url: &str, browser: Option<&str>) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| eprintln!("could not open browser at {url}: {error}"));
+        .map_err(|error| {
+            super::cli_log::command("warn", &format!("failed to open browser to {url}: {error}"))
+        });
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

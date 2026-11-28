@@ -34,7 +34,7 @@ fn named_or_hex(value: &str) -> bool {
         })
 }
 
-fn valid_color(value: &str) -> bool {
+pub(crate) fn valid_color(value: &str) -> bool {
     if color::is_gradient(value) {
         color::parse_gradient(value).is_some_and(|g| {
             g.color_stops

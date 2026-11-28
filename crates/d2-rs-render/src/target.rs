@@ -12,6 +12,8 @@ mod decode;
 pub(super) mod from_graph;
 #[doc(hidden)]
 pub mod playback;
+#[doc(hidden)]
+pub mod transitions;
 use decode::{GoSlice, UrlUser};
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(transparent)]

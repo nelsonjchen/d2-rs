@@ -4828,6 +4828,118 @@ pub fn render_d2svg_animated_with(
     target::d2svg::render_cli_animated_with(&tree, options, sketch, interval_ms as i64, process)
 }
 
+/// d2lib.compileInput's post-layout transition settings: the compiled
+/// animate-duration and whether this export animates (CompileOptions
+/// AnimateTweens or a positive compiled interval).
+#[derive(Clone, Copy, Debug)]
+pub struct BoardTransitions {
+    pub duration_ms: i64,
+    pub sketch: bool,
+    /// Structural plans run for TALA only.
+    pub structural: bool,
+}
+
+/// The d2graph facts of one laid-out board consulted by the transition
+/// planners in d2lib/grid_steps.go.
+pub fn transition_graph(graph: &Graph) -> target::transitions::TransitionGraph {
+    let index: std::collections::HashMap<NodeId, usize> = graph
+        .nodes()
+        .enumerate()
+        .map(|(i, (id, _))| (id, i))
+        .collect();
+    target::transitions::TransitionGraph {
+        root_grid: graph.root_grid_rows.is_some() || graph.root_grid_columns.is_some(),
+        root_sequence: graph.is_sequence_diagram(NodeId::ROOT),
+        objects: graph
+            .nodes()
+            .map(|(_, node)| target::transitions::TransitionObject {
+                abs_id: node.external_id.clone(),
+                id: node
+                    .external_id
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+                parent: node.parent.and_then(|parent| index.get(&parent).copied()),
+                grid: node.grid_rows.is_some() || node.grid_columns.is_some(),
+                constant_near: node.canvas_position.is_some(),
+            })
+            .collect(),
+        row_edges: graph
+            .edges()
+            .filter_map(|(id, _)| {
+                let columns = graph.edge_table_columns(id);
+                (columns.source.is_some() || columns.target.is_some())
+                    .then(|| edge_svg_id(graph, id))
+                    .flatten()
+                    .map(|edge| (edge, (columns.source.is_some(), columns.target.is_some())))
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Assemble the animated target tree and sample its post-layout step
+/// transitions (d2lib.sampleBoardTransitions) when the export animates.
+pub fn sampled_target_tree(
+    root_path: &str,
+    frames: &[(String, Vec<u8>, bool)],
+    graphs: Vec<(String, target::transitions::TransitionGraph)>,
+    transitions: Option<BoardTransitions>,
+) -> Result<target::TargetDiagram, String> {
+    let json = target_diagram_tree_json(root_path, frames)?;
+    let mut diagram = target::TargetDiagram::decode_json(&json)
+        .map_err(|error| error.to_string())?
+        .ok_or("null animation target")?;
+    if let Some(transitions) = transitions
+        && transitions.duration_ms > 0
+    {
+        diagram.validate_render_target()?;
+        let parts = |path: &str| -> Result<Vec<String>, String> {
+            if path.is_empty() {
+                return Ok(Vec::new());
+            }
+            d2_rs_language::parse_key(path.as_bytes())
+                .ok()
+                .and_then(|key| key.string_ida())
+                .ok_or_else(|| format!("invalid board path {path:?}"))
+        };
+        let root_parts = parts(root_path)?;
+        let boards = graphs
+            .into_iter()
+            .map(|(path, graph)| Ok((parts(&path)?, graph)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let graph =
+            target::transitions::TransitionGraph::tree(&root_parts, boards).unwrap_or_default();
+        target::transitions::sample_board_transitions(
+            &mut diagram,
+            &graph,
+            transitions.duration_ms,
+            target::transitions::MAX_RENDER_TARGET_BOARDS,
+            transitions.sketch,
+            transitions.structural,
+        )?;
+    }
+    Ok(diagram)
+}
+
+/// Render a sampled animation tree as d2cli does for animated SVG.
+pub fn render_d2svg_animated_target_with(
+    diagram: &target::TargetDiagram,
+    options: &RenderOptions,
+    sketch: bool,
+    interval_ms: u64,
+    process: &mut impl FnMut(Vec<u8>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    target::d2svg::render_cli_animated_target_with(
+        diagram,
+        options,
+        sketch,
+        interval_ms as i64,
+        process,
+    )
+}
+
 /// Assemble exported boards into their ordered target tree. Source adapters
 /// share this with CLI animation rather than reconstructing SVG or hash bytes.
 pub fn target_diagram_tree_json(

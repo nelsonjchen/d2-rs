@@ -2312,210 +2312,294 @@ impl ArenaGraph {
                 eprintln!("BINPACK_CANDIDATE_LIST_RUST current=11 points={candidates:?}");
             }
             let mut best: Option<(f64, Point)> = None;
-            for candidate in candidates.iter().copied() {
-                #[cfg(feature = "diagnostic-traces")]
-                crate::internal::call_counts::count!(BinpackTrial);
-                guard.step()?;
-                let mut trial = trial_snapshot.trial(self);
-                let commit_result = trial.apply_packing_commit_checked(
-                    existing_overlaps,
-                    existing_exact_overlaps,
-                    guard,
-                    |graph, guard| {
-                        graph.packing_translate_refs_checked(
-                            &current_refs,
-                            Point {
-                                x: candidate.x - current_top_left.x,
-                                y: candidate.y - current_top_left.y,
-                            },
-                            guard,
-                        )
-                    },
-                );
-                if matches!(&commit_result, Ok(false)) {
-                    continue;
-                }
-                if let Err(error) = commit_result {
-                    // packGuarded checks its own guard after Commit fails.
-                    guard.step()?;
-                    return Err(error);
-                }
-                if let Some(root) = scope {
-                    let root_node = &trial.nodes[root.0 as usize];
-                    let inner = match root_node.shape {
-                        ShapeKind::Circle => {
-                            let radius = root_node.rect.size.width / 2.0;
-                            let offset = (radius - radius * std::f64::consts::SQRT_2 / 2.0).ceil();
-                            Size {
-                                width: root_node.rect.size.width - 2.0 * offset,
-                                height: root_node.rect.size.height - 2.0 * offset,
-                            }
-                        }
-                        ShapeKind::Oval => {
-                            let offset = trial.shape_inside_placement(
-                                root,
-                                root_node.rect.size,
-                                Insets::uniform(0.0),
-                            );
-                            Size {
-                                width: root_node.rect.size.width - 2.0 * offset.x,
-                                height: root_node.rect.size.height - 2.0 * offset.y,
-                            }
-                        }
-                        ShapeKind::Diamond => Size {
-                            width: root_node.rect.size.width / 2.0,
-                            height: root_node.rect.size.height / 2.0,
+            {
+                // evaluate commits the translation to candidate and runs the
+                // checks that follow it; a valid candidate reports the
+                // packing's score there. The trial is rolled back either way.
+                let evaluate = |graph: &mut ArenaGraph,
+                                candidate: Point,
+                                guard: &mut limits::WorkGuard<'_>|
+                 -> Result<Option<f64>, limits::Error> {
+                    let mut trial = trial_snapshot.trial(graph);
+                    let commit_result = trial.apply_packing_commit_checked(
+                        existing_overlaps,
+                        existing_exact_overlaps,
+                        guard,
+                        |graph, guard| {
+                            graph.packing_translate_refs_checked(
+                                &current_refs,
+                                Point {
+                                    x: candidate.x - current_top_left.x,
+                                    y: candidate.y - current_top_left.y,
+                                },
+                                guard,
+                            )
                         },
-                        ShapeKind::Cloud => {
-                            let children = trial.containers.get(&Some(root)).unwrap_or_default();
-                            let aspect_ratio = trial
-                                .external_label_node_bounds(&children)
-                                .map(|(top_left, bottom_right)| {
-                                    (bottom_right.x - top_left.x) / (bottom_right.y - top_left.y)
-                                })
-                                .unwrap_or(1.0);
-                            const WIDE_WIDTH: f64 = 0.819;
-                            const WIDE_HEIGHT: f64 = 0.548;
-                            const TALL_WIDTH: f64 = 0.549;
-                            const TALL_HEIGHT: f64 = 0.820;
-                            const SQUARE_SIDE: f64 = 0.663;
-                            const WIDE_BOUNDARY: f64 = (1.0 + WIDE_WIDTH / WIDE_HEIGHT) / 2.0;
-                            const TALL_BOUNDARY: f64 = (1.0 + TALL_WIDTH / TALL_HEIGHT) / 2.0;
-                            let (width_factor, height_factor) = if aspect_ratio > WIDE_BOUNDARY {
-                                (WIDE_WIDTH, WIDE_HEIGHT)
-                            } else if aspect_ratio < TALL_BOUNDARY {
-                                (TALL_WIDTH, TALL_HEIGHT)
-                            } else {
-                                (SQUARE_SIDE, SQUARE_SIDE)
-                            };
-                            Size {
-                                width: root_node.rect.size.width * width_factor,
-                                height: root_node.rect.size.height * height_factor,
+                    );
+                    if matches!(&commit_result, Ok(false)) {
+                        return Ok(None);
+                    }
+                    if let Err(error) = commit_result {
+                        // packGuarded checks its own guard after Commit fails.
+                        guard.step()?;
+                        return Err(error);
+                    }
+                    if let Some(root) = scope {
+                        let root_node = &trial.nodes[root.0 as usize];
+                        let inner = match root_node.shape {
+                            ShapeKind::Circle => {
+                                let radius = root_node.rect.size.width / 2.0;
+                                let offset =
+                                    (radius - radius * std::f64::consts::SQRT_2 / 2.0).ceil();
+                                Size {
+                                    width: root_node.rect.size.width - 2.0 * offset,
+                                    height: root_node.rect.size.height - 2.0 * offset,
+                                }
+                            }
+                            ShapeKind::Oval => {
+                                let offset = trial.shape_inside_placement(
+                                    root,
+                                    root_node.rect.size,
+                                    Insets::uniform(0.0),
+                                );
+                                Size {
+                                    width: root_node.rect.size.width - 2.0 * offset.x,
+                                    height: root_node.rect.size.height - 2.0 * offset.y,
+                                }
+                            }
+                            ShapeKind::Diamond => Size {
+                                width: root_node.rect.size.width / 2.0,
+                                height: root_node.rect.size.height / 2.0,
+                            },
+                            ShapeKind::Cloud => {
+                                let children =
+                                    trial.containers.get(&Some(root)).unwrap_or_default();
+                                let aspect_ratio = trial
+                                    .external_label_node_bounds(&children)
+                                    .map(|(top_left, bottom_right)| {
+                                        (bottom_right.x - top_left.x)
+                                            / (bottom_right.y - top_left.y)
+                                    })
+                                    .unwrap_or(1.0);
+                                const WIDE_WIDTH: f64 = 0.819;
+                                const WIDE_HEIGHT: f64 = 0.548;
+                                const TALL_WIDTH: f64 = 0.549;
+                                const TALL_HEIGHT: f64 = 0.820;
+                                const SQUARE_SIDE: f64 = 0.663;
+                                const WIDE_BOUNDARY: f64 = (1.0 + WIDE_WIDTH / WIDE_HEIGHT) / 2.0;
+                                const TALL_BOUNDARY: f64 = (1.0 + TALL_WIDTH / TALL_HEIGHT) / 2.0;
+                                let (width_factor, height_factor) = if aspect_ratio > WIDE_BOUNDARY
+                                {
+                                    (WIDE_WIDTH, WIDE_HEIGHT)
+                                } else if aspect_ratio < TALL_BOUNDARY {
+                                    (TALL_WIDTH, TALL_HEIGHT)
+                                } else {
+                                    (SQUARE_SIDE, SQUARE_SIDE)
+                                };
+                                Size {
+                                    width: root_node.rect.size.width * width_factor,
+                                    height: root_node.rect.size.height * height_factor,
+                                }
+                            }
+                            _ => root_node.rect.size,
+                        };
+                        // Pristine BinPack moved every not-yet-packed group far
+                        // off-canvas before entering the candidate loop, then
+                        // built packedInContainer from packedWithCurr only. Using
+                        // all direct children here lets an unseen group's stale
+                        // position reject an otherwise valid candidate.
+                        let mut packed_in_container = Vec::new();
+                        for &n in &prepared_trial.scoring_nodes {
+                            guard.step()?;
+                            if trial.packing_raw_container(n.expect("non-nil packing node"))
+                                == Some(binpack_traversal::PackingNodeRef::Node(root))
+                            {
+                                packed_in_container.push(n);
                             }
                         }
-                        _ => root_node.rect.size,
-                    };
-                    // Pristine BinPack moved every not-yet-packed group far
-                    // off-canvas before entering the candidate loop, then
-                    // built packedInContainer from packedWithCurr only. Using
-                    // all direct children here lets an unseen group's stale
-                    // position reject an otherwise valid candidate.
-                    let mut packed_in_container = Vec::new();
-                    for &n in &prepared_trial.scoring_nodes {
-                        guard.step()?;
-                        if trial.packing_raw_container(n.expect("non-nil packing node"))
-                            == Some(binpack_traversal::PackingNodeRef::Node(root))
+                        let (top_left, bottom_right) = trial
+                            .packing_bounds_checked(&packed_in_container, guard)
+                            .map_err(|f| f.error)?;
+                        if bottom_right.x - top_left.x > inner.width
+                            || bottom_right.y - top_left.y > inner.height
                         {
-                            packed_in_container.push(n);
+                            if trace_binpack_candidates {
+                                eprintln!(
+                                    "BINPACK_CANDIDATE_RUST root={:?} current={} candidate={:?} reject=inner_bounds",
+                                    scope.map(|node| trial.nodes[node.0 as usize].tala_id),
+                                    trial.nodes[current[0].0 as usize].tala_id,
+                                    candidate
+                                );
+                            }
+                            return Ok(None);
                         }
                     }
-                    let (top_left, bottom_right) = trial
-                        .packing_bounds_checked(&packed_in_container, guard)
-                        .map_err(|f| f.error)?;
-                    if bottom_right.x - top_left.x > inner.width
-                        || bottom_right.y - top_left.y > inner.height
-                    {
+                    let mut hierarchy_intrusion = false;
+                    if !edges_placed {
+                        let boxes = hierarchy_boxes
+                            .iter()
+                            .map(|&(a, b)| (Some(a), Some(b)))
+                            .collect::<Vec<_>>();
+                        for &n in &current_refs {
+                            let (low, high) = trial
+                                .packing_node_bounds_checked(Some(n), None, guard)
+                                .map_err(|f| f.error)?;
+                            let left =
+                                Self::packing_point_in_hierarchy_checked(&boxes, Some(low), guard)?;
+                            let right = Self::packing_point_in_hierarchy_checked(
+                                &boxes,
+                                Some(high),
+                                guard,
+                            )?;
+                            if left || right {
+                                hierarchy_intrusion = true;
+                                break;
+                            }
+                        }
+                    }
+                    if hierarchy_intrusion {
                         if trace_binpack_candidates {
                             eprintln!(
-                                "BINPACK_CANDIDATE_RUST root={:?} current={} candidate={:?} reject=inner_bounds",
+                                "BINPACK_CANDIDATE_RUST root={:?} current={} candidate={:?} reject=hierarchy_boundary",
                                 scope.map(|node| trial.nodes[node.0 as usize].tala_id),
                                 trial.nodes[current[0].0 as usize].tala_id,
                                 candidate
                             );
                         }
-                        continue;
+                        return Ok(None);
                     }
-                }
-                let mut hierarchy_intrusion = false;
-                if !edges_placed {
-                    let boxes = hierarchy_boxes
+                    if trial.packing_blocks_routes_checked(
+                        &current_selection,
+                        &reference_groups(&packed_refs),
+                        segment_state.segments.as_deref().unwrap_or_default(),
+                        prepared_trial.packed_deltas,
+                        guard,
+                    )? {
+                        if trace_binpack_candidates {
+                            eprintln!(
+                                "BINPACK_CANDIDATE_RUST root={:?} current={} candidate={:?} reject=routes",
+                                scope.map(|node| trial.nodes[node.0 as usize].tala_id),
+                                trial.nodes[current[0].0 as usize].tala_id,
+                                candidate
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    let score = trial
+                        .packing_score_checked(&prepared_trial.scoring_nodes, scope, guard)
+                        .map_err(|f| f.error)?;
+                    if crate::internal::trace_env_enabled("TALA_TRACE_BINPACK_CANDIDATE_SCORES")
+                        && scope.is_none()
+                        && current.first().is_some_and(|node| {
+                            matches!(trial.nodes[node.0 as usize].tala_id, 7 | 26 | 27 | 30 | 31)
+                        })
+                    {
+                        let current_id = trial.nodes[current[0].0 as usize].tala_id;
+                        eprintln!(
+                            "BINPACK_SCORE_CANDIDATE_RUST current={} candidate=({:.17},{:.17}) score=0x{:016x}",
+                            current_id,
+                            candidate.x,
+                            candidate.y,
+                            score.to_bits()
+                        );
+                    }
+                    if trace_binpack_candidates
+                        && current.first().is_some_and(|node| {
+                            trial.nodes[node.0 as usize].tala_id == 11
+                                || crate::internal::trace_env_value("TALA_TRACE_BINPACK_CURRENT")
+                                    .is_some_and(|target| {
+                                        target == trial.nodes[node.0 as usize].external_id
+                                    })
+                        })
+                    {
+                        eprintln!(
+                            "BINPACK_CANDIDATE_RUST current=11 candidate=({:.17},{:.17}) score=0x{:016x} vessel_id={} vessel_cluster={:?} vessel_pending={:?} vessel_pos={:?} vessel_size={:?} current_tl={:?}",
+                            candidate.x,
+                            candidate.y,
+                            score.to_bits(),
+                            trial.nodes[27].tala_id,
+                            trial.active_cluster_index(NodeId(27)),
+                            trial.pending_cluster_vessel_positions,
+                            trial.position(NodeId(27)),
+                            trial.active_node_size(NodeId(27)),
+                            current_top_left,
+                        );
+                    }
+                    Ok(Some(score))
+                };
+                // candidate_order.go: the choice is the valid candidate with
+                // the lowest score, the first in candidate order among equal
+                // scores. Committing every candidate is the expensive part.
+                // Without clusters and sequences a commit changes nothing but
+                // its translation (BinPack's transaction does not affect
+                // containers), so each candidate is scored on the translated
+                // geometry without a commit, and the candidates are validated
+                // in ascending order of score (stable in candidate order)
+                // until the first valid one. Scores that are NaN or +Inf can
+                // never be chosen and are dropped. This changes which commits
+                // run, so only the work charged to the budget changes.
+                let mut ordered = self.clusters.is_empty()
+                    && self.sequences.is_empty()
+                    && current_refs
                         .iter()
-                        .map(|&(a, b)| (Some(a), Some(b)))
-                        .collect::<Vec<_>>();
-                    for &n in &current_refs {
-                        let (low, high) = trial
-                            .packing_node_bounds_checked(Some(n), None, guard)
+                        .all(|&node| self.packing_bounds_geometry(node).0.is_some());
+                if ordered {
+                    let delta = |candidate: Point| Point {
+                        x: candidate.x - current_top_left.x,
+                        y: candidate.y - current_top_left.y,
+                    };
+                    let mut trials = Vec::with_capacity(candidates.len());
+                    for (index, candidate) in candidates.iter().copied().enumerate() {
+                        guard.step()?;
+                        let mut trial = trial_snapshot.trial(self);
+                        trial.packing_translate_refs_checked(
+                            &current_refs,
+                            delta(candidate),
+                            guard,
+                        )?;
+                        let score = trial
+                            .packing_score_checked(&prepared_trial.scoring_nodes, scope, guard)
                             .map_err(|f| f.error)?;
-                        let left =
-                            Self::packing_point_in_hierarchy_checked(&boxes, Some(low), guard)?;
-                        let right =
-                            Self::packing_point_in_hierarchy_checked(&boxes, Some(high), guard)?;
-                        if left || right {
-                            hierarchy_intrusion = true;
-                            break;
+                        drop(trial);
+                        if score < f64::INFINITY {
+                            trials.push((index, score));
                         }
                     }
-                }
-                if hierarchy_intrusion {
-                    if trace_binpack_candidates {
-                        eprintln!(
-                            "BINPACK_CANDIDATE_RUST root={:?} current={} candidate={:?} reject=hierarchy_boundary",
-                            scope.map(|node| trial.nodes[node.0 as usize].tala_id),
-                            trial.nodes[current[0].0 as usize].tala_id,
-                            candidate
-                        );
+                    let mut order = (0..trials.len()).collect::<Vec<_>>();
+                    order.stable_sort_by(|&a, &b| trials[a].1.total_cmp(&trials[b].1));
+                    for k in order {
+                        let (index, score) = trials[k];
+                        let candidate = candidates[index];
+                        #[cfg(feature = "diagnostic-traces")]
+                        crate::internal::call_counts::count!(BinpackTrial);
+                        guard.step()?;
+                        let Some(valid) = evaluate(self, candidate, guard)? else {
+                            continue;
+                        };
+                        if valid.to_bits() != score.to_bits() {
+                            // Not expected: the score after the commit is the
+                            // score of the same translated geometry. Choose as
+                            // before.
+                            ordered = false;
+                            break;
+                        }
+                        best = Some((valid, candidate));
+                        break;
                     }
-                    continue;
                 }
-                if trial.packing_blocks_routes_checked(
-                    &current_selection,
-                    &reference_groups(&packed_refs),
-                    segment_state.segments.as_deref().unwrap_or_default(),
-                    prepared_trial.packed_deltas,
-                    guard,
-                )? {
-                    if trace_binpack_candidates {
-                        eprintln!(
-                            "BINPACK_CANDIDATE_RUST root={:?} current={} candidate={:?} reject=routes",
-                            scope.map(|node| trial.nodes[node.0 as usize].tala_id),
-                            trial.nodes[current[0].0 as usize].tala_id,
-                            candidate
-                        );
+                if !ordered {
+                    best = None;
+                    for candidate in candidates.iter().copied() {
+                        #[cfg(feature = "diagnostic-traces")]
+                        crate::internal::call_counts::count!(BinpackTrial);
+                        guard.step()?;
+                        let Some(score) = evaluate(self, candidate, guard)? else {
+                            continue;
+                        };
+                        if score < best.map_or(f64::INFINITY, |(best_score, _)| best_score) {
+                            best = Some((score, candidate));
+                        }
                     }
-                    continue;
-                }
-                let score = trial
-                    .packing_score_checked(&prepared_trial.scoring_nodes, scope, guard)
-                    .map_err(|f| f.error)?;
-                if crate::internal::trace_env_enabled("TALA_TRACE_BINPACK_CANDIDATE_SCORES")
-                    && scope.is_none()
-                    && current.first().is_some_and(|node| {
-                        matches!(trial.nodes[node.0 as usize].tala_id, 7 | 26 | 27 | 30 | 31)
-                    })
-                {
-                    let current_id = trial.nodes[current[0].0 as usize].tala_id;
-                    eprintln!(
-                        "BINPACK_SCORE_CANDIDATE_RUST current={} candidate=({:.17},{:.17}) score=0x{:016x}",
-                        current_id,
-                        candidate.x,
-                        candidate.y,
-                        score.to_bits()
-                    );
-                }
-                if trace_binpack_candidates
-                    && current.first().is_some_and(|node| {
-                        trial.nodes[node.0 as usize].tala_id == 11
-                            || crate::internal::trace_env_value("TALA_TRACE_BINPACK_CURRENT")
-                                .is_some_and(|target| {
-                                    target == trial.nodes[node.0 as usize].external_id
-                                })
-                    })
-                {
-                    eprintln!(
-                        "BINPACK_CANDIDATE_RUST current=11 candidate=({:.17},{:.17}) score=0x{:016x} vessel_id={} vessel_cluster={:?} vessel_pending={:?} vessel_pos={:?} vessel_size={:?} current_tl={:?}",
-                        candidate.x,
-                        candidate.y,
-                        score.to_bits(),
-                        trial.nodes[27].tala_id,
-                        trial.active_cluster_index(NodeId(27)),
-                        trial.pending_cluster_vessel_positions,
-                        trial.position(NodeId(27)),
-                        trial.active_node_size(NodeId(27)),
-                        current_top_left,
-                    );
-                }
-                if score < best.map_or(f64::INFINITY, |(best_score, _)| best_score) {
-                    best = Some((score, candidate));
                 }
             }
             // returnIfCanceled delegates to checkCanceled, whose source

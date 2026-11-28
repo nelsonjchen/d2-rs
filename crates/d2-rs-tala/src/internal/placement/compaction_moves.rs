@@ -158,6 +158,13 @@ pub(super) fn move_to_best(
     // the last completed owner move at the original boundary.
     let defer_publication = scorer.is_some() || sizeless_scorer.is_some();
     let mut pending_publication = false;
+    // moves.go: candidate lists end with the current position, usually also
+    // the last generated candidate. Moving a node to the point it already
+    // occupies leaves the geometry untouched, so when the previous candidate
+    // was scored and this one moves nothing, its pure scores (edge length,
+    // then crossing and symmetry) are reused. Every work charge and
+    // comparison still runs.
+    let mut previous: Option<(f64, Option<(f64, f64)>)> = None;
     let result = (|| {
         for handle in points {
             step(session.owner_mut(), guard)?;
@@ -169,6 +176,7 @@ pub(super) fn move_to_best(
             })?;
             let point = handle.get();
             if origin.is_some_and(|origin| point.x < origin.x || point.y < origin.y) {
+                previous = None;
                 continue;
             }
             if point != current && session.owner().position(canonical) != Some(point) {
@@ -185,6 +193,7 @@ pub(super) fn move_to_best(
                     index.is_occupied(session.owner_mut(), graph, &handle, guard);
                 result?;
                 if occupied {
+                    previous = None;
                     continue;
                 }
                 if sized
@@ -196,9 +205,11 @@ pub(super) fn move_to_best(
                         guard,
                     )?
                 {
+                    previous = None;
                     continue;
                 }
             }
+            let unmoved = session.owner().position(canonical) == Some(point);
             session
                 .owner_mut()
                 .optimizer_move_node_abs(Some(canonical), point, guard)?;
@@ -219,7 +230,13 @@ pub(super) fn move_to_best(
                 sized,
                 guard,
             )?;
-            let mut distance = if sized {
+            if !unmoved {
+                previous = None;
+            }
+            let reused = previous;
+            let mut distance = if let Some((edge_length, _)) = reused {
+                edge_length
+            } else if sized {
                 let reuse_scorer = scorer.is_some();
                 let score = |frame: &OwnerScoreFrame<'_>| {
                     if let Some(scorer) = scorer.as_mut() {
@@ -262,22 +279,35 @@ pub(super) fn move_to_best(
                 }
                 .map_err(compaction_candidates::optimization_error)?
             };
+            if reused.is_none() {
+                previous = Some((distance, None));
+            }
+
             if sized {
                 if least != f64::INFINITY
                     && compare(distance - symmetry_cost, least) == std::cmp::Ordering::Greater
                 {
                     continue;
                 }
-                if pending_publication {
-                    pending_publication = false;
-                    refresh(workspace, session)?;
-                }
-                let crossing = workspace
-                    .column_to_column_crossing_cost_checked(node, false, score_context)
-                    .map_err(compaction_candidates::optimization_error)?;
-                let symmetry = workspace
-                    .sized_symmetry_checked(node, true, score_context)
-                    .map_err(compaction_candidates::optimization_error)?;
+                let (crossing, symmetry) = if let Some((_, Some(costs))) = previous {
+                    costs
+                } else {
+                    if pending_publication {
+                        pending_publication = false;
+                        refresh(workspace, session)?;
+                    }
+                    let crossing = workspace
+                        .column_to_column_crossing_cost_checked(node, false, score_context)
+                        .map_err(compaction_candidates::optimization_error)?;
+                    let symmetry = workspace
+                        .sized_symmetry_checked(node, true, score_context)
+                        .map_err(compaction_candidates::optimization_error)?;
+                    if let Some((_, costs)) = previous.as_mut() {
+                        *costs = Some((crossing, symmetry));
+                    }
+
+                    (crossing, symmetry)
+                };
                 distance += crossing;
                 distance = (-symmetry).mul_add(symmetry_cost, distance);
             }

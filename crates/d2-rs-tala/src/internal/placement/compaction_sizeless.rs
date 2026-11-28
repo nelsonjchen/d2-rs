@@ -290,6 +290,7 @@ impl ArenaGraph {
                 context,
             );
             let mut best_distance = scorers.score(self, &subgraph, &mut owner_session, context)?;
+            let base_distance = best_distance;
             let mut best_delta = 0.0;
             // compaction.go snapshots once per root and restores after every
             // scored trial. Floating-point inverse translation loses bits.
@@ -319,15 +320,35 @@ impl ArenaGraph {
             let positions = journal
                 .is_none()
                 .then(|| compaction_sized::CompactionWorkspacePositions::capture(self));
+            // compaction.go zeroDeltaIsBase: a zero-delta move moves nothing,
+            // so when every earlier trial was undone exactly it scores the
+            // geometry the base distance was computed for. With an owner
+            // session every trial restores the journal or the whole workspace
+            // and the session snapshot; the direct snapshot covers only what
+            // it captured, so that path scores.
+            let zero_delta_is_base = direct_positions.is_none();
             let mut owner_positions = owner_session
                 .as_deref_mut()
                 .map(|s| s.compaction_positions_with_context(&subgraph, context))
                 .transpose()
                 .map_err(compaction_candidates::optimization_error)?;
 
+            // Two consecutive zero-delta trials see the same state and give
+            // the same cost; the second reuses the first's (compaction.go).
+            let mut previous_zero: Option<f64> = None;
             for target in moves {
                 let target_axis = if horizontal { target.x } else { target.y };
                 let delta = root_axis - target_axis;
+                if delta == 0.0 {
+                    if let Some(previous) = previous_zero {
+                        if previous < best_distance {
+                            best_distance = previous;
+                            best_delta = delta;
+                        }
+                        continue;
+                    }
+                }
+                previous_zero = None;
                 let overlaps = subgraph.iter().copied().any(|node| {
                     let point = self.position(node).unwrap();
                     let moved = if horizontal {
@@ -367,6 +388,17 @@ impl ArenaGraph {
                 if overlaps {
                     continue;
                 }
+                if delta == 0.0 && zero_delta_is_base {
+                    // Translating by zero leaves the geometry untouched (both
+                    // translation paths return at once), so the trial and
+                    // its restore change nothing.
+                    previous_zero = Some(base_distance);
+                    if base_distance < best_distance {
+                        best_distance = base_distance;
+                        best_delta = delta;
+                    }
+                    continue;
+                }
                 let translation = if horizontal {
                     Point { x: -delta, y: 0.0 }
                 } else {
@@ -396,6 +428,9 @@ impl ArenaGraph {
                     snapshot.restore();
                 }
                 let distance = distance?;
+                if delta == 0.0 {
+                    previous_zero = Some(distance);
+                }
                 if distance < best_distance {
                     best_distance = distance;
                     best_delta = delta;

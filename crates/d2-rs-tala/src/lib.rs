@@ -47,6 +47,7 @@ mod internal;
 mod route_validation_tests;
 use internal as engine;
 
+pub mod board_continuity;
 pub mod guide;
 
 /// Decode, validate, and reconstruct D2 v0.9.0's measured graphjson format.

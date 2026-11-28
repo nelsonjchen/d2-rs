@@ -602,6 +602,7 @@ impl Session {
                     | "resources/unsubscribe"
             )
         {
+            super::cli_log::mcp_error("method removed in the new protocol", "method", method);
             Err(error(
                 -32601,
                 format!("{} is not supported in the new protocol", quote(method)),
@@ -610,6 +611,8 @@ impl Session {
             && !modern
             && !matches!(method, "initialize" | "ping" | "server/discover")
         {
+            // go-sdk mcp/server.go:1990 logs the call before rejecting it.
+            super::cli_log::mcp_error("method invalid during initialization", "method", method);
             Err(error(
                 0,
                 format!(

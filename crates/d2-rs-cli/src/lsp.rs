@@ -16,7 +16,6 @@ use documents::Documents;
 
 const MAX_HEADER: usize = 4 << 10;
 const MAX_MESSAGE: usize = 16 << 20;
-const COLOR_PRESENTATION: &str = "textDocument/colorPresentation";
 
 pub(super) fn run(args: &[String]) -> Result<Vec<u8>, CommandError> {
     if wants_help(args)? {
@@ -217,17 +216,9 @@ impl<'de> Deserialize<'de> for Incoming<'de> {
                             if params.is_some() {
                                 return Err(de::Error::duplicate_field("params"));
                             }
-                            // A color request needs the original number tokens and key
-                            // order. Defer decoding when the method has yet to arrive.
-                            params = Some(
-                                if method.as_ref().is_none_or(|method| {
-                                    method.as_deref() == Some(COLOR_PRESENTATION)
-                                }) {
-                                    Params::Raw(Some(map.next_value()?))
-                                } else {
-                                    Params::Json(map.next_value()?)
-                                },
-                            );
+                            // Requests decode their parameters as Go's encoding/json
+                            // does, which needs the original number tokens and key order.
+                            params = Some(Params::Raw(Some(map.next_value()?)));
                         }
                         Field::Unknown => {
                             map.next_value::<de::IgnoredAny>()?;
@@ -236,13 +227,13 @@ impl<'de> Deserialize<'de> for Incoming<'de> {
                 }
                 let jsonrpc = jsonrpc.ok_or_else(|| de::Error::missing_field("jsonrpc"))?;
                 let method = method.flatten();
-                let color = id.is_some() && method.as_deref() == Some(COLOR_PRESENTATION);
+                let request = id.is_some();
                 let params = match params {
-                    Some(Params::Raw(Some(raw))) if !color => {
+                    Some(Params::Raw(Some(raw))) if !request => {
                         Params::Json(serde_json::from_str(raw.get()).map_err(de::Error::custom)?)
                     }
                     Some(params) => params,
-                    None if color => Params::Raw(None),
+                    None if request => Params::Raw(None),
                     None => Params::Json(Value::Null),
                 };
                 Ok(Incoming {
@@ -391,6 +382,145 @@ fn serve(
     }
 }
 
+/// The capabilities server.go initialize decodes, with encoding/json's
+/// case-insensitive field match and type errors.
+#[derive(Default)]
+struct ClientCapabilities {
+    document_changes: bool,
+    dynamic_registration: bool,
+    hover_formats: Option<Vec<String>>,
+}
+
+const EDIT_TYPE: &str = "struct { DocumentChanges bool }";
+const WATCH_TYPE: &str = "struct { DynamicRegistration bool }";
+const HOVER_TYPE: &str = "struct { ContentFormat []string }";
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::Null => "null",
+    }
+}
+
+fn unmarshal_error(value: &Value, path: &[&str], kind: &str) -> String {
+    let input = json_kind(value);
+    if path.is_empty() {
+        format!("json: cannot unmarshal {input} into Go value of type {kind}")
+    } else {
+        format!(
+            "json: cannot unmarshal {input} into Go struct field .{} of type {kind}",
+            path.join(".")
+        )
+    }
+}
+
+/// The fields of a JSON object as a Go struct sees them; null leaves it unset.
+fn go_struct<'a>(
+    value: &'a Value,
+    path: &[&str],
+    kind: &str,
+) -> Result<Vec<(&'a String, &'a Value)>, String> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(fields) => Ok(fields.iter().collect()),
+        _ => Err(unmarshal_error(value, path, kind)),
+    }
+}
+
+fn go_bool(value: &Value, path: &[&str], slot: &mut bool) -> Result<(), String> {
+    match value {
+        Value::Null => Ok(()),
+        Value::Bool(value) => {
+            *slot = *value;
+            Ok(())
+        }
+        _ => Err(unmarshal_error(value, path, "bool")),
+    }
+}
+
+fn field_is(name: &str, field: &str) -> bool {
+    d2_rs_core::ir::equal_fold(name.as_bytes(), field.as_bytes())
+}
+
+impl ClientCapabilities {
+    fn decode(params: &Value) -> Result<Self, String> {
+        let workspace_type =
+            format!("struct {{ WorkspaceEdit {EDIT_TYPE}; DidChangeWatchedFiles {WATCH_TYPE} }}");
+        let document_type = format!("struct {{ Hover {HOVER_TYPE} }}");
+        let capabilities_type =
+            format!("struct {{ Workspace {workspace_type}; TextDocument {document_type} }}");
+        let root_type = format!("struct {{ Capabilities {capabilities_type} }}");
+        let mut out = Self::default();
+        for (name, value) in go_struct(params, &[], &root_type)? {
+            if !field_is(name, "capabilities") {
+                continue;
+            }
+            let path = [name.as_str()];
+            for (section, value) in go_struct(value, &path, &capabilities_type)? {
+                let path = [name.as_str(), section];
+                if field_is(section, "workspace") {
+                    for (group, value) in go_struct(value, &path, &workspace_type)? {
+                        let path = [path[0], path[1], group];
+                        if field_is(group, "workspaceEdit") {
+                            for (key, value) in go_struct(value, &path, EDIT_TYPE)? {
+                                if field_is(key, "documentChanges") {
+                                    go_bool(
+                                        value,
+                                        &[path[0], path[1], path[2], key],
+                                        &mut out.document_changes,
+                                    )?;
+                                }
+                            }
+                        } else if field_is(group, "didChangeWatchedFiles") {
+                            for (key, value) in go_struct(value, &path, WATCH_TYPE)? {
+                                if field_is(key, "dynamicRegistration") {
+                                    go_bool(
+                                        value,
+                                        &[path[0], path[1], path[2], key],
+                                        &mut out.dynamic_registration,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                } else if field_is(section, "textDocument") {
+                    for (group, value) in go_struct(value, &path, &document_type)? {
+                        if !field_is(group, "hover") {
+                            continue;
+                        }
+                        let path = [path[0], path[1], group];
+                        for (key, value) in go_struct(value, &path, HOVER_TYPE)? {
+                            if !field_is(key, "contentFormat") {
+                                continue;
+                            }
+                            let path = [path[0], path[1], path[2], key];
+                            out.hover_formats = match value {
+                                Value::Null => None,
+                                Value::Array(items) => Some(
+                                    items
+                                        .iter()
+                                        .map(|item| match item {
+                                            Value::Null => Ok(String::new()),
+                                            Value::String(text) => Ok(text.clone()),
+                                            _ => Err(unmarshal_error(item, &path, "string")),
+                                        })
+                                        .collect::<Result<_, _>>()?,
+                                ),
+                                _ => return Err(unmarshal_error(value, &path, "[]string")),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Default)]
 struct Server {
     documents: Documents,
@@ -398,6 +528,7 @@ struct Server {
     shutdown: bool,
     watch_dynamic: bool,
     hover_markdown: bool,
+    document_changes: bool,
 }
 
 impl Server {
@@ -407,28 +538,33 @@ impl Server {
             ("initialize", _) if self.initialized => {
                 Err(rpc_error(-32600, "server already initialized"))
             }
-            ("initialize", Params::Json(params)) => {
-                if !params.is_null() && !params.is_object() {
-                    return Err(rpc_error(-32602, "invalid initialize parameters"));
-                }
+            ("initialize", params) => {
+                let params = match params {
+                    Params::Json(params) => params,
+                    Params::Raw(None) => Value::Null,
+                    Params::Raw(Some(raw)) => serde_json::from_str(raw.get())
+                        .map_err(|_| rpc_error(-32602, "invalid initialize parameters"))?,
+                };
+                let client = ClientCapabilities::decode(&params)
+                    .map_err(|message| rpc_error(-32602, message))?;
                 self.initialized = true;
-                self.watch_dynamic = params
-                    .pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                self.hover_markdown = params
-                    .pointer("/capabilities/textDocument/hover/contentFormat")
-                    .and_then(Value::as_array)
+                self.document_changes = client.document_changes;
+                self.watch_dynamic = client.dynamic_registration;
+                self.hover_markdown = client
+                    .hover_formats
                     .is_none_or(|formats| formats.iter().any(|format| format == "markdown"));
                 Ok(json!({
                     "capabilities": {
                         "positionEncoding": "utf-16",
                         "documentFormattingProvider": true,
-                        "foldingRangeProvider": true,
-                        "documentLinkProvider": { "resolveProvider": false },
                         "documentSymbolProvider": true,
                         "definitionProvider": true,
+                        "renameProvider": { "prepareProvider": true },
+                        "colorProvider": true,
+                        "referencesProvider": true,
                         "hoverProvider": true,
+                        "foldingRangeProvider": true,
+                        "documentLinkProvider": { "resolveProvider": false },
                         "completionProvider": { "triggerCharacters": [".", ":"] },
                         "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": false } },
                     },
@@ -441,10 +577,11 @@ impl Server {
                 self.documents = Documents::default();
                 Ok(Value::Null)
             }
-            (_, Params::Raw(params)) => self.documents.present_color(params),
-            (_, Params::Json(params)) => {
-                self.documents.request(method, params, self.hover_markdown)
+            (_, Params::Raw(params)) => {
+                self.documents
+                    .request(method, params, self.hover_markdown, self.document_changes)
             }
+            (_, Params::Json(_)) => Err(rpc_error(-32603, "internal error")),
         }
     }
 

@@ -58,14 +58,76 @@ impl Entity {
     }
 }
 
+/// A membership set over dense arena indices. Node and edge handles are
+/// indices into the owning arena, so a bit per slot replaces hashing, and
+/// iteration in index order is the former sorted (BTreeSet) order.
+struct DenseSeen {
+    marks: Vec<bool>,
+    len: usize,
+}
+impl DenseSeen {
+    fn with_capacity(slots: usize) -> Self {
+        Self {
+            marks: vec![false; slots],
+            len: 0,
+        }
+    }
+    fn contains(&self, index: usize) -> bool {
+        self.marks.get(index).copied().unwrap_or(false)
+    }
+    fn insert(&mut self, index: usize) {
+        if index >= self.marks.len() {
+            self.marks.resize(index + 1, false);
+        }
+        if !self.marks[index] {
+            self.marks[index] = true;
+            self.len += 1;
+        }
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn ascending(&self) -> impl Iterator<Item = usize> + '_ {
+        self.marks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &seen)| seen.then_some(index))
+    }
+}
+
+/// Per-node marks for the parent and descendant walks, indexed like
+/// `DenseSeen` (absent entries read as zero).
+struct DenseMarks<T> {
+    values: Vec<T>,
+}
+impl<T: Copy + Default> DenseMarks<T> {
+    fn with_capacity(slots: usize) -> Self {
+        Self {
+            values: vec![T::default(); slots],
+        }
+    }
+    fn get(&self, index: usize) -> T {
+        self.values.get(index).copied().unwrap_or_default()
+    }
+    fn set(&mut self, index: usize, value: T) {
+        if index >= self.values.len() {
+            self.values.resize(index + 1, T::default());
+        }
+        self.values[index] = value;
+    }
+}
+
 struct Preflight<'a, 'b> {
     graph: &'a ArenaGraph,
     receiver: OwnerGraphId,
     guard: &'a mut WorkGuard<'b>,
     references: usize,
     points: usize,
-    // Membership only; the walks that iterate a set sort it first.
+    // Membership only; the walks that iterate a set sort it first. Nodes and
+    // edges (queues 0 and 1) use the dense sets below instead.
     seen: [IdHashSet<Entity>; 8],
+    seen_nodes: DenseSeen,
+    seen_edges: DenseSeen,
     queues: [VecDeque<Entity>; 8],
     herd_allocations: IdHashSet<usize>,
     hierarchy_allocations: IdHashSet<usize>,
@@ -83,15 +145,20 @@ impl<'a, 'b> Preflight<'a, 'b> {
         self.references += 1;
         self.guard.step()?;
         let index = entity.queue();
-        if self.seen[index].contains(&entity) {
+        let seen = match entity {
+            Entity::Node(node) => self.seen_nodes.contains(node.0 as usize),
+            Entity::Edge(edge) => self.seen_edges.contains(edge.0 as usize),
+            _ => self.seen[index].contains(&entity),
+        };
+        if seen {
             return Ok(());
         }
-        if index == 0 && self.seen[0].len() >= MAX_NODES {
+        if index == 0 && self.seen_nodes.len() >= MAX_NODES {
             return Err(invalid(format!(
                 "TALA engine unique node count exceeds limit {MAX_NODES}"
             )));
         }
-        if index == 1 && self.seen[1].len() >= MAX_EDGES {
+        if index == 1 && self.seen_edges.len() >= MAX_EDGES {
             return Err(invalid(format!(
                 "TALA engine unique edge count exceeds limit {MAX_EDGES}"
             )));
@@ -118,15 +185,29 @@ impl<'a, 'b> Preflight<'a, 'b> {
                 return Ok(());
             }
         }
-        self.seen[index].insert(entity);
+        match entity {
+            Entity::Node(node) => self.seen_nodes.insert(node.0 as usize),
+            Entity::Edge(edge) => self.seen_edges.insert(edge.0 as usize),
+            _ => {
+                self.seen[index].insert(entity);
+            }
+        }
         self.queues[index].push_back(entity);
         Ok(())
     }
     /// One seen set in its former BTreeSet order.
     fn sorted_seen(&self, index: usize) -> Vec<Entity> {
+        debug_assert!(index > 1, "nodes and edges use sorted_seen_nodes");
         let mut entities = self.seen[index].iter().copied().collect::<Vec<_>>();
         entities.sort_unstable();
         entities
+    }
+    /// The seen nodes in ascending handle order (the former sorted order).
+    fn sorted_seen_nodes(&self) -> Vec<NodeId> {
+        self.seen_nodes
+            .ascending()
+            .map(|index| NodeId(index as u32))
+            .collect()
     }
     fn node(&mut self, node: Option<NodeId>, required: bool, kind: &str) -> Result<(), Error> {
         self.queue(node.map(Entity::Node), required, kind)
@@ -480,42 +561,39 @@ impl Preflight<'_, '_> {
         record.container
     }
     fn parents(&mut self) -> Result<(), Error> {
+        let nodes = self.sorted_seen_nodes();
+        let slots = self.graph.nodes.len();
         for (relation, name) in [
             (0, "container parent"),
             (1, "effective container parent"),
             (2, "ancestry parent"),
         ] {
-            let mut state = IdHashMap::<NodeId, u8>::default();
-            let mut depths = IdHashMap::<NodeId, usize>::default();
-            for entity in self.sorted_seen(0) {
-                let Entity::Node(node) = entity else {
-                    unreachable!()
-                };
-                if state.get(&node) == Some(&2) {
+            let mut state = DenseMarks::<u8>::with_capacity(slots);
+            let mut depths = DenseMarks::<usize>::with_capacity(slots);
+            for &node in &nodes {
+                if state.get(node.0 as usize) == 2 {
                     continue;
                 }
                 let mut path = Vec::new();
                 let mut current = Some(node);
                 while let Some(node) = current {
-                    if state.get(&node).copied().unwrap_or(0) != 0 {
+                    if state.get(node.0 as usize) != 0 {
                         break;
                     }
                     self.guard.step()?;
-                    state.insert(node, 1);
+                    state.set(node.0 as usize, 1);
                     path.push(node);
                     current = self.parent(node, relation);
                 }
                 if let Some(node) = current {
-                    if state.get(&node) == Some(&1) {
+                    if state.get(node.0 as usize) == 1 {
                         return Err(invalid(format!(
                             "TALA engine {name} cycle detected at node {}",
                             self.graph.nodes[node.0 as usize].tala_id
                         )));
                     }
                 }
-                let mut depth = current
-                    .and_then(|node| depths.get(&node).copied())
-                    .unwrap_or(0);
+                let mut depth = current.map_or(0, |node| depths.get(node.0 as usize));
                 for node in path.into_iter().rev() {
                     depth += 1;
                     if depth > MAX_DEPTH {
@@ -523,8 +601,8 @@ impl Preflight<'_, '_> {
                             "TALA engine {name} depth exceeds limit {MAX_DEPTH}"
                         )));
                     }
-                    depths.insert(node, depth);
-                    state.insert(node, 2);
+                    depths.set(node.0 as usize, depth);
+                    state.set(node.0 as usize, 2);
                 }
             }
         }
@@ -578,18 +656,18 @@ impl Preflight<'_, '_> {
         if self.graph.containers.get_header(&None).is_some() {
             starts.push(None);
         }
-        starts.extend(self.sorted_seen(0).into_iter().map(|entity| match entity {
-            Entity::Node(node) => Some(node),
-            _ => unreachable!(),
-        }));
-        let mut color = IdHashMap::<Option<NodeId>, u8>::default();
-        let mut heights = IdHashMap::<Option<NodeId>, usize>::default();
+        starts.extend(self.sorted_seen_nodes().into_iter().map(Some));
+        // Slot 0 is the root container (None); node n is slot n + 1.
+        let slot = |node: Option<NodeId>| node.map_or(0, |node| node.0 as usize + 1);
+        let slots = self.graph.nodes.len() + 1;
+        let mut color = DenseMarks::<u8>::with_capacity(slots);
+        let mut heights = DenseMarks::<usize>::with_capacity(slots);
         for start in starts {
-            if color.get(&start).copied().unwrap_or(0) != 0 {
+            if color.get(slot(start)) != 0 {
                 continue;
             }
             let children = self.descendant_children(start)?;
-            color.insert(start, 1);
+            color.set(slot(start), 1);
             let mut stack = vec![Frame {
                 node: start,
                 children,
@@ -601,7 +679,7 @@ impl Preflight<'_, '_> {
                     let height = frame
                         .children
                         .iter()
-                        .map(|child| own + heights.get(&Some(*child)).copied().unwrap_or(0))
+                        .map(|child| own + heights.get(slot(Some(*child))))
                         .max()
                         .unwrap_or(own);
                     if height > MAX_DEPTH {
@@ -609,15 +687,15 @@ impl Preflight<'_, '_> {
                             "TALA engine descendant depth exceeds limit {MAX_DEPTH}"
                         )));
                     }
-                    heights.insert(frame.node, height);
-                    color.insert(frame.node, 2);
+                    heights.set(slot(frame.node), height);
+                    color.set(slot(frame.node), 2);
                     stack.pop();
                     continue;
                 }
                 let child = frame.children[frame.next];
                 frame.next += 1;
                 self.guard.step()?;
-                match color.get(&Some(child)).copied().unwrap_or(0) {
+                match color.get(slot(Some(child))) {
                     1 => {
                         return Err(invalid(format!(
                             "TALA engine descendant cycle detected at node {}",
@@ -626,7 +704,7 @@ impl Preflight<'_, '_> {
                     }
                     0 => {
                         let children = self.descendant_children(Some(child))?;
-                        color.insert(Some(child), 1);
+                        color.set(slot(Some(child)), 1);
                         stack.push(Frame {
                             node: Some(child),
                             children,
@@ -867,6 +945,8 @@ impl ArenaGraph {
             references: 0,
             points: 0,
             seen: std::array::from_fn(|_| IdHashSet::default()),
+            seen_nodes: DenseSeen::with_capacity(self.nodes.len()),
+            seen_edges: DenseSeen::with_capacity(self.edge_records.len()),
             queues: std::array::from_fn(|_| VecDeque::new()),
             herd_allocations: IdHashSet::default(),
             hierarchy_allocations: IdHashSet::default(),

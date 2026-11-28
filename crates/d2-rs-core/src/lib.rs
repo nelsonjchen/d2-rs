@@ -1562,6 +1562,10 @@ pub struct Graph {
     /// Effective source theme for target export defaults, independent of explicit styles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_theme_id: Option<i64>,
+    /// d2target `Diagram.LayoutContinuity`: the board's layout was related to
+    /// its predecessor by the engine's board continuation (TALA ContinueBoard).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target_layout_continuity: bool,
     /// Source class-name arrays on authored objects and connections.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub target_node_classes: BTreeMap<NodeId, Vec<String>>,

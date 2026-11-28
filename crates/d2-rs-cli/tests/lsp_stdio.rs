@@ -518,3 +518,228 @@ fn lsp_rejects_premature_exit_and_oversized_frames() {
         assert_eq!(result.stderr, diagnostic);
     }
 }
+
+fn lsp_session(messages: &[Value]) -> std::collections::BTreeMap<u64, Value> {
+    let mut child = d2()
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        for message in messages {
+            let body = message.to_string();
+            write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut reader = Cursor::new(output.stdout);
+    let mut replies = std::collections::BTreeMap::new();
+    while !reader.fill_buf().unwrap().is_empty() {
+        let message = read_frame(&mut reader);
+        if let Some(id) = message["id"].as_u64() {
+            replies.insert(id, message);
+        }
+    }
+    replies
+}
+
+fn lsp_range(line: u32, start: u32, end: u32) -> Value {
+    json!({"start":{"line":line,"character":start},"end":{"line":line,"character":end}})
+}
+
+// D2 v0.10.0 navigation_test.go (L46, L52, L55, L56), rename_test.go and
+// colors_test.go: the IR reference index behind definition, references,
+// symbol hover, prepareRename, rename and documentColor.
+#[test]
+fn lsp_reference_index_navigates_and_renames_shapes() {
+    let uri = "untitled:refs";
+    let text = "vars: {env: prod}\nx: X {style.fill: ${env}}\nx.a\na.x\nx -> y\ny.style.stroke: \"#ff0000\"\n";
+    let td = json!({"uri": uri});
+    let at = |id: u64, method: &str, line: u32, character: u32, extra: Value| {
+        let mut params =
+            json!({"textDocument": td, "position": {"line": line, "character": character}});
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+    };
+    let replies = lsp_session(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{
+            "workspace":{"workspaceEdit":{"documentChanges":true}}}}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":uri,"languageId":"d2","version":3,"text":text}}}),
+        at(2, "textDocument/definition", 4, 0, json!({})),
+        at(3, "textDocument/definition", 1, 21, json!({})),
+        at(
+            4,
+            "textDocument/references",
+            1,
+            0,
+            json!({"context":{"includeDeclaration":true}}),
+        ),
+        at(
+            5,
+            "textDocument/references",
+            1,
+            0,
+            json!({"context":{"includeDeclaration":false}}),
+        ),
+        at(6, "textDocument/hover", 4, 0, json!({})),
+        at(7, "textDocument/prepareRename", 4, 0, json!({})),
+        at(8, "textDocument/prepareRename", 1, 7, json!({})),
+        at(9, "textDocument/rename", 4, 0, json!({"newName":"z"})),
+        at(10, "textDocument/rename", 4, 0, json!({"newName":"y"})),
+        at(11, "textDocument/rename", 1, 7, json!({"newName":"z"})),
+        json!({"jsonrpc":"2.0","id":12,"method":"textDocument/documentColor","params":{"textDocument":td}}),
+        json!({"jsonrpc":"2.0","id":13,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let caps = &replies[&1]["result"]["capabilities"];
+    assert_eq!(caps["referencesProvider"], true);
+    assert_eq!(caps["colorProvider"], true);
+    assert_eq!(caps["renameProvider"], json!({"prepareProvider": true}));
+    let location = |range| json!({"uri": uri, "range": range});
+    assert_eq!(replies[&2]["result"], location(lsp_range(1, 0, 1)));
+    assert_eq!(replies[&3]["result"], location(lsp_range(0, 7, 10)));
+    let x = [lsp_range(1, 0, 1), lsp_range(2, 0, 1), lsp_range(4, 0, 1)].map(location);
+    assert_eq!(replies[&4]["result"], json!(x));
+    assert_eq!(replies[&5]["result"], json!(x[1..]));
+    assert_eq!(
+        replies[&6]["result"],
+        json!({"contents":{"kind":"markdown","value":"**x** (shape)\n\nlabel: X\n3 references"},
+            "range": lsp_range(4, 0, 1)})
+    );
+    assert_eq!(
+        replies[&7]["result"],
+        json!({"range": lsp_range(4, 0, 1), "placeholder": "x"})
+    );
+    assert_eq!(replies[&8]["result"], Value::Null);
+    let edits = [lsp_range(1, 0, 1), lsp_range(2, 0, 1), lsp_range(4, 0, 1)]
+        .map(|range| json!({"range": range, "newText": "z"}));
+    assert_eq!(
+        replies[&9]["result"],
+        json!({"documentChanges":[{"textDocument":{"uri":uri,"version":3},"edits":edits}]})
+    );
+    assert_eq!(
+        replies[&10]["error"],
+        json!({"code":-32803,"message":"\"y\" already exists in this container"})
+    );
+    assert_eq!(
+        replies[&11]["error"],
+        json!({"code":-32803,"message":"only shapes can be renamed"})
+    );
+    assert_eq!(
+        replies[&12]["result"],
+        json!([{"range": lsp_range(5, 16, 25), "color": {"red":1,"green":0,"blue":0,"alpha":1}}])
+    );
+}
+
+// Go decodes request parameters with encoding/json: type errors keep its
+// message, root struct name and the field spelling the client sent.
+#[test]
+fn lsp_parameter_errors_use_go_json_messages() {
+    let uri = "untitled:params";
+    let td = json!({"uri": uri});
+    let request = |id: u64, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    let replies = lsp_session(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":uri,"languageId":"d2","version":1,"text":"x -> y\n"}}}),
+        request(2, "textDocument/hover", json!("notanobject")),
+        request(
+            3,
+            "textDocument/hover",
+            json!({"textDocument": td, "Position": {"Line": "a"}}),
+        ),
+        request(
+            4,
+            "textDocument/references",
+            json!({"textDocument": td,
+            "position": {"line": 0, "character": 0}, "context": {"includeDeclaration": "yes"}}),
+        ),
+        request(
+            5,
+            "textDocument/rename",
+            json!({"textDocument": td,
+            "position": {"line": 0, "character": 0}, "newName": 3}),
+        ),
+        request(
+            6,
+            "textDocument/rename",
+            json!({"textDocument": td,
+            "position": {"line": 0, "character": 0}, "newName": "q"}),
+        ),
+        json!({"jsonrpc":"2.0","id":7,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let error = |id: u64| {
+        replies[&id]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        error(2),
+        "json: cannot unmarshal string into Go value of type lspserver.textDocumentPositionParams"
+    );
+    assert_eq!(
+        error(3),
+        "json: cannot unmarshal string into Go struct field textDocumentPositionParams.Position.Line of type int"
+    );
+    assert_eq!(
+        error(4),
+        "json: cannot unmarshal string into Go struct field referenceParams.context.includeDeclaration of type bool"
+    );
+    assert_eq!(
+        error(5),
+        "json: cannot unmarshal number into Go struct field renameParams.newName of type string"
+    );
+    // Without documentChanges support the edit is a plain changes map.
+    let edits = [lsp_range(0, 0, 1)].map(|range| json!({"range": range, "newText": "q"}));
+    assert_eq!(replies[&6]["result"], json!({"changes": {uri: edits}}));
+}
+
+// server.go initialize decodes its anonymous capabilities struct with
+// encoding/json; a type error leaves the server uninitialized.
+#[test]
+fn lsp_initialize_rejects_mistyped_capabilities_like_go() {
+    let initialize = |id: u64, params: Value| json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":params});
+    let replies = lsp_session(&[
+        initialize(1, json!({"capabilities": 3})),
+        initialize(
+            2,
+            json!({"capabilities": {"textDocument": {"hover": {"contentFormat": "markdown"}}}}),
+        ),
+        initialize(
+            3,
+            json!({"Capabilities": {"Workspace": {"WorkspaceEdit": {"DocumentChanges": "y"}}}}),
+        ),
+        initialize(4, json!({})),
+        json!({"jsonrpc":"2.0","id":5,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let workspace = "struct { WorkspaceEdit struct { DocumentChanges bool }; DidChangeWatchedFiles struct { DynamicRegistration bool } }";
+    let document = "struct { Hover struct { ContentFormat []string } }";
+    assert_eq!(
+        replies[&1]["error"],
+        json!({"code": -32602, "message": format!(
+            "json: cannot unmarshal number into Go struct field .capabilities of type struct {{ Workspace {workspace}; TextDocument {document} }}"
+        )})
+    );
+    assert_eq!(
+        replies[&2]["error"]["message"],
+        "json: cannot unmarshal string into Go struct field .capabilities.textDocument.hover.contentFormat of type []string"
+    );
+    assert_eq!(
+        replies[&3]["error"]["message"],
+        "json: cannot unmarshal string into Go struct field .Capabilities.Workspace.WorkspaceEdit.DocumentChanges of type bool"
+    );
+    assert_eq!(
+        replies[&4]["result"]["capabilities"]["referencesProvider"],
+        true
+    );
+}
