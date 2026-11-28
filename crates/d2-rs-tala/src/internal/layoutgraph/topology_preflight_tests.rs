@@ -81,7 +81,9 @@ fn preflight_charges_duplicate_references_and_reserves_real_capacity() {
     assert_eq!(used, 0);
     assert_eq!(
         error.unwrap_err().to_string(),
-        "TALA engine topology references exceed limit 1000000 while reserving graph nodes capacity"
+        // Go v0.10.0 topology_preflight.go:709/720 (77b00528f dropped the
+        // visiting/reserving suffixes).
+        "TALA engine topology references exceed limit 1000000"
     );
 }
 

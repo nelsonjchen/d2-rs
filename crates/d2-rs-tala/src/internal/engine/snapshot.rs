@@ -2009,14 +2009,23 @@ fn race_seed_layouts(
     })? {
         winner = compact;
     }
+    // layout.go: orderEquivalentBranchSlots precedes refineSelectedRoutes.
+    let (slot_nodes, slot_edges) =
+        sibling_order::order_equivalent_branch_slots(&input, &mut winner.value.graph)?;
     let routes_refined = routing::supports_route_refinements(&input)
         && consider_optional_proposal(cancellation.as_ref(), || {
             with_cancellation(cancellation.as_ref(), || {
-                routing::refine_fan_lanes(&mut winner.value.graph, None, winner.seed).map(Some)
+                routing::refine_selected_routes(&mut winner.value.graph, winner.seed).map(Some)
             })
         })?
         .unwrap_or(false);
-    if routes_refined {
+    for &node in &slot_nodes {
+        let id = winner.value.graph.nodes[node.0 as usize].input_id;
+        if let Some(bounds) = winner.value.result.boxes.get_mut(&id) {
+            bounds.origin = winner.value.graph.position(node).expect("positioned slot");
+        }
+    }
+    if routes_refined || !slot_edges.is_empty() {
         for edge in winner.value.graph.member_edges() {
             if let Some(route) = winner.value.result.routes.get_mut(&edge.input_id) {
                 let points = edge.route.read();
@@ -2033,7 +2042,7 @@ fn race_seed_layouts(
             bounds.origin = winner.value.graph.position(tile).expect("positioned tile");
         }
     }
-    if routes_refined || moved_tile.is_some() {
+    if routes_refined || moved_tile.is_some() || !slot_nodes.is_empty() {
         winner.value.result.report.score = evaluation::evaluate_layout(
             &input,
             &winner.value.result.boxes,
@@ -2472,6 +2481,8 @@ fn initialize_standalone_node_state(graph: &mut ArenaGraph, input: &Graph) {
 
 #[path = "board_routes.rs"]
 mod board_routes;
+#[path = "sibling_order.rs"]
+mod sibling_order;
 pub(crate) use board_routes::route_board_plan;
 
 fn route_existing_impl(

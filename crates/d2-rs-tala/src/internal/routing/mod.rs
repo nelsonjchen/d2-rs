@@ -281,6 +281,7 @@ mod route_search_guard;
 mod route_stage_guard;
 mod scopes;
 mod search;
+mod selected_routes;
 mod shortcut;
 mod simplify;
 #[cfg(feature = "diagnostic-traces")]
@@ -321,6 +322,7 @@ pub(super) use search::route_edges_with_cancellation;
 pub(super) use search::{
     initialize_standalone_routing_costs, route_edges, route_edges_with_cancellation_and_aggregate,
 };
+pub(super) use selected_routes::refine_selected_routes;
 pub(super) use shortcut::shortcut_edge_routes_with_budget;
 pub(super) use simplify::{simplify_edge_routes, simplify_edge_routes_with_budget};
 pub(super) use straight::{straight_edges_fallback, straight_edges_fallback_with_budget};

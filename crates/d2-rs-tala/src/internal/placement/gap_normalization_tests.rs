@@ -43,6 +43,7 @@ fn node(name: &str, shape: ShapeKind) -> Node {
         person: shape == ShapeKind::Person,
         is_3d: false,
         is_multiple: false,
+        d2_tala_attributes: None,
         shape,
     }
 }

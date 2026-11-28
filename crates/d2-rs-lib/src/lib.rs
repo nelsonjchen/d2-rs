@@ -1189,6 +1189,8 @@ fn decode_graph(document: &Value, lock_existing: bool) -> Result<DecodedGraph, D
                 .and_then(|attributes| attributes.get("style"))
                 .and_then(|style| scalar(style.get("multiple")))
                 == Some("true"),
+            // Graph JSON retains its source objects in source_metadata.
+            d2_tala_attributes: None,
             shape: parse_shape(shape),
         });
         graph.set_node_has_language(

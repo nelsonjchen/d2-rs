@@ -318,6 +318,7 @@ mod tests {
             person: false,
             is_3d: false,
             is_multiple: false,
+            d2_tala_attributes: None,
             shape: ShapeKind::Rectangle,
         }
     }

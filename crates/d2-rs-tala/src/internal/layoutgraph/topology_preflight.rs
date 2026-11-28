@@ -139,7 +139,7 @@ impl<'a, 'b> Preflight<'a, 'b> {
         };
         if self.references >= MAX_REFERENCES {
             return Err(invalid(format!(
-                "TALA engine topology references exceed limit {MAX_REFERENCES} while visiting {kind}"
+                "TALA engine topology references exceed limit {MAX_REFERENCES}"
             )));
         }
         self.references += 1;
@@ -223,7 +223,7 @@ impl<'a, 'b> Preflight<'a, 'b> {
         };
         if spare > MAX_REFERENCES - self.references {
             return Err(invalid(format!(
-                "TALA engine topology references exceed limit {MAX_REFERENCES} while reserving {kind} capacity"
+                "TALA engine topology references exceed limit {MAX_REFERENCES}"
             )));
         }
         self.references += spare;

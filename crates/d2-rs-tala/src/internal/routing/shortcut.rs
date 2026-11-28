@@ -212,24 +212,36 @@ pub(super) fn changed_route_clear_between(
     points: &RoutePoints,
     guard: &RouteAtomicGuard<'_>,
 ) -> Result<bool, RouteStageError> {
+    changed_route_clear_ports(graph, edge, before, points, true, guard)
+}
+/// port_interior_balance.go changedRouteIsClear with its `fixedPorts` flag.
+fn changed_route_clear_ports(
+    graph: &ArenaGraph,
+    edge: EdgeId,
+    before: &RoutePoints,
+    points: &RoutePoints,
+    fixed_ports: bool,
+    guard: &RouteAtomicGuard<'_>,
+) -> Result<bool, RouteStageError> {
     let e = &graph.edge_records[edge.0 as usize];
     if points.len() < 2 || before.len() < 2 {
         return Ok(false);
     }
-    if points.point(0) != before.point(0)
-        || points.point(points.len() - 1) != before.point(before.len() - 1)
-        || !same_direction(
-            before.point(0),
-            before.point(1),
-            points.point(0),
-            points.point(1),
-        )
-        || !same_direction(
-            before.point(before.len() - 2),
-            before.point(before.len() - 1),
-            points.point(points.len() - 2),
-            points.point(points.len() - 1),
-        )
+    if fixed_ports
+        && (points.point(0) != before.point(0)
+            || points.point(points.len() - 1) != before.point(before.len() - 1)
+            || !same_direction(
+                before.point(0),
+                before.point(1),
+                points.point(0),
+                points.point(1),
+            )
+            || !same_direction(
+                before.point(before.len() - 2),
+                before.point(before.len() - 1),
+                points.point(points.len() - 2),
+                points.point(points.len() - 1),
+            ))
     {
         return Ok(false);
     }
@@ -508,7 +520,20 @@ fn candidate_safe(
     {
         return Ok(false);
     }
-    if !changed_route_clear(graph, edge, points, guard)? {
+    geometry_safe(graph, edge, points, boxes, true, guard)
+}
+/// shortcut_routes.go shortcutGeometrySafe: the new geometry against each
+/// wall, label and other edge. Callers that move a port check its face.
+pub(super) fn geometry_safe(
+    graph: &ArenaGraph,
+    edge: EdgeId,
+    points: &RoutePoints,
+    boxes: &[Rect],
+    fixed_ports: bool,
+    guard: &RouteAtomicGuard<'_>,
+) -> Result<bool, RouteStageError> {
+    let e = &graph.edge_records[edge.0 as usize];
+    if !changed_route_clear_ports(graph, edge, &e.route, points, fixed_ports, guard)? {
         return Ok(false);
     }
     for i in 1..points.len() {

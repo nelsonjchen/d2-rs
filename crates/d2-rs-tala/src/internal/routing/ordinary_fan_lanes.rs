@@ -6,19 +6,30 @@
 use super::route_stage_guard::{self, RouteAtomicGuard, RouteStageError, RuntimeRouteContext};
 use super::{ArenaGraph, MAX_ROUTE_STAGE_WORK_UNITS, Orientation};
 use super::{RouteStageWork, shortcut};
-use crate::internal::{ArenaEdge, OwnerGraphId, RoutePoints, quality};
+use crate::internal::{ArenaEdge, OwnerGraphId, RoutePoints};
 use crate::{EdgeId, Graph, LayoutError, NodeId, Point, Rect, ShapeKind, Size};
 use std::collections::BTreeMap;
 
 const CORNER_RADIUS: f64 = 10.0;
 const MARKER_PITCH: f64 = 16.0;
 
+/// selected_routes.go `supportsRouteRefinements`.
 pub(in crate::internal) fn supports_route_refinements(input: &Graph) -> bool {
-    if input.edges.len() < 2
-        || input.edges.len() > 256
-        || input.nodes.len() > 256
-        || !crate::internal::has_complete_refinement_styles(input)
-    {
+    if input.edges.is_empty() || input.edges.len() > 256 || input.nodes.len() > 256 {
+        return false;
+    }
+    supports_refinement_styles(input)
+}
+
+/// selected_routes.go `supportsRefinementStyles`. A graph lowered from D2
+/// objects carries the attributes the node does not otherwise retain
+/// (`Node::d2_tala_attributes`); other inputs need a complete
+/// source-style inventory.
+pub(in crate::internal) fn supports_refinement_styles(input: &Graph) -> bool {
+    let lowered = input
+        .nodes()
+        .all(|(_, node)| node.d2_tala_attributes.is_some());
+    if !lowered && !crate::internal::has_complete_refinement_styles(input) {
         return false;
     }
     let source = input.source_metadata.as_deref();
@@ -48,6 +59,9 @@ pub(in crate::internal) fn supports_route_refinements(input: &Graph) -> bool {
         if node.has_icon
             || node.is_3d
             || node.is_multiple
+            || node
+                .d2_tala_attributes
+                .is_some_and(|attrs| attrs.link || attrs.tooltip || attrs.border_radius)
             || raw.is_some_and(|raw| {
                 ["double-border", "stroke-width", "shadow", "3d", "multiple"]
                     .iter()
@@ -57,11 +71,18 @@ pub(in crate::internal) fn supports_route_refinements(input: &Graph) -> bool {
             return false;
         }
     }
+    // D2 sets a connection's ZIndex only inside sequence diagrams, which
+    // TALA lays out as fixed boxes; a lowered graph carries none.
     input.edges().all(|(id, _)| {
         let style = input.edge_styles.get(id.0 as usize);
         input.edge_icon(id).is_none()
             && input.edge_tooltip(id).is_none()
             && input.edge_link(id).is_none()
+            && input
+                .d2_edge_validation
+                .get(id.0 as usize)
+                .and_then(Option::as_ref)
+                .is_none_or(|validation| !validation.attributes.style.contains_key("shadow"))
             && style.is_none_or(|style| {
                 style.border_radius.is_none()
                     && style
@@ -631,7 +652,6 @@ pub(in crate::internal) fn refine_fan_lanes(
                 return Ok(());
             }
             let labels = shortcut::label_boxes(graph, guard, true)?;
-            let mut original = Vec::new();
             for mut group in groups {
                 let obstacles = FanObstacles {
                     graph,
@@ -642,39 +662,18 @@ pub(in crate::internal) fn refine_fan_lanes(
                 let proposals = group.proposals(graph, &obstacles)?;
                 for (id, points) in group.edges.into_iter().zip(proposals) {
                     let route = &graph.edge_records[id.0 as usize].route;
-                    if selected.is_none() {
-                        original.push((id, route.header()));
-                    }
                     route.replace(RoutePoints::literal(&points));
                     changed = true;
-                }
-            }
-            if !original.is_empty() {
-                let after = quality::inspect_owner(graph, owner, guard.context())?;
-                for (id, header) in &mut original {
-                    let route = &graph.edge_records[id.0 as usize].route;
-                    let refined = route.header();
-                    route.replace_header(std::mem::replace(header, refined));
-                }
-                let before = quality::inspect_owner(graph, owner, guard.context())?;
-                changed = after.crossings <= before.crossings
-                    && after.interior_crossings <= before.interior_crossings
-                    && after.route_obstructions <= before.route_obstructions
-                    && after.text_occlusions <= before.text_occlusions;
-                if changed {
-                    for (id, header) in original {
-                        graph.edge_records[id.0 as usize]
-                            .route
-                            .replace_header(header);
-                    }
                 }
             }
             Ok(())
         },
     );
+    // selected_routes.go inspects every stage's changes together; a
+    // failed stage there restores all selected routes.
     match result {
         Ok(()) => Ok(changed),
-        Err(error) if selected.is_none() || error.is_route_work_limit() => {
+        Err(error) if error.is_route_work_limit() => {
             crate::internal::check_cancellation().map(|()| false)
         }
         Err(error) => Err(error.into_layout_error(seed)),

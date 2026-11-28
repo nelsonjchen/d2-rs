@@ -749,6 +749,11 @@ pub struct Node {
     #[serde(default)]
     /// Whether the node uses the D2 multiple-object modifier.
     pub is_multiple: bool,
+    /// D2 object attributes that TALA's route refinements and branch-slot
+    /// ordering consult and the lowered node does not otherwise retain.
+    /// `None` when the graph was not lowered from D2 objects.
+    #[serde(skip)]
+    pub d2_tala_attributes: Option<D2TalaObjectAttributes>,
     /// Rendered shape.
     pub shape: ShapeKind,
 }
@@ -790,9 +795,28 @@ impl Node {
             person: false,
             is_3d: false,
             is_multiple: false,
+            d2_tala_attributes: None,
             shape: ShapeKind::Rectangle,
         }
     }
+}
+
+/// D2 `Object` attributes read by TALA's `supportsRefinementStyles`
+/// (selected_routes.go) and `orderEquivalentBranchSlots` (sibling_order.go).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D2TalaObjectAttributes {
+    /// `Link != nil`.
+    pub link: bool,
+    /// `Link != nil && Link.Value != ""`.
+    pub link_value: bool,
+    /// `Tooltip != nil`.
+    pub tooltip: bool,
+    /// `Tooltip != nil && Tooltip.Value != ""`.
+    pub tooltip_value: bool,
+    /// `Attributes.TooltipPosition != nil`.
+    pub tooltip_position: bool,
+    /// `Style.BorderRadius != nil`.
+    pub border_radius: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

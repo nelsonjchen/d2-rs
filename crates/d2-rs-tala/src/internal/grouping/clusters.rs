@@ -4327,6 +4327,7 @@ mod tests {
             person: shape == ShapeKind::Person,
             is_3d: false,
             is_multiple: false,
+            d2_tala_attributes: None,
             shape,
         }
     }

@@ -203,9 +203,21 @@ fn ports_for_orientation(
         graph.nodes[node.0 as usize].shape,
         graph.nodes[node.0 as usize].table_column_count,
     );
+    // coordinator.go routeLineGuarded rewards a port whose point is in the
+    // node's CenterPorts value set, so a side port that coincides with
+    // another side's center (a 1-pixel face) also counts as a center.
+    let centers = all
+        .iter()
+        .filter(|port| port.is_center)
+        .map(|port| port.point)
+        .collect::<Vec<_>>();
     ordered_sides
         .iter()
         .flat_map(|side| all.iter().copied().filter(move |port| port.side == *side))
+        .map(|mut port| {
+            port.is_center = centers.contains(&port.point);
+            port
+        })
         .collect()
 }
 

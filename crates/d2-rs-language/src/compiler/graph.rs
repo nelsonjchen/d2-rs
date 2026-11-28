@@ -5169,6 +5169,16 @@ fn lower_graph_in_class_context(
                     icon_border_radius: source_icon_border_radius(compiler, field),
                 },
             );
+            let style = &styles[&graph_id];
+            graph.nodes[graph_id.0 as usize].d2_tala_attributes =
+                Some(d2_rs_core::D2TalaObjectAttributes {
+                    link: style.link.is_some(),
+                    link_value: style.link.as_ref().is_some_and(|link| !link.is_empty()),
+                    tooltip: style.tooltip.is_some(),
+                    tooltip_value: style.tooltip.as_ref().is_some_and(|tip| !tip.is_empty()),
+                    tooltip_position: style.tooltip_position.is_some(),
+                    border_radius: style.border_radius.is_some(),
+                });
         }
         nodes.insert(path.clone(), graph_id);
         apply_node_properties(
@@ -5914,6 +5924,10 @@ fn lower_graph_in_class_context(
     });
     for index in implicit_node_start..graph.nodes.len() {
         let id = GraphNodeId(index as u32);
+        if retain_source_projection {
+            // Implicit objects declare no link, tooltip or border radius.
+            graph.nodes[index].d2_tala_attributes = Some(Default::default());
+        }
         let mut parent = graph.nodes[index].parent;
         let mut sequence = graph.root_sequence_diagram;
         let mut level = 1;
