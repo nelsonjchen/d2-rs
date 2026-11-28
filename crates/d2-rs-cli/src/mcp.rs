@@ -89,10 +89,12 @@ fn serve(server: Arc<Server>) -> io::Result<()> {
     let read_events = events.clone();
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
+        let mut bytes = Vec::new();
+        let mut offset = 0;
         loop {
-            let line = read_message(&mut input);
-            let end = !matches!(line, Ok(Some(_)));
-            if read_events.send(Event::Input(line)).is_err() || end {
+            let message = read_message(&mut input, &mut bytes, &mut offset);
+            let end = !matches!(message, Ok(Some(_)));
+            if read_events.send(Event::Input(message)).is_err() || end {
                 break;
             }
         }
@@ -164,29 +166,47 @@ fn write_response(out: &mut impl Write, response: Value) -> io::Result<()> {
     out.flush()
 }
 
-fn read_message(input: &mut impl BufRead) -> io::Result<Option<Value>> {
-    let mut line = Vec::new();
+fn read_message(
+    input: &mut impl BufRead,
+    bytes: &mut Vec<u8>,
+    offset: &mut usize,
+) -> io::Result<Option<Value>> {
     let mut budget = MAX_LINE;
-    while read_line(input, &mut line)? {
-        let visible = &line[..line.len().min(budget)];
+    loop {
+        if *offset == bytes.len() {
+            bytes.clear();
+            *offset = 0;
+            if !read_line(input, bytes)? {
+                return Ok(None);
+            }
+        }
+        let visible = &bytes[*offset..bytes.len().min(*offset + budget)];
         if !visible
             .iter()
             .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
         {
-            return match decode_frame(visible) {
+            let (value, consumed) = match decode_frame(visible) {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    read_multiline(input, line, budget).map(Some)
+                    // Keep the partial frame and discard any completed frames
+                    // from this line before appending more physical lines.
+                    if *offset != 0 {
+                        bytes.copy_within(*offset.., 0);
+                        bytes.truncate(bytes.len() - *offset);
+                        *offset = 0;
+                    }
+                    read_multiline(input, bytes, budget)
                 }
-                result => result.map(Some),
-            };
+                result => result,
+            }?;
+            *offset += consumed;
+            return Ok(Some(value));
         }
         budget -= visible.len();
         if budget == 0 {
             return Err(frame_too_large());
         }
-        line.clear();
+        *offset = bytes.len();
     }
-    Ok(None)
 }
 
 // D2's mcpDrain feeds one Scanner token at a time to the SDK, with CRLF
@@ -240,14 +260,14 @@ impl<R: BufRead> Read for FrameReader<'_, R> {
 
 fn read_multiline(
     input: &mut impl BufRead,
-    mut bytes: Vec<u8>,
+    bytes: &mut Vec<u8>,
     budget: usize,
-) -> io::Result<Value> {
+) -> io::Result<(Value, usize)> {
     // Continue across physical lines without reparsing the accumulated prefix
     // at every newline. Keep the bytes for the envelope and syntax diagnostics.
     let reader = FrameReader {
         input,
-        bytes: &mut bytes,
+        bytes,
         offset: 0,
         budget,
     };
@@ -266,46 +286,68 @@ fn invalid_frame(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn decode_frame(line: &[u8]) -> io::Result<Value> {
+fn decode_frame(line: &[u8]) -> io::Result<(Value, usize)> {
     let mut values = serde_json::Deserializer::from_slice(line).into_iter::<Value>();
     let Some(result) = values.next() else {
         unreachable!("blank lines are removed before decoding")
     };
-    match result {
-        Ok(mut value) => {
-            // The SDK checks the first buffered byte after the JSON value,
-            // before decoding the RPC envelope (go-sdk mcp/transport.go).
-            let end = values.byte_offset();
-            if !matches!(line.get(end), None | Some(b'\n' | b'\r')) {
-                return Err(invalid_frame("invalid trailing data at the end of stream"));
-            }
-            let raw = line[..end].trim_ascii_start();
-            match &mut value {
-                Value::Null => return Err(invalid_frame("empty batch")),
-                Value::Array(batch) => decode_batch(batch, raw)?,
-                message => decode_envelope(message, raw)?,
-            }
-            Ok(value)
+    let mut normalized = None;
+    let (mut value, end) = match result {
+        Ok(value) => (value, values.byte_offset()),
+        Err(error) if error.is_eof() => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF",
+            ));
         }
-        Err(error) if error.is_eof() => Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "unexpected EOF",
-        )),
-        Err(error) => match prepare_go_json_input(line) {
-            Err(D2Error::GoGraphConversion(message))
-                if message == "unexpected end of JSON input" =>
-            {
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF",
-                ))
+        Err(error) => {
+            // Ignore string contents to find the end in the original bytes.
+            // Unicode replacement can change the byte length of this frame.
+            let mut frames = serde_json::Deserializer::from_slice(line).into_iter::<IgnoredAny>();
+            let end = if matches!(frames.next(), Some(Ok(_))) {
+                frames.byte_offset()
+            } else {
+                line.len()
+            };
+            let raw = &line[..end];
+            match prepare_go_json_input(raw) {
+                Err(D2Error::GoGraphConversion(message))
+                    if message == "unexpected end of JSON input" =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF",
+                    ));
+                }
+                Err(D2Error::GoGraphConversion(message)) => return Err(invalid_frame(message)),
+                Ok(prepared) if prepared.as_ref() != raw => {
+                    let value = serde_json::from_slice(&prepared)?;
+                    normalized = Some(prepared);
+                    (value, end)
+                }
+                _ => return Err(error.into()),
             }
-            Err(D2Error::GoGraphConversion(message)) => Err(invalid_frame(message)),
-            // Go replaces malformed Unicode in strings during decoding.
-            Ok(prepared) if prepared.as_ref() != line => decode_frame(&prepared),
-            _ => Err(error.into()),
-        },
+        }
+    };
+    // The SDK checks the first buffered byte before decoding the envelope.
+    // A bare CR can precede another frame on the same physical scanner line.
+    let consumed = match line.get(end) {
+        None => end,
+        Some(b'\n' | b'\r') => end + 1,
+        Some(_) => {
+            return Err(invalid_frame("invalid trailing data at the end of stream"));
+        }
+    };
+    let raw = normalized
+        .as_deref()
+        .unwrap_or(&line[..end])
+        .trim_ascii_start();
+    match &mut value {
+        Value::Null => return Err(invalid_frame("empty batch")),
+        Value::Array(batch) => decode_batch(batch, raw)?,
+        message => decode_envelope(message, raw)?,
     }
+    Ok((value, consumed))
 }
 
 fn decode_batch(batch: &mut [Value], raw: &[u8]) -> io::Result<()> {

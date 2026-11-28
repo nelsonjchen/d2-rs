@@ -33,6 +33,13 @@ fn half_ceil(n: i64) -> i64 {
 }
 
 impl TargetShape {
+    pub(super) fn sql_row_height(&self) -> f64 {
+        let height = self
+            .row_reveal
+            .map_or(self.height, |reveal| reveal.full_height);
+        height as f64 / (1 + self.columns.as_deref().unwrap_or_default().len()) as f64
+    }
+
     pub(crate) fn rendered_stroke_width(&self) -> f64 {
         self.stroke_width as f64 + self.stroke_width_offset.0
     }
@@ -244,6 +251,9 @@ impl TargetConnection {
     }
 
     fn try_get_label_top_left(&self, route: &[Point]) -> Option<Point> {
+        if let Some(caption) = &self.motion_label {
+            return Some(Point::new(caption.x as f64, caption.y as f64));
+        }
         Position::from_string(&self.label_position)
             .try_get_point_on_route(
                 route,

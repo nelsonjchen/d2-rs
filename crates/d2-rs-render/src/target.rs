@@ -85,6 +85,19 @@ struct TargetMotionBox {
     height: i64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
+struct TargetSqlRowReveal {
+    #[serde(rename = "fullHeight")]
+    full_height: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+struct TargetMotionLabel {
+    x: i64,
+    y: i64,
+    opacity: GoFloat,
+}
+
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct TargetShape {
@@ -97,6 +110,8 @@ pub(crate) struct TargetShape {
     motion_label_top_left: Option<HashIntPoint>,
     #[serde(rename = "motionLabelBox", skip_serializing_if = "Option::is_none")]
     motion_label_box: Option<TargetMotionBox>,
+    #[serde(rename = "rowReveal", skip_serializing_if = "Option::is_none")]
+    row_reveal: Option<TargetSqlRowReveal>,
     pos: HashIntPoint,
     width: i64,
     height: i64,
@@ -188,6 +203,8 @@ pub(crate) struct TargetShape {
 #[serde(default)]
 pub(crate) struct TargetConnection {
     id: String,
+    #[serde(rename = "motionLabel", skip_serializing_if = "Option::is_none")]
+    motion_label: Option<TargetMotionLabel>,
     #[serde(rename = "motionTip", skip_serializing_if = "String::is_empty")]
     motion_tip: String,
     #[serde(rename = "motionDashOffset", skip_serializing_if = "go_float_is_zero")]

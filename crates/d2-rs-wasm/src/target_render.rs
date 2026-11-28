@@ -3,7 +3,6 @@
 use crate::public_compile_request;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use d2_rs_render::{RenderOptions, target::TargetDiagram};
-use d2_rs_text::d2fonts::CustomFonts;
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},
@@ -162,7 +161,7 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
 #[derive(Default)]
 struct TargetMetadata {
     config: Map<String, Value>,
-    custom_fonts: Option<CustomFonts>,
+    custom_fonts: Option<public_compile_request::DecodedFonts>,
 }
 
 // Read the font snapshot and v0.10.0 configuration used by the SDK.

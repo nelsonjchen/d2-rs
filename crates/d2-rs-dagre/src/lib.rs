@@ -19,6 +19,7 @@ use d2_rs_core::{
     ShapeKind, Size,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 #[cfg(feature = "diagnostic-traces")]
 mod diagnostics;
@@ -334,7 +335,7 @@ pub fn layout_with_options_and_rank_trace_with_cancellation(
             margin.left > 0.0 || margin.right > 0.0 || padding.left > 0.0 || padding.right > 0.0
         });
     let (mut boxes, mut bk_layout) =
-        rank_nodes_with_model(graph, dagre_options, source_mode, trace_rank_ops);
+        rank_nodes_with_model(graph, dagre_options, source_mode, trace_rank_ops)?;
     let mut fitted_source_routes = BTreeMap::new();
     let mut fitted_route_model = None;
     let mut padding_fitted = BTreeSet::new();
@@ -849,6 +850,7 @@ pub fn route_edges_selected_with_options(
             )
         })
         .collect::<BTreeMap<_, _>>();
+    let _topology = TopologyScope::new(graph);
     let routes = build_routes(graph, &boxes, requested, dagre_options, None)?;
     let edge_labels = graph
         .edges()
@@ -1377,6 +1379,7 @@ fn edge_label_layout_sizes(graph: &Graph) -> Vec<Option<Size>> {
 struct TopologySnapshot {
     graph: *const Graph,
     rankable_children: Vec<bool>,
+    ranking: Option<Rc<RankData>>,
 }
 
 thread_local! {
@@ -1389,7 +1392,7 @@ thread_local! {
 // invocation borrows an immutable Graph, so snapshot that topology once and
 // reuse it in ranking, spacing and routing. Nested calls restore the caller's
 // snapshot; helpers on other graph projections retain their ordinary lookup.
-struct TopologyScope<'a>(std::marker::PhantomData<(&'a Graph, std::rc::Rc<()>)>);
+struct TopologyScope<'a>(std::marker::PhantomData<(&'a Graph, Rc<()>)>);
 
 impl<'a> TopologyScope<'a> {
     fn new(graph: &'a Graph) -> Self {
@@ -1420,6 +1423,7 @@ impl<'a> TopologyScope<'a> {
             snapshots.borrow_mut().push(TopologySnapshot {
                 graph,
                 rankable_children,
+                ranking: None,
             });
         });
         Self(std::marker::PhantomData)
@@ -2977,13 +2981,13 @@ fn compact_compound_rank_layers(
 
 #[cfg(any(test, feature = "diagnostic-traces"))]
 fn source_compound_rank_model(graph: &Graph) -> SourceCompoundRankModel {
-    source_compound_rank_model_inner(graph, false, None)
+    source_compound_rank_model_inner(graph, false, &edge_label_layout_sizes(graph))
 }
 
 fn source_compound_rank_model_inner(
     graph: &Graph,
     trace_rank_ops: bool,
-    label_sizes: Option<&[Option<Size>]>,
+    label_sizes: &[Option<Size>],
 ) -> SourceCompoundRankModel {
     #[cfg(not(feature = "diagnostic-traces"))]
     let _ = trace_rank_ops;
@@ -3239,10 +3243,6 @@ fn source_compound_rank_model_inner(
     // injectEdgeLabelProxies runs after simplex and before removeEmptyRanks.
     // Saving only the midpoint of the final leaf ranks loses proxy-occupied
     // layers and is wrong when rank compaction is asymmetric around a label.
-    let owned_label_sizes = label_sizes
-        .is_none()
-        .then(|| edge_label_layout_sizes(graph));
-    let label_sizes = label_sizes.or(owned_label_sizes.as_deref()).unwrap();
     let mut proxies = BTreeMap::new();
     for (edge_id, _) in graph.edges() {
         let Some(label) = label_sizes[edge_id.0 as usize] else {
@@ -3366,37 +3366,58 @@ fn has_descendant_source_compound_external_edge(graph: &Graph) -> bool {
     })
 }
 
-fn dagre_rank_assignments(graph: &Graph) -> BTreeMap<NodeId, usize> {
-    dagre_rank_assignments_with_trace(graph, false)
+struct RankData {
+    model: SourceCompoundRankModel,
+    label_sizes: Vec<Option<Size>>,
+    has_root_compound: bool,
 }
 
-fn dagre_rank_assignments_with_trace(
-    graph: &Graph,
-    trace_rank_ops: bool,
-) -> BTreeMap<NodeId, usize> {
-    dagre_rank_model_with_trace(graph, trace_rank_ops).0
-}
-
-fn dagre_rank_model_with_trace(
-    graph: &Graph,
-    trace_rank_ops: bool,
-) -> (
-    BTreeMap<NodeId, usize>,
-    BTreeMap<NodeId, (usize, usize)>,
-    BTreeMap<EdgeId, f64>,
-) {
-    // Dagro's nesting graph and border segments are present for every
-    // compound hierarchy, including a single nested vessel without labels.
+// Dagro ranks once, then reuses those ranks throughout ordering and routing.
+// Cache within the immutable graph's invocation so nested layouts and graph
+// projections never read ranks from a different input.
+fn dagre_rank_data(graph: &Graph, trace_rank_ops: bool) -> Rc<RankData> {
+    if let Some(ranking) = TOPOLOGY.with(|snapshots| {
+        snapshots
+            .borrow()
+            .last()
+            .filter(|snapshot| std::ptr::eq(snapshot.graph, graph))
+            .and_then(|snapshot| snapshot.ranking.clone())
+    }) {
+        return ranking;
+    }
     let has_root_compound = graph
         .nodes()
         .any(|(id, node)| node.parent.is_none() && has_rankable_children(graph, id));
-    if has_root_compound {
-        return source_compound_rank_model_inner(graph, trace_rank_ops, None);
-    }
+    let label_sizes = edge_label_layout_sizes(graph);
+    let model = if has_root_compound {
+        source_compound_rank_model_inner(graph, trace_rank_ops, &label_sizes)
+    } else {
+        flat_rank_model(graph, trace_rank_ops, &label_sizes)
+    };
+    let ranking = Rc::new(RankData {
+        model,
+        label_sizes,
+        has_root_compound,
+    });
+    TOPOLOGY.with(|snapshots| {
+        if let Some(snapshot) = snapshots
+            .borrow_mut()
+            .last_mut()
+            .filter(|snapshot| std::ptr::eq(snapshot.graph, graph))
+        {
+            snapshot.ranking = Some(Rc::clone(&ranking));
+        }
+    });
+    ranking
+}
 
+fn flat_rank_model(
+    graph: &Graph,
+    trace_rank_ops: bool,
+    label_sizes: &[Option<Size>],
+) -> SourceCompoundRankModel {
     let ranks = network_simplex_ranks(graph, trace_rank_ops);
     let reversed_ids = acyclic_reversed_edge_ids(graph);
-    let label_sizes = edge_label_layout_sizes(graph);
     let mut label_ranks = BTreeMap::new();
     for (edge_id, _) in graph.edges() {
         let Some(label) = label_sizes[edge_id.0 as usize] else {
@@ -3552,25 +3573,27 @@ fn include_self_edge_rank_spans(
 
 #[cfg(test)]
 fn rank_nodes(graph: &Graph, options: DagreOptions, source_mode: bool) -> BTreeMap<NodeId, Rect> {
-    rank_nodes_with_model(graph, options, source_mode, true).0
+    rank_nodes_with_model(graph, options, source_mode, true)
+        .expect("test graph lays out")
+        .0
 }
+
+type RankedNodes = (BTreeMap<NodeId, Rect>, Option<BkLayout>);
 
 fn rank_nodes_with_model(
     graph: &Graph,
     options: DagreOptions,
     source_mode: bool,
     trace_rank_ops: bool,
-) -> (BTreeMap<NodeId, Rect>, Option<BkLayout>) {
+) -> Result<RankedNodes, LayoutError> {
     #[cfg(feature = "diagnostic-traces")]
     trace_rank_input(graph, options);
     let source_expanded = (source_compound_expansion_enabled(graph, source_mode)
         || diagnostic_force_source_expansion(graph, source_mode))
         && !diagnostic_env_enabled("DAGRE_SEQUENCE_NO_EXPANDED");
-    let (rank, compound_bounds, label_ranks) = dagre_rank_model_with_trace(graph, trace_rank_ops);
-    // D2 layout.go stores resolved endpoint-pair counts before SetEdge.
-    // Reuse that snapshot throughout rank spacing instead of resolving all
-    // other edges again for each label (cubic work on a flat chain).
-    let label_sizes = edge_label_layout_sizes(graph);
+    let rank_data = dagre_rank_data(graph, trace_rank_ops);
+    let (rank, compound_bounds, label_ranks) = &rank_data.model;
+    let label_sizes = &rank_data.label_sizes;
 
     let mut rank_width = BTreeMap::<usize, f64>::new();
     let mut boxes = BTreeMap::new();
@@ -3600,7 +3623,7 @@ fn rank_nodes_with_model(
         let entry = rank_width.entry(rank[&id]).or_default();
         *entry = entry.max(span);
     }
-    for (&edge_id, &label_rank) in &label_ranks {
+    for (&edge_id, &label_rank) in label_ranks {
         if source_mode
             && label_rank >= 0.0
             && label_rank.fract() == 0.0
@@ -3611,10 +3634,10 @@ fn rank_nodes_with_model(
             *rank_span = rank_span.max(span);
         }
     }
-    include_self_edge_rank_spans(graph, &rank, &label_sizes, &mut rank_width);
+    include_self_edge_rank_spans(graph, rank, label_sizes, &mut rank_width);
     let mut label_lane_spans = BTreeMap::<i64, f64>::new();
     if source_mode {
-        for (&edge_id, &label_rank) in &label_ranks {
+        for (&edge_id, &label_rank) in label_ranks {
             if !label_rank.is_finite() || label_rank < 0.0 {
                 continue;
             }
@@ -3672,7 +3695,7 @@ fn rank_nodes_with_model(
     // exists and changes their stable insertion order. Keep the old helper for
     // the compatibility path only.
     if !source_mode {
-        improve_rank_order(graph, &rank, &mut grouped);
+        improve_rank_order(graph, rank, &mut grouped);
     }
     // Dagro reserves the cross-axis span needed by connection labels before
     // centering each rank. Without this, a vertical graph with a long edge
@@ -3702,10 +3725,7 @@ fn rank_nodes_with_model(
         )
         .fold(0.0, f64::max);
     let rank_sep = rank_separation(graph, options);
-    let source_rank_step = if graph
-        .nodes()
-        .any(|(id, node)| node.parent.is_none() && has_rankable_children(graph, id))
-    {
+    let source_rank_step = if rank_data.has_root_compound {
         // The source-shaped compound ranker retains Dagro's internal dummy
         // layers, each separated by the halved ranksep.
         rank_sep / 2.0
@@ -3912,12 +3932,15 @@ fn rank_nodes_with_model(
     {
         let layout = BkLayout::from_graph(
             graph,
-            &rank,
+            &rank_data,
             &grouped_for_bk,
             horizontal,
             node_sep,
             options.edge_sep,
-        );
+        )
+        .map_err(|error| {
+            LayoutError::EngineValidation(format!("failed to dagre layout: {error}"))
+        })?;
         let coordinates = layout
             .coordinates
             .iter()
@@ -4099,7 +4122,7 @@ fn rank_nodes_with_model(
             rect.size.height = rect.size.height.ceil();
         }
     }
-    (boxes, bk_layout)
+    Ok((boxes, bk_layout))
 }
 
 #[cfg(feature = "diagnostic-traces")]
@@ -4654,12 +4677,11 @@ fn brandes_koepf_source_container_coordinates(
     }
     let coordinates = &layout.coordinates;
     let horizontal = layout.horizontal;
-    let mut sides = BTreeMap::<NodeId, (f64, f64)>::new();
     let mut verticals = BTreeMap::<NodeId, (f64, f64)>::new();
-    for (&border, &container) in &model.source_owner {
-        let Some(&coordinate) = coordinates.get(&border) else {
+    for (&border, &top_side) in &model.source_border_vertical {
+        if !coordinates.contains_key(&border) {
             continue;
-        };
+        }
         let Some(&flow_coordinate) = model
             .ranks
             .get(&border)
@@ -4667,34 +4689,31 @@ fn brandes_koepf_source_container_coordinates(
         else {
             continue;
         };
-        if let Some(&left_side) = model.source_border_side.get(&border) {
-            let entry = sides.entry(container).or_insert((coordinate, coordinate));
-            if left_side {
-                entry.0 = entry.0.min(coordinate);
-            } else {
-                entry.1 = entry.1.max(coordinate);
-            }
-        }
-        if let Some(&top_side) = model.source_border_vertical.get(&border) {
-            let entry = verticals
-                .entry(container)
-                .or_insert((flow_coordinate, flow_coordinate));
-            if top_side {
-                entry.0 = entry.0.min(flow_coordinate);
-            } else {
-                entry.1 = entry.1.max(flow_coordinate);
-            }
+        let entry = verticals
+            .entry(model.source_owner[&border])
+            .or_insert((flow_coordinate, flow_coordinate));
+        if top_side {
+            entry.0 = entry.0.min(flow_coordinate);
+        } else {
+            entry.1 = entry.1.max(flow_coordinate);
         }
     }
     let mut result = BTreeMap::new();
-    for (container, (first_side, second_side)) in sides {
+    for (&container, sides) in &model.source_border_sides {
+        // Dagro removeBorderNodes reads the final left/right pair. When a
+        // sweep loses an interior border, that border chain need not align.
+        let [.., left, right] = sides.as_slice() else {
+            continue;
+        };
+        let (Some(&first_side), Some(&second_side)) =
+            (coordinates.get(left), coordinates.get(right))
+        else {
+            continue;
+        };
         let Some((first_flow, second_flow)) = verticals.get(&container).copied() else {
             continue;
         };
-        let (cross_origin, cross_span) = (
-            first_side.min(second_side),
-            (second_side - first_side).abs(),
-        );
+        let cross_span = (second_side - first_side).abs();
         let (flow_origin, flow_span) = (
             first_flow.min(second_flow),
             (second_flow - first_flow).abs(),
@@ -4703,7 +4722,7 @@ fn brandes_koepf_source_container_coordinates(
             Rect {
                 origin: Point {
                     x: flow_origin,
-                    y: cross_origin,
+                    y: first_side,
                 },
                 size: Size {
                     width: flow_span.ceil(),
@@ -4713,7 +4732,7 @@ fn brandes_koepf_source_container_coordinates(
         } else {
             Rect {
                 origin: Point {
-                    x: cross_origin,
+                    x: first_side,
                     y: flow_origin,
                 },
                 size: Size {
@@ -4899,10 +4918,11 @@ fn assign_parent_dummy_chain_owners(
 impl BkModel {
     fn from_graph(
         graph: &Graph,
-        ranks: &BTreeMap<NodeId, usize>,
+        rank_data: &RankData,
         grouped: &BTreeMap<usize, Vec<NodeId>>,
         horizontal: bool,
-    ) -> Self {
+    ) -> Result<Self, order::OrderGap> {
+        let ranks = &rank_data.model.0;
         let max_rank = grouped.keys().copied().max().unwrap_or(0);
         let source_compound = graph
             .nodes()
@@ -4911,9 +4931,14 @@ impl BkModel {
             eprintln!("SOURCE_COMPOUND {}", source_compound);
         }
         let layer_factor = if source_compound { 1 } else { 2 };
-        let label_sizes = edge_label_layout_sizes(graph);
-        let compound_rank_model = source_compound
-            .then(|| source_compound_rank_model_inner(graph, false, Some(&label_sizes)));
+        let label_sizes = &rank_data.label_sizes;
+        // BK also supports a compound below a non-rankable root, such as a
+        // class in the typed graph API. Its synthetic ranks still differ
+        // from the flat ranks used for the authored nodes on that path.
+        let nested_rank_model = (source_compound && !rank_data.has_root_compound)
+            .then(|| source_compound_rank_model_inner(graph, false, label_sizes));
+        let compound_rank_model =
+            source_compound.then(|| nested_rank_model.as_ref().unwrap_or(&rank_data.model));
         let mut layers = vec![Vec::new(); max_rank.saturating_mul(layer_factor).saturating_add(1)];
         let mut model_ranks = BTreeMap::new();
         let mut spans = BTreeMap::new();
@@ -5365,7 +5390,28 @@ impl BkModel {
                 &source_owner,
                 &source_border_side,
                 &dummy_meta,
-            );
+                |placed| {
+                    chains.values().any(|chain| {
+                        let fails = |endpoint, adjacent| {
+                            let missing_endpoint = !placed.contains(endpoint);
+                            let missing_adjacent = !placed.contains(adjacent);
+                            // A missing terminal dummy becomes a NaN route
+                            // point in undoNormalize. swapXY preserves those
+                            // points. It can supply coordinates for missing
+                            // nodes, but two unpositioned ends of a direct
+                            // edge still coincide on every finite axis.
+                            let no_delta = if horizontal {
+                                missing_adjacent && (dummies.contains(adjacent) || missing_endpoint)
+                            } else {
+                                missing_endpoint || missing_adjacent
+                            };
+                            no_delta && spans[endpoint] != 0.0 && flow_spans[endpoint] != 0.0
+                        };
+                        let last = chain.len() - 1;
+                        fails(&chain[0], &chain[1]) || fails(&chain[last], &chain[last - 1])
+                    })
+                },
+            )?;
             if trace_enabled() {
                 eprintln!("BK_OWNER {:?}", source_owner);
                 eprintln!("BK_SIDE {:?}", source_border_side);
@@ -5454,7 +5500,7 @@ impl BkModel {
         if source_compound && trace_enabled() {
             eprintln!("BK_CONFLICTS {:?}", conflicts);
         }
-        Self {
+        Ok(Self {
             layers,
             ranks: model_ranks,
             edges,
@@ -5473,29 +5519,29 @@ impl BkModel {
             self_edge_label_cross_spans,
             #[cfg(feature = "diagnostic-traces")]
             all_nodes,
-        }
+        })
     }
 }
 
 impl BkLayout {
     fn from_graph(
         graph: &Graph,
-        ranks: &BTreeMap<NodeId, usize>,
+        rank_data: &RankData,
         grouped: &BTreeMap<usize, Vec<NodeId>>,
         horizontal: bool,
         node_sep: f64,
         edge_sep: f64,
-    ) -> Self {
-        let model = BkModel::from_graph(graph, ranks, grouped, horizontal);
+    ) -> Result<Self, order::OrderGap> {
+        let model = BkModel::from_graph(graph, rank_data, grouped, horizontal)?;
         #[cfg(feature = "diagnostic-traces")]
         diagnostics::bk_model(&model, graph);
         let coordinates = brandes_koepf_all_coordinates_model(&model, node_sep, edge_sep);
-        Self {
+        Ok(Self {
             model,
             coordinates,
             horizontal,
             self_edge_flow_translation: None,
-        }
+        })
     }
 }
 
@@ -6369,8 +6415,9 @@ fn prepare_compound_prefit(
     options: DagreOptions,
     layout: Option<&BkLayout>,
 ) {
-    let (ranks, compound_bounds, label_ranks) = dagre_rank_model_with_trace(graph, false);
-    let label_sizes = edge_label_layout_sizes(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let (ranks, compound_bounds, label_ranks) = &rank_data.model;
+    let label_sizes = &rank_data.label_sizes;
     let horizontal = horizontal_for(graph.direction);
     let mut rank_spans = BTreeMap::<usize, f64>::new();
     for (leaf_id, leaf) in graph.nodes() {
@@ -6390,7 +6437,7 @@ fn prepare_compound_prefit(
             .and_modify(|current| *current = current.max(span))
             .or_insert(span);
     }
-    for (&edge_id, &label_rank) in &label_ranks {
+    for (&edge_id, &label_rank) in label_ranks {
         if !label_rank.is_finite()
             || label_rank < 0.0
             || label_rank.fract() != 0.0
@@ -6412,9 +6459,9 @@ fn prepare_compound_prefit(
             .or_insert(span);
     }
     let rank_half_sep = rank_separation(graph, options) / 2.0;
-    include_self_edge_rank_spans(graph, &ranks, &label_sizes, &mut rank_spans);
+    include_self_edge_rank_spans(graph, ranks, label_sizes, &mut rank_spans);
     let mut fractional_label_spans = BTreeMap::<i64, f64>::new();
-    for (&edge_id, &label_rank) in &label_ranks {
+    for (&edge_id, &label_rank) in label_ranks {
         if !label_rank.is_finite() || label_rank < 0.0 {
             continue;
         }
@@ -6494,7 +6541,7 @@ fn prepare_compound_prefit(
         // fallback for a rank model without explicit borders.
         let (flow_start_gap, flow_end_gap) = source_compound_flow_gaps(
             graph,
-            &ranks,
+            ranks,
             &rank_spans,
             &descendants,
             rank_half_sep,
@@ -6953,7 +7000,8 @@ fn place_single_nested_external_lanes(graph: &Graph, boxes: &mut BTreeMap<NodeId
     let Some(root) = root else {
         return;
     };
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     let deepest = graph
         .nodes()
         .filter_map(|(id, _)| {
@@ -7151,7 +7199,8 @@ fn align_compound_cross_lanes(
         }
         return;
     }
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     if trace_enabled() {
         eprintln!("COMPOUND_CROSS_RANKS {:?}", ranks);
     }
@@ -7317,7 +7366,8 @@ fn align_vertical_external_chain_lanes(graph: &Graph, boxes: &mut BTreeMap<NodeI
     else {
         return;
     };
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     let mut rank_lanes = BTreeMap::<usize, Vec<f64>>::new();
     for (id, node) in graph.nodes() {
         if node.parent == Some(container)
@@ -7509,7 +7559,8 @@ fn align_nested_compound_cross_lanes(
     // the flow direction changes only the rank axis; Dagro keeps its border
     // lane ordering stable.
     let positive_cross = true;
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     let cross_origin = |rect: Rect| {
         if horizontal {
             rect.origin.y
@@ -9333,7 +9384,8 @@ fn override_vertical_wide_external_routes(
     else {
         return;
     };
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     let mut rank_lanes = BTreeMap::<usize, Vec<f64>>::new();
     for (id, node) in graph.nodes() {
         if node.parent == Some(container)
@@ -9679,7 +9731,8 @@ fn adjust_compound_rank_spacing(
 ) {
     let horizontal = matches!(graph.direction, Direction::Right | Direction::Left);
     let rank_sep = rank_separation(graph, options);
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     let reversed_ids = acyclic_reversed_edge_ids(graph);
     for (edge_id, edge) in graph.edges() {
         if reversed_ids.contains(&edge_id) {
@@ -10157,7 +10210,8 @@ fn compound_has_multiple_external_lane(graph: &Graph, container: NodeId) -> bool
     if !has_rankable_children(graph, container) {
         return false;
     }
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     let mut counts = BTreeMap::<usize, usize>::new();
     for (id, node) in graph.nodes() {
         if has_rankable_children(graph, id)
@@ -10288,7 +10342,8 @@ fn build_dagre_route_model(
     // The direct normalized dummy route is safe for the flat measured source
     // graph. Compound and constrained graphs still use the existing clipping
     // path until their border records are translated into this model.
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     let has_long_edge = graph.edges().any(|(_, edge)| {
         ranks
             .get(&edge.source)
@@ -10314,23 +10369,25 @@ fn build_dagre_route_model(
         return None;
     }
     let mut grouped = BTreeMap::<usize, Vec<NodeId>>::new();
-    for (id, rank) in &ranks {
+    for (id, rank) in ranks {
         if has_rankable_children(graph, *id) {
             continue;
         }
         grouped.entry(*rank).or_default().push(*id);
     }
     let horizontal = matches!(graph.direction, Direction::Right | Direction::Left);
-    let layout = model_override.cloned().unwrap_or_else(|| {
-        BkLayout::from_graph(
+    let layout = match model_override {
+        Some(layout) => layout.clone(),
+        None => BkLayout::from_graph(
             graph,
-            &ranks,
+            &rank_data,
             &grouped,
             horizontal,
             options.node_sep,
             options.edge_sep,
         )
-    });
+        .ok()?,
+    };
     let model = &layout.model;
     let mut cross_coordinates = layout.coordinates.clone();
     adjust_leaf_only_compound_dummy_lanes(graph, boxes, model, &mut cross_coordinates);
@@ -11414,7 +11471,8 @@ fn is_nested_side_container_edge(graph: &Graph, edge: &Edge) -> bool {
     {
         return false;
     }
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     let target_rank = ranks.get(&edge.target).copied();
     let Some(target_rank) = target_rank else {
         return false;
@@ -11445,7 +11503,8 @@ fn build_routes(
     model_override: Option<&BkLayout>,
 ) -> Result<BTreeMap<EdgeId, Vec<Point>>, LayoutError> {
     let edge_sep = dagre_options.edge_sep;
-    let ranks = dagre_rank_assignments(graph);
+    let rank_data = dagre_rank_data(graph, false);
+    let ranks = &rank_data.model.0;
     // The normalized dummy model includes Dagro's nesting borders for every
     // compound hierarchy and supplies the authored routes directly.
     let route_model = build_dagre_route_model(graph, boxes, dagre_options, model_override);
@@ -11857,7 +11916,7 @@ fn build_routes(
         {
             None
         } else {
-            nested_route_points(graph, edge, boxes, &ranks).map(|points| {
+            nested_route_points(graph, edge, boxes, ranks).map(|points| {
                 clip_route_to_shapes_like_d2(
                     graph,
                     edge,
@@ -15145,7 +15204,8 @@ mod tests {
         for (&id, &rank) in &ranks {
             grouped.entry(rank).or_default().push(id);
         }
-        let model = super::BkModel::from_graph(&graph, &ranks, &grouped, false);
+        let rank_data = super::dagre_rank_data(&graph, false);
+        let model = super::BkModel::from_graph(&graph, &rank_data, &grouped, false).unwrap();
         let label_dummies = model.chains[&edge]
             .iter()
             .copied()

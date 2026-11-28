@@ -563,7 +563,7 @@ function makeDiagram(graph, layout, source, files, inputPath, options, boardPath
 }
 
 class D2 {
-  constructor(runtimeLoader, workerFactory = null) {
+  constructor(runtimeLoader, workerFactory = null, { isNodeWorker = false } = {}) {
     this._runtimeLoader = runtimeLoader;
     this._workerFactory = workerFactory;
     this._workerMode = Boolean(workerFactory);
@@ -572,10 +572,10 @@ class D2 {
     this.pendingRequests = new Map();
     this.disposed = false;
     this.disposePromise = null;
-    this.ready = workerFactory ? this._initWorker() : Promise.resolve();
+    this.ready = workerFactory ? this._initWorker(isNodeWorker) : Promise.resolve();
   }
 
-  async _initWorker() {
+  async _initWorker(isNodeWorker) {
     this.worker = await this._workerFactory();
     let isReady = false;
     const workerError = (error) => {
@@ -585,14 +585,7 @@ class D2 {
       if (!isReady) this._readyReject?.(normalized);
       this._rejectPending(normalized);
     };
-    const onMessage = (message) => {
-      // Browser workers deliver a MessageEvent, while Node's worker_threads
-      // callback receives the posted object directly. A result object itself
-      // also has a `data` field, so checking only `message.data` would unwrap
-      // the response and lose its request id.
-      const data = typeof MessageEvent !== "undefined" && message instanceof MessageEvent
-        ? message.data
-        : message;
+    const onMessage = (data) => {
       if (data?.type === "ready") {
         isReady = true;
         this._readyResolve?.();
@@ -614,11 +607,11 @@ class D2 {
       this._readyResolve = resolve;
       this._readyReject = reject;
     });
-    if (typeof this.worker.on === "function") {
+    if (isNodeWorker) {
       this.worker.on("message", onMessage);
       this.worker.on("error", workerError);
     } else {
-      this.worker.onmessage = onMessage;
+      this.worker.onmessage = event => onMessage(event.data);
       this.worker.onerror = workerError;
     }
     if (typeof this.worker.postMessage !== "function") {

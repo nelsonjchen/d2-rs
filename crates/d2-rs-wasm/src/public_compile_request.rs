@@ -8,7 +8,7 @@ use d2_rs_core::quote_go_bytes;
 use d2_rs_text::d2fonts::{CustomFonts, FontStyle, add_font_family};
 use serde::{
     Deserialize, Deserializer,
-    de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor},
+    de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Value, value::RawValue};
 use std::{cell::RefCell, collections::BTreeMap, fmt};
@@ -135,7 +135,10 @@ impl<'de> Deserialize<'de> for Request {
 }
 
 #[derive(Default)]
-struct Options<const COMPILE: bool = true>(Map<String, Value>);
+struct Options<const COMPILE: bool = true> {
+    values: Map<String, Value>,
+    fonts: DecodedFonts,
+}
 impl<'de, const COMPILE: bool> Deserialize<'de> for Options<COMPILE> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         DeserializeSeed::deserialize(Self::default(), d)
@@ -221,7 +224,7 @@ impl<'de, const COMPILE: bool> Visitor<'de> for Options<COMPILE> {
                     } else {
                         "darkThemeOverrides"
                     };
-                    let entry = self.0.entry(canonical).or_insert(Value::Null);
+                    let entry = self.values.entry(canonical).or_insert(Value::Null);
                     if let Some(Overrides(fields)) = map.next_value()? {
                         if !entry.is_object() {
                             *entry = Value::Object(Map::new());
@@ -240,25 +243,21 @@ impl<'de, const COMPILE: bool> Visitor<'de> for Options<COMPILE> {
                     continue;
                 }
                 name @ ("fontregular" | "fontitalic" | "fontbold" | "fontsemibold") if COMPILE => {
-                    let name = match name {
-                        "fontregular" => "fontRegular",
-                        "fontitalic" => "fontItalic",
-                        "fontbold" => "fontBold",
-                        _ => "fontSemibold",
+                    let style = match name {
+                        "fontregular" => FontStyle::Regular,
+                        "fontitalic" => FontStyle::Italic,
+                        "fontbold" => FontStyle::Bold,
+                        _ => FontStyle::Semibold,
                     };
-                    let value =
-                        decode_bytes(map.next_value()?).map_err(serde::de::Error::custom)?;
-                    (
-                        name,
-                        value.map_or(Value::Null, |bytes| Value::String(STANDARD.encode(bytes))),
-                    )
+                    self.fonts.decode(style, &mut map)?;
+                    continue;
                 }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                     continue;
                 }
             };
-            self.0.insert(canonical.to_owned(), value);
+            self.values.insert(canonical.to_owned(), value);
         }
         Ok(self)
     }
@@ -323,33 +322,84 @@ impl<'de> Deserialize<'de> for Overrides {
     }
 }
 
-fn decode_bytes(value: Value) -> Result<Option<Vec<u8>>, String> {
-    match value {
-        Value::Null => Ok(None),
-        Value::String(text) => {
-            // encoding/base64.StdEncoding accepts CR/LF and nonzero pad bits.
-            let decoder = GeneralPurpose::new(
-                &base64::alphabet::STANDARD,
-                GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-            );
-            decoder
-                .decode(text.replace(['\r', '\n'], ""))
-                .map(Some)
-                .map_err(|e| e.to_string())
+#[derive(Default)]
+pub(super) struct DecodedFonts(BTreeMap<FontStyle, FontBytes>);
+
+impl DecodedFonts {
+    fn decode<'de, A: MapAccess<'de>>(
+        &mut self,
+        style: FontStyle,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        let Some(raw) = map.next_value::<Option<&RawValue>>()? else {
+            self.0.remove(&style);
+            return Ok(());
+        };
+        serde_json::Deserializer::from_str(raw.get())
+            .deserialize_any(self.0.entry(style).or_default())
+            .map_err(serde::de::Error::custom)
+    }
+
+    fn into_custom_fonts(self) -> CustomFonts {
+        CustomFonts {
+            regular: self
+                .0
+                .into_iter()
+                .map(|(style, mut face)| {
+                    face.bytes.truncate(face.len);
+                    (style, face.bytes)
+                })
+                .collect(),
+            ..Default::default()
         }
-        Value::Array(values) => values
-            .into_iter()
-            .map(|v| {
-                if v.is_null() {
-                    return Ok(0);
+    }
+}
+
+#[derive(Default)]
+struct FontBytes {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl<'de> Visitor<'de> for &mut FontBytes {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("base64 string or byte array")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<(), E> {
+        // encoding/base64.StdEncoding accepts CR/LF and nonzero pad bits.
+        let decoder = GeneralPurpose::new(
+            &base64::alphabet::STANDARD,
+            GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+        );
+        self.bytes = decoder
+            .decode(text.replace(['\r', '\n'], ""))
+            .map_err(E::custom)?;
+        self.len = self.bytes.len();
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        // encoding/json reuses the old slice, leaving a byte untouched for
+        // null. Shorter arrays retain backing bytes, while [] resets the slice.
+        let mut len = 0;
+        while let Some(byte) = seq.next_element::<Option<u8>>()? {
+            if let Some(old) = self.bytes.get_mut(len) {
+                if let Some(byte) = byte {
+                    *old = byte;
                 }
-                v.as_u64()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .ok_or_else(|| "expected byte".to_owned())
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(Some),
-        _ => Err("expected base64 string or byte array".into()),
+            } else {
+                self.bytes.push(byte.unwrap_or_default());
+            }
+            len += 1;
+        }
+        if len == 0 {
+            self.bytes = Vec::new();
+        }
+        self.len = len;
+        Ok(())
     }
 }
 
@@ -387,7 +437,10 @@ pub(super) fn prepare(json: &str) -> Result<String, String> {
 
 pub(super) fn prepare_compile(json: &str, svg: bool) -> Result<String, String> {
     let request = decode_request(json)?;
-    let mut options = request.options.0;
+    let Options {
+        values: mut options,
+        fonts,
+    } = request.options;
     options.retain(|_, value| !value.is_null());
     validate_interval(options.get("animateInterval"))?;
     if options
@@ -407,7 +460,15 @@ pub(super) fn prepare_compile(json: &str, svg: bool) -> Result<String, String> {
     if !files.contains_key(&path) {
         return Err(format!("missing '{path}' file in input fs"));
     }
-    compile_fonts(&options)?;
+    let fonts = fonts.into_custom_fonts();
+    if !fonts.regular.is_empty() {
+        register_fonts_and_initialize_ruler(&fonts)?;
+        for (key, style) in FONT_FIELDS {
+            if let Some(bytes) = fonts.regular.get(&style) {
+                options.insert(key.to_owned(), Value::String(STANDARD.encode(bytes)));
+            }
+        }
+    }
     if options.get("ascii") == Some(&Value::Bool(true))
         && options.get("layout").is_none_or(|v| v == "dagre")
     {
@@ -457,36 +518,16 @@ pub(super) fn validate_interval(value: Option<&Value>) -> Result<(), String> {
     Ok(())
 }
 
-fn compile_fonts(options: &Map<String, Value>) -> Result<(), String> {
-    let fonts = CustomFonts {
-        regular: FONT_FIELDS
-            .into_iter()
-            .filter_map(|(key, style)| {
-                options.get(key).and_then(Value::as_str).map(|data| {
-                    (
-                        style,
-                        STANDARD.decode(data).expect("normalized font base64"),
-                    )
-                })
-            })
-            .collect(),
-        ..Default::default()
-    };
-    if fonts.regular.is_empty() {
-        return Ok(());
-    }
-    register_fonts_and_initialize_ruler(&fonts)
-}
-
-pub(super) fn render_fonts(fonts: Option<CustomFonts>) -> Result<CustomFonts, String> {
+pub(super) fn render_fonts(fonts: Option<DecodedFonts>) -> Result<CustomFonts, String> {
     let Some(fonts) = fonts else {
         return Ok(CustomFonts::default());
     };
+    let fonts = fonts.into_custom_fonts();
     register_fonts_and_initialize_ruler(&fonts)?;
     Ok(fonts)
 }
 
-pub(super) struct SavedFonts<'a>(pub &'a mut CustomFonts);
+pub(super) struct SavedFonts<'a>(pub &'a mut DecodedFonts);
 
 impl<'de> Visitor<'de> for SavedFonts<'_> {
     type Value = ();
@@ -503,12 +544,7 @@ impl<'de> Visitor<'de> for SavedFonts<'_> {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             };
-            let bytes = decode_bytes(map.next_value()?).map_err(serde::de::Error::custom)?;
-            if let Some(bytes) = bytes {
-                self.0.regular.insert(*style, bytes);
-            } else {
-                self.0.regular.remove(style);
-            }
+            self.0.decode(*style, &mut map)?;
         }
         Ok(())
     }
@@ -568,7 +604,7 @@ pub(super) fn render_options(json: &str) -> Result<Map<String, Value>, String> {
         .map_err(|_| "invalid JSON input".to_owned())?;
     let mut options = serde_json::from_slice::<Options<false>>(&json)
         .map_err(|_| "invalid JSON input".to_owned())?
-        .0;
+        .values;
     options.retain(|_, value| !value.is_null());
     Ok(options)
 }
@@ -593,7 +629,7 @@ mod tests {
             }
         }"##;
         assert_eq!(
-            decode_request(request).unwrap().options.0,
+            decode_request(request).unwrap().options.values,
             json!({
                 "pad": 0,
                 "themeOverrides": {"n1": "#112233", "b1": "#445566"},
@@ -611,9 +647,33 @@ mod tests {
             "options": {"themeOverrides": null, "THEMEOVERRIDES": {}}
         }"#;
         assert_eq!(
-            decode_request(request).unwrap().options.0,
+            decode_request(request).unwrap().options.values,
             Map::from_iter([("themeOverrides".into(), json!({}))])
         );
+    }
+
+    #[test]
+    fn repeated_font_arrays_keep_backing_bytes_at_null_elements() {
+        let request = r#"{
+            "options": {"fontRegular": "AQIDBA==", "fontBold": [9], "fontItalic": [8]},
+            "OPTIONS": {"FONTREGULAR": [null,7], "fontBold": [], "fontItalic": null},
+            "options": {"fontRegular": [null,null,null,null,null], "fontBold": [null]}
+        }"#;
+        let fonts = decode_request(request)
+            .unwrap()
+            .options
+            .fonts
+            .into_custom_fonts();
+        assert_eq!(fonts.regular[&FontStyle::Regular], [1, 7, 3, 4, 0]);
+        assert_eq!(fonts.regular[&FontStyle::Bold], [0]);
+        assert!(!fonts.regular.contains_key(&FontStyle::Italic));
+
+        for malformed in ["-0", "1.0", "256", "\"1\""] {
+            let request = format!(
+                r#"{{"options":{{"fontRegular":[{malformed}],"FONTREGULAR":"AQIDBA=="}}}}"#
+            );
+            assert!(decode_request(&request).is_err());
+        }
     }
 
     #[test]

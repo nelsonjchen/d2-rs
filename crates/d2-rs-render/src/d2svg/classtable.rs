@@ -335,7 +335,9 @@ pub(crate) fn draw_table(
     let b = geo::Box::new(s.top_left(), s.width as f64, s.height as f64);
     let radius = clamp_border_radius(s.border_radius, &b);
     let columns = s.columns.as_deref().unwrap_or(&[]);
-    let row_height = b.height / (1 + columns.len()) as f64;
+    let row_height = s.sql_row_height();
+    let revealing = s.row_reveal.is_some();
+    let bottom = b.top_left.y + b.height;
     let header = geo::Box::new(b.top_left, b.width, row_height);
     w.push_str(&header_rect(diagram_hash, s, &header, theme));
     let font_size = s.font_size as f64;
@@ -365,6 +367,26 @@ pub(crate) fn draw_table(
     let mut row = geo::Box::new(Point::new(b.top_left.x, b.top_left.y), b.width, row_height);
     row.top_left.y += header.height;
     for (index, column) in columns.iter().enumerate() {
+        if revealing && bottom <= row.top_left.y {
+            break;
+        }
+        let visible = if revealing {
+            (bottom - row.top_left.y).min(row_height)
+        } else {
+            row_height
+        };
+        if visible < row_height {
+            let x = format_float(row.top_left.x);
+            let y = format_float(row.top_left.y);
+            let width = format_float(row.width);
+            let height = format_float(visible);
+            let source_y = format_float(row.top_left.y + (row_height - visible));
+            write!(
+                w,
+                r#"<svg x="{x}" y="{y}" width="{width}" height="{height}" viewBox="{x} {source_y} {width} {height}" overflow="hidden">"#,
+            )
+            .unwrap();
+        }
         w.push_str(&table_row(
             s,
             &row,
@@ -375,18 +397,30 @@ pub(crate) fn draw_table(
             longest_name,
             theme,
         ));
+        if visible < row_height {
+            w.push_str("</svg>");
+        }
         row.top_left.y += row_height;
-        let mut line = ThemableElement::new("line", theme);
-        let inset = if index == columns.len() - 1 {
+        let moving_edge = revealing && row.top_left.y >= bottom;
+        let inset = if moving_edge {
+            row.top_left.y = bottom;
+            radius
+        } else if revealing {
+            (radius - (bottom - row.top_left.y)).max(0.0)
+        } else if index + 1 == columns.len() {
             radius
         } else {
             0.0
         };
+        let mut line = ThemableElement::new("line", theme);
         (line.x1, line.y1) = (row.top_left.x + inset, row.top_left.y);
         (line.x2, line.y2) = (row.top_left.x + row.width - inset, row.top_left.y);
         line.stroke.clone_from(&s.fill);
         line.style = "stroke-width:2".into();
         w.push_str(&line.render());
+        if moving_edge {
+            break;
+        }
     }
     icon(w, s, &b)
 }

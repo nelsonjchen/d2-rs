@@ -87,7 +87,7 @@ const workerFailureFacade = new BrowserFacadeD2(
       postMessage() {},
     };
     failingWorker = worker;
-    setImmediate(() => worker.onmessage?.({ type: "ready" }));
+    setImmediate(() => worker.onmessage?.({ data: { type: "ready" } }));
     return worker;
   },
 );
@@ -120,7 +120,7 @@ const pendingDisposeFacade = new BrowserFacadeD2(
       terminate() { this.terminateCalls += 1; },
     };
     disposedWorker = worker;
-    setImmediate(() => worker.onmessage?.({ type: "ready" }));
+    setImmediate(() => worker.onmessage?.({ data: { type: "ready" } }));
     return worker;
   },
 );

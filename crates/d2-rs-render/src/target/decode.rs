@@ -467,12 +467,21 @@ go_struct!(TargetMotionBox{
     "width" => width: normal,
     "height" => height: normal,
 });
+go_struct!(TargetSqlRowReveal{
+    "fullheight" => full_height: normal,
+});
+go_struct!(TargetMotionLabel{
+    "x" => x: normal,
+    "y" => y: normal,
+    "opacity" => opacity: normal,
+});
 go_struct!(TargetShape{
     "id" => id: normal,
     "type" => shape_type: normal,
     "classes" => classes: normal,
     "motionlabeltopleft" => motion_label_top_left: normal,
     "motionlabelbox" => motion_label_box: normal,
+    "rowreveal" => row_reveal: normal,
     "pos" => pos: normal,
     "width" => width: normal,
     "height" => height: normal,
@@ -525,6 +534,7 @@ go_struct!(TargetShape{
 
 go_struct!(TargetConnection{
     "id" => id: normal,
+    "motionlabel" => motion_label: normal,
     "motiontip" => motion_tip: normal,
     "motiondashoffset" => motion_dash_offset: normal,
     "classes" => classes: normal,

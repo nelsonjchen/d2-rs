@@ -7,7 +7,7 @@
 // Copyright (c) 2026 Dagro contributors
 // The applicable MIT permission notice is in the repository root's THIRD_PARTY_NOTICES.md.
 
-//! Compound ordering translated from Dagro v0.2.1's order*.go at D2 v0.9.0.
+//! Compound ordering translated from Dagro's order*.go and typed_order.go.
 //!
 //! Layer graphs retain their child insertion order across sweeps. A compound
 //! is sorted recursively and expanded only after sibling conflicts have been
@@ -18,10 +18,10 @@ use super::BkNeighbors;
 use super::diagnostics;
 use d2_rs_core::stable_sort::StableSort;
 use d2_rs_core::{Graph, NodeId};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Entry {
     nodes: Vec<NodeId>,
     index: usize,
@@ -55,6 +55,16 @@ struct LayerGraph {
     parents: LayerParents,
     incoming: BTreeMap<NodeId, Vec<(NodeId, f64)>>,
     borders: BTreeMap<NodeId, (NodeId, NodeId)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(super) enum OrderGap {
+    #[error(
+        "dagro: layout failed: dagre fails on this input: it sets {0:?} on a node missing from a layer"
+    )]
+    MissingPosition(&'static str),
+    #[error("not possible to find intersection inside of the rectangle")]
+    Intersection,
 }
 
 // Layer topology is fixed during Dagro's ordering sweeps. Resolve Graph.Parent
@@ -105,16 +115,17 @@ pub(super) fn order_compounds(
     owners: &BTreeMap<NodeId, NodeId>,
     side: &BTreeMap<NodeId, bool>,
     dummy_meta: &BTreeMap<NodeId, (NodeId, NodeId, bool)>,
-) {
+    intersection_fails: impl FnOnce(&HashSet<NodeId>) -> bool,
+) -> Result<(), OrderGap> {
     if layers.is_empty() {
-        return;
+        return Ok(());
     }
     #[cfg(feature = "diagnostic-traces")]
     let capture_noop_sweeps = std::env::var_os("DAGRE_ORDER_TRACE").is_some();
     #[cfg(not(feature = "diagnostic-traces"))]
     let capture_noop_sweeps = false;
     if layers.len() < 2 && !capture_noop_sweeps {
-        return;
+        return Ok(());
     }
     #[cfg(feature = "diagnostic-traces")]
     {
@@ -256,77 +267,173 @@ pub(super) fn order_compounds(
         }
         layer
     };
-    let down = (0..layers.len())
+    let down = (1..layers.len())
         .map(|rank| build(rank, true))
         .collect::<Vec<_>>();
-    let up = (0..layers.len())
+    let up = (0..layers.len() - 1)
+        .rev()
         .map(|rank| build(rank, false))
         .collect::<Vec<_>>();
     drop(parents);
-    let mut positions = layers
-        .iter()
-        .flat_map(|layer| layer.iter().enumerate().map(|(index, id)| (*id, index)))
-        .collect::<BTreeMap<_, _>>();
-    let mut best = layers.to_vec();
-    let mut best_crossings = usize::MAX;
-    let mut last_best = 0;
-    let mut iteration = 0;
-    while last_best < 4 {
-        let downward = iteration % 2 == 1;
-        let switch_bias = iteration % 4 >= 2;
-        let mut bias_right = true;
-        let mut constraints = Vec::new();
-        let ranks_to_visit = if downward {
-            (1..layers.len()).collect::<Vec<_>>()
-        } else {
-            (0..layers.len() - 1).rev().collect::<Vec<_>>()
-        };
-        for rank in ranks_to_visit {
-            let layer = if downward { &down[rank] } else { &up[rank] };
-            let sorted = sort_subgraph(
-                layer,
-                None,
-                &constraints,
-                &positions,
-                bias_right,
-                dummy_meta,
-            );
-            if switch_bias && sorted.used_bias {
-                bias_right = !bias_right;
-            }
-            for (index, id) in sorted.nodes.iter().enumerate() {
-                positions.insert(*id, index);
-            }
-            add_subgraph_constraints(layer, &mut constraints, &sorted.nodes);
-        }
-        for layer in layers.iter_mut() {
-            layer.stable_sort_by_key(|id| positions.get(id).copied().unwrap_or(0));
-        }
-        let crossings = cross_count(layers, &successors);
+    let sweeps = CompoundSweeps {
+        up,
+        down,
+        ranked: all_nodes
+            .iter()
+            .filter_map(|id| ranks.get(id).map(|&rank| (rank, *id)))
+            .collect(),
+        successors,
+        dummy_meta,
         #[cfg(feature = "diagnostic-traces")]
-        diagnostics::compound_order_layers(
-            "sweep",
-            iteration as isize,
-            Some(crossings),
-            layers,
-            all_nodes,
-        );
-        if crossings < best_crossings {
-            best_crossings = crossings;
-            last_best = 0;
-            best = layers.to_vec();
-        } else if crossings == best_crossings {
-            best = layers.to_vec();
+        all_nodes,
+    };
+    let best = match sweeps.run(layers, false) {
+        Ok((best, true)) => best,
+        Ok((best, false)) => {
+            let placed = best.iter().flatten().flatten().copied().collect();
+            if intersection_fails(&placed) {
+                sweeps.repair(layers, OrderGap::Intersection)?
+            } else {
+                best
+            }
         }
-        iteration += 1;
-        last_best += 1;
+        Err(original) => sweeps.repair(layers, original)?,
+    };
+    for (layer, ordered) in layers.iter_mut().zip(best) {
+        layer.clear();
+        layer.extend(ordered.into_iter().flatten());
     }
-    layers.clone_from_slice(&best);
-    #[cfg(feature = "diagnostic-traces")]
-    diagnostics::compound_order_layers("best", -1, Some(best_crossings), &best, all_nodes);
+    Ok(())
 }
 
-fn barycenter(layer: &LayerGraph, node: NodeId, positions: &BTreeMap<NodeId, usize>) -> Entry {
+type LayerMatrix = Vec<Vec<Option<NodeId>>>;
+
+struct CompoundSweeps<'a> {
+    up: Vec<LayerGraph>,
+    down: Vec<LayerGraph>,
+    ranked: Vec<(usize, NodeId)>,
+    successors: BkNeighbors,
+    dummy_meta: &'a BTreeMap<NodeId, (NodeId, NodeId, bool)>,
+    #[cfg(feature = "diagnostic-traces")]
+    all_nodes: &'a [NodeId],
+}
+
+impl CompoundSweeps<'_> {
+    fn repair(&self, init: &[Vec<NodeId>], original: OrderGap) -> Result<LayerMatrix, OrderGap> {
+        match self.run(init, true) {
+            Ok((best, true)) => Ok(best),
+            _ => Err(original),
+        }
+    }
+
+    fn fill_matrix(&self, positions: &HashMap<NodeId, usize>, matrix: &mut LayerMatrix) {
+        for layer in matrix.iter_mut() {
+            layer.clear();
+        }
+        for &(rank, id) in &self.ranked {
+            let Some(&position) = positions.get(&id) else {
+                continue;
+            };
+            let layer = &mut matrix[rank];
+            if layer.len() <= position {
+                layer.resize(position + 1, None);
+            }
+            // The later node in Dagro's registration order owns a shared position.
+            layer[position] = Some(id);
+        }
+    }
+
+    fn run(&self, init: &[Vec<NodeId>], takeover: bool) -> Result<(LayerMatrix, bool), OrderGap> {
+        let mut positions = HashMap::with_capacity(self.ranked.len());
+        for layer in init {
+            positions.extend(layer.iter().enumerate().map(|(index, id)| (*id, index)));
+        }
+        let mut best = vec![Vec::new(); init.len()];
+        let mut matrix = vec![Vec::new(); init.len()];
+        let mut constraints = Vec::new();
+        let mut best_crossings = usize::MAX;
+        let mut last_best = 0;
+        let mut iteration = 0;
+        while last_best < 4 {
+            let layer_graphs = if iteration % 2 == 1 {
+                &self.down
+            } else {
+                &self.up
+            };
+            let switch_bias = iteration % 4 >= 2;
+            let mut bias_right = true;
+            constraints.clear();
+            for layer in layer_graphs {
+                let sorted = sort_subgraph(
+                    layer,
+                    None,
+                    &constraints,
+                    &positions,
+                    bias_right,
+                    self.dummy_meta,
+                    takeover,
+                );
+                if switch_bias && sorted.used_bias {
+                    bias_right = !bias_right;
+                }
+                positions.extend(
+                    sorted
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .map(|(index, id)| (*id, index)),
+                );
+                add_subgraph_constraints(layer, &mut constraints, &sorted.nodes);
+            }
+            self.fill_matrix(&positions, &mut matrix);
+            let crossings = count_crossings(&matrix, &self.successors, |id| *id, true);
+            #[cfg(feature = "diagnostic-traces")]
+            diagnostics::compound_order_layers(
+                if takeover { "retry" } else { "sweep" },
+                iteration as isize,
+                Some(crossings),
+                &matrix,
+                self.all_nodes,
+            );
+            if crossings < best_crossings {
+                last_best = 0;
+            }
+            if crossings <= best_crossings {
+                best_crossings = crossings;
+                best.clone_from_slice(&matrix);
+            }
+            iteration += 1;
+            last_best += 1;
+        }
+        if best.iter().flatten().any(Option::is_none) {
+            // assignOrder is the first consumer of the best matrix.
+            return Err(OrderGap::MissingPosition("order"));
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        diagnostics::compound_order_layers("best", -1, Some(best_crossings), &best, self.all_nodes);
+        if best.iter().map(Vec::len).sum::<usize>() == positions.len() {
+            return Ok((best, true));
+        }
+        // A node overwritten in the matrix still carries its stale position.
+        for layer in &best {
+            positions.extend(
+                layer
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, id)| Some(((*id)?, index))),
+            );
+        }
+        self.fill_matrix(&positions, &mut matrix);
+        if matrix.iter().flatten().any(Option::is_none) {
+            // insertSelfEdges reads the rebuilt matrix after assignOrder.
+            return Err(OrderGap::MissingPosition("rank"));
+        }
+        let complete = matrix.iter().map(Vec::len).sum::<usize>() == positions.len();
+        Ok((matrix, complete))
+    }
+}
+
+fn barycenter(layer: &LayerGraph, node: NodeId, positions: &HashMap<NodeId, usize>) -> Entry {
     let mut entry = Entry {
         nodes: vec![node],
         index: 0,
@@ -348,9 +455,10 @@ fn sort_subgraph(
     layer: &LayerGraph,
     parent: Option<NodeId>,
     constraints: &[(NodeId, NodeId)],
-    positions: &BTreeMap<NodeId, usize>,
+    positions: &HashMap<NodeId, usize>,
     bias_right: bool,
     dummy_meta: &BTreeMap<NodeId, (NodeId, NodeId, bool)>,
+    takeover: bool,
 ) -> OrderResult {
     let borders = parent.and_then(|id| layer.borders.get(&id)).copied();
     let movable = layer
@@ -378,6 +486,7 @@ fn sort_subgraph(
                 positions,
                 bias_right,
                 dummy_meta,
+                takeover,
             );
             if let Some(other) = result.barycenter {
                 if let Some(current) = entry.barycenter {
@@ -395,16 +504,19 @@ fn sort_subgraph(
         }
         entries.push(entry);
     }
-    let mut entries = resolve_conflicts(entries, constraints);
+    let mut entries = resolve_conflicts(entries, constraints, takeover);
     for entry in &mut entries {
+        if subgraphs.is_empty() {
+            break;
+        }
         entry.nodes = entry
             .nodes
-            .iter()
+            .drain(..)
             .flat_map(|node| {
                 subgraphs
-                    .get(node)
-                    .map(|result| result.nodes.clone())
-                    .unwrap_or_else(|| vec![*node])
+                    .remove(&node)
+                    .map(|result| result.nodes)
+                    .unwrap_or_else(|| vec![node])
             })
             .collect();
     }
@@ -538,14 +650,88 @@ fn truthy_number(value: f64) -> bool {
     value != 0.0 && !value.is_nan()
 }
 
-fn resolve_conflicts(entries: Vec<Entry>, constraints: &[(NodeId, NodeId)]) -> Vec<Entry> {
-    #[derive(Clone)]
-    struct Conflict {
-        entry: Entry,
-        indegree: usize,
-        incoming: Vec<usize>,
-        outgoing: Vec<usize>,
-        merged: bool,
+struct Conflict {
+    entry: Entry,
+    indegree: usize,
+    incoming: Vec<usize>,
+    outgoing: Vec<usize>,
+    absorbed: Vec<usize>,
+    merged: bool,
+}
+
+fn absorb(entries: &mut [Conflict], target: usize, source: usize) -> bool {
+    let source_bary = entries[source].entry.barycenter;
+    let conflicts = match (source_bary, entries[target].entry.barycenter) {
+        (Some(source), Some(target)) => source >= target,
+        _ => true,
+    };
+    if entries[source].merged || !conflicts {
+        return false;
+    }
+    let source_entry = &mut entries[source];
+    source_entry.merged = true;
+    let source_index = source_entry.entry.index;
+    let source_weight = source_entry.entry.weight;
+    let mut nodes = std::mem::take(&mut source_entry.entry.nodes);
+    let target = &mut entries[target].entry;
+    let mut sum = 0.0;
+    let mut weight = 0.0;
+    if truthy_number(target.weight) {
+        sum += target.barycenter.unwrap_or(f64::NAN) * target.weight;
+        weight += target.weight;
+    }
+    if truthy_number(source_weight) {
+        sum += source_bary.unwrap_or(f64::NAN) * source_weight;
+        weight += source_weight;
+    }
+    nodes.append(&mut target.nodes);
+    target.nodes = nodes;
+    target.barycenter = Some(sum / weight);
+    target.weight = weight;
+    target.index = target.index.min(source_index);
+    true
+}
+
+// Check the incoming edges of a merged entry in reverse arrival order, then
+// the incoming edges of the entries that it previously absorbed.
+fn take_in(
+    entries: &mut [Conflict],
+    target: usize,
+    source: usize,
+    stack: &mut Vec<(usize, usize)>,
+) {
+    if !absorb(entries, target, source) {
+        return;
+    }
+    entries[target].absorbed.push(source);
+    stack.push((source, 0));
+    while let Some((entry, next)) = stack.last_mut() {
+        let incoming = &entries[*entry].incoming;
+        let absorbed = &entries[*entry].absorbed;
+        let step = *next;
+        *next += 1;
+        if step < incoming.len() {
+            let predecessor = incoming[incoming.len() - step - 1];
+            if absorb(entries, target, predecessor) {
+                entries[target].absorbed.push(predecessor);
+                stack.push((predecessor, 0));
+            }
+        } else if let Some(&previous) = absorbed.get(step - incoming.len()) {
+            stack.push((previous, 0));
+        } else {
+            stack.pop();
+        }
+    }
+}
+
+fn resolve_conflicts(
+    mut entries: Vec<Entry>,
+    constraints: &[(NodeId, NodeId)],
+    takeover: bool,
+) -> Vec<Entry> {
+    if constraints.is_empty() {
+        entries.reverse();
+        return entries;
     }
     let indices = entries
         .iter()
@@ -559,6 +745,7 @@ fn resolve_conflicts(entries: Vec<Entry>, constraints: &[(NodeId, NodeId)]) -> V
             indegree: 0,
             incoming: Vec::new(),
             outgoing: Vec::new(),
+            absorbed: Vec::new(),
             merged: false,
         })
         .collect::<Vec<_>>();
@@ -574,37 +761,18 @@ fn resolve_conflicts(entries: Vec<Entry>, constraints: &[(NodeId, NodeId)]) -> V
         .filter_map(|(index, entry)| (entry.indegree == 0).then_some(index))
         .collect::<Vec<_>>();
     let mut visited = Vec::new();
+    let mut stack = Vec::new();
     while let Some(index) = sources.pop() {
         visited.push(index);
-        for source in entries[index].incoming.clone().into_iter().rev() {
-            if entries[source].merged {
-                continue;
-            }
-            let source_bary = entries[source].entry.barycenter;
-            let target_bary = entries[index].entry.barycenter;
-            if source_bary.is_none() || target_bary.is_none() || source_bary >= target_bary {
-                let source_entry = entries[source].entry.clone();
-                let target = &mut entries[index].entry;
-                let mut sum = 0.0;
-                let mut weight = 0.0;
-                if truthy_number(target.weight) {
-                    sum += target.barycenter.unwrap_or(f64::NAN) * target.weight;
-                    weight += target.weight;
-                }
-                if truthy_number(source_entry.weight) {
-                    sum += source_entry.barycenter.unwrap_or(f64::NAN) * source_entry.weight;
-                    weight += source_entry.weight;
-                }
-                let mut nodes = source_entry.nodes;
-                nodes.append(&mut target.nodes);
-                target.nodes = nodes;
-                target.barycenter = Some(sum / weight);
-                target.weight = weight;
-                target.index = target.index.min(source_entry.index);
-                entries[source].merged = true;
+        for position in (0..entries[index].incoming.len()).rev() {
+            let source = entries[index].incoming[position];
+            if takeover {
+                take_in(&mut entries, index, source, &mut stack);
+            } else {
+                absorb(&mut entries, index, source);
             }
         }
-        for target in entries[index].outgoing.clone() {
+        for target in std::mem::take(&mut entries[index].outgoing) {
             entries[target].incoming.push(index);
             entries[target].indegree -= 1;
             if entries[target].indegree == 0 {
@@ -614,8 +782,10 @@ fn resolve_conflicts(entries: Vec<Entry>, constraints: &[(NodeId, NodeId)]) -> V
     }
     visited
         .into_iter()
-        .filter(|&index| !entries[index].merged)
-        .map(|index| entries[index].entry.clone())
+        .filter_map(|index| {
+            let conflict = &mut entries[index];
+            (!conflict.merged).then(|| std::mem::take(&mut conflict.entry))
+        })
         .collect()
 }
 
@@ -703,30 +873,45 @@ fn add_subgraph_constraints(
 }
 
 pub(super) fn cross_count(layers: &[Vec<NodeId>], successors: &BkNeighbors) -> usize {
+    count_crossings(layers, successors, |id| Some(*id), false)
+}
+
+fn count_crossings<T>(
+    layers: &[Vec<T>],
+    successors: &BkNeighbors,
+    node: impl Fn(&T) -> Option<NodeId>,
+    count_missing_targets: bool,
+) -> usize {
     let mut total = 0;
+    let mut south = HashMap::new();
+    let mut ranked = Vec::new();
+    let mut tree = Vec::new();
     for pair in layers.windows(2) {
-        let south = pair[1]
-            .iter()
-            .enumerate()
-            .map(|(index, &id)| (id, index))
-            .collect::<BTreeMap<_, _>>();
+        south.clear();
+        south.extend(
+            pair[1]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| Some((node(id)?, i))),
+        );
         // Dagro twoLayerCrossCount walks north nodes, then their OutEdges,
         // sorting each node's south positions. This is the same tuple order
         // as sorting all (north, south) pairs, without scanning every edge
         // for every pair of layers. Parallel segments remain separate.
-        let mut ranked = Vec::new();
-        for &source in &pair[0] {
+        ranked.clear();
+        for source in pair[0].iter().filter_map(&node) {
             let first = ranked.len();
-            ranked.extend(
-                successors
-                    .get(source)
-                    .iter()
-                    .filter_map(|id| south.get(id).copied()),
-            );
+            ranked.extend(successors.get(source).iter().filter_map(|id| {
+                south
+                    .get(id)
+                    .copied()
+                    .or(count_missing_targets.then_some(0))
+            }));
             ranked[first..].sort_unstable();
         }
-        let mut tree = vec![0usize; south.len() + 1];
-        for (seen, target) in ranked.into_iter().enumerate() {
+        tree.clear();
+        tree.resize(pair[1].len().max(1) + 1, 0usize);
+        for (seen, &target) in ranked.iter().enumerate() {
             let mut index = target + 1;
             let mut before = 0;
             while index > 0 {
@@ -771,7 +956,15 @@ mod tests {
             .insert(Some(inner), vec![NodeId(4), NodeId(6), NodeId(5)]);
         layer.borders.insert(outer, (NodeId(2), NodeId(3)));
         layer.borders.insert(inner, (NodeId(4), NodeId(5)));
-        let result = sort_subgraph(&layer, None, &[], &BTreeMap::new(), true, &BTreeMap::new());
+        let result = sort_subgraph(
+            &layer,
+            None,
+            &[],
+            &HashMap::new(),
+            true,
+            &BTreeMap::new(),
+            false,
+        );
         assert_eq!(result.nodes, [2, 4, 6, 5, 3].map(NodeId));
     }
 
@@ -798,7 +991,9 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
-        );
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(layers, [vec![node]]);
     }
 
@@ -818,10 +1013,54 @@ mod tests {
     #[test]
     fn constraints_merge_conflicting_barycenters() {
         let entries = vec![entry(7, 0, Some(3.0)), entry(8, 1, Some(2.0))];
-        let merged = resolve_conflicts(entries, &[(NodeId(7), NodeId(8))]);
+        let merged = resolve_conflicts(entries, &[(NodeId(7), NodeId(8))], false);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].nodes, [7, 8].map(NodeId));
         assert_eq!(merged[0].barycenter, Some(2.5));
+    }
+
+    #[test]
+    fn takeover_rechecks_predecessors_of_previously_absorbed_entries() {
+        let entries = vec![
+            entry(0, 0, Some(5.0)),
+            entry(1, 1, Some(6.0)),
+            entry(2, 2, Some(5.5)),
+            entry(3, 3, Some(0.0)),
+        ];
+        let constraints = [
+            (NodeId(0), NodeId(1)),
+            (NodeId(1), NodeId(2)),
+            (NodeId(2), NodeId(3)),
+        ];
+        let ordinary = resolve_conflicts(entries.clone(), &constraints, false);
+        assert_eq!(
+            sort_entries(ordinary, Vec::new(), false).nodes,
+            [1, 2, 3, 0].map(NodeId),
+        );
+        let repaired = resolve_conflicts(entries, &constraints, true);
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0].nodes, [0, 1, 2, 3].map(NodeId));
+    }
+
+    #[test]
+    fn layer_matrix_keeps_holes_and_prefers_later_registered_nodes() {
+        let sweeps = CompoundSweeps {
+            up: Vec::new(),
+            down: Vec::new(),
+            ranked: vec![(0, NodeId(3)), (0, NodeId(1)), (0, NodeId(2))],
+            successors: BkNeighbors::successors(&[]),
+            dummy_meta: &BTreeMap::new(),
+            #[cfg(feature = "diagnostic-traces")]
+            all_nodes: &[NodeId(3), NodeId(1), NodeId(2)],
+        };
+        let mut matrix = vec![Vec::new()];
+        let mut positions = [(NodeId(3), 1), (NodeId(1), 1), (NodeId(2), 3)].into();
+        sweeps.fill_matrix(&positions, &mut matrix);
+        assert_eq!(matrix[0], [None, Some(NodeId(1)), None, Some(NodeId(2))]);
+
+        positions.insert(NodeId(2), 0);
+        sweeps.fill_matrix(&positions, &mut matrix);
+        assert_eq!(matrix[0], [Some(NodeId(2)), Some(NodeId(1))]);
     }
 
     #[test]
@@ -846,7 +1085,15 @@ mod tests {
             .incoming
             .insert(NodeId(6), vec![(NodeId(1), 2.0), (NodeId(4), 1.0)]);
         let positions = (0..5).map(|id| (NodeId(id), id as usize)).collect();
-        let result = sort_subgraph(&layer, None, &[], &positions, false, &BTreeMap::new());
+        let result = sort_subgraph(
+            &layer,
+            None,
+            &[],
+            &positions,
+            false,
+            &BTreeMap::new(),
+            false,
+        );
         assert_eq!(result.nodes, [6, 5].map(NodeId));
         assert_eq!(result.barycenter, Some(2.25));
         assert_eq!(result.weight, 4.0);
@@ -872,6 +1119,7 @@ mod tests {
             &positions,
             false,
             &BTreeMap::new(),
+            false,
         );
         assert_eq!(result.nodes, [2, 3].map(NodeId));
         assert_eq!(result.barycenter, Some(0.5));
@@ -885,7 +1133,11 @@ mod tests {
         for (source, target) in [(NodeId(0), NodeId(1)), (NodeId(1), NodeId(0))] {
             let mut weighted = entry(1, 1, Some(1.0));
             weighted.weight = 2.0;
-            let result = resolve_conflicts(vec![entry(0, 0, None), weighted], &[(source, target)]);
+            let result = resolve_conflicts(
+                vec![entry(0, 0, None), weighted],
+                &[(source, target)],
+                false,
+            );
             assert_eq!(result.len(), 1);
             assert_eq!(result[0].nodes, [source, target]);
             assert_eq!(result[0].barycenter, Some(1.0));
@@ -901,6 +1153,7 @@ mod tests {
         let result = resolve_conflicts(
             vec![entry(0, 0, None), entry(1, 1, None), entry(2, 2, Some(1.0))],
             &[(NodeId(0), NodeId(1)), (NodeId(1), NodeId(2))],
+            false,
         );
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].nodes, [0, 1].map(NodeId));
@@ -968,6 +1221,7 @@ mod tests {
             &[(NodeId(1), 1)].into(),
             false,
             &dummy_meta,
+            false,
         );
         assert_eq!(result.nodes, [2, 4, 3].map(NodeId));
         assert!(result.used_bias);
@@ -993,7 +1247,15 @@ mod tests {
         }
         let positions = [(NodeId(0), 0), (NodeId(1), 1)].into();
         for bias_right in [true, false] {
-            let expected = sort_subgraph(&layer, None, &[], &positions, bias_right, &dummy_meta);
+            let expected = sort_subgraph(
+                &layer,
+                None,
+                &[],
+                &positions,
+                bias_right,
+                &dummy_meta,
+                false,
+            );
             let entries = children
                 .iter()
                 .enumerate()
@@ -1031,14 +1293,14 @@ mod tests {
         // normalizeEdge's edge-label kind is deliberately absent from this
         // map even though it has matching edgeObj endpoints and reversed=true.
         let mut dummy_meta = [(ordinary_forward, (NodeId(6), NodeId(7), false))].into();
-        let labeled = sort_subgraph(&layer, None, &[], &positions, false, &dummy_meta);
+        let labeled = sort_subgraph(&layer, None, &[], &positions, false, &dummy_meta, false);
         assert_eq!(labeled.nodes, [labeled_reverse, ordinary_forward]);
         assert!(labeled.used_bias);
 
         // With two ordinary edge dummies, upstream instead keeps the reverse
         // after its forward partner and does not count the pair as tie bias.
         dummy_meta.insert(labeled_reverse, (NodeId(6), NodeId(7), true));
-        let ordinary = sort_subgraph(&layer, None, &[], &positions, false, &dummy_meta);
+        let ordinary = sort_subgraph(&layer, None, &[], &positions, false, &dummy_meta, false);
         assert_eq!(ordinary.nodes, [ordinary_forward, labeled_reverse]);
         assert!(!ordinary.used_bias);
     }
@@ -1059,6 +1321,7 @@ mod tests {
             &[(NodeId(0), 0)].into(),
             true,
             &BTreeMap::new(),
+            false,
         );
         assert_eq!(result.nodes, [2, 1].map(NodeId));
         assert_eq!(result.barycenter, Some(0.0));

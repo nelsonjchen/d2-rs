@@ -69,6 +69,31 @@ try {
     assert.equal(workerStartupAssets.has("/app/pkg/web/d2_wasm_payload.js"), embedded);
     assert.equal(workerStartupAssets.has("/app/pkg/web/d2_rs_wasm_bg.wasm"), !embedded);
   }
+  report.worker_host_format = await bounded(page.evaluate(async () => {
+    const { D2 } = await import("/app/src/index.js");
+    const BrowserWorker = globalThis.Worker;
+    globalThis.Worker = class {
+      constructor(url, options) {
+        if (typeof url !== "string") throw new Error("Worker host expects a string URL");
+        this.worker = new BrowserWorker(url, options);
+        this.worker.onmessage = ({ data }) => this.onmessage?.({ data });
+        this.worker.onerror = error => this.onerror?.(error);
+      }
+
+      on() { throw new Error("Browser workers use the onmessage event handler"); }
+      postMessage(data) { this.worker.postMessage(data); }
+      terminate() { this.worker.terminate(); }
+    };
+    const workerURL = new URL("/app/src/d2-worker.browser.js", location.href);
+    const d2 = new D2({ workerURL });
+    try {
+      return await d2.format("x->y");
+    } finally {
+      await d2.dispose();
+      globalThis.Worker = BrowserWorker;
+    }
+  }), 30_000, "self-hosted browser worker adapter");
+  assert.equal(report.worker_host_format, "x -> y\n");
   report.contracts = await bounded(page.evaluate(async () => (await import("/app/tests/browser-contracts.js")).runContracts()), 180_000, "browser contracts");
   if (process.env.D2_RS_BROWSER_MATRIX) {
     const inputs = JSON.parse(await readFile(process.env.D2_RS_BROWSER_MATRIX, "utf8"));

@@ -40,7 +40,7 @@ export class D2 extends d2Api.D2 {
       () => init(),
       async () => workerURL === undefined
         ? new Worker(new URL("./d2-worker.browser.js", import.meta.url), { type: "module" })
-        : new Worker(workerURL, { type: "module" }),
+        : new Worker(typeof workerURL === "string" ? workerURL : workerURL.href, { type: "module" }),
     );
   }
 }

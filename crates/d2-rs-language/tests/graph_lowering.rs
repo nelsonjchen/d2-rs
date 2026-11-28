@@ -1006,6 +1006,63 @@ fn mixed_case_vars_holder_supplies_local_bindings() {
 }
 
 #[test]
+fn scalar_variable_cycles_report_the_closing_reference_once() {
+    // d2ir.resolveVariableField reports the substitution that reads an active scalar.
+    for (source, diagnostic) in [
+        (
+            "vars: {a: ${b}; b: ${a}}",
+            "vars.d2:1:20: cyclic variable reference \"a\"",
+        ),
+        (
+            r#"vars: {a: "before ${b}"; b: ${a}}; out: ${a}"#,
+            "vars.d2:1:29: cyclic variable reference \"a\"",
+        ),
+        (
+            "out: ${b}\nvars: {a: ${b}; b: ${a}}",
+            "vars.d2:2:11: cyclic variable reference \"b\"",
+        ),
+    ] {
+        let parsed = parse("vars.d2", source.as_bytes(), None);
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let (compiler, _) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+        let [error] = compiler.errors.as_slice() else {
+            panic!(
+                "expected one diagnostic for {source}: {:?}",
+                compiler.errors
+            );
+        };
+        assert_eq!(error.to_string(), diagnostic, "{source}");
+    }
+}
+
+#[test]
+fn forward_scalar_dependencies_use_declaration_scope() {
+    // d2ir.declarationScopes keeps template-local and module bindings when a
+    // forward dependency is first used through a shadowing scope.
+    let source = br#"
+dev: {vars: {region: dev}; out: "Deploy ${endpoint}"}
+vars: {
+  endpoint: api-${region}
+  region: west
+  service: ${template.name}
+  template: {vars: {region: inner}; name: ${region}}
+}
+base: ${service}
+"#;
+    let parsed = parse("vars.d2", source, None);
+    assert!(parsed.error.is_none(), "{:?}", parsed.error);
+    let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+    let graph = compiler::lower_graph(&compiler, root).unwrap();
+    for (path, label) in [("dev.out", "Deploy api-west"), ("base", "inner")] {
+        let (id, _) = graph
+            .nodes()
+            .find(|(_, node)| node.external_id == path)
+            .unwrap();
+        assert_eq!(graph.node_labels[&id], label);
+    }
+}
+
+#[test]
 fn lowering_prefers_nearest_scope_for_relative_edge_endpoints() {
     let parsed = parse(
         "scoped-edge.d2",

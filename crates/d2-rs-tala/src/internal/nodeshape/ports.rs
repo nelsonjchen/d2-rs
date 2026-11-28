@@ -97,6 +97,12 @@ impl SnapPoint {
     }
 }
 
+// geo.NewRelativePoint calls TruncateDecimals before Node.getPorts scales
+// and rounds the coordinates. The int conversion also clears negative zero.
+fn truncate_port_percentage(value: f64) -> f64 {
+    ((value * 1_000.0) as i64) as f64 / 1_000.0
+}
+
 fn percentage_snap_points(
     _rect: Rect,
     groups: &[&[(f64, f64)]],
@@ -112,17 +118,9 @@ fn percentage_snap_points(
     let mut result = Vec::new();
     for (group_index, percentages) in groups.iter().enumerate() {
         for (index, (x, y)) in percentages.iter().copied().enumerate() {
-            // Every recovered shape constructs these values through
-            // geo.NewRelativePoint, whose TruncateDecimals helper truncates
-            // each percentage to three decimal places before Node.getPorts
-            // scales and rounds it.
-            // geo.TruncateDecimals converts through int on the pinned
-            // ARM64 oracle (including NaN -> 0 and loss of negative zero).
-            let x = ((x * 1_000.0) as i64) as f64 / 1_000.0;
-            let y = ((y * 1_000.0) as i64) as f64 / 1_000.0;
             result.push(SnapPoint {
-                x_percentage: x,
-                y_percentage: y,
+                x_percentage: truncate_port_percentage(x),
+                y_percentage: truncate_port_percentage(y),
                 side: sides[group_index],
                 index,
                 is_center: center_indices.contains(&global_index),
@@ -141,6 +139,10 @@ fn ordinary_snap_points(rect: Rect) -> Vec<SnapPoint> {
     percentage_snap_points(rect, &[&side, &left, &bottom, &right], &[1, 4, 7, 10])
 }
 
+fn round_table_row_percentage(percentage: f64) -> f64 {
+    (percentage * 10_000.0).round() / 10_000.0
+}
+
 fn table_snap_points(rect: Rect, columns: usize) -> Vec<SnapPoint> {
     if columns == 0 {
         let top = [(0.25, 0.0), (0.5, 0.0), (0.75, 0.0)];
@@ -151,11 +153,11 @@ fn table_snap_points(rect: Rect, columns: usize) -> Vec<SnapPoint> {
     }
 
     let step = 1.0 / (columns as f64 + 1.0);
-    let mut percentage = step * 1.5;
+    let mut percentage = step + step / 2.0;
     let mut left = Vec::new();
     let mut right = Vec::new();
     while percentage < 1.0 {
-        let rounded = (percentage * 10_000.0).round() / 10_000.0;
+        let rounded = round_table_row_percentage(percentage);
         left.push((0.0, rounded));
         right.push((1.0, rounded));
         percentage += step;
@@ -172,6 +174,35 @@ pub(in crate::internal) fn nth_port_on_side(
     side: PortSide,
     index: usize,
 ) -> Option<Port> {
+    if shape == ShapeKind::SqlTable && matches!(side, PortSide::Left | PortSide::Right) {
+        let columns = table_column_count.unwrap_or(0);
+        if index >= columns.max(1) {
+            return None;
+        }
+        let y_percentage = if columns == 0 {
+            0.5
+        } else {
+            // Go's TableColumnPortValue steps through rows so rounding a
+            // requested row agrees with enumerating the complete port list.
+            let step = 1.0 / (columns as f64 + 1.0);
+            let mut percentage = step + step / 2.0;
+            for _ in 0..index {
+                percentage += step;
+            }
+            truncate_port_percentage(round_table_row_percentage(percentage))
+        };
+        return Some(
+            SnapPoint {
+                x_percentage: if side == PortSide::Left { 0.0 } else { 1.0 },
+                y_percentage,
+                side,
+                index,
+                is_center: columns == 0,
+            }
+            .at(rect),
+        );
+    }
+
     ports_with_table_column_count(rect, shape, table_column_count)
         .into_iter()
         .filter(|port| port.side == side)
@@ -965,5 +996,39 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(left, vec![268.0, 313.0, 358.0]);
         assert_eq!(right, left);
+    }
+
+    #[test]
+    fn direct_table_side_lookup_matches_enumerated_ports() {
+        let rect = Rect {
+            origin: Point { x: -10.25, y: 2.5 },
+            size: Size {
+                width: 116.5,
+                height: 5_001.0,
+            },
+        };
+        for columns in [None, Some(0), Some(1), Some(16), Some(97)] {
+            let ports = ports_with_table_column_count(rect, ShapeKind::SqlTable, columns);
+            for expected in ports {
+                let actual = nth_port_on_side(
+                    rect,
+                    ShapeKind::SqlTable,
+                    columns,
+                    expected.side,
+                    expected.index,
+                )
+                .expect("enumerated port has a side index");
+                assert_eq!(actual.point, expected.point);
+                assert_eq!(actual.side, expected.side);
+                assert_eq!(actual.direction, expected.direction);
+                assert_eq!(actual.index, expected.index);
+                assert_eq!(actual.tunnel, expected.tunnel);
+                assert_eq!(actual.is_center, expected.is_center);
+            }
+            for side in [PortSide::Left, PortSide::Right] {
+                let end = columns.unwrap_or(0).max(1);
+                assert!(nth_port_on_side(rect, ShapeKind::SqlTable, columns, side, end).is_none());
+            }
+        }
     }
 }

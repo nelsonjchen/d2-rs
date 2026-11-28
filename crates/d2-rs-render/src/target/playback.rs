@@ -142,6 +142,7 @@ impl TargetShape {
             classes,
             motion_label_top_left,
             motion_label_box,
+            row_reveal,
             pos,
             width,
             height,

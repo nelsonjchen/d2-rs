@@ -1261,7 +1261,11 @@ pub(crate) fn draw_connection(
         } else {
             0.75
         };
-        label_mask = make_label_mask(mask_tl, width, c.label_height, opacity);
+        let caption_opacity = c
+            .motion_label
+            .as_ref()
+            .map_or(1.0, |caption| caption.opacity.0);
+        label_mask = make_label_mask(mask_tl, width, c.label_height, opacity * caption_opacity);
     } else if c.icon.is_some() {
         if let Some(position) = c.get_icon_position() {
             let edge = Position::from_string(c.icon_position.as_deref().unwrap_or("")).is_on_edge();
@@ -1332,6 +1336,10 @@ pub(crate) fn draw_connection(
     if crossing_index.is_some() {
         w.push_str("</g>");
     }
+    let motion_caption = c.motion_label.as_ref().filter(|_| !c.label.is_empty());
+    if let Some(caption) = motion_caption {
+        write!(w, r#"<g opacity="{}">"#, format_float(caption.opacity.0)).unwrap();
+    }
     if !c.label.is_empty() && !c.language.is_empty() {
         let rich_label_link = !c.link.is_empty();
         if rich_label_link {
@@ -1385,6 +1393,9 @@ pub(crate) fn draw_connection(
         if !c.link.is_empty() {
             w.push_str("</a>");
         }
+    }
+    if motion_caption.is_some() {
+        w.push_str("</g>");
     }
     for (is_dst, label) in [(false, &c.src_label), (true, &c.dst_label)] {
         if let Some(label) = label.as_ref().filter(|l| !l.label.is_empty()) {

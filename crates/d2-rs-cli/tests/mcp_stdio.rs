@@ -3,7 +3,7 @@
 //! and d2cli/mcp_{path,transport,render}_test.go.
 
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -216,6 +216,51 @@ fn mcp_reads_multiline_objects_and_legacy_batches_before_eof() {
 
     writeln!(input, "{}", request(4, "ping", json!({}))).unwrap();
     assert_eq!(receive(), json!({"jsonrpc":"2.0","id":4,"result":{}}));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_keeps_frames_after_carriage_returns_on_the_same_input_line() {
+    let mut child = d2()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let first = request(1, "ping", json!({}));
+    let surrogate = r#"{"jsonrpc":"2.0","method":"ping","id":"\ud800"}"#;
+    let multiline = request(3, "ping", json!({}));
+    let next = request(4, "ping", json!({}));
+    let last = request(5, "ping", json!({}));
+    // The following physical line also makes the test fail promptly if the
+    // reader drops a buffered frame while stdin stays open.
+    write!(
+        input,
+        "{first}\r\t{surrogate}\r{multiline:#}\r{next}\r\n{last}\n"
+    )
+    .unwrap();
+    let mut seen = BTreeSet::new();
+    loop {
+        let mut line = String::new();
+        assert!(output.read_line(&mut line).unwrap() > 0);
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let id = &reply["id"];
+        assert_eq!(reply, json!({"jsonrpc":"2.0","id":id,"result":{}}),);
+        assert!(seen.insert(id.to_string()));
+        if *id == 5 {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        [json!(1), json!("�"), json!(3), json!(4), json!(5)]
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect(),
+    );
     drop(input);
     assert!(child.wait().unwrap().success());
 }

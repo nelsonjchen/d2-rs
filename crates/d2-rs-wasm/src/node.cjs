@@ -70,6 +70,7 @@ exported.D2 = class D2 extends BaseD2 {
     super(
       () => exported,
       async () => new Worker(join(__dirname, "d2-worker.node.mjs"), { workerData: { d2WasmModule } }),
+      { isNodeWorker: true },
     );
   }
 };

@@ -272,6 +272,21 @@ fn dash(path: &str, value: f64, width: f64) -> Result<(), String> {
 }
 
 fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
+    if let Some(reveal) = s.row_reveal
+        && (s.shape_type != "sql_table"
+            || s.width <= 0
+            || s.height <= 0
+            || reveal.full_height < s.height
+            || s.columns.as_deref().unwrap_or_default().is_empty()
+            || s.sql_row_height() > s.height as f64)
+    {
+        return Err(invalid(
+            path,
+            "rowReveal",
+            format!("{reveal:?}"),
+            "must describe rows within a growing SQL table",
+        ));
+    }
     if let Some(t) = &s.sketch_fill_transition {
         if !super::sketch::valid_pencil_paint(&t.from) || !super::sketch::valid_pencil_paint(&t.to)
         {
@@ -332,8 +347,17 @@ fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
     )?;
     let stroke =
         super::target_methods::stroke_width_extent(s.stroke_width, s.stroke_width_offset.0);
+    integer_bounds(path, [s.pos.x, s.pos.y], [s.width, s.height], stroke)
+}
+
+fn integer_bounds(
+    path: &str,
+    [x, y]: [i64; 2],
+    [width, height]: [i64; 2],
+    stroke: i64,
+) -> Result<(), String> {
     let half_stroke = stroke / 2 + stroke % 2;
-    for (axis, position, dimension) in [("pos.x", s.pos.x, s.width), ("pos.y", s.pos.y, s.height)] {
+    for (axis, position, dimension) in [("pos.x", x, width), ("pos.y", y, height)] {
         if position.checked_sub(half_stroke).is_none() {
             return Err(invalid(
                 path,
@@ -419,6 +443,25 @@ fn connection_numbers(c: &TargetConnection, path: &str) -> Result<(), String> {
         ));
     }
     opacity(path, c.opacity.0)?;
+    if let Some(caption) = &c.motion_label {
+        if c.label.is_empty() {
+            return Err(invalid(
+                path,
+                "motionLabel",
+                format!("{caption:?}"),
+                "requires a connection caption",
+            ));
+        }
+        let caption_path = format!("{path}.motionLabel");
+        // Caption fills extend beyond the text box.
+        integer_bounds(
+            &caption_path,
+            [caption.x, caption.y],
+            [c.label_width, c.label_height],
+            8,
+        )?;
+        opacity(&caption_path, caption.opacity.0)?;
+    }
     if !c.motion_tip.is_empty()
         && (c.is_curve || !matches!(c.motion_tip.as_str(), "source" | "destination"))
     {

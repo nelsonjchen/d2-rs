@@ -175,11 +175,11 @@ pub(super) fn compound_order_nodes(all_nodes: &[d2_rs_core::NodeId], graph: &Gra
     let _ = (all_nodes, graph);
 }
 
-pub(super) fn compound_order_layers(
+pub(super) fn compound_order_layers<T: Copy + Into<Option<d2_rs_core::NodeId>>>(
     phase: &str,
     iteration: isize,
     crossings: Option<usize>,
-    layers: &[Vec<d2_rs_core::NodeId>],
+    layers: &[Vec<T>],
     all_nodes: &[d2_rs_core::NodeId],
 ) {
     #[cfg(feature = "diagnostic-traces")]
@@ -194,7 +194,14 @@ pub(super) fn compound_order_layers(
             .map(|layer| {
                 layer
                     .iter()
-                    .map(|id| indexes.get(id).copied().expect("ordered node has an index"))
+                    .map(|&id| {
+                        id.into().map(|id| {
+                            indexes
+                                .get(&id)
+                                .copied()
+                                .expect("ordered node has an index")
+                        })
+                    })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();

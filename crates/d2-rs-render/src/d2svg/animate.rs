@@ -300,6 +300,43 @@ pub(crate) fn wrap_timed(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn sampled_caption_controls_svg_viewport_and_mask() {
+        // The authored caption can extend past the free tip of the sample.
+        let target = br#"{
+            "isFolderOnly": true,
+            "steps": [{
+                "isFolderOnly": false,
+                "tweenDurationMS": 40,
+                "tweenFrames": [{
+                    "shapes": [{
+                        "id": "a", "type": "rectangle", "width": 20, "height": 20,
+                        "strokeWidth": 2, "stroke": "black", "opacity": 1
+                    }],
+                    "connections": [{
+                        "id": "edge", "src": "a", "srcArrow": "none", "dstArrow": "none",
+                        "route": [{"x": 20, "y": 10}, {"x": 30, "y": 10}],
+                        "strokeWidth": 2, "stroke": "black", "opacity": 1,
+                        "label": "Request", "fontSize": 16, "labelWidth": 46, "labelHeight": 20,
+                        "labelPosition": "INSIDE_MIDDLE_CENTER",
+                        "motionLabel": {"x": 100, "y": 11, "opacity": 0.35}
+                    }]
+                }]
+            }]
+        }"#;
+        let options = crate::RenderOptions {
+            pad: 0.0,
+            ..Default::default()
+        };
+        let svg = super::super::render_cli_animated(target, &options, false, 100).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        assert!(svg.contains(r#"width="147" height="32" viewBox="-1 -1 147 32""#));
+        assert!(
+            svg.contains(r#"<rect x="98" y="11" width="50" height="20" fill="rgba(0,0,0,0.35)"/>"#)
+        );
+        assert!(svg.contains(r#"<g opacity="0.35"><text x="123" y="27""#));
+    }
+
+    #[test]
     fn sampled_step_preserves_the_authored_endpoint_in_svg_playback() {
         // v0.10.0 d2animate.TestTimelineSampleBoundaries splits the last 34ms
         // between the interpolated board and the exact authored endpoint.
