@@ -98,6 +98,36 @@ try {
     assert.ok((await d2.render(appendixConfig)).includes('class="appendix"'));
     assert.ok(!(await d2.render(appendixConfig, { forceAppendix: false })).includes('class="appendix"'));
 
+    // d2wasm.Compile resolves render defaults and keeps authored config on the root.
+    const configured = `vars: { d2-config: { animate-interval: 100ms; animate-duration: 101ms; scale: 2; force-appendix: true } }
+x: {tooltip: x appendix}
+layers: {details: { y } }`;
+    const authoredOptions = { animateInterval: 100, scale: 2, forceAppendix: true };
+    const fromSource = await d2.compile(configured);
+    for (const [key, value] of Object.entries(authoredOptions)) {
+      assert.equal(fromSource.renderOptions[key], value);
+      assert.equal(fromSource.diagram.config[key], value);
+    }
+    assert.equal(fromSource.diagram.config.animateDuration, 101);
+    assert.equal(Object.hasOwn(fromSource.diagram.layers[0], "config"), false);
+    const disabled = await d2.compile(configured, {
+      animateInterval: 0, animateDuration: 0, scale: -1, forceAppendix: false,
+    });
+    assert.deepEqual(disabled.diagram.config, { ...fromSource.diagram.config, animateDuration: 0 });
+    assert.equal(disabled.renderOptions.animateInterval, 0);
+    assert.equal(disabled.renderOptions.scale, -1);
+    assert.equal(disabled.renderOptions.forceAppendix, false);
+    assert.equal(Object.hasOwn(disabled.renderOptions, "animateDuration"), false);
+
+    const configuredSVG = await d2.renderSVG(configured, { target: "*" });
+    assert.equal((configuredSVG.match(/animation: d2Transition-\S+ 200ms steps\(1,end\) infinite/g) ?? []).length, 2);
+    assert.match(outerSVG(configuredSVG), /\swidth="[^"]+"/);
+    assert.ok(configuredSVG.includes('class="appendix"'));
+    assert.equal(await d2.render(JSON.parse(JSON.stringify(fromSource.diagram)), { target: "*" }), configuredSVG);
+    await assert.rejects(d2.renderSVG(configured, { target: "*", animateInterval: 0 }), {
+      message: "target '*' only supported for animated SVGs",
+    });
+
     const input = {
       fs: { "main.d2": "a; layers: {details: {a}}" },
       inputPath: "main.d2",

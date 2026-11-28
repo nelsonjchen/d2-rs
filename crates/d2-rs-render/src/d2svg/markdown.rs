@@ -12,7 +12,7 @@ use super::color;
 use super::element::{ThemableElement, Theme, resolve_theme_color};
 use super::geo::{Point, go_fnmsub};
 use super::svgtext::{escape_text, format_float};
-use crate::target::{TargetConnection, TargetShape};
+use crate::target::{TargetConnection, TargetMarkdownStrike, TargetShape};
 
 use d2_rs_text::markdown::html_tree as dom;
 #[path = "markdown/measure.rs"]
@@ -95,6 +95,16 @@ impl<'t> MarkdownRenderer<'t> {
         font_name: &str,
         font_size: i64,
     ) -> Result<MarkdownLayout, String> {
+        self.layout_label(markdown, font_name, font_size, None)
+    }
+
+    fn layout_label(
+        &mut self,
+        markdown: &str,
+        font_name: &str,
+        font_size: i64,
+        strike: Option<&TargetMarkdownStrike>,
+    ) -> Result<MarkdownLayout, String> {
         let mut font_family =
             family_from_name(self.font_family.as_deref(), FontFamily::SourceSansPro)?;
         let mono_font_family =
@@ -109,13 +119,32 @@ impl<'t> MarkdownRenderer<'t> {
                 _ => {}
             }
         }
-        let layout = paint::layout_markdown(
-            markdown,
-            &mut self.ruler,
-            font_family,
-            mono_font_family,
-            font_size,
-        )?;
+        let mut layout = |source: &str| {
+            paint::layout_markdown(
+                source,
+                &mut self.ruler,
+                font_family,
+                mono_font_family,
+                font_size,
+            )
+        };
+        let layout = match strike {
+            Some(strike) if strike.progress.0 <= 0.0 => layout(&strike.from)?,
+            Some(strike) if strike.progress.0 < 1.0 => {
+                let previous = strike
+                    .from
+                    .contains(['~', '<'])
+                    .then(|| layout(&strike.from))
+                    .transpose()?;
+                if previous.is_some() && !markdown.contains(['~', '<']) {
+                    paint::tween_strike(previous, None, strike.progress.0)
+                } else {
+                    let current = layout(markdown)?;
+                    paint::tween_strike(previous, Some(current), strike.progress.0)
+                }
+            }
+            _ => layout(markdown)?,
+        };
         self.corpus.push_str(&layout.corpus);
         Ok(layout)
     }
@@ -202,7 +231,12 @@ impl<'t> MarkdownRenderer<'t> {
         s: &TargetShape,
         label_tl: Point,
     ) -> Result<String, String> {
-        let layout = self.layout(&s.label, &s.font_family, s.font_size)?;
+        let layout = self.layout_label(
+            &s.label,
+            &s.font_family,
+            s.font_size,
+            s.markdown_strike.as_deref(),
+        )?;
         Ok(self.render(
             &layout,
             label_tl.x,
@@ -223,7 +257,12 @@ impl<'t> MarkdownRenderer<'t> {
         c: &TargetConnection,
         label_tl: Point,
     ) -> Result<String, String> {
-        let layout = self.layout(&c.label, &c.font_family, c.font_size)?;
+        let layout = self.layout_label(
+            &c.label,
+            &c.font_family,
+            c.font_size,
+            c.markdown_strike.as_deref(),
+        )?;
         Ok(self.render(
             &layout,
             label_tl.x,

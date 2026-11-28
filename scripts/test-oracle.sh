@@ -10,6 +10,14 @@ set -eu
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 
+# Cargo runs native tests by default, so select captures for the same CPU.
+if [ -z "${D2RS_GOARCH:-}" ]; then
+    case "$(uname -m)" in
+        x86_64|amd64) export D2RS_GOARCH=amd64 ;;
+        aarch64|arm64) export D2RS_GOARCH=arm64 ;;
+    esac
+fi
+
 # shellcheck disable=SC2086 # D2RS_REGEN_ARGS is intentionally word-split.
 eval "uv run --no-project python scripts/regen-fixtures.py ${D2RS_REGEN_ARGS:---jobs 4}"
 

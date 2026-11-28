@@ -169,7 +169,13 @@ impl Arena {
         move_x: bool,
         move_y: bool,
     ) {
-        if component.nodes.len() < 2 {
+        if component.nodes.len() < 2
+            || (!move_x && !move_y)
+            || (self.loop_plans.is_empty() && self.compound_endpoints.is_empty())
+            || !component.nodes.iter().any(|node| {
+                self.loop_plans.contains_key(node) || self.compound_endpoints.contains(node)
+            })
+        {
             return;
         }
         let mut placed = Vec::with_capacity(component.nodes.len());
@@ -198,6 +204,8 @@ impl Arena {
                     && overlap_y
                     && (self.loop_plans.contains_key(&node)
                         || self.loop_plans.contains_key(&other)
+                        || self.compound_endpoints.contains(&node)
+                        || self.compound_endpoints.contains(&other)
                         || moved.contains_key(&other));
                 if move_x && overlap_y {
                     x.push(dx);

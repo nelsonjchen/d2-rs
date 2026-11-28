@@ -153,6 +153,13 @@ pub fn sfnt2woff(font_buf: &[u8]) -> Result<Vec<u8>, Sfnt2WoffError> {
     sfnt2woff_with(font_buf, compress_table)
 }
 
+/// `FullWOFF` keeps all SFNT tables and uses Go's best compression without a sync flush.
+pub(crate) fn full_woff(face: &[u8]) -> Result<Vec<u8>, Sfnt2WoffError> {
+    sfnt2woff_with(face, |table| {
+        d2_rs_goflate::zlib_compress(table, d2_rs_goflate::flate::BEST_COMPRESSION)
+    })
+}
+
 /// `SubsetWOFF`: compact a TrueType face for SVG, then encode it without
 /// the legacy sync flush between writing each table and closing its stream.
 pub(crate) fn subset_woff(face: &[u8], chars: &str) -> Result<Vec<u8>, Sfnt2WoffError> {

@@ -100,7 +100,7 @@ fn render_multiboard_validated(
         super::paint_validation::links(diagram)?;
         let mut svg = process(render_validated(diagram, opts)?)?;
         if force_appendix {
-            svg = super::appendix::append(diagram, &opts.master_id, &svg)?;
+            svg = super::appendix::append(diagram, &opts.master_id, &svg, opts.scale)?;
         }
         boards.insert(0, svg);
     }
@@ -502,15 +502,6 @@ pub(crate) fn render_validated(
         upper += "</defs>";
     }
 
-    let dimensions = scale
-        .map(|scale| {
-            format!(
-                r#" width="{}" height="{}""#,
-                (scale * w as f64).ceil() as i64,
-                (scale * h as f64).ceil() as i64
-            )
-        })
-        .unwrap_or_default();
     let alignment = if opts.center == Some(true) {
         "xMidYMid"
     } else {
@@ -519,6 +510,10 @@ pub(crate) fn render_validated(
     let (mut opening, mut xml_tag, mut closing, mut id_attr, mut tag) =
         (String::new(), "", "", "", "g");
     if opts.master_id.is_empty() {
+        let dimensions = scale
+            .map(|scale| super::svgtext::scaled_dimensions(w, h, scale))
+            .transpose()?
+            .unwrap_or_default();
         let version = if opts.omit_version == Some(true) {
             String::new()
         } else {
@@ -1369,7 +1364,18 @@ pub(crate) fn draw_connection(
         } else {
             text.fill = c.get_font_color();
         }
-        underline::write_label(w, text, &c.label, c.label_height as f64, progress);
+        underline::write_label(w, &mut text, &c.label, c.label_height as f64, progress);
+        if let Some(strike) = &c.markdown_strike {
+            underline::write_strike(
+                w,
+                &text,
+                strike,
+                c.label_width as f64,
+                c.font_size as f64,
+                theme,
+                !c.link.is_empty(),
+            );
+        }
         if !c.link.is_empty() {
             w.push_str("</a>");
         }
@@ -1989,11 +1995,22 @@ pub(crate) fn draw_shape(
             text.style = format!("text-anchor:middle;font-size:{}px", s.font_size);
             underline::write_label(
                 w,
-                text,
+                &mut text,
                 &s.label,
                 s.label_height as f64,
                 s.underline_progress.map(|value| value.0),
             );
+            if let Some(strike) = &s.markdown_strike {
+                underline::write_strike(
+                    w,
+                    &text,
+                    strike,
+                    s.label_width as f64,
+                    s.font_size as f64,
+                    theme,
+                    false,
+                );
+            }
         }
     }
     if !s.tooltip.is_empty() && s.tooltip_position_str().is_empty() {

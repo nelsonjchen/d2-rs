@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-// Port of D2 v0.9.0 d2renderers/d2svg/appendix/appendix.go (Append for SVG
+// Port of D2 v0.10.0 d2renderers/d2svg/appendix/appendix.go (AppendRendered for SVG
 // exports with --force-appendix).
 
 use d2_rs_core::stable_sort::StableSort;
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use regex::Regex;
 
 use super::element::ThemableElement;
 use super::render::render_text;
-use super::svgtext::svg_id;
+use super::svgtext::{scaled_dimensions, svg_id};
 use crate::target::{TargetDiagram, TargetShape};
 
 const PAD_TOP: i64 = 50;
@@ -25,8 +26,8 @@ fn regexes() -> &'static (Regex, Regex, Regex, Regex) {
     R.get_or_init(|| {
         (
             Regex::new(r#"viewBox="([0-9\- ]+)""#).unwrap(),
-            Regex::new(r#"width="([.0-9]+)""#).unwrap(),
-            Regex::new(r#"height="([.0-9]+)""#).unwrap(),
+            Regex::new(r#" width="[.0-9]+""#).unwrap(),
+            Regex::new(r#" height="[.0-9]+""#).unwrap(),
             Regex::new(r"<svg(.*?)>").unwrap(),
         )
     })
@@ -99,17 +100,18 @@ fn generate(
     ))
 }
 
-/// appendix.Append.
+/// appendix.AppendRendered.
 pub(crate) fn append(
     diagram: &TargetDiagram,
     diagram_hash: &str,
     input: &[u8],
+    scale: Option<f64>,
 ) -> Result<Vec<u8>, String> {
-    let mut svg = String::from_utf8(input.to_vec()).map_err(|e| e.to_string())?;
+    let svg = std::str::from_utf8(input).map_err(|e| e.to_string())?;
     let (tl, mut br) = diagram.go_bounding_box()?;
     let is_frame = svg.starts_with("<g ");
     let frame = if is_frame {
-        let Some(frame) = super::svgframe::read(&svg) else {
+        let Some(frame) = super::svgframe::read(svg) else {
             return Ok(input.to_vec());
         };
         br.1 = br.1.max(frame.bottom - PAD_TOP);
@@ -131,19 +133,23 @@ pub(crate) fn append(
     separator.stroke = "B2".into();
     appendix = separator.render() + &appendix;
     if let Some(frame) = frame {
-        let Some(resized) = append_to_frame(&svg, &appendix, &frame, tl, br, w, h) else {
+        let Some(resized) = append_to_frame(svg, &appendix, &frame, tl, br, w, h) else {
             return Ok(input.to_vec());
         };
         return Ok(number_icons(diagram, &frame.master_id, resized).into_bytes());
     }
     let (viewbox_re, width_re, height_re, svg_re) = regexes();
-    let viewboxes: Vec<_> = viewbox_re.captures_iter(&svg).take(2).collect();
-    let (outer_match, inner_match) = (viewboxes[0][0].to_owned(), viewboxes[1][0].to_owned());
-    let slice: Vec<String> = viewboxes[1][1].split(' ').map(str::to_owned).collect();
+    let mut viewboxes = viewbox_re.captures_iter(svg);
+    let outer_box = viewboxes.next().ok_or("appendix: missing outer viewBox")?;
+    let inner_box = viewboxes.next().ok_or("appendix: missing inner viewBox")?;
+    let slice: Vec<_> = inner_box[1].split(' ').collect();
+    let [left, top, width, height] = slice.as_slice() else {
+        return Err("appendix: invalid inner viewBox".into());
+    };
     let atoi = |s: &str| s.parse::<i64>().unwrap_or(0);
-    let pad_left = atoi(&slice[0]);
-    let mut viewbox_width = atoi(&slice[2]);
-    let mut viewbox_height = atoi(&slice[3]);
+    let pad_left = atoi(left);
+    let mut viewbox_width = atoi(width);
+    let mut viewbox_height = atoi(height);
     w -= pad_left;
     w += PAD_SIDES * 2;
     if viewbox_width < w {
@@ -151,55 +157,50 @@ pub(crate) fn append(
     }
     viewbox_height += h + PAD_TOP;
     let new_outer = format!(r#"viewBox="0 0 {viewbox_width} {viewbox_height}""#);
-    let new_inner = format!(
-        r#"viewBox="{} {} {viewbox_width} {viewbox_height}""#,
-        slice[0], slice[1]
-    );
-    let mut dimensions_to_update = 2;
-    let outer_svg = svg_re
-        .find(&svg)
-        .map(|m| m.as_str().to_owned())
-        .unwrap_or_default();
-    if width_re.is_match(&outer_svg) {
-        dimensions_to_update += 1;
+    let new_inner = format!(r#"viewBox="{left} {top} {viewbox_width} {viewbox_height}""#);
+    let outer_end = svg_re.find(svg).ok_or("appendix: missing outer SVG")?.end();
+    let (outer, inner) = svg.split_at(outer_end);
+    let mut outer = outer.replacen(&outer_box[0], &new_outer, 1);
+    if width_re.is_match(&outer) {
+        let dimensions = scaled_dimensions(viewbox_width, viewbox_height, scale.unwrap_or(1.0))?;
+        let without_height = height_re.replace_all(&outer, "");
+        outer = width_re
+            .replace_all(&without_height, dimensions.as_str())
+            .into_owned();
     }
-    let widths: Vec<String> = width_re
-        .find_iter(&svg)
-        .take(dimensions_to_update)
-        .map(|m| m.as_str().to_owned())
-        .collect();
-    let heights: Vec<String> = height_re
-        .find_iter(&svg)
-        .take(dimensions_to_update)
-        .map(|m| m.as_str().to_owned())
-        .collect();
-    svg = svg.replacen(&outer_match, &new_outer, 1);
-    svg = svg.replacen(&inner_match, &new_inner, 1);
-    for i in 0..dimensions_to_update {
-        if let (Some(width), Some(height)) = (widths.get(i), heights.get(i)) {
-            svg = svg.replacen(width, &format!(r#"width="{viewbox_width}""#), 1);
-            svg = svg.replacen(height, &format!(r#"height="{viewbox_height}""#), 1);
-        }
-    }
+    let inner = inner.replacen(&inner_box[0], &new_inner, 1);
+    let width = format!(r#" width="{viewbox_width}""#);
+    let height = format!(r#" height="{viewbox_height}""#);
+    let inner = width_re.replacen(&inner, 2, width.as_str());
+    let inner = height_re.replacen(&inner, 2, height.as_str());
     use d2_rs_text::d2fonts::{FontFamily, FontStyle};
     for (face, class, style) in [
-        ("font-regular", "text", FontStyle::Regular),
-        ("font-bold", "text-bold", FontStyle::Bold),
+        ("regular", "text", FontStyle::Regular),
+        ("bold", "text-bold", FontStyle::Bold),
     ] {
-        if !svg.contains(&format!(r#"font-family: "{face}""#)) {
+        let legacy = format!(r#"font-family: "font-{face}""#);
+        let scoped =
+            format!(".{diagram_hash} .{class} {{\n\tfont-family: \"{diagram_hash}-font-{face}\";");
+        if !inner.contains(&legacy) && !inner.contains(&scoped) {
             let encoding =
-                d2_rs_text::d2fonts::font_encoding(FontFamily::SourceSansPro.font(style))
+                d2_rs_text::d2fonts::bundled_full_encoding(FontFamily::SourceSansPro.font(style))
                     .ok_or("appendix: missing bundled font encoding")?;
-            appendix += &format!(
-                "<style type=\"text/css\"><![CDATA[\n.{class} {{\n\tfont-family: \"{face}\";\n}}\n@font-face {{\n\tfont-family: {face};\n\tsrc: url(\"{encoding}\");\n}}\n]]></style>"
-            );
+            write!(
+                appendix,
+                "<style type=\"text/css\"><![CDATA[\n.{class} {{\n\tfont-family: \"font-{face}\";\n}}\n@font-face {{\n\tfont-family: font-{face};\n\tsrc: url(\"{encoding}\");\n}}\n]]></style>"
+            )
+            .unwrap();
         }
     }
-    let closing = svg
+    let closing = inner
         .rfind("</svg></svg>")
         .ok_or("appendix: unterminated svg")?;
-    svg.insert_str(closing, &appendix);
-    Ok(number_icons(diagram, diagram_hash, svg).into_bytes())
+    let out = format!(
+        "{outer}{}{appendix}{}",
+        &inner[..closing],
+        &inner[closing..]
+    );
+    Ok(number_icons(diagram, diagram_hash, out).into_bytes())
 }
 
 fn number_icons(diagram: &TargetDiagram, diagram_hash: &str, mut svg: String) -> String {
@@ -282,6 +283,7 @@ fn append_to_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use serde_json::json;
 
     fn board(link: &str, pretty: &str) -> serde_json::Value {
@@ -310,9 +312,10 @@ mod tests {
         ] {
             let diagram: TargetDiagram = serde_json::from_value(board(link, pretty)).unwrap();
             let svg = super::super::render::render(&diagram, &Default::default()).unwrap();
-            let out =
-                String::from_utf8(append(&diagram, &diagram.hash_id(None).unwrap(), &svg).unwrap())
-                    .unwrap();
+            let out = String::from_utf8(
+                append(&diagram, &diagram.hash_id(None).unwrap(), &svg, None).unwrap(),
+            )
+            .unwrap();
             let (markers, rows) = out.split_once("<g class=\"appendix\"").unwrap();
             assert_eq!(numbers(markers), [1, 2, 3]);
             assert_eq!(numbers(rows), [1, 2, 3]);
@@ -325,6 +328,51 @@ mod tests {
         let diagram: TargetDiagram =
             serde_json::from_value(board("", "stale pretty link")).unwrap();
         assert_eq!(diagram.shapes_slice()[0].appendix_link_text(), "");
+    }
+
+    #[test]
+    fn standalone_appendix_reuses_scoped_faces_and_preserves_display_scale() {
+        // v0.10.0 appendix/fonts_test.go: the scoped bold face serves the
+        // badges, and the regular face covers the previously hidden tooltip.
+        let diagram: TargetDiagram = serde_json::from_value(json!({"shapes": [{
+            "id": "api", "type": "rectangle", "width": 101, "height": 63,
+            "opacity": 1, "strokeWidth": 2, "stroke": "N1", "fill": "N7",
+            "label": "API", "labelWidth": 22, "labelHeight": 18, "fontSize": 16,
+            "color": "N1", "bold": true, "tooltip": "Verify office traffic: Ж é 漢"
+        }]}))
+        .unwrap();
+        let opts = super::super::render::RenderOpts {
+            scale: Some(0.5),
+            ..Default::default()
+        };
+        let input = super::super::render::render(&diagram, &opts).unwrap();
+        let output = append(
+            &diagram,
+            &diagram.hash_id(None).unwrap(),
+            &input,
+            opts.scale,
+        )
+        .unwrap();
+        let svg = std::str::from_utf8(&output).unwrap();
+        let (_, appendix) = svg.split_once(r#"<g class="appendix""#).unwrap();
+        assert!(!appendix.contains(r#"font-family: "font-bold""#));
+        assert!(appendix.contains(r#"font-family: "font-regular""#));
+        let (_, encoded) = appendix
+            .split_once("data:application/font-woff;base64,")
+            .unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.split('"').next().unwrap())
+            .unwrap();
+        assert_eq!(&bytes[..4], b"wOFF");
+
+        let doc = roxmltree::Document::parse(svg).unwrap();
+        let outer = doc.root_element();
+        let inner = outer.first_element_child().unwrap();
+        for dimension in ["width", "height"] {
+            let display: i64 = outer.attribute(dimension).unwrap().parse().unwrap();
+            let canvas: i64 = inner.attribute(dimension).unwrap().parse().unwrap();
+            assert_eq!(display, (canvas + 1) / 2);
+        }
     }
 
     #[test]

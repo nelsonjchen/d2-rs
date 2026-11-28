@@ -15,6 +15,7 @@ mod bend_index;
 mod bends;
 mod box_layout;
 pub mod codec;
+mod compound;
 mod fixed_layout;
 mod force_layout;
 mod go_math;
@@ -152,6 +153,10 @@ impl ElkAlgorithm {
         matches!(self, Self::Force | Self::Stress | Self::MrTree)
     }
 
+    const fn routes_native_compound_edges(self) -> bool {
+        self.routes_native_self_loops() || matches!(self, Self::Radial)
+    }
+
     /// Parses an ELK algorithm spelling.
     pub fn parse(value: &str) -> Result<Self, LayoutError> {
         // elk-go AlgorithmRegistry.BySuffix: exact IDs or unique dot-boundary
@@ -253,14 +258,22 @@ pub fn layout_elk_graph_with_force_pipeline(
     graph: &mut ElkGraph,
     options: ElkOptions,
 ) -> Result<(), LayeringError> {
-    layout_utility_wire(graph, options, |g, o| force_layout::layout(g, o, false))
+    layout_utility_wire(graph, options, |graph, options| {
+        compound::layout(graph, options, ElkAlgorithm::Force, |g, o, placement| {
+            force_layout::layout(g, o, false, placement)
+        })
+    })
 }
 /// Runs source Stress initialization and localized majorization natively.
 pub fn layout_elk_graph_with_stress_pipeline(
     graph: &mut ElkGraph,
     options: ElkOptions,
 ) -> Result<(), LayeringError> {
-    layout_utility_wire(graph, options, |g, o| force_layout::layout(g, o, true))
+    layout_utility_wire(graph, options, |graph, options| {
+        compound::layout(graph, options, ElkAlgorithm::Stress, |g, o, placement| {
+            force_layout::layout(g, o, true, placement)
+        })
+    })
 }
 /// Runs native SPoRE overlap removal with source tree growth.
 pub fn layout_elk_graph_with_spore_overlap_pipeline(
@@ -281,19 +294,23 @@ pub fn layout_elk_graph_with_mrtree_pipeline(
     graph: &mut ElkGraph,
     options: ElkOptions,
 ) -> Result<(), LayeringError> {
-    layout_utility_wire(graph, options, mrtree::layout)
+    layout_utility_wire(graph, options, |graph, options| {
+        compound::layout(graph, options, ElkAlgorithm::MrTree, mrtree::layout)
+    })
 }
 /// Runs the source Radial provider with native wedge placement and compactors.
 pub fn layout_elk_graph_with_radial_pipeline(
     graph: &mut ElkGraph,
     options: ElkOptions,
 ) -> Result<(), LayeringError> {
-    layout_utility_wire(graph, options, radial_layout::layout)
+    layout_utility_wire(graph, options, |graph, options| {
+        compound::layout(graph, options, ElkAlgorithm::Radial, radial_layout::layout)
+    })
 }
 fn layout_utility_wire(
     graph: &mut ElkGraph,
     options: ElkOptions,
-    execute: fn(&mut ElkGraph, ElkOptions) -> Result<(), LayeringError>,
+    execute: impl FnOnce(&mut ElkGraph, ElkOptions) -> Result<(), LayeringError>,
 ) -> Result<(), LayeringError> {
     // Codec.importSections infers shapes only for one ordinary section whose
     // two shape references are both absent. Newly generated sections differ.
@@ -528,14 +545,74 @@ fn layout_elk_graph_with_edge_bindings(
     // extent to every descendant would mirror each child against the wrong
     // frame.
     let axis_min = 0.0;
-    let axis_max = publication_axis_width(&arena, root);
+    let mut axis_max = publication_axis_width(&arena, root);
     let edge_containers = edge_container_ids(graph, wire_edges);
-    let root_padding = source_root_padding.unwrap_or(crate::layered::GraphPadding {
+    let mut root_padding = source_root_padding.unwrap_or(crate::layered::GraphPadding {
         top: 12.0,
         right: 12.0,
         bottom: 12.0,
         left: 12.0,
     });
+    let root_size = &arena.graphs[root as usize];
+    let (root_width, root_height) = if vertical_direction {
+        (
+            root_size.width + root_padding.top + root_padding.bottom,
+            root_size.height + root_padding.left + root_padding.right,
+        )
+    } else {
+        (
+            root_size.width + root_padding.left + root_padding.right,
+            root_size.height + root_padding.top + root_padding.bottom,
+        )
+    };
+    let (min_width, min_height) = utility::minimum(&graph.layout_options);
+    let (width, height) = if includes_children {
+        // HierarchicalNodeResizer runs for the top graph as well. Resolve
+        // minimums and alignment in the pre-transform frame, then transfer
+        // Graph.Offset and padding to root nodes, labels, and edge sections.
+        let dx = (min_width - root_width).max(0.0);
+        let dy = (min_height - root_height).max(0.0);
+        if dx > 0.0 || dy > 0.0 {
+            let alignment = utility::option(&graph.layout_options, "contentAlignment")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let has = |token| {
+                alignment
+                    .split(|c: char| c.is_whitespace() || "[],".contains(c))
+                    .any(|value| value == token)
+            };
+            let displacement = |delta, center, end| {
+                if has(center) {
+                    delta / 2.0
+                } else if has(end) {
+                    delta
+                } else {
+                    0.0
+                }
+            };
+            let shift_x = displacement(dx, "H_CENTER", "H_RIGHT");
+            let shift_y = displacement(dy, "V_CENTER", "V_BOTTOM");
+            arena.graphs[root as usize].offset_y += shift_y;
+            if vertical_direction {
+                root_padding.top += shift_x;
+            } else {
+                root_padding.left += shift_x;
+            }
+            if matches!(direction.as_str(), "LEFT" | "UP") {
+                axis_max += dx - 2.0 * shift_x;
+            }
+        }
+        let (width, height) = (root_width.max(min_width), root_height.max(min_height));
+        if vertical_direction {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    } else if vertical_direction {
+        (root_height, root_width)
+    } else {
+        (root_width, root_height)
+    };
 
     let node_positions = arena
         .nodes
@@ -830,27 +907,13 @@ fn layout_elk_graph_with_edge_bindings(
         }
     }
     publish_ports(&mut graph.children, &port_positions);
-    let root_size = &arena.graphs[root as usize];
-    let (width, height) = if matches!(direction.as_str(), "DOWN" | "UP") {
-        (
-            root_size.height + root_padding.left + root_padding.right,
-            root_size.width + root_padding.top + root_padding.bottom,
-        )
-    } else {
-        (
-            root_size.width + root_padding.left + root_padding.right,
-            root_size.height + root_padding.top + root_padding.bottom,
-        )
-    };
     // Codec.transferShape publishes the original root location plus the
     // zero root offset. Keep that addition: -0 + +0 publishes positive zero.
     graph.x = Some(graph.x.unwrap_or(0.0) + 0.0);
     graph.y = Some(graph.y.unwrap_or(0.0) + 0.0);
     // Original transferrer.applyParentNodeLayout calls ElkUtil.ResizeNode:
-    // root MINIMUM_SIZE constraints affect its published dimensions even
-    // though the placement arena's own content bounds remain unchanged.
+    // apply minimum dimensions again in the model's original orientation.
     if !property::flag(&graph.layout_options, "nodeSize.fixedGraphSize", false) {
-        let (min_width, min_height) = utility::minimum(&graph.layout_options);
         graph.width = Some(width.max(min_width));
         graph.height = Some(height.max(min_height));
     } else {
@@ -3717,7 +3780,10 @@ fn layout_with_wire_pipeline(
     validate_options(elk_options)?;
     let mut elk = graph_to_elk_graph(graph, &graph.node_labels, elk_options);
     execute(&mut elk, elk_options).map_err(|error| {
-        if matches!(error, LayeringError::Provider { .. }) {
+        if matches!(
+            error,
+            LayeringError::Provider { .. } | LayeringError::CompoundRoute(_)
+        ) {
             // Preserve elk-go Engine -> LayoutJSON -> d2elklayout contexts.
             // A provider rejection is a user-input diagnostic, not a broken
             // routing invariant.
@@ -3841,7 +3907,7 @@ fn layout_with_wire_pipeline(
     // The wire solver already routed to the table's fixed/dynamic ports.
     // d2elklayout preserves these endpoints while removing outside margins;
     // recomputing them from the shrunken table moves column attachments.
-    let keep_routes = options::mr_tree_routes(graph, &elk, elk_options);
+    let keep_routes = options::preserved_routes(graph, &elk, elk_options);
     options::trim_mr_tree_routes(graph, &mut result, &keep_routes);
     shape_trace::trace_routes(graph, &mut result);
     if elk_options.layered.edge_routing != Some("POLYLINE") {
@@ -3853,9 +3919,7 @@ fn layout_with_wire_pipeline(
     for (id, _) in graph.edges() {
         result.route_curves.insert(id, graph.edge_is_curve(id));
     }
-    if elk_options.algorithm.routes_native_self_loops() {
-        loop_label::clear_bends(graph, &mut result);
-    }
+    loop_label::clear_bends(graph, &mut result);
     result.report.warnings.insert(
         0,
         if elk_options.algorithm == ElkAlgorithm::Fixed {

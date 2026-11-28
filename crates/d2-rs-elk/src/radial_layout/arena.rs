@@ -29,7 +29,7 @@ pub(super) struct Arena {
     pub ids: BTreeMap<String, usize>,
 }
 impl Arena {
-    pub fn import(graph: &ElkGraph, micro: bool) -> Self {
+    pub fn import(graph: &ElkGraph, micro: bool, placement: &crate::compound::Placement) -> Self {
         let mut nodes = vec![];
         let mut ids = BTreeMap::new();
         let mut endpoints = BTreeMap::new();
@@ -87,7 +87,7 @@ impl Arena {
             y: graph.y.unwrap_or(0.0),
             width: graph.width.unwrap_or(0.0),
             height: graph.height.unwrap_or(0.0),
-            children: graph.children.clone(),
+            children: Vec::new(),
             edges: vec![],
             ports: vec![],
             labels: vec![],
@@ -101,6 +101,17 @@ impl Arena {
             &mut endpoints,
             &mut ports,
         );
+        for child in &graph.children {
+            let index = insert(
+                child,
+                Some(0),
+                &mut nodes,
+                &mut ids,
+                &mut endpoints,
+                &mut ports,
+            );
+            nodes[0].children.push(index);
+        }
         let containers = crate::edge_container_ids(graph, &graph.edges);
         let mut edges = vec![];
         let mut port_incoming = BTreeMap::<String, Vec<usize>>::new();
@@ -115,25 +126,27 @@ impl Arena {
                 .iter()
                 .filter_map(|id| endpoints.get(id).map(|x| x.0))
                 .collect();
-            for &(source, is_port) in &sources {
-                if !is_port {
-                    nodes[source].outgoing.push(e)
-                }
-            }
-            for target in &wire.targets {
-                if let Some(&(n, is_port)) = endpoints.get(target) {
-                    if is_port {
-                        port_incoming.entry(target.clone()).or_default().push(e)
-                    } else {
-                        nodes[n].incoming.push(e)
-                    }
-                }
-            }
             edges.push(Edge {
                 sources,
                 targets,
                 container: ids.get(&containers[e]).copied().unwrap_or(0),
             });
+        }
+        for index in crate::compound::incidence_order(&graph.edges, placement) {
+            for &(source, is_port) in &edges[index].sources {
+                if !is_port {
+                    nodes[source].outgoing.push(index);
+                }
+            }
+            for target in &graph.edges[index].targets {
+                if let Some(&(n, is_port)) = endpoints.get(target) {
+                    if is_port {
+                        port_incoming.entry(target.clone()).or_default().push(index);
+                    } else {
+                        nodes[n].incoming.push(index);
+                    }
+                }
+            }
         }
         for (n, port_ids) in ports {
             for id in port_ids {

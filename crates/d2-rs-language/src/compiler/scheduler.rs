@@ -110,12 +110,14 @@ impl Compiler {
         }
         let post_start = self.lazy_post_targets.len();
         let inherit_start = self.inheriting_boards.len();
+        let map = context.read().scope_map.unwrap();
         let has_glob = context.read().key.as_ref().unwrap().read().has_glob();
         if (has_glob || !self.glob_ref_context_stack.is_empty())
             && !self.reserve_glob_work(self.glob_source(Some(&context)).as_ref(), 1)
         {
             return;
         }
+        let mut board_connection = None;
         if has_glob {
             if self
                 .glob_ref_context_stack
@@ -124,12 +126,24 @@ impl Compiler {
             {
                 return;
             }
+            let in_boards = self.is_board_group(map)
+                && Self::connects_in_boards(&context.read().key.as_ref().unwrap().read());
+            let declared = in_boards && self.get_glob_context(&context).is_none();
             self.glob_ref_context_stack.push(context.clone());
-            self.ensure_glob_context(context.clone());
+            let glob = self.ensure_glob_context(context.clone());
+            if in_boards {
+                board_connection = Some((glob, declared));
+            }
         }
-        let map = context.read().scope_map.unwrap();
         let old_version = self.version(map);
-        if context
+        if let Some((glob, declared)) = board_connection {
+            if declared {
+                // The board copy compares equal to its declaration for recursion checks.
+                self.glob_ref_context_stack.pop();
+                self.apply_in_boards(map, glob);
+                self.glob_ref_context_stack.push(context.clone());
+            }
+        } else if context
             .read()
             .key
             .as_ref()

@@ -195,10 +195,15 @@ fn metadata_requires_a_link_budget() {
         build(&d, &options).unwrap_err().to_string(),
         "scene: options field \"linkBudget\" has invalid value {0 0}: must provide positive MaxRegions and MaxStringBytes for link/tooltip metadata"
     );
-    let document = build(&d, &probe_options()).expect("build");
+    let options = Options {
+        scale: Some(0.5),
+        ..probe_options()
+    };
+    let document = build(&d, &options).expect("build");
     let links = document.links.expect("links");
     assert_eq!(links[0].url, "https://example.com");
-    // A bare link has no appendix text, so no badge layout exists.
+    // D2 v0.10.0 uses the raw link when PrettyLink is empty
+    // (d2target/d2target.go:968 and d2scenebuild/metadata.go:77).
     let ids: Vec<&str> = document
         .root
         .as_ref()
@@ -207,7 +212,15 @@ fn metadata_requires_a_link_budget() {
         .iter()
         .map(|n| n.id.as_str())
         .collect();
-    assert!(!ids.contains(&"appendix"));
+    assert!(ids.contains(&"appendix:shape:0:link") && ids.contains(&"appendix"));
+    assert_eq!(
+        document.logical_width,
+        (document.view_box.width * 0.5).ceil()
+    );
+    assert_eq!(
+        document.logical_height,
+        (document.view_box.height * 0.5).ceil()
+    );
     // A tooltip adds an appendix row, which numbers both badges.
     let mut shape = rectangle("a", 0, "x");
     shape["link"] = "https://example.com".into();

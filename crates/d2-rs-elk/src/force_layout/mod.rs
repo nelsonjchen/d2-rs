@@ -7,13 +7,14 @@ mod logarithm;
 mod loops;
 mod model;
 mod stress;
+use crate::compound::Placement;
 use crate::layered::JavaRandom;
 use crate::property::{enum_value, flag, integer, number};
 use crate::self_loops::{self, Plan};
-use crate::utility::{layout_default_children, minimum, option, padding};
+use crate::utility::{layout_children_with_placement, minimum, option, padding};
 use crate::{ElkEdgeSection, ElkGraph, ElkOptions, ElkPoint, LayeringError};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Default, Debug)]
 struct V {
     x: f64,
@@ -84,6 +85,7 @@ struct Arena {
     edges: Vec<Edge>,
     nodes: usize,
     loop_plans: BTreeMap<usize, Plan>,
+    compound_endpoints: BTreeSet<usize>,
 }
 struct Config {
     model: String,
@@ -135,12 +137,13 @@ fn priority(options: Option<&Value>) -> i32 {
     options.and_then(|v| integer(v, "priority")).unwrap_or(1)
 }
 impl Arena {
-    fn import(graph: &ElkGraph) -> Result<Self, LayeringError> {
+    fn import(graph: &ElkGraph, placement: &Placement) -> Result<Self, LayeringError> {
         let mut arena = Self {
             particles: vec![],
             edges: vec![],
             nodes: graph.children.len(),
             loop_plans: BTreeMap::new(),
+            compound_endpoints: BTreeSet::new(),
         };
         let mut ids = BTreeMap::new();
         for (i, node) in graph.children.iter().enumerate() {
@@ -186,6 +189,9 @@ impl Arena {
                 };
                 if source == target {
                     continue;
+                }
+                if placement.projected_edges.contains(&edge.id) {
+                    arena.compound_endpoints.extend([source, target]);
                 }
                 let index = arena.edges.len();
                 let mut labels = vec![];
@@ -529,8 +535,9 @@ impl Arena {
 }
 pub(crate) fn layout(
     graph: &mut ElkGraph,
-    options: ElkOptions,
+    _options: ElkOptions,
     is_stress: bool,
+    placement: &Placement,
 ) -> Result<(), LayeringError> {
     if graph.children.is_empty() {
         graph.x = Some(graph.x.unwrap_or(0.0));
@@ -539,20 +546,19 @@ pub(crate) fn layout(
         graph.height = Some(graph.height.unwrap_or(0.0));
         return Ok(());
     }
-    let consumed = layout_default_children(graph, options)?;
+    let consumed = layout_children_with_placement(graph, placement)?;
     let interactive = flag(&graph.layout_options, "interactive", false);
     if !flag(&graph.layout_options, "omitNodeMicroLayout", false) {
         crate::rectpacking::micro::apply(graph, &consumed);
     }
     if !is_stress || !interactive {
         let mut cfg = Config::new(&graph.layout_options);
-        let mut a = Arena::import(graph)?;
+        let mut a = Arena::import(graph, placement)?;
         let mut components = a.split(cfg.separate);
         for c in &mut components {
             a.force(c, &mut cfg);
-            if a.arrange_loops(c) {
-                a.separate_footprints(c, cfg.spacing, |_| true, true, true);
-            }
+            a.arrange_loops(c);
+            a.separate_footprints(c, cfg.spacing, |_| true, true, true);
         }
         let combined = a.recombine(components, &cfg);
         a.apply(
@@ -566,7 +572,7 @@ pub(crate) fn layout(
     }
     if is_stress {
         let cfg = Config::new(&graph.layout_options);
-        let mut a = Arena::import(graph)?;
+        let mut a = Arena::import(graph, placement)?;
         let components = a.split(cfg.separate);
         let dimension = enum_value(
             &graph.layout_options,
@@ -582,15 +588,13 @@ pub(crate) fn layout(
             }
             if c.nodes.len() > 1 {
                 a.majorize(c, graph, &dimension, cfg.spacing);
-                if has_loops {
-                    a.separate_footprints(
-                        c,
-                        cfg.spacing,
-                        |n| !fixed(n),
-                        dimension != "Y",
-                        dimension != "X",
-                    );
-                }
+                a.separate_footprints(
+                    c,
+                    cfg.spacing,
+                    |n| !fixed(n),
+                    dimension != "Y",
+                    dimension != "X",
+                );
                 for &l in &c.labels {
                     a.refresh(l);
                 }

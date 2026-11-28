@@ -148,3 +148,79 @@ fn fmt_stdout_keeps_unchanged_input_and_check_uses_environment() {
         assert_eq!(result.stdout, stdout, "{result:?}");
     }
 }
+
+#[test]
+fn fmt_diff_preserves_files_and_reports_check_failure() {
+    // D2 v0.10.0 d2cli/fmt.go emits one relative-path patch per changed input.
+    let root = std::env::temp_dir().join(format!("d2-fmt-diff-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("first.d2"), b"a->b\n").unwrap();
+    fs::write(root.join("second.d2"), b"c->d\n").unwrap();
+    fs::write(root.join("unchanged.d2"), b"e -> f\n").unwrap();
+    let expected = b"--- a/first.d2\n+++ b/first.d2\n@@ -1 +1 @@\n-a->b\n+a -> b\n\
+                     --- a/second.d2\n+++ b/second.d2\n@@ -1 +1 @@\n-c->d\n+c -> d\n";
+    // pflag v1.1.0 emits type-specific errors for scalar values.
+    for (option, flag, reason) in [
+        ("--diff=maybe", "--diff", "must be true or false"),
+        ("--pad=maybe", "--pad", "must be an integer"),
+        ("--scale=maybe", "--scale", "must be a number"),
+    ] {
+        let invalid = d2(&root, &[], &["fmt", option, "first.d2"]);
+        assert_eq!(invalid.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8(invalid.stderr).unwrap(),
+            format!(
+                "err: bad usage: failed to parse flags: invalid argument \"maybe\" for \"{flag}\" flag: {reason}\nerr: Run with --help to see usage.\n"
+            )
+        );
+        assert!(invalid.stdout.is_empty());
+    }
+    for (check, code, stderr) in [
+        ("--check=false", 0, &b""[..]),
+        (
+            "--check",
+            1,
+            &b"err: found 2 unformatted files. Run d2 fmt to fix.\n"[..],
+        ),
+    ] {
+        let result = d2(
+            &root,
+            &[],
+            &[
+                "fmt",
+                "--diff",
+                check,
+                "first.d2",
+                "unchanged.d2",
+                "second.d2",
+            ],
+        );
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        assert_eq!(result.stdout, expected);
+        assert_eq!(result.stderr, stderr);
+        assert_eq!(fs::read(root.join("first.d2")).unwrap(), b"a->b\n");
+        assert_eq!(fs::read(root.join("second.d2")).unwrap(), b"c->d\n");
+        assert_eq!(fs::read(root.join("unchanged.d2")).unwrap(), b"e -> f\n");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fmt_diff_marks_an_unterminated_stdin_line() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+        .args(["--diff", "fmt", "-"])
+        .env_remove("D2_CHECK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"a->b").unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"--- a/stdin\n+++ b/stdin\n@@ -1 +1 @@\n-a->b\n\\ No newline at end of file\n+a -> b\n"
+    );
+    assert!(result.stderr.is_empty());
+}

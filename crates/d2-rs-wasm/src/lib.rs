@@ -1327,6 +1327,9 @@ struct SourceLayoutOptions {
     /// Normalized public response options; never passed to source layout/render.
     #[serde(default)]
     public_render_options: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Public compile override for the root step transition duration.
+    #[serde(default)]
+    animate_duration: Option<i64>,
     /// Virtual source path used for relative import resolution.
     #[serde(default)]
     path: Option<String>,
@@ -2112,7 +2115,8 @@ fn target_metadata(
         .collect::<Result<Vec<_>, String>>()?;
     let (board_name, root_label, is_root) =
         source_board_metadata_in(board_compiler, *board_root, options)?;
-    let source_config = config.clone().unwrap_or_default();
+    let empty = compiler::DiagramConfig::default();
+    let source_config = config.as_ref().unwrap_or(&empty);
     let render_options = RenderOptions {
         target_root_label: root_label,
         theme_id: options.theme_id.or(source_config.theme_id),
@@ -2169,10 +2173,32 @@ fn target_metadata(
         None => None,
     };
     let diagram_config = if is_root {
-        Some(
+        let mut value =
             d2_rs_render::target_config_metadata(config.as_ref(), &render_options, sketch)
-                .map_err(|e| e.to_string())?,
-        )
+                .map_err(|e| e.to_string())?;
+        if let Some(fields) = value.as_object_mut() {
+            // d2lib retains authored render config on the root target.
+            // d2compiler replaces the transition duration with its compile override.
+            let duration = options.animate_duration.or(source_config.animate_duration);
+            fields.extend(
+                [
+                    (
+                        "animateInterval",
+                        serde_json::json!(source_config.animate_interval),
+                    ),
+                    ("animateDuration", serde_json::json!(duration)),
+                    ("scale", serde_json::json!(source_config.scale)),
+                    (
+                        "forceAppendix",
+                        serde_json::json!(source_config.force_appendix),
+                    ),
+                ]
+                .into_iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (key.to_owned(), value)),
+            );
+        }
+        Some(value)
     } else {
         None
     };

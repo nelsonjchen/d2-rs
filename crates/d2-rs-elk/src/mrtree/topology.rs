@@ -4,7 +4,11 @@
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
 impl Arena {
-    pub(super) fn import(w: &ElkGraph, cfg: Config) -> (Self, Graph) {
+    pub(super) fn import(
+        w: &ElkGraph,
+        cfg: Config,
+        placement: &crate::compound::Placement,
+    ) -> (Self, Graph) {
         let mut a = Self {
             nodes: vec![],
             edges: vec![],
@@ -30,8 +34,10 @@ impl Arena {
                 visible_size: n.size,
             }));
         }
+        let edge_order = crate::compound::incidence_order(&w.edges, placement);
         for source in 0..w.children.len() {
-            for (i, e) in w.edges.iter().enumerate() {
+            for i in edge_order.clone() {
+                let e = &w.edges[i];
                 let Some((&s, &t)) = e
                     .sources
                     .first()

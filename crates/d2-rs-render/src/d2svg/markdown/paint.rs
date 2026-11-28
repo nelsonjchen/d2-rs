@@ -16,16 +16,17 @@ use super::ruler::{self, FontSpec, Ruler};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ColorRole {
+    // Go sorts strike boundaries by the string value of their paint role.
     None,
-    Foreground,
-    ForegroundStroke,
-    Muted,
-    MutedStroke,
     Accent,
     Border,
     BorderMuted,
     Canvas,
     CanvasSubtle,
+    Foreground,
+    ForegroundStroke,
+    Muted,
+    MutedStroke,
     NeutralMuted,
 }
 
@@ -143,6 +144,67 @@ pub(crate) struct MarkdownLayout {
     pub height: i64,
     pub primitives: Vec<Primitive>,
     pub corpus: String,
+}
+
+/// textmeasure.tweenMarkdownStrike. Sweep the old and new strike boundaries
+/// together so their intersection stays inked as either end moves.
+pub(super) fn tween_strike(
+    previous: Option<MarkdownLayout>,
+    current: Option<MarkdownLayout>,
+    progress: f64,
+) -> MarkdownLayout {
+    struct Boundary {
+        y: f64,
+        x: f64,
+        paint: ColorRole,
+        old: i32,
+        new: i32,
+    }
+    let mut edges = Vec::new();
+    for (is_old, layout) in [(true, previous.as_ref()), (false, current.as_ref())] {
+        for p in layout.into_iter().flat_map(|layout| &layout.primitives) {
+            if p.kind != PrimitiveKind::Rect || !p.line_through || p.width <= 0.0 {
+                continue;
+            }
+            for (x, step) in [(p.x, 1), (p.x + p.width, -1)] {
+                edges.push(Boundary {
+                    y: p.y,
+                    x,
+                    paint: p.fill_role,
+                    old: if is_old { step } else { 0 },
+                    new: if is_old { 0 } else { step },
+                });
+            }
+        }
+    }
+    edges.sort_unstable_by(|a, b| {
+        a.y.total_cmp(&b.y)
+            .then(a.paint.cmp(&b.paint))
+            .then(a.x.total_cmp(&b.x))
+    });
+    let mut frame = current.or(previous).expect("a strike needs a label");
+    frame
+        .primitives
+        .retain(|p| p.kind != PrimitiveKind::Rect || !p.line_through);
+    let (mut old, mut new) = (0, 0);
+    for pair in edges.windows(2) {
+        let edge = &pair[0];
+        old += edge.old;
+        new += edge.new;
+        let fraction = match (old == 0, new == 0) {
+            (true, true) => continue,
+            (true, false) => progress,
+            (false, true) => 1.0 - progress,
+            (false, false) => 1.0,
+        };
+        let width = (pair[1].x - edge.x) * fraction;
+        if width > 0.0 {
+            let mut strike = Primitive::rect(edge.x, edge.y, width, 1.0, edge.paint);
+            strike.line_through = true;
+            frame.primitives.push(strike);
+        }
+    }
+    frame
 }
 
 /// markdownPaintContext.
@@ -588,6 +650,7 @@ impl Painter<'_> {
                             )
                         });
                     span.width = cursor_x + token.width - span.x;
+                    span.line_through = true;
                     decoration_spans.insert(token.decoration_group, span);
                 }
                 cursor_x += token.width;

@@ -56,12 +56,9 @@ fn boolean(value: &str) -> Option<bool> {
 }
 
 pub fn validate_lsp_stdio(value: &str) -> Result<(), String> {
-    boolean(value).map(|_| ()).ok_or_else(|| {
-        usage(format!(
-            "failed to parse flags: invalid argument {} for \"--stdio\" flag: must be true or false",
-            quote(value)
-        ))
-    })
+    boolean(value)
+        .map(|_| ())
+        .ok_or_else(|| invalid_argument("--stdio", value, "must be true or false"))
 }
 
 // strconv.ParseInt(..., 0, 64), including base prefixes and Go underscore rules.
@@ -121,40 +118,42 @@ fn integer(value: &str, infer_base: bool) -> Result<i64, &'static str> {
 }
 
 fn validate(flag: &Flag, value: &str) -> Result<(), String> {
-    if flag.kind == "Int64Slice" {
-        for item in value.split(',') {
-            if let Err(reason) = integer(item, true) {
-                return Err(invalid_value(flag, value, "ParseInt", item, reason));
+    // pflag v1.1.0 replaces strconv errors for scalar flags. Int64Slice
+    // still exposes the underlying diagnostic and names the failing item.
+    let reason = match flag.kind.as_str() {
+        "Bool" if boolean(value).is_none() => "must be true or false",
+        "Int64" if integer(value, true).is_err() => "must be an integer",
+        "Float64" if d2_rs_core::parse_d2_float_result(value).is_err() => "must be a number",
+        "Int64Slice" => {
+            for item in value.split(',') {
+                if let Err(reason) = integer(item, true) {
+                    return Err(invalid_argument(
+                        &flag_name(flag),
+                        value,
+                        &format!("strconv.ParseInt: parsing {}: {reason}", quote(item)),
+                    ));
+                }
             }
+            return Ok(());
         }
-        return Ok(());
-    }
-    let result = match flag.kind.as_str() {
-        "Bool" => boolean(value)
-            .map(|_| ())
-            .ok_or(("ParseBool", "invalid syntax")),
-        "Int64" => integer(value, true)
-            .map(|_| ())
-            .map_err(|reason| ("ParseInt", reason)),
-        "Float64" => d2_rs_core::parse_d2_float_result(value)
-            .map(|_| ())
-            .map_err(|reason| ("ParseFloat", reason)),
-        _ => Ok(()),
+        _ => return Ok(()),
     };
-    result.map_err(|(parser, reason)| invalid_value(flag, value, parser, value, reason))
+    Err(invalid_argument(&flag_name(flag), value, reason))
 }
 
-fn invalid_value(flag: &Flag, value: &str, parser: &str, parsed: &str, reason: &str) -> String {
-    let name = if flag.short.is_empty() {
+fn flag_name(flag: &Flag) -> String {
+    if flag.short.is_empty() {
         format!("--{}", flag.name)
     } else {
         format!("-{}, --{}", flag.short, flag.name)
-    };
+    }
+}
+
+fn invalid_argument(name: &str, value: &str, reason: &str) -> String {
     usage(format!(
-        "failed to parse flags: invalid argument {} for {} flag: strconv.{parser}: parsing {}: {reason}",
+        "failed to parse flags: invalid argument {} for {} flag: {reason}",
         quote(value),
-        quote(&name),
-        quote(parsed)
+        quote(name),
     ))
 }
 

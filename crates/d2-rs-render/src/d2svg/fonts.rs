@@ -241,19 +241,6 @@ fn restrict_font_corpora(corpora: Option<&FontCorpora>, corpus: &str) -> Option<
 
 pub(crate) use d2_rs_text::d2fonts::FontStyle;
 
-/// d2fonts.Font.GetEncodedSubset for a family named as in d2target
-/// (`FontFamily` string values).
-fn encoded_subset(family: &str, style: FontStyle, corpus: &str) -> Result<String, String> {
-    d2_rs_text::d2fonts::registered_encoded_subset(family, style, corpus)
-        .ok_or_else(|| format!("font subset failed for {family:?} {style:?}"))
-}
-
-fn face_rule(hash: &str, class: &str, face: &str, src: &str) -> String {
-    format!(
-        "\n.{hash} .{class} {{\n\tfont-family: \"{hash}-font-{face}\";\n}}\n@font-face {{\n\tfont-family: {hash}-font-{face};\n\tsrc: url(\"{src}\");\n}}"
-    )
-}
-
 /// d2svg.embedFonts.
 pub(crate) fn embed_fonts(
     buf: &mut String,
@@ -290,8 +277,8 @@ pub(crate) fn embed_fonts(
             None => triggers
                 .iter()
                 .any(|t| source.contains(t))
-                .then(|| corpus.clone()),
-            Some(corpora) => corpora.get(class).cloned(),
+                .then_some(corpus.as_str()),
+            Some(corpora) => corpora.get(class).map(String::as_str),
         };
         if let Some(chosen) = chosen {
             // embedFonts subsets the diagram's own families. The CLI's custom
@@ -299,20 +286,25 @@ pub(crate) fn embed_fonts(
             // theme replaces the regular family with Source Code Pro.
             let mono_class = class.starts_with("text-mono");
             let custom = family == if mono_class { "customMono" } else { "custom" };
-            let subset = if custom {
-                custom_fonts.get_encoded_subset(mono_class, style, &chosen)?
+            let custom_subset = if custom {
+                custom_fonts.get_encoded_subset(mono_class, style, chosen)?
             } else {
                 None
             };
-            buf.push_str(&face_rule(
-                diagram_hash,
-                class,
-                face,
-                &match subset {
-                    Some(subset) => subset,
-                    None => encoded_subset(family, style, &chosen)?,
-                },
-            ));
+            let cached_subset;
+            let src = if let Some(subset) = custom_subset.as_deref() {
+                subset
+            } else {
+                cached_subset =
+                    d2_rs_text::d2fonts::registered_encoded_subset_shared(family, style, chosen)
+                        .ok_or_else(|| format!("font subset failed for {family:?} {style:?}"))?;
+                cached_subset.as_str()
+            };
+            write!(
+                buf,
+                "\n.{diagram_hash} .{class} {{\n\tfont-family: \"{diagram_hash}-font-{face}\";\n}}\n@font-face {{\n\tfont-family: {diagram_hash}-font-{face};\n\tsrc: url(\"{src}\");\n}}"
+            )
+            .unwrap();
         }
         Ok(())
     };

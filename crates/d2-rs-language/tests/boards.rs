@@ -62,6 +62,38 @@ fn board_glob_connections_stay_within_boards_and_are_inherited_once() {
 }
 
 #[test]
+fn board_group_connection_globs_apply_in_earlier_and_later_boards() {
+    // v0.10.0 d2ir/board_glob_test.go: in-boards/between-steps and in-boards/layers.
+    for (source, paths) in [
+        (
+            "steps: {s1: {x}; * -> hub; s2: {y}}",
+            [("steps.s1", 1), ("steps.s2", 2)],
+        ),
+        (
+            "layers: {* -> hub; l1: {x}; l2: {y}}",
+            [("layers.l1", 1), ("layers.l2", 1)],
+        ),
+    ] {
+        let (compiler, root) = compiled(source);
+        assert!(
+            compiler::lower_graph(&compiler, root)
+                .unwrap()
+                .edges()
+                .next()
+                .is_none()
+        );
+        for (path, count) in paths {
+            let board = compiler::resolve_board_target(&compiler, root, path).unwrap();
+            let graph = compiler::lower_graph(&compiler, board).unwrap();
+            assert_eq!(graph.edges().len(), count, "{path} from {source}");
+            for (_, edge) in graph.edges() {
+                assert_eq!(graph.node(edge.target).unwrap().external_id, "hub");
+            }
+        }
+    }
+}
+
+#[test]
 fn resolves_nested_board_paths_without_flattening_the_root() {
     let (compiler, root) =
         compiled("root: { label: root }\nlayers: { architecture: { service: { label: api } } }\n");

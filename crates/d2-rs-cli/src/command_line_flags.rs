@@ -313,6 +313,16 @@ vec![
     },
     Flag {
         kind: "Bool".into(),
+        env: "".into(),
+        name: "diff".into(),
+        short: "".into(),
+        default: "false".into(),
+        usage: "with fmt, print a unified diff instead of writing formatted input".into(),
+        hidden: false,
+        default_env: "".into(),
+    },
+    Flag {
+        kind: "Bool".into(),
         env: "D2_NO_XML_TAG".into(),
         name: "no-xml-tag".into(),
         short: "".into(),

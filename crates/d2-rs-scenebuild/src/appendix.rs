@@ -97,18 +97,16 @@ impl Builder<'_> {
         let max = max_items(budget.max_regions);
         let (mut items, mut string_bytes) = (0i64, 0i64);
         for (index, s) in self.diagram.shapes().iter().enumerate() {
-            for (field, value, paint) in [
-                ("tooltip", &s.tooltip, !s.tooltip.is_empty()),
-                ("prettyLink", &s.pretty_link, !s.link.is_empty()),
+            for (field, value) in [
+                ("tooltip", s.tooltip.as_str()),
+                ("prettyLink", appendix_link_text(s)),
             ] {
-                if paint {
-                    items += 1;
-                    if items > max {
-                        return err(format!("scene: appendix item count exceeds limit {max}"));
-                    }
-                }
                 if value.is_empty() {
                     continue;
+                }
+                items += 1;
+                if items > max {
+                    return err(format!("scene: appendix item count exceeds limit {max}"));
                 }
                 let object = format!("shape[{index}] {}", q(&s.id));
                 crate::metadata::validate_link_string(&object, field, value)?;
@@ -458,6 +456,15 @@ fn appendix_icon_centers(s: &Shape) -> std::result::Result<(Point, Point), Strin
         Point::new(p1.x.ceil(), p1.y.ceil()),
         Point::new(p2.x.ceil(), p2.y.ceil()),
     ))
+}
+
+/// Shape.AppendixLinkText pairs each link badge with a row.
+pub(crate) fn appendix_link_text(shape: &Shape) -> &str {
+    if shape.link.is_empty() || shape.pretty_link.is_empty() {
+        &shape.link
+    } else {
+        &shape.pretty_link
+    }
 }
 
 /// appendixIconNumbers.

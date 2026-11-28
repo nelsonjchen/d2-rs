@@ -58,6 +58,7 @@ mod board_output;
 mod cli_log;
 mod command_line;
 mod deadline;
+mod format_diff;
 mod gif_viewport;
 mod http_asset;
 mod imgbundler_cli;
@@ -5265,8 +5266,8 @@ fn run_document_with_stdout(
             || argument.starts_with("--img-cache=")
         {
             // These options only affect the watch preview.
-        } else if argument.starts_with("--check=") {
-            // d2cli.Run consults --check only for `fmt`.
+        } else if argument.starts_with("--check=") || argument.starts_with("--diff=") {
+            // d2cli.Run consults these flags only for `fmt`.
         } else if let Some(value) = argument.strip_prefix("--debug=") {
             // main.go:224-227 levels the slog context and sets $DEBUG=1.
             cli_log::set_debug(parse_bool_flag(value, "debug")?);
@@ -6423,21 +6424,17 @@ fn go_read_path(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| local_asset_read_error(Path::new(path), error))
 }
 
-/// The `--check` value forwarded by the flag boundary (last one wins).
-fn check_flag(args: &[String]) -> bool {
+// The flag boundary normalizes explicit boolean values. The last occurrence
+// wins, and anything after the option terminator is a file name.
+fn format_flag(args: &[String], name: &str) -> Option<bool> {
     args.iter()
         .take_while(|argument| *argument != "--")
         .filter_map(|argument| {
-            if argument == "--check" {
-                Some("true")
-            } else {
-                argument.strip_prefix("--check=")
-            }
+            let argument = argument.strip_prefix("--")?;
+            let (key, value) = argument.split_once('=').unwrap_or((argument, "true"));
+            (key == name).then_some(value == "true")
         })
         .last()
-        .map(str::to_owned)
-        .or_else(|| go_env("D2_CHECK"))
-        .is_some_and(|value| matches!(value.as_str(), "true" | "1"))
 }
 
 // d2cli/fmt.go fmtCmd. Every positional after `fmt` is a path; flags were
@@ -6470,7 +6467,9 @@ impl From<String> for FmtError {
 }
 
 fn run_fmt_paths(args: &[String]) -> Result<Vec<u8>, FmtError> {
-    let check = check_flag(args);
+    let check = format_flag(args, "check")
+        .unwrap_or_else(|| matches!(go_env("D2_CHECK").as_deref(), Some("1" | "true")));
+    let show_diff = format_flag(args, "diff").unwrap_or_default();
     let paths = command_line::positional_arguments(args);
     if paths.is_empty() {
         return Err(
@@ -6478,7 +6477,15 @@ fn run_fmt_paths(args: &[String]) -> Result<Vec<u8>, FmtError> {
         );
     }
     let mut unformatted_count = 0;
+    let cancellation = watch::active_cancellation_token();
+    let check_canceled = || {
+        cancellation
+            .as_ref()
+            .and_then(|token| token.error())
+            .map_or(Ok(()), |error| Err(error.to_string()))
+    };
     for path in paths {
+        check_canceled()?;
         let mut input_path = path.clone();
         if input_path != "-" {
             input_path = go_abs_path(&input_path);
@@ -6491,11 +6498,20 @@ fn run_fmt_paths(args: &[String]) -> Result<Vec<u8>, FmtError> {
         }
         let input = go_read_path(&input_path)?;
         let formatted = format_source(&input, &source_path_args(&input_path))?;
+        check_canceled()?;
         let changed = formatted != input;
-        if check {
-            if changed {
+        if check || show_diff {
+            if !changed {
+                continue;
+            }
+            if show_diff {
+                write_stdout(&format_diff::unified(&input_path, &input, &formatted))?;
+            }
+            if check {
                 unformatted_count += 1;
-                cli_log::warn(&input_path);
+                if !show_diff {
+                    cli_log::warn(&input_path);
+                }
             }
         } else if input_path == "-" {
             write_stdout(&formatted)?;

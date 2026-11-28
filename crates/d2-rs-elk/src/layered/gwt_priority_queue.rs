@@ -69,6 +69,22 @@ pub(crate) fn offer<T: Copy>(heap: &mut Vec<T>, item: T, compare: impl Fn(T, T) 
 }
 
 pub(crate) fn poll<T: Copy>(heap: &mut Vec<T>, compare: impl Fn(T, T) -> Ordering) -> Option<T> {
+    poll_with_tie(heap, compare, false)
+}
+
+// javacompat.PriorityQueue stops on equal values. GWT's poll sinks them.
+pub(crate) fn poll_java<T: Copy>(
+    heap: &mut Vec<T>,
+    compare: impl Fn(T, T) -> Ordering,
+) -> Option<T> {
+    poll_with_tie(heap, compare, true)
+}
+
+fn poll_with_tie<T: Copy>(
+    heap: &mut Vec<T>,
+    compare: impl Fn(T, T) -> Ordering,
+    stop_on_equal: bool,
+) -> Option<T> {
     let value = *heap.first()?;
     let last = heap.pop().expect("nonempty heap");
     if !heap.is_empty() {
@@ -82,7 +98,8 @@ pub(crate) fn poll<T: Copy>(heap: &mut Vec<T>, compare: impl Fn(T, T) -> Orderin
                 } else {
                     left
                 };
-            if compare(last, heap[smallest]) == Ordering::Less {
+            let order = compare(last, heap[smallest]);
+            if order == Ordering::Less || (stop_on_equal && order == Ordering::Equal) {
                 break;
             }
             heap[node] = heap[smallest];

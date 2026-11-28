@@ -112,6 +112,9 @@ pub fn graph_to_elk_graph_with_table_columns(
     if root_options.algorithm.routes_native_self_loops() {
         layout_options[crate::self_loops::ROUTE_OPTION] = Value::Bool(true);
     }
+    if root_options.algorithm.routes_native_compound_edges() {
+        layout_options[crate::compound::ROUTE_OPTION] = Value::Bool(true);
+    }
     ElkGraph {
         children_present: false,
         edges_present: false,

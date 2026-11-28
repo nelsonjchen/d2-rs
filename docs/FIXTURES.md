@@ -59,9 +59,12 @@ oracle-fixtures = []
 d2-rs-testdata.workspace = true
 ```
 
-`scripts/test-oracle.sh` regenerates stale artifacts (arguments from
-`D2RS_REGEN_ARGS`, default `--jobs 4`), then runs `cargo test` with every
-crate's `<crate>/oracle-fixtures` feature. By hand:
+`scripts/test-oracle.sh` regenerates stale artifacts for the host CPU by
+default (arguments from `D2RS_REGEN_ARGS`, default `--jobs 4`), then runs
+`cargo test` with `oracle-fixtures` enabled for the selected packages.
+When running Cargo tests for a different CPU, set `D2RS_GOARCH` to match
+the Rust target.
+To regenerate and test separately on the arm64 reference platform, run:
 
 ```sh
 uv run --no-project python scripts/regen-fixtures.py --only 'goldmark-*'
@@ -267,13 +270,11 @@ therefore matches Go *built for the same architecture*.
 
 - **Reference platform: arm64.** Parity is qualified first against Go on
   arm64 (Apple Silicon and Linux arm64).
-- **`--goarch arm64` (default, or `D2RS_GOARCH`)** builds every Go oracle for arm64 on any host.
-  The captures are then the same everywhere, and the oracle tier on an arm64
-  host is the qualifying gate.
+- **`--goarch arm64` (the default for `regen-fixtures.py`)** builds every
+  Go oracle for arm64 on any host. The captures are then the same everywhere,
+  and the oracle tier on an arm64 host is the qualifying gate.
 - **`--goarch amd64`** builds Go oracles for amd64. Running the oracle tier
-  with these captures on an x86-64 host measures x86-64 parity. The oracle
-  tier, the default tier and the e2e scoreboard pass on x86-64 Linux against
-  amd64 captures, as they do on arm64 against arm64 captures.
+  with these captures on an x86-64 host measures x86-64 parity.
 - The architecture is part of every cache key, so switching `--goarch`
   regenerates everything. A foreign architecture must run transparently:
   qemu-user-static with binfmt on Linux, or Rosetta on macOS. The runner

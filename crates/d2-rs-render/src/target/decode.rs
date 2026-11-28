@@ -52,6 +52,36 @@ impl Merge for GoFloat {
         Ok(())
     }
 }
+impl<T: Merge> Merge for Box<T> {
+    fn merge<'de, D: Deserializer<'de>>(&mut self, d: D) -> Result<(), D::Error> {
+        self.as_mut().merge(d)
+    }
+}
+impl Merge for [GoFloat; 2] {
+    fn merge<'de, D: Deserializer<'de>>(&mut self, d: D) -> Result<(), D::Error> {
+        struct Range<'a>(&'a mut [GoFloat; 2]);
+        impl<'de> Visitor<'de> for Range<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("target strike range")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                // A short Go array is zero-filled. Extra values are discarded.
+                for value in self.0 {
+                    if seq.next_element_seed(Into(value))?.is_none() {
+                        *value = GoFloat::default();
+                    }
+                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+        d.deserialize_any(Range(self))
+    }
+}
 impl<T: Merge> Merge for Option<T> {
     fn merge<'de, D: Deserializer<'de>>(&mut self, d: D) -> Result<(), D::Error> {
         struct Pointer<'a, T>(&'a mut Option<T>);
@@ -465,6 +495,7 @@ go_struct!(TargetShape{
     "bold" => bold: normal,
     "underline" => underline: normal,
     "underlineprogress" => underline_progress: normal,
+    "markdownstrike" => markdown_strike: normal,
     "labelwidth" => label_width: normal,
     "labelheight" => label_height: normal,
     "labelfill" => label_fill: scalar_option,
@@ -501,6 +532,7 @@ go_struct!(TargetConnection{
     "bold" => bold: normal,
     "underline" => underline: normal,
     "underlineprogress" => underline_progress: normal,
+    "markdownstrike" => markdown_strike: normal,
     "labelwidth" => label_width: normal,
     "labelheight" => label_height: normal,
     "labelfill" => label_fill: normal,
@@ -528,9 +560,16 @@ go_struct!(TargetText{
     "bold" => bold: normal,
     "underline" => underline: normal,
     "underlineprogress" => underline_progress: normal,
+    "markdownstrike" => markdown_strike: normal,
     "labelwidth" => label_width: normal,
     "labelheight" => label_height: normal,
     "labelfill" => label_fill: normal,
+});
+
+go_struct!(TargetMarkdownStrike{
+    "from" => from: normal,
+    "progress" => progress: normal,
+    "plainranges" => plain_ranges: normal,
 });
 
 go_struct!(TargetSqlColumn{

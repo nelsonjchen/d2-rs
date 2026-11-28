@@ -163,20 +163,44 @@ fn tween_timing(diagram: &TargetDiagram, path: &str) -> Result<(), String> {
 fn text_numbers(
     path: &str,
     prefix: &str,
+    label: &str,
     underline_progress: Option<crate::target::GoFloat>,
-    font_size: i64,
-    width: i64,
-    height: i64,
+    markdown_strike: Option<&crate::target::TargetMarkdownStrike>,
+    [font_size, width, height]: [i64; 3],
 ) -> Result<(), String> {
-    if let Some(progress) = underline_progress
-        && !(0.0..=1.0).contains(&progress.0)
-    {
-        return Err(invalid(
-            path,
-            &format!("{prefix}underlineProgress"),
-            number(progress.0),
-            "must be finite and within [0,1]",
-        ));
+    for (field, progress) in [
+        ("underlineProgress", underline_progress),
+        (
+            "markdownStrike.progress",
+            markdown_strike.map(|strike| strike.progress),
+        ),
+    ] {
+        if let Some(progress) = progress
+            && !(0.0..=1.0).contains(&progress.0)
+        {
+            return Err(invalid(
+                path,
+                &format!("{prefix}{field}"),
+                number(progress.0),
+                "must be finite and within [0,1]",
+            ));
+        }
+    }
+    if let Some(strike) = markdown_strike {
+        if strike.plain_ranges.len() > label.len() {
+            return Err(format!(
+                "render target {path}.{prefix}markdownStrike has more ranges than label bytes"
+            ));
+        }
+        let mut last = 0.0;
+        for [start, end] in &strike.plain_ranges {
+            if !(start.0 >= last && end.0 > start.0 && end.0 <= 1.0) {
+                return Err(format!(
+                    "render target {path}.{prefix}markdownStrike.plainRanges must be ordered, nonoverlapping fractions within [0,1]"
+                ));
+            }
+            last = end.0;
+        }
     }
     for (field, value) in [
         ("fontSize", font_size),
@@ -257,10 +281,10 @@ fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
     text_numbers(
         path,
         "",
+        &s.label,
         s.underline_progress,
-        s.font_size,
-        s.label_width,
-        s.label_height,
+        s.markdown_strike.as_deref(),
+        [s.font_size, s.label_width, s.label_height],
     )?;
     let half_stroke = s.stroke_width / 2 + s.stroke_width % 2;
     for (axis, position, dimension) in [("pos.x", s.pos.x, s.width), ("pos.y", s.pos.y, s.height)] {
@@ -332,10 +356,10 @@ fn endpoint_text(t: &TargetText, path: &str, prefix: &str) -> Result<(), String>
     text_numbers(
         path,
         prefix,
+        &t.label,
         t.underline_progress,
-        t.font_size,
-        t.label_width,
-        t.label_height,
+        t.markdown_strike.as_deref(),
+        [t.font_size, t.label_width, t.label_height],
     )
 }
 
@@ -374,10 +398,10 @@ fn connection_numbers(c: &TargetConnection, path: &str) -> Result<(), String> {
     text_numbers(
         path,
         "",
+        &c.label,
         c.underline_progress,
-        c.font_size,
-        c.label_width,
-        c.label_height,
+        c.markdown_strike.as_deref(),
+        [c.font_size, c.label_width, c.label_height],
     )?;
     if let Some(t) = &c.src_label {
         endpoint_text(t, path, "srcLabel.")?;

@@ -284,6 +284,34 @@ class RegenTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("stale", out)
 
+    def test_oracle_wrapper_uses_native_goarch(self):
+        wrapper = Path(__file__).with_name("test-oracle.sh").resolve()
+        for name, body in {
+            "uname": 'printf "%s\\n" "$TEST_MACHINE"',
+            "uv": 'printf "%s\\n" "${D2RS_GOARCH:-unset}"',
+            "cargo": 'printf "%s\\n" "$*"',
+        }.items():
+            command = self.base / name
+            command.write_text(f"#!/bin/sh\n{body}\n")
+            command.chmod(0o755)
+
+        env = {**os.environ, "PATH": f"{self.base}{os.pathsep}{os.environ['PATH']}"}
+        env.pop("D2RS_REGEN_ARGS", None)
+        for machine, override, expected in [
+            ("x86_64", "", "amd64"),
+            ("aarch64", "", "arm64"),
+            ("arm64", "amd64", "amd64"),
+        ]:
+            with self.subTest(machine=machine, override=override):
+                result = subprocess.run(
+                    [str(wrapper), "-p", "d2-rs-text"],
+                    env={**env, "TEST_MACHINE": machine, "D2RS_GOARCH": override},
+                    check=True, capture_output=True, text=True,
+                )
+                self.assertEqual(result.stdout.splitlines(), [
+                    expected, "test --features oracle-fixtures -p d2-rs-text",
+                ])
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Bundled faces and embedded-font encodings of D2 v0.9.0
+//! Bundled faces and embedded-font encodings of D2 v0.10.0
 //! `d2renderers/d2fonts` (`d2fonts_common.go`, `d2fonts_embed.go`).
 //!
 //! The TTF assets are byte-identical to `d2renderers/d2fonts/ttf/*` (their
 //! SHA-256 digests are `bundled_faces.go`'s `bundledFaceSpecs`, checked by
 //! this crate's tests).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+
 use base64::Engine as _;
 
-use crate::woff::{sfnt2woff, subset_woff};
+use crate::woff::{full_woff, sfnt2woff, subset_woff};
 
 /// `FontFamily` (d2fonts_common.go) for the bundled families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -123,8 +126,7 @@ pub fn font_face(font: Font) -> &'static [u8] {
 /// files produced by an external converter that cannot be reproduced from
 /// the TTF; they are not carried and this returns `None` for them. Those
 /// encodings are only reachable through `GetEncodedSubset`'s fallback, which
-/// the bundled faces never take (see the crate tests), and the appendix
-/// renderer uses only SourceSansPro Regular and Bold.
+/// the bundled faces never take (see the crate tests).
 pub fn font_encoding(font: Font) -> Option<String> {
     use FontFamily::*;
     use FontStyle::*;
@@ -132,6 +134,30 @@ pub fn font_encoding(font: Font) -> Option<String> {
         (SourceSansPro, Semibold) | (SourceCodePro, Bold | Semibold | Italic) => None,
         _ => Some(encode_data_uri(font_face(font))),
     }
+}
+
+/// `GetEncodedFull` for bundled TTF-backed encodings. Cache one complete WOFF
+/// per physical face, with the legacy URI as a fallback if compression fails.
+pub fn bundled_full_encoding(font: Font) -> Option<&'static str> {
+    use FontFamily::*;
+    use FontStyle::*;
+    static ENCODINGS: [OnceLock<String>; 6] = [const { OnceLock::new() }; 6];
+    let index = match (font.family, font.style) {
+        (SourceSansPro, Regular) => 0,
+        (SourceSansPro, Bold) => 1,
+        (SourceSansPro, Italic) => 2,
+        (SourceCodePro, Regular) => 3,
+        (HandDrawn, Regular | Italic) => 4,
+        (HandDrawn, Bold | Semibold) => 5,
+        (SourceSansPro, Semibold) | (SourceCodePro, Bold | Semibold | Italic) => return None,
+    };
+    Some(ENCODINGS[index].get_or_init(|| {
+        let face = font_face(font);
+        match full_woff(face) {
+            Ok(woff) => encode_data_uri(&woff),
+            Err(_) => encode_data_uri(face),
+        }
+    }))
 }
 
 fn encode_data_uri(woff: &[u8]) -> String {
@@ -310,18 +336,29 @@ pub fn registered_font_face_digest(name: &str, style: FontStyle) -> Option<(usiz
 /// The registry lock also keeps a re-registration from changing a face midway
 /// through the source-defined subsetting/fallback operation.
 pub fn registered_encoded_subset(name: &str, style: FontStyle, corpus: &str) -> Option<String> {
+    registered_encoded_subset_shared(name, style, corpus).map(Arc::unwrap_or_clone)
+}
+
+/// Borrow cached encodings across SVG renders without copying the data URI.
+pub fn registered_encoded_subset_shared(
+    name: &str,
+    style: FontStyle,
+    corpus: &str,
+) -> Option<Arc<String>> {
     let registered = registry().lock().unwrap();
     if let Some(registered) = registered.get(&(name.to_owned(), style)) {
-        return match subset_woff(&registered.face, &unique_chars(corpus)) {
+        return match subset_woff(&registered.face, &sorted_unique_chars(corpus)) {
             Ok(woff) => Some(encode_data_uri(&woff)),
             Err(_) => registered.encoding.clone(),
-        };
+        }
+        .map(Arc::new);
     }
+    drop(registered);
     FONT_FAMILIES
         .iter()
         .find(|family| family.as_str() == name)?
         .font(style)
-        .get_encoded_subset(corpus)
+        .get_encoded_subset_shared(corpus)
 }
 
 /// Per-render custom families. An absent style in a registered family uses
@@ -373,7 +410,7 @@ impl CustomFonts {
         }
         let fallback = FontFamily::SourceSansPro.font(style);
         let encoded = if let Some(face) = faces.get(&style) {
-            subset_woff(face, &unique_chars(corpus))
+            subset_woff(face, &sorted_unique_chars(corpus))
                 .or_else(|_| sfnt2woff(face))
                 .ok()
                 .map(|woff| encode_data_uri(&woff))
@@ -386,12 +423,28 @@ impl CustomFonts {
     }
 }
 
-/// The deduplicated characters of `corpus` in first-appearance order, as
-/// built by `GetEncodedSubset`.
+/// The deduplicated characters of `corpus` in first-appearance order.
 pub fn unique_chars(corpus: &str) -> String {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     corpus.chars().filter(|c| seen.insert(*c)).collect()
 }
+
+fn sorted_unique_chars(corpus: &str) -> String {
+    let mut chars: Vec<char> = corpus.chars().collect::<HashSet<_>>().into_iter().collect();
+    chars.sort_unstable();
+    chars.into_iter().collect()
+}
+
+#[derive(Default)]
+struct EncodedSubsets {
+    entries: HashMap<(usize, String), Arc<String>>,
+    bytes: usize,
+}
+
+// d2fonts_common.go retains the sorted character set and encoded URI in an
+// 8 MiB cache. Runtime registrations can be replaced and bypass the cache.
+const MAX_ENCODED_SUBSETS_SIZE: usize = 8 << 20;
+static ENCODED_SUBSETS: LazyLock<Mutex<EncodedSubsets>> = LazyLock::new(Default::default);
 
 impl Font {
     /// `Font.GetEncodedSubset` (d2fonts_common.go): a WOFF data URI of the
@@ -399,11 +452,32 @@ impl Font {
     ///
     /// Falls back to the full encoding if the face cannot be subset.
     pub fn get_encoded_subset(&self, corpus: &str) -> Option<String> {
-        let unique_chars = unique_chars(corpus);
-        match subset_woff(font_face(*self), &unique_chars) {
-            Ok(woff) => Some(encode_data_uri(&woff)),
-            Err(_) => font_encoding(*self),
+        self.get_encoded_subset_shared(corpus)
+            .map(Arc::unwrap_or_clone)
+    }
+
+    fn get_encoded_subset_shared(&self, corpus: &str) -> Option<Arc<String>> {
+        let face = font_face(*self);
+        let key = (face.as_ptr().addr(), sorted_unique_chars(corpus));
+        let mut cache = ENCODED_SUBSETS.lock().unwrap();
+        if let Some(encoded) = cache.entries.get(&key) {
+            return Some(Arc::clone(encoded));
         }
+        let Ok(woff) = subset_woff(face, &key.1) else {
+            drop(cache);
+            return bundled_full_encoding(*self).map(|encoding| Arc::new(encoding.to_owned()));
+        };
+        let encoded = Arc::new(encode_data_uri(&woff));
+        let size = key.1.len() + encoded.len();
+        if size <= MAX_ENCODED_SUBSETS_SIZE {
+            if cache.bytes + size > MAX_ENCODED_SUBSETS_SIZE {
+                cache.entries.clear();
+                cache.bytes = 0;
+            }
+            cache.entries.insert(key, Arc::clone(&encoded));
+            cache.bytes += size;
+        }
+        Some(encoded)
     }
 }
 
@@ -411,6 +485,17 @@ impl Font {
 mod builtin_face_digest_tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn bundled_subsets_share_encodings_by_face_and_sorted_characters() {
+        let regular =
+            registered_encoded_subset_shared("HandDrawn", FontStyle::Regular, "ababé").unwrap();
+        let italic =
+            registered_encoded_subset_shared("HandDrawn", FontStyle::Italic, "ébba").unwrap();
+        let bold = registered_encoded_subset_shared("HandDrawn", FontStyle::Bold, "abé").unwrap();
+        assert!(Arc::ptr_eq(&regular, &italic));
+        assert_ne!(regular, bold);
+    }
 
     #[test]
     fn precomputed_face_digests_match_the_embedded_fonts() {

@@ -998,7 +998,8 @@ impl<'a> Builder<'a> {
         let mut metadata_nodes = Vec::new();
         for (index, object) in objects.iter().enumerate() {
             if let Some(s) = object.shape {
-                if let Some(tooltip) = positioned_tooltips[index].take() {
+                if let Some(mut tooltip) = positioned_tooltips[index].take() {
+                    tooltip.opacity = s.opacity;
                     metadata_nodes.push(tooltip);
                 }
                 let icons = self.build_appendix_icons(
@@ -1008,7 +1009,10 @@ impl<'a> Builder<'a> {
                     tooltip_numbers[object.order],
                     link_numbers[object.order],
                 )?;
-                metadata_nodes.extend(icons);
+                for mut icon in icons {
+                    icon.opacity = s.opacity;
+                    metadata_nodes.push(icon);
+                }
             }
         }
         root_children.extend(metadata_nodes);
@@ -1034,12 +1038,7 @@ impl<'a> Builder<'a> {
         if self.options.center == Some(true) {
             document.viewport_align = ViewportAlign::X_MID_Y_MID;
         }
-        let mut logical_scale = self.options.scale.unwrap_or(1.0);
-        if appendix_layout.is_some() {
-            // SVG exports with appendix items use the expanded viewbox
-            // dimensions without applying the requested scale.
-            logical_scale = 1.0;
-        }
+        let logical_scale = self.options.scale.unwrap_or(1.0);
         let scaled_width = logical_scale * width as f64;
         let scaled_height = logical_scale * height as f64;
         if !finite(scaled_width)

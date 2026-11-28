@@ -61,13 +61,17 @@ pub(super) fn project(options: &Map<String, Value>, config: Option<&DiagramConfi
         .collect();
     // Compile forwards only these render values to d2lib. Configuration fills
     // nil pointers; defaults then fill pad/sketch/center/themeID.
-    let config = config.cloned().unwrap_or_default();
+    let empty = DiagramConfig::default();
+    let config = config.unwrap_or(&empty);
     for (key, value) in [
         ("pad", json!(config.pad.unwrap_or(100))),
         ("sketch", json!(config.sketch.unwrap_or(false))),
         ("center", json!(config.center.unwrap_or(false))),
         ("themeID", json!(config.theme_id.unwrap_or(0))),
         ("darkThemeID", json!(config.dark_theme_id)),
+        ("scale", json!(config.scale)),
+        ("forceAppendix", json!(config.force_appendix)),
+        ("animateInterval", json!(config.animate_interval)),
     ] {
         if output[key].is_null() {
             output.insert(key.to_owned(), value);

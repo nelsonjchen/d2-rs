@@ -60,7 +60,11 @@ impl Builder<'_> {
             self.add_link_region(&object, region)?;
             let item_object = format!("shape[{index}] {}", q(&s.id));
             self.add_appendix_item(&item_object, "tooltip", &s.tooltip)?;
-            self.add_appendix_item(&item_object, "prettyLink", &s.pretty_link)?;
+            self.add_appendix_item(
+                &item_object,
+                "prettyLink",
+                crate::appendix::appendix_link_text(s),
+            )?;
         }
         for (index, c) in diagram.connections().iter().enumerate() {
             if c.link.is_empty() && c.tooltip.is_empty() && c.pretty_link.is_empty() {

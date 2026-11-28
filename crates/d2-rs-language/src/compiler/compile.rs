@@ -291,12 +291,7 @@ impl Compiler {
                 _ => unreachable!("untranslated map entry passed preflight"),
             }
         }
-        let globs = self.glob_context_stack.pop().unwrap();
-        let Node::Map(m) = self.arena.node_mut(dst) else {
-            unreachable!()
-        };
-        m.globs =
-            (!globs.is_empty()).then(|| globs.into_iter().map(Some).collect::<Vec<_>>().into());
+        self.save_map_globs(dst);
     }
     pub(super) fn compile_field(&mut self, context: Shared<RefContext>) {
         let map = context.read().scope_map.unwrap();

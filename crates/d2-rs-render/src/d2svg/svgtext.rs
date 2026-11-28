@@ -1,5 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
-// Port of D2 v0.9.0 lib/svg/number.go and lib/svg/text.go.
+// Port of D2 lib/svg/number.go and lib/svg/text.go.
+
+/// svg.ScaledDimensions for an SVG with an explicit display size.
+pub(crate) fn scaled_dimensions(width: i64, height: i64, scale: f64) -> Result<String, String> {
+    const LIMIT: f64 = -(i64::MIN as f64);
+    let width = (scale * width as f64).ceil();
+    let height = (scale * height as f64).ceil();
+    if !(scale > 0.0 && (0.0..LIMIT).contains(&width) && (0.0..LIMIT).contains(&height)) {
+        return Err(format!(
+            "SVG scale {} produces invalid dimensions",
+            super::geo::go_format_v(scale)
+        ));
+    }
+    Ok(format!(
+        r#" width="{}" height="{}""#,
+        width as i64, height as i64
+    ))
+}
 
 /// svg.FormatFloat: integral values print as integers (`-0` for negative
 /// zero); others use strconv.FormatFloat(v, 'f', 6, 64) with trailing zeros

@@ -388,4 +388,62 @@ mod tests {
             "{error}"
         );
     }
+
+    #[test]
+    fn sampled_strike_preserves_shared_ink_and_retracts_plain_ranges() {
+        let plain = serde_json::json!({
+            "id": "plain", "type": "rectangle", "opacity": 1, "width": 120, "height": 70,
+            "fontSize": 20, "labelWidth": 80, "labelHeight": 25, "label": "old route",
+        });
+        let markdown = serde_json::json!({
+            "id": "markdown", "type": "text", "opacity": 1, "pos": {"y": 100},
+            "width": 75, "height": 24, "fontSize": 16, "labelWidth": 75, "labelHeight": 24,
+            "label": "~~hot path~~", "language": "markdown",
+        });
+        let mut sampled_plain = plain.clone();
+        sampled_plain["markdownStrike"] = serde_json::json!({
+            "from": "o~~ld rou~~te", "progress": 0.5, "plainRanges": [[0.25, 0.75]],
+        });
+        let mut sampled_markdown = markdown.clone();
+        sampled_markdown["markdownStrike"] =
+            serde_json::json!({"from": "~~hot~~ path", "progress": 0.5});
+        let mut previous_markdown = markdown.clone();
+        previous_markdown["label"] = "~~hot~~ path".into();
+        let mut target = serde_json::json!({
+            "shapes": [plain.clone(), previous_markdown],
+            "steps": [{
+                "shapes": [plain, markdown],
+                "tweenDurationMS": 60,
+                "tweenFrames": [{"shapes": [sampled_plain, sampled_markdown]}],
+            }]
+        });
+        let options = crate::RenderOptions::default();
+        let render = |target: &serde_json::Value| {
+            super::super::render_cli_animated(&target.to_string().into_bytes(), &options, false, 80)
+        };
+        let svg = String::from_utf8(render(&target).unwrap()).unwrap();
+        let frames: Vec<_> = svg
+            .split(r#"style="animation: d2Transition-"#)
+            .skip(1)
+            .collect();
+        assert_eq!(frames.len(), 3);
+        // v0.10.0 MarkdownStrikeTransition.PlainRules retracts half the range.
+        assert_eq!(frames[1].matches(r#"width="20" height="1.25""#).count(), 1);
+        // v0.10.0 LayoutMarkdownStrikeFrame paints all of "hot" and half
+        // of the added span. The authored endpoint has one continuous rule.
+        for attrs in [
+            r#"x="0.000" y="12.000" width="22.781" height="1.000""#,
+            r#"x="22.781" y="12.000" width="17.125" height="1.000""#,
+        ] {
+            assert_eq!(frames[1].matches(attrs).count(), 1, "{attrs}");
+        }
+        assert!(frames[2].contains(r#"x="0.000" y="12.000" width="57.031" height="1.000""#));
+        target["steps"][0]["tweenFrames"][0]["shapes"][0]["markdownStrike"]["plainRanges"] =
+            serde_json::json!([[0.25, 0.75], [0.5, 0.9]]);
+        let error = render(&target).unwrap_err();
+        assert!(
+            error.contains("markdownStrike.plainRanges must be ordered"),
+            "{error}"
+        );
+    }
 }

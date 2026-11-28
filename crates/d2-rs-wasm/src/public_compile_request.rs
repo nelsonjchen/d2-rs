@@ -398,7 +398,7 @@ pub(super) fn prepare_compile(json: &str, svg: bool) -> Result<String, String> {
         .into_iter()
         .map(|(key, value)| (key, value.unwrap_or_default()))
         .collect();
-    // Compile only consumes these options. Target/animation/export options
+    // Compile only consumes these options. Target and render-only options
     // are returned for Render; passing them to the native source helper here
     // would select boards or reject render-only values during Compile.
     let mut source_options = serde_json::json!({"path":path,"files":files,"utf16_positions":true});
@@ -407,6 +407,7 @@ pub(super) fn prepare_compile(json: &str, svg: bool) -> Result<String, String> {
         ("themeID", "theme_id"),
         ("darkThemeID", "dark_theme_id"),
         ("sketch", "sketch"),
+        ("animateDuration", "animate_duration"),
         ("fontRegular", "font_regular"),
         ("fontItalic", "font_italic"),
         ("fontBold", "font_bold"),

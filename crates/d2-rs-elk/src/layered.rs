@@ -4959,6 +4959,11 @@ pub enum LayeringError {
         /// Original provider diagnostic.
         message: String,
     },
+    /// A native compound edge could not be routed between its endpoints.
+    #[error(
+        "cannot route cross-container edge {0:?} between its endpoints without crossing a shape or label"
+    )]
+    CompoundRoute(String),
     /// The wire graph could not be imported into the layered arena.
     #[error("could not import layered graph: {0}")]
     Import(String),

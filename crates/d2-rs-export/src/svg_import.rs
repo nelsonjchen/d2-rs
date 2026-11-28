@@ -980,12 +980,19 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(rows.as_array().unwrap().len(), 48);
+        // The limits match the ImportNode capture hook.
+        let limits = [1 << 20, 64, 1000, 10000, 1 << 20, 10000, 1000, 64, 1000];
         let mut failures = Vec::new();
         for row in rows.as_array().unwrap() {
-            let actual = super::validate_attributes(row["svg"].as_str().unwrap())
-                .err()
-                .map(|error| format!("d2svgimport: probe: {error}"))
-                .unwrap_or_default();
+            let actual = d2_rs_math::svg_import::import_labeled(
+                "probe",
+                row["svg"].as_str().unwrap().as_bytes(),
+                limits,
+                None,
+                None,
+            )
+            .err()
+            .unwrap_or_default();
             if actual != row["error"].as_str().unwrap() {
                 failures.push(format!("{}: {actual:?} != {:?}", row["name"], row["error"]));
             }

@@ -135,6 +135,115 @@ fn non_layered_native_loops_reserve_padding_and_keep_their_port_anchor() {
     }
 }
 
+#[test]
+fn compound_sections_restore_original_ports_and_container_coordinates() {
+    // elk-go v0.3.2 LayoutJSON: the root provider places the two sibling
+    // subtrees. It then routes the boundary edge in root coordinates and
+    // the ancestor edge in the container's own frame.
+    let input = json!({
+        "id": "root",
+        "layoutOptions": {
+            "elk.algorithm": "mrtree",
+            "elkgo.routeCrossContainerEdges": true,
+            "elk.omitNodeMicroLayout": true,
+            "elk.padding": "[top=10,left=10,bottom=10,right=10]",
+        },
+        "children": [
+            {"id": "outside", "width": 50, "height": 30},
+            {
+                "id": "container", "width": 80, "height": 60,
+                "layoutOptions": {"elk.algorithm": "fixed", "elk.nodeSize.fixedGraphSize": true},
+                "children": [{
+                    "id": "inside", "x": 20, "y": 20, "width": 40, "height": 20,
+                    "ports": [{
+                        "id": "port", "x": 2, "y": 4, "width": 4, "height": 4,
+                        "layoutOptions": {"elk.port.side": "WEST"},
+                    }],
+                }],
+            },
+            {"id": "island", "width": 20, "height": 20},
+        ],
+        "edges": [
+            {
+                "id": "boundary", "sources": ["outside"], "targets": ["port"],
+                "labels": [{"text": "route", "width": 18, "height": 8}],
+            },
+            {"id": "ancestor", "sources": ["container"], "targets": ["inside"]},
+        ],
+    });
+    let mut graph: ElkGraph = serde_json::from_value(input.clone()).unwrap();
+    layout_elk_graph_with_mrtree_pipeline(&mut graph, ElkOptions::default()).unwrap();
+    assert_eq!((graph.width, graph.height), (Some(170.0), Some(115.0)));
+    let [boundary, ancestor] = graph.edges.as_slice() else {
+        panic!("expected both authored edges");
+    };
+    let points = |edge: &d2_rs_elk::ElkEdge| {
+        let section = &edge.sections[0];
+        std::iter::once(&section.start)
+            .chain(&section.bends)
+            .chain(std::iter::once(&section.end))
+            .map(|p| (p.x, p.y))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(boundary.sources, ["outside"]);
+    assert_eq!(boundary.targets, ["port"]);
+    assert_eq!(boundary.container, "root");
+    assert_eq!(boundary.sections[0].outgoing_shape.as_deref(), Some("port"));
+    assert_eq!(
+        points(boundary),
+        [(50., 40.), (50., 56.), (14., 56.), (14., 86.), (34., 86.)]
+    );
+    assert_eq!((boundary.labels[0].x, boundary.labels[0].y), (6.0, 52.0));
+    assert_eq!(ancestor.container, "container");
+    assert_eq!(
+        points(ancestor),
+        [
+            (0., 30.),
+            (16., 30.),
+            (16., 44.),
+            (4., 44.),
+            (4., 30.),
+            (20., 30.)
+        ]
+    );
+
+    let mut disabled: ElkGraph = serde_json::from_value(input).unwrap();
+    disabled.layout_options["elkgo.routeCrossContainerEdges"] = json!(false);
+    layout_elk_graph_with_mrtree_pipeline(&mut disabled, ElkOptions::default()).unwrap();
+    assert!(disabled.edges.iter().all(|edge| edge.sections.is_empty()));
+}
+
+#[test]
+fn layered_hierarchy_root_aligns_nodes_and_edge_sections_to_minimum_size() {
+    // The v0.3.2 hierarchical resizer applies alignment in the internal
+    // direction. The transferrer then enforces the model's minimum again.
+    let mut graph: ElkGraph = serde_json::from_value(json!({
+        "id": "root",
+        "layoutOptions": {
+            "elk.direction": "UP",
+            "elk.hierarchyHandling": "INCLUDE_CHILDREN",
+            "elk.nodeSize.constraints": "MINIMUM_SIZE",
+            "elk.nodeSize.minimum": "(210, 250)",
+            "elk.contentAlignment": "H_CENTER V_CENTER",
+            "elk.padding": "[top=10,left=11,bottom=13,right=14]",
+            "elk.layered.spacing.nodeNodeBetweenLayers": 20,
+        },
+        "children": [
+            {"id": "n", "width": 50, "height": 30},
+            {"id": "m", "width": 30, "height": 20},
+        ],
+        "edges": [{"id": "e", "sources": ["n"], "targets": ["m"]}],
+    }))
+    .unwrap();
+    d2_rs_elk::layout_elk_graph_with_layered_pipeline(&mut graph, ElkOptions::default()).unwrap();
+    assert_eq!((graph.width, graph.height), (Some(250.0), Some(250.0)));
+    assert_eq!((graph.children[0].x, graph.children[0].y), (98.5, 108.5));
+    assert_eq!((graph.children[1].x, graph.children[1].y), (108.5, 68.5));
+    let section = &graph.edges[0].sections[0];
+    assert_eq!((section.start.x, section.start.y), (123.5, 108.5));
+    assert_eq!((section.end.x, section.end.y), (123.5, 88.5));
+}
+
 // f3da1baea TestMrTreeRoutesAvoidShapes, using measured D2 input.
 #[test]
 fn mr_tree_routes_avoid_shapes() {

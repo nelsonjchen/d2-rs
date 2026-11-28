@@ -104,6 +104,13 @@ pub(crate) fn layout_default_children(
     graph: &mut ElkGraph,
     _options: ElkOptions,
 ) -> Result<BTreeSet<String>, LayeringError> {
+    layout_children_with_placement(graph, &crate::compound::Placement::default())
+}
+
+pub(crate) fn layout_children_with_placement(
+    graph: &mut ElkGraph,
+    placement: &crate::compound::Placement,
+) -> Result<BTreeSet<String>, LayeringError> {
     fn ids(node: &ElkNode, result: &mut BTreeSet<String>) {
         result.insert(node.id.clone());
         result.extend(node.ports.iter().map(|p| p.id.clone()));
@@ -210,10 +217,14 @@ pub(crate) fn layout_default_children(
                 crate::layout_elk_graph_with_random_pipeline(&mut scope, child_options)
             }
             crate::ElkAlgorithm::Force => {
-                crate::layout_elk_graph_with_force_pipeline(&mut scope, child_options)
+                crate::layout_utility_wire(&mut scope, child_options, |graph, options| {
+                    crate::force_layout::layout(graph, options, false, placement)
+                })
             }
             crate::ElkAlgorithm::Stress => {
-                crate::layout_elk_graph_with_stress_pipeline(&mut scope, child_options)
+                crate::layout_utility_wire(&mut scope, child_options, |graph, options| {
+                    crate::force_layout::layout(graph, options, true, placement)
+                })
             }
             crate::ElkAlgorithm::SporeOverlap => {
                 crate::layout_elk_graph_with_spore_overlap_pipeline(&mut scope, child_options)
@@ -222,10 +233,14 @@ pub(crate) fn layout_default_children(
                 crate::layout_elk_graph_with_spore_compaction_pipeline(&mut scope, child_options)
             }
             crate::ElkAlgorithm::MrTree => {
-                crate::layout_elk_graph_with_mrtree_pipeline(&mut scope, child_options)
+                crate::layout_utility_wire(&mut scope, child_options, |graph, options| {
+                    crate::mrtree::layout(graph, options, placement)
+                })
             }
             crate::ElkAlgorithm::Radial => {
-                crate::layout_elk_graph_with_radial_pipeline(&mut scope, child_options)
+                crate::layout_utility_wire(&mut scope, child_options, |graph, options| {
+                    crate::radial_layout::layout(graph, options, placement)
+                })
             }
         };
         if outcome.is_ok() {

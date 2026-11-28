@@ -278,14 +278,134 @@ impl Compiler {
             })
     }
 
+    // A single endpoint other than ** would select a board in a group map.
+    pub(super) fn connects_in_boards(key: &ast::Key) -> bool {
+        key.key.is_none()
+            && key.has_glob()
+            && !key.has_triple_glob()
+            && key
+                .edges
+                .iter()
+                .flat_map(ast::SharedSlice::iter)
+                .any(|edge| {
+                    let edge = edge.read();
+                    let edge = edge.as_ref().unwrap().read();
+                    [&edge.src, &edge.dst].into_iter().flatten().any(|path| {
+                        let path = path.read();
+                        let Some(segments) = &path.path else {
+                            return false;
+                        };
+                        segments.len() == 1 && !path.has_multi_glob()
+                    })
+                })
+    }
+
+    fn map_globs(&self, map: NodeId) -> impl Iterator<Item = GlobId> + '_ {
+        let Node::Map(map) = self.arena.node(map) else {
+            unreachable!()
+        };
+        map.globs
+            .iter()
+            .flat_map(ast::SharedSlice::iter)
+            .filter_map(|g| *g.read())
+    }
+
+    pub(super) fn save_map_globs(&mut self, map: NodeId) {
+        let globs = self.glob_context_stack.pop().unwrap();
+        let Node::Map(map) = self.arena.node_mut(map) else {
+            unreachable!()
+        };
+        map.globs =
+            (!globs.is_empty()).then(|| globs.into_iter().map(Some).collect::<Vec<_>>().into());
+    }
+
+    fn board_connection_group(&self, source: GlobId) -> Option<NodeId> {
+        let root = self.arena.glob(source).root.unwrap();
+        let context = self.arena.glob(root).context.as_ref().unwrap().read();
+        context.scope_map.filter(|&scope| {
+            self.is_board_group(scope)
+                && Self::connects_in_boards(&context.key.as_ref().unwrap().read())
+        })
+    }
+
+    fn board_connection_glob(&mut self, source: GlobId, map: NodeId) -> GlobId {
+        let root = self.arena.glob(source).root;
+        let prior = self.map_globs(map).find(|&candidate| {
+            let glob = self.arena.glob(candidate);
+            glob.root == root && glob.context.as_ref().unwrap().read().scope_map == Some(map)
+        });
+        prior.unwrap_or_else(|| self.copy_glob_to_map(source, map, false))
+    }
+
+    pub(super) fn apply_in_boards(&mut self, group: NodeId, source: GlobId) {
+        let Node::Map(group) = self.arena.node(group) else {
+            unreachable!()
+        };
+        for field in group.fields.clone().into_iter().flatten() {
+            if self.stopped() {
+                return;
+            }
+            if self.arena.board_kind(field).is_empty() {
+                continue;
+            }
+            let Some(map) = self.arena.map(field) else {
+                continue;
+            };
+            let glob = self.board_connection_glob(source, map);
+            let mut frame: Vec<_> = self.map_globs(map).collect();
+            if !frame.contains(&glob) {
+                frame.push(glob);
+            }
+            self.glob_context_stack.push(frame);
+            let context = self.arena.glob(glob).context.clone().unwrap();
+            let old = self.lazy_glob_being_applied;
+            self.lazy_glob_being_applied = true;
+            self.compile_key(context);
+            self.lazy_glob_being_applied = old;
+            self.save_map_globs(map);
+
+            // Scenarios and steps inherit their board's globs. Layers have their own scope.
+            let Node::Map(board) = self.arena.node(map) else {
+                unreachable!()
+            };
+            let nested: Vec<_> = board
+                .fields
+                .iter()
+                .flatten()
+                .filter_map(|&field| {
+                    let Node::Field(field_node) = self.arena.node(field) else {
+                        return None;
+                    };
+                    (field_node.name.unquoted_string.is_some()
+                        && field_node
+                            .name
+                            .with_scalar_bytes(|name| matches!(name, b"scenarios" | b"steps")))
+                    .then(|| self.arena.map(field))
+                    .flatten()
+                })
+                .collect();
+            for group in nested {
+                self.apply_in_boards(group, glob);
+            }
+        }
+    }
+
     pub(super) fn push_map_globs(&mut self, map: NodeId) {
         let mut globs = Vec::new();
         if let Some(previous) = self.glob_context_stack.last().cloned() {
             match self.arena.board_kind(map) {
                 "layer" if !self.arena.root(map) => {
+                    let parent = self
+                        .arena
+                        .parent_field(map)
+                        .and_then(|f| self.arena.parent_map(f));
                     for source in previous {
                         if self.glob_is_triple(source) {
                             globs.push(self.copy_glob_to_map(source, map, false));
+                        } else if let Some(group) = self.board_connection_group(source)
+                            && Some(group) == parent
+                        {
+                            globs.push(self.board_connection_glob(source, map));
                         }
                     }
                 }
@@ -297,15 +417,23 @@ impl Compiler {
                             if self.board_group_selects_boards(*source) {
                                 continue;
                             }
-                            let isolate = !self.glob_is_triple(*source);
-                            globs.push(self.copy_glob_to_map(*source, map, isolate));
+                            if self.board_connection_group(*source).is_some() {
+                                globs.push(self.board_connection_glob(*source, map));
+                            } else {
+                                let isolate = !self.glob_is_triple(*source);
+                                globs.push(self.copy_glob_to_map(*source, map, isolate));
+                            }
                         }
                     }
                 }
                 "step" => {
                     for source in previous {
                         if !self.board_group_selects_boards(source) {
-                            globs.push(self.copy_glob_to_map(source, map, false));
+                            if self.board_connection_group(source).is_some() {
+                                globs.push(self.board_connection_glob(source, map));
+                            } else {
+                                globs.push(self.copy_glob_to_map(source, map, false));
+                            }
                         }
                     }
                 }

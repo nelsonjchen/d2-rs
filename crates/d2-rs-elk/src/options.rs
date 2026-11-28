@@ -347,17 +347,20 @@ pub(crate) fn parent_options(o: &ElkOptions, root: bool, value: &mut Value) {
         }
     }
 }
-pub(crate) fn mr_tree_routes(graph: &Graph, elk: &ElkGraph, o: ElkOptions) -> BTreeSet<EdgeId> {
-    if o.algorithm != ElkAlgorithm::MrTree {
+pub(crate) fn preserved_routes(graph: &Graph, elk: &ElkGraph, o: ElkOptions) -> BTreeSet<EdgeId> {
+    if !o.algorithm.routes_native_compound_edges() {
         return BTreeSet::new();
     }
     graph
         .edges()
-        .filter_map(|(id, _)| {
-            elk.edges
-                .get(id.0 as usize)
-                .is_some_and(|e| e.container.is_empty())
-                .then_some(id)
+        .zip(&elk.edges)
+        .filter_map(|((id, edge), wire)| {
+            let root_route = wire.container.is_empty();
+            let source_parent = graph.nodes[edge.source.0 as usize].parent;
+            let target_parent = graph.nodes[edge.target.0 as usize].parent;
+            let compound = source_parent != target_parent
+                && (root_route || source_parent.is_none() || target_parent.is_none());
+            (compound || (o.algorithm == ElkAlgorithm::MrTree && root_route)).then_some(id)
         })
         .collect()
 }

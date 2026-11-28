@@ -72,7 +72,7 @@ func overlayMapIndexed(*d2ir.Map, *d2ir.Map)
 func overlayFieldIndexed(*d2ir.Field, *d2ir.Field)
 
 //go:linkname overlayEdgeMode github.com/d2lang/d2/d2ir.overlayEdge
-func overlayEdgeMode(*d2ir.Edge, *d2ir.Edge, bool)
+func overlayEdgeMode(base, overlay *d2ir.Edge, indexed bool, spreadSite unsafe.Pointer)
 
 //go:linkname expandSubstitution github.com/d2lang/d2/d2ir.expandSubstitution
 func expandSubstitution(*d2ir.Map, *d2ir.Map, *d2ir.Field, bool, unsafe.Pointer)
@@ -1552,7 +1552,8 @@ func irMapsOracle(data []byte) any {
 			register(m)
 		case "merge_edge":
 			if op.Child {
-				overlayEdgeMode(edges[op.ID], edges[op.Index], true)
+				// A direct overlay has no deferred spread site.
+				overlayEdgeMode(edges[op.ID], edges[op.Index], true, nil)
 			} else {
 				d2ir.OverlayEdge(edges[op.ID], edges[op.Index])
 			}

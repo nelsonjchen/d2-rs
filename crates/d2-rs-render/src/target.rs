@@ -131,6 +131,8 @@ pub(crate) struct TargetShape {
     underline: bool,
     #[serde(rename = "underlineProgress", skip_serializing_if = "Option::is_none")]
     underline_progress: Option<GoFloat>,
+    #[serde(rename = "markdownStrike", skip_serializing_if = "Option::is_none")]
+    markdown_strike: Option<Box<TargetMarkdownStrike>>,
     #[serde(rename = "labelWidth")]
     label_width: i64,
     #[serde(rename = "labelHeight")]
@@ -199,6 +201,8 @@ pub(crate) struct TargetConnection {
     underline: bool,
     #[serde(rename = "underlineProgress", skip_serializing_if = "Option::is_none")]
     underline_progress: Option<GoFloat>,
+    #[serde(rename = "markdownStrike", skip_serializing_if = "Option::is_none")]
+    markdown_strike: Option<Box<TargetMarkdownStrike>>,
     #[serde(rename = "labelWidth")]
     label_width: i64,
     #[serde(rename = "labelHeight")]
@@ -239,11 +243,23 @@ struct TargetText {
     underline: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     underline_progress: Option<GoFloat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    markdown_strike: Option<Box<TargetMarkdownStrike>>,
     label_width: i64,
     label_height: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
     label_fill: String,
 }
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetMarkdownStrike {
+    from: String,
+    progress: GoFloat,
+    #[serde(skip_serializing_if = "GoSlice::is_empty")]
+    plain_ranges: GoSlice<[GoFloat; 2]>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(default)]
 pub(crate) struct TargetSqlColumn {

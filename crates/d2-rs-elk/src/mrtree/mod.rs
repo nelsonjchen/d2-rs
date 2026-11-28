@@ -314,7 +314,11 @@ impl Arena {
         result
     }
 }
-pub(crate) fn layout(wire: &mut ElkGraph, options: ElkOptions) -> Result<(), LayeringError> {
+pub(crate) fn layout(
+    wire: &mut ElkGraph,
+    _options: ElkOptions,
+    placement: &crate::compound::Placement,
+) -> Result<(), LayeringError> {
     if wire.children.is_empty() {
         wire.x = Some(wire.x.unwrap_or(0.) + 0.);
         wire.y = Some(wire.y.unwrap_or(0.) + 0.);
@@ -322,12 +326,12 @@ pub(crate) fn layout(wire: &mut ElkGraph, options: ElkOptions) -> Result<(), Lay
         wire.height = Some(wire.height.unwrap_or(0.));
         return Ok(());
     }
-    let consumed = crate::utility::layout_default_children(wire, options)?;
+    let consumed = crate::utility::layout_children_with_placement(wire, placement)?;
     if !flag(&wire.layout_options, "omitNodeMicroLayout", false) {
         crate::rectpacking::micro::apply(wire, &consumed)
     }
     let cfg = Config::new(&wire.layout_options);
-    let (mut arena, g) = Arena::import(wire, cfg);
+    let (mut arena, g) = Arena::import(wire, cfg, placement);
     let mut components = arena.split(&g);
     for component in &mut components {
         arena.treeify(component);
