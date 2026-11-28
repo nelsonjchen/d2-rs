@@ -20,20 +20,21 @@ the capture.
 ## Build
 
 ```sh
-# d2-rs package (wasm32 release + wasm-bindgen 0.2.128)
-(cd crates/d2-rs-wasm && node ./scripts/build-wasm.mjs)
-# Go d2js at the pinned commit, stamped with the same version string d2-rs reports
-(cd ../d2 && GOOS=js GOARCH=wasm go build \
-  -ldflags="-s -w -X github.com/d2lang/d2/lib/version.Version=v0.9.0" \
-  -trimpath -o /tmp/go-main.wasm ./d2js)
+pnpm --dir crates/d2-rs-wasm build
+uv run --no-project python scripts/d2js_node_package.py --differential
 ```
+
+The Go builder uses the manifest toolchain and version stamp and verifies
+the source checkout. Set `D2RS_SOURCE_CHECKOUT` to a separate clean checkout
+at the pin if the sibling checkout has local changes.
 
 ## Run
 
 ```sh
 uv run --no-project python scripts/wasm-vs-go/export-cases.py /tmp/cases.json
-export CASES=/tmp/cases.json GO_WASM=/tmp/go-main.wasm \
-  GO_EXEC="$(go env GOROOT)/lib/wasm/wasm_exec.js" \
+export CASES=/tmp/cases.json \
+  GO_WASM="$PWD/oracle-cache/reports/wasm-differential/wasm/d2.wasm" \
+  GO_EXEC="$PWD/oracle-cache/reports/wasm-differential/wasm/wasm_exec.js" \
   RS_DIR="$PWD/crates/d2-rs-wasm"
 node scripts/wasm-vs-go/bench.mjs 3 dagre,elk,tala '' /tmp/wasm-perf.json
 ```
@@ -54,13 +55,17 @@ steady-state compile/render CPU. Both settings are recorded in the report.
 `../differential-scoreboard.py`. Layer mutations target the layer they add.
 The fixed WASM witnesses follow the sampled jobs.
 
-Build the Rust Node package with `pnpm --dir crates/d2-rs-wasm build`.
-Prepare a Go JS package from the pinned `d2js` source, stamped with
-`-ldflags='-s -w -X github.com/d2lang/d2/lib/version.Version=v0.9.0'`.
-Pass its `index.js` with `--go-package` and the pinned native CLI with `--go`.
-The default package location is `oracle-cache/reports/wasm-differential/go-package/`.
+Build both packages as above, then build the default native Go CLI with
+`uv run --no-project python scripts/build-oracle.py --cli`. The native CLI
+must match the published binary checksum for this host. `--go` accepts
+the published binary or a byte-identical build. `--go-package` accepts
+an alternate pinned Go package's `index.js`. The harness verifies and
+hashes the WASM files selected by that package's Node loader.
 
-Run `node scripts/wasm-differential-scoreboard.mjs --cap 200 --go <Go CLI>`.
+```sh
+pnpm --dir crates/d2-rs-wasm exec node ../../scripts/wasm-differential-scoreboard.mjs --cap 200
+```
+
 `--rust-package` accepts an existing Node package's `src/node.cjs`.
 For a private runtime copy, use `--rust-source-root` to name its source checkout.
 Package hashes must stay unchanged for the whole capture.
@@ -86,4 +91,4 @@ filesystems. The matrix samples SVG, PNG, PDF, PPTX, GIF, ASCII and stdout,
 with bounded line minimization in the report. `--baseline-matrix` retains the
 original rendering options and omits command jobs. Both harnesses sample
 API options including dark theme, scale, center, real layer targets, ASCII
-and isometric rendering. Full output bytes remain the comparison contract.
+and sketch rendering. Full output bytes remain the comparison contract.

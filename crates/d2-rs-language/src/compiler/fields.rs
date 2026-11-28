@@ -363,7 +363,11 @@ impl Compiler {
             range: range.clone(),
             message: format!("{range}: {message}"),
         };
-        if reserved && !COMPOSITE_RESERVED_KEYWORDS.contains(&lower) && i + 1 < path_len {
+        if reserved
+            && lower != "vars"
+            && !COMPOSITE_RESERVED_KEYWORDS.contains(&lower)
+            && i + 1 < path_len
+        {
             return Err(error(format!(
                 "\"{text}\" must be the last part of the key"
             )));

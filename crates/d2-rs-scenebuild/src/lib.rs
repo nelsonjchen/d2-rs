@@ -73,6 +73,7 @@ mod util;
 
 use std::collections::{BTreeMap, HashMap};
 
+use d2_rs_render::connection::{CrossingConnection, connection_crossings, paint_visible};
 use d2_rs_scene::{
     Asset, AssetId, Box as SceneBox, Document, Font, LineCap, LineJoin, LinkRegion, Mask, Node,
     Path, PathCommand, Primitive, Rect, Stroke, TextAnchor, TextRun, ViewportAlign, ViewportFit,
@@ -253,6 +254,16 @@ pub(crate) struct Builder<'a> {
 /// Build preflights diagram features and returns a fully resolved,
 /// network-free scene. It never emits a partial scene on error.
 pub fn build(diagram: &Diagram, options: &Options) -> Result<Document> {
+    build_with_minimum_bounds(diagram, options, None)
+}
+
+/// Build a frame using an optional unpadded world-space viewport shared
+/// with other animation frames.
+pub fn build_with_minimum_bounds(
+    diagram: &Diagram,
+    options: &Options,
+    minimum_bounds: Option<[i64; 4]>,
+) -> Result<Document> {
     if let Some(scale) = options.scale {
         if !finite(scale) || scale <= 0.0 {
             return Err(invalid_field(
@@ -327,7 +338,13 @@ pub fn build(diagram: &Diagram, options: &Options) -> Result<Document> {
     };
     b.preflight()?;
     b.preflight_assets()?;
-    b.build_document()
+    b.build_document(minimum_bounds)
+}
+
+/// Unpadded diagram extents in world coordinates, before legends and appendices.
+pub fn diagram_bounds(diagram: &Diagram) -> [i64; 4] {
+    let (tl, br) = bounding_box(diagram);
+    [tl.x, tl.y, br.x, br.y]
 }
 
 /// sketch.go validateSketchBudget.
@@ -730,12 +747,22 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn build_document(&mut self) -> Result<Document> {
-        let (diagram_tl, diagram_br) = bounding_box(self.diagram);
+    fn build_document(&mut self, minimum_bounds: Option<[i64; 4]>) -> Result<Document> {
+        let (mut diagram_tl, mut diagram_br) = bounding_box(self.diagram);
         let (mut tl, mut br) = self.visual_bounding_box();
         if self.options.appendix {
             // On-shape badges are part of the base viewbox.
             (tl, br) = (diagram_tl, diagram_br);
+        }
+        if let Some([left, top, right, bottom]) = minimum_bounds {
+            tl.x = tl.x.min(left);
+            tl.y = tl.y.min(top);
+            br.x = br.x.max(right);
+            br.y = br.y.max(bottom);
+            diagram_tl.x = diagram_tl.x.min(left);
+            diagram_tl.y = diagram_tl.y.min(top);
+            diagram_br.x = diagram_br.x.max(right);
+            diagram_br.y = diagram_br.y.max(bottom);
         }
         let legend_layout = self.measure_legend(diagram_tl, diagram_br)?;
         let pad = self.options.pad.unwrap_or(DEFAULT_PADDING);
@@ -865,15 +892,34 @@ impl<'a> Builder<'a> {
         root_children.push(background);
         root_children.extend(overlay);
 
-        self.connection_mask = self.build_connection_mask(SceneBox {
+        let connection_view_box = SceneBox {
             x: left as f64,
             y: top as f64,
             width: width as f64,
             height: height as f64,
-        })?;
+        };
+        self.connection_mask = self.build_connection_mask(connection_view_box)?;
 
         let shapes = self.diagram.shapes();
         let connections = self.diagram.connections();
+        let crossings = connection_crossings(
+            connections.iter().map(|c| CrossingConnection {
+                path: connection::connection_geometry(c, self.id_to_shape.as_ref()),
+                z_index: c.z_index,
+                opacity: c.opacity,
+                stroke: &c.stroke,
+                stroke_dash: c.stroke_dash,
+                animated: c.animated,
+            }),
+            self.options.sketch,
+            |raw| {
+                if d2_rs_target::theme::is_theme_color(raw) {
+                    paint_visible(&self.theme.resolve(raw))
+                } else {
+                    paint_visible(raw)
+                }
+            },
+        );
         let mut objects: Vec<DiagramObject> = Vec::with_capacity(shapes.len() + connections.len());
         for (i, s) in shapes.iter().enumerate() {
             objects.push(DiagramObject {
@@ -921,8 +967,12 @@ impl<'a> Builder<'a> {
                 rendered_objects.push(self.build_shape(s)?);
                 positioned_tooltips.push(self.build_positioned_tooltip(s)?);
             } else {
+                let gaps = crossings
+                    .get(object.order - shapes.len())
+                    .map_or(&[][..], Vec::as_slice);
+                let mask = labels::crossing_mask(connection_view_box, gaps);
                 rendered_objects
-                    .push(self.build_connection(object.connection.expect("connection"))?);
+                    .push(self.build_connection(object.connection.expect("connection"), mask)?);
                 positioned_tooltips.push(None);
             }
         }

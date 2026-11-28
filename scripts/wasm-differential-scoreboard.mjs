@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Each runtime runs in its own process; failed or incomplete jobs never match.
 import { spawnSync } from 'node:child_process';
-import { readFileSync, mkdirSync, writeFileSync, statfsSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, statfsSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, resolve, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -12,7 +12,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const arg = (name, fallback) => { const i = args.indexOf(name); return i < 0 ? fallback : args[i + 1]; };
 const goPackage = resolve(arg('--go-package', resolve(root, 'oracle-cache/reports/wasm-differential/go-package/index.js')));
-const goWasmDir = resolve(arg('--go-wasm-dir', join(dirname(goPackage), '../wasm')));
+const goWasmDir = arg('--go-wasm-dir');
 const rustPackage = resolve(arg('--rust-package', resolve(root, 'crates/d2-rs-wasm/src/node.cjs')));
 const env = {PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/nonexistent', NO_COLOR: '1', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', TZ: 'UTC', GOMAXPROCS: '2'};
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -46,6 +46,17 @@ async function invoke(D2, job) {
     return {compile: {value: compiled}, render};
   } finally { await d2.dispose(); }
 }
+function goPayload(name) {
+  const moduleDir = dirname(realpathSync(goPackage));
+  // d2js/js/src/platform.node.js looks next to the package before trying
+  // the fallback used by the bundled Node entry point.
+  const sibling = join(moduleDir, '../wasm', name);
+  const payload = existsSync(sibling) ? sibling : join(moduleDir, '../../../wasm', name);
+  if (goWasmDir && realpathSync(join(goWasmDir, name)) !== realpathSync(payload)) {
+    throw Error(`--go-wasm-dir does not match the Node loader's ${name}: ${payload}`);
+  }
+  return payload;
+}
 function packageHashes(entry, rust) {
   const paths = [];
   function walk(directory) {
@@ -55,9 +66,11 @@ function packageHashes(entry, rust) {
       else if (item.isFile()) paths.push(path);
     }
   }
-  const base = resolve(dirname(entry), '..');
-  if (rust) { walk(dirname(entry)); walk(join(base, 'pkg/node')); }
-  else { walk(dirname(entry)); if (goWasmDir !== dirname(entry)) walk(goWasmDir); }
+  const packageDir = dirname(realpathSync(entry));
+  const base = resolve(packageDir, '..');
+  walk(packageDir);
+  if (rust) walk(join(base, 'pkg/node'));
+  else paths.push(goPayload('d2.wasm'), goPayload('wasm_exec.js'));
   return Object.fromEntries(paths.sort().map(path => [relative(base, path), hash(readFileSync(path))]));
 }
 function command(program, argv) {
@@ -87,33 +100,45 @@ if (args[0] === '--child') {
   const timeout = Number(arg('--timeout', '30000'));
   const output = resolve(arg('--output', resolve(root, 'oracle-cache/reports/wasm-differential/latest.json')));
   if (!Number.isInteger(cap) || cap < 1 || !Number.isInteger(offset) || offset < 0 || !Number.isInteger(seed) || !Number.isFinite(timeout) || timeout < 1) throw Error('Invalid cap, offset, seed or timeout');
-  const manifest = JSON.parse(readFileSync(join(root, 'reference-manifest.json')));
-  const upstream = resolve(root, process.env.D2RS_SOURCE_CHECKOUT ?? manifest.d2.checkout);
-  const d2Version = manifest.d2.base_tag;
-  const goCli = resolve(arg('--go', join(root, manifest.d2.oracle)));
+  const pin = JSON.parse(command('uv', ['run', '--no-project', 'python', '-c', `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import references as refs
+print(json.dumps(dict(version=refs.D2_VERSION, commit=refs.SOURCE_COMMIT,
+    upstream=str(refs.SOURCE_CHECKOUT), cli=str(refs.GO_ORACLE), host=refs.host_name(),
+    release_sha256=refs.MANIFEST['releases'][refs.host_name()]['binary_sha256'],
+    toolchain=refs.MANIFEST['d2']['go_toolchain'])))`, join(root, 'scripts')]));
+  const goCli = resolve(arg('--go', pin.cli));
+  const cliSha256 = hash(readFileSync(goCli));
+  if (cliSha256 !== pin.release_sha256) {
+    throw Error(`Go CLI checksum does not match the published ${pin.version} ${pin.host} release: ${goCli}`);
+  }
   const cliVersion = command(goCli, ['--version']);
   const cliBuild = command('go', ['version', '-m', goCli]);
   // go version -m does not understand wasm containers. Read its embedded
   // module-info block and verify the version through the running public API.
-  const wasmBytes = readFileSync(join(goWasmDir, 'd2.wasm'));
+  const wasmBytes = readFileSync(goPayload('d2.wasm'));
   const infoStart = wasmBytes.indexOf('path\tgithub.com/d2lang/d2/d2js\n');
   const infoEnd = wasmBytes.indexOf('build\tvcs.modified=false\n', infoStart);
   if (infoStart < 0 || infoEnd < infoStart) throw Error('Missing Go WASM build provenance');
   const wasmBuild = wasmBytes.subarray(infoStart, infoEnd + 'build\tvcs.modified=false\n'.length).toString();
+  const wasmBuildLines = new Set(wasmBuild.split('\n'));
+  const upstreamHead = command('git', ['-C', pin.upstream, 'rev-parse', 'HEAD']);
+  if (upstreamHead !== pin.commit || !wasmBytes.includes(pin.toolchain) ||
+      ![`vcs.revision=${pin.commit}`, 'GOARCH=wasm', 'GOOS=js'].every(field => wasmBuildLines.has(`build\t${field}`))) {
+    throw Error(`Go WASM and upstream checkout must match the ${pin.version} reference pin`);
+  }
   function packageVersion(engine) {
     const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--child', engine, '--go-package', goPackage, '--rust-package', rustPackage], {input: JSON.stringify({probe: true}), encoding: 'utf8', timeout, maxBuffer: 1024 * 1024, env});
     if (child.error || child.status !== 0) throw Error(`Version probe failed: ${child.error || child.stderr}`);
     return JSON.parse(child.stdout).version;
   }
   const goWasmVersion = packageVersion('go'), rustWasmVersion = packageVersion('rust');
-  const upstreamHead = command('git', ['-C', upstream, 'rev-parse', 'HEAD']);
-  const stamped = cliBuild.includes(`github.com/d2lang/d2/lib/version.Version=${d2Version}`) || cliBuild.includes('-trimpath=true');
-  if (goWasmVersion !== d2Version || cliVersion !== d2Version || upstreamHead !== manifest.d2.commit ||
-      !stamped || [cliBuild, wasmBuild].some(build => !build.includes(`vcs.revision=${manifest.d2.commit}`) || !build.includes('vcs.modified=false'))) throw Error(`Go CLI and WASM must be clean pinned builds stamped ${d2Version}`);
-  const arch = {x64: 'amd64', arm64: 'arm64'}[process.arch];
-  if (!cliBuild.includes(`GOARCH=${arch}`) || !cliBuild.split('\n')[0].includes(manifest.d2.go_toolchain)) throw Error('Go CLI architecture or toolchain mismatch');
+  if (goWasmVersion !== pin.version || cliVersion !== pin.version) {
+    throw Error(`Go CLI and WASM must report the pinned version ${pin.version}`);
+  }
   const provenance = {source_head: command('git', ['-C', root, 'rev-parse', 'HEAD']), upstream_head: upstreamHead,
-    go: {version: cliVersion, sha256: hash(readFileSync(goCli)), build: cliBuild, wasm_build: wasmBuild, wasm_version: goWasmVersion, package: goPackage, files: packageHashes(goPackage, false)},
+    go: {version: cliVersion, sha256: cliSha256, build: cliBuild, wasm_build: wasmBuild, wasm_version: goWasmVersion, package: goPackage, files: packageHashes(goPackage, false)},
     rust: {package: rustPackage, version: rustWasmVersion, source_head: command('git', ['-C', resolve(arg('--rust-source-root', resolve(dirname(rustPackage), '../../..'))), 'rev-parse', 'HEAD']), files: packageHashes(rustPackage, true)}};
   const generator = spawnSync('uv', ['run', '--no-project', 'python', resolve(root, 'scripts/wasm-vs-go/corpus.py'), '--seed', String(seed), '--cap', String(cap)], {encoding: 'utf8', maxBuffer: 128 * 1024 * 1024});
   if (generator.status !== 0 || generator.error) throw Error(`Corpus generation failed: ${generator.stderr || generator.error}`);

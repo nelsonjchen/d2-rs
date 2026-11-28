@@ -342,6 +342,8 @@ pub struct TargetDiagram {
     tween_duration_ms: i64,
     #[serde(rename = "tweenFrameEndsMS", skip_serializing_if = "empty_slice")]
     tween_frame_ends_ms: Option<GoSlice<i64>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    grid_motion: bool,
 }
 fn is_zero_int(value: &i64) -> bool {
     *value == 0

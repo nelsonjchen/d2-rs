@@ -9,6 +9,8 @@
 //! `oracle-fixtures` compiles tests that read regenerated Go-oracle artifacts.
 
 mod image_mime;
+#[doc(hidden)]
+pub use target::d2svg::connection;
 
 /// Go net/http.DetectContentType without filename-extension precedence.
 /// Shared by imageasset's malformed-resource diagnostics.

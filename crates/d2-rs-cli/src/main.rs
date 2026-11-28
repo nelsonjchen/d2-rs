@@ -58,6 +58,7 @@ mod board_output;
 mod cli_log;
 mod command_line;
 mod deadline;
+mod gif_viewport;
 mod http_asset;
 mod imgbundler_cli;
 mod layout_features;
@@ -3416,7 +3417,7 @@ fn render_source_format_with_pptx_properties(
     }
     .map_err(|error| format_scene_error(format, 0, error))?;
     let rendered = if format == ExportFormat::Png {
-        d2_rs_export::add_png_exif_to_encoder_output(rendered, command_line::VERSION.trim_end())
+        d2_rs_export::add_png_exif_to_encoder_output(rendered, command_line::CLI_VERSION.trim_end())
             .map_err(|error| format_scene_error(format, 0, error.to_string()))?
     } else {
         rendered
@@ -3540,6 +3541,17 @@ impl GifSchedule {
             fonts: d2_rs_export::GifFontResources::new().map_err(|error| error.to_string())?,
         })
     }
+
+    fn admit_canvas(&mut self, [width, height]: [u32; 2]) -> Result<(), String> {
+        self.max_width = self.max_width.max(width);
+        self.max_height = self.max_height.max(height);
+        d2_rs_export::validate_gif_normalized_footprint(
+            self.max_width,
+            self.max_height,
+            self.total_frames,
+        )
+        .map_err(|error| error.to_string())
+    }
 }
 
 enum GifBoardFrames {
@@ -3547,14 +3559,34 @@ enum GifBoardFrames {
     Samples(Vec<Vec<u8>>),
 }
 
-/// Encodes a single board incrementally; multiboard samples are packaged
-/// after every board's canvas is known (d2cli/raster.go renderGIF).
-fn render_source_gif_frames(
-    input: &[u8],
-    args: &[String],
-    interval_ms: u64,
-    schedule: &mut GifSchedule,
-) -> Result<GifBoardFrames, String> {
+struct GifSourceBoard {
+    source_args: Vec<String>,
+    options: RenderOptions,
+    sketch: bool,
+    source: SourceRenderLayout,
+}
+
+impl GifSourceBoard {
+    fn apply_target_metadata(&mut self) -> Result<(), String> {
+        let (graph, _, _, styles) = &self.source.layout;
+        if !d2_rs_export::has_animated_content(graph, styles) {
+            let (label, include_config) =
+                self.source.target_metadata.as_ref().map_err(Clone::clone)?;
+            self.options.target_root_label.clone_from(label);
+            self.options.include_config_in_hash = *include_config;
+        }
+        Ok(())
+    }
+
+    fn target(&mut self) -> Result<d2_rs_export::GifTarget, String> {
+        self.apply_target_metadata()?;
+        let (graph, result, labels, styles) = &self.source.layout;
+        d2_rs_export::GifTarget::new(graph, result, labels, styles, &self.options, self.sketch)
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn prepare_source_gif_board(input: &[u8], args: &[String]) -> Result<GifSourceBoard, String> {
     let _bundle = bundle_requested(args)?;
     let (source_args, mut render_options, center_explicit, sketch_explicit) =
         extract_render_options(args)?;
@@ -3571,45 +3603,78 @@ fn render_source_gif_frames(
         &render_options.dark_theme_overrides,
     )?;
     let sketch = hydrate_render_sketch(input, &source_args, sketch_explicit)?;
-    let SourceRenderLayout {
-        layout: (graph, result, labels, styles),
-        target_metadata,
-    } = source_render_layout_with_theme(input, &source_args, render_options.theme_id, sketch)?;
+    let source =
+        source_render_layout_with_theme(input, &source_args, render_options.theme_id, sketch)?;
+    Ok(GifSourceBoard {
+        source_args,
+        options: render_options,
+        sketch,
+        source,
+    })
+}
+
+/// Encodes a single board incrementally and retains only sampled images
+/// for the multiboard packager.
+fn render_source_gif_frames(
+    mut prepared: GifSourceBoard,
+    target: Option<(d2_rs_export::GifTarget, gif_viewport::Bounds)>,
+    interval_ms: u64,
+    schedule: &mut GifSchedule,
+    viewports: &mut gif_viewport::Viewports,
+    index: usize,
+) -> Result<GifBoardFrames, String> {
+    let (graph, _, _, styles) = &prepared.source.layout;
     raster_asset::load_into_options(
-        &source_args,
-        &graph,
-        &styles,
-        &mut render_options,
+        &prepared.source_args,
+        graph,
+        styles,
+        &mut prepared.options,
         Some(raster_asset::GIF_MAX_DECODED_PIXELS),
     )?;
-    if !d2_rs_export::has_animated_content(&graph, &styles) {
-        let (target_root_label, include_config_in_hash) = target_metadata?;
-        render_options.target_root_label = target_root_label;
-        render_options.include_config_in_hash = include_config_in_hash;
+    if target.is_none() {
+        prepared.apply_target_metadata()?;
     }
+    let GifSourceBoard {
+        options: render_options,
+        sketch,
+        source:
+            SourceRenderLayout {
+                layout: (graph, result, labels, styles),
+                ..
+            },
+        ..
+    } = prepared;
     // Scene, planned bounds, the cumulative normalized footprint, then the
     // board's frames, in renderGIFWithSession's order.
-    let board = d2_rs_export::plan_gif_board_with_fonts(
-        &graph,
-        &result,
-        &labels,
-        &styles,
-        &render_options,
-        sketch,
-        schedule.total_boards,
-        schedule.total_frames,
-        &schedule.fonts,
-    )
+    let minimum = target.as_ref().map(|(_, bounds)| *bounds);
+    let board = match target {
+        Some((target, bounds)) => d2_rs_export::plan_gif_target_with_viewport(
+            target,
+            &render_options,
+            sketch,
+            schedule.total_boards,
+            schedule.total_frames,
+            &schedule.fonts,
+            bounds,
+        ),
+        None => d2_rs_export::plan_gif_board_with_fonts(
+            &graph,
+            &result,
+            &labels,
+            &styles,
+            &render_options,
+            sketch,
+            schedule.total_boards,
+            schedule.total_frames,
+            &schedule.fonts,
+        ),
+    }
     .map_err(|error| error.to_string())?;
     let (width, height) = board.size();
-    schedule.max_width = schedule.max_width.max(width);
-    schedule.max_height = schedule.max_height.max(height);
-    d2_rs_export::validate_gif_normalized_footprint(
-        schedule.max_width,
-        schedule.max_height,
-        schedule.total_frames,
-    )
-    .map_err(|error| error.to_string())?;
+    let origin = minimum.map_or([0, 0], |bounds| {
+        board.viewport_offset(bounds, render_options.scale.unwrap_or(1.0))
+    });
+    schedule.admit_canvas(viewports.record(index, origin, [width, height])?)?;
     if schedule.total_boards == 1 {
         return d2_rs_export::encode_planned_gif_board(
             board,
@@ -3763,37 +3828,32 @@ fn write_stdout(output: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("could not write stdout: {error}"))
 }
 
-/// Apply the v0.9.0 document-level SVG metadata contract. The native target
+/// Apply the document-level SVG metadata contract. The native target
 /// intentionally returns a fragment so library callers can embed it; the CLI
 /// adds the XML declaration and version marker that D2 writes to files.
 fn finalize_svg_output(mut output: Vec<u8>, no_xml_tag: bool, omit_version: bool) -> Vec<u8> {
     // d2svg output already carries Go's XML tag and data-d2-version; strip
     // them the way d2svg.Render omits them (the version slot stays empty).
     const XML_TAG: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>";
-    const D2SVG_VERSION: &[u8] = b"data-d2-version=\"v0.9.0\"";
+    const VERSION_ATTR: &[u8] = b"data-d2-version=\"";
+    let release = command_line::CLI_VERSION.trim_end();
     if output.starts_with(XML_TAG) && output[XML_TAG.len()..].starts_with(b"<svg xmlns=") {
-        if omit_version {
-            let head_end = output
+        let head = &output[XML_TAG.len()..];
+        if let Some(end) = head.iter().position(|byte| *byte == b'>')
+            && let Some(at) = head[..end]
+                .windows(VERSION_ATTR.len())
+                .position(|bytes| bytes == VERSION_ATTR)
+        {
+            let at = XML_TAG.len() + at;
+            let value = at + VERSION_ATTR.len();
+            if let Some(quote) = output[value..XML_TAG.len() + end]
                 .iter()
-                .skip(XML_TAG.len())
-                .position(|b| *b == b'>')
-                .map_or(0, |n| n + XML_TAG.len());
-            if let Some(at) = output[..head_end]
-                .windows(D2SVG_VERSION.len())
-                .position(|w| w == D2SVG_VERSION)
+                .position(|byte| *byte == b'"')
             {
-                output.drain(at..at + D2SVG_VERSION.len());
-            } else {
-                const ANIMATED_VERSION: &[u8] = b" d2Version=\"";
-                if let Some(start) = output[..head_end]
-                    .windows(ANIMATED_VERSION.len())
-                    .position(|w| w == ANIMATED_VERSION)
-                    && let value = start + ANIMATED_VERSION.len()
-                    && let Some(end) = output[value..head_end]
-                        .iter()
-                        .position(|&byte| byte == b'"')
-                {
-                    output.drain(start..=value + end);
+                if omit_version {
+                    output.drain(at..=value + quote);
+                } else if &output[value..value + quote] != release.as_bytes() {
+                    output.splice(value..value + quote, release.bytes());
                 }
             }
         }
@@ -3814,7 +3874,7 @@ fn finalize_svg_output(mut output: Vec<u8>, no_xml_tag: bool, omit_version: bool
                     .any(|window| window == b"data-d2-version=")
         });
     if !omit_version && output.starts_with(b"<svg") && !root_has_version {
-        output.splice(4..4, b" d2Version=\"v0.9.0\"".iter().copied());
+        output.splice(4..4, format!(" d2Version=\"{release}\"").bytes());
     }
     if !no_xml_tag && output.starts_with(b"<svg") {
         let mut with_tag = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>".to_vec();
@@ -3832,7 +3892,7 @@ fn finalize_animated_svg_output(
 ) -> Vec<u8> {
     const XML_TAG: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>";
     const VERSION_ATTR: &[u8] = b" d2Version=\"";
-    const RELEASE: &[u8] = b"v0.10.0";
+    let release = command_line::CLI_VERSION.trim_end().as_bytes();
     let root = if output.starts_with(XML_TAG) {
         XML_TAG.len()
     } else {
@@ -3852,8 +3912,8 @@ fn finalize_animated_svg_output(
             let end_quote = value + end_quote;
             if omit_version {
                 output.drain(start..=end_quote);
-            } else if &output[value..end_quote] != RELEASE {
-                output.splice(value..end_quote, RELEASE.iter().copied());
+            } else if &output[value..end_quote] != release {
+                output.splice(value..end_quote, release.iter().copied());
             }
         }
     }
@@ -4595,11 +4655,14 @@ fn run_multiboard_document(
         let mut encoded = None;
         let mut targets = Vec::with_capacity(board_targets.len() + usize::from(root_renderable));
         if root_renderable {
-            targets.push(animation_root_target.to_owned());
+            targets.push(animation_root_target);
         }
-        targets.extend(board_targets.iter().cloned());
-        let mut schedule = GifSchedule::new(animate_interval.unwrap_or(1000), targets.len())?;
-        for target in targets {
+        targets.extend(board_targets.iter().map(String::as_str));
+        let interval = animate_interval.unwrap_or(1000);
+        let mut schedule = GifSchedule::new(interval, targets.len())?;
+        let mut viewports = gif_viewport::Viewports::new(targets.len());
+        let scene_error = |index, error| format_scene_error(ExportFormat::Gif, index, error);
+        let prepare = |target: &str| {
             let mut render_args = source_path_args(input_path);
             render_args.push(format!("--ascii-mode={ascii_mode}"));
             render_args.push(format!("--engine={layout}"));
@@ -4634,13 +4697,62 @@ fn run_multiboard_document(
             }
             render_args.extend(source_adapter_args.iter().cloned());
             render_args.push(format!("--target={target}"));
+            prepare_source_gif_board(input, &render_args)
+        };
+        // A TALA scenario or step can share its predecessor's authored
+        // coordinates. The whole group's bounds precede scene planning.
+        let mut prepared = if layout == "tala"
+            && hash_targets.iter().any(|target| {
+                let path = compiled_board_components(target);
+                matches!(path[path.len() - 2].as_str(), "scenarios" | "steps")
+            }) {
+            let boards = targets
+                .iter()
+                .enumerate()
+                .map(|(index, target)| prepare(target).map_err(|error| scene_error(index, error)))
+                .collect::<Result<Vec<_>, _>>()?;
+            viewports.group_pinned_boards(&targets, hash_targets, &boards);
+            boards
+        } else {
+            Vec::new()
+        };
+        let mut group_bounds = BTreeMap::new();
+        let exported = prepared
+            .iter_mut()
+            .enumerate()
+            .map(|(index, board)| {
+                let Some(group) = viewports.group(index) else {
+                    return Ok(None);
+                };
+                let target = board.target().map_err(|error| scene_error(index, error))?;
+                let bounds = target.bounds();
+                group_bounds
+                    .entry(group)
+                    .and_modify(|current| *current = gif_viewport::union(*current, bounds))
+                    .or_insert(bounds);
+                Ok(Some((target, group)))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut exported = exported.into_iter();
+        let mut prepared = prepared.into_iter();
+        for (index, target) in targets.into_iter().enumerate() {
+            let source = prepared
+                .next()
+                .map_or_else(|| prepare(target), Ok)
+                .map_err(|error| scene_error(index, error))?;
+            let target = exported
+                .next()
+                .flatten()
+                .map(|(target, group)| (target, group_bounds[&group]));
             let samples = render_source_gif_frames(
-                input,
-                &render_args,
-                animate_interval.unwrap_or(1000),
+                source,
+                target,
+                interval,
                 &mut schedule,
+                &mut viewports,
+                index,
             )
-            .map_err(|error| format_scene_error(ExportFormat::Gif, board_frames.len(), error))?;
+            .map_err(|error| scene_error(index, error))?;
             match samples {
                 GifBoardFrames::Encoded(bytes) => encoded = Some(bytes),
                 GifBoardFrames::Samples(samples) => board_frames.push(samples),
@@ -4649,10 +4761,21 @@ fn run_multiboard_document(
         let packaged = encoded
             .map_or_else(
                 || {
-                    d2_rs_export::package_gif_sampled_boards_with_interval(
-                        &board_frames,
-                        animate_interval.unwrap_or(1000),
-                    )
+                    if let Some(offsets) =
+                        viewports.offsets(schedule.max_width, schedule.max_height)
+                    {
+                        d2_rs_export::package_gif_samples_with_placements(
+                            &board_frames,
+                            interval,
+                            [schedule.max_width, schedule.max_height],
+                            &offsets,
+                        )
+                    } else {
+                        d2_rs_export::package_gif_sampled_boards_with_interval(
+                            &board_frames,
+                            interval,
+                        )
+                    }
                 },
                 Ok,
             )
@@ -4986,9 +5109,7 @@ fn run_document_with_stdout(
 ) -> Result<Vec<u8>, String> {
     let mut input_path = None;
     let mut output_path = None;
-    let mut raw_interval = go_env("D2_ANIMATE_INTERVAL")
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
+    let mut raw_interval = go_env("D2_ANIMATE_INTERVAL").and_then(|s| s.parse::<i64>().ok());
     // D2 v0.9.0's document command defaults to Dagre. The source-oriented
     // `layout-source` command keeps its explicit TALA default for diagnostics.
     let environment_layout = go_env("D2_LAYOUT");
@@ -5055,11 +5176,6 @@ fn run_document_with_stdout(
     let mut sketch = go_env("D2_SKETCH")
         .map(|value| parse_bool_flag(&value, "sketch"))
         .transpose()?;
-    // An Int64 default from D2_ANIMATE_INTERVAL; like the flag, d2cli
-    // animates only when the value is positive.
-    let mut animate_interval = u64::try_from(raw_interval)
-        .ok()
-        .filter(|interval| *interval > 0);
     // The v0.9.0 CLI gives every document invocation a 120-second deadline;
     // an explicit D2_TIMEOUT environment value replaces it.
     let mut timeout = Some(
@@ -5314,8 +5430,7 @@ fn run_document_with_stdout(
             let parsed = value
                 .parse::<i64>()
                 .map_err(|error| format!("invalid animate-interval value {value:?}: {error}"))?;
-            raw_interval = parsed;
-            animate_interval = u64::try_from(parsed).ok().filter(|interval| *interval > 0);
+            raw_interval = Some(parsed);
         } else if argument == "--animate-interval" {
             index += 1;
             let value = args
@@ -5324,8 +5439,7 @@ fn run_document_with_stdout(
             let parsed = value
                 .parse::<i64>()
                 .map_err(|error| format!("invalid animate-interval value {value:?}: {error}"))?;
-            raw_interval = parsed;
-            animate_interval = u64::try_from(parsed).ok().filter(|interval| *interval > 0);
+            raw_interval = Some(parsed);
         } else if let Some(value) = argument.strip_prefix("--timeout=") {
             let parsed = value
                 .parse::<i64>()
@@ -5439,25 +5553,12 @@ fn run_document_with_stdout(
     } else {
         cli_export_extension(output_path.as_deref().unwrap_or(""))
     };
-    // d2cli/main.go:252–258 checks the destination before reading the source.
-    // The stdout destination deliberately bypasses this file-only restriction.
-    let animation_destination = output_path
+    // d2cli.Run validates the resolved output format before reading source.
+    let animate_interval = validate_animate_interval(raw_interval, output_format)?;
+    let destination = output_path
         .as_deref()
         .map(PathBuf::from)
         .or_else(|| default_output_path(&input_path));
-    if animate_interval.is_some_and(|interval| interval > 0)
-        && !matches!(output_format, ExportFormat::Svg | ExportFormat::Gif)
-        && let Some(destination) = animation_destination.as_ref()
-        && destination.as_os_str() != "-"
-    {
-        let extension = destination
-            .extension()
-            .map(|extension| format!(".{}", extension.to_string_lossy()))
-            .unwrap_or_default();
-        return Err(command_line::usage(format!(
-            "--animate-interval can only be used when exporting to SVG or GIF.\nYou provided: {extension}"
-        )));
-    }
     // d2cli/main.go:231–244 chooses the output from the original argument
     // before resolving a directory to its index.d2 source. Keep the resolved
     // source path for imports and diagnostics, and the original output stem.
@@ -5472,7 +5573,7 @@ fn run_document_with_stdout(
             .into_owned();
     }
     if input_path != "-"
-        && let Some(destination) = animation_destination.as_ref()
+        && let Some(destination) = destination.as_ref()
         && destination.as_os_str() != "-"
         && board_output::same_file_path(Path::new(&input_path), destination)
     {
@@ -5648,7 +5749,7 @@ fn run_document_with_stdout(
             };
             return Err(error.into());
         }
-        if output_format == ExportFormat::Gif && raw_interval == 0 {
+        if output_format == ExportFormat::Gif && animate_interval.is_none() {
             cli_log::command_debug(
                 "GIF export: animate-interval not specified, defaulting to 1000ms",
             );
@@ -6557,6 +6658,39 @@ fn cli_export_extension(path: &str) -> ExportFormat {
     }
 }
 
+/// d2cli/main.go validateAnimateInterval. Zero keeps the format's default.
+fn validate_animate_interval(
+    interval: Option<i64>,
+    format: ExportFormat,
+) -> Result<Option<u64>, String> {
+    let Some(interval) = interval else {
+        return Ok(None);
+    };
+    if interval < 0 {
+        return Err(command_line::usage(
+            "--animate-interval must be non-negative",
+        ));
+    }
+    if isize::try_from(interval).is_err() {
+        return Err(command_line::usage(
+            "animate-interval exceeds the supported range on this platform",
+        ));
+    }
+    if interval == 0 {
+        return Ok(None);
+    }
+    let extension = match format {
+        ExportFormat::Svg | ExportFormat::Gif => return Ok(Some(interval as u64)),
+        ExportFormat::Png => ".png",
+        ExportFormat::Pdf => ".pdf",
+        ExportFormat::Pptx => ".pptx",
+        ExportFormat::Ascii => ".txt",
+    };
+    Err(command_line::usage(format!(
+        "--animate-interval can only be used when exporting to SVG or GIF.\nYou provided: {extension}"
+    )))
+}
+
 /// d2cli.Run's catalog lookup failure for -t[heme] and --dark-theme.
 fn theme_not_found(flag: &str, id: i64) -> String {
     let catalog = d2_rs_core::theme::catalog_text();
@@ -7109,6 +7243,31 @@ mod tests {
                 )
             );
         }
+        let error = run_document(&[
+            "--animate-interval=2".into(),
+            "--stdout-format=png".into(),
+            "missing-animation-input.d2".into(),
+            "-".into(),
+        ])
+        .unwrap_err();
+        // Released v0.10.0 validates the format override for stdout too.
+        assert_eq!(
+            error,
+            "bad usage: --animate-interval can only be used when exporting to SVG or GIF.\nYou provided: .png\nRun with --help to see usage."
+        );
+        for format in ["svg", "gif"] {
+            let error = run_document(&[
+                "--animate-interval=-1".into(),
+                format!("--stdout-format={format}"),
+                "missing-animation-input.d2".into(),
+                "-".into(),
+            ])
+            .unwrap_err();
+            assert_eq!(
+                error,
+                "bad usage: --animate-interval must be non-negative\nRun with --help to see usage."
+            );
+        }
     }
 
     #[test]
@@ -7364,11 +7523,12 @@ mod tests {
     }
 
     #[test]
-    fn version_reports_the_d2_rs_release() {
-        let expected = format!("v{}\n", env!("CARGO_PKG_VERSION"));
-        assert_eq!(run(&["version".into()], &[]).unwrap(), expected.as_bytes());
-        // Output metadata keeps the Go D2 version for byte parity.
-        assert_eq!(command_line::VERSION, "v0.9.0\n");
+    fn version_reports_the_supported_d2_release() {
+        // d2cli/main.go:252–257,278–282, as shipped in v0.10.0.
+        for argument in ["version", "--version", "-v"] {
+            assert_eq!(dispatch(&[argument.into()]).unwrap(), b"v0.10.0\n");
+        }
+        assert_eq!(run(&["version".into()], &[]).unwrap(), b"v0.10.0\n");
     }
 
     #[test]
@@ -9121,13 +9281,14 @@ layers: {
         let base_args = || vec![path.to_string_lossy().into_owned(), "-".into()];
         let default = String::from_utf8(run_document(&base_args()).unwrap()).unwrap();
         assert!(default.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
-        assert!(default.contains("data-d2-version=\"v0.9.0\""));
+        // d2svg.go at the v0.10.0 release writes version.Version.
+        assert!(default.contains("data-d2-version=\"v0.10.0\""));
 
         let mut no_tag = vec!["--no-xml-tag".into()];
         no_tag.extend(base_args());
         let no_tag = String::from_utf8(run_document(&no_tag).unwrap()).unwrap();
         assert!(no_tag.starts_with("<svg"));
-        assert!(no_tag.contains("data-d2-version=\"v0.9.0\""));
+        assert!(no_tag.contains("data-d2-version=\"v0.10.0\""));
 
         let mut no_version = vec!["--omit-version".into()];
         no_version.extend(base_args());
@@ -9789,7 +9950,7 @@ layers: {
     }
 
     #[test]
-    fn document_command_uses_recursive_v090_animation_hash() {
+    fn document_command_uses_recursive_animation_hash_and_marker_ids() {
         let suffix = format!(
             "{}-{}",
             std::process::id(),
@@ -9810,8 +9971,10 @@ layers: {
         assert!(run_document(&args).unwrap().is_empty());
         let output = std::fs::read_to_string(&output_path).unwrap();
         assert!(output.contains("d2Transition-d2-912644653-0"));
-        // The recursive document hash names the marker definitions.
-        assert!(output.contains("mk-d2-3603291771-"));
+        // The v0.10.0 CLI uses the compact ID derived from the recursive
+        // document hash (d2animate/compact.go, shareFrameGraphics).
+        assert!(output.contains("id=\"d2xf3d54dr0\""));
+        assert!(output.contains("marker-end=\"url(#d2xf3d54dr0)\""));
         std::fs::remove_file(input_path).unwrap();
         std::fs::remove_file(output_path).unwrap();
     }

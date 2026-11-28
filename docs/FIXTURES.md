@@ -402,7 +402,9 @@ its historical pin and toolchain.
 D2 v0.10.0 removed isometric rendering in upstream #3048
 (`601086407`), including the renderer packages, e2e SVG/PNG goldens,
 CLI flag and D2.js option. The isometric rendering recipes and dedicated
-scoreboards have no v0.10.0 outputs to capture. Static SVG geometry
+scoreboards have no v0.10.0 outputs to capture. The CLI mode scoreboard
+also retires its nine isometric suites. It still captures the pinned
+`d2cli/export_test.go` and `d2cli/help_test.go` contracts. Static SVG geometry
 fixtures continue under `tools/fixtures/renderexport-geometry.toml`, and
 the native export performance gate exercises the supported SVG, PNG,
 GIF, PDF, PPTX and text formats.

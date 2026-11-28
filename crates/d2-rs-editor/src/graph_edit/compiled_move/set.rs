@@ -32,6 +32,43 @@ fn new_map() -> Shared<Map> {
     range.end.line = 1;
     Shared::new(Map { range, nodes: None })
 }
+
+#[derive(Default)]
+struct EditMaps(Vec<(Shared<Key>, Shared<Map>)>);
+
+impl EditMaps {
+    fn open(&mut self, key: Shared<Key>) -> Shared<Map> {
+        let map = new_map();
+        {
+            let mut key = key.write();
+            key.primary = key.value.scalar_box();
+            key.value = ValueBox::from_child(Some(Child::Map(map.clone())));
+        }
+        self.0.push((key, map.clone()));
+        map
+    }
+}
+
+impl Drop for EditMaps {
+    fn drop(&mut self) {
+        // Go d2oracle.discardUnusedEditMap restores the original scalar when
+        // an edit reuses another declaration and leaves its scratch map empty.
+        for (key, map) in self.0.iter().rev() {
+            let mut key = key.write();
+            if key
+                .value
+                .map
+                .as_ref()
+                .is_some_and(|value| value.ptr_eq(map))
+                && map.read().nodes.as_ref().is_none_or(SharedSlice::is_empty)
+            {
+                key.value = ValueBox::from_child(key.primary.unbox());
+                key.primary = Default::default();
+            }
+        }
+    }
+}
+
 fn append(map: &Shared<Map>, key: Key) {
     let reserved = names(&key.key)
         .first()
@@ -116,6 +153,7 @@ fn apply(
 ) -> Result<(), String> {
     let arena = &compiler.arena;
     let mut scope = base.clone();
+    let mut edit_maps = EditMaps::default();
     edges::trim_common(&mut mk);
     // HasEdge is called on the resolved object after scope trimming. Retain
     // its identity before mutating the parsed key's shared path components.
@@ -249,12 +287,7 @@ fn apply(
                 && (!found || reserved || mk.edges.as_ref().is_some_and(|e| !e.is_empty()))
                 && p.last().is_none_or(|s| s != "label")
             {
-                let m2 = new_map();
-                let objk = object_key.unwrap_or(label);
-                let primary = objk.read().value.scalar_box();
-                objk.write().primary = primary;
-                objk.write().value = ValueBox::from_child(Some(Child::Map(m2.clone())));
-                scope = m2;
+                scope = edit_maps.open(object_key.unwrap_or(label));
                 trim(&mut mk.key, to_skip - 1);
                 to_skip = 1;
             }
@@ -373,11 +406,7 @@ fn apply(
                 }
             }
             if !found_map && let Some(label) = label_key(arena, attrs) {
-                let primary = label.read().value.scalar_box();
-                label.write().primary = primary;
-                let map = new_map();
-                label.write().value = ValueBox::from_child(Some(Child::Map(map.clone())));
-                scope = map;
+                scope = edit_maps.open(label);
             }
         }
     }

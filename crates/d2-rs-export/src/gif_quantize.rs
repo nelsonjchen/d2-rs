@@ -327,6 +327,22 @@ pub(crate) fn frame(
     height: u16,
     delay: u16,
 ) -> gif::Frame<'static> {
+    frame_at(
+        pixels,
+        source_width,
+        [width, height],
+        [(width - source_width) / 2, (height - source_height) / 2],
+        delay,
+    )
+}
+
+pub(crate) fn frame_at(
+    pixels: &[u8],
+    source_width: u16,
+    [width, height]: [u16; 2],
+    [offset_x, offset_y]: [u16; 2],
+    delay: u16,
+) -> gif::Frame<'static> {
     let mut palette = palette(pixels);
     let channels = palette
         .iter()
@@ -400,8 +416,7 @@ pub(crate) fn frame(
         index
     };
     let mut canvas = vec![background as u8; usize::from(width) * usize::from(height)];
-    let offset_x = usize::from((width - source_width) / 2);
-    let offset_y = usize::from((height - source_height) / 2);
+    let (offset_x, offset_y) = (usize::from(offset_x), usize::from(offset_y));
     for (y, row) in indices.chunks_exact(usize::from(source_width)).enumerate() {
         let start = (y + offset_y) * usize::from(width) + offset_x;
         canvas[start..start + row.len()].copy_from_slice(row);

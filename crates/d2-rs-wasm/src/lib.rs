@@ -2602,16 +2602,17 @@ fn source_layout_with_policy(
     let effective_theme_id = options
         .theme_id
         .or_else(|| config.as_ref().and_then(|config| config.theme_id));
-    let caps_lock = effective_theme_id
-        .and_then(d2_rs_core::theme::palette)
-        .is_some_and(|palette| palette.special_rules.caps_lock);
+    let palette = effective_theme_id.and_then(d2_rs_core::theme::palette);
+    // d2lib.compileBoard applies the light theme before measuring or laying out the graph.
+    if public && let Some(theme_id) = effective_theme_id.filter(|_| palette.is_none()) {
+        return Err(format!("theme {theme_id} not found").into());
+    }
+    let caps_lock = palette.is_some_and(|palette| palette.special_rules.caps_lock);
     let hand_drawn = options
         .sketch
         .or_else(|| config.as_ref().and_then(|config| config.sketch))
         .unwrap_or(false);
-    let theme_mono = effective_theme_id
-        .and_then(d2_rs_core::theme::palette)
-        .is_some_and(|p| p.special_rules.mono);
+    let theme_mono = palette.is_some_and(|palette| palette.special_rules.mono);
     let measurer = WasmFontGraphMeasurer::from_options_with_sketch(&options, hand_drawn)?;
     let (mut graph, labels, styles) = compiler::lower_graph_with_measurer_and_labels_theme_options(
         &compiler, graph_root, &measurer, caps_lock, theme_mono,

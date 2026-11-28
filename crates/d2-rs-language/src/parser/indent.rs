@@ -1,70 +1,59 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//! Byte-exact translations of pinned d2parser indentation helpers.
+//! Pinned d2parser indentation measured in columns.
 use super::{decode_rune, is_space};
+use std::borrow::Cow;
 
-/// The upstream slice offset counts runes, despite indexing a byte string.
-/// Keep the remainder as bytes: non-ASCII whitespace can split a UTF-8 rune.
-pub fn split_leading_indent(s: &[u8], max_spaces: i64) -> (Vec<u8>, &[u8]) {
-    let mut indent = Vec::new();
+/// Remove up to the requested columns. A partially removed tab leaves a space.
+pub fn split_leading_indent(s: &[u8], limit: usize) -> (usize, Cow<'_, [u8]>) {
+    let mut columns = 0;
     let mut byte_offset = 0;
-    let mut rune_count = 0;
-    while byte_offset < s.len() {
+    while columns < limit && byte_offset < s.len() {
         let (r, width) = decode_rune(&s[byte_offset..]);
         if !is_space(r) {
             break;
         }
         byte_offset += width;
-        rune_count += 1;
+        columns += 1;
         if r == '\t' {
-            indent.extend_from_slice(b"  ");
-        } else {
-            let mut buffer = [0; 4];
-            indent.extend_from_slice(r.encode_utf8(&mut buffer).as_bytes());
-        }
-        if max_spaces > -1 && indent.len() as i64 == max_spaces {
-            break;
+            if columns == limit {
+                return (columns, [b" ", &s[byte_offset..]].concat().into());
+            }
+            columns += 1;
         }
     }
-    (indent, &s[rune_count..])
+    (columns, Cow::Borrowed(&s[byte_offset..]))
 }
 
-pub fn trim_indent(s: &[u8], indent: &[u8]) -> Vec<u8> {
-    let lines: Vec<_> = s
-        .split(|b| *b == b'\n')
-        .map(|line| {
-            if line.is_empty() {
-                line
-            } else {
-                split_leading_indent(line, indent.len() as i64).1
-            }
-        })
-        .collect();
-    lines.join(&b'\n')
+pub fn trim_indent(s: &[u8], columns: usize) -> Vec<u8> {
+    let mut result = Vec::with_capacity(s.len());
+    for (index, line) in s.split(|b| *b == b'\n').enumerate() {
+        if index > 0 {
+            result.push(b'\n');
+        }
+        let (_, rest) = split_leading_indent(line, columns);
+        result.extend_from_slice(&rest);
+    }
+    result
 }
 
 pub fn trim_common_indent(s: &[u8]) -> Vec<u8> {
-    let mut common = Vec::new();
+    let mut common = usize::MAX;
     for line in s.split(|b| *b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let (indent, remainder) = split_leading_indent(line, -1);
-        if indent.is_empty() {
-            return s.to_vec();
-        }
+        let (columns, remainder) = split_leading_indent(line, usize::MAX);
         if remainder.is_empty() {
             continue;
         }
-        if common.is_empty() || indent.len() < common.len() {
-            common = indent;
+        if columns == 0 {
+            return s.to_vec();
         }
+        common = common.min(columns);
     }
-    if common.is_empty() {
+    if common == usize::MAX {
         s.to_vec()
     } else {
-        trim_indent(s, &common)
+        trim_indent(s, common)
     }
 }
 
@@ -130,9 +119,10 @@ mod tests {
                 .map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap())
                 .collect();
             let maximum = r["max"].as_i64().unwrap();
-            let (indent, rest) = split_leading_indent(&bytes, maximum);
-            let actual = json!({"indent":hex(&indent),"remainder":hex(rest),
-                "trim":hex(&trim_indent(&bytes,&vec![b' ';(maximum+1) as usize])),
+            let (columns, rest) =
+                split_leading_indent(&bytes, usize::try_from(maximum).unwrap_or(usize::MAX));
+            let actual = json!({"indent":hex(&vec![b' '; columns]),"remainder":hex(&rest),
+                "trim":hex(&trim_indent(&bytes,(maximum+1) as usize)),
                 "common":hex(&trim_common_indent(&bytes)),"last":hex(&trim_space_after_last_newline(&bytes))});
             assert_eq!(&actual, expected, "case {index}: {r}");
         }

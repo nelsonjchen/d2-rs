@@ -120,14 +120,18 @@ name = "cli-board-path"
 description = "Board name components, collisions and append-path containment from the original d2cli tests"
 outputs = ["crates/d2-rs-cli/tests/fixtures/board-path-api.json"]
 argv = ["{python}", "scripts/cli_go_api_fixtures.py", "board-path"]
-key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py", "scripts/references.py", "scripts/*-scoreboard.py", "tools/board-path-scoreboard/hook_test.go"]
+key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py",
+                  "scripts/references.py", "scripts/board-path-scoreboard.py", "tools/board-path-scoreboard/hook_test.go"]
 
 [[recipe]]
 name = "cli-renderer-contract"
 description = "Original d2animate/d2scene/... renderer contract calls and complete results"
 outputs = ["crates/d2-rs-cli/tests/fixtures/renderer-contract-api.json"]
 argv = ["{python}", "scripts/cli_go_api_fixtures.py", "renderer-contract"]
-key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py", "scripts/references.py", "scripts/*-scoreboard.py", "tools/renderer-contract-scoreboard"]
+key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py",
+                  "scripts/references.py", "scripts/renderer-contract-scoreboard.py", "scripts/cli-scoreboard.py",
+                  "scripts/e2e-scoreboard.py", "scripts/check-render-parity.py", "scripts/upstream_inputs.py",
+                  "tools/renderer-contract-scoreboard"]
 
 # Layout and sketch probes (tools/fixtures/programs/cli-layout-probes, built
 # by scripts/cli_go_fixtures.py with upstream's go.mod): the pinned

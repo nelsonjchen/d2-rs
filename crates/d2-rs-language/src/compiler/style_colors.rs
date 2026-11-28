@@ -16,8 +16,8 @@ fn hex(value: &str, lengths: &[usize]) -> bool {
     lengths.contains(&value.len()) && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-// Go unicode.IsSpace/strings.Fields/TrimSpace. In particular, neither BOM nor
-// zero-width space is whitespace; CSS FieldsFunc below has narrower separators.
+// Go unicode.IsSpace and strings.TrimSpace. Neither BOM nor zero-width space
+// separates a gradient stop from its offset.
 fn space(c: char) -> bool {
     matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{a0}' | '\u{1680}'
         | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}'
@@ -77,24 +77,29 @@ pub(super) fn valid_color(value: &str) -> bool {
     } else {
         &list[..]
     };
-    stops.iter().all(|stop| {
-        let fields: Vec<_> = stop
-            .split(space)
-            .filter(|field| !field.is_empty())
-            .collect();
-        // Master parseColorStops rejects malformed entries and requires a
-        // finite numeric position before canonicalizing it for SVG output.
-        matches!(fields.len(), 1 | 2)
-            && css_stop(fields[0])
-            && (fields.len() == 1
-                || parse_d2_float(fields[1].strip_suffix('%').unwrap_or(fields[1]))
-                    .is_some_and(f64::is_finite))
-    })
+    stops
+        .iter()
+        .all(|stop| valid_stop(stop.trim_matches(space)))
 }
 
-/// lib/color.ValidColor checks each gradient stop with csscolorparser.Parse.
-fn css_stop(raw: &str) -> bool {
-    d2_rs_math::svg_color::parse(raw).is_some()
+/// Only whitespace outside a color function separates its offset.
+fn valid_stop(stop: &str) -> bool {
+    let mut depth = 0;
+    for (index, rune) in stop.char_indices() {
+        match rune {
+            '(' => depth += 1,
+            ')' if depth == 0 => return false,
+            ')' => depth -= 1,
+            _ if depth == 0 && space(rune) => {
+                let position = stop[index..].trim_matches(space);
+                return parse_d2_float(position.strip_suffix('%').unwrap_or(position))
+                    .is_some_and(f64::is_finite)
+                    && d2_rs_math::svg_color::parse(&stop[..index]).is_some();
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && d2_rs_math::svg_color::parse(stop).is_some()
 }
 
 #[cfg(test)]

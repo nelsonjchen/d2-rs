@@ -511,7 +511,7 @@ impl Compiler {
                     }
                 }
                 ast::Child::Substitution(sub) => self.substitution_array_value(dst, sub),
-                ast::Child::Comment(_) => continue,
+                ast::Child::Comment(_) | ast::Child::BlockComment(_) => continue,
                 value => self.arena.insert(
                     Some(dst),
                     Node::Scalar(Scalar {

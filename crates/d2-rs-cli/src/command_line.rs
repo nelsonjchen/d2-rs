@@ -2,16 +2,10 @@
 // D2 v0.9.0 d2cli/main.go, help.go and util-go/xmain/opts.go.
 // The ordered flag declarations and help template come from the pinned source.
 
-/// The Go D2 version d2-rs matches. Output metadata carries it where Go writes
-/// its own version (SVG `data-d2-version`, PNG EXIF), so files stay
-/// byte-identical with Go's.
 use d2_rs_core::stable_sort::StableSort;
 
-pub const VERSION: &str = "v0.9.0\n";
-
-/// What `d2-rs --version`, `d2-rs version` and the help header report:
-/// d2-rs's own release, where Go's `d2` reports D2's.
-pub const CLI_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"), "\n");
+/// D2 release implemented by this CLI, as reported by d2cli.Run.
+pub const CLI_VERSION: &str = "v0.10.0\n";
 
 #[derive(Clone)]
 struct Flag {
@@ -796,11 +790,10 @@ mod tests {
                     assert_eq!(row["exit"], 0, "{}", row["name"]);
                     assert_eq!(
                         String::from_utf8(bytes).unwrap(),
-                        // d2-rs reports its own version where Go reports
-                        // D2's: the version line and the help header.
+                        // This dispatch fixture predates the v0.10.0 pin.
                         master_help(row["stdout"].as_str().unwrap())
                             .replace("{program}", &program())
-                            .replacen(VERSION, CLI_VERSION, 1),
+                            .replacen("v0.9.0\n", CLI_VERSION, 1),
                         "{}",
                         row["name"]
                     );

@@ -10,6 +10,80 @@ const CONFIG_THEME_CODES: &[&str] = &[
     "AA5", "AB4", "AB5",
 ];
 
+const NANOS_PER_MILLISECOND: i64 = 1_000_000;
+const MAX_TWEEN_DURATION_MS: i64 = 600_000;
+
+/// d2ir.ParseAnimateInterval accepts bare milliseconds or Go duration strings.
+fn animation_milliseconds(value: &str) -> Option<i64> {
+    if let Ok(millis) = value.parse::<i64>() {
+        return (millis >= 0 && millis.checked_mul(NANOS_PER_MILLISECOND).is_some())
+            .then_some(millis);
+    }
+    let negative = value.starts_with('-');
+    let mut rest = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if rest.is_empty() {
+        return None;
+    }
+    let mut nanos = 0i64;
+    while !rest.is_empty() {
+        let after_whole = rest.trim_start_matches(|r: char| r.is_ascii_digit());
+        let whole = &rest[..rest.len() - after_whole.len()];
+        rest = after_whole;
+        let mut fraction = "";
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            rest = after_dot.trim_start_matches(|r: char| r.is_ascii_digit());
+            fraction = &after_dot[..after_dot.len() - rest.len()];
+        }
+        if whole.is_empty() && fraction.is_empty() {
+            return None;
+        }
+        let unit_end = rest
+            .find(|r: char| r == '.' || r.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let unit = match &rest[..unit_end] {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => NANOS_PER_MILLISECOND,
+            "s" => 1_000 * NANOS_PER_MILLISECOND,
+            "m" => 60_000 * NANOS_PER_MILLISECOND,
+            "h" => 3_600_000 * NANOS_PER_MILLISECOND,
+            _ => return None,
+        };
+        rest = &rest[unit_end..];
+        if !whole.is_empty() {
+            nanos = nanos.checked_add(whole.parse::<i64>().ok()?.checked_mul(unit)?)?;
+        }
+        nanos = nanos.checked_add(fractional_nanoseconds(fraction, unit))?;
+    }
+    if nanos == 0 && value.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
+        // Only a literal zero turns off animation. Go truncates subnanoseconds.
+        return None;
+    }
+    if (negative && nanos != 0) || nanos % NANOS_PER_MILLISECOND != 0 {
+        return None;
+    }
+    Some(nanos / NANOS_PER_MILLISECOND)
+}
+
+/// Match time.leadingFraction and time.ParseDuration's rounding to nanoseconds.
+/// Copyright 2009 The Go Authors. See the Go BSD terms in THIRD_PARTY_NOTICES.md.
+fn fractional_nanoseconds(digits: &str, unit: i64) -> i64 {
+    let mut fraction = 0u64;
+    let mut scale = 1.0;
+    for digit in digits.bytes() {
+        if fraction > i64::MAX as u64 / 10 {
+            break;
+        }
+        let next = fraction * 10 + u64::from(digit - b'0');
+        if next > 1 << 63 {
+            break;
+        }
+        fraction = next;
+        scale *= 10.0;
+    }
+    (fraction as f64 * (unit as f64 / scale)) as i64
+}
+
 // Pinned D2 lib/color/color.go::NamedColors. The source validator also
 // accepts only #RGB and #RRGGBB hexadecimal forms.
 pub(super) const D2_NAMED_COLORS: &str = concat!(
@@ -66,8 +140,20 @@ fn resolve_theme_id(value: &str) -> Result<i64, String> {
 /// environment values can override it, matching D2's `applyConfigs` boundary.
 /// Theme rendering itself remains a target-layer concern, but preserving these
 /// values lets native and WASM callers make the same precedence decision.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct DiagramConfig {
+    /// Animation interval in whole milliseconds. Zero disables animation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_interval: Option<i64>,
+    /// Step transition duration in whole milliseconds, from the diagram root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_duration: Option<i64>,
+    /// A positive rendering scale. Automatic sizing leaves this unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    /// Whether an SVG appendix is forced by the source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force_appendix: Option<bool>,
     /// Whether sketch rendering was requested in source.
     pub sketch: Option<bool>,
     /// Whether isometric rendering was requested in source (master config API).
@@ -255,6 +341,17 @@ pub fn extract_config(compiler: &Compiler, root: NodeId) -> Option<DiagramConfig
             .and_then(|field| compiler.arena.primary(field))
             .and_then(|node| scalar_text(compiler, node))
     };
+    output.animate_interval = text("animate-interval")
+        .as_deref()
+        .and_then(animation_milliseconds);
+    output.animate_duration = text("animate-duration")
+        .as_deref()
+        .and_then(animation_milliseconds);
+    output.scale = text("scale")
+        .as_deref()
+        .and_then(d2_rs_core::parse_d2_float)
+        .filter(|scale| scale.is_finite() && *scale > 0.0);
+    output.force_appendix = text("force-appendix").as_deref().and_then(bool_value);
     output.sketch = text("sketch").and_then(|value| bool_value(&value));
     output.isometric = text("isometric").and_then(|value| bool_value(&value));
     output.center = text("center").and_then(|value| bool_value(&value));
@@ -339,14 +436,15 @@ impl Compiler {
             return;
         };
         let parent = self.arena.parent_map(configs).unwrap();
-        let root = self.arena.parent_map(parent).unwrap();
+        let board = self.arena.parent_map(parent).unwrap();
         let Node::Field(config) = self.arena.node(configs) else {
             unreachable!()
         };
-        let name = ByteString::from(config.name.scalar_bytes())
+        let config_name = config.name.clone();
+        let name = ByteString::from(config_name.scalar_bytes())
             .to_text()
             .into_owned();
-        if self.arena.board_kind(root).is_empty() {
+        if self.arena.board_kind(board).is_empty() {
             self.config_error(configs, format!("\"{name}\" can only appear at root vars"));
             return;
         }
@@ -361,6 +459,7 @@ impl Compiler {
             let name = ByteString::from(f.name.scalar_bytes())
                 .to_text()
                 .into_owned();
+            let has_composite = f.composite.is_some();
             let mut value = String::new();
             let map_property = matches!(
                 name.as_str(),
@@ -378,21 +477,53 @@ impl Compiler {
                 continue;
             }
             match name.as_str() {
-                "sketch" | "isometric" | "center" => {
-                    if !matches!(
-                        value.as_str(),
-                        "1" | "t"
-                            | "T"
-                            | "TRUE"
-                            | "true"
-                            | "True"
-                            | "0"
-                            | "f"
-                            | "F"
-                            | "FALSE"
-                            | "false"
-                            | "False"
-                    ) {
+                "animate-duration" => {
+                    if !self.arena.root(board) {
+                        let path = [
+                            d2_rs_core::ast::raw_string_box("vars", true),
+                            config_name.clone(),
+                            f.name.clone(),
+                        ];
+                        let root = self.arena.root_map(board);
+                        let local = self.arena.last_ref(field).and_then(|r| r.ast());
+                        let inherited = self
+                            .arena
+                            .get_field_indexed(root, &path)
+                            .and_then(|global| self.arena.last_ref(global))
+                            .and_then(|r| r.ast())
+                            .zip(local)
+                            .is_some_and(|(global, local)| global.ptr_eq(&local));
+                        if !inherited {
+                            self.config_error(field, "\"animate-duration\" can only be set in the diagram's root vars.d2-config".into());
+                            continue;
+                        }
+                    }
+                    if has_composite
+                        || animation_milliseconds(&value)
+                            .is_none_or(|duration| duration > MAX_TWEEN_DURATION_MS)
+                    {
+                        let value = crate::parser::quote_input(value.as_bytes());
+                        self.config_error(field, format!("expected \"animate-duration\" between 0ms and 10m in whole milliseconds, got {value}"));
+                    }
+                }
+                "animate-interval" => {
+                    if has_composite || animation_milliseconds(&value).is_none() {
+                        let value = crate::parser::quote_input(value.as_bytes());
+                        self.config_error(field, format!("expected a non-negative whole number of milliseconds or a duration in whole milliseconds for \"animate-interval\", got {value}"));
+                    }
+                }
+                "scale" => {
+                    if has_composite
+                        || d2_rs_core::parse_d2_float(&value).is_none_or(|scale| {
+                            !scale.is_finite() || (scale <= 0.0 && scale != -1.0)
+                        })
+                    {
+                        let value = crate::parser::quote_input(value.as_bytes());
+                        self.config_error(field, format!("expected a finite positive scale or -1 for automatic sizing, got {value}"));
+                    }
+                }
+                "sketch" | "isometric" | "center" | "force-appendix" => {
+                    if bool_value(&value).is_none() || (name == "force-appendix" && has_composite) {
                         self.config_error(
                             field,
                             format!("expected a boolean for \"{name}\", got \"{value}\""),

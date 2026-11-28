@@ -87,16 +87,17 @@ remains 1 GiB total and 128 MiB per file.
 ### Differential WASM
 
 ```sh
-node scripts/wasm-differential-scoreboard.mjs --seed 20261102 --cap 2000 --timeout 30000
+pnpm --dir crates/d2-rs-wasm exec node ../../scripts/wasm-differential-scoreboard.mjs \
+  --seed 20261102 --cap 2000 --timeout 30000
 ```
 
 Compares the d2-rs WASM package with Go's `d2js` through their public Node
 APIs: the complete compile response and render result, including errors,
-each case in a fresh process. Build both packages first, as described in
-`scripts/wasm-vs-go/README.md`. A case passes only if both results are
-deeply equal; timeouts and crashes are recorded and never match. Results go
-to `oracle-cache/reports/wasm-differential/`. A few mismatch clusters remain
-open.
+each case in a fresh process. Build both packages and the pinned Go CLI
+as described in `scripts/wasm-vs-go/README.md`. The harness checks the Go
+CLI against the published checksum for the host. A case passes only if
+both results are deeply equal. Timeouts and crashes are recorded and
+never match. Results go to `oracle-cache/reports/wasm-differential/`.
 
 ### CLI suite
 
@@ -113,6 +114,16 @@ GIF compare decoded pixels and frames; PDF and PPTX compare exact bytes.
 Skipped, unsupported, timed-out and missing results never pass. The v0.10.0
 inventory includes the LaTeX gradient font-color assertions for SVG and PNG.
 `--capture` requires a fresh directory. `--reuse` rescores a completed capture.
+
+The CLI mode runner exercises the export-selection and private-network
+environment assertions from `d2cli/export_test.go` and `d2cli/help_test.go`.
+Select `--suite export` or `--suite network` with the same `--rust`,
+`--capture`, `--output`, and `--reuse` options.
+
+```sh
+uv run --no-project python scripts/cli-mode-scoreboard.py --suite export \
+  --rust target/release/d2-rs --capture <fresh-dir> --output cli-mode.json
+```
 
 ### Grid search
 

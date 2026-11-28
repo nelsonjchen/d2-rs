@@ -5,9 +5,10 @@
 //! refX for target arrows (441) and diamonds (539/541) and the crow's-foot
 //! offset (601); the others multiply by powers of two.
 
+use d2_rs_render::connection::{ConnectionPath, PathCommand as RouteCommand, Point as RoutePoint};
 use d2_rs_scene::{
-    AnimationProperty, Easing, EasingKind, Ellipse, Keyframe, LineCap, LineJoin, Matrix, Node,
-    Paint, PaintUnits, Path, PathCommand, PathCommandKind, Point, Primitive, Stroke, Track,
+    AnimationProperty, Easing, EasingKind, Ellipse, Keyframe, LineCap, LineJoin, Mask, Matrix,
+    Node, Paint, PaintUnits, Path, PathCommand, PathCommandKind, Point, Primitive, Stroke, Track,
 };
 use d2_rs_target::{Connection, Shape};
 
@@ -32,7 +33,11 @@ struct Segment {
 }
 
 impl Builder<'_> {
-    pub(crate) fn build_connection(&mut self, c: &Connection) -> Result<Node> {
+    pub(crate) fn build_connection(
+        &mut self,
+        c: &Connection,
+        crossing_mask: Option<Mask>,
+    ) -> Result<Node> {
         let stroke_paint = self.paint(&c.stroke, &format!("connection {} stroke", q(&c.id)))?;
         let mut stroke_dash = c.stroke_dash;
         if c.animated && stroke_dash == 0.0 {
@@ -47,8 +52,10 @@ impl Builder<'_> {
             LineJoin::ROUND,
             &format!("connection {} stroke", q(&c.id)),
         )?;
-        let (src_adjustment, dst_adjustment) = arrowhead_adjustments(c, self.id_to_shape.as_ref());
-        let (mut path, segments, start, end) = connection_path(c, src_adjustment, dst_adjustment);
+        let geometry = connection_geometry(c, self.id_to_shape.as_ref());
+        let split_directions =
+            c.animated && (c.src_arrow == NO_ARROWHEAD) == (c.dst_arrow == NO_ARROWHEAD);
+        let (mut path, segments, start, end) = connection_path(&geometry, split_directions);
         let mut forward_track = None;
         let mut reverse_track = None;
         if let Some(stroke) = stroke.as_mut().filter(|_| c.animated) {
@@ -70,7 +77,6 @@ impl Builder<'_> {
         if let Some(icon) = self.build_connection_icon(c)? {
             group_children.push(icon);
         }
-        let points = route_points(c);
         let mut src_arrow_node = None;
         let mut dst_arrow_node = None;
         if c.src_arrow != NO_ARROWHEAD {
@@ -79,25 +85,23 @@ impl Builder<'_> {
                 &c.src_arrow,
                 false,
                 start,
-                points[0].vector_to(&points[1]),
+                route_point(c, 0).vector_to(&route_point(c, 1)),
                 stroke_paint.clone(),
             )?);
         }
         if c.dst_arrow != NO_ARROWHEAD {
-            let last = points.len() - 1;
+            let last = c.route().len() - 1;
             dst_arrow_node = Some(self.arrowhead(
                 c,
                 &c.dst_arrow,
                 true,
                 end,
-                points[last - 1].vector_to(&points[last]),
+                route_point(c, last - 1).vector_to(&route_point(c, last)),
                 stroke_paint.clone(),
             )?);
         }
 
         let mut geometry_children = Vec::new();
-        let split_directions =
-            c.animated && (c.src_arrow == NO_ARROWHEAD) == (c.dst_arrow == NO_ARROWHEAD);
         if split_directions {
             let (reverse_path, forward_path) = split_animated_connection_path(&path, &segments)
                 .map_err(|e| {
@@ -110,12 +114,14 @@ impl Builder<'_> {
                 format!("{}:path:reverse", c.id),
                 reverse_path,
                 reverse_track,
+                crossing_mask.clone(),
             ));
             geometry_children.extend(src_arrow_node);
             geometry_children.push(animated_connection_path_node(
                 format!("{}:path:forward", c.id),
                 forward_path,
                 forward_track,
+                crossing_mask,
             ));
             geometry_children.extend(dst_arrow_node);
         } else {
@@ -123,6 +129,7 @@ impl Builder<'_> {
                 format!("{}:path", c.id),
                 path,
                 forward_track,
+                crossing_mask,
             ));
             geometry_children.extend(src_arrow_node);
             geometry_children.extend(dst_arrow_node);
@@ -135,7 +142,7 @@ impl Builder<'_> {
                 Some(Paint::LinearGradient(_) | Paint::RadialGradient(_))
             )
         {
-            let transform = connection_gradient_transform(c, &points);
+            let transform = connection_gradient_transform(c, &route_points(c));
             for node in &mut geometry_children {
                 apply_connection_gradient(node, transform)
                     .map_err(|e| Error(format!("scene: connection {} gradient: {e}", q(&c.id))))?;
@@ -535,8 +542,14 @@ fn apply_connection_gradient(
     Ok(())
 }
 
-fn animated_connection_path_node(id: String, path: Path, track: Option<Track>) -> Node {
+fn animated_connection_path_node(
+    id: String,
+    path: Path,
+    track: Option<Track>,
+    mask: Option<Mask>,
+) -> Node {
     let mut n = node(id, Some(Primitive::Path(path)));
+    n.mask = mask;
     if let Some(track) = track {
         n.animations = Some(vec![track]);
     }
@@ -744,176 +757,73 @@ fn split_animated_connection_path(
     Ok((first, second))
 }
 
-/// arrowheadAdjustment.
-fn arrowhead_adjustment(
-    start: geo::Point,
-    end: geo::Point,
-    arrowhead: &str,
-    edge_stroke_width: i64,
-    shape_stroke_width: i64,
-) -> geo::Point {
-    let mut distance = (edge_stroke_width as f64 + shape_stroke_width as f64) / 2.0;
-    if arrowhead != NO_ARROWHEAD {
-        distance += edge_stroke_width as f64;
-    }
-    let vector = geo::Vector::new(&[end.x - start.x, end.y - start.y]);
-    if vector.length() == 0.0 {
-        return geo::Point::new(0.0, 0.0);
-    }
-    vector.unit().multiply(-distance).to_point()
+fn route_point(c: &Connection, index: usize) -> geo::Point {
+    c.route()[index]
+        .as_ref()
+        .map_or_else(geo::Point::default, geo_point)
 }
 
-fn arrowhead_adjustments(
-    c: &Connection,
+pub(crate) fn connection_geometry<'a>(
+    c: &'a Connection,
     shapes: Option<&std::collections::HashMap<String, Shape>>,
-) -> (geo::Point, geo::Point) {
-    let stroke_of = |id: &str| shapes.and_then(|m| m.get(id)).map_or(0, |s| s.stroke_width);
-    let route = route_points(c);
-    let src = arrowhead_adjustment(
-        route[1],
-        route[0],
-        &c.src_arrow,
-        c.stroke_width,
-        stroke_of(&c.src),
-    );
-    let last = route.len() - 1;
-    let dst = arrowhead_adjustment(
-        route[last - 1],
-        route[last],
-        &c.dst_arrow,
-        c.stroke_width,
-        stroke_of(&c.dst),
-    );
-    (src, dst)
+) -> ConnectionPath<'a, impl Fn(usize) -> RoutePoint + use<'a>> {
+    let stroke_width = |id| shapes.and_then(|m| m.get(id)).map_or(0, |s| s.stroke_width) as f64;
+    ConnectionPath {
+        point: move |i| {
+            let p = route_point(c, i);
+            RoutePoint { x: p.x, y: p.y }
+        },
+        len: c.route().len(),
+        is_curve: c.is_curve,
+        border_radius: c.border_radius,
+        stroke_width: c.stroke_width as f64,
+        src_arrow: &c.src_arrow,
+        dst_arrow: &c.dst_arrow,
+        src_width: stroke_width(c.src.as_str()),
+        dst_width: stroke_width(c.dst.as_str()),
+    }
 }
 
-/// connectionPath: the typed route with rounded corners and provenance.
+/// Convert the shared centerline to typed native commands.
 fn connection_path(
-    c: &Connection,
-    src_adjustment: geo::Point,
-    dst_adjustment: geo::Point,
+    geometry: &ConnectionPath<'_, impl Fn(usize) -> RoutePoint>,
+    track_provenance: bool,
 ) -> (Path, Vec<Segment>, Point, Point) {
-    let route = route_points(c);
-    let start = Point::new(route[0].x + src_adjustment.x, route[0].y + src_adjustment.y);
-    let last_point = route[route.len() - 1];
-    let end = Point::new(
-        last_point.x + dst_adjustment.x,
-        last_point.y + dst_adjustment.y,
-    );
-    let mut path = Path {
-        commands: vec![PathCommand::move_to(start.x, start.y)],
-        ..Default::default()
-    };
-    let mut segments: Vec<Segment> = Vec::with_capacity(route.len());
-    let mut append =
-        |path: &mut Path, kind: Provenance, segment_start: Point, command: PathCommand| {
-            path.commands.push(command);
+    let mut path = Path::default();
+    let mut segments = Vec::new();
+    let mut start = Point::default();
+    let mut current = start;
+    geometry.visit(geometry.adjustments(), |command| {
+        let (kind, command) = match command {
+            RouteCommand::Move(p) => {
+                start = Point::new(p.x, p.y);
+                current = start;
+                path.commands.push(PathCommand::move_to(p.x, p.y));
+                return true;
+            }
+            RouteCommand::Line(p) => (Provenance::Line, PathCommand::line_to(p.x, p.y)),
+            RouteCommand::Cubic(a, b, p) => (
+                Provenance::Cubic,
+                PathCommand::cubic_to(a.x, a.y, b.x, b.y, p.x, p.y),
+            ),
+            RouteCommand::SmoothCubic(b, p) => (
+                Provenance::SmoothCubic,
+                PathCommand::cubic_to(current.x, current.y, b.x, b.y, p.x, p.y),
+            ),
+        };
+        if track_provenance {
             segments.push(Segment {
                 kind,
-                start: segment_start,
+                start: current,
                 command,
             });
+        }
+        current = match kind {
+            Provenance::Line => command.p1,
+            Provenance::Cubic | Provenance::SmoothCubic => command.p3,
         };
-    if c.is_curve {
-        let mut current = start;
-        let mut i = 1;
-        while i < route.len() {
-            let mut endpoint = route[i + 2];
-            if i + 2 == route.len() - 1 {
-                endpoint =
-                    geo::Point::new(endpoint.x + dst_adjustment.x, endpoint.y + dst_adjustment.y);
-            }
-            let command = PathCommand::cubic_to(
-                route[i].x,
-                route[i].y,
-                route[i + 1].x,
-                route[i + 1].y,
-                endpoint.x,
-                endpoint.y,
-            );
-            append(&mut path, Provenance::Cubic, current, command);
-            current = command.p3;
-            i += 3;
-        }
-        return (path, segments, start, end);
-    }
-    let mut current = start;
-    let mut i = 1;
-    while i + 1 < route.len() {
-        let previous_source = route[i - 1];
-        let corner = route[i];
-        let next = route[i + 1];
-        let previous_vector = previous_source.vector_to(&corner);
-        let current_vector = corner.vector_to(&next);
-        if previous_vector.length() == 0.0 || current_vector.length() == 0.0 {
-            append(
-                &mut path,
-                Provenance::Line,
-                current,
-                PathCommand::line_to(corner.x, corner.y),
-            );
-            current = Point::new(corner.x, corner.y);
-            i += 1;
-            continue;
-        }
-        let distance = geo::euclidean_distance(corner.x, corner.y, next.x, next.y);
-        let units = geo::go_min(c.border_radius, distance / 2.0);
-        let previous_translation = previous_vector.unit().multiply(units).to_point();
-        let current_translation = current_vector.unit().multiply(units).to_point();
-        let line_end = Point::new(
-            corner.x - previous_translation.x,
-            corner.y - previous_translation.y,
-        );
-        append(
-            &mut path,
-            Provenance::Line,
-            current,
-            PathCommand::line_to(line_end.x, line_end.y),
-        );
-        current = line_end;
-        if units < c.border_radius && i < route.len() - 2 {
-            let next_target = route[i + 2];
-            let next_vector = next.vector_to(&next_target);
-            if next_vector.length() == 0.0 {
-                i += 1;
-                continue;
-            }
-            i += 1;
-            let next_translation = next_vector.unit().multiply(units).to_point();
-            let curve_end = Point::new(next.x + next_translation.x, next.y + next_translation.y);
-            let command = PathCommand::cubic_to(
-                corner.x + previous_translation.x,
-                corner.y + previous_translation.y,
-                next.x - next_translation.x,
-                next.y - next_translation.y,
-                curve_end.x,
-                curve_end.y,
-            );
-            append(&mut path, Provenance::Cubic, current, command);
-            current = curve_end;
-        } else {
-            let curve_end = Point::new(
-                corner.x + current_translation.x,
-                corner.y + current_translation.y,
-            );
-            let command = PathCommand::cubic_to(
-                current.x,
-                current.y,
-                corner.x,
-                corner.y,
-                curve_end.x,
-                curve_end.y,
-            );
-            append(&mut path, Provenance::SmoothCubic, current, command);
-            current = curve_end;
-        }
-        i += 1;
-    }
-    append(
-        &mut path,
-        Provenance::Line,
-        current,
-        PathCommand::line_to(end.x, end.y),
-    );
-    (path, segments, start, end)
+        path.commands.push(command);
+        true
+    });
+    (path, segments, start, current)
 }

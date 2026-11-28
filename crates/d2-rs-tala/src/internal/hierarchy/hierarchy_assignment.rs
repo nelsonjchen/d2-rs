@@ -379,7 +379,7 @@ impl ArenaGraph {
             .copied()
             .map(|node| (node, self.nodes[node.0 as usize].tala_id))
             .collect::<BTreeMap<_, _>>();
-        let dag = HierarchyDag::from_scope_with_ties(component.to_vec(), &edges, tie_keys);
+        let dag = HierarchyDag::from_scope_with_ties(component.to_vec(), &edges, tie_keys)?;
         let rank = rank_hierarchy_dag(&dag)?;
         let valid = force || self.hierarchy_is_valid(component, &edges, &rank);
         if crate::internal::trace_env_enabled("TALA_TRACE_HIERARCHY_ASSIGNMENT") {

@@ -518,6 +518,7 @@ dependencies = [
  "d2-rs-tala",
  "d2-rs-testdata",
  "d2-rs-text",
+ "quick-xml",
  "regex",
  "roxmltree",
  "serde",

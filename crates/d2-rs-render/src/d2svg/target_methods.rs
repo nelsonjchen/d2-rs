@@ -121,13 +121,18 @@ impl TargetConnection {
         if stroke_dash != 0.0 {
             let (dash, gap) = get_stroke_dash_attributes(self.stroke_width as f64, stroke_dash);
             if self.animated {
-                out += &format!("stroke-dasharray:{dash:.6},{gap:.6};");
-                let mut dash_offset = -10.0;
-                if self.src_arrow != "none" && self.dst_arrow == "none" {
-                    dash_offset = 10.0;
-                }
-                out += &format!("stroke-dashoffset:{:.6};", dash_offset * (dash + gap));
-                out += &format!("animation: dashdraw {:.6}s linear infinite;", gap * 0.5);
+                let direction = if self.src_arrow != "none" && self.dst_arrow == "none" {
+                    10.0
+                } else {
+                    -10.0
+                };
+                out += &format!(
+                    "stroke-dasharray:{},{};stroke-dashoffset:{};animation: dashdraw {}s linear infinite;",
+                    format_float(dash),
+                    format_float(gap),
+                    format_float(direction * (dash + gap)),
+                    format_float(gap * 0.5),
+                );
             } else {
                 out += &format!(
                     "stroke-dasharray:{},{};",

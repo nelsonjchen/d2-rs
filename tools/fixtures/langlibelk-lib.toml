@@ -124,7 +124,10 @@ name = "lib-library-config"
 description = "d2lib applyConfigs/applyDefaults calls from the original configuration tests"
 outputs = ["crates/d2-rs-lib/tests/fixtures/library-config-api.json"]
 argv = ["{python}", "scripts/cli_go_api_fixtures.py", "library-config"]
-key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py", "scripts/references.py", "scripts/*-scoreboard.py", "tools/library-api-scoreboard"]
+key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py",
+                  "scripts/references.py", "scripts/library-api-scoreboard.py", "scripts/asset-policy-scoreboard.py",
+                  "scripts/cli-scoreboard.py", "scripts/e2e-scoreboard.py", "scripts/check-render-parity.py",
+                  "scripts/upstream_inputs.py", "tools/library-api-scoreboard/hook_test.go"]
 key_deps.upstream_paths = ["."]
 
 [[recipe]]
@@ -132,7 +135,10 @@ name = "lib-library-source"
 description = "d2lib Parse/Compile source-boundary calls (cancellation, expansion limits, nil FS)"
 outputs = ["crates/d2-rs-lib/tests/fixtures/library-source-api.json"]
 argv = ["{python}", "scripts/cli_go_api_fixtures.py", "library-source"]
-key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py", "scripts/references.py", "scripts/*-scoreboard.py", "tools/library-source-scoreboard"]
+key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py",
+                  "scripts/references.py", "scripts/library-source-scoreboard.py", "scripts/library-api-scoreboard.py",
+                  "scripts/asset-policy-scoreboard.py", "scripts/cli-scoreboard.py", "scripts/e2e-scoreboard.py",
+                  "scripts/check-render-parity.py", "scripts/upstream_inputs.py", "tools/library-source-scoreboard/hook_test.go"]
 key_deps.upstream_paths = ["."]
 
 [[recipe]]
@@ -140,5 +146,9 @@ name = "lib-master-urlenc"
 description = "lib/urlenc oversized-script encode/decode calls from TestDecodeRejectsOversizedScript"
 outputs = ["crates/d2-rs-lib/tests/fixtures/master-urlenc.json"]
 argv = ["{python}", "scripts/cli_go_api_fixtures.py", "master-urlenc"]
-key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py", "scripts/references.py", "scripts/*-scoreboard.py", "tools/language-master-scoreboard"]
+key_deps.files = ["scripts/fixture_recipe.py", "scripts/cli_go_api_fixtures.py", "scripts/upstream_overlay.py",
+                  "scripts/references.py", "scripts/language-remaining-master-scoreboard.py", "scripts/language-small-master-scoreboard.py",
+                  "scripts/language-ir-internal-master-scoreboard.py", "scripts/language-master-scoreboard.py",
+                  "scripts/cli-scoreboard.py", "scripts/e2e-scoreboard.py", "scripts/check-render-parity.py", "scripts/upstream_inputs.py",
+                  "tools/language-master-scoreboard/sparse_hook_test.go", "tools/language-master-scoreboard/urlenc_hook_test.go"]
 key_deps.upstream_paths = ["."]

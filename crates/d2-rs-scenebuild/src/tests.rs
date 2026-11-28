@@ -143,6 +143,46 @@ fn horizontal_gradient_connection_paints_the_shaft_and_arrowhead_in_route_space(
 }
 
 #[test]
+fn crossing_masks_only_the_lower_shaft_when_the_upper_stroke_is_visible() {
+    // v0.10.0 d2target/connection_crossings.go and d2scenebuild/connection.go.
+    for (stroke, has_gap) in [
+        ("blue", true),
+        (
+            "linear-gradient(transparent 0%, transparent 25%, blue)",
+            false,
+        ),
+    ] {
+        let d = diagram(serde_json::json!({
+            "root": {"fill": "#fff"},
+            "shapes": [rectangle("bounds", 0, "")],
+            "connections": [
+                {"id": "upper", "stroke": stroke, "strokeWidth": 4, "opacity": 1, "zIndex": 1,
+                 "srcArrow": "none", "dstArrow": "none", "route": [{"x": 50, "y": 0}, {"x": 50, "y": 100}]},
+                {"id": "lower", "stroke": "red", "strokeWidth": 4, "opacity": 1, "zIndex": 0,
+                 "srcArrow": "none", "dstArrow": "triangle", "route": [{"x": 0, "y": 50}, {"x": 100, "y": 50}]}
+            ]
+        }));
+        let doc = build(&d, &probe_options()).unwrap();
+        let nodes = doc.root.as_ref().unwrap().children();
+        let lower = nodes.iter().find(|n| n.id == "lower").unwrap().children();
+        let upper = nodes.iter().find(|n| n.id == "upper").unwrap().children();
+        assert!(upper[0].mask.is_none());
+        assert!(lower[1].mask.is_none(), "the arrowhead has its own paint");
+        let mask = lower[0].mask.as_ref();
+        assert_eq!(mask.is_some(), has_gap);
+        if let Some(mask) = mask {
+            let mask_children = mask.root.as_ref().unwrap().children();
+            assert_eq!(mask_children.len(), 2);
+            let Some(Primitive::Ellipse(gap)) = &mask_children[1].primitive else {
+                panic!("expected a circular opening")
+            };
+            assert_eq!(gap.center, Point::new(50.0, 50.0));
+            assert_eq!((gap.radius_x, gap.radius_y), (10.0, 10.0));
+        }
+    }
+}
+
+#[test]
 fn metadata_requires_a_link_budget() {
     let mut shape = rectangle("a", 0, "x");
     shape["link"] = "https://example.com".into();

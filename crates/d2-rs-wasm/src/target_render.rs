@@ -80,7 +80,9 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
     } else {
         (target, false)
     };
-    let path = if selected.is_empty() {
+    // Go skips ParseKey only for the exact root selectors, so `.*` must
+    // still parse the empty prefix and fail before checking the interval.
+    let path = if matches!(target, "" | "*") {
         Vec::new()
     } else {
         d2_rs_language::parse_key(selected.as_bytes())

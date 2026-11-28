@@ -2,9 +2,10 @@
 //! labels.go: the diagram-wide connection label mask, shape label placement
 //! and connection labels.
 
+use d2_rs_render::connection::ConnectionGap;
 use d2_rs_scene::{
-    Bounds, Box as SceneBox, Font, Mask, MaskType, Matrix, Node, Nrgba, Paint, Point, Primitive,
-    Rect, TextAnchor, TextRun,
+    Bounds, Box as SceneBox, Ellipse, Font, Mask, MaskType, Matrix, Node, Nrgba, Paint, Point,
+    Primitive, Rect, TextAnchor, TextRun,
 };
 use d2_rs_target::{Connection, Shape};
 
@@ -51,7 +52,7 @@ impl Builder<'_> {
             ));
         }
         for c in self.diagram.connections() {
-            if c.text.label.is_empty() && c.icon.is_none() {
+            if c.opacity == 0.0 || c.text.label.is_empty() && c.icon.is_none() {
                 continue;
             }
             let hole_box;
@@ -251,6 +252,41 @@ impl Builder<'_> {
     pub(crate) fn theme_is_dark(&self) -> bool {
         self.theme.id >= 200 && self.theme.id < 300
     }
+}
+
+/// Mask only the shaft so markers and labels keep their own paint.
+pub(crate) fn crossing_mask(view_box: SceneBox, gaps: &[ConnectionGap]) -> Option<Mask> {
+    if gaps.is_empty() {
+        return None;
+    }
+    let mut children = Vec::with_capacity(gaps.len() + 1);
+    children.push(node(
+        "",
+        Some(Primitive::Rect(Rect {
+            r#box: view_box,
+            fill: Some(Paint::solid(Nrgba::new(255, 255, 255, 255))),
+            ..Default::default()
+        })),
+    ));
+    children.extend(gaps.iter().map(|gap| {
+        node(
+            "",
+            Some(Primitive::Ellipse(Ellipse {
+                center: Point::new(gap.center.x, gap.center.y),
+                radius_x: gap.radius,
+                radius_y: gap.radius,
+                fill: Some(Paint::solid(Nrgba::new(0, 0, 0, 255))),
+                ..Default::default()
+            })),
+        )
+    }));
+    let mut root = node("", None);
+    root.children = Some(children);
+    Some(Mask {
+        r#type: MaskType::LUMINANCE,
+        root: Some(std::sync::Arc::new(root)),
+        transform: Matrix::identity(),
+    })
 }
 
 /// borderLabelMaskBox.

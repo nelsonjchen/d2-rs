@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Native translation of pinned d2format. Output retains arbitrary AST bytes.
-use d2_rs_core::ast::keywords::is_reserved_keyword;
+use std::borrow::Cow;
+
+use d2_rs_core::ast::keywords::{BOARD_KEYWORDS, is_reserved_keyword};
 use d2_rs_core::ast::*;
 
 /// Format an AST node. Upstream mutates single-quoted raw spelling and synthetic
@@ -37,6 +39,38 @@ struct Printer<'a> {
     output: Vec<u8>,
     indent: usize,
     in_key: bool,
+    key_scope: KeyScope,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum KeyScope {
+    #[default]
+    Board,
+    Shape,
+    BoardNames,
+    ClassNames,
+    Variables,
+}
+
+impl KeyScope {
+    fn child(self, keyword: &str) -> Self {
+        match (self, keyword) {
+            (Self::Variables, _) => Self::Variables,
+            (Self::BoardNames, _) => Self::Board,
+            (Self::ClassNames, _) => Self::Shape,
+            (_, "vars") => Self::Variables,
+            (_, "classes") => Self::ClassNames,
+            (Self::Board, "layers" | "scenarios" | "steps") => Self::BoardNames,
+            _ => Self::Shape,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenPosition {
+    Standalone,
+    ArrayItem,
+    BeforeMap,
 }
 impl Printer<'_> {
     fn put(&mut self, bytes: impl AsRef<[u8]>) {
@@ -47,6 +81,9 @@ impl Printer<'_> {
         self.output.resize(self.output.len() + self.indent, b' ');
     }
     fn node(&mut self, node: &Child) {
+        self.node_at(node, TokenPosition::Standalone);
+    }
+    fn node_at(&mut self, node: &Child, position: TokenPosition) {
         match node {
             Child::Null(_) => self.put("null"),
             Child::Suspension(n) => self.put(if n.read().value {
@@ -83,10 +120,13 @@ impl Printer<'_> {
                 }
                 self.put("\"\"\"");
             }
-            Child::Unquoted(n) => self.interpolations(&n.read().value, false),
+            Child::Unquoted(n) => {
+                let n = n.read();
+                self.interpolations(&n.value, false, !n.range.one_line(), position);
+            }
             Child::DoubleQuoted(n) => {
                 self.put("\"");
-                self.interpolations(&n.read().value, true);
+                self.interpolations(&n.read().value, true, false, position);
                 self.put("\"");
             }
             Child::SingleQuoted(n) => {
@@ -126,39 +166,51 @@ impl Printer<'_> {
                     self.put(pre);
                     self.put("/");
                 }
-                if let Some(path) = &n.path {
-                    for (i, slot) in path.iter().enumerate() {
-                        if i > 0 {
-                            self.put(".");
-                        }
-                        let slot = slot.read();
-                        let value = slot.as_ref().expect("nil import component").read();
-                        if i == 0 {
-                            self.node(
-                                &raw_string_box_with_specials(
-                                    clean_path(&value.scalar_string()),
-                                    true,
-                                    self.options.unquoted_key_specials,
-                                    self.options.unquoted_value_specials,
-                                )
-                                .unbox()
-                                .unwrap(),
-                            );
-                        } else {
-                            self.optional(value.unbox());
-                        }
+                let Some(path) = &n.path else { return };
+                let mut parts = path.iter();
+                let Some(filename) = parts.next() else { return };
+                let filename = clean_path(
+                    &filename
+                        .read()
+                        .as_ref()
+                        .expect("nil import filename")
+                        .read()
+                        .scalar_string(),
+                );
+                let selects_d2 = path.get(1).is_some_and(|part| {
+                    let part = part.read();
+                    let part = part.as_ref().expect("nil import component").read();
+                    part.unquoted_string.is_some() && part.with_scalar_bytes(|bytes| bytes == b"d2")
+                });
+                if selects_d2 || filename.eq_ignore_ascii_case("null") {
+                    self.node(&Child::DoubleQuoted(Shared::new(DoubleQuotedString::flat(
+                        filename,
+                    ))));
+                } else {
+                    self.optional(
+                        raw_string_box_with_specials(
+                            filename,
+                            true,
+                            self.options.unquoted_key_specials,
+                            self.options.unquoted_value_specials,
+                        )
+                        .unbox(),
+                    );
+                }
+                for part in parts {
+                    self.put(".");
+                    let part = part.read();
+                    if let Some(node) = part.as_ref().expect("nil import component").read().unbox()
+                    {
+                        self.node_at(&node, position);
                     }
                 }
             }
             Child::KeyPath(n) => self.key(&n.read()),
-            Child::Edge(n) => {
-                let n = n.read();
-                if let Some(src) = &n.src {
-                    self.key(&src.read());
-                    self.put(" ");
-                }
-                self.arrow(&n);
-            }
+            Child::Edge(n) => self.map_key(&Key {
+                edges: Some(vec![Some(n.clone())].into()),
+                ..Default::default()
+            }),
             Child::EdgeIndex(n) => {
                 let n = n.read();
                 self.put("[");
@@ -180,18 +232,26 @@ impl Printer<'_> {
         }
     }
     fn lines(&mut self, value: &[u8], one_line: bool) {
+        // The parser preserves indentation verbatim in blocks with no nonblank lines.
+        let indent = !one_line && !trim_space(value).is_empty();
         for line in value.split(|b| *b == b'\n') {
             if !one_line {
-                if line.is_empty() {
-                    self.put("\n");
-                } else {
+                if indent && !line.is_empty() {
                     self.newline();
+                } else {
+                    self.put("\n");
                 }
             }
             self.put(line);
         }
     }
-    fn interpolations(&mut self, boxes: &Option<SharedSlice<InterpolationBox>>, double: bool) {
+    fn interpolations(
+        &mut self,
+        boxes: &Option<SharedSlice<InterpolationBox>>,
+        double: bool,
+        continued: bool,
+        position: TokenPosition,
+    ) {
         let Some(boxes) = boxes else { return };
         let whole_token = boxes.len() == 1;
         for (index, b) in boxes.iter().enumerate() {
@@ -203,20 +263,17 @@ impl Printer<'_> {
             let value = b.string.as_ref().expect("nil interpolation string").read();
             let last = index + 1 == boxes.len();
             let spelling = b.raw_string.as_ref().map(Shared::read);
-            let mut raw: ByteString = match spelling.as_deref() {
+            let mut raw = match spelling.as_deref() {
                 Some(raw)
                     if whole_token || (!double && matches_unquoted_fragment(raw, &value, last)) =>
                 {
-                    if !double
-                        && raw.starts_with('#')
-                        && (self.in_key || index != 0 || (last && raw == "#"))
-                    {
-                        format!("\\{raw}").into()
+                    if double {
+                        Cow::Borrowed(raw.as_str())
                     } else {
-                        raw.into()
+                        escape_raw(raw, self.in_key, continued, position, index == 0, last)
                     }
                 }
-                _ => escape(
+                _ => Cow::Owned(escape(
                     &value.to_text(),
                     if double {
                         Escape::Double
@@ -226,32 +283,35 @@ impl Printer<'_> {
                     self.in_key,
                     whole_token,
                     self.options,
-                )
-                .into(),
+                )),
             };
-            if !double && is_reserved_keyword(&crate::parser::go_lower(&raw.to_text())) {
-                raw = crate::parser::go_lower(&raw.to_text()).into();
+            if self.in_key
+                && whole_token
+                && !double
+                && matches!(self.key_scope, KeyScope::Board | KeyScope::Shape)
+            {
+                let lower = crate::parser::go_lower(&raw);
+                if is_reserved_keyword(&lower)
+                    && (self.key_scope == KeyScope::Board
+                        || !BOARD_KEYWORDS.contains(&lower.as_str()))
+                {
+                    raw = Cow::Owned(lower);
+                }
             }
             self.put(raw.as_bytes());
         }
     }
     fn block(&mut self, n: &mut BlockString) {
-        // Go indexes the final byte, then string(byte) UTF-8-encodes its value.
-        // For non-ASCII quotes this deliberately differs from repeating a rune.
-        let mut quote = n.quote.as_bytes().to_vec();
-        while contains(
-            n.value.as_bytes(),
-            &[b"|".as_slice(), quote.as_slice()].concat(),
-        ) {
-            let byte = quote.last().copied().unwrap_or(b'|');
-            quote.extend_from_slice(char::from(byte).encode_utf8(&mut [0; 4]).as_bytes());
-        }
-        while contains(
-            n.value.as_bytes(),
-            &[quote.as_slice(), b"|".as_slice()].concat(),
-        ) {
-            let byte = *quote.last().expect("empty block delimiter");
-            quote.extend_from_slice(char::from(byte).encode_utf8(&mut [0; 4]).as_bytes());
+        let extend = n.quote.chars().next_back().unwrap_or('|');
+        let mut opening = format!("|{}", n.quote);
+        let mut closing = format!("{}|", n.quote);
+        while contains(n.value.as_bytes(), opening.as_bytes())
+            || contains(n.value.as_bytes(), closing.as_bytes())
+        {
+            opening.push(extend);
+            closing.pop();
+            closing.push(extend);
+            closing.push('|');
         }
         if n.range == Range::default() {
             if n.value.as_bytes().contains(&b'\n') {
@@ -260,8 +320,7 @@ impl Printer<'_> {
             }
             n.value = trim_space(n.value.as_bytes()).to_vec().into();
         }
-        self.put("|");
-        self.put(&quote);
+        self.put(opening);
         self.put(&n.tag);
         if !n.range.one_line() {
             self.indent += 2;
@@ -275,8 +334,7 @@ impl Printer<'_> {
         } else if !n.value.as_bytes().is_empty() {
             self.put(" ");
         }
-        self.put(quote);
-        self.put("|");
+        self.put(closing);
     }
     fn path(&mut self, path: &Option<SharedSlice<Option<Shared<StringBox>>>>) {
         for (i, slot) in path.iter().flat_map(SharedSlice::iter).enumerate() {
@@ -296,6 +354,21 @@ impl Printer<'_> {
         self.in_key = true;
         self.path(&key.path);
         self.in_key = false;
+    }
+    fn field_path(&mut self, key: &KeyPath) -> KeyScope {
+        let parent = self.key_scope;
+        self.in_key = true;
+        for (index, slot) in key.path.iter().flat_map(SharedSlice::iter).enumerate() {
+            if index > 0 {
+                self.put(".");
+            }
+            let slot = slot.read();
+            let part = slot.as_ref().expect("nil path component").read();
+            self.optional(part.unbox());
+            self.key_scope = self.key_scope.child(&unquoted_name(&part));
+        }
+        self.in_key = false;
+        std::mem::replace(&mut self.key_scope, parent)
     }
     fn arrow(&mut self, e: &Edge) {
         self.put(if e.src_arrow.is_empty() {
@@ -322,33 +395,35 @@ impl Printer<'_> {
         } else if key.not_ampersand {
             self.put("!&");
         }
-        if let Some(k) = &key.key {
-            self.key(&k.read());
-        }
-        let edges: Vec<_> = key
-            .edges
-            .iter()
-            .flat_map(SharedSlice::iter)
-            .map(|e| e.read().clone().expect("nil edge"))
-            .collect();
-        if !edges.is_empty() {
+        let value_scope = key
+            .key
+            .as_ref()
+            .map_or(self.key_scope, |k| self.field_path(&k.read()));
+        if let Some(edges) = key.edges.as_ref().filter(|edges| !edges.is_empty()) {
+            let first = edges.get(0).expect("nonempty edges");
+            let first = first.read();
+            let first = first.as_ref().expect("nil edge").read();
             if key.key.is_some() {
                 self.put(".");
             }
-            let grouped = key.key.is_some() || key.edge_index.is_some() || key.edge_key.is_some();
+            let grouped = key.key.is_some()
+                || key.edge_index.is_some()
+                || key.edge_key.is_some()
+                || first.src_arrow == "*";
             if grouped {
                 self.put("(");
             }
-            if let Some(src) = &edges[0].read().src {
+            let parent = std::mem::replace(&mut self.key_scope, KeyScope::Shape);
+            if let Some(src) = &first.src {
                 self.key(&src.read());
                 self.put(" ");
             }
-            for (i, e) in edges.iter().enumerate() {
-                if i > 0 {
-                    self.put(" ");
-                }
-                self.arrow(&e.read());
+            self.arrow(&first);
+            for edge in edges.iter().skip(1) {
+                self.put(" ");
+                self.arrow(&edge.read().as_ref().expect("nil edge").read());
             }
+            self.key_scope = parent;
             if grouped {
                 self.put(")");
             }
@@ -361,21 +436,16 @@ impl Printer<'_> {
             }
         }
         let primary = key.primary.unbox();
-        if primary.is_some() {
+        let has_primary = primary.is_some();
+        if let Some(primary) = primary {
             self.put(": ");
-            self.optional(primary.clone());
-        }
-        if key
-            .value
-            .map
-            .as_ref()
-            .is_some_and(|m| m.read().nodes.as_ref().is_none_or(SharedSlice::is_empty))
-        {
-            return;
+            self.node_at(&primary, TokenPosition::BeforeMap);
         }
         if let Some(value) = key.value.unbox() {
-            self.put(if primary.is_none() { ": " } else { " " });
+            self.put(if has_primary { " " } else { ": " });
+            let parent = std::mem::replace(&mut self.key_scope, value_scope);
             self.node(&value);
+            self.key_scope = parent;
         }
     }
     fn array(&mut self, a: &Array) {
@@ -391,7 +461,7 @@ impl Printer<'_> {
             let node = b.unbox().expect("nil array node");
             let range = node.range();
             if i > 0
-                && (b.comment.is_some() || b.block_comment.is_some())
+                && b.comment.is_some()
                 && range.start.line == previous.end.line
                 && range.one_line()
             {
@@ -407,7 +477,7 @@ impl Printer<'_> {
             } else if i > 0 {
                 self.put("; ");
             }
-            self.node(&node);
+            self.node_at(&node, TokenPosition::ArrayItem);
             previous = range;
             has_previous = true;
         }
@@ -419,39 +489,22 @@ impl Printer<'_> {
     }
     fn map(&mut self, m: &Map) {
         let file = m.is_file_map();
-        let one = m.range.one_line();
+        let count = m.nodes.as_ref().map_or(0, SharedSlice::len);
+        let one = !file && (count == 0 || m.range.one_line());
         if !file {
             self.put("{");
             if !one {
                 self.indent += 2;
             }
         }
-        let mut boards = Vec::new();
         let mut previous = m.range.clone();
         let mut has_previous = false;
-        let count = m.nodes.as_ref().map_or(0, SharedSlice::len);
         for (i, b) in m.nodes.iter().flat_map(SharedSlice::iter).enumerate() {
             let b = b.read();
             let node = b.unbox().expect("nil map node");
             let range = node.range();
-            if b.is_board_node() {
-                if b.map_key
-                    .as_ref()
-                    .unwrap()
-                    .read()
-                    .value
-                    .map
-                    .as_ref()
-                    .is_some_and(|m| m.read().nodes.as_ref().is_some_and(|n| !n.is_empty()))
-                {
-                    boards.push(node);
-                }
-                previous = range;
-                has_previous = true;
-                continue;
-            }
             if i > 0
-                && (b.comment.is_some() || b.block_comment.is_some())
+                && b.comment.is_some()
                 && range.start.line == previous.end.line
                 && range.one_line()
             {
@@ -460,7 +513,11 @@ impl Printer<'_> {
                 continue;
             }
             if !one {
-                if has_previous && range.start.line - previous.end.line > 1 {
+                // Scenarios and steps inherit the state at their declaration.
+                if has_previous
+                    && (range.start.line - previous.end.line > 1
+                        || (self.key_scope == KeyScope::Board && is_board_node(&b)))
+                {
                     self.put("\n");
                 }
                 if !file || i > 0 {
@@ -473,16 +530,6 @@ impl Printer<'_> {
             previous = range;
             has_previous = true;
         }
-        for (i, node) in boards.iter().enumerate() {
-            if node.range().start.line != 0 {
-                self.put("\n");
-            }
-            if i != 0 || count > boards.len() {
-                self.put("\n");
-            }
-            self.output.resize(self.output.len() + self.indent, b' ');
-            self.node(node);
-        }
         if !file {
             if !one {
                 self.indent -= 2;
@@ -494,6 +541,83 @@ impl Printer<'_> {
         }
     }
 }
+fn unquoted_name(part: &StringBox) -> String {
+    part.unquoted_string.as_ref().map_or_else(String::new, |_| {
+        crate::parser::go_lower(&part.scalar_string())
+    })
+}
+
+fn is_board_node(node: &MapNodeBox) -> bool {
+    let Some(key) = &node.map_key else {
+        return false;
+    };
+    let key = key.read();
+    let Some(path) = &key.key else { return false };
+    let path = path.read();
+    let Some(parts) = path.path.as_ref().filter(|parts| parts.len() == 1) else {
+        return false;
+    };
+    let part = parts.get(0).expect("one path component");
+    let part = part.read();
+    BOARD_KEYWORDS
+        .contains(&unquoted_name(&part.as_ref().expect("nil path component").read()).as_str())
+}
+
+fn escape_raw(
+    raw: &str,
+    in_key: bool,
+    continued: bool,
+    position: TokenPosition,
+    first: bool,
+    last: bool,
+) -> Cow<'_, str> {
+    let openers = if in_key { "'\"|(&" } else { "'\"|[@" };
+    let folded_opener = continued
+        && first
+        && (raw.starts_with(|ch| openers.contains(ch))
+            || raw.starts_with("...")
+            || (in_key && raw.starts_with("!&")));
+    let hash_opener = raw.starts_with('#')
+        && (position == TokenPosition::ArrayItem || !first || in_key || (last && raw == "#"));
+    let folded_edge = continued && in_key && raw.contains(['-', '<']);
+    let array_bracket = position == TokenPosition::ArrayItem && raw.contains(']');
+    let primary_dollar = position == TokenPosition::BeforeMap && last && raw.ends_with('$');
+    if !(folded_opener || hash_opener || folded_edge || array_bracket || primary_dollar) {
+        return Cow::Borrowed(raw);
+    }
+
+    // Escape only context-sensitive characters that have no escape already.
+    let mut output = String::new();
+    if folded_opener || hash_opener {
+        output.push('\\');
+    }
+    let mut start = 0;
+    let mut bytes = raw.bytes().enumerate();
+    while let Some((index, byte)) = bytes.next() {
+        if byte == b'\\' {
+            bytes.next();
+            continue;
+        }
+        if (folded_edge
+            && (byte == b'<'
+                || (byte == b'-'
+                    && matches!(raw.as_bytes().get(index + 1), Some(b'-' | b'>' | b'*')))))
+            || (array_bracket && byte == b']')
+            || (primary_dollar && index == raw.len() - 1)
+        {
+            output.push_str(&raw[start..index]);
+            output.push('\\');
+            start = index;
+        }
+    }
+    if output.is_empty() {
+        Cow::Borrowed(raw)
+    } else {
+        output.push_str(&raw[start..]);
+        Cow::Owned(output)
+    }
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }

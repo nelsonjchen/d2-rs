@@ -10,15 +10,15 @@
 
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HierarchyDagEdge {
     pub(super) from: NodeId,
     pub(super) to: NodeId,
     pub(super) id: usize,
-    /// Objective coefficient carried by the authored edge.  Undirected and
-    /// bidirectional edges are represented by two arcs; the reverse arc has
-    /// zero weight, matching TALA's makeSimpleDAG construction.
+    /// Number of authored edges folded into this arc by rank preparation.
     pub(super) weight: i64,
 }
 
@@ -52,46 +52,78 @@ struct NetworkSimplex {
 }
 
 impl HierarchyDag {
-    pub(super) fn from_scope(nodes: Vec<NodeId>, edges: &[(NodeId, NodeId, bool)]) -> Self {
-        Self::from_scope_with_ties(nodes, edges, BTreeMap::new())
-    }
-
     pub(super) fn from_scope_with_ties(
-        nodes: Vec<NodeId>,
+        mut nodes: Vec<NodeId>,
         edges: &[(NodeId, NodeId, bool)],
         tie_keys: BTreeMap<NodeId, i64>,
-    ) -> Self {
-        let node_set = nodes.iter().copied().collect::<BTreeSet<_>>();
-        let mut dag_edges = Vec::new();
-        for &(from, to, directed) in edges {
-            if from == to || !node_set.contains(&from) || !node_set.contains(&to) {
+    ) -> Option<Self> {
+        nodes.sort_unstable_by_key(|node| {
+            (tie_keys.get(node).copied().unwrap_or(node.0 as i64), *node)
+        });
+        let index: BTreeMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, &node)| (node, i))
+            .collect();
+        let mut directed = Vec::with_capacity(edges.len());
+        let mut neutral = Vec::new();
+        for &(from, to, has_direction) in edges {
+            let (Some(&from), Some(&to)) = (index.get(&from), index.get(&to)) else {
                 continue;
-            }
-            let id = dag_edges.len();
-            dag_edges.push(HierarchyDagEdge {
-                from,
-                to,
-                id,
-                weight: 1,
-            });
-            if !directed {
-                let id = dag_edges.len();
-                dag_edges.push(HierarchyDagEdge {
-                    from: to,
-                    to: from,
-                    id,
-                    weight: 0,
-                });
+            };
+            if from != to {
+                if has_direction {
+                    directed.push((from, to));
+                } else {
+                    neutral.push((from, to));
+                }
             }
         }
-        let mut dag = Self {
+
+        let mut topology = RankTopology::new(nodes.len(), &directed);
+        if let Some((components, count)) = topology.cyclic_components() {
+            let mut internal_edges = vec![Vec::new(); count];
+            for (id, &(from, to)) in directed.iter().enumerate() {
+                if components[from] == components[to] {
+                    internal_edges[components[from]].push(id);
+                }
+            }
+            for ids in internal_edges.iter().filter(|edges| !edges.is_empty()) {
+                reverse_component_feedback(&mut directed, ids);
+            }
+            if !neutral.is_empty() {
+                topology = RankTopology::new(nodes.len(), &directed);
+            }
+        }
+        if !neutral.is_empty() {
+            let order = topology.topological_order()?;
+            directed.extend(neutral.into_iter().map(|(from, to)| {
+                if order[from] < order[to] {
+                    (from, to)
+                } else {
+                    (to, from)
+                }
+            }));
+        }
+
+        // Go numbers the retained edges by endpoint ID, so order the pairs
+        // before numbering to give simplex pivots the same tie order.
+        directed.sort_unstable();
+        let edges = directed
+            .chunk_by(|a, b| a == b)
+            .enumerate()
+            .map(|(id, parallel)| HierarchyDagEdge {
+                from: nodes[parallel[0].0],
+                to: nodes[parallel[0].1],
+                id,
+                weight: parallel.len() as i64,
+            })
+            .collect();
+        Some(Self {
             nodes,
-            edges: dag_edges,
+            edges,
             tie_keys,
-        };
-        dag.reverse_cycle_edges();
-        dag.remove_duplicate_edges();
-        dag
+        })
     }
 
     fn incident(&self, node: NodeId) -> Vec<usize> {
@@ -105,122 +137,163 @@ impl HierarchyDag {
     fn edge(&self, id: usize) -> &HierarchyDagEdge {
         &self.edges[id]
     }
+}
 
-    fn reverse_cycle_edges(&mut self) {
-        // Direct translation of Graph.findCycleEdges plus reverseEdges. Every
-        // DAG edge has a target arrow, so incoming/outgoing is `to`/`from`.
-        let mut incoming = self
-            .nodes
-            .iter()
-            .copied()
-            .map(|node| (node, BTreeSet::new()))
-            .collect::<BTreeMap<_, _>>();
-        let mut outgoing = incoming.clone();
-        let mut remaining = self.nodes.iter().copied().collect::<BTreeSet<_>>();
-        for edge in &self.edges {
-            outgoing.get_mut(&edge.from).unwrap().insert(edge.id);
-            incoming.get_mut(&edge.to).unwrap().insert(edge.id);
-        }
+struct RankTopology {
+    incoming: Vec<Vec<usize>>,
+    outgoing: Vec<Vec<usize>>,
+}
 
-        let remove_node = |node: NodeId,
-                           incoming: &mut BTreeMap<NodeId, BTreeSet<usize>>,
-                           outgoing: &mut BTreeMap<NodeId, BTreeSet<usize>>,
-                           remaining: &mut BTreeSet<NodeId>| {
-            let mut removed = Vec::new();
-            removed.extend(incoming[&node].iter().copied());
-            removed.extend(outgoing[&node].iter().copied());
-            for edge_id in removed {
-                let edge = self.edge(edge_id);
-                incoming.get_mut(&edge.to).unwrap().remove(&edge_id);
-                outgoing.get_mut(&edge.from).unwrap().remove(&edge_id);
-            }
-            remaining.remove(&node);
-        };
-
-        let mut reversed = BTreeSet::new();
-        while !remaining.is_empty() {
-            loop {
-                let sinks = remaining
-                    .iter()
-                    .copied()
-                    .filter(|node| outgoing[node].is_empty())
-                    .collect::<Vec<_>>();
-                if sinks.is_empty() {
-                    break;
-                }
-                for node in sinks {
-                    remove_node(node, &mut incoming, &mut outgoing, &mut remaining);
-                }
-            }
-            loop {
-                let sources = remaining
-                    .iter()
-                    .copied()
-                    .filter(|node| incoming[node].is_empty())
-                    .collect::<Vec<_>>();
-                if sources.is_empty() {
-                    break;
-                }
-                for node in sources {
-                    remove_node(node, &mut incoming, &mut outgoing, &mut remaining);
-                }
-            }
-            let Some(node) = remaining.iter().copied().max_by_key(|node| {
-                let out = outgoing[node].len() as isize;
-                let inn = incoming[node].len() as isize;
-                // TALA then prefers more incident edges and lower node ID.
-                (
-                    out - inn,
-                    out + inn,
-                    std::cmp::Reverse(self.tie_keys.get(node).copied().unwrap_or(node.0 as i64)),
-                )
-            }) else {
-                continue;
-            };
-            if crate::internal::trace_env_enabled("TALA_TRACE_HIER_DETAIL") {
-                eprintln!(
-                    "HIER_CYCLE_MAX_RUST node={} in={} out={}",
-                    node.0,
-                    incoming[&node].len(),
-                    outgoing[&node].len()
-                );
-            }
-            reversed.extend(incoming[&node].iter().copied());
-            for edge_id in incoming[&node].clone() {
-                let from = self.edge(edge_id).from;
-                outgoing.get_mut(&from).unwrap().remove(&edge_id);
-                incoming.get_mut(&node).unwrap().remove(&edge_id);
-            }
-            remove_node(node, &mut incoming, &mut outgoing, &mut remaining);
+impl RankTopology {
+    fn new(node_count: usize, edges: &[(usize, usize)]) -> Self {
+        let mut incoming = vec![Vec::new(); node_count];
+        let mut outgoing = vec![Vec::new(); node_count];
+        for &(from, to) in edges {
+            incoming[to].push(from);
+            outgoing[from].push(to);
         }
-        for edge in &mut self.edges {
-            if reversed.contains(&edge.id) {
-                if crate::internal::trace_env_enabled("TALA_TRACE_HIER_DETAIL") {
-                    eprintln!("HIER_CYCLE_RUST {}:{}->{}", edge.id, edge.from.0, edge.to.0);
-                }
-                std::mem::swap(&mut edge.from, &mut edge.to);
-            }
-        }
+        Self { incoming, outgoing }
     }
 
-    fn remove_duplicate_edges(&mut self) {
-        // makeSimpleDAG keeps the first arc for an endpoint pair and folds
-        // every later arc's rank weight into it.  This matters for parallel
-        // authored edges and for the zero-weight half of undirected edges.
-        let mut first = BTreeMap::<(NodeId, NodeId), usize>::new();
-        let mut combined: Vec<HierarchyDagEdge> = Vec::with_capacity(self.edges.len());
-        for edge in self.edges.drain(..) {
-            if let Some(&index) = first.get(&(edge.from, edge.to)) {
-                combined[index].weight += edge.weight;
-            } else {
-                first.insert((edge.from, edge.to), combined.len());
-                combined.push(edge);
+    /// Kosaraju traversal, with an early return for acyclic inputs.
+    fn cyclic_components(&self) -> Option<(Vec<usize>, usize)> {
+        let mut stack = Vec::new();
+        let mut entered = vec![false; self.outgoing.len()];
+        let mut exited = vec![false; self.outgoing.len()];
+        let mut finished = Vec::with_capacity(self.outgoing.len());
+        let mut has_cycle = false;
+        for root in 0..self.outgoing.len() {
+            if entered[root] {
+                continue;
+            }
+            entered[root] = true;
+            stack.push((root, self.outgoing[root].iter()));
+            while let Some((node, neighbors)) = stack.last_mut() {
+                if let Some(&next) = neighbors.next() {
+                    if !entered[next] {
+                        entered[next] = true;
+                        stack.push((next, self.outgoing[next].iter()));
+                    } else if !exited[next] {
+                        has_cycle = true;
+                    }
+                } else {
+                    exited[*node] = true;
+                    finished.push(*node);
+                    stack.pop();
+                }
             }
         }
-        self.edges = combined;
-        for (id, edge) in self.edges.iter_mut().enumerate() {
-            edge.id = id;
+        if !has_cycle {
+            return None;
         }
+
+        let mut component = vec![usize::MAX; self.incoming.len()];
+        let mut count = 0;
+        let mut pending = Vec::new();
+        for root in finished.into_iter().rev() {
+            if component[root] != usize::MAX {
+                continue;
+            }
+            component[root] = count;
+            pending.push(root);
+            while let Some(node) = pending.pop() {
+                for &parent in &self.incoming[node] {
+                    if component[parent] == usize::MAX {
+                        component[parent] = count;
+                        pending.push(parent);
+                    }
+                }
+            }
+            count += 1;
+        }
+        Some((component, count))
+    }
+
+    fn topological_order(&self) -> Option<Vec<usize>> {
+        let mut indegree: Vec<_> = self.incoming.iter().map(Vec::len).collect();
+        let mut ready: BinaryHeap<_> = indegree
+            .iter()
+            .enumerate()
+            .filter_map(|(node, &count)| (count == 0).then_some(Reverse(node)))
+            .collect();
+        let mut order = vec![0; indegree.len()];
+        let mut visited = 0;
+        while let Some(Reverse(node)) = ready.pop() {
+            order[node] = visited;
+            visited += 1;
+            for &to in &self.outgoing[node] {
+                indegree[to] -= 1;
+                if indegree[to] == 0 {
+                    ready.push(Reverse(to));
+                }
+            }
+        }
+        (visited == order.len()).then_some(order)
+    }
+}
+
+fn reverse_component_feedback(edges: &mut [(usize, usize)], ids: &[usize]) {
+    #[derive(Default)]
+    struct Incidence {
+        incoming: BTreeSet<usize>,
+        outgoing: BTreeSet<usize>,
+    }
+
+    let mut nodes = BTreeMap::<usize, Incidence>::new();
+    for &id in ids {
+        let (from, to) = edges[id];
+        nodes.entry(from).or_default().outgoing.insert(id);
+        nodes.entry(to).or_default().incoming.insert(id);
+    }
+    let remove_node = |node, nodes: &mut BTreeMap<usize, Incidence>| {
+        let incident = nodes.remove(&node).unwrap();
+        for id in incident.incoming {
+            nodes.get_mut(&edges[id].0).unwrap().outgoing.remove(&id);
+        }
+        for id in incident.outgoing {
+            nodes.get_mut(&edges[id].1).unwrap().incoming.remove(&id);
+        }
+    };
+
+    // Eades feedback selection only sees edges internal to this component.
+    // Edges between components never need reversal and do not affect ties.
+    let mut reversed = Vec::new();
+    let mut pruned = Vec::new();
+    while !nodes.is_empty() {
+        for sinks in [true, false] {
+            loop {
+                pruned.extend(nodes.iter().filter_map(|(&node, incident)| {
+                    let empty = if sinks {
+                        incident.outgoing.is_empty()
+                    } else {
+                        incident.incoming.is_empty()
+                    };
+                    empty.then_some(node)
+                }));
+                if pruned.is_empty() {
+                    break;
+                }
+                for node in pruned.drain(..) {
+                    remove_node(node, &mut nodes);
+                }
+            }
+        }
+        if let Some((&node, incident)) = nodes.iter().max_by_key(|&(&node, incident)| {
+            let outgoing = incident.outgoing.len();
+            let incoming = incident.incoming.len();
+            (
+                outgoing as isize - incoming as isize,
+                outgoing + incoming,
+                Reverse(node),
+            )
+        }) {
+            reversed.extend(incident.incoming.iter().copied());
+            remove_node(node, &mut nodes);
+        }
+    }
+    for id in reversed {
+        let (from, to) = &mut edges[id];
+        std::mem::swap(from, to);
     }
 }
 
@@ -480,7 +553,7 @@ pub(super) fn rank_hierarchy_dag(dag: &HierarchyDag) -> Option<HierarchyRank> {
     ReferenceRankSimplex::rank(dag)
 }
 
-/// Faithful Rust implementation of v0.9.0's rank graph and graphical
+/// Rust implementation of TALA's rank graph and graphical
 /// network-simplex solver.  The older `NetworkSimplex` above is retained for
 /// its focused recovery tests, but production hierarchy assignment uses this
 /// implementation.  In particular, it preserves authored edge weights,
@@ -497,7 +570,6 @@ struct ReferenceRankProblem {
     nodes: Vec<NodeId>,
     edges: Vec<ReferenceRankEdge>,
     outgoing_start: Vec<usize>,
-    pivot_order: Vec<usize>,
     incident_start: Vec<usize>,
     incident_edges: Vec<usize>,
     balance: Vec<i64>,
@@ -505,13 +577,8 @@ struct ReferenceRankProblem {
 
 impl ReferenceRankProblem {
     fn new(dag: &HierarchyDag) -> Option<Self> {
-        let mut nodes = dag.nodes.clone();
-        nodes.stable_sort_by_key(|node| {
-            (
-                dag.tie_keys.get(node).copied().unwrap_or(node.0 as i64),
-                node.0,
-            )
-        });
+        // Rank preparation already orders both nodes and edge IDs.
+        let nodes = dag.nodes.clone();
         let mut index = BTreeMap::new();
         for (i, node) in nodes.iter().copied().enumerate() {
             index.insert(node, i);
@@ -531,8 +598,6 @@ impl ReferenceRankProblem {
                 id: edge.id,
             });
         }
-        edges.stable_sort_by_key(|edge| (edge.from, edge.to, edge.id));
-
         let mut outgoing_start = vec![0usize; nodes.len() + 1];
         for edge in &edges {
             outgoing_start[edge.from + 1] += 1;
@@ -540,9 +605,6 @@ impl ReferenceRankProblem {
         for node in 0..nodes.len() {
             outgoing_start[node + 1] += outgoing_start[node];
         }
-        let mut pivot_order = (0..edges.len()).collect::<Vec<_>>();
-        pivot_order.stable_sort_by_key(|&edge| edges[edge].id);
-
         if crate::internal::trace_env_enabled("TALA_TRACE_RANK_DETAIL") {
             eprint!("RANK_PROBLEM_RUST nodes=");
             for node in &nodes {
@@ -570,7 +632,7 @@ impl ReferenceRankProblem {
                 );
             }
             eprint!(" piv=");
-            for edge in &pivot_order {
+            for edge in 0..edges.len() {
                 eprint!("{},", edge);
             }
             eprintln!();
@@ -590,8 +652,7 @@ impl ReferenceRankProblem {
         }
         let mut incident_edges = vec![0usize; edges.len() * 2];
         let mut next = incident_start[..nodes.len()].to_vec();
-        for &edge_index in &pivot_order {
-            let edge = &edges[edge_index];
+        for (edge_index, edge) in edges.iter().enumerate() {
             incident_edges[next[edge.from]] = edge_index;
             next[edge.from] += 1;
             incident_edges[next[edge.to]] = edge_index;
@@ -601,7 +662,6 @@ impl ReferenceRankProblem {
             nodes,
             edges,
             outgoing_start,
-            pivot_order,
             incident_start,
             incident_edges,
             balance,
@@ -744,8 +804,7 @@ impl ReferenceRankSimplex {
         while tree_node_count < node_count {
             let mut best_slack = i64::MAX;
             let mut boundary = Vec::new();
-            for &edge_index in &self.problem.pivot_order {
-                let edge = &self.problem.edges[edge_index];
+            for (edge_index, edge) in self.problem.edges.iter().enumerate() {
                 if in_tree[edge.from] == in_tree[edge.to] {
                     continue;
                 }
@@ -842,20 +901,15 @@ impl ReferenceRankSimplex {
     fn optimize(&mut self, levels: &mut [i64], tree: &mut [bool]) -> Option<()> {
         loop {
             self.compute_cut_values(tree)?;
-            let leaving = self
-                .problem
-                .pivot_order
-                .iter()
-                .copied()
-                .find(|&edge| tree[edge] && self.cut_value[edge] < 0);
+            let leaving =
+                (0..self.problem.edges.len()).find(|&edge| tree[edge] && self.cut_value[edge] < 0);
             let Some(leaving) = leaving else {
                 return Some(());
             };
             let head = self.head_component(tree, leaving)?;
             let mut entering = None;
             let mut minimum_slack = i64::MAX;
-            for &edge_index in &self.problem.pivot_order {
-                let edge = &self.problem.edges[edge_index];
+            for (edge_index, edge) in self.problem.edges.iter().enumerate() {
                 if tree[edge_index] || !head[edge.from] || head[edge.to] {
                     continue;
                 }
@@ -1195,10 +1249,69 @@ mod tests {
     }
 
     #[test]
+    fn rank_preparation_preserves_directed_precedence_with_neutral_edges() {
+        // Go rank_preparation_test.go: TestNeutralEdgesPreserveDirectedPrecedence.
+        let nodes = [NodeId(0), NodeId(1), NodeId(2), NodeId(3)];
+        let [a, b, c, d] = nodes;
+        let mut edges = vec![
+            (a, b, true),
+            (a, c, true),
+            (d, a, true),
+            (b, c, false),
+            (b, d, false),
+        ];
+        let prepared = |nodes, edges: &[_]| {
+            HierarchyDag::from_scope_with_ties(nodes, edges, BTreeMap::new())
+                .unwrap()
+                .edges
+                .into_iter()
+                .map(|edge| (edge.from, edge.to, edge.weight))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![(a, b, 1), (a, c, 1), (b, c, 1), (d, a, 1), (d, b, 1)];
+        assert_eq!(prepared(nodes.to_vec(), &edges), expected);
+        for (from, to, _) in &mut edges[3..] {
+            std::mem::swap(from, to);
+        }
+        edges.reverse();
+        assert_eq!(
+            prepared(nodes.into_iter().rev().collect(), &edges),
+            expected
+        );
+    }
+
+    #[test]
+    fn rank_preparation_preserves_a_bridge_between_cycles() {
+        // Go rank_preparation_test.go: TestCycleBreakingPreservesBridgeBetweenCycles.
+        let nodes = [NodeId(0), NodeId(1), NodeId(2), NodeId(3)];
+        let [a, b, c, d] = nodes;
+        let dag = HierarchyDag::from_scope_with_ties(
+            nodes.to_vec(),
+            &[
+                (a, b, true),
+                (b, a, true),
+                (c, d, true),
+                (d, c, true),
+                (c, d, true),
+                (c, d, true),
+                (a, c, true),
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let endpoints: Vec<_> = dag
+            .edges
+            .iter()
+            .map(|edge| (edge.from, edge.to, edge.weight))
+            .collect();
+        assert_eq!(endpoints, [(a, b, 2), (a, c, 1), (c, d, 4)]);
+    }
+
+    #[test]
     fn recovered_grid_nested_hierarchy_ranking_matches_pristine_arm64_capture() {
         let nodes = (0..7).map(NodeId).collect::<Vec<_>>();
         // a→b→c→a, d→e→g, d→f→g, b→g.
-        let dag = HierarchyDag::from_scope(
+        let dag = HierarchyDag::from_scope_with_ties(
             nodes,
             &[
                 (NodeId(0), NodeId(1), true),
@@ -1210,7 +1323,9 @@ mod tests {
                 (NodeId(5), NodeId(6), true),
                 (NodeId(1), NodeId(6), true),
             ],
-        );
+            BTreeMap::new(),
+        )
+        .expect("prepared DAG");
         let result = rank_hierarchy_dag(&dag).expect("recovered network simplex");
         assert_eq!(result.level_count, 3);
         assert_eq!(result.level[&NodeId(0)], 0);

@@ -242,6 +242,26 @@ pub struct GifBoard {
     frame: FrameOptions,
 }
 
+/// A source board exported to the native scene's target representation.
+pub struct GifTarget(d2_rs_target::Diagram);
+
+impl GifTarget {
+    pub fn new(
+        graph: &Graph,
+        result: &LayoutResult,
+        labels: &BTreeMap<NodeId, String>,
+        styles: &BTreeMap<NodeId, SourceNodeStyle>,
+        options: &RenderOptions,
+        sketch: bool,
+    ) -> Result<Self, ExportError> {
+        target_diagram(graph, result, labels, styles, options, sketch).map(Self)
+    }
+
+    pub fn bounds(&self) -> [i64; 4] {
+        scene::diagram_bounds(&self.0)
+    }
+}
+
 /// Font fallback state shared by the boards of one GIF export.
 pub struct GifFontResources {
     fonts: Arc<scene::BundledFallbackResolver>,
@@ -339,11 +359,38 @@ impl GifBoard {
         total_frames: usize,
         fonts: Option<&GifFontResources>,
     ) -> Result<Self, ExportError> {
+        let target = GifTarget::new(graph, result, labels, styles, options, sketch)?;
+        Self::plan_target(
+            target,
+            options,
+            sketch,
+            total_boards,
+            total_frames,
+            fonts,
+            None,
+        )
+    }
+
+    pub(super) fn plan_target(
+        target: GifTarget,
+        options: &RenderOptions,
+        sketch: bool,
+        total_boards: usize,
+        total_frames: usize,
+        fonts: Option<&GifFontResources>,
+        minimum_bounds: Option<[i64; 4]>,
+    ) -> Result<Self, ExportError> {
         let frame = gif_frame_options(total_frames);
         let resources = Resources::with_fonts(fonts.map(|state| Arc::clone(&state.fonts)))?;
         let boards = i64::try_from(total_boards.max(1)).unwrap_or(i64::MAX);
-        let document = build_document(
-            graph, result, labels, styles, options, sketch, boards, &frame, &resources, false,
+        let document = build_target_document(
+            target.0,
+            options,
+            sketch,
+            boards,
+            &frame,
+            &resources,
+            minimum_bounds,
         )?;
         validate_gif_frame_dimensions(document.logical_width, document.logical_height)?;
         Ok(Self { document, frame })
@@ -355,6 +402,15 @@ impl GifBoard {
             self.document.logical_width.ceil() as u32,
             self.document.logical_height.ceil() as u32,
         )
+    }
+
+    /// Frame origin in scaled pixels relative to the shared world bounds.
+    pub fn viewport_offset(&self, bounds: [i64; 4], scale: f64) -> [i64; 2] {
+        let view = &self.document.view_box;
+        [
+            ((view.x - bounds[0] as f64) * scale).round() as i64,
+            ((view.y - bounds[1] as f64) * scale).round() as i64,
+        ]
     }
 
     /// d2raster's per-frame preflight of the first sample, whose limit
@@ -419,7 +475,21 @@ fn build_document(
     resources: &Resources,
     transparent_root: bool,
 ) -> Result<d2_rs_raster::SceneDocument, ExportError> {
-    let divide = |value: i64| (value / count).max(1);
+    let mut diagram = target_diagram(graph, result, labels, styles, options, sketch)?;
+    if transparent_root {
+        diagram.root.fill = "transparent".into();
+    }
+    build_target_document(diagram, options, sketch, count, frame, resources, None)
+}
+
+fn target_diagram(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    options: &RenderOptions,
+    sketch: bool,
+) -> Result<d2_rs_target::Diagram, ExportError> {
     let json = d2_rs_render::target_diagram_json(graph, result, labels, styles, options, sketch)
         .map_err(ExportError::Render)?;
     let mut diagram: d2_rs_target::Diagram =
@@ -435,9 +505,19 @@ fn build_document(
                 .into();
         }
     }
-    if transparent_root {
-        diagram.root.fill = "transparent".into();
-    }
+    Ok(diagram)
+}
+
+fn build_target_document(
+    mut diagram: d2_rs_target::Diagram,
+    options: &RenderOptions,
+    sketch: bool,
+    count: i64,
+    frame: &FrameOptions,
+    resources: &Resources,
+    minimum_bounds: Option<[i64; 4]>,
+) -> Result<d2_rs_raster::SceneDocument, ExportError> {
+    let divide = |value: i64| (value / count).max(1);
     apply_custom_fonts(&mut diagram, &options.custom_fonts)?;
     let overrides = options
         .theme_overrides
@@ -448,7 +528,7 @@ fn build_document(
         serde_json::to_value(overrides).map_err(|error| ExportError::Render(error.to_string()))?,
     )
     .map_err(|error| ExportError::Render(error.to_string()))?;
-    scene::build(
+    scene::build_with_minimum_bounds(
         &diagram,
         &scene::Options {
             pad: Some(options.pad as i64),
@@ -511,6 +591,7 @@ fn build_document(
                 ..Default::default()
             }),
         },
+        minimum_bounds,
     )
     .map_err(|error| ExportError::Render(error.to_string()))
 }

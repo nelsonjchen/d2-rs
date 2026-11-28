@@ -7,6 +7,10 @@ use std::io::Write as _;
 use super::render::{BASE_STYLESHEET, RenderOpts, VERSION};
 use crate::target::TargetDiagram;
 
+mod compact;
+mod frame_xml;
+mod static_shapes;
+
 fn percentage(milliseconds: i64, total_ms: i64) -> String {
     let value = format!("{:.9}", 100. * milliseconds as f64 / total_ms as f64);
     let trimmed = value.trim_end_matches('0').trim_end_matches('.');
@@ -71,7 +75,7 @@ pub(crate) fn wrap(
     if interval_ms <= 0 || svgs.len() as u64 > (i64::MAX / interval_ms) as u64 {
         return Err("SVG animation duration must be positive and fit in milliseconds".into());
     }
-    wrap_timed(root, svgs, opts, &vec![interval_ms; svgs.len()])
+    wrap_timed(root, svgs, opts, &vec![interval_ms; svgs.len()], true)
 }
 
 /// d2animate.WrapTimed.
@@ -80,6 +84,7 @@ pub(crate) fn wrap_timed(
     svgs: &[Vec<u8>],
     opts: &RenderOpts,
     durations_ms: &[i64],
+    share_artwork: bool,
 ) -> Result<Vec<u8>, String> {
     super::target_validation::validate(root)?;
     if svgs.len() != durations_ms.len() {
@@ -163,13 +168,53 @@ pub(crate) fn wrap_timed(
     }
     write!(buf, r#"><svg class="d2-svg" width="{width}" height="{height}" viewBox="{left} {top} {width} {height}">"#).unwrap();
 
-    let artwork_size: usize = svgs.iter().map(Vec::len).sum();
-    let mut svgs_str = String::with_capacity(artwork_size + svgs.len());
-    for svg in svgs {
+    let diagram_hash = root.hash_id(opts.salt.as_deref())?;
+    let original: Vec<_> = svgs.iter().map(Vec::as_slice).collect();
+    let text = (share_artwork && svgs.len() > 1)
+        .then(|| {
+            original
+                .iter()
+                .map(|frame| std::str::from_utf8(frame).ok())
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    let stationary = text
+        .as_deref()
+        .and_then(|frames| static_shapes::share(root, frames, &diagram_hash));
+    let stationary_frames = stationary
+        .as_ref()
+        .map(|(_, frames)| frames.iter().map(String::as_str).collect::<Vec<_>>());
+    let shared = stationary_frames
+        .as_deref()
+        .or(text.as_deref())
+        .and_then(|frames| compact::share(frames, &diagram_hash));
+    let defs = stationary.as_ref().map_or("", |(defs, _)| defs);
+    let graphics = shared.as_ref().map_or("", |(defs, _)| defs);
+    let reduced = shared.as_ref().or(stationary.as_ref()).map(|(_, frames)| {
+        frames
+            .iter()
+            .map(|frame| frame.as_bytes())
+            .collect::<Vec<_>>()
+    });
+    let artwork = reduced.as_deref().unwrap_or(&original);
+    let artwork_size: usize = artwork.iter().map(|frame| frame.len()).sum();
+
+    // A stationary run already uses references, so its font scan uses the
+    // full target corpus. Otherwise scan the original artwork for font subsets.
+    let (style_frames, style_graphics) = if stationary.is_some() {
+        (artwork, graphics)
+    } else {
+        (original.as_slice(), "")
+    };
+    let source_size = style_frames.iter().map(|frame| frame.len()).sum::<usize>();
+    let mut svgs_str =
+        String::with_capacity(defs.len() + style_graphics.len() + source_size + style_frames.len());
+    svgs_str.push_str(defs);
+    svgs_str.push_str(style_graphics);
+    for svg in style_frames {
         svgs_str += &String::from_utf8_lossy(svg);
         svgs_str.push(' ');
     }
-    let diagram_hash = root.hash_id(opts.salt.as_deref())?;
     let theme_stylesheet = super::theme_css::theme_css(
         &diagram_hash,
         opts.theme_id,
@@ -246,8 +291,16 @@ pub(crate) fn wrap_timed(
     let style_suffix = format!(r#" {total_ms}ms steps(1,end) infinite""#);
     let attribute_size = style_prefix.len() + style_suffix.len() + svgs.len().to_string().len();
     let mut output = buf.into_bytes();
-    output.reserve(artwork_size + svgs.len() * attribute_size + "</svg></svg>".len());
-    for (i, svg) in svgs.iter().enumerate() {
+    output.reserve(
+        defs.len()
+            + graphics.len()
+            + artwork_size
+            + svgs.len() * attribute_size
+            + "</svg></svg>".len(),
+    );
+    output.extend_from_slice(defs.as_bytes());
+    output.extend_from_slice(graphics.as_bytes());
+    for (i, svg) in artwork.iter().enumerate() {
         if let Some(opening) = svg.windows(2).position(|bytes| bytes == b"<g") {
             output.extend_from_slice(&svg[..opening]);
             write!(output, "{style_prefix}{i}{style_suffix}").unwrap();

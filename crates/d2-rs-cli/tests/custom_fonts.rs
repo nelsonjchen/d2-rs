@@ -71,7 +71,7 @@ fn custom_font_roles_keep_their_face_bytes_in_png() {
     // Pinned d2cli.loadFonts -> d2fonts.AddFontFamily retains each supplied
     // TTF, filling absent styles with SourceSansPro. d2scenebuild builder.font
     // selects that exact asset even if --font-bold receives a regular face.
-    // Complete PNG digests below are from the pinned Go CLI with this shipped
+    // Complete PNG digests below are from the released v0.10.0 Go CLI with this shipped
     // SourceCodePro face; the test needs neither Go nor regenerated fixtures.
     let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../d2-rs-text/assets/SourceCodePro-Regular.ttf");
@@ -80,80 +80,80 @@ fn custom_font_roles_keep_their_face_bytes_in_png() {
             "regular",
             "plain",
             false,
-            ["79f62a74ee9a9b3cea4b35580e943456ac66cef41076b9e36c07dc1a944a9553"; 3],
+            ["ca10e843b9147ab3075387d1e5ddffcff96b9b1e136805c29e24f9558775268a"; 3],
         ),
         (
             "regular",
             "plain",
             true,
             [
-                "151ff312e23b82de085834d134c59e4406c3f153e2e02ec48a73fd86aef4b3a5",
-                "05a5932ceb0a1bbe312b3ff790dac2ec3f81295e5a1b37df8ad79b3f4959b39c",
-                "151ff312e23b82de085834d134c59e4406c3f153e2e02ec48a73fd86aef4b3a5",
+                "02182830c20288afa000991a67a128060e8aa0225c25d91067306ac496071d48",
+                "953e018d619fd89315306058e4c3b8a1a5206291657ce7afda8bb96a436084b9",
+                "02182830c20288afa000991a67a128060e8aa0225c25d91067306ac496071d48",
             ],
         ),
         (
             "bold",
             "bold",
             false,
-            ["67606642da2e22b3b2d585b228c91c307b96da17b32e0295685364a11268cf23"; 3],
+            ["3ae3b3642b1b5d565d463a15fc16a34c40160919639663bc81f0d07ba69da132"; 3],
         ),
         (
             "bold",
             "bold",
             true,
             [
-                "789dc244a6108583cf6cb23019933855b796d3a8c532bd9ef0165f9e3359420e",
-                "a2c5b3f4b73a37c9d804bfb1864e31d9a125695a5a608c4fe61097010ee55552",
-                "789dc244a6108583cf6cb23019933855b796d3a8c532bd9ef0165f9e3359420e",
+                "001713ed1085d50cd849c0ba88d7cfcf6be568085d5d62b503fa7632f8edee7d",
+                "5726c634422daafa0eaa20eb203cc8d334787acc3fc6b50179f243145d63c92c",
+                "001713ed1085d50cd849c0ba88d7cfcf6be568085d5d62b503fa7632f8edee7d",
             ],
         ),
         (
             "italic",
             "italic",
             false,
-            ["0353bcf442bce8270ca3e9aadd75f07d75960fd03b76ef4b8cd7fc920f26e64c"; 3],
+            ["3a52626e5dda29641a579d9e59d478bcd5f34d5236b5af5e7630c58494ccd8fd"; 3],
         ),
         (
             "italic",
             "italic",
             true,
             [
-                "417a0509d11a8f17394d5feb9bccc3bb04d4d9d188781eeeb093170080bf68df",
-                "62c6c2222e178a0f70d9ce4e3e74a54953446581b92f50f1999fb4660c3c6660",
-                "417a0509d11a8f17394d5feb9bccc3bb04d4d9d188781eeeb093170080bf68df",
+                "0dbbe8f29a581480828248b90c55ca389fcc1c51edb9cf6a7a9274871c127514",
+                "87f8266de7b64b96a19a485478a49effbd69260794540b91474d152ff4c7ba1a",
+                "0dbbe8f29a581480828248b90c55ca389fcc1c51edb9cf6a7a9274871c127514",
             ],
         ),
         (
             "regular",
             "italic",
             false,
-            ["0353bcf442bce8270ca3e9aadd75f07d75960fd03b76ef4b8cd7fc920f26e64c"; 3],
+            ["3a52626e5dda29641a579d9e59d478bcd5f34d5236b5af5e7630c58494ccd8fd"; 3],
         ),
         (
             "regular",
             "italic",
             true,
             [
-                "417a0509d11a8f17394d5feb9bccc3bb04d4d9d188781eeeb093170080bf68df",
-                "62c6c2222e178a0f70d9ce4e3e74a54953446581b92f50f1999fb4660c3c6660",
-                "417a0509d11a8f17394d5feb9bccc3bb04d4d9d188781eeeb093170080bf68df",
+                "0dbbe8f29a581480828248b90c55ca389fcc1c51edb9cf6a7a9274871c127514",
+                "87f8266de7b64b96a19a485478a49effbd69260794540b91474d152ff4c7ba1a",
+                "0dbbe8f29a581480828248b90c55ca389fcc1c51edb9cf6a7a9274871c127514",
             ],
         ),
         (
             "semibold",
             "bold",
             false,
-            ["79f62a74ee9a9b3cea4b35580e943456ac66cef41076b9e36c07dc1a944a9553"; 3],
+            ["ca10e843b9147ab3075387d1e5ddffcff96b9b1e136805c29e24f9558775268a"; 3],
         ),
         (
             "semibold",
             "bold",
             true,
             [
-                "151ff312e23b82de085834d134c59e4406c3f153e2e02ec48a73fd86aef4b3a5",
-                "05a5932ceb0a1bbe312b3ff790dac2ec3f81295e5a1b37df8ad79b3f4959b39c",
-                "151ff312e23b82de085834d134c59e4406c3f153e2e02ec48a73fd86aef4b3a5",
+                "02182830c20288afa000991a67a128060e8aa0225c25d91067306ac496071d48",
+                "953e018d619fd89315306058e4c3b8a1a5206291657ce7afda8bb96a436084b9",
+                "02182830c20288afa000991a67a128060e8aa0225c25d91067306ac496071d48",
             ],
         ),
     ] {
@@ -206,7 +206,7 @@ fn custom_font_roles_keep_their_face_bytes_in_png() {
 fn custom_primary_fonts_also_shape_appendix_text_and_numbers() {
     // Pinned d2scenebuild/appendix.go buildNumberedAppendixIcon and
     // buildAppendix use builder.font with the default family role. These
-    // complete PNG digests come from pinned Go using the shipped regular
+    // complete PNG digests come from the v0.10.0 Go CLI using the shipped regular
     // SourceCodePro face, including when supplied as the bold/italic role.
     let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../d2-rs-text/assets/SourceCodePro-Regular.ttf");
@@ -215,72 +215,72 @@ fn custom_primary_fonts_also_shape_appendix_text_and_numbers() {
             "regular",
             false,
             [
-                "bf47446f39008a53076b2a75d45e9cbbfdf113f269bef5589556f66cb6e23006",
-                "799a80c35d839279ece91fe31efcd1861d334505878072e16f57840070e2642b",
-                "bf47446f39008a53076b2a75d45e9cbbfdf113f269bef5589556f66cb6e23006",
+                "07ba18ce0eb9707f2824b3b3633eddcfbf218680f89fdc116cccf299e67e1ac2",
+                "d23270773b7eee27ffca11824a4e7ea366bc498518cc325eaa7774d430603c75",
+                "07ba18ce0eb9707f2824b3b3633eddcfbf218680f89fdc116cccf299e67e1ac2",
             ],
         ),
         (
             "regular",
             true,
             [
-                "5331b10615d1563469aa1d91db852a09b969f0c7feaf20d4152e90a7256df853",
-                "e8319c098e5d54b334364d678023b0bc159beadfeaa34af4c1ea96be878d4521",
-                "5331b10615d1563469aa1d91db852a09b969f0c7feaf20d4152e90a7256df853",
+                "1eee90878aababbc855843747f382f65d1de0945c9f5baa74674d51ad68428e9",
+                "0dcd69882b0e76ec131cc5a503f97471acff350885a4579da436e4516d86d2e6",
+                "1eee90878aababbc855843747f382f65d1de0945c9f5baa74674d51ad68428e9",
             ],
         ),
         (
             "bold",
             false,
             [
-                "3366d0f76fdc3a750b3c5b6368247f32ed3e9ae3293bba99b2a2cbb47d85f559",
-                "f961856c0b818a7bc3a02bfc6a8637385512d91f49a315a528f5b2a5a3dd7a4f",
-                "3366d0f76fdc3a750b3c5b6368247f32ed3e9ae3293bba99b2a2cbb47d85f559",
+                "5238351ccb2f2a6ff9ed1d1c0dd70b41382edb4c9201222ae5f4e802c26e49c1",
+                "d55dfccc16e7d2fdb8b71065c336ff9c58034fb130b664becca4b00f6a495fb2",
+                "5238351ccb2f2a6ff9ed1d1c0dd70b41382edb4c9201222ae5f4e802c26e49c1",
             ],
         ),
         (
             "bold",
             true,
             [
-                "5a631257112418a7944c3210def40a5141c69d1771fdadac9dae147d6b5a1307",
-                "a5006c1f8976807fe615dd911e815151768f5ce859ef6bc7e0d5f0ff5263e2d3",
-                "5a631257112418a7944c3210def40a5141c69d1771fdadac9dae147d6b5a1307",
+                "dacc070e055ec524209f7e33528df2157c25e063321420538a75217734acf89d",
+                "6954cf11775daa1cfa8247012e140d6a4d8e2f8ba7d731e136bbb741873cd357",
+                "dacc070e055ec524209f7e33528df2157c25e063321420538a75217734acf89d",
             ],
         ),
         (
             "italic",
             false,
             [
-                "2119309207a4b566abd917d74e62cce2ab717242c041c129a70f67bf6c146d11",
-                "c00f6bfeb7301acfc1eb0430d7161c198617d09b3d02e6f2d3bd7ee2ac4d2e58",
-                "2119309207a4b566abd917d74e62cce2ab717242c041c129a70f67bf6c146d11",
+                "c83bca33d1f0c4d600e77b54890d4ca46bc358d4f005798aabf07df53f265413",
+                "b64f332695c92ddf7becf2b40ce76dafe19b078965adee66d1af12b4adff8cc3",
+                "c83bca33d1f0c4d600e77b54890d4ca46bc358d4f005798aabf07df53f265413",
             ],
         ),
         (
             "italic",
             true,
             [
-                "9f792ca9a2be26acde8914e720b3a3b62e8966b32b9868e9972f50870295302c",
-                "4f0dabf203e9ab85ff0e83e33e7d6471cfbbe2e172b3e0201b546f7538fbc9f9",
-                "9f792ca9a2be26acde8914e720b3a3b62e8966b32b9868e9972f50870295302c",
+                "a9400663a4efd60a18bd3be35640b107b4a21631a2c9b6d22b30556e10a0772c",
+                "e3343e74bff25b228403f8ef4c51214caba5b61df6be6a6e5698ae3cae9dec51",
+                "a9400663a4efd60a18bd3be35640b107b4a21631a2c9b6d22b30556e10a0772c",
             ],
         ),
         (
             "mono",
             false,
             [
-                "2119309207a4b566abd917d74e62cce2ab717242c041c129a70f67bf6c146d11",
-                "c00f6bfeb7301acfc1eb0430d7161c198617d09b3d02e6f2d3bd7ee2ac4d2e58",
-                "2119309207a4b566abd917d74e62cce2ab717242c041c129a70f67bf6c146d11",
+                "c83bca33d1f0c4d600e77b54890d4ca46bc358d4f005798aabf07df53f265413",
+                "b64f332695c92ddf7becf2b40ce76dafe19b078965adee66d1af12b4adff8cc3",
+                "c83bca33d1f0c4d600e77b54890d4ca46bc358d4f005798aabf07df53f265413",
             ],
         ),
         (
             "mono",
             true,
             [
-                "e6e9556ef1c866101b09a5dac6df4ec9e9690da4063ace86db0aa6a992001303",
-                "a438f303d8c1a17ea96a81daf463e0a19404f1a0a7f6a9e8cabd460495b8ecb7",
-                "e6e9556ef1c866101b09a5dac6df4ec9e9690da4063ace86db0aa6a992001303",
+                "5d75a4af6167a109c0b4ef69aa64cf3d373319ed5cbbde2a7aa710941e0439a3",
+                "fe9774d2f483d51a7ab84fa0d9b8ea999c1abbedf559646898f9c662b2554c32",
+                "5d75a4af6167a109c0b4ef69aa64cf3d373319ed5cbbde2a7aa710941e0439a3",
             ],
         ),
     ] {
@@ -328,7 +328,7 @@ fn custom_primary_fonts_also_shape_appendix_text_and_numbers() {
 fn custom_markdown_faces_measure_native_primitive_advances() {
     // Pinned d2scenebuild/markdown.go markdownFontFamilies and LayoutMarkdown
     // use the configured faces for the ruler as well as the painted glyphs.
-    // Complete PNG digests were captured independently from pinned Go with
+    // Complete PNG digests were captured from the v0.10.0 Go CLI with
     // the shipped SourceCodePro regular face in each CLI role.
     let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../d2-rs-text/assets/SourceCodePro-Regular.ttf");
@@ -336,92 +336,52 @@ fn custom_markdown_faces_measure_native_primitive_advances() {
         (
             "regular",
             false,
-            [
-                "6bc7f2f1237dddc7dd4327d4e089ed792af9ad7d5e0d52a75b8abe06cfdcd710",
-                "6bc7f2f1237dddc7dd4327d4e089ed792af9ad7d5e0d52a75b8abe06cfdcd710",
-                "6bc7f2f1237dddc7dd4327d4e089ed792af9ad7d5e0d52a75b8abe06cfdcd710",
-            ],
+            ["78cc9c36e5492428b7fa6bae40c8626cee8913f8f563c1b129ba8c2231431e62"; 3],
         ),
         (
             "regular",
             true,
-            [
-                "6bc7f2f1237dddc7dd4327d4e089ed792af9ad7d5e0d52a75b8abe06cfdcd710",
-                "6bc7f2f1237dddc7dd4327d4e089ed792af9ad7d5e0d52a75b8abe06cfdcd710",
-                "6bc7f2f1237dddc7dd4327d4e089ed792af9ad7d5e0d52a75b8abe06cfdcd710",
-            ],
+            ["78cc9c36e5492428b7fa6bae40c8626cee8913f8f563c1b129ba8c2231431e62"; 3],
         ),
         (
             "bold",
             false,
-            [
-                "486359fdac291aaf13af8c76c92528cc019016413660a6dca001c5d445a01984",
-                "486359fdac291aaf13af8c76c92528cc019016413660a6dca001c5d445a01984",
-                "486359fdac291aaf13af8c76c92528cc019016413660a6dca001c5d445a01984",
-            ],
+            ["cae0d69e0abc46e6552bc49bee7061833daf316a269c02ee07656376335ae389"; 3],
         ),
         (
             "bold",
             true,
-            [
-                "486359fdac291aaf13af8c76c92528cc019016413660a6dca001c5d445a01984",
-                "486359fdac291aaf13af8c76c92528cc019016413660a6dca001c5d445a01984",
-                "486359fdac291aaf13af8c76c92528cc019016413660a6dca001c5d445a01984",
-            ],
+            ["cae0d69e0abc46e6552bc49bee7061833daf316a269c02ee07656376335ae389"; 3],
         ),
         (
             "italic",
             false,
-            [
-                "ac4cd7b44a160fde0046549d6f31318f36baa856380cca81701cd1655a696460",
-                "ac4cd7b44a160fde0046549d6f31318f36baa856380cca81701cd1655a696460",
-                "ac4cd7b44a160fde0046549d6f31318f36baa856380cca81701cd1655a696460",
-            ],
+            ["a71648e5e51e37f8d6d5cf37f6ab0bd7df405e052be2d370db8be7eda9d66119"; 3],
         ),
         (
             "italic",
             true,
-            [
-                "ac4cd7b44a160fde0046549d6f31318f36baa856380cca81701cd1655a696460",
-                "ac4cd7b44a160fde0046549d6f31318f36baa856380cca81701cd1655a696460",
-                "ac4cd7b44a160fde0046549d6f31318f36baa856380cca81701cd1655a696460",
-            ],
+            ["a71648e5e51e37f8d6d5cf37f6ab0bd7df405e052be2d370db8be7eda9d66119"; 3],
         ),
         (
             "semibold",
             false,
-            [
-                "c5175f77a31f1ab85e24fbd1418b158f3cf896d10d7215895b87524ffdf23ef7",
-                "c5175f77a31f1ab85e24fbd1418b158f3cf896d10d7215895b87524ffdf23ef7",
-                "c5175f77a31f1ab85e24fbd1418b158f3cf896d10d7215895b87524ffdf23ef7",
-            ],
+            ["90c13af62b785bb8ba6dd4dad94b4b55578bf33351217e29d111672810f7b8eb"; 3],
         ),
         (
             "semibold",
             true,
-            [
-                "c5175f77a31f1ab85e24fbd1418b158f3cf896d10d7215895b87524ffdf23ef7",
-                "c5175f77a31f1ab85e24fbd1418b158f3cf896d10d7215895b87524ffdf23ef7",
-                "c5175f77a31f1ab85e24fbd1418b158f3cf896d10d7215895b87524ffdf23ef7",
-            ],
+            ["90c13af62b785bb8ba6dd4dad94b4b55578bf33351217e29d111672810f7b8eb"; 3],
         ),
         (
             "mono",
             false,
-            [
-                "f9285bc5e5419b18eaf2e293b144e7effdf1ef07b1c19d69b22bfde9f92847aa",
-                "f9285bc5e5419b18eaf2e293b144e7effdf1ef07b1c19d69b22bfde9f92847aa",
-                "f9285bc5e5419b18eaf2e293b144e7effdf1ef07b1c19d69b22bfde9f92847aa",
-            ],
+            ["65650d9ce91059b46b435f496a570810d8f339842fb592dfe5afa251a4d5d7c1"; 3],
         ),
         (
             "mono",
             true,
-            [
-                "dfdd8c04c83581260cbf288c850df69999eeb83fcb4c6333baf141a7b9b0d97a",
-                "dfdd8c04c83581260cbf288c850df69999eeb83fcb4c6333baf141a7b9b0d97a",
-                "dfdd8c04c83581260cbf288c850df69999eeb83fcb4c6333baf141a7b9b0d97a",
-            ],
+            ["8843029b61c0332e913bdc5adf73745c2ff7f22d9973a07a477912c711b25a87"; 3],
         ),
     ] {
         for (engine, expected) in ["dagre", "elk", "tala"].into_iter().zip(expected) {

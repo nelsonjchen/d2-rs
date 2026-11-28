@@ -245,7 +245,7 @@ impl RelativePoint {
 /// point.go `Point`. Go passes `*Point`; Rust copies explicitly where Go
 /// calls `Copy()` and mutates in place where Go mutates through the pointer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Point {
+pub struct Point {
     pub x: f64,
     pub y: f64,
 }

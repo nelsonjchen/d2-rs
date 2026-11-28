@@ -13,6 +13,7 @@ pub(crate) mod svgpath;
 
 pub(crate) mod animate;
 pub mod color;
+pub mod connection;
 pub(crate) mod element;
 pub(crate) mod fonts;
 pub mod markup;
@@ -184,7 +185,7 @@ pub fn render_cli_animated_with(
         boards.push(svg);
         durations.push(duration);
     }
-    animate::wrap_timed(&diagram, &boards, &opts, &durations)
+    animate::wrap_timed(&diagram, &boards, &opts, &durations, true)
 }
 
 /// d2cli RenderOpts from the hydrated CLI render options.
@@ -319,7 +320,9 @@ fn render_wasm_impl(
             boards.push(single(board, &opts, options.force_appendix, api_errors)?);
             durations.push(duration);
         }
-        return animate::wrap_timed(diagram, &boards, &opts, &durations).map_err(|error| {
+        // Keep the SDK's fragment IDs until its animation compatibility
+        // assertions move to the v0.10.0 artwork compaction contract.
+        return animate::wrap_timed(diagram, &boards, &opts, &durations, false).map_err(|error| {
             if api_errors {
                 format!("animation failed: {error}")
             } else {

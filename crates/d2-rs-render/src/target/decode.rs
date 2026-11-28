@@ -603,6 +603,7 @@ go_struct!(TargetDiagram{
     "tweenframes" => tween_frames: normal,
     "tweendurationms" => tween_duration_ms: normal,
     "tweenframeendsms" => tween_frame_ends_ms: normal,
+    "gridmotion" => grid_motion: normal,
 });
 
 go_struct!(TargetLegend{

@@ -58,6 +58,21 @@ try {
     await assert.rejects(d2.format(1), { message: "format expects a D2 source string" });
     await assert.rejects(d2.renderSVG("x", { ascii: true }), { message: "renderSVG does not support ASCII output" });
     await assert.rejects(d2.compile("x", { animateInterval: -1 }), /animateInterval must be non-negative/);
+    // d2lib.compileBoard applies the light theme before consulting the layout resolver.
+    const unknownTheme = { message: "theme 123456 not found" };
+    await assert.rejects(d2.compile("", { themeID: 123456 }), unknownTheme);
+    await assert.rejects(d2.compile("x", { themeID: 123456, layout: "unknown" }), unknownTheme);
+    await assert.rejects(d2.renderSVG("x", { themeID: 123456 }), unknownTheme);
+    assert.equal((await d2.compile("x", { darkThemeID: 123456 })).renderOptions.darkThemeID, 123456);
+
+    // d2wasm.render parses the wildcard prefix before validating the animation interval.
+    const emptyWildcard = { message: "target '' not recognized" };
+    await assert.rejects(d2.renderSVG("x", { target: ".*" }), emptyWildcard);
+    const root = (await d2.compile("x")).diagram;
+    await assert.rejects(d2.render(root, { target: ".*", animateInterval: 100 }), emptyWildcard);
+    assert.ok((await d2.render(root, { target: "" })).includes("<svg"));
+    assert.ok((await d2.render(root, { target: "*", animateInterval: 100 })).includes("<svg"));
+
     const input = {
       fs: { "main.d2": "a; layers: {details: {a}}" },
       inputPath: "main.d2",

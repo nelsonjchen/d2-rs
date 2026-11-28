@@ -1,9 +1,9 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//! Pinned parseBlockString, including delimiter byte slicing and rune lookahead.
+//! Block strings and comments with exact, overlapping delimiters.
 use super::*;
-use d2_rs_core::ast::{BlockComment, BlockString};
+use d2_rs_core::ast::{BlockComment, BlockString, ByteString};
 impl<R: RuneReader> Parser<R> {
     /// The three opening quotes must already have been consumed.
     pub fn parse_block_comment(&mut self) -> BlockComment {
@@ -17,54 +17,25 @@ impl<R: RuneReader> Parser<R> {
             ..Default::default()
         };
         self.depth += 1;
-        let mut body = String::new();
-        self.parse_block_comment_contents(start, &mut body);
+        let closed = if self.skip_block_whitespace().is_some() {
+            let (value, closed) = self.read_block_body(String::new(), "\"\"\"");
+            comment.value = value;
+            closed
+        } else {
+            false
+        };
+        if !closed {
+            self.error(
+                start,
+                self.reader_position,
+                "block comments must be terminated with \"\"\"",
+            );
+        }
         self.depth -= 1;
         comment.range.end = self.position;
-        comment.value =
-            indent::trim_common_indent(&indent::trim_space_after_last_newline(body.as_bytes()))
-                .into();
         comment
     }
-    fn parse_block_comment_contents(&mut self, start: Position, body: &mut String) {
-        const MESSAGE: &str = "block comments must be terminated with \"\"\"";
-        loop {
-            let Some(r) = self.peek() else {
-                self.error(start, self.reader_position, MESSAGE);
-                return;
-            };
-            if !is_space(r) {
-                self.rewind();
-                break;
-            }
-            self.commit();
-            if r == '\n' {
-                break;
-            }
-        }
-        loop {
-            let Some(r) = self.read() else {
-                self.error(start, self.reader_position, MESSAGE);
-                return;
-            };
-            if r != '"' {
-                body.push(r);
-                continue;
-            }
-            let (text, eof) = self.peek_n(2);
-            if eof {
-                self.error(start, self.reader_position, MESSAGE);
-                return;
-            }
-            if text != "\"\"" {
-                body.push('"');
-                self.rewind();
-                continue;
-            }
-            self.commit();
-            return;
-        }
-    }
+
     pub fn parse_block_string(&mut self) -> BlockString {
         let mut block = BlockString {
             range: Range {
@@ -75,98 +46,91 @@ impl<R: RuneReader> Parser<R> {
             ..Default::default()
         };
         self.depth += 1;
-        let mut body = String::new();
-        self.parse_block_contents(&mut block, &mut body);
+        if !self.parse_block_contents(&mut block) {
+            self.error(
+                block.range.start,
+                self.reader_position,
+                &format!("block string must be terminated with {}|", block.quote),
+            );
+        }
         self.depth -= 1;
         block.range.end = self.position;
-        block.value =
-            indent::trim_common_indent(&indent::trim_space_after_last_newline(body.as_bytes()))
-                .into();
         block
     }
-    fn block_error(&mut self, block: &BlockString) {
-        self.error(
-            block.range.start,
-            self.reader_position,
-            &format!("block string must be terminated with {}|", block.quote),
-        );
-    }
-    fn parse_block_contents(&mut self, block: &mut BlockString, body: &mut String) {
+
+    fn parse_block_contents(&mut self, block: &mut BlockString) -> bool {
         loop {
             let Some(r) = self.peek() else {
-                self.block_error(block);
-                return;
-            };
-            if is_space(r) || unicode::is_letter_or_digit(r) || r == '_' {
-                self.rewind();
-                break;
-            }
-            self.commit();
-            block.quote.push(r);
-        }
-        loop {
-            let Some(r) = self.peek() else {
-                self.block_error(block);
-                return;
+                return false;
             };
             if is_space(r) {
                 self.rewind();
                 break;
             }
             self.commit();
-            block.tag.push(r);
+            if block.tag.is_empty() && !unicode::is_letter_or_digit(r) && r != '_' {
+                block.quote.push(r);
+            } else {
+                block.tag.push(r);
+            }
         }
         if block.tag.is_empty() {
             block.tag = "md".into();
         }
+        let Some(on_next_line) = self.skip_block_whitespace() else {
+            return false;
+        };
+        let indent = if on_next_line {
+            String::new()
+        } else {
+            // Inline content has the same implicit indent as a nested block.
+            " ".repeat(self.depth * 2)
+        };
+        let (value, closed) = self.read_block_body(indent, &format!("{}|", block.quote));
+        block.value = value;
+        closed
+    }
+
+    /// Skip through the first newline or leave the first non-space rune unread.
+    fn skip_block_whitespace(&mut self) -> Option<bool> {
         loop {
-            let Some(r) = self.peek() else {
-                self.block_error(block);
-                return;
-            };
+            let r = self.peek()?;
             if !is_space(r) {
-                body.push_str(&" ".repeat(self.depth * 2));
                 self.rewind();
-                break;
+                return Some(false);
             }
             self.commit();
             if r == '\n' {
-                break;
+                return Some(true);
             }
         }
-        let mut end_hint = '|';
-        let mut end_rest = Vec::new();
-        if let Some(last) = block.quote.chars().next_back() {
-            end_hint = last;
-            // Upstream removes last-rune width from the *front* of Quote.
-            end_rest.extend_from_slice(&block.quote.as_bytes()[last.len_utf8()..]);
-            end_rest.push(b'|');
+    }
+
+    /// The prefix table lets partial delimiter matches overlap without rereading.
+    fn read_block_body(&mut self, mut body: String, delimiter: &str) -> (ByteString, bool) {
+        let end: Vec<_> = delimiter.chars().collect();
+        let mut prefix = vec![0; end.len()];
+        let advance = |prefix: &[usize], mut matched: usize, rune| {
+            while matched > 0 && rune != end[matched] {
+                matched = prefix[matched - 1];
+            }
+            matched + usize::from(rune == end[matched])
+        };
+        for i in 1..end.len() {
+            prefix[i] = advance(&prefix, prefix[i - 1], end[i]);
         }
-        loop {
-            let Some(r) = self.read() else {
-                self.block_error(block);
-                return;
-            };
-            if r != end_hint {
-                body.push(r);
-                continue;
-            }
-            let mut peeked = String::new();
-            // Upstream peekn consumes this byte length as a rune count.
-            for _ in 0..end_rest.len() {
-                let Some(r) = self.peek() else {
-                    self.block_error(block);
-                    return;
-                };
-                peeked.push(r);
-            }
-            if peeked.as_bytes() != end_rest {
-                body.push(end_hint);
-                self.rewind();
-                continue;
-            }
-            self.commit();
-            return;
+        let mut matched = 0;
+        while matched < end.len() {
+            let Some(rune) = self.read() else { break };
+            body.push(rune);
+            matched = advance(&prefix, matched, rune);
         }
+        let closed = matched == end.len();
+        if closed {
+            body.truncate(body.len() - delimiter.len());
+        }
+        let value =
+            indent::trim_common_indent(&indent::trim_space_after_last_newline(body.as_bytes()));
+        (value.into(), closed)
     }
 }

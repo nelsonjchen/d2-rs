@@ -46,7 +46,7 @@ use d2_rs_math::image_svg::svg_asset_codec;
 #[cfg(all(test, feature = "oracle-fixtures"))]
 use d2_rs_math::image_svg::svg_asset_xml;
 pub use document_links::page_fill as document_page_fill;
-pub use paged_admission::{GifBoard, GifFontResources};
+pub use paged_admission::{GifBoard, GifFontResources, GifTarget};
 pub use pptx::PptxDocumentProperties;
 mod svg_import;
 #[cfg(all(test, feature = "oracle-fixtures"))]
@@ -764,6 +764,27 @@ pub fn plan_gif_board_with_fonts(
     )
 }
 
+/// Plans a GIF frame from the target used to compute its shared viewport.
+pub fn plan_gif_target_with_viewport(
+    target: GifTarget,
+    options: &RenderOptions,
+    sketch: bool,
+    total_boards: usize,
+    total_frames: usize,
+    fonts: &GifFontResources,
+    bounds: [i64; 4],
+) -> Result<GifBoard, ExportError> {
+    GifBoard::plan_target(
+        target,
+        options,
+        sketch,
+        total_boards,
+        total_frames,
+        Some(fonts),
+        Some(bounds),
+    )
+}
+
 /// raster.go validateGIFNormalizedFootprint: every frame is normalized to
 /// the running max(width) x max(height) canvas, charged against
 /// gifMaxNormalizedPixels across the whole schedule.
@@ -1051,6 +1072,24 @@ pub fn package_gif_sampled_boards_with_interval(
     board_frames: &[Vec<Vec<u8>>],
     interval_ms: u64,
 ) -> Result<Vec<u8>, ExportError> {
+    package_gif_sampled_boards(board_frames, interval_ms, None)
+}
+
+/// Packages boards on the final canvas at their measured pixel offsets.
+pub fn package_gif_samples_with_placements(
+    board_frames: &[Vec<Vec<u8>>],
+    interval_ms: u64,
+    canvas: [u32; 2],
+    board_offsets: &[[u32; 2]],
+) -> Result<Vec<u8>, ExportError> {
+    package_gif_sampled_boards(board_frames, interval_ms, Some((canvas, board_offsets)))
+}
+
+fn package_gif_sampled_boards(
+    board_frames: &[Vec<Vec<u8>>],
+    interval_ms: u64,
+    placements: Option<([u32; 2], &[[u32; 2]])>,
+) -> Result<Vec<u8>, ExportError> {
     if board_frames.is_empty() {
         return Err(ExportError::Gif("cannot create an empty GIF".into()));
     }
@@ -1082,6 +1121,16 @@ pub fn package_gif_sampled_boards_with_interval(
     let frame_delays = (0..frames.len())
         .map(|index| delays[index % frames_per_board])
         .collect();
+    if let Some((canvas, board_offsets)) = placements {
+        if board_offsets.len() != board_frames.len() {
+            return Err(ExportError::Gif("GIF requires one offset per board".into()));
+        }
+        let offsets: Vec<_> = board_offsets
+            .iter()
+            .flat_map(|&offset| std::iter::repeat_n(offset, frames_per_board))
+            .collect();
+        return package_gif_frames_on_canvas(&frames, frame_delays, true, Some((canvas, &offsets)));
+    }
     package_gif_frames_encoded(&frames, frame_delays, true)
 }
 
@@ -1388,6 +1437,15 @@ fn package_gif_frames_encoded<P: AsRef<[u8]>>(
     delays: Vec<u16>,
     opaque: bool,
 ) -> Result<Vec<u8>, ExportError> {
+    package_gif_frames_on_canvas(png_frames, delays, opaque, None)
+}
+
+fn package_gif_frames_on_canvas<P: AsRef<[u8]>>(
+    png_frames: &[P],
+    delays: Vec<u16>,
+    opaque: bool,
+    placements: Option<([u32; 2], &[[u32; 2]])>,
+) -> Result<Vec<u8>, ExportError> {
     if png_frames.is_empty() {
         return Err(ExportError::Gif("cannot create an empty GIF".into()));
     }
@@ -1414,16 +1472,14 @@ fn package_gif_frames_encoded<P: AsRef<[u8]>>(
         );
         sources.push(pixmaps.len() - 1);
     }
-    let width = pixmaps
-        .iter()
-        .map(|pixmap| pixmap.width())
-        .max()
-        .unwrap_or(0);
-    let height = pixmaps
-        .iter()
-        .map(|pixmap| pixmap.height())
-        .max()
-        .unwrap_or(0);
+    let [width, height] = placements.map_or_else(
+        || {
+            pixmaps.iter().fold([0, 0], |[width, height], frame| {
+                [width.max(frame.width()), height.max(frame.height())]
+            })
+        },
+        |(canvas, _)| canvas,
+    );
     let width = u16::try_from(width)
         .map_err(|_| ExportError::Gif("GIF canvas width exceeds 65535 pixels".into()))?;
     let height = u16::try_from(height)
@@ -1435,20 +1491,38 @@ fn package_gif_frames_encoded<P: AsRef<[u8]>>(
             .iter()
             .all(|pixmap| pixmap.data().chunks_exact(4).all(|pixel| pixel[3] == 255));
     let mut encoder = gif_encode::Encoder::new(png_frames.len(), opaque);
-    let mut quantized: Option<(usize, gif::Frame<'static>)> = None;
+    let mut quantized: Option<(_, gif::Frame<'static>)> = None;
     for (frame_index, &source) in sources.iter().enumerate() {
+        let pixmap = &pixmaps[source];
+        let offset = if let Some((_, offsets)) = placements {
+            let [x, y] = offsets[frame_index];
+            if x > u32::from(width).saturating_sub(pixmap.width())
+                || y > u32::from(height).saturating_sub(pixmap.height())
+                || pixmap.width() > u32::from(width)
+                || pixmap.height() > u32::from(height)
+            {
+                return Err(ExportError::Gif(format!(
+                    "GIF frame {frame_index} at offset ({x}, {y}) falls outside the {width}x{height} canvas"
+                )));
+            }
+            [x as u16, y as u16]
+        } else {
+            [
+                (width - pixmap.width() as u16) / 2,
+                (height - pixmap.height() as u16) / 2,
+            ]
+        };
+        let key = (source, offset);
         match quantized.as_mut() {
-            Some((cached, frame)) if *cached == source => frame.delay = delays[frame_index],
+            Some((cached, frame)) if *cached == key => frame.delay = delays[frame_index],
             _ => {
-                let pixmap = &pixmaps[source];
                 quantized = Some((
-                    source,
-                    gif_quantize::frame(
+                    key,
+                    gif_quantize::frame_at(
                         pixmap.data(),
                         pixmap.width() as u16,
-                        pixmap.height() as u16,
-                        width,
-                        height,
+                        [width, height],
+                        offset,
                         delays[frame_index],
                     ),
                 ));

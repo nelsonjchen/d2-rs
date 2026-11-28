@@ -10,7 +10,8 @@ use std::fmt::Write as _;
 use base64::Engine as _;
 
 use super::color::{self, ConnectionGradient, Matrix, PathEndpoints, define_gradient};
-use super::element::{ThemableElement, Theme};
+use super::connection::{self, ConnectionPath, CrossingConnection, PathCommand};
+use super::element::{ThemableElement, Theme, resolve_theme_color};
 use super::geo::{self, Point, Vector};
 use super::label::{self, Position};
 use super::shape;
@@ -162,7 +163,7 @@ fn dimensions(
 
 enum Object<'a> {
     Shape(&'a TargetShape),
-    Connection(&'a TargetConnection),
+    Connection(usize, &'a TargetConnection),
 }
 
 /// d2svg.sortObjects (sort.SliceStable).
@@ -170,7 +171,7 @@ fn sort_objects(objects: &mut [Object<'_>]) {
     objects.stable_sort_by(|a, b| {
         let z = |o: &Object<'_>| match o {
             Object::Shape(s) => s.z_index,
-            Object::Connection(c) => c.z_index,
+            Object::Connection(_, c) => c.z_index,
         };
         let (za, zb) = (z(a), z(b));
         if za != zb {
@@ -178,9 +179,9 @@ fn sort_objects(objects: &mut [Object<'_>]) {
         }
         match (a, b) {
             (Object::Shape(sa), Object::Shape(sb)) => sa.level.cmp(&sb.level),
-            (Object::Shape(_), Object::Connection(_)) => std::cmp::Ordering::Less,
-            (Object::Connection(_), Object::Shape(_)) => std::cmp::Ordering::Greater,
-            (Object::Connection(_), Object::Connection(_)) => std::cmp::Ordering::Equal,
+            (Object::Shape(_), Object::Connection(..)) => std::cmp::Ordering::Less,
+            (Object::Connection(..), Object::Shape(_)) => std::cmp::Ordering::Greater,
+            (Object::Connection(..), Object::Connection(..)) => std::cmp::Ordering::Equal,
         }
     });
 }
@@ -253,19 +254,44 @@ pub(crate) fn render_validated(
     }
 
     let mut objects: Vec<Object<'_>> = shapes.iter().map(Object::Shape).collect();
-    objects.extend(connections.iter().map(Object::Connection));
+    objects.extend(
+        connections
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Object::Connection(i, c)),
+    );
     sort_objects(&mut objects);
     let id_to_shape: std::collections::HashMap<&str, &TargetShape> =
         shapes.iter().map(|s| (s.id.as_str(), s)).collect();
 
     let mut appendix_buf = String::new();
     let mut label_masks = Vec::new();
-    let inline_theme_owned = dark_theme_id.is_none().then(|| {
-        let mut theme = Theme::find(theme_id);
-        theme.apply_overrides(opts.theme_overrides.as_ref());
+    let mut light_theme = Theme::find(theme_id);
+    light_theme.apply_overrides(opts.theme_overrides.as_ref());
+    let dark_theme = dark_theme_id.map(|id| {
+        let mut theme = Theme::find(id);
+        theme.apply_overrides(opts.dark_theme_overrides.as_ref());
         theme
     });
-    let inline_theme = inline_theme_owned.as_ref();
+    let inline_theme = dark_theme.is_none().then_some(&light_theme);
+    let crossings = connection::connection_crossings(
+        connections.iter().map(|c| CrossingConnection {
+            path: connection_path(c, &id_to_shape),
+            z_index: c.z_index,
+            opacity: c.opacity.0,
+            stroke: &c.stroke,
+            stroke_dash: c.stroke_dash.0,
+            animated: c.animated,
+        }),
+        sketch,
+        |raw| {
+            connection::paint_visible(resolve_theme_color(&light_theme, raw))
+                && (!color::is_theme_color(raw)
+                    || dark_theme.as_ref().is_none_or(|theme| {
+                        connection::paint_visible(resolve_theme_color(theme, raw))
+                    }))
+        },
+    );
     let mut markdown = super::markdown::MarkdownRenderer::new(
         diagram.font_family.as_deref(),
         diagram.mono_font_family.as_deref(),
@@ -274,9 +300,13 @@ pub(crate) fn render_validated(
     markdown.set_custom_fonts(&opts.custom_fonts);
     for object in &objects {
         let label_mask = match object {
-            Object::Connection(c) => draw_connection(
+            Object::Connection(index, c) => draw_connection(
                 &mut buf,
                 &isolated_diagram_hash,
+                crossings
+                    .get(*index)
+                    .filter(|gaps| !gaps.is_empty())
+                    .map(|_| *index),
                 c,
                 &mut defined,
                 &id_to_shape,
@@ -330,6 +360,27 @@ pub(crate) fn render_validated(
         .unwrap();
         for label_mask in label_masks {
             buf.push_str(&label_mask);
+        }
+        buf.push_str("</mask>");
+    }
+    for (index, gaps) in crossings
+        .iter()
+        .enumerate()
+        .filter(|(_, gaps)| !gaps.is_empty())
+    {
+        write!(
+            buf,
+            r#"<mask id="crossings-{isolated_diagram_hash}-{index}" maskUnits="userSpaceOnUse" x="{left}" y="{top}" width="{w}" height="{h}"><rect x="{left}" y="{top}" width="{w}" height="{h}" fill="white" />"#
+        ).unwrap();
+        for gap in gaps {
+            write!(
+                buf,
+                r#"<circle cx="{}" cy="{}" r="{}" fill="black" />"#,
+                format_float(gap.center.x),
+                format_float(gap.center.y),
+                format_float(gap.radius),
+            )
+            .unwrap();
         }
         buf.push_str("</mask>");
     }
@@ -864,129 +915,62 @@ fn marker_ref_x(arrowhead: &str, is_target: bool, stroke_width: f64, width: f64)
 }
 
 /// d2svg.arrowheadAdjustment.
-fn arrowhead_adjustment(
-    start: Point,
-    end: Point,
-    arrowhead: &str,
-    edge_stroke_width: i64,
-    shape_stroke_width: i64,
-) -> Point {
-    let mut distance = (edge_stroke_width as f64 + shape_stroke_width as f64) / 2.0;
-    if arrowhead != "none" {
-        distance += edge_stroke_width as f64;
+fn connection_path<'a>(
+    c: &'a TargetConnection,
+    shapes: &std::collections::HashMap<&str, &TargetShape>,
+) -> ConnectionPath<'a, impl Fn(usize) -> Point + use<'a>> {
+    let stroke_width = |id| shapes.get(id).map_or(0, |s| s.stroke_width) as f64;
+    let route = c.route.as_ref().map_or(&[][..], |route| &route[..]);
+    ConnectionPath {
+        point: move |i: usize| {
+            route[i]
+                .as_ref()
+                .map_or(Point::default(), |p| Point::new(p.x.0, p.y.0))
+        },
+        len: route.len(),
+        is_curve: c.is_curve,
+        border_radius: c.border_radius.0,
+        stroke_width: c.stroke_width as f64,
+        src_arrow: &c.src_arrow,
+        dst_arrow: &c.dst_arrow,
+        src_width: stroke_width(c.src.as_str()),
+        dst_width: stroke_width(c.dst.as_str()),
     }
-    Vector::new(&[end.x - start.x, end.y - start.y])
-        .unit()
-        .multiply(-distance)
-        .to_point()
-}
-
-/// d2svg.getArrowheadAdjustments.
-fn get_arrowhead_adjustments(
-    c: &TargetConnection,
-    route: &[Point],
-    id_to_shape: &std::collections::HashMap<&str, &TargetShape>,
-) -> Result<(Point, Point), String> {
-    if route.len() < 2 {
-        return Err(crate::RenderError::SourceRouteIndex {
-            index: 1,
-            length: route.len(),
-        }
-        .to_string());
-    }
-    let src_width = id_to_shape
-        .get(c.src.as_str())
-        .map_or(0, |s| s.stroke_width);
-    let dst_width = id_to_shape
-        .get(c.dst.as_str())
-        .map_or(0, |s| s.stroke_width);
-    Ok((
-        arrowhead_adjustment(route[1], route[0], &c.src_arrow, c.stroke_width, src_width),
-        arrowhead_adjustment(
-            route[route.len() - 2],
-            route[route.len() - 1],
-            &c.dst_arrow,
-            c.stroke_width,
-            dst_width,
-        ),
-    ))
 }
 
 /// d2svg.pathData.
 fn path_data(
-    c: &TargetConnection,
-    route: &[Point],
-    src_adj: Point,
-    dst_adj: Point,
+    geometry: &ConnectionPath<'_, impl Fn(usize) -> Point>,
+    adjustments: (Point, Point),
     mut endpoints: Option<&mut PathEndpoints>,
 ) -> String {
-    let start = Point::new(route[0].x + src_adj.x, route[0].y + src_adj.y);
-    let last = route[route.len() - 1];
-    let end = Point::new(last.x + dst_adj.x, last.y + dst_adj.y);
+    let mut path = String::new();
     let f = format_float;
-    let mut path = format!("M {} {}", f(start.x), f(start.y));
-    if let Some(endpoints) = &mut endpoints {
-        endpoints.move_to(start);
-    }
-    let mut emit = |kind, points: &[Point]| {
-        write!(&mut path, " {kind}").unwrap();
-        for point in points {
+    geometry.visit(adjustments, |command| {
+        if !path.is_empty() {
+            path.push(' ');
+        }
+        let (kind, points, count) = match command {
+            PathCommand::Move(start) => {
+                if let Some(endpoints) = &mut endpoints {
+                    endpoints.move_to(start);
+                }
+                write!(&mut path, "M {} {}", f(start.x), f(start.y)).unwrap();
+                return true;
+            }
+            PathCommand::Line(end) => ('L', [end; 3], 1),
+            PathCommand::Cubic(a, b, end) => ('C', [a, b, end], 3),
+            PathCommand::SmoothCubic(b, end) => ('S', [b, end, end], 2),
+        };
+        path.push(kind);
+        for &point in &points[..count] {
             write!(&mut path, " {} {}", f(point.x), f(point.y)).unwrap();
             if let Some(endpoints) = &mut endpoints {
-                endpoints.add(*point);
+                endpoints.add(point);
             }
         }
-    };
-    if c.is_curve {
-        let last = route.len() - 1;
-        for i in (1..last).step_by(3) {
-            let target = if i + 2 == last { end } else { route[i + 2] };
-            emit('C', &[route[i], route[i + 1], target]);
-        }
-    } else {
-        let mut i = 1;
-        while i + 1 < route.len() {
-            let prev_source = route[i - 1];
-            let prev_target = route[i];
-            let curr_target = route[i + 1];
-            let prev_vector = prev_source.vector_to(&prev_target);
-            let curr_vector = prev_target.vector_to(&curr_target);
-            let dist =
-                geo::euclidean_distance(prev_target.x, prev_target.y, curr_target.x, curr_target.y);
-            let radius = c.border_radius.0;
-            let units = radius.min(dist / 2.);
-            let prev_t = prev_vector.unit().multiply(units).to_point();
-            let curr_t = curr_vector.unit().multiply(units).to_point();
-            let line_end = Point::new(prev_target.x - prev_t.x, prev_target.y - prev_t.y);
-            emit('L', &[line_end]);
-            if units < radius && i + 2 < route.len() {
-                let next_target = route[i + 2];
-                let next_vector = curr_target.vector_to(&next_target);
-                i += 1;
-                let next_t = next_vector.unit().multiply(units).to_point();
-                emit(
-                    'C',
-                    &[
-                        Point::new(prev_target.x + prev_t.x, prev_target.y + prev_t.y),
-                        Point::new(curr_target.x - next_t.x, curr_target.y - next_t.y),
-                        Point::new(curr_target.x + next_t.x, curr_target.y + next_t.y),
-                    ],
-                );
-            } else {
-                // The reflected control point following a line is line_end,
-                // already visited by emit().
-                emit(
-                    'S',
-                    &[
-                        prev_target,
-                        Point::new(prev_target.x + curr_t.x, prev_target.y + curr_t.y),
-                    ],
-                );
-            }
-            i += 1;
-        }
-        emit('L', &[end]);
-    }
+        true
+    });
     path
 }
 
@@ -1122,6 +1106,7 @@ fn font_class(family: &str, bold: bool, italic: bool, underline: bool) -> String
 pub(crate) fn draw_connection(
     w: &mut String,
     diagram_hash: &str,
+    crossing_index: Option<usize>,
     c: &TargetConnection,
     defined: &mut BTreeSet<String>,
     id_to_shape: &std::collections::HashMap<&str, &TargetShape>,
@@ -1142,9 +1127,23 @@ pub(crate) fn draw_connection(
         super::markup::escape_attribute(classes.join(" "))
     )
     .unwrap();
-    let route = c.route_points();
-    let (src_adj, dst_adj) = get_arrowhead_adjustments(c, &route, id_to_shape)?;
-    let gradient = if color::is_gradient(&c.stroke) {
+    let geometry = connection_path(c, id_to_shape);
+    if geometry.len < 2 {
+        return Err(crate::RenderError::SourceRouteIndex {
+            index: 1,
+            length: geometry.len,
+        }
+        .to_string());
+    }
+    let adjustments = geometry.adjustments();
+    let (src_adj, dst_adj) = adjustments;
+    let has_gradient = color::is_gradient(&c.stroke);
+    let route = if sketch || has_gradient {
+        c.route_points()
+    } else {
+        Vec::new()
+    };
+    let gradient = if has_gradient {
         let base = color::parse_gradient(&c.stroke).ok_or("invalid connection stroke gradient")?;
         let gradient = ConnectionGradient::new(c, &route, base);
         gradient.define(w, defined);
@@ -1158,10 +1157,8 @@ pub(crate) fn draw_connection(
     let stroke = stroke.as_deref().unwrap_or(&c.stroke);
     let mut endpoints = PathEndpoints::default();
     let path = path_data(
-        c,
-        &route,
-        src_adj,
-        dst_adj,
+        &geometry,
+        adjustments,
         (gradient.is_some() && !sketch).then_some(&mut endpoints),
     );
     let mut marker = |is_target: bool, arrowhead: &str| -> Result<String, String> {
@@ -1242,7 +1239,7 @@ pub(crate) fn draw_connection(
     let mut label_tl = Point::new(0., 0.);
     let mut label_mask = String::new();
     if !c.label.is_empty() {
-        if route.len() < 2 {
+        if geometry.len < 2 {
             return Err(crate::RenderError::SourceNilPointer {
                 source_site: "d2svg.drawConnection:1136",
             }
@@ -1273,6 +1270,9 @@ pub(crate) fn draw_connection(
                 if edge { 1.0 } else { 0.75 },
             );
         }
+    }
+    if let Some(index) = crossing_index {
+        write!(w, r#"<g mask="url(#crossings-{diagram_hash}-{index})">"#).unwrap();
     }
     let mask = format!(r#"mask="url(#{diagram_hash})""#);
     let animated_class = if c.animated {
@@ -1327,6 +1327,9 @@ pub(crate) fn draw_connection(
         el.attributes = format!("{marker_start}{marker_end}{mask}");
         w.push_str(&el.render());
     }
+    if crossing_index.is_some() {
+        w.push_str("</g>");
+    }
     if !c.label.is_empty() && !c.language.is_empty() {
         let rich_label_link = !c.link.is_empty();
         if rich_label_link {
@@ -1375,7 +1378,11 @@ pub(crate) fn draw_connection(
         }
     }
     w.push_str("</g>");
-    Ok(label_mask)
+    Ok(if c.opacity.0 == 0.0 {
+        String::new()
+    } else {
+        label_mask
+    })
 }
 
 /// d2svg.renderArrowheadLabel.

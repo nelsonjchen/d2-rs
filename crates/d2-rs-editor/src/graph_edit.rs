@@ -1595,7 +1595,9 @@ mod tests {
         );
 
         let no_children = move_object("a: {\n  b\n}\n", "a.b", "b", false).unwrap();
-        assert_eq!(no_children.source, "a\nb\n");
+        // d2oracle.Move leaves the source map in place. v0.10.0
+        // d2format.mapKey writes its explicit empty map.
+        assert_eq!(no_children.source, "a: {}\nb\n");
 
         let flat_value = move_object("a.b: \"yo\"\n", "a.b", "b", false).unwrap();
         assert_eq!(flat_value.source, "a\nb: \"yo\"\n");
@@ -1660,17 +1662,16 @@ mod tests {
     }
 
     #[test]
-    fn source_move_cases_match_pinned_v090_edit_fixtures() {
-        // These cases are selected from d2oracle/edit_test.go::TestMove.
-        // Keeping the original source and expected formatter output here makes
-        // the Rust edit path exercise upstream's source-level contract.
+    fn source_move_cases_match_upstream_edit_fixtures() {
+        // Sources from d2oracle/edit_test.go::TestMove, with output captured
+        // from v0.10.0 d2oracle.Move and d2format.Format (b463ea5d4).
         let cases = [
             (
                 "a: {\n  b: {\n    shape: cylinder\n  }\n}\n\na: {\n  b: {\n    shape: cylinder\n  }\n}\n",
                 "a.b",
                 "b",
                 true,
-                "a\n\na\nb: {\n  shape: cylinder\n}\n",
+                "a: {}\n\na: {}\nb: {\n  shape: cylinder\n}\n",
             ),
             (
                 r#"a: {
@@ -1702,7 +1703,13 @@ d
 }
 "#,
             ),
-            ("a: {\n  b\n}\nc\n", "a.b", "c.b", true, "a\nc: {\n  b\n}\n"),
+            (
+                "a: {\n  b\n}\nc\n",
+                "a.b",
+                "c.b",
+                true,
+                "a: {}\nc: {\n  b\n}\n",
+            ),
             (
                 "a.b\nc.d: meow\n",
                 "a.b",
@@ -1743,14 +1750,14 @@ d
                 "a.b.c",
                 "c",
                 true,
-                "a: {\n  b\n  _.c -> d\n}\nc -> a.d\nc\n",
+                "a: {\n  b: {}\n  _.c -> d\n}\nc -> a.d\nc\n",
             ),
             (
                 "guitar: {\n  books: {\n    _._.pipe\n  }\n}\n",
                 "pipe",
                 "guitar.pipe",
                 true,
-                "guitar: {\n  books\n  pipe\n}\n",
+                "guitar: {\n  books: {}\n  pipe\n}\n",
             ),
             (
                 "a: {\n  _.b -> c\n}\nb\n",

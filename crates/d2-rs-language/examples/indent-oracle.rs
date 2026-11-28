@@ -15,9 +15,10 @@ fn main() {
     let rows: Vec<_> = requests.into_iter().map(|r| {
         let bytes: Vec<u8> = r.hex.as_bytes().as_chunks::<2>().0.iter()
             .map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(),16).unwrap()).collect();
-        let (indent,remainder) = split_leading_indent(&bytes,r.max);
-        json!({"indent":hex(&indent),"remainder":hex(remainder),
-            "trim":hex(&trim_indent(&bytes,&vec![b' '; (r.max+1) as usize])),
+        let limit = usize::try_from(r.max).unwrap_or(usize::MAX);
+        let (columns, remainder) = split_leading_indent(&bytes, limit);
+        json!({"indent":hex(&vec![b' '; columns]),"remainder":hex(&remainder),
+            "trim":hex(&trim_indent(&bytes,(r.max+1) as usize)),
             "common":hex(&trim_common_indent(&bytes)),"last":hex(&trim_space_after_last_newline(&bytes))})
     }).collect();
     println!("{}", serde_json::to_string(&rows).unwrap());

@@ -304,6 +304,7 @@ fn legend_connection_icon(
     draw_connection(
         &mut out,
         &legend_hash,
+        None,
         &legend_conn,
         defined,
         &id_to_shape,
