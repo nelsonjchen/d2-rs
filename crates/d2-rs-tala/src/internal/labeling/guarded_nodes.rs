@@ -147,7 +147,7 @@ pub(super) fn place(
             if !graph.nodes[id.0 as usize].icon_position_fixed {
                 let value = &graph.nodes[id.0 as usize];
                 let preferences = node::preference_tranches(value.shape, value.is_container);
-                for position in preferences.into_iter().flatten() {
+                for position in preferences.flatten() {
                     work.step()?;
                     let rect = icon_box(graph, id, position);
                     let value = &graph.nodes[id.0 as usize];

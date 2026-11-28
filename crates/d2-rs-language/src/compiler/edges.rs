@@ -111,6 +111,12 @@ impl Compiler {
                 if self.stopped() {
                     return;
                 }
+                if clearing
+                    && (id.glob || edges.is_empty())
+                    && let Some(path) = &edge_key
+                {
+                    self.record_spread_edge_clear(scope, &id, path, &key);
+                }
                 if edges.is_empty() {
                     if !id.glob && !clearing {
                         self.errors.push(error(

@@ -4,7 +4,7 @@
 // Derived from Goldmark v1.8.5 text/reader.go. MIT terms in THIRD_PARTY_NOTICES.md.
 use super::bytes::Bytes;
 use super::reader::decode_rune;
-use super::text::{Segment, is_space};
+use super::text::{Index, Segment, SourceRanges, is_space};
 
 /// Reader over parsed block source segments. The borrowed segment list cannot
 /// be mutated while reading; Go slice alias mutation is not exposed by this API.
@@ -60,31 +60,21 @@ impl<'a> BlockReader<'a> {
         }
         self.advance_line();
     }
-    pub fn value(&self, seg: Segment) -> Vec<u8> {
-        let segments = self.segments.expect("nil segments");
-        let mut line = self.count() - 1;
-        while line >= 0 && seg.start < segments[line as usize].start {
-            line -= 1;
-        }
-        let mut result = Vec::new();
-        let mut i = seg.start;
-        while line < self.count() {
-            let s = segments[usize::try_from(line).unwrap()];
-            if i < 0 {
-                i = s.start;
+    pub fn value_between(&self, range: Index) -> SourceRanges {
+        let mut value = SourceRanges::default();
+        for segment in self.segments.unwrap_or_default() {
+            if segment.stop <= range.start {
+                continue;
             }
-            s.concat_padding(&mut result);
-            while i < seg.stop && i < s.stop {
-                result.push(self.source.bytes()[usize::try_from(i).unwrap()]);
-                i += 1;
-            }
-            i = -1;
-            if s.stop > seg.stop {
+            if segment.start >= range.stop {
                 break;
             }
-            line += 1;
+            value.push(Index::new(
+                segment.start.max(range.start),
+                segment.stop.min(range.stop),
+            ));
         }
-        result
+        value
     }
     pub fn preceding_character(&self) -> char {
         if self.pos.padding != 0 {

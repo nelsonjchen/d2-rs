@@ -17,7 +17,7 @@ fn snapshot(c: &Context, id: NodeId) -> Value {
     let mut result =
         json!({"pos":c.node_position(id),"count":c.arena.node(id).child_count,"children":children});
     let kind = match &c.arena.node(id).data {
-        NodeKind::CodeSpan => "CodeSpan",
+        NodeKind::CodeSpan { .. } => "CodeSpan",
         NodeKind::Text(t) => {
             result["segment"] = json!(t.segment);
             result["raw"] = json!(t.raw);
@@ -79,7 +79,7 @@ pub fn evaluate(source: &[u8], segments: &[Segment], inline: bool) -> Value {
             }
         }
         parse(&mut c, root, &source);
-        c.transform_table_escaped_pipes();
+        c.transform_table_escaped_pipes(&source.bytes());
     }
     let escaped=c.escaped_pipe_cells.as_ref().map(|entries|entries.iter().map(|e|json!({"cell":snapshot(&c,e.cell),"positions":e.positions,"transformed":e.transformed})).collect::<Vec<_>>()).unwrap_or_default();
     json!({"tree":snapshot(&c,root),"paragraph":snapshot(&c,p),"attached":c.arena.node(p).parent.is_some(),"escaped":escaped,"source":super::hex(&source.bytes())})

@@ -541,10 +541,11 @@ fn transaction_primary_into(graph: &ArenaGraph, primary: &mut Vec<NodeId>) {
     primary.clear();
     primary.extend(
         graph
-            .owner_graph_member_header(super::shared_topology::OwnerGraphId(0))
+            .owner_graph_members_read(super::shared_topology::OwnerGraphId(0))
             .expect("transaction receiver Nodes")
-            .iter_slots()
-            .map(|node| node.expect(NIL)),
+            .borrowed_slot_readers()
+            .readers()
+            .map(|slot| slot.get().expect(NIL)),
     );
 }
 

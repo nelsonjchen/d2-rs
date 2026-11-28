@@ -576,7 +576,26 @@ impl Compiler {
         }
         self.inherit_glob_applications(base, field);
         let copy = self.arena.copy_base(Some(base), Some(field));
-        self.arena.delete_field(copy, &["label".into()]);
+        let Node::Map(board) = self.arena.node(copy) else {
+            unreachable!()
+        };
+        // A board can be copied before its anonymous spread fields expand.
+        if let Some((index, label)) =
+            board
+                .fields
+                .iter()
+                .flatten()
+                .copied()
+                .enumerate()
+                .find(|&(_, id)| {
+                    matches!(self.arena.node(id), Node::Field(f)
+                    if f.name.unbox().is_some()
+                        && f.name.with_scalar_bytes(|name| equal_fold(name, b"label")))
+                })
+        {
+            self.arena.delete_edges_for_field_references(copy, label);
+            self.arena.remove_field(copy, index);
+        }
         if !self.reserve_variable_copy(&source, existing) {
             return;
         }

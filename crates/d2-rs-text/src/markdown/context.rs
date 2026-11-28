@@ -74,7 +74,9 @@ pub enum NodeKind {
         segments: Vec<Segment>,
     },
     AutoLink(super::autolink::AutoLink),
-    CodeSpan,
+    CodeSpan {
+        value: super::inline::CodeSpanValue,
+    },
     Link(super::link_parser::Link),
     Image(super::link_parser::Link),
     LinkLabel(super::link_state::LinkLabelState),

@@ -24,7 +24,7 @@ pub(super) fn tree(c: &Context, id: NodeId, source: &Bytes) -> Value {
     let mut data = json!({"children":children,"count":n.child_count,"pos":c.node_position(id)});
     let kind = match &n.data {
         NodeKind::Container | NodeKind::Paragraph(_) => "root",
-        NodeKind::CodeSpan => "CodeSpan",
+        NodeKind::CodeSpan { .. } => "CodeSpan",
         NodeKind::Text(t) => {
             data["segment"] = json!(t.segment);
             data["raw"] = json!(t.raw);

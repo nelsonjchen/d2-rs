@@ -204,6 +204,7 @@ pub fn compile_ir_with_import_resolver(
     }
     c.compile_map(root, source.clone(), source);
     c.compile_substitutions(root, Vec::new());
+    c.spread_deletions = None;
     if !c.stopped() {
         c.overlay_classes(root);
     }
@@ -373,6 +374,7 @@ impl Compiler {
             && !self.arena.is_var(map)
         {
             if self.arena.parent_edge(map).is_some() {
+                self.record_spread_property_clear(map, field, &key);
                 self.clear_edge_property(map, field);
             } else {
                 let Node::Field(f) = self.arena.node(field) else {

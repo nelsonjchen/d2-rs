@@ -1,7 +1,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//! D2 v0.9.0 limits/work.go signed work accounting and cancellation order.
+//! TALA limits/work.go signed work accounting and cancellation order.
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
@@ -11,6 +11,8 @@ pub(super) const MAX_OPTIMIZATION_WORK_UNITS: u64 = 250_000_000;
 /// limits/work.go aggregate request transaction ceiling.
 pub(super) const MAX_TRANSACTION_WORK_UNITS: i64 = 1_000_000_000;
 const OPTIMIZATION_CONTEXT_CHECK_STRIDE: u64 = 64;
+const WORK_CONTEXT_CHECK_STRIDE: i64 = 64;
+const WORK_CANCELLABLE_CONTEXT_CHECK_STRIDE: i64 = 1024;
 
 /// Default engine work ceiling from D2 v0.9.0's limits/work.go.
 pub(super) const MAX_ENGINE_WORK_UNITS: i64 = (10_000 + 50_000) * 1_024;
@@ -186,7 +188,7 @@ impl std::error::Error for Error {
 
 pub(super) struct WorkGuard<'a> {
     context: &'a dyn Context,
-    cancellable: bool,
+    stride_mask: i64,
     location: String,
     used: i64,
     limit: i64,
@@ -555,7 +557,11 @@ impl<'a> WorkGuard<'a> {
         }
         let guard = Self {
             context,
-            cancellable: context.done().is_some(),
+            stride_mask: if context.done().is_some() {
+                WORK_CANCELLABLE_CONTEXT_CHECK_STRIDE - 1
+            } else {
+                WORK_CONTEXT_CHECK_STRIDE - 1
+            },
             location: location.into(),
             used: 0,
             limit,
@@ -595,7 +601,7 @@ impl<'a> WorkGuard<'a> {
         }
     }
     fn stride(&self) -> i64 {
-        if self.cancellable { 1024 } else { 64 }
+        self.stride_mask + 1
     }
     fn limit_error(&self) -> Error {
         Error::Limit {
@@ -603,16 +609,23 @@ impl<'a> WorkGuard<'a> {
             limit: self.limit,
         }
     }
+    #[inline]
     pub(super) fn step(&mut self) -> Result<(), Error> {
         let used = self.used().wrapping_add(1);
         self.set_used(used);
+        if used & self.stride_mask == 0 || used > self.limit {
+            return self.step_slow(used);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_slow(&self, used: i64) -> Result<(), Error> {
         if used > self.limit {
             return Err(self.limit_error());
         }
-        if used % self.stride() == 0 {
-            self.check()?;
-        }
-        Ok(())
+        self.check()
     }
     /// `count` consecutive `step` calls. A range with no stride poll and no
     /// limit failure is one addition; otherwise it steps one at a time.
@@ -658,7 +671,9 @@ impl<'a> WorkGuard<'a> {
         self.check()
     }
     pub(super) fn check(&self) -> Result<(), Error> {
-        if self.cancellable && self.context.done() != Some(true) {
+        if self.stride() == WORK_CANCELLABLE_CONTEXT_CHECK_STRIDE
+            && self.context.done() != Some(true)
+        {
             return Ok(());
         }
         #[cfg(feature = "diagnostic-traces")]

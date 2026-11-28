@@ -129,6 +129,14 @@ layers: {details: { y } }`;
       message: "target '*' only supported for animated SVGs",
     });
 
+    // Source-rendering keeps the SDK's JS number conversion for authored padding.
+    const largePad = "vars: {d2-config: {pad: 9007199254740993}}\na";
+    const largePadTarget = await d2.compile(largePad);
+    assert.equal(
+      await d2.renderSVG(largePad),
+      await d2.render(largePadTarget.diagram, largePadTarget.renderOptions),
+    );
+
     const input = {
       fs: { "main.d2": "a; layers: {details: {a}}" },
       inputPath: "main.d2",

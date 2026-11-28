@@ -204,7 +204,9 @@ fn collect_text_nodes(
 ) -> Result<(), SubstitutionError> {
     check_context(check)?;
     match &context.arena.node(node).data {
-        NodeKind::FencedCodeBlock { .. } | NodeKind::CodeBlock { .. } | NodeKind::CodeSpan => {
+        NodeKind::FencedCodeBlock { .. }
+        | NodeKind::CodeBlock { .. }
+        | NodeKind::CodeSpan { .. } => {
             return check_context(check);
         }
         NodeKind::Text(text) => {

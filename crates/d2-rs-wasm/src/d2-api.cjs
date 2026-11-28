@@ -156,6 +156,10 @@ function formatSource(runtime, source) {
 
 async function renderSource(runtime, request) {
   const { fs, inputPath, source, options, optionsJson } = prepareCompile(runtime, request, true);
+  if (typeof runtime.render_d2_public_source_svg === "function") {
+    const svg = runtime.render_d2_public_source_svg(source, optionsJson);
+    if (svg !== undefined) return svg;
+  }
   const target = JSON.parse(await runtimeMethod(runtime, "compile_d2_public_target_json", "compile_d2_target_json")(
     source, optionsJson,
   ));

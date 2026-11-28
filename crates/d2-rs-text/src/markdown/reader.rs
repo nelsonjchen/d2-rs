@@ -3,7 +3,7 @@
 // Rust translation Copyright 2026 Nelson Chen.
 // Derived from Goldmark v1.8.5 text/reader.go. MIT terms in THIRD_PARTY_NOTICES.md.
 use super::bytes::Bytes;
-use super::text::{Segment, is_space};
+use super::text::{Index, Segment, SourceRanges, is_space};
 
 /// Goldmark's contiguous source reader. Regex searches are pending. Cached
 /// lines intentionally survive SetPosition and SetPadding, matching upstream.
@@ -36,6 +36,10 @@ impl Reader {
 
     pub fn source(&self) -> Bytes {
         self.source.clone()
+    }
+
+    pub fn value_between(&self, range: Index) -> SourceRanges {
+        SourceRanges::from_index(range)
     }
 
     pub fn reset_position(&mut self) {

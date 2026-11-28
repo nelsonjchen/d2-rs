@@ -238,6 +238,18 @@ pub fn prepare_d2_public_svg_request_json(request_json: &str) -> Result<String, 
     public_compile_request::prepare_compile(request_json, true).map_err(js_error)
 }
 
+/// Render a prepared public source request without exporting graph or AST records.
+/// An absent result requests the JS target path for authored padding outside
+/// the range that can round-trip exactly through a JavaScript number.
+#[wasm_bindgen]
+pub fn render_d2_public_source_svg(
+    source: &str,
+    options_json: &str,
+) -> Result<Option<String>, JsValue> {
+    render_d2_public_source_svg_impl(source, options_json)
+        .map_err(|error| js_error(error.public_message()))
+}
+
 /// Parses D2 source and returns the serialized AST map.
 ///
 /// `options_json` accepts `{"utf16_positions":true}` (or the `utf16` alias).
@@ -1859,23 +1871,7 @@ fn compile_d2_target_json_with_policy(
     let options = parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
     let (mut board_context, parsed_ast) = compile_source_with_ast(source, &options)?;
     let initial_usage = board_context.0.variable_expansion_usage().1;
-
-    // d2wasm.Compile returns the complete board tree. A selected target is a
-    // single-board request, so only enumerate children for the root request;
-    // each child is laid out with the same options and explicit board target.
-    let board_paths: Vec<String> = if board_context.0.errors.is_empty()
-        && options
-            .target
-            .as_deref()
-            .is_none_or(|target| target.is_empty() || target == "*")
-    {
-        compiler::board_targets(&board_context.0, board_context.1)
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let board_paths = target_board_paths(&board_context, &options);
     // Go's compileBoard copies the document IR before constructing child
     // Graph.ASTs. The copy shares field names with the parsed AST but clones
     // scalar values, so config extraction and root formatting only update
@@ -1885,35 +1881,19 @@ fn compile_d2_target_json_with_policy(
     } else {
         board_context.0.arena.copy(board_context.1, None)
     };
-    let root_layout = layout_source_board(&board_context, &options, None, public)?;
-    let mut root = target_metadata(root_layout, &options, &board_context)?;
+    let target = options.target.as_deref();
+    let root_layout = layout_source_board(&board_context, &options, target, None, public)?;
+    let mut root = target_metadata(root_layout, &options, target, &board_context)?;
 
     let mut boards = Vec::with_capacity(board_paths.len());
-    if !board_paths.is_empty() {
-        let mut child_options: serde_json::Value = if options_json.trim().is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_str(options_json)
-                .map_err(|error| format!("invalid source options JSON: {error}"))?
-        };
-        for path in board_paths {
-            child_options
-                .as_object_mut()
-                .ok_or_else(|| "source options must be a JSON object".to_owned())?
-                .insert("target".to_owned(), serde_json::json!(path));
-            let child_options_json = serde_json::to_string(&child_options)
-                .map_err(|error| format!("could not encode board options: {error}"))?;
-            let child_source_options = parse_options::<SourceLayoutOptions>(
-                &child_options_json,
-                SourceLayoutOptions::default,
-            )?;
-            // The same IR supplies every board. Each layout keeps the copy
-            // budget it would have had when compiling the board on its own.
-            board_context
-                .0
-                .restore_variable_expansion_used(initial_usage);
-            let child_layout =
-                layout_source_board(&board_context, &child_source_options, None, public)?;
+    layout_child_boards(
+        &board_context,
+        board_paths,
+        &options,
+        options_json,
+        public,
+        initial_usage,
+        |path, layout| {
             let key = d2_rs_language::parse_key(path.as_bytes()).map_err(|e| e.to_string())?;
             let path_parts = key
                 .string_ida()
@@ -1935,19 +1915,19 @@ fn compile_d2_target_json_with_policy(
                 &path_boxes[..path_boxes.len() - 2],
             ))
             .map_err(|e| e.to_string())?;
-            let graph = target_metadata(child_layout, &child_source_options, &board_context)?;
+            let graph = target_metadata(layout, &options, Some(&path), &board_context)?;
             boards.push(TargetBoard {
                 path_parts,
                 parent_path,
                 path,
                 graph,
             });
-        }
-    }
+            Ok(())
+        },
+    )?;
     // The formatter mutates nodes shared with the IR. Finish layout before
     // formatting, then encode children after formatting their shared names.
-    let (ast, formatted_source) =
-        source_ast_raw(&mut board_context, parsed_ast, options.target.as_deref())?;
+    let (ast, formatted_source) = source_ast_raw(&mut board_context, parsed_ast, target)?;
     root.set_ast(ast)?;
     for board in &mut boards {
         let ast = source_board_ast(&mut board_context.0, child_ast_root, &board.path)?;
@@ -1969,6 +1949,147 @@ fn compile_d2_target_json_with_policy(
     .map_err(|error| {
         SourceCompileError::Other(format!("could not encode target metadata: {error}"))
     })
+}
+
+fn target_board_paths(
+    (compiler, root): &SourceContext,
+    options: &SourceLayoutOptions,
+) -> Vec<String> {
+    // Public requests compile the complete tree for validation before selecting
+    // a render target. Native compile callers can also request a single board.
+    if !compiler.errors.is_empty()
+        || options
+            .target
+            .as_deref()
+            .is_some_and(|target| !target.is_empty() && target != "*")
+    {
+        return Vec::new();
+    }
+    compiler::board_targets(compiler, *root)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+fn layout_child_boards(
+    context: &SourceContext,
+    paths: Vec<String>,
+    options: &SourceLayoutOptions,
+    options_json: &str,
+    public: bool,
+    initial_usage: u64,
+    mut visit: impl FnMut(String, SourceLayout) -> Result<(), String>,
+) -> Result<(), SourceCompileError> {
+    // The raw binding accepts tuple-style options for a single board. Preserve
+    // its multiboard object validation, including values in unrecognized fields.
+    if !paths.is_empty() && !options_json.trim().is_empty() {
+        let value: serde_json::Value = serde_json::from_str(options_json)
+            .map_err(|error| format!("invalid source options JSON: {error}"))?;
+        if !value.is_object() {
+            return Err("source options must be a JSON object".to_owned().into());
+        }
+    }
+    for path in paths {
+        // Keep the copy budget each child would have had compiling on its own.
+        context.0.restore_variable_expansion_used(initial_usage);
+        let layout = layout_source_board(context, options, Some(&path), None, public)?;
+        visit(path, layout)?;
+    }
+    Ok(())
+}
+
+fn render_d2_public_source_svg_impl(
+    source: &str,
+    options_json: &str,
+) -> Result<Option<String>, SourceCompileError> {
+    let options = parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
+    let context = compile_source_context_typed(source, &options)?;
+    let initial_usage = context.0.variable_expansion_usage().1;
+    let paths = target_board_paths(&context, &options);
+    let target = options.target.as_deref();
+    let layout = layout_source_board(&context, &options, target, None, true)?;
+    // The SDK's previous compile-to-render path projected authored padding
+    // through JavaScript numbers in both the diagram and the render options.
+    const MAX_SAFE_JS_INTEGER: u64 = (1 << 53) - 1;
+    if layout
+        .4
+        .as_ref()
+        .and_then(|config| config.pad)
+        .is_some_and(|pad| pad.unsigned_abs() > MAX_SAFE_JS_INTEGER)
+    {
+        return Ok(None);
+    }
+    let default_options = serde_json::Map::new();
+    let render_options = public_render_options::project(
+        options
+            .public_render_options
+            .as_ref()
+            .unwrap_or(&default_options),
+        layout.4.as_ref(),
+    );
+    let root = target_diagram_metadata(&layout, &options, target, &context)?;
+    drop(layout);
+    let diagram = if paths.is_empty() {
+        serde_json::to_string(&root)
+    } else {
+        let mut boards = Vec::with_capacity(paths.len());
+        layout_child_boards(
+            &context,
+            paths,
+            &options,
+            options_json,
+            true,
+            initial_usage,
+            |path, layout| {
+                let parts = d2_rs_language::parse_key(path.as_bytes())
+                    .map_err(|error| error.to_string())?
+                    .string_ida()
+                    .ok_or_else(|| "board path has no components".to_owned())?;
+                let diagram = target_diagram_metadata(&layout, &options, Some(&path), &context)?;
+                boards.push((parts, diagram));
+                Ok(())
+            },
+        )?;
+        serde_json::to_string(&render_diagram_tree(root, boards)?)
+    }
+    .map_err(|error| error.to_string())?;
+    drop(context);
+    let render_options =
+        serde_json::to_string(&render_options).map_err(|error| error.to_string())?;
+    target_render::render(&diagram, &render_options)
+        .map(Some)
+        .map_err(SourceCompileError::from)
+}
+
+fn render_diagram_tree(
+    root: TargetDiagramMetadata,
+    boards: Vec<(Vec<String>, TargetDiagramMetadata)>,
+) -> Result<serde_json::Value, String> {
+    // Board paths are in preorder. Assemble children before their parent and
+    // restore source order in each of the layer, scenario and step arrays.
+    let mut children: HashMap<Vec<String>, BTreeMap<String, Vec<serde_json::Value>>> =
+        HashMap::new();
+    let root = (Vec::new(), root);
+    let mut diagrams = boards.into_iter().rev().chain(std::iter::once(root));
+    loop {
+        let (mut path, board) = diagrams.next().expect("root is the final diagram");
+        let mut diagram = serde_json::to_value(board).map_err(|error| error.to_string())?;
+        for (kind, mut descendants) in children.remove(&path).unwrap_or_default() {
+            descendants.reverse();
+            diagram[kind] = serde_json::Value::Array(descendants);
+        }
+        if path.is_empty() {
+            return Ok(diagram);
+        }
+        path.pop();
+        let kind = path.pop().expect("board path includes its kind");
+        children
+            .entry(path)
+            .or_default()
+            .entry(kind)
+            .or_default()
+            .push(diagram);
+    }
 }
 
 type SourceContext = (compiler::Compiler, d2_rs_core::ir::NodeId);
@@ -2088,19 +2209,15 @@ fn source_board_metadata(
     options: &SourceLayoutOptions,
 ) -> Result<(String, Option<String>, bool), String> {
     let (compiler, root) = compile_source_context(source, options)?;
-    source_board_metadata_in(&compiler, root, options)
+    source_board_metadata_in(&compiler, root, options.target.as_deref())
 }
 
 fn source_board_metadata_in(
     compiler: &compiler::Compiler,
     root: d2_rs_core::ir::NodeId,
-    options: &SourceLayoutOptions,
+    target: Option<&str>,
 ) -> Result<(String, Option<String>, bool), String> {
-    let Some(target) = options
-        .target
-        .as_deref()
-        .filter(|target| !target.is_empty() && *target != "*")
-    else {
+    let Some(target) = target.filter(|target| !target.is_empty() && *target != "*") else {
         return Ok((String::new(), compiler::board_label(compiler, root), true));
     };
     let target = target.strip_suffix(".*").unwrap_or(target);
@@ -2130,6 +2247,17 @@ struct TargetMetadata {
     labels: BTreeMap<d2_rs_core::NodeId, String>,
     styles: BTreeMap<d2_rs_core::NodeId, compiler::SourceNodeStyle>,
     config: Option<compiler::DiagramConfig>,
+    diagram: TargetDiagramMetadata,
+    source_graph_root: serde_json::Value,
+    source_graph_theme: Option<serde_json::Value>,
+    source_graph_data: BTreeMap<String, serde_json::Value>,
+    source_graph: source_graph_metadata::GraphParts,
+    source_render_options: Option<serde_json::Value>,
+    ast: Option<Box<serde_json::value::RawValue>>,
+}
+
+struct TargetDiagramMetadata {
+    is_folder_only: bool,
     /// `target_shape` of each node, by node index; `diagram.shapes` lists the
     /// same records in `object_order`.
     node_shapes: Vec<serde_json::Value>,
@@ -2141,12 +2269,6 @@ struct TargetMetadata {
     target_connections: serde_json::Value,
     legend: Option<serde_json::Value>,
     diagram_config: Option<serde_json::Value>,
-    source_graph_root: serde_json::Value,
-    source_graph_theme: Option<serde_json::Value>,
-    source_graph_data: BTreeMap<String, serde_json::Value>,
-    source_graph: source_graph_metadata::GraphParts,
-    source_render_options: Option<serde_json::Value>,
-    ast: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(serde::Serialize)]
@@ -2164,21 +2286,22 @@ struct TargetResponse {
     formatted_source: Option<String>,
 }
 
-fn target_metadata(
-    (graph, layout, labels, styles, config): SourceLayout,
+fn target_diagram_metadata(
+    (graph, layout, labels, styles, config): &SourceLayout,
     options: &SourceLayoutOptions,
+    target: Option<&str>,
     (board_compiler, board_root): &SourceContext,
-) -> Result<TargetMetadata, String> {
+) -> Result<TargetDiagramMetadata, String> {
     let node_shapes = (0..graph.nodes.len())
         .map(|index| {
             let id = d2_rs_core::NodeId(index as u32);
-            d2_rs_render::target_shape_metadata(&graph, &layout, &labels, &styles, id)
+            d2_rs_render::target_shape_metadata(graph, layout, labels, styles, id)
                 .map_err(|error| format!("could not encode target shape: {error}"))?
                 .ok_or_else(|| "missing target shape".to_owned())
         })
         .collect::<Result<Vec<_>, String>>()?;
     let (board_name, root_label, is_root) =
-        source_board_metadata_in(board_compiler, *board_root, options)?;
+        source_board_metadata_in(board_compiler, *board_root, target)?;
     let empty = compiler::DiagramConfig::default();
     let source_config = config.as_ref().unwrap_or(&empty);
     let render_options = RenderOptions {
@@ -2189,8 +2312,8 @@ fn target_metadata(
     };
     let sketch = options.sketch.or(source_config.sketch).unwrap_or(false);
     let target_root =
-        d2_rs_render::target_root_metadata(&graph, &render_options).map_err(|e| e.to_string())?;
-    let target_connections = d2_rs_render::target_connections_metadata(&graph, &layout, &styles)
+        d2_rs_render::target_root_metadata(graph, &render_options).map_err(|e| e.to_string())?;
+    let target_connections = d2_rs_render::target_connections_metadata(graph, layout, styles)
         .map_err(|e| e.to_string())?;
     let primary_mono = render_options
         .theme_id
@@ -2198,7 +2321,7 @@ fn target_metadata(
         .is_some_and(|p| p.special_rules.mono);
     // target_shapes_metadata is the target_shape of each ID in this order;
     // every node has one (checked above), so share those records.
-    let object_order = d2_rs_render::source_graph_object_order(&graph);
+    let object_order = d2_rs_render::source_graph_object_order(graph);
     let custom_family = options.font_regular.is_some()
         || options.font_italic.is_some()
         || options.font_bold.is_some()
@@ -2266,11 +2389,39 @@ fn target_metadata(
     } else {
         None
     };
-    let theme_id = render_options.theme_id.unwrap_or(0);
+    Ok(TargetDiagramMetadata {
+        is_folder_only: graph.nodes.is_empty(),
+        node_shapes,
+        object_order,
+        board_name,
+        font_family,
+        custom_fonts,
+        target_root,
+        target_connections,
+        legend,
+        diagram_config,
+    })
+}
+
+fn target_metadata(
+    layout: SourceLayout,
+    options: &SourceLayoutOptions,
+    target: Option<&str>,
+    context: &SourceContext,
+) -> Result<TargetMetadata, String> {
+    let diagram = target_diagram_metadata(&layout, options, target, context)?;
+    let (graph, layout, labels, styles, config) = layout;
+    let source_config = config.as_ref();
+    let theme_id = options
+        .theme_id
+        .or_else(|| source_config.and_then(|config| config.theme_id))
+        .unwrap_or(0);
     let source_graph_root = source_graph_metadata::root(&graph, &layout);
     let source_graph_theme = source_graph_metadata::theme(theme_id);
-    let source_graph_data = source_config.graph_data();
-    let source_graph = source_graph_metadata::graph(&graph, &layout, &labels, is_root)?;
+    let source_graph_data =
+        source_config.map_or_else(BTreeMap::new, compiler::DiagramConfig::graph_data);
+    let source_graph =
+        source_graph_metadata::graph(&graph, &layout, &labels, diagram.diagram_config.is_some())?;
     let source_render_options = options
         .public_render_options
         .as_ref()
@@ -2281,15 +2432,7 @@ fn target_metadata(
         labels,
         styles,
         config,
-        node_shapes,
-        object_order,
-        board_name,
-        font_family,
-        custom_fonts,
-        target_root,
-        target_connections,
-        legend,
-        diagram_config,
+        diagram,
         source_graph_root,
         source_graph_theme,
         source_graph_data,
@@ -2319,17 +2462,17 @@ impl TargetMetadata {
         map.serialize_entry("edges", &TargetEdges(graph))?;
         map.serialize_entry(
             "source_graph_object_indices",
-            &SerializeIter(|| self.object_order.iter().map(|id| id.0)),
+            &SerializeIter(|| self.diagram.object_order.iter().map(|id| id.0)),
         )?;
         map.serialize_entry("source_graph_root", &self.source_graph_root)?;
-        map.serialize_entry("source_graph_name", &self.board_name)?;
+        map.serialize_entry("source_graph_name", &self.diagram.board_name)?;
         map.serialize_entry("source_graph_theme", &self.source_graph_theme)?;
         map.serialize_entry("source_graph_data", &self.source_graph_data)?;
         map.serialize_entry("layout", &self.layout)?;
         map.serialize_entry("config", &self.config)?;
         map.serialize_entry("direction", &graph.direction)?;
         map.serialize_entry("root_sequence_diagram", &graph.root_sequence_diagram)?;
-        map.serialize_entry("diagram", &TargetDiagramMetadata(self))?;
+        map.serialize_entry("diagram", &self.diagram)?;
         map.serialize_entry("source_graph", &TargetSourceGraph(self))?;
         if let Some(value) = &self.source_render_options {
             map.serialize_entry("source_render_options", value)?;
@@ -2403,7 +2546,7 @@ impl serde::Serialize for TargetNodes<'_> {
                 .map(|(index, node)| {
                     let id = d2_rs_core::NodeId(index as u32);
                     TargetNodeEntry {
-                        target_shape: &metadata.node_shapes[index],
+                        target_shape: &metadata.diagram.node_shapes[index],
                         index,
                         id: &node.external_id,
                         parent: node.parent.map(|parent| parent.0),
@@ -2477,36 +2620,32 @@ impl serde::Serialize for TargetEdges<'_> {
     }
 }
 
-struct TargetDiagramMetadata<'a>(&'a TargetMetadata);
-
-impl serde::Serialize for TargetDiagramMetadata<'_> {
+impl serde::Serialize for TargetDiagramMetadata {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
-        let metadata = self.0;
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("name", &metadata.board_name)?;
-        map.serialize_entry("isFolderOnly", &metadata.graph.nodes.is_empty())?;
-        map.serialize_entry("fontFamily", metadata.font_family)?;
+        map.serialize_entry("name", &self.board_name)?;
+        map.serialize_entry("isFolderOnly", &self.is_folder_only)?;
+        map.serialize_entry("fontFamily", self.font_family)?;
         map.serialize_entry("monoFontFamily", "SourceCodePro")?;
-        map.serialize_entry("root", &metadata.target_root)?;
-        map.serialize_entry("connections", &metadata.target_connections)?;
+        map.serialize_entry("root", &self.target_root)?;
+        map.serialize_entry("connections", &self.target_connections)?;
         map.serialize_entry(
             "shapes",
             &SerializeIter(|| {
-                metadata
-                    .object_order
+                self.object_order
                     .iter()
-                    .map(|id| &metadata.node_shapes[id.0 as usize])
+                    .map(|id| &self.node_shapes[id.0 as usize])
             }),
         )?;
-        if let Some(legend) = &metadata.legend {
+        if let Some(legend) = &self.legend {
             map.serialize_entry("legend", legend)?;
         }
-        if let Some(config) = &metadata.diagram_config {
+        if let Some(config) = &self.diagram_config {
             map.serialize_entry("config", config)?;
         }
-        if !metadata.custom_fonts.is_empty() {
-            map.serialize_entry("customFonts", &metadata.custom_fonts)?;
+        if !self.custom_fonts.is_empty() {
+            map.serialize_entry("customFonts", &self.custom_fonts)?;
         }
         map.end()
     }
@@ -2520,8 +2659,8 @@ impl serde::Serialize for TargetSourceGraph<'_> {
         let metadata = self.0;
         let parts = &metadata.source_graph;
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("name", &metadata.board_name)?;
-        map.serialize_entry("isFolderOnly", &metadata.graph.nodes.is_empty())?;
+        map.serialize_entry("name", &metadata.diagram.board_name)?;
+        map.serialize_entry("isFolderOnly", &metadata.diagram.is_folder_only)?;
         map.serialize_entry("ast", &metadata.ast)?;
         map.serialize_entry("root", &metadata.source_graph_root)?;
         map.serialize_entry("objects", &parts.objects)?;
@@ -2645,12 +2784,19 @@ fn source_layout_typed(
 ) -> Result<SourceLayout, SourceCompileError> {
     let options = parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
     let context = compile_source_context_typed(source, &options)?;
-    layout_source_board(&context, &options, cancellation, false)
+    layout_source_board(
+        &context,
+        &options,
+        options.target.as_deref(),
+        cancellation,
+        false,
+    )
 }
 
 fn layout_source_board(
     (compiler, root): &SourceContext,
     options: &SourceLayoutOptions,
+    target: Option<&str>,
     cancellation: Option<&CancellationToken>,
     public: bool,
 ) -> Result<SourceLayout, SourceCompileError> {
@@ -2662,7 +2808,7 @@ fn layout_source_board(
     }
     let config = compiler::extract_config_checked(compiler, root)
         .map_err(|errors| SourceCompileError::Diagnostics(Some(errors)))?;
-    let graph_root = match options.target.as_deref() {
+    let graph_root = match target {
         None | Some("") | Some("*") => root,
         Some(target) => {
             let target = target.strip_suffix(".*").unwrap_or(target);

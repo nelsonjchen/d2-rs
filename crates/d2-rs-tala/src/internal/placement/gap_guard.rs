@@ -169,8 +169,7 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
         let overlaps = self
             .anchored_overlaps
             .as_ref()
-            .expect("geometry transaction overlap construction")
-            .clone();
+            .expect("geometry transaction overlap construction");
         graph.transaction_refit_containers_checked(
             checkpoint,
             overlaps.pairs(),
@@ -187,8 +186,7 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
         let overlaps = self
             .anchored_overlaps
             .as_ref()
-            .expect("geometry transaction overlap construction")
-            .clone();
+            .expect("geometry transaction overlap construction");
         checkpoint.validate_commit(
             graph,
             overlaps.pairs(),

@@ -1685,77 +1685,89 @@ fn rank_tree_key(left: NodeId, right: NodeId) -> (NodeId, NodeId) {
     }
 }
 
-/// `assignCutValues` stores each cut on the child's tree edge. Compact
-/// component positions let us do the same without an endpoint-keyed map on
-/// every exchange. Node IDs can include sparse synthetic sentinels.
+#[derive(Clone, Copy)]
+struct IndexedRankConstraint {
+    source: usize,
+    target: usize,
+    minlen: i32,
+    weight: i32,
+}
+
+impl IndexedRankConstraint {
+    fn new(edge: RankConstraint, indexes: &HashMap<NodeId, usize>) -> Self {
+        Self {
+            source: indexes[&edge.source],
+            target: indexes[&edge.target],
+            minlen: edge.minlen,
+            weight: edge.weight,
+        }
+    }
+}
+
+/// `assignCutValues` stores each cut on the child's tree edge.
 struct RankCutValues {
-    indexes: HashMap<NodeId, usize>,
     incident: Vec<Vec<(usize, bool, i32)>>,
-    parents: Vec<Option<usize>>,
     weights: Vec<Option<(bool, i32)>>,
     values: Vec<Option<i32>>,
     tree_children: Vec<usize>,
 }
 
 impl RankCutValues {
-    fn new(component: &BTreeSet<NodeId>, edges: &[RankConstraint]) -> Self {
-        let indexes = component
-            .iter()
-            .enumerate()
-            .map(|(index, &id)| (id, index))
-            .collect::<HashMap<_, _>>();
-        let mut incident = vec![Vec::new(); component.len()];
-        for edge in edges {
-            let source = indexes[&edge.source];
-            let target = indexes[&edge.target];
-            // Keep the original component-edge order, including the original
-            // single visit and outgoing interpretation for a self edge.
-            incident[source].push((target, true, edge.weight));
+    fn new(count: usize, edges: &[IndexedRankConstraint]) -> Self {
+        let mut incident = vec![Vec::new(); count];
+        for &IndexedRankConstraint {
+            source,
+            target,
+            weight,
+            ..
+        } in edges
+        {
+            // Keep the original component-edge order, including the single
+            // visit and outgoing interpretation for a self edge.
+            incident[source].push((target, true, weight));
             if source != target {
-                incident[target].push((source, false, edge.weight));
+                incident[target].push((source, false, weight));
             }
         }
         Self {
-            indexes,
             incident,
-            parents: vec![None; component.len()],
-            weights: vec![None; component.len()],
-            values: vec![None; component.len()],
-            tree_children: Vec::with_capacity(component.len().saturating_sub(1)),
+            weights: vec![None; count],
+            values: vec![None; count],
+            tree_children: Vec::with_capacity(count.saturating_sub(1)),
         }
     }
 
     fn assign(
         &mut self,
-        tree_edges: &[RankConstraint],
-        parent: &BTreeMap<NodeId, NodeId>,
-        postorder: &[NodeId],
-        root: NodeId,
+        tree_edges: &[IndexedRankConstraint],
+        parents: &[Option<usize>],
+        postorder: &[usize],
     ) -> Option<usize> {
-        self.parents.fill(None);
         self.weights.fill(None);
         self.values.fill(None);
         self.tree_children.clear();
-        for (&child, &parent_id) in parent {
-            self.parents[self.indexes[&child]] = Some(self.indexes[&parent_id]);
-        }
-        for edge in tree_edges {
-            let source = self.indexes[&edge.source];
-            let target = self.indexes[&edge.target];
-            let (child, child_is_tail) = if self.parents[source] == Some(target) {
+        for &IndexedRankConstraint {
+            source,
+            target,
+            weight,
+            ..
+        } in tree_edges
+        {
+            let (child, child_is_tail) = if parents[source] == Some(target) {
                 (source, true)
             } else {
-                debug_assert_eq!(self.parents[target], Some(source));
+                debug_assert_eq!(parents[target], Some(source));
                 (target, false)
             };
             // As with the old endpoint lookup, the first matching tree edge
             // supplies the weight and direction.
-            self.weights[child].get_or_insert((child_is_tail, edge.weight));
+            self.weights[child].get_or_insert((child_is_tail, weight));
             self.tree_children.push(child);
         }
-        for &child_id in postorder.iter().filter(|&&id| id != root) {
-            let child = self.indexes[&child_id];
-            let parent = self.parents[child].expect("tree child has parent");
+        for &child in postorder {
+            let Some(parent) = parents[child] else {
+                continue;
+            };
             let (child_is_tail, mut cut) =
                 self.weights[child].expect("tree edge has a graph constraint");
             for &(other, is_out, weight) in &self.incident[child] {
@@ -1770,7 +1782,7 @@ impl RankCutValues {
                 }
                 // In postorder the only already-computed incident tree cut
                 // is on an edge to a child. Cross edges have no cut value.
-                if self.parents[other] == Some(child)
+                if parents[other] == Some(child)
                     && let Some(other_cut) = self.values[other]
                 {
                     if points_to_head {
@@ -1786,16 +1798,6 @@ impl RankCutValues {
         self.tree_children
             .iter()
             .position(|&child| self.values[child].unwrap_or(0) < 0)
-    }
-
-    #[cfg(feature = "diagnostic-traces")]
-    fn as_map(&self, parent: &BTreeMap<NodeId, NodeId>) -> BTreeMap<(NodeId, NodeId), i32> {
-        parent
-            .iter()
-            .filter_map(|(&child, &parent_id)| {
-                self.values[self.indexes[&child]].map(|cut| (rank_tree_key(child, parent_id), cut))
-            })
-            .collect()
     }
 }
 
@@ -1923,10 +1925,244 @@ impl RankTreeAdjacency {
         }
     }
 
+    #[cfg(test)]
     fn neighbors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         self.predecessors[self.indexes[&id]]
             .iter()
             .map(|&i| self.nodes[i])
+    }
+}
+
+struct RankTreeWalk {
+    parent: Vec<Option<usize>>,
+    low: Vec<usize>,
+    lim: Vec<usize>,
+    preorder: Vec<usize>,
+    postorder: Vec<usize>,
+    preorder_index: Vec<usize>,
+    stack: Vec<(usize, usize)>,
+}
+
+impl RankTreeWalk {
+    fn new(count: usize) -> Self {
+        Self {
+            parent: vec![None; count],
+            low: vec![1; count],
+            lim: vec![0; count],
+            preorder: vec![0; count],
+            postorder: vec![0; count],
+            preorder_index: vec![0; count],
+            stack: Vec::new(),
+        }
+    }
+
+    fn enter(&mut self, node: usize, parent: Option<usize>, low: usize, pre: &mut usize) {
+        self.parent[node] = parent;
+        self.low[node] = low;
+        self.preorder_index[node] = *pre;
+        self.preorder[*pre] = node;
+        *pre += 1;
+        self.stack.push((node, 0));
+    }
+
+    /// Mirror Dagro's assignLowLimSubtree. The exchange keeps this subtree's
+    /// nodes and parent, so its old spans in the traversal buffers stay valid.
+    fn assign(&mut self, adjacency: &RankTreeAdjacency, root: usize) {
+        let mut next = self.low[root];
+        let mut pre = self.preorder_index[root];
+        self.enter(root, self.parent[root], next, &mut pre);
+        while let Some((node, offset)) = self.stack.last_mut() {
+            let current = *node;
+            if let Some(&neighbor) = adjacency.predecessors[current].get(*offset) {
+                *offset += 1;
+                if self.parent[current] != Some(neighbor) {
+                    self.enter(neighbor, Some(current), next, &mut pre);
+                }
+            } else {
+                self.lim[current] = next;
+                self.postorder[next - 1] = current;
+                next += 1;
+                self.stack.pop();
+            }
+        }
+    }
+
+    fn contains(&self, root: usize, node: usize) -> bool {
+        self.low[root] <= self.lim[node] && self.lim[node] <= self.lim[root]
+    }
+
+    fn preorder(&self, root: usize) -> &[usize] {
+        let first = self.preorder_index[root];
+        let count = self.lim[root] - self.low[root] + 1;
+        &self.preorder[first..first + count]
+    }
+}
+
+struct FeasibleRankTree {
+    root: NodeId,
+    edges: Vec<RankConstraint>,
+    edge_order: Vec<(NodeId, NodeId)>,
+}
+
+#[cfg(feature = "diagnostic-traces")]
+struct RankTreeTrace<'a> {
+    nodes: &'a [NodeId],
+    aliases: &'a BTreeMap<NodeId, String>,
+}
+
+fn exchange_rank_tree(
+    component: &BTreeSet<NodeId>,
+    graphlib_ids: &BTreeMap<NodeId, String>,
+    component_edges: &[RankConstraint],
+    mut tree: FeasibleRankTree,
+    ranks: &mut BTreeMap<NodeId, i32>,
+    #[cfg(feature = "diagnostic-traces")] trace: Option<RankTreeTrace<'_>>,
+) {
+    let mut adjacency = RankTreeAdjacency::new(component, graphlib_ids);
+    let indexed = |edges: &[RankConstraint]| {
+        edges
+            .iter()
+            .map(|&edge| IndexedRankConstraint::new(edge, &adjacency.indexes))
+            .collect::<Vec<_>>()
+    };
+    let constraints = indexed(component_edges);
+    let mut tree_edges = indexed(&tree.edges);
+    let mut lengths = None;
+    let root = adjacency.indexes[&tree.root];
+    let count = adjacency.nodes.len();
+    let mut current_ranks = adjacency
+        .nodes
+        .iter()
+        .map(|id| ranks[id])
+        .collect::<Vec<_>>();
+    let mut cuts = RankCutValues::new(count, &constraints);
+    let mut walk = RankTreeWalk::new(count);
+    adjacency.rebuild(&tree.edge_order);
+    walk.assign(&adjacency, root);
+    let mut ranks_from_tree = false;
+    let iteration_limit = count.saturating_mul(constraints.len().max(1));
+    for _iteration in 0..=iteration_limit {
+        let leave = cuts.assign(&tree_edges, &walk.parent, &walk.postorder[..walk.lim[root]]);
+        let selection = leave.and_then(|leave| {
+            let edge = tree_edges[leave];
+            let flip = walk.lim[edge.source] > walk.lim[edge.target];
+            let tail = if flip { edge.target } else { edge.source };
+            let (low, lim) = (walk.low[tail], walk.lim[tail]);
+            let under_tail = |node| (low..=lim).contains(&walk.lim[node]);
+            // min_by_key keeps the first edge in graph order on a tie.
+            let enter = constraints
+                .iter()
+                .enumerate()
+                .filter(|(_, edge)| {
+                    flip == under_tail(edge.source) && flip != under_tail(edge.target)
+                })
+                .min_by_key(|(_, edge)| {
+                    current_ranks[edge.target] - current_ranks[edge.source] - edge.minlen
+                })?
+                .0;
+            Some((leave, enter, tail))
+        });
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(trace) = &trace
+            && (leave.is_none() || selection.is_some())
+        {
+            let ids = &adjacency.nodes;
+            let parent = walk
+                .parent
+                .iter()
+                .enumerate()
+                .filter_map(|(child, &parent)| parent.map(|parent| (ids[child], ids[parent])))
+                .collect();
+            let low = walk
+                .preorder(root)
+                .iter()
+                .map(|&i| (ids[i], walk.low[i]))
+                .collect();
+            let lim = walk
+                .preorder(root)
+                .iter()
+                .map(|&i| (ids[i], walk.lim[i]))
+                .collect();
+            let cut_values = walk
+                .parent
+                .iter()
+                .enumerate()
+                .filter_map(|(child, &parent)| {
+                    Some((rank_tree_key(ids[child], ids[parent?]), cuts.values[child]?))
+                })
+                .collect();
+            diagnostics::rank_operation(
+                if leave.is_some() {
+                    "selection"
+                } else {
+                    "complete"
+                },
+                _iteration as isize,
+                trace.nodes,
+                component_edges,
+                &ids.iter()
+                    .copied()
+                    .zip(current_ranks.iter().copied())
+                    .collect(),
+                &tree.edge_order,
+                &cut_values,
+                &parent,
+                &low,
+                &lim,
+                trace.aliases,
+                leave,
+                selection.map(|(_, enter, _)| enter),
+            );
+        }
+        let Some((leave, enter, tail)) = selection else {
+            break;
+        };
+        let edge = constraints[enter];
+        let outside = if walk.contains(tail, edge.source) {
+            edge.target
+        } else {
+            edge.source
+        };
+        // The subtree at this common ancestor contains both edges. Its
+        // parent, traversal spans and the tree paths outside it survive.
+        let mut ancestor = walk.parent[tail].expect("leaving edge has an upper endpoint");
+        while !walk.contains(ancestor, outside) {
+            ancestor = walk.parent[ancestor].expect("tree root contains both endpoints");
+        }
+        tree_edges.remove(leave);
+        tree_edges.push(edge);
+        tree.edge_order.remove(leave);
+        let constraint = component_edges[enter];
+        tree.edge_order.push((constraint.source, constraint.target));
+        adjacency.rebuild(&tree.edge_order);
+        walk.assign(&adjacency, ancestor);
+
+        // The first exchange starts from feasible ranks. Subsequent exchanges
+        // can keep ranks on tree paths outside the affected subtree.
+        let changed = if ranks_from_tree { ancestor } else { root };
+        ranks_from_tree = true;
+        let lengths = lengths.get_or_insert_with(|| {
+            let mut lengths = HashMap::with_capacity(constraints.len());
+            for edge in &constraints {
+                lengths
+                    .entry((edge.source, edge.target))
+                    .or_insert(edge.minlen);
+            }
+            lengths
+        });
+        for &node in walk.preorder(changed) {
+            let Some(parent) = walk.parent[node] else {
+                continue;
+            };
+            if let Some(minlen) = lengths.get(&(node, parent)) {
+                current_ranks[node] = current_ranks[parent] - minlen;
+            } else if let Some(minlen) = lengths.get(&(parent, node)) {
+                current_ranks[node] = current_ranks[parent] + minlen;
+            }
+        }
+    }
+    for (&id, rank) in adjacency.nodes.iter().zip(current_ranks) {
+        ranks.insert(id, rank);
     }
 }
 
@@ -2251,199 +2487,22 @@ fn network_simplex_ranks(graph: &Graph, trace_rank_ops: bool) -> BTreeMap<NodeId
             );
         }
 
-        let mut cut_values = RankCutValues::new(&component, &component_edges);
-        let mut tree_adjacency = RankTreeAdjacency::new(&component, &graphlib_ids);
-        tree_adjacency.rebuild(&tree_edge_order);
-        let mut iterations = 0usize;
-        // The walk that ends an exchange is of the tree the next iteration
-        // starts from; carry it over instead of rebuilding the same values.
-        let mut carried_walk = None;
-        loop {
-            iterations += 1;
-            if iterations > component.len().saturating_mul(component_edges.len().max(1)) + 1 {
-                break;
-            }
-            let carried = carried_walk.take();
-            let walk_fresh = carried.is_none();
-            let (mut parent, mut low, mut lim, mut preorder, mut postorder) = carried
-                .unwrap_or_else(|| {
-                    (
-                        BTreeMap::<NodeId, NodeId>::new(),
-                        BTreeMap::<NodeId, usize>::new(),
-                        BTreeMap::<NodeId, usize>::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                });
-            // Keep the recursive accumulator signature aligned with Dagro's
-            // source-shaped hierarchy walk; the arguments are independent
-            // stage state rather than an opaque context object.
-            #[allow(clippy::too_many_arguments)]
-            fn walk_tree(
-                id: NodeId,
-                parent_id: Option<NodeId>,
-                adjacency: &RankTreeAdjacency,
-                parent: &mut BTreeMap<NodeId, NodeId>,
-                low: &mut BTreeMap<NodeId, usize>,
-                lim: &mut BTreeMap<NodeId, usize>,
-                preorder: &mut Vec<NodeId>,
-                postorder: &mut Vec<NodeId>,
-                next: &mut usize,
-            ) {
-                // Dagre's `dfsAssignLowLim` assigns `low` from the current
-                // counter, explores children with that same counter, then
-                // stores `lim` and increments.  Advancing on entry gives a
-                // conventional preorder interval but is observably
-                // different from the upstream low/lim values.
-                let current_low = *next;
-                low.insert(id, current_low);
-                preorder.push(id);
-                if let Some(parent_id) = parent_id {
-                    parent.insert(id, parent_id);
-                }
-                for neighbor in adjacency.neighbors(id) {
-                    if Some(neighbor) == parent_id {
-                        continue;
-                    }
-                    if parent.contains_key(&neighbor) {
-                        continue;
-                    }
-                    walk_tree(
-                        neighbor,
-                        Some(id),
-                        adjacency,
-                        parent,
-                        low,
-                        lim,
-                        preorder,
-                        postorder,
-                        next,
-                    );
-                }
-                lim.insert(id, *next);
-                *next += 1;
-                postorder.push(id);
-            }
-            if walk_fresh {
-                walk_tree(
-                    root,
-                    None,
-                    &tree_adjacency,
-                    &mut parent,
-                    &mut low,
-                    &mut lim,
-                    &mut preorder,
-                    &mut postorder,
-                    &mut 1,
-                );
-            }
-            let leave_index = cut_values.assign(&tree_edges, &parent, &postorder, root);
-            #[cfg(feature = "diagnostic-traces")]
-            let cuts = if trace_rank_ops {
-                cut_values.as_map(&parent)
-            } else {
-                BTreeMap::new()
-            };
-            let Some(leave_index) = leave_index else {
-                #[cfg(feature = "diagnostic-traces")]
-                if trace_rank_ops {
-                    diagnostics::rank_operation(
-                        "complete",
-                        iterations as isize - 1,
-                        &component_nodes,
-                        &component_edges,
-                        &ranks,
-                        &tree_edge_order,
-                        &cuts,
-                        &parent,
-                        &low,
-                        &lim,
-                        &trace_aliases,
-                        None,
-                        None,
-                    );
-                }
-                break;
-            };
-            let leave = tree_edges[leave_index];
-            let (v, w) = (leave.source, leave.target);
-            let (tail, flip) = if lim[&v] > lim[&w] {
-                (w, true)
-            } else {
-                (v, false)
-            };
-            // is_descendant(_, tail) with the tail's bounds read once.
-            let (tail_low, tail_lim) = (low[&tail], lim[&tail]);
-            let under_tail = |id: NodeId| {
-                let id_lim = lim[&id];
-                tail_low <= id_lim && id_lim <= tail_lim
-            };
-            let Some((enter, _enter_index)) = component_edges
-                .iter()
-                .copied()
-                .enumerate()
-                .filter_map(|(index, edge)| {
-                    let v_descendant = under_tail(edge.source);
-                    let w_descendant = under_tail(edge.target);
-                    if flip != v_descendant || flip == w_descendant {
-                        return None;
-                    }
-                    Some((edge, index))
-                })
-                .min_by_key(|(edge, index)| (rank_slack(&ranks, *edge), *index))
-            else {
-                break;
-            };
-            #[cfg(feature = "diagnostic-traces")]
-            if trace_rank_ops {
-                diagnostics::rank_operation(
-                    "selection",
-                    iterations as isize - 1,
-                    &component_nodes,
-                    &component_edges,
-                    &ranks,
-                    &tree_edge_order,
-                    &cuts,
-                    &parent,
-                    &low,
-                    &lim,
-                    &trace_aliases,
-                    Some(leave_index),
-                    Some(_enter_index),
-                );
-            }
-            tree_edges.remove(leave_index);
-            tree_edge_order.remove(leave_index);
-            tree_edges.push(enter);
-            tree_edge_order.push((enter.source, enter.target));
-            tree_adjacency.rebuild(&tree_edge_order);
-            parent.clear();
-            preorder.clear();
-            postorder.clear();
-            low.clear();
-            lim.clear();
-            walk_tree(
+        exchange_rank_tree(
+            &component,
+            &graphlib_ids,
+            &component_edges,
+            FeasibleRankTree {
                 root,
-                None,
-                &tree_adjacency,
-                &mut parent,
-                &mut low,
-                &mut lim,
-                &mut preorder,
-                &mut postorder,
-                &mut 1,
-            );
-            for &id in preorder.iter().skip(1) {
-                let parent_id = parent[&id];
-                // The first component edge with these endpoints, as find().
-                if let Some(&index) = first_pair_index.get(&(id, parent_id)) {
-                    ranks.insert(id, ranks[&parent_id] - component_edges[index].minlen);
-                } else if let Some(&index) = first_pair_index.get(&(parent_id, id)) {
-                    ranks.insert(id, ranks[&parent_id] + component_edges[index].minlen);
-                }
-            }
-            carried_walk = Some((parent, low, lim, preorder, postorder));
-        }
+                edges: tree_edges,
+                edge_order: tree_edge_order,
+            },
+            &mut ranks,
+            #[cfg(feature = "diagnostic-traces")]
+            trace_rank_ops.then_some(RankTreeTrace {
+                nodes: &component_nodes,
+                aliases: &trace_aliases,
+            }),
+        );
 
         let minimum = component
             .iter()
@@ -2704,200 +2763,22 @@ fn network_simplex_values(
             );
         }
 
-        let mut cut_values = RankCutValues::new(&component, &component_edges);
-        let mut tree_adjacency = RankTreeAdjacency::new(&component, graphlib_ids);
-        tree_adjacency.rebuild(&tree_edge_order);
-        let mut iterations = 0usize;
-        // The walk that ends an exchange is of the tree the next iteration
-        // starts from; carry it over instead of rebuilding the same values.
-        let mut carried_walk = None;
-        loop {
-            iterations += 1;
-            if iterations > component.len().saturating_mul(component_edges.len().max(1)) + 1 {
-                break;
-            }
-            let carried = carried_walk.take();
-            let walk_fresh = carried.is_none();
-            let (mut parent, mut low, mut lim, mut preorder, mut postorder) = carried
-                .unwrap_or_else(|| {
-                    (
-                        BTreeMap::<NodeId, NodeId>::new(),
-                        BTreeMap::<NodeId, usize>::new(),
-                        BTreeMap::<NodeId, usize>::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                });
-            // Keep the recursive accumulator signature aligned with Dagro's
-            // source-shaped hierarchy walk; the arguments are independent
-            // stage state rather than an opaque context object.
-            #[allow(clippy::too_many_arguments)]
-            fn walk_tree(
-                id: NodeId,
-                parent_id: Option<NodeId>,
-                adjacency: &RankTreeAdjacency,
-                parent: &mut BTreeMap<NodeId, NodeId>,
-                low: &mut BTreeMap<NodeId, usize>,
-                lim: &mut BTreeMap<NodeId, usize>,
-                preorder: &mut Vec<NodeId>,
-                postorder: &mut Vec<NodeId>,
-                next: &mut usize,
-            ) {
-                // Dagre's `dfsAssignLowLim` assigns `low` from the current
-                // counter, explores children with that same counter, then
-                // stores `lim` and increments.  Advancing on entry gives a
-                // conventional preorder interval but is observably
-                // different from the upstream low/lim values.
-                let current_low = *next;
-                low.insert(id, current_low);
-                preorder.push(id);
-                if let Some(parent_id) = parent_id {
-                    parent.insert(id, parent_id);
-                }
-                for neighbor in adjacency.neighbors(id) {
-                    if Some(neighbor) == parent_id {
-                        continue;
-                    }
-                    if parent.contains_key(&neighbor) {
-                        continue;
-                    }
-                    walk_tree(
-                        neighbor,
-                        Some(id),
-                        adjacency,
-                        parent,
-                        low,
-                        lim,
-                        preorder,
-                        postorder,
-                        next,
-                    );
-                }
-                lim.insert(id, *next);
-                *next += 1;
-                postorder.push(id);
-            }
-            if walk_fresh {
-                walk_tree(
-                    root,
-                    None,
-                    &tree_adjacency,
-                    &mut parent,
-                    &mut low,
-                    &mut lim,
-                    &mut preorder,
-                    &mut postorder,
-                    &mut 1,
-                );
-            }
-            let leave_index = cut_values.assign(&tree_edges, &parent, &postorder, root);
-            #[cfg(feature = "diagnostic-traces")]
-            let cuts = if trace_rank_ops {
-                cut_values.as_map(&parent)
-            } else {
-                BTreeMap::new()
-            };
-            let Some(leave_index) = leave_index else {
-                #[cfg(feature = "diagnostic-traces")]
-                if trace_rank_ops {
-                    diagnostics::rank_operation(
-                        "complete",
-                        iterations as isize - 1,
-                        &component_nodes,
-                        &component_edges,
-                        &ranks,
-                        &tree_edge_order,
-                        &cuts,
-                        &parent,
-                        &low,
-                        &lim,
-                        trace_aliases,
-                        None,
-                        None,
-                    );
-                }
-                break;
-            };
-            let leave = tree_edges[leave_index];
-            let (v, w) = (leave.source, leave.target);
-            let (tail, flip) = if lim[&v] > lim[&w] {
-                (w, true)
-            } else {
-                (v, false)
-            };
-            // is_descendant(_, tail) with the tail's bounds read once.
-            let (tail_low, tail_lim) = (low[&tail], lim[&tail]);
-            let under_tail = |id: NodeId| {
-                let id_lim = lim[&id];
-                tail_low <= id_lim && id_lim <= tail_lim
-            };
-            let Some((enter, _enter_index)) = component_edges
-                .iter()
-                .copied()
-                .enumerate()
-                .filter_map(|(index, edge)| {
-                    let v_descendant = under_tail(edge.source);
-                    let w_descendant = under_tail(edge.target);
-                    if flip != v_descendant || flip == w_descendant {
-                        return None;
-                    }
-                    Some((edge, index))
-                })
-                .min_by_key(|(edge, index)| (rank_slack(&ranks, *edge), *index))
-            else {
-                break;
-            };
-
-            #[cfg(feature = "diagnostic-traces")]
-            if trace_rank_ops {
-                diagnostics::rank_operation(
-                    "selection",
-                    iterations as isize - 1,
-                    &component_nodes,
-                    &component_edges,
-                    &ranks,
-                    &tree_edge_order,
-                    &cuts,
-                    &parent,
-                    &low,
-                    &lim,
-                    trace_aliases,
-                    Some(leave_index),
-                    Some(_enter_index),
-                );
-            }
-            tree_edges.remove(leave_index);
-            tree_edge_order.remove(leave_index);
-            tree_edges.push(enter);
-            tree_edge_order.push((enter.source, enter.target));
-            tree_adjacency.rebuild(&tree_edge_order);
-            parent.clear();
-            preorder.clear();
-            postorder.clear();
-            low.clear();
-            lim.clear();
-            walk_tree(
+        exchange_rank_tree(
+            &component,
+            graphlib_ids,
+            &component_edges,
+            FeasibleRankTree {
                 root,
-                None,
-                &tree_adjacency,
-                &mut parent,
-                &mut low,
-                &mut lim,
-                &mut preorder,
-                &mut postorder,
-                &mut 1,
-            );
-            for &id in preorder.iter().skip(1) {
-                let parent_id = parent[&id];
-                // The first component edge with these endpoints, as find().
-                if let Some(&index) = first_pair_index.get(&(id, parent_id)) {
-                    ranks.insert(id, ranks[&parent_id] - component_edges[index].minlen);
-                } else if let Some(&index) = first_pair_index.get(&(parent_id, id)) {
-                    ranks.insert(id, ranks[&parent_id] + component_edges[index].minlen);
-                }
-            }
-            carried_walk = Some((parent, low, lim, preorder, postorder));
-        }
+                edges: tree_edges,
+                edge_order: tree_edge_order,
+            },
+            &mut ranks,
+            #[cfg(feature = "diagnostic-traces")]
+            trace_rank_ops.then_some(RankTreeTrace {
+                nodes: &component_nodes,
+                aliases: trace_aliases,
+            }),
+        );
 
         for &id in &component {
             result.insert(id, ranks[&id]);
@@ -13142,10 +13023,50 @@ mod tests {
     }
 
     #[test]
-    fn simplex_cut_values_follow_tree_exchanges_with_sparse_ids() {
-        use super::{RankConstraint, RankCutValues};
-        let [root, a, b, c] = [NodeId::ROOT, NodeId(7), NodeId(42), NodeId(1000)];
-        let edge = |source, target, weight| RankConstraint {
+    fn simplex_subtree_walk_matches_a_full_walk_after_exchanges() {
+        use super::{RankTreeAdjacency, RankTreeWalk};
+        let [root, branch, left, right, leaf, sibling] = [0, 2, 7, 11, 24, u32::MAX].map(NodeId);
+        let ids = [root, branch, left, right, leaf, sibling];
+        let component = ids.into_iter().collect();
+        let keys = ids
+            .into_iter()
+            .zip(["root", "2", "7", "11", "01", "sibling"].map(String::from))
+            .collect();
+        let mut adjacency = RankTreeAdjacency::new(&component, &keys);
+        let mut tree = [
+            (root, sibling),
+            (root, branch),
+            (branch, left),
+            (branch, right),
+            (left, leaf),
+        ];
+        let root = adjacency.indexes[&root];
+        let ancestor = adjacency.indexes[&branch];
+        let mut reused = RankTreeWalk::new(ids.len());
+        adjacency.rebuild(&tree);
+        reused.assign(&adjacency, root);
+
+        for parent in [right, branch, left] {
+            tree[4] = (parent, leaf);
+            adjacency.rebuild(&tree);
+            reused.assign(&adjacency, ancestor);
+
+            let mut full = RankTreeWalk::new(ids.len());
+            full.assign(&adjacency, root);
+            assert_eq!(reused.parent, full.parent);
+            assert_eq!(reused.low, full.low);
+            assert_eq!(reused.lim, full.lim);
+            assert_eq!(reused.preorder(root), full.preorder(root));
+            assert_eq!(reused.preorder(ancestor), full.preorder(ancestor));
+            assert_eq!(reused.postorder, full.postorder);
+        }
+    }
+
+    #[test]
+    fn simplex_cut_values_follow_tree_exchanges() {
+        use super::{IndexedRankConstraint, RankCutValues};
+        let [a, b, c, root] = [0, 1, 2, 3];
+        let edge = |source, target, weight| IndexedRankConstraint {
             source,
             target,
             weight,
@@ -13157,35 +13078,31 @@ mod tests {
             edge(a, c, 3),
             edge(b, c, 5),
         ];
-        let mut cuts = RankCutValues::new(&BTreeSet::from([root, a, b, c]), &edges);
+        let mut cuts = RankCutValues::new(4, &edges);
         let first_tree = [edges[0], edges[1], edges[3]];
-        let first_parent = BTreeMap::from([(a, root), (b, a), (c, b)]);
+        let first_parent = [Some(root), Some(a), Some(b), None];
         assert_eq!(
-            cuts.assign(&first_tree, &first_parent, &[c, b, a, root], root),
+            cuts.assign(&first_tree, &first_parent, &[c, b, a, root]),
             None
         );
-        assert_eq!(cuts.values[cuts.indexes[&a]], Some(0));
-        assert_eq!(cuts.values[cuts.indexes[&b]], Some(5));
-        assert_eq!(cuts.values[cuts.indexes[&c]], Some(8));
+        assert_eq!(cuts.values[a], Some(0));
+        assert_eq!(cuts.values[b], Some(5));
+        assert_eq!(cuts.values[c], Some(8));
 
         // Exchanging b-c for a-c changes the b cut to negative. Selection
         // follows tree insertion order, and no cut from the old tree survives.
         let second_tree = [edges[0], edges[2], edges[1]];
-        let second_parent = BTreeMap::from([(a, root), (b, a), (c, a)]);
+        let second_parent = [Some(root), Some(a), Some(a), None];
         assert_eq!(
-            cuts.assign(&second_tree, &second_parent, &[c, b, a, root], root),
+            cuts.assign(&second_tree, &second_parent, &[c, b, a, root]),
             Some(2)
         );
-        assert_eq!(cuts.values[cuts.indexes[&a]], Some(0));
-        assert_eq!(cuts.values[cuts.indexes[&b]], Some(-3));
-        assert_eq!(cuts.values[cuts.indexes[&c]], Some(8));
+        assert_eq!(cuts.values[a], Some(0));
+        assert_eq!(cuts.values[b], Some(-3));
+        assert_eq!(cuts.values[c], Some(8));
 
-        let isolated = NodeId(9000);
-        let mut cuts = RankCutValues::new(&BTreeSet::from([isolated]), &[]);
-        assert_eq!(
-            cuts.assign(&[], &BTreeMap::new(), &[isolated], isolated),
-            None
-        );
+        let mut cuts = RankCutValues::new(1, &[]);
+        assert_eq!(cuts.assign(&[], &[None], &[0]), None);
     }
     use super::{
         DagreOptions, FitDecoration, FitSide, OutsideDecorations, acyclic_edges,

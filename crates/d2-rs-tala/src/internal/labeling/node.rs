@@ -62,18 +62,21 @@ const CONTAINER_LABEL_ORDER: &[LabelPosition] = &[
     LabelPosition::InsideMiddleCenter,
 ];
 
+const fn position_bit(position: LabelPosition) -> u64 {
+    1 << position as u32
+}
+
 macro_rules! positions {
     ($($position:ident),* $(,)?) => {
-        &[$(LabelPosition::$position),*]
+        0 $(| position_bit(LabelPosition::$position))*
     };
 }
 
 /// The four preference sets returned by TALA's concrete shape implementations.
 ///
-/// Entries and tier ownership are direct translations of the recovered
-/// `shape_*.go` map literals. The caller applies Node/Container base order,
-/// just as `Node.GetLabelPositionPreferencesInTranches` does.
-fn tier_positions(shape: ShapeKind, tier: usize) -> &'static [LabelPosition] {
+/// Go v0.10.0 stores each tier as a bit set. The caller applies the node or
+/// container base order when visiting the positions.
+fn tier_positions(shape: ShapeKind, tier: usize) -> u64 {
     use ShapeKind::*;
     match (shape, tier) {
         (Rectangle | Square | RealSquare | SqlTable | Class | Text | Code, 0) => positions![
@@ -555,22 +558,24 @@ fn tier_positions(shape: ShapeKind, tier: usize) -> &'static [LabelPosition] {
             OutsideLeftBottom,
             OutsideRightBottom,
         ],
-        _ => &[],
+        _ => 0,
     }
 }
 
-pub(super) fn preference_tranches(shape: ShapeKind, is_container: bool) -> [Vec<LabelPosition>; 4] {
+pub(super) fn preference_tranches(
+    shape: ShapeKind,
+    is_container: bool,
+) -> impl Iterator<Item = impl Iterator<Item = LabelPosition>> {
     let base = if is_container {
         CONTAINER_LABEL_ORDER
     } else {
         NODE_LABEL_ORDER
     };
-    std::array::from_fn(|tier| {
+    (0..4).map(move |tier| {
         let positions = tier_positions(shape, tier);
         base.iter()
             .copied()
-            .filter(|position| positions.contains(position))
-            .collect()
+            .filter(move |&position| positions & position_bit(position) != 0)
     })
 }
 
@@ -580,7 +585,6 @@ pub(super) fn preference_tranches(shape: ShapeKind, is_container: bool) -> [Vec<
 /// position remains automatic (not fixed), but later fitting observes it.
 pub(crate) fn default_node_label_position(shape: ShapeKind, is_container: bool) -> LabelPosition {
     preference_tranches(shape, is_container)
-        .into_iter()
         .flatten()
         .next()
         .unwrap_or(LabelPosition::Unset)
@@ -588,12 +592,12 @@ pub(crate) fn default_node_label_position(shape: ShapeKind, is_container: bool) 
 
 /// Translation of recovered `Node.Compare` for label positions.
 ///
-/// Shape preference maps are checked in tier order and later membership wins,
+/// Shape preference sets are checked in tier order and later membership wins,
 /// matching the Go assignments even if a concrete shape repeats a position.
 pub(super) fn label_preference_score(shape: ShapeKind, position: LabelPosition) -> i8 {
     let mut score = -1;
     for tier in 0..4 {
-        if tier_positions(shape, tier).contains(&position) {
+        if tier_positions(shape, tier) & position_bit(position) != 0 {
             score = tier as i8 + 1;
         }
     }
@@ -924,10 +928,7 @@ fn place_icon(
         obstacles.push(rect);
     }
     let mut best = None::<(usize, LabelPosition, Rect)>;
-    for position in preference_tranches(value.shape, value.is_container)
-        .into_iter()
-        .flatten()
-    {
+    for position in preference_tranches(value.shape, value.is_container).flatten() {
         let icon_size = icon_size(graph, node, position);
         let size = Size {
             width: icon_size,
@@ -1423,10 +1424,11 @@ mod tests {
 
     #[test]
     fn c4_person_keeps_all_four_recovered_label_preference_sets() {
+        use LabelPosition::*;
         let expected: [&[LabelPosition]; 4] = [
-            positions![InsideMiddleCenter],
-            positions![InsideTopCenter, InsideBottomCenter],
-            positions![
+            &[InsideMiddleCenter],
+            &[InsideTopCenter, InsideBottomCenter],
+            &[
                 InsideBottomLeft,
                 InsideBottomRight,
                 InsideTopLeft,
@@ -1434,7 +1436,7 @@ mod tests {
                 InsideMiddleLeft,
                 InsideMiddleRight,
             ],
-            positions![
+            &[
                 OutsideTopCenter,
                 OutsideBottomCenter,
                 OutsideBottomLeft,
@@ -1451,14 +1453,15 @@ mod tests {
         ];
         for (tier, expected_positions) in expected.into_iter().enumerate() {
             let actual = tier_positions(ShapeKind::C4Person, tier);
-            assert_eq!(actual.len(), expected_positions.len(), "tier {tier}");
-            for position in expected_positions {
-                assert_eq!(
-                    actual
-                        .iter()
-                        .filter(|candidate| *candidate == position)
-                        .count(),
-                    1,
+            assert_eq!(
+                actual.count_ones() as usize,
+                expected_positions.len(),
+                "tier {tier}"
+            );
+            for &position in expected_positions {
+                assert_ne!(
+                    actual & position_bit(position),
+                    0,
                     "tier {tier} position {position:?}"
                 );
             }

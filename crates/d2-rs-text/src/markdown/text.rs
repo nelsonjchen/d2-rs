@@ -19,6 +19,84 @@ impl Index {
     pub const fn new(start: isize, stop: isize) -> Self {
         Self { start, stop }
     }
+
+    pub const fn is_empty(self) -> bool {
+        self.start >= self.stop
+    }
+
+    pub fn bytes(self, source: &[u8]) -> &[u8] {
+        &source[usize::try_from(self.start).unwrap()..usize::try_from(self.stop).unwrap()]
+    }
+
+    pub fn decoded(self, source: &[u8]) -> Cow<'_, [u8]> {
+        super::html::decode_inline_value(self.bytes(source))
+    }
+}
+
+/// A Goldmark multiline value, with space for the common single-range case.
+/// The zero value represents an owned empty string.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceRanges {
+    #[default]
+    Empty,
+    Single(Index),
+    Multiple(Vec<Index>),
+}
+
+impl SourceRanges {
+    pub fn from_index(index: Index) -> Self {
+        if index == Index::default() {
+            Self::Empty
+        } else {
+            Self::Single(index)
+        }
+    }
+
+    pub fn push(&mut self, index: Index) {
+        match self {
+            Self::Empty => *self = Self::from_index(index),
+            Self::Single(first) => *self = Self::Multiple(vec![*first, index]),
+            Self::Multiple(indices) => indices.push(index),
+        }
+    }
+
+    pub fn indices(&self) -> &[Index] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(index) => std::slice::from_ref(index),
+            Self::Multiple(indices) => indices,
+        }
+    }
+
+    pub fn bytes<'a>(&self, source: &'a [u8]) -> Cow<'a, [u8]> {
+        match self.indices() {
+            [] => Cow::Borrowed(&[]),
+            [index] => Cow::Borrowed(index.bytes(source)),
+            indices => Cow::Owned(
+                indices
+                    .iter()
+                    .flat_map(|index| index.bytes(source))
+                    .copied()
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn decoded<'a>(&self, source: &'a [u8]) -> Cow<'a, [u8]> {
+        let indices = self.indices();
+        let Some(first) = indices.first() else {
+            return Cow::Borrowed(&[]);
+        };
+        if indices.windows(2).all(|pair| pair[0].stop == pair[1].start) {
+            let range = Index::new(first.start, indices[indices.len() - 1].stop);
+            return range.decoded(source);
+        }
+        let mut decoded = Vec::new();
+        for index in indices {
+            decoded.extend_from_slice(&index.decoded(source));
+        }
+        Cow::Owned(decoded)
+    }
 }
 
 /// A range of source bytes with synthetic indentation and an optional EOF newline.
@@ -32,24 +110,30 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// Source-backed value, preserving Go append writes and slice aliases.
+    pub const fn index(self) -> Index {
+        Index::new(self.start, self.stop)
+    }
+
+    /// Borrows the source when the segment needs no synthetic bytes.
     pub fn value_shared(&self, source: &Bytes) -> Bytes {
         let start = usize::try_from(self.start).unwrap();
         let stop = usize::try_from(self.stop).unwrap();
-        let mut result = if self.padding == 0 {
-            source.slice(start, stop)
-        } else {
-            let padding = usize::try_from(self.padding).unwrap();
-            let mut bytes = vec![b' '; padding];
-            bytes.extend_from_slice(&source.slice(start, stop).bytes());
-            Bytes::with_capacity(&bytes, padding + stop - start + 1)
-        };
-        let newline =
-            self.force_newline && !result.is_empty() && result.bytes().last() != Some(&b'\n');
-        if newline {
-            result = result.append_byte(b'\n');
+        let slice = source.slice(start, stop);
+        if self.padding == 0 {
+            if self.force_newline && !slice.is_empty() && slice.bytes().last() != Some(&b'\n') {
+                return Bytes::with_capacity(&slice.bytes(), slice.len() + 1).append_byte(b'\n');
+            }
+            return slice;
         }
-        result
+        let padding = usize::try_from(self.padding).unwrap();
+        let capacity = padding + slice.len() + 1;
+        let mut bytes = Vec::with_capacity(capacity);
+        bytes.resize(padding, b' ');
+        bytes.extend_from_slice(&slice.bytes());
+        if self.force_newline && bytes.last() != Some(&b'\n') {
+            bytes.push(b'\n');
+        }
+        Bytes::with_capacity(&bytes, capacity)
     }
     pub const fn new(start: isize, stop: isize) -> Self {
         Self::with_padding(start, stop, 0)

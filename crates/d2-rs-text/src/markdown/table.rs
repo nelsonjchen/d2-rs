@@ -233,59 +233,36 @@ impl Context {
 impl Context {
     /// Goldmark tableASTTransformer.Transform. Consume the deferred records
     /// before walking, including records whose cells are no longer attached.
-    pub fn transform_table_escaped_pipes(&mut self) {
-        let Some(mut entries) = self.escaped_pipe_cells.take() else {
+    pub fn transform_table_escaped_pipes(&mut self, source: &[u8]) {
+        let Some(entries) = self.escaped_pipe_cells.take() else {
             return;
         };
-        for index in 0..entries.len() {
-            if !entries[index].transformed {
-                self.transform_table_pipe_subtree(entries[index].cell, &mut entries);
+        for entry in entries {
+            if !entry.transformed {
+                self.transform_table_pipe_subtree(entry.cell, source);
             }
         }
     }
 
-    fn transform_table_pipe_subtree(&mut self, node: NodeId, entries: &mut [EscapedPipeCell]) {
-        if matches!(self.arena.node(node).data, NodeKind::CodeSpan) {
-            let mut child = self.arena.node(node).first;
-            while let Some(original) = child {
-                child = self.arena.node(original).next;
-                let NodeKind::Text(text) = &self.arena.node(original).data else {
-                    continue;
-                };
-                // Upstream keeps the original segment pointer for membership
-                // checks even after replacing the current tail multiple times.
-                let original_segment = text.segment;
-                let mut tail = original;
-                for entry in entries.iter_mut() {
-                    for &position in &entry.positions {
-                        if original_segment.start <= position && position < original_segment.stop {
-                            let NodeKind::Text(text) = &self.arena.node(tail).data else {
-                                unreachable!()
-                            };
-                            let segment = text.segment;
-                            let first = self.arena.insert(NodeKind::Text(super::inline::Text {
-                                segment: segment.with_stop(position),
-                                raw: true,
-                                ..Default::default()
-                            }));
-                            let second = self.arena.insert(NodeKind::Text(super::inline::Text {
-                                segment: segment.with_start(position + 1),
-                                raw: true,
-                                ..Default::default()
-                            }));
-                            self.arena.insert_after(node, tail, first);
-                            self.arena.insert_after(node, first, second);
-                            self.arena.remove_child(node, tail);
-                            tail = second;
-                            entry.transformed = true;
-                        }
-                    }
+    fn transform_table_pipe_subtree(&mut self, node: NodeId, source: &[u8]) {
+        use super::inline::CodeSpanValue;
+        if let NodeKind::CodeSpan { value } = &mut self.arena.node_mut(node).data {
+            let normalized = value.normalized(source);
+            let mut unescaped = Vec::with_capacity(normalized.len());
+            for chunk in normalized.split_inclusive(|&byte| byte == b'|') {
+                if let Some(prefix) = chunk.strip_suffix(b"\\|") {
+                    unescaped.extend_from_slice(prefix);
+                    unescaped.push(b'|');
+                } else {
+                    unescaped.extend_from_slice(chunk);
                 }
             }
+            *value = CodeSpanValue::Owned(unescaped);
+            return;
         }
         let mut child = self.arena.node(node).first;
         while let Some(id) = child {
-            self.transform_table_pipe_subtree(id, entries);
+            self.transform_table_pipe_subtree(id, source);
             child = self.arena.node(id).next;
         }
     }

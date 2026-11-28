@@ -278,7 +278,7 @@ fn url_reference<'a>(suffix: &[u8], rune: &'a mut [u8; 4]) -> Option<(usize, &'a
 }
 
 // Goldmark v2's DefaultDecoder decodes escapes and references in source order.
-fn decode_url_destination(source: &[u8]) -> Cow<'_, [u8]> {
+pub(super) fn decode_inline_value(source: &[u8]) -> Cow<'_, [u8]> {
     let mut decoded = Vec::new();
     let mut pending = 0;
     let mut at = 0;
@@ -310,7 +310,7 @@ fn decode_url_destination(source: &[u8]) -> Cow<'_, [u8]> {
 
 fn url_escape(input: &[u8], resolve: bool) -> Cow<'_, [u8]> {
     let value = if resolve {
-        decode_url_destination(input)
+        decode_inline_value(input)
     } else {
         Cow::Borrowed(input)
     };
@@ -470,9 +470,9 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
             render_lines(&lines, source, output);
             output.push_str("</code></pre>\n");
         }
-        NodeKind::CodeSpan => {
+        NodeKind::CodeSpan { value } => {
             output.push_str("<code>");
-            render_children(context, node, source, output);
+            escape_raw(&value.normalized(source), output);
             output.push_str("</code>");
         }
         NodeKind::Emphasis { level, .. } => {

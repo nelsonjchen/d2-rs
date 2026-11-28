@@ -3,10 +3,13 @@
 //! `scripts/regen-fixtures.py` (see docs/FIXTURES.md).
 #![cfg(feature = "oracle-fixtures")]
 use d2_rs_text::markdown::block_reader::BlockReader as Reader;
-use d2_rs_text::markdown::closure::FindClosureOptions;
+use d2_rs_text::markdown::text::Index;
 use d2_rs_text::markdown::text::Segment;
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+#[path = "support/reader_value.rs"]
+mod reader_value;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -17,13 +20,11 @@ struct Operation {
     #[serde(default)]
     closer: u8,
     #[serde(default)]
-    options: FindClosureOptions,
-    #[serde(default)]
     n: isize,
     #[serde(default)]
     padding: isize,
     #[serde(default)]
-    segment: Segment,
+    segment: Index,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -62,14 +63,9 @@ fn evaluate(q: &Request) -> Value {
     rows.push(snapshot(&mut r, q.peek_line, Value::Null));
     for op in &q.operations {
         let value = match op.kind.as_str() {
-            "value" => json!(hex(&r.value(op.segment))),
-            "code-span" => {
-                serde_json::to_value(d2_rs_text::markdown::inline::parse_code_span(&mut r)).unwrap()
-            }
-            "closure" => {
-                let segments = r.find_closure(op.opener, op.closer, op.options);
-                json!({"ok":segments.is_some(),"segments":segments})
-            }
+            "value" => reader_value::ranges(&r.value_between(op.segment), &source),
+            "code-span" => reader_value::code_span(&mut r, &source),
+            "closure" => reader_value::closure(&mut r, op.opener, op.closer, &source),
             "advance" => {
                 r.advance(op.n);
                 Value::Null

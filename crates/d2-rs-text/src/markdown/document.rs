@@ -1161,6 +1161,6 @@ pub fn parse_document(source: &[u8]) -> (Context, NodeId) {
         }
     }
     append_table_inlines(&mut context, root, source);
-    context.transform_table_escaped_pipes();
+    context.transform_table_escaped_pipes(source);
     (context, root)
 }

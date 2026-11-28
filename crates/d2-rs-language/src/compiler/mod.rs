@@ -32,7 +32,9 @@ mod near_validation;
 mod recursive_edge_selector;
 mod scheduler;
 mod source_graph;
+mod spread_deletions;
 mod style_colors;
+mod substitution_maps;
 pub use source_graph::{
     find_board_base_ast, source_graph_json, source_graph_json_and_format,
     source_graph_json_with_context,
@@ -103,6 +105,7 @@ pub struct Compiler {
     pub(crate) import_opener: Option<imports::ImportOpener>,
     pub untranslated: Vec<UntranslatedFeature>,
     array_views: HashMap<NodeId, arrays::ArrayView>,
+    spread_deletions: Option<spread_deletions::SpreadDeletions>,
     #[cfg(feature = "compiler-trace")]
     pub key_trace: Vec<KeyTrace>,
     pub errors: Vec<d2_rs_core::ast::Error>,

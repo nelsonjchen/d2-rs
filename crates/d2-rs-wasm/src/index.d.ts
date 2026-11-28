@@ -19,6 +19,7 @@ export interface Runtime {
   compile_d2_public_target_json(source: string, optionsJson: string): string;
   prepare_d2_public_compile_request_json(requestJson: string): string;
   prepare_d2_public_svg_request_json(requestJson: string): string;
+  render_d2_public_source_svg?(source: string, optionsJson: string): string | undefined;
   parse_d2_source(source: string, optionsJson: string): string;
   format_d2_source(source: string, optionsJson: string): string;
   layout_d2_source(source: string, optionsJson: string): string;

@@ -278,7 +278,7 @@ fn evaluate(q: &Request) -> Value {
             let mut data = json!({"children":children,"count":n.child_count});
             match &n.data {
                 NodeKind::Container => data["kind"] = json!("root"),
-                NodeKind::CodeSpan => data["kind"] = json!("code"),
+                NodeKind::CodeSpan { .. } => data["kind"] = json!("code"),
                 NodeKind::Text(t) => {
                     data["kind"] = json!("text");
                     data["segment"] = json!(t.segment);

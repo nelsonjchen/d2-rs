@@ -108,26 +108,18 @@ fn escaped_pipes_are_removed_only_inside_code_spans() {
     }
     assert!(c.escaped_pipe_cells.is_some());
     let second_before = c.arena.node(second).first;
-    c.transform_table_escaped_pipes();
+    c.transform_table_escaped_pipes(source);
     assert!(c.escaped_pipe_cells.is_none());
     assert_eq!(c.arena.node(second).first, second_before);
     let code = c.arena.node(first).first.unwrap();
-    assert!(matches!(c.arena.node(code).data, NodeKind::CodeSpan));
-    let mut child = c.arena.node(code).first;
-    let mut value = Vec::new();
-    let mut segments = Vec::new();
-    while let Some(id) = child {
-        let NodeKind::Text(t) = &c.arena.node(id).data else {
-            panic!()
-        };
-        assert!(t.raw);
-        segments.push(t.segment);
-        value.extend_from_slice(&source[t.segment.start as usize..t.segment.stop as usize]);
-        child = c.arena.node(id).next;
-    }
-    assert_eq!(value, b"a|b|c");
-    assert_eq!(segments.len(), 3);
-    let children_before = c.arena.node(code).first;
-    c.transform_table_escaped_pipes();
-    assert_eq!(c.arena.node(code).first, children_before);
+    let NodeKind::CodeSpan { value } = &c.arena.node(code).data else {
+        panic!("expected a code span");
+    };
+    // Goldmark v2.1.16 extension/table.go replaces the span with an owned value.
+    assert_eq!(
+        value,
+        &d2_rs_text::markdown::inline::CodeSpanValue::Owned(b"a|b|c".to_vec())
+    );
+    c.transform_table_escaped_pipes(source);
+    assert_eq!(c.arena.node(first).first, Some(code));
 }

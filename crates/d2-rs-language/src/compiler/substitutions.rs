@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Scope lookup and IR substitution from pinned d2ir/compile.go.
-use super::{Compiler, edge_creation::error};
+use super::{
+    Compiler,
+    edge_creation::error,
+    substitution_maps::{SubstitutionOrders, SubstitutionSite},
+};
 use d2_rs_core::{
     ast::{self, Shared},
     ir::*,
@@ -57,6 +61,7 @@ struct SubstitutionState {
     visited: HashSet<NodeId>,
     scalars: HashMap<NodeId, ScalarResolution>,
     maps_without_spreads: HashMap<NodeId, u64>,
+    orders: SubstitutionOrders,
 }
 
 struct SubstitutionFrame {
@@ -180,6 +185,7 @@ impl Compiler {
         source: Shared<ast::Map>,
         scope: Shared<ast::Map>,
     ) {
+        self.spread_deletions.get_or_insert_default();
         let source_node = ast::Child::Substitution(substitution.clone());
         if !self.glob_ref_context_stack.is_empty()
             && (!self.reserve_glob_generated_field_work(dst, Some(&source_node))
@@ -744,7 +750,6 @@ impl Compiler {
                 return Err(VariableRead::Failed);
             }
             if !quoted
-                && spread
                 && let Some(composite) = composite
                 && !state.visited.contains(&composite)
             {
@@ -752,10 +757,16 @@ impl Compiler {
                 // copying map fields or sharing array elements.
                 let source = ast::Child::Substitution(sub.clone());
                 let walk_scope = match (self.arena.node(node), self.arena.node(composite)) {
-                    (Node::Field(_), Node::Map(_)) => (!self
-                        .has_unresolved_map_spread(composite, &mut state.maps_without_spreads))
-                    .then_some(scope),
-                    (Node::Scalar(_), Node::Array(_)) => {
+                    (Node::Field(_), Node::Map(_)) if spread || self.arena.map(node).is_some() => {
+                        (!spread
+                            || !self.has_unresolved_map_spread(
+                                composite,
+                                &mut state.maps_without_spreads,
+                            ))
+                        .then_some(scope)
+                    }
+                    (Node::Edge(_), Node::Map(_)) => Some(scope),
+                    (Node::Scalar(_), Node::Array(_)) if spread => {
                         if !self.reserve_variable(Some(&source), 1) {
                             return Err(VariableRead::Failed);
                         }
@@ -825,12 +836,15 @@ impl Compiler {
                                 self.errors.push(error(&ast::Child::Substitution(sub.clone()), format!("cannot spread composite variable \"{name}\" before its spread substitutions are resolved")));
                                 return Err(VariableRead::Failed);
                             }
-                            if !self.reserve_variable_copy(
-                                &ast::Child::Substitution(sub.clone()),
-                                resolved_map,
-                            ) {
+                            let source = ast::Child::Substitution(sub.clone());
+                            if !self.reserve_variable_copy(&source, resolved_map) {
                                 return Err(VariableRead::Failed);
                             }
+                            let Some(resolved_map) =
+                                self.apply_spread_deletions(resolved_map, node, &source)
+                            else {
+                                return Err(VariableRead::Failed);
+                            };
                             self.arena
                                 .expand_substitution(map, resolved_map, node, true);
                         }
@@ -916,8 +930,25 @@ impl Compiler {
                 }
             }
             if let Some(composite) = composite.filter(|_| !spread) {
-                match self.arena.node_mut(node) {
-                    Node::Field(_) => self.arena.set_composite(node, Some(composite)),
+                let site = SubstitutionSite::new(frame.primary, ast::Child::Substitution(sub));
+                match self.arena.node(node) {
+                    Node::Field(_) => {
+                        if let Some(base) = self.arena.map(node)
+                            && let Some(template) = self.arena.map(composite)
+                        {
+                            if !self.merge_substitution_map(
+                                node,
+                                base,
+                                template,
+                                &site,
+                                &mut state.orders,
+                            ) {
+                                return Err(VariableRead::Failed);
+                            }
+                        } else {
+                            self.arena.set_composite(node, Some(composite));
+                        }
+                    }
                     Node::Edge(_) => {
                         let Some(map) = self.arena.map(composite) else {
                             self.substitution_error(
@@ -926,10 +957,26 @@ impl Compiler {
                             );
                             return Err(VariableRead::Failed);
                         };
-                        let Node::Edge(e) = self.arena.node_mut(node) else {
-                            unreachable!()
-                        };
-                        e.map = Some(map);
+                        if let Some(base) = self.arena.map(node) {
+                            if !self.merge_substitution_map(
+                                node,
+                                base,
+                                map,
+                                &site,
+                                &mut state.orders,
+                            ) {
+                                return Err(VariableRead::Failed);
+                            }
+                        } else {
+                            if !self.reserve_variable_copy(&site.source, map) {
+                                return Err(VariableRead::Failed);
+                            }
+                            let copy = state.orders.copy(&mut self.arena, &site, map, node);
+                            let Node::Edge(e) = self.arena.node_mut(node) else {
+                                unreachable!()
+                            };
+                            e.map = Some(copy);
+                        }
                     }
                     _ => {}
                 }

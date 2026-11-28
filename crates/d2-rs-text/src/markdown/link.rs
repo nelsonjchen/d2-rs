@@ -2,7 +2,7 @@
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
 // Goldmark v1.8.5 parser/link.go parseLinkDestination and parseLinkTitle.
-use super::{block_reader::BlockReader, bytes::Bytes, closure::FindClosureOptions, text::is_space};
+use super::{block_reader::BlockReader, bytes::Bytes, closure::find_closure, text::is_space};
 
 /// Parse on the block reader used by inline links and reference definitions.
 /// The value and success flag are separate: failure may retain an empty slice.
@@ -55,8 +55,6 @@ pub fn parse_link_destination(block: &mut BlockReader<'_>) -> (Option<Bytes>, bo
     (Some(line.slice(0, i)), i != 0)
 }
 
-/// Title bytes are copied from block segments, as in the original block-reader
-/// path. Allocation capacity is not part of this result's API.
 pub fn parse_link_title(block: &mut BlockReader<'_>) -> (Option<Vec<u8>>, bool) {
     block.skip_spaces();
     let opener = block.peek();
@@ -65,23 +63,13 @@ pub fn parse_link_title(block: &mut BlockReader<'_>) -> (Option<Vec<u8>>, bool) 
     }
     let closer = if opener == b'(' { b')' } else { opener };
     block.advance(1);
-    let segments = block.find_closure(
-        opener,
-        closer,
-        FindClosureOptions {
-            newline: true,
-            advance: true,
-            ..FindClosureOptions::default()
-        },
-    );
-    let Some(segments) = segments else {
+    let Some(value) = find_closure(block, opener, closer) else {
         return (None, false);
     };
-    let mut value = Vec::new();
-    for segment in segments {
-        value.extend_from_slice(&block.value(segment));
-    }
-    (Some(value), true)
+    (
+        Some(value.bytes(&block.source().bytes()).into_owned()),
+        true,
+    )
 }
 
 /// Parsed reference before paragraph extraction and context registration.
@@ -124,15 +112,10 @@ pub fn parse_link_reference_definition(
     }
     let first_segment = block.position().1;
     block.advance(pos as isize + 1);
-    let options = FindClosureOptions {
-        newline: true,
-        advance: true,
-        ..Default::default()
-    };
-    let Some(segments) = block.find_closure(b'[', b']', options) else {
+    let Some(label) = find_closure(block, b'[', b']') else {
         return failed();
     };
-    let label: Vec<u8> = segments.into_iter().flat_map(|s| block.value(s)).collect();
+    let label = label.bytes(&block.source().bytes()).into_owned();
     if label.iter().all(|&b| is_space(b)) || block.peek() != b':' {
         return failed();
     }
@@ -166,24 +149,26 @@ pub fn parse_link_reference_definition(
     if spaces == 0 {
         return failed();
     }
+    let saved = block.position();
     block.advance(1);
     let closer = if opener == b'(' { b')' } else { opener };
-    let Some(segments) = block.find_closure(opener, closer, options) else {
+    let Some(title) = find_closure(block, opener, closer) else {
         if !is_newline {
             return failed();
         }
-        block.advance_line();
+        block.set_position(saved.0, saved.1);
         return (make(None), start_line, end_line + 1);
     };
-    let title = segments.into_iter().flat_map(|s| block.value(s)).collect();
     let (line, _) = block.peek_line();
     if line.is_some_and(|v| !v.bytes().iter().all(|&b| is_space(b))) {
         return if is_newline {
-            (make(Some(title)), start_line, end_line)
+            block.set_position(saved.0, saved.1);
+            (make(None), start_line, end_line + 1)
         } else {
             failed()
         };
     }
+    let title = title.bytes(&block.source().bytes()).into_owned();
     (make(Some(title)), start_line, block.position().0 + 1)
 }
 

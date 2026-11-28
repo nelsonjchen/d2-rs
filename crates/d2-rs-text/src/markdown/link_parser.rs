@@ -6,10 +6,10 @@ use super::{
     arena::NodeId,
     block_reader::BlockReader,
     bytes::Bytes,
-    closure::FindClosureOptions,
+    closure::find_closure,
     context::{Context, NodeKind},
     link::{normalize_reference_label, parse_link_destination, parse_link_title},
-    text::{Segment, is_space},
+    text::{Index, is_space},
 };
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, rc::Rc};
@@ -110,24 +110,20 @@ impl Context {
     ) -> (Option<NodeId>, bool) {
         let original = block.position().1;
         block.advance(1);
-        let Some(segments) = block.find_closure(
-            b'[',
-            b']',
-            FindClosureOptions {
-                newline: true,
-                advance: true,
-                ..Default::default()
-            },
-        ) else {
+        let Some(value) = find_closure(block, b'[', b']') else {
             return (None, false);
         };
-        let mut value: Vec<u8> = segments.into_iter().flat_map(|s| block.value(s)).collect();
+        let source = block.source();
+        let source = source.bytes();
+        let mut value = value.bytes(&source);
         let mut typ = 1;
         if value.iter().all(|&b| is_space(b)) {
-            value = block.value(Segment::new(
-                self.link_label(last).segment.stop,
-                original.start - 1,
-            ));
+            value = block
+                .value_between(Index::new(
+                    self.link_label(last).segment.stop,
+                    original.start - 1,
+                ))
+                .bytes(&source);
             typ = 2;
         }
         if value.len() > 999 {
@@ -142,7 +138,10 @@ impl Context {
         self.arena.node_mut(link).data = NodeKind::Link(Link {
             destination: r.destination.clone(),
             title: r.title.clone(),
-            reference: Some(Rc::new(RefCell::new(ReferenceLink { typ, value }))),
+            reference: Some(Rc::new(RefCell::new(ReferenceLink {
+                typ,
+                value: value.into_owned(),
+            }))),
             position: -1,
         });
         (Some(link), true)
@@ -186,11 +185,15 @@ impl Context {
             link
         } else {
             block.set_position(saved.0, saved.1);
-            let value = block.value(Segment::new(
-                self.link_label(last).segment.stop,
-                segment.start,
-            ));
-            if value.len() > 999 {
+            let source = block.source();
+            let source = source.bytes();
+            let value = block
+                .value_between(Index::new(
+                    self.link_label(last).segment.stop,
+                    segment.start,
+                ))
+                .bytes(&source);
+            if value.is_empty() || value.len() > 999 {
                 self.failed_link_label(last);
                 return None;
             }
@@ -204,7 +207,10 @@ impl Context {
             self.arena.node_mut(link).data = NodeKind::Link(Link {
                 destination: r.destination.clone(),
                 title: r.title.clone(),
-                reference: Some(Rc::new(RefCell::new(ReferenceLink { typ: 3, value }))),
+                reference: Some(Rc::new(RefCell::new(ReferenceLink {
+                    typ: 3,
+                    value: value.into_owned(),
+                }))),
                 position: -1,
             });
             link
