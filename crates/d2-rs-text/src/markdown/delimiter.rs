@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0 AND MIT
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
-// Goldmark v1.8.5 parser/delimiter.go ScanDelimiter and scalar methods.
-use super::{reader::decode_rune, text::Segment};
+// Goldmark v2.1.16 parser/delimiter.go ParseDelimiter and scalar methods.
+use super::{reader::decode_rune, text::Index};
 use serde::{Deserialize, Serialize};
 mod unicode;
 
@@ -13,13 +13,19 @@ pub struct Delimiter {
     pub length: isize,
     pub original_length: isize,
     pub char: u8,
-    pub segment: Segment,
+    #[serde(alias = "segment")]
+    pub index: Index,
+}
+
+pub enum DelimiterRun<T> {
+    Delimiter(T),
+    Text(isize),
 }
 
 impl Delimiter {
     pub fn consume_characters(&mut self, n: isize) {
         self.length -= n;
-        self.segment = self.segment.with_stop(self.segment.start + self.length);
+        self.index.stop = self.index.start + self.length;
     }
     pub fn calc_consumption(&self, closer: &Self) -> isize {
         if (self.can_close || closer.can_open)
@@ -37,30 +43,31 @@ impl Delimiter {
 }
 
 fn classes(rune: i32) -> (bool, bool) {
-    let flags = if rune >= 0 {
-        let r = rune as u32;
-        let i = unicode::RANGES.partition_point(|row| row.1 < r);
-        unicode::RANGES
-            .get(i)
-            .filter(|row| row.0 <= r)
-            .map_or(0, |row| row.2)
-    } else {
-        0
-    };
-    // Preserve Goldmark's signed <=256 test followed by conversion to byte.
-    let byte_space = rune <= 256 && matches!(rune as u8, b'\t' | b'\n' | b'\r' | b' ');
-    (flags & 1 != 0, byte_space || flags & 2 != 0)
+    if rune < 0x80 {
+        let byte = rune as u8;
+        return (
+            byte.is_ascii_punctuation(),
+            matches!(byte, b' ' | b'\t') || matches!(rune, 10 | 13),
+        );
+    }
+    let r = rune as u32;
+    let i = unicode::RANGES.partition_point(|row| row.1 < r);
+    let flags = unicode::RANGES
+        .get(i)
+        .filter(|row| row.0 <= r)
+        .map_or(0, |row| row.2);
+    (flags & 1 != 0, flags & 2 != 0)
 }
 
-/// Scan a nonempty line using the processor's delimiter-byte set. Linked
-/// delimiter processing and inline-node rewrites remain separate work.
+/// Scan a line using the processor's delimiter-byte set. The returned index
+/// is relative to the start of the line.
 pub fn scan_delimiter(
     line: &[u8],
     before: i32,
     minimum: isize,
     allowed: &[u8],
-) -> Option<Delimiter> {
-    let byte = line[0];
+) -> Option<DelimiterRun<Delimiter>> {
+    let byte = *line.first()?;
     if !allowed.contains(&byte) {
         return None;
     }
@@ -90,12 +97,15 @@ pub fn scan_delimiter(
     } else {
         (left, right)
     };
-    Some(Delimiter {
+    if !can_open && !can_close {
+        return Some(DelimiterRun::Text(length as isize));
+    }
+    Some(DelimiterRun::Delimiter(Delimiter {
         can_open,
         can_close,
         length: length as isize,
         original_length: length as isize,
         char: byte,
-        segment: Segment::default(),
-    })
+        index: Index::new(0, length as isize),
+    }))
 }

@@ -202,12 +202,13 @@ pub(super) fn rename(
                 options.board_path.join(" ")
             ))
         })?;
-    let mut selected_name = new_name.to_owned();
+    let selected_name;
     if key.edges.as_ref().is_some_and(|edges| !edges.is_empty()) && key.edge_key.is_none() {
         let mut replacement =
             parse_map_key(new_name.as_bytes()).map_err(|e| fail(e.to_string()))?;
         replacement.key = key.key;
         key = replacement;
+        selected_name = new_name.to_owned();
     } else {
         if is_reserved_keyword(new_name) {
             return Err(fail(format!(
@@ -215,40 +216,28 @@ pub(super) fn rename(
                 d2_rs_core::quote_go_bytes(new_name.as_bytes())
             )));
         }
-        if let Some(path) = &key.key {
-            let parts = path.read().string_ida().unwrap_or_default();
-            let object = field(&compiler.arena, board_root, &parts)
-                .ok_or_else(|| fail("key does not exist".into()))?;
-            // The source first attempts generateUniqueKey on the supplied
-            // name in the board root, ignoring the object being renamed.
-            // Invalid key syntax is allowed here: RawString quotes it below.
-            if let Ok(requested) = checked_object_path(new_name) {
-                let selected = unique_path_with_policy(
-                    &compiler.arena,
-                    board_root,
-                    &requested,
-                    new_name,
-                    Some(object),
-                    &[],
-                );
-                selected_name = format_path(&selected);
-            }
-        }
         let path = key
             .key
             .as_ref()
             .ok_or_else(|| fail("key does not exist".into()))?;
-        let mut parts = path
+        let mut requested = path
             .read()
-            .path
-            .as_ref()
-            .map(|p| p.iter().map(|slot| slot.read().clone()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        let last = parts
-            .last_mut()
+            .string_ida()
             .ok_or_else(|| fail("key does not exist".into()))?;
-        *last = Some(Shared::new(ast::raw_string_box(&selected_name, true)));
-        path.write().path = Some(parts.into());
+        let object = field(&compiler.arena, board_root, &requested)
+            .ok_or_else(|| fail("key does not exist".into()))?;
+        let last = requested.len() - 1;
+        requested[last] = new_name.to_owned();
+        let selected = unique_path_with_policy(
+            &compiler.arena,
+            board_root,
+            &requested,
+            &format_path(&requested),
+            Some(object),
+            &[],
+        );
+        selected_name = selected.into_iter().last().unwrap();
+        *path.read().last().unwrap().write() = ast::raw_string_box(&selected_name, true);
     }
     let destination = format_key(&key);
     let moved = prepare(map, spelling, &destination, false, options).map_err(|error| {

@@ -182,6 +182,18 @@ impl NodeNearMap {
         })
     }
 
+    pub(super) fn any_node(&self, predicate: impl FnMut(NodeId) -> bool) -> bool {
+        self.storage.as_ref().is_some_and(|storage| {
+            storage
+                .read()
+                .expect("near map read")
+                .slots
+                .iter()
+                .filter_map(|slot| slot.flatten())
+                .any(predicate)
+        })
+    }
+
     fn cursor_end(&self) -> usize {
         self.storage.as_ref().map_or(0, |storage| {
             let slots = storage.read().expect("near map read");

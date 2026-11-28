@@ -33,8 +33,8 @@ fn assert_elk_svg(source: &str, expected: &[(&str, &str)]) {
 
 #[test]
 fn elk_nested_crossings_keep_saved_long_edge_targets() {
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
-    // elk-go v0.2.0 intermediate/sort_by_input_model.go LongEdgeTargetNode
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
+    // elk-go v0.3.2 intermediate/sort_by_input_model.go LongEdgeTargetNode
     // checks the helper's saved target before walking its outgoing edges.
     assert_elk_svg(
         "b.n3 -> a.c.a.n17\nb.a.b.n13 -> c.n2\na.b.n40 -> b.n3: e24\n\
@@ -42,19 +42,19 @@ fn elk_nested_crossings_keep_saved_long_edge_targets() {
         &[
             (
                 "down",
-                "1eb90ad32eb6a92eb3a60a14af4dce275b99c70becdc895c19f70bf09c3b3c54",
+                "81fcda468634eb7a6e2e1df3e526f61e8964e58d6c7ba32e6028ec23d1469270",
             ),
             (
                 "up",
-                "1b7bff058ec8907ecee9067527014f222ef085b7389f89c561addefe05b51cbe",
+                "d5243e3c840e29895a8be36695e985a4ed406d26249a3e19d544c2315817cfc2",
             ),
             (
                 "right",
-                "64c1655f7a7e2e9bb8f9461a5872de7d49d3ba86166b55acbb1346ba440f7df0",
+                "b1d5f6b9ee9fdd4131cd7d864cd457efea6a7177f60a9bf2d96667c05867f14f",
             ),
             (
                 "left",
-                "acdfb85c8ad2ac9c633edca3537b25618cb040e433489fcad5ca406833b23b9b",
+                "77fad7ef99fe08774c6cafff6311aaeaa60fd322c5ff87b4bfd8c21eeaed1960",
             ),
         ],
     );
@@ -71,19 +71,19 @@ fn elk_parallel_labels_and_hidden_loop_keep_bottom_up_sweep() {
         &[
             (
                 "down",
-                "9856fcf10d792e3a60a6df68d66689a413dbcf451d99e206e8a5513a773cff47",
+                "5855b4b7231b34393df3dfc3cb97d276c6fb5576a3ac1064066478e7e2082517",
             ),
             (
                 "up",
-                "db506f93ee8c6d7ad8e73d7258b63d7eb899608979110bc262c329a98e659ff1",
+                "8ebd7834ac3730537e0463830f701fc244d204cf1ee9e01bab6e00d7cb2cc9af",
             ),
             (
                 "right",
-                "8ab4f18dca987d843028fda14c92e887aac169ef6e0397335c80b110920ac5a2",
+                "8bcd0c4f13795fda56ef267488f03f5f9db9774908bd6ef0274dcb34d67d2507",
             ),
             (
                 "left",
-                "b0d9cc79fc56b2d98f094abf73e32ee6d2af775d485665201ef2768227d8b8cd",
+                "1ab6c93bd1ba7708c29387de9662b7ff3a005d3b74a098e73bc47cffc1de4d44",
             ),
         ],
     );
@@ -99,11 +99,11 @@ fn elk_hidden_loops_do_not_prevent_boundary_layer_constraints() {
         &[
             (
                 "down",
-                "34bf0638a0a862c380b9213c1e85545462a4c78d80a10aeb655739a163daaa19",
+                "b49b5d3fbba4d48936831e00352a1617b3a5911aa3fe13a85537b6876e88d567",
             ),
             (
                 "right",
-                "51e1a052b6ee45a915a27744708bc81de36335c19ceb2a10345d16d84d61af6b",
+                "b955e6081720a5f7e4d8bff8259079f1a1f1da483480aa0df36cc9c111c5f72a",
             ),
         ],
     );
@@ -113,11 +113,11 @@ fn elk_hidden_loops_do_not_prevent_boundary_layer_constraints() {
         &[
             (
                 "down",
-                "d5fa4ed2df22fdd43ceef7bd06ad2a7d8e04186994480169f6a0debb08494fb8",
+                "13d9cfb5b99e78b014887a34c78910c2a0bf27a0814ba670ef42064c007affd3",
             ),
             (
                 "right",
-                "84d8d8cfef7bb8627a9bb7f2cff174aaacad4ec2966f8cc872c333e1d2d71840",
+                "47aff3b4274f2d70f25ca85ef4294f1aacccfd110c8f7c0a0a3def02a88f252f",
             ),
         ],
     );
@@ -128,25 +128,25 @@ fn elk_compound_loop_keeps_detached_hierarchy_port_in_routing_order() {
     // Pinned elk-go selfloop_preprocessor.go keeps hierarchical ports attached;
     // loops/ordering/port_restorer.go preserves them when PortsHidden is false.
     // RoutingDirector includes the temporarily unconnected port in its penalty.
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "n0: {n1}\nn0 -> n0\nn0.n1 -> n0\n",
         &[
             (
                 "down",
-                "f255163bafbd7d53915a02530221b90971569eddbdf0316eaed728a9e99f76dd",
+                "2ea46d58fd65692ccdf594068241c24ee31aa01335b0a762181b84519e9c1dbc",
             ),
             (
                 "up",
-                "f08a8b1894ff3b3bf7c6a4d76d447f2360ccdfdec60597ace4524c81e8948d13",
+                "57d04135c7951d4c82db5d2e5a8798da30b865e1d8ebf65073755ef97de1b5fb",
             ),
             (
                 "right",
-                "0e4104a87d2c584d3d3154e5ae01c56e1e3d72b4cc893ae7a1641e1adfab59da",
+                "004b8cc2b880705d7b8f230c67835667c425aaabcd0377cd83e200e4f5e633ab",
             ),
             (
                 "left",
-                "7f46ef5b5d0b10aac8baeb0ded6448071fb5e2e87fa6603f253460bbe1c8317b",
+                "25f9dbe4038a3f5396313af7693539f4b9c261efd161b9ce0ce7e78cecec5506",
             ),
         ],
     );
@@ -157,25 +157,25 @@ fn elk_compound_loop_preserves_all_transferred_port_positions() {
     // Pinned elk-go hierarchical_ports.go transferHierarchyGraphToNode copies
     // every external dummy, including self-loop ports. label_and_node_size.go
     // ProcessLabelAndNodeSizes preserves their fixed along-side coordinates.
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "n0\nn1: {n2}\nn0 -> n1\nn1 -> n1\nn1 -> n1.n2\n",
         &[
             (
                 "down",
-                "686d56a7b2c546059435471f4560261cb81abfa72877a1181b608fdcea8da1cf",
+                "5467c985613a8d0a69d1d1f6f573917643f3aa0534da7f6e60a3f1bed04ef205",
             ),
             (
                 "up",
-                "9c402c7028fe6b12fa6238c241413a616b96f80ec89637482c36feca95551888",
+                "4effc340922b96c720e38230d9d41bbb7b5efccb3ef012011a1897a62c3540b0",
             ),
             (
                 "right",
-                "b40952945fe7c437917c45416ad1625b16fb0f17b440ed4b42895e570b9b58f1",
+                "471042af0970e8a95c05e4e5ffc3c6d9597862938ed20b19e6421829ba1732d0",
             ),
             (
                 "left",
-                "668542354bcc500803b303cfb94e56fff3f600fa5e86e904039edd6426cee8be",
+                "ff42999f46b5728ddf6882c90ed8f1b5a0c088c20e99b6d7ff5d00c8cdd6ff84",
             ),
         ],
     );
@@ -184,19 +184,19 @@ fn elk_compound_loop_preserves_all_transferred_port_positions() {
         &[
             (
                 "down",
-                "1a63278a812eb3a1be4f4a26bf4e651a440d95447a5d92aeb50635b86dba2dba",
+                "af38cbcaad8dab97ce5b953449e65177b6bcb0bbb7e9232c9583bad7aa909f3c",
             ),
             (
                 "up",
-                "5f464743af8611dda14651b83575ed72a5b626180de6a3decb0408fff338a647",
+                "420f6b06b21fddf6645e8dd43d11e24a7366b1a9a37d0b7debcf58b7ef065155",
             ),
             (
                 "right",
-                "ad67734c13aa77a4f2ed7be03961e13365f747317b004447d9d05236f3adc656",
+                "a80c2a94833663475a93f1a03b80ab33eb64199b024873a90272fa188bb03785",
             ),
             (
                 "left",
-                "7300ec5058099fcd2d4056c268c300b58f6e9410af31d697f2dce85c1c44b3dd",
+                "fc8185ee496727bd4eef851a80963f4fc7dff794eeb3856a33195e0caa3c28d0",
             ),
         ],
     );
@@ -207,26 +207,26 @@ fn elk_long_edge_dummies_follow_compound_port_adjacency() {
     // Pinned elk-go intermediate/long_edge.go SplitLongEdges walks node.Ports
     // and each outgoing edge slice. Compound splitting and cycle reversal
     // leave their order different from the edge arena insertion order.
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "n0: {n1; n2: {n3}}\nn4\nn4 -> n0.n2.n3\nn0 -> n0.n2\n\
          n0.n2.n3 -> n4\nn0.n2 -> n0.n1\n",
         &[
             (
                 "down",
-                "4529b44b72636cc90b1eb5cb171850fddb90652e158d040a5d62b588e2f71a8a",
+                "a70c3a55d03aa7d740957df4a4c1ec9eab8c45ec44bc71a05a47adb1ab467995",
             ),
             (
                 "up",
-                "a6d1ce5bb9322b39f80a681d94d287c4415997f87ca14aba5fb98a22e083d39b",
+                "6227ee583acefdf0257f8a033fe28fc4dba29d6cf1190765f219c658ece24d0e",
             ),
             (
                 "right",
-                "4ea674d914a55335ec59bd3f92a48c666b397a28b24f9d700159bb21071d198c",
+                "fd72b001db6de0406e3e8862c23e3223d1325cba2625d04fd93640446b8c7c56",
             ),
             (
                 "left",
-                "1e0c02a25b5cee0dfecc4da8f21ce5aafc478ea3586ad50a36bda10a04017efc",
+                "35bfd4f3df4f668a4d07b0526609a5211169ea58519505ada3c2f3d4f9a8f3ec",
             ),
         ],
     );
@@ -237,26 +237,26 @@ fn elk_nested_loop_bends_keep_node_local_rounding_before_padding() {
     // Pinned elk-go PostprocessSelfLoops translates node-local bends before
     // Transferrer.edgeLayoutOffsets adds Graph.Offset+Padding. Keeping that
     // order preserves the residual that cancels a fractional graph offset.
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "n0: {n1; n2}\nn0.n1 -> n0\nn0.n1 -> n0.n1\n\
          n0.n1 -> n0.n2\nn0.n2 -> n0.n1\n",
         &[
             (
                 "down",
-                "74c8e1188a878c8ac5d77bc2e086b4ec179e84678e4fcea181025858a2e5fcb6",
+                "a4af61bce298a1bcd0d4d761babf3e7c3ecb932cfc429f566b1f15f2af5168d5",
             ),
             (
                 "up",
-                "a4ff2bec5c076d1af1f178b281a6c50b379bdf5b6f071660e5751a26537499f2",
+                "12b37af0a3e11703327213b949d2a7da6e21fbcd356c23423c5dad87f52c5c4a",
             ),
             (
                 "right",
-                "0fc56f9cfe1022d06478cabe7601d96eae1ee282ef236fea40b372bf8008f1d0",
+                "4a433f5b964d29ed0813dccd9b76ff3f1abe6ba37afb26880cad8fb2f9f40159",
             ),
             (
                 "left",
-                "e2c6d1a09044bdaa5da084fb031dab64d80386b72f5358f95aea709e4ede00b5",
+                "1aac68550eab50f725535b9c05c50b3feedbc1452ed7dbbd2a0acbe022e67a64",
             ),
         ],
     );
@@ -266,19 +266,19 @@ fn elk_nested_loop_bends_keep_node_local_rounding_before_padding() {
         &[
             (
                 "down",
-                "c9633ef10728987b85bb5ce799ebed211a52c3d21cd48a1c0a7670bb079ecdbc",
+                "495fff25087c90d3608c9349e60355d0ac0696cd840d95943aa8d7b4f63d14a1",
             ),
             (
                 "up",
-                "a713d81fa2d9bfd3cc23119888ce59cc6effca6622cbe68d5b0538280ecf70ac",
+                "0b271679550089a415dd3e15b311af522049002b33cbd7d0aea3115baeadd879",
             ),
             (
                 "right",
-                "e13e59727876b77b28a13316f09c4eea70ef8d82f029c124620b29a4f241093e",
+                "5263a0a40c9b15a490846ca956a3ba06a4d21527d0205a75cd454452d35b2194",
             ),
             (
                 "left",
-                "2817c9a77ba0e432ff03451d151ce663fdbfb4f87f009807be161d32ea351eec",
+                "297f6d7497ddc77776a702a57030efdbdbae16731dba04d231f22b5fa79e0f5a",
             ),
         ],
     );
@@ -287,19 +287,19 @@ fn elk_nested_loop_bends_keep_node_local_rounding_before_padding() {
         &[
             (
                 "down",
-                "d178acaa2c96de89d1a209000144d29faffdc67c65d28946dc7750aca0c1ba58",
+                "6d9dd5192ae542839fe705e2adf6bdef7d18fe47e4a477106bc5c3de90c5ce41",
             ),
             (
                 "up",
-                "f818041ed1a439506cb2fee6e5a9e22e0f015683b17621cbb308f6491583283d",
+                "0eff5adf7b07b2e488b223cd0df24fb280b5d6f1b63ef65b7da065b608b52aca",
             ),
             (
                 "right",
-                "f94e25a8e0c649cdf9b92dfd36d02baa0b3afa59350998a14053a556ab40d1c3",
+                "50cd9b11d60c469b306a2990030d5b840a1b280b34c2d86fe1320d484977557f",
             ),
             (
                 "left",
-                "eac594569796764d30aa772040a57af882c89c7de3dfb81983dbb227d562c745",
+                "67283375c19e10f1e2105104df1c8c368827de060d503ac033ddc2e3d31b4665",
             ),
         ],
     );
@@ -307,7 +307,7 @@ fn elk_nested_loop_bends_keep_node_local_rounding_before_padding() {
 
 #[test]
 fn elk_compound_bounds_add_padding_after_measuring_content() {
-    // Complete SVGs from pristine pinned D2 6a7b48378, elk-go v0.2.0.
+    // Complete SVGs from pristine pinned D2 v0.10.0, elk-go v0.3.2.
     // ComponentsCompactor measures the unpadded hull; HierarchicalNodeResizer
     // uses GraphActualSize before publishing translated node positions.
     assert_elk_svg(
@@ -315,19 +315,19 @@ fn elk_compound_bounds_add_padding_after_measuring_content() {
         &[
             (
                 "down",
-                "a0e8b9986f2a0d68b6669c0e69155aebec139eba4e54a44dbf9ac9e9131074f3",
+                "91234409c026e7e3a01dc1f9652443331c583b85dc325d3d867b3554753d857c",
             ),
             (
                 "up",
-                "0eb2d1fd5f3e31dbc9dc0c27da9e509ce05b0c7699f8584860a5a71ad6c31bb0",
+                "999a32b542242341bb0221e4b6ce218811e16b593dc30e0421fae5f5b9717f68",
             ),
             (
                 "right",
-                "1a6c46da30cf437f7cc1ccee15175a65221cf6f03ec62020c8d0bdb4a3a06ec0",
+                "c793e1fe909b79cc0364333b3d75079a51f0f35519b72658db50b834e47547a8",
             ),
             (
                 "left",
-                "cd1c0394e940b2dd406076377101b5a5ee8a08c0e527b43ae26b5338df0d9d88",
+                "57aeabca0f46a8c9a634c09e0802400f74b545189267730406582d05ca5ef422",
             ),
         ],
     );
@@ -336,19 +336,19 @@ fn elk_compound_bounds_add_padding_after_measuring_content() {
         &[
             (
                 "down",
-                "3d2de74dfefc33be2ae16e0b2e9beeba6e2dc83f88a3c2a55e0f74e7051cd776",
+                "405f8c4b9d7ce14b59f7683cacb4edf2edea3a4d7d2e44d85593ed6f76421f16",
             ),
             (
                 "up",
-                "1ed3799d077eef3fa7acbeb09a19b5176b688f6fa30132ff2e4022319a7a8a8d",
+                "c4c3764bd3d12299c4d13a33f961c6c85d9c5e4799217f1d87772a6cad3f6e2a",
             ),
             (
                 "right",
-                "eced95f67e91685129ec23197aa65e88a1b4c760d1fd60ecf5fc8f641f149d30",
+                "3307d693b3b27171f1f698035888ecece0c63ef90fa9f547f3c191bde0c317c1",
             ),
             (
                 "left",
-                "c1bc32264b0ff9d3350fa588a2a6f1872fa3a8df1cbaf9c0648b5ea7d1187044",
+                "2ad1fa7c6580a449b28c38c846b306bd27a9fccbcbf784f4069bcc96b63df0d6",
             ),
         ],
     );
@@ -357,19 +357,19 @@ fn elk_compound_bounds_add_padding_after_measuring_content() {
         &[
             (
                 "down",
-                "3f3c5fa30a880525da695e0db2d4673b29d7004188b5188dd1d7380d923228f2",
+                "499b1afde2f3fda5190e75fd005d8c402dc0ff73db297dae6c9f83e816ef9dae",
             ),
             (
                 "up",
-                "b7b0cc4e52b20ce1bfaf5074f11b36c346ef3ec3b818588ed60dcf6c4aa3e6bd",
+                "1f1db76f74a8f88e9053f4036c0effdf26abcad8301f69857bb7ebd67f727e50",
             ),
             (
                 "right",
-                "3f21ad77d2bce8abc30706c9a76a4edb257a255a89f0c0f678cb4d30bd519a79",
+                "10eb920000e245689a61905ba44b52c003c81f6b0effe7e833103fd4a45b20c8",
             ),
             (
                 "left",
-                "9ddd4e9a17f7f1225e1f76486a7c596412201fadb5bfe88c322e2d7165bde3fd",
+                "dcf1b204c5e88229514b45782c94ee249c154ad151c7eb52a0837e57d1992528",
             ),
         ],
     );
@@ -379,25 +379,25 @@ fn elk_compound_bounds_add_padding_after_measuring_content() {
 fn elk_compound_loop_dummies_keep_imported_port_order() {
     // Pinned elk-go compound.go ensureCompoundPortDummies visits imported
     // node ports before SelfLoopPortRestorer changes their perimeter order.
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "n1: {n2}\nn1 -> n1: e0\nn1 -> n1: e1\nn1.n2 -> n0: e2\n",
         &[
             (
                 "down",
-                "1be68a41b9850c2310ec4a1353cb208bfc65e83aaf68dab87175d633b0d2a17a",
+                "ae2d3f99fc03edc71b9c8ef65e419a50d663b6d2bcd76511fa4e915073c45d30",
             ),
             (
                 "up",
-                "495a8a533b8653779d654d75d59351306142f6bab96cad02d64f86f1938a552b",
+                "7ff2d17c453a97e3517359559b6c354aa67144b7196b6766dd2c3a7fb1a74fc0",
             ),
             (
                 "right",
-                "b8585b0155fdfb8f1c57b490ca2b0fbd476bc7ae7abe98d7c0bb74ceb71f2f17",
+                "dab5cc0ee568cef230a9e281d1adfe54715c9f83f75b4039a9e3ebbfcafa4e7f",
             ),
             (
                 "left",
-                "f295d2b22e9cc42dd9f496189f46645caaaba6e4b6bfa301e76f7beb5501cf1b",
+                "bfa06400e9b52b90ea5f20ef84b0ce11831fb57625ce632511522958a85018f1",
             ),
         ],
     );
@@ -406,19 +406,19 @@ fn elk_compound_loop_dummies_keep_imported_port_order() {
         &[
             (
                 "down",
-                "07ceb4b9e3d3669a9ba41e93909caaa0d2d1830f8e16ba7bb03a1c414dfd3105",
+                "9546909f6e1b53e2a8122c5c7533f651a1031ae8b98185475bc54b715ebf31d1",
             ),
             (
                 "up",
-                "299cb9555824a1c1bf34b2e31bccb4eef8c86d2c2257a8c8e8a27aad4319f685",
+                "c846635d723616652940c49845ee6500fcb41eb9403c9ff91deb2d0637384118",
             ),
             (
                 "right",
-                "faef4b34ada0611ba1e92e8ece392018dae74b29d2470c3e409614a50e64aa9d",
+                "e1f20eaf6df49fe5e375b1af5bc31e0204cd7e450126e8f503caaa4b5001638b",
             ),
             (
                 "left",
-                "ef593cd5d030acacf801aa03aced1c76673175e04d798b09df04a0b3dfe37042",
+                "63491881663c907f3473a2635cd7742ecb8724c2c8a157a652964c483b08c21f",
             ),
         ],
     );
@@ -427,19 +427,19 @@ fn elk_compound_loop_dummies_keep_imported_port_order() {
         &[
             (
                 "down",
-                "b3d9fc6e50d92bac23cdb4a0f69e011420c67cdd167b7244b4450a19206e55b2",
+                "4f331759fbd4c84b65d90e7f114c0ad8a54cdbbf0ac86a3255561f992a97257b",
             ),
             (
                 "up",
-                "cf39c6c54569580f86b1f18f44827f960a5509461fa39c72dc47c7b083212982",
+                "2843753f7b828fa5ad3525dded7444bf54124b993ca244b2b69f8cd08d367a5e",
             ),
             (
                 "right",
-                "54b9119b534495d0dbc0b57030f5ae8dc8fb0a5cebd3fc47b51144040558d144",
+                "510db0e48dc8132feca6844b0952241decdf185594775ca27096a1afdf83daae",
             ),
             (
                 "left",
-                "a656e2cdae78576fa5da9ce4c04f83189d36bb11ead6a74b96ba4406a3579100",
+                "439344653c131fabb3772dd1cf7aecbcf79bbd2119a5a097b04ab836d0d78d48",
             ),
         ],
     );
@@ -450,25 +450,25 @@ fn elk_crossing_counts_keep_initial_hierarchy_sweep_membership() {
     // Pinned elk-go p3order/graph_info_holder.go freezes UseBottomUp during
     // holder initialization. countCurrentNumberOfCrossings includes the same
     // child scopes even after in-layer dependencies have changed node order.
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "n0: {n1; n2: {n4}; n3}\nn0 -> n0.n2.n4: e0\nn0 -> n0.n2.n4: e1\nn0.n2 -> n0.n3: e2\nn0.n3 -> n0.n2: e3\n",
         &[
             (
                 "down",
-                "758c7eb7b2391b14d0e8f845808a1b2f44aac208cf9d94c0c7865904ce14d6ae",
+                "bea77f5baa6cbceb99d3ccade488bfa3a83111243868f652fd68b42aca41b7b1",
             ),
             (
                 "up",
-                "58bff4a79e50b7bdbdf82b9252ba52c98af442e045cdf36b6d02d01de0c99960",
+                "a33f030e80c48d9e4c354aea1aa2ba9a1db56366d7017eeedccefc90e31dbfa5",
             ),
             (
                 "right",
-                "3e83e6298b2db504191f15070c3dced18072f04f96d54369dc3c6b03eedf3e59",
+                "0134ce231496e4dde3e8cce0acdd4288397fbe8d080a47cea0f7fb67caf771b0",
             ),
             (
                 "left",
-                "a59fd8670bcd3ecbcc5ecf34a89bf880f142352b192b13960bbbbeb1915ecbdd",
+                "34d6bc6a8924d7cb7f609b3442d1a9295a189f8d17eb5601a3e20ff4938a6d15",
             ),
         ],
     );
@@ -477,19 +477,19 @@ fn elk_crossing_counts_keep_initial_hierarchy_sweep_membership() {
         &[
             (
                 "down",
-                "e9236cceeeeb884d8fc9721ff3c352d35ea65cb76df16808268cd4c519767595",
+                "f5e5424ce5216d0800835eaaeeaabdfa834ef0db7624f377b308b3e05cb52d76",
             ),
             (
                 "up",
-                "1fa9cd59c722631360edc63427a08492f6b5bf174c349f7d1b12d888b5ce740d",
+                "4a076a9525926152421ee62d27f35856634bef843e37092f1a8a8f136cfa8ebe",
             ),
             (
                 "right",
-                "06f3ff610e494aac9aaa573f4f1f5c3ac5375d01564c6a0e21fe27f1fa109195",
+                "cbb3f4c21b0b2c06ff71b7bb90654a938d74c43170af5603631b39d8dd81b290",
             ),
             (
                 "left",
-                "84cf222d65f36329ebb66292d7ad0c8bb51c9b15c4ba94db6d2b4c8fa426d579",
+                "97e62ac750aab4ca683ea27bf9d3f915e1e465da1e308626a1fc8313985fcafb",
             ),
         ],
     );
@@ -500,25 +500,25 @@ fn elk_ancestor_routes_use_transformed_hierarchy_offsets() {
     // Pinned elk-go compound.go changes each segment into the ancestor's
     // reference graph after GraphTransformer; Transferrer.applyEdge removes
     // the base offset from ancestor-source anchors before edgeLayoutOffsets.
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "outer: {\nn0: {n1; n2: {n4}; n3}\nn0 -> n0.n2.n4: e0\nn0 -> n0.n2.n4: e1\nn0.n2 -> n0.n3: e2\nn0.n3 -> n0.n2: e3\n}\n",
         &[
             (
                 "down",
-                "798f1b36c2627e8ede7ed930e8c41fc8fecb470b2504495ce62b86ab53eeec2a",
+                "16b9841ea0c58cd48dbdf1e684ffb54457922467f796d0d0f3b0b81c4c5486e5",
             ),
             (
                 "up",
-                "84452efc90ba927d56fd11947b3aa2e4237e3f75dda1e8f073d6193b5338ac7c",
+                "db852eb891c8541acdc42d743d9e14369ec8ff1bee1f520d1bd1dbf87c040015",
             ),
             (
                 "right",
-                "7a0692049c8347fddda22baa094b3e097e61343e2dfa568694d7442447f76b44",
+                "a3534e4de1082d736c3bb7996d5ee3b04383b2eed31996d370dbb59f33f421cd",
             ),
             (
                 "left",
-                "2f0e51c52b8d71f34dc25b814a6ec9a6a248f5c84cc533db2b98647774477b84",
+                "7fa900a7b98cd01e1e6da46430f0f81b879bc8a214a676a0b907bd85ef20b7c1",
             ),
         ],
     );
@@ -527,19 +527,19 @@ fn elk_ancestor_routes_use_transformed_hierarchy_offsets() {
         &[
             (
                 "down",
-                "8c82217d509b20fc03f79caf2173124c055b43320d3eab6e568f37c639893907",
+                "f37861e62f129cab4d2421f422053b69c095abf02bba794a788f87bb338e4318",
             ),
             (
                 "up",
-                "9d52a1888a37277d5928347313fbffd635e1627864f39df35ffb1621302d6825",
+                "25c993b4fce8f3041d79c5f3f07ce6a1bcf1acc0a1b99eee37a1d987bde714fe",
             ),
             (
                 "right",
-                "ab1860bf6a76a09e0f5aa6980bdddd098de2c8021d757eb907b3b60ca8a41139",
+                "22f3e13dde81dac9e2317c0766f2d176bea3683b10949ffc4f664cfec4f4323a",
             ),
             (
                 "left",
-                "7091d29f996160f6617ef8d5bddf7113ee0f7a3589075ca76e33f84db5fd85cc",
+                "30b166bc9b772e8e41fe41b31d85ace27d9592bfac7c214e7b889137b942b349",
             ),
         ],
     );
@@ -548,19 +548,19 @@ fn elk_ancestor_routes_use_transformed_hierarchy_offsets() {
         &[
             (
                 "down",
-                "d45c972a1dbb81910ae65ccf98cc16401f310d93204849a10cb7e4a395472b02",
+                "9bea4b693146668431d1ca88fc27d02dc7d9b148443891677a13deebd0ffe10d",
             ),
             (
                 "up",
-                "fd3a7f4f402792b0886a7f7846079ebf4d399f1918c379068ec350689110a483",
+                "fc307c54163338d656cef1a2cf3a384a2f546ca2cfc4e3c85ceb96f5e5a80f69",
             ),
             (
                 "right",
-                "cecb6832fa56b0652da4c0bff47a88d14776767409a436d614b359ea625cb519",
+                "4b21a69ba5c6c9238ce9e6dd4a20c666e6c54f4302b1cffa5abe896a7785a0d7",
             ),
             (
                 "left",
-                "ba9324592707a27ebfc33546ec64f3fef0dd3952b1a7be15d2aa9e25e0854870",
+                "bd55226f2e713ae2a6c45e1f8fcb6300d07d73f0b2efb20667e123078ff564e3",
             ),
         ],
     );
@@ -571,25 +571,25 @@ fn elk_ancestor_routes_keep_fractional_source_frame_arithmetic() {
     // Transferrer.applyEdge sums node, port and anchor before edgeLayoutOffsets.
     // Ancestor edges use their contained graph as CoordinateSystemOrigin;
     // reflecting an already joined route changes fractional anchors and labels.
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "n0: {n1: {n3; n4}; n2}\nn0.n2 -> n0.n1.n4: e0\nn0.n2 -> n0.n1.n3: e1\nn0.n1.n3 -> n0: e2\nn0.n2 -> n0.n1.n3: e3\n",
         &[
             (
                 "down",
-                "0f640a4990c6a7544b604577725d866c058777884af154dee9edcbb309fb7ecc",
+                "0303bd5a9a848403a164c48bfd245e16de1b27da6441406eef71a4403f6b52a3",
             ),
             (
                 "up",
-                "78b4f400c771485e2eaa27c04f17bb333d08443f011b4dbe1f34e40a5325256e",
+                "243c3a7b3a890d6b8fedabb875ba41c96d81cc181deb3a7d348c388c5a1824a8",
             ),
             (
                 "right",
-                "2beb03ec1b6f5baf0e1e1e9700521ec7e015253ad2aafd53f4f972df9320556c",
+                "0dbbf713e61a5a5981a26f001729307ac5e48da02e7c262b204546c8bd896bbd",
             ),
             (
                 "left",
-                "17b6196d54e233a82edd0bafa316fe5b4b1096c8b4316ffdbc7c9967f4702195",
+                "0cf58ac0b63723a54c57633dfa50e46fb4166ce0c540063485b9a8a69b5ba436",
             ),
         ],
     );
@@ -598,19 +598,19 @@ fn elk_ancestor_routes_keep_fractional_source_frame_arithmetic() {
         &[
             (
                 "down",
-                "258267ee642e9ed60819c41841b1420f8ea958ca8a99f70959f9b9b797f87e4a",
+                "48c12ece667e261c8553641d9833783e023af6b2886cf3a0bec712a0fdf32789",
             ),
             (
                 "up",
-                "e2e10cee981544437bc22fa0d6869b4665fd1e1ae92b04c9d1fe29aa09f0be1a",
+                "e5f45ef566de7955a4e3d9f2b2d56445ce8f4fac64a4f0cdb6dc07da2f4757f7",
             ),
             (
                 "right",
-                "32ce37ad38522aef3e3e67eb37329e13b5257d5f5a98cfe0ca59c70671de2d81",
+                "14ff317bbd062f3803bb8f77b6b7e0fe1398abafa272857ff51a43c657adc61a",
             ),
             (
                 "left",
-                "63baf82ba1300ab75b2008493f1d98509fa37d0ce961c60866c997071c90ce96",
+                "edfe7abe2b6c8e36d922300c4dcc400eb4912e57dd4351ddb95a2a3a99d5ba3f",
             ),
         ],
     );
@@ -619,19 +619,19 @@ fn elk_ancestor_routes_keep_fractional_source_frame_arithmetic() {
         &[
             (
                 "down",
-                "abb8b407d705bd23c2b9d6d66fe1315524b3116d0df12ce5b72f9eb62aac6852",
+                "d9b2e7922de6e08445d6e7700e2e5567cb6c122c237442fdd86993fa5244d833",
             ),
             (
                 "up",
-                "7d10cde05cf6ae092005388b6942a472c31fa5b920d386e8cb446a679c77ff26",
+                "5b41bc6ce93c01c795c7f9f04fd54096bcdd3417fd54158ab5c1c421ff5bafcd",
             ),
             (
                 "right",
-                "00924507cee2538dd2f7c9660784cc60463d15d9da9109db7f03a5d762769c1a",
+                "98b9728e06fd6600ab9203fbe0192a2a0311789c46ea78e35e44f6f9e65197a1",
             ),
             (
                 "left",
-                "06a00037546f47cdf3e3987de076b48da68035d1f7d7d39b7972047e104690eb",
+                "81cf5055eb49209b8e468a8b5a3eac5153c41cb7a249aefb14b6e12238cfbf23",
             ),
         ],
     );
@@ -641,25 +641,25 @@ fn elk_ancestor_routes_keep_fractional_source_frame_arithmetic() {
 fn elk_root_loop_slots_and_labels_keep_node_local_arithmetic() {
     // Pinned elk-go orthogonal_router.go computeRoutingSlotPositions and
     // routes bends before selfloop_postprocessor.go adds node.Position.
-    // Complete SVGs from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pinned D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "n0: {n1}\nn2: {n3}\nn4\nn0 -> n2.n3: e0\nn2 -> n2: e1\nn4 -> n2.n3: e2\nn2 -> n2: e3\n",
         &[
             (
                 "down",
-                "d834d8051aa6bb717b79423f2f9a1afdefbb16a963d2aa44f468000b06242d01",
+                "3ff74c02ff83594e15917aa6a205256475ffb9a4dd976daba88e73f38a514dd5",
             ),
             (
                 "up",
-                "388d511eabb98d2650f99d8b85b1112cfedf558ce6ec7be8e10658461566dab3",
+                "62262c8c96601424f638e8ba94e7cc2daeb31c6ae59aba9895fc1988ffdcb979",
             ),
             (
                 "right",
-                "b31a06f6d603289139615549f0fc1839742bd58f5813516e750ddd999116553d",
+                "cf29456d13339bae6b64e8a797c205a4a0d8e1c6786e1b2024743de9c463c862",
             ),
             (
                 "left",
-                "be422ea06de2ef7c7438cce4fd5281746c37a867f20f360ef3384b0ea5d01999",
+                "ef79595eaecf1f181eca05bc978fe2f669d196b9d35712bb1a332a8227f86956",
             ),
         ],
     );
@@ -668,19 +668,19 @@ fn elk_root_loop_slots_and_labels_keep_node_local_arithmetic() {
         &[
             (
                 "down",
-                "0410443514505a126376869f0cc789bd7d5547a9e628560b79bdb85ee69d8b4b",
+                "4831b6b45641f509d1343c8e96eab73443d4593d118168b36ebc293a7202aac6",
             ),
             (
                 "up",
-                "f3df9ad094d5e1bd8d4224d1db80a16ecfa81b009615b78b1a0ec73bf4a2ace4",
+                "4fe5ee22a729c2e97ee012de8c4b20aff8a2268a21a5a4f40271cab685a62074",
             ),
             (
                 "right",
-                "0f7e1ae65dc916b01daee24c4e17770bf2f3d0974cd1c9297a11181992367d5f",
+                "02f9c64240d30f256f4160e0f5959da4f32086eba6a9c42482193b4b7780b42f",
             ),
             (
                 "left",
-                "3db14c5bc98ab02d726a660e60fc2688e6c405d7a11d30ec72c183497e609e69",
+                "d228a8401f1392652fd06460727b7ecca0cfda1364e38796bef3101c4d75ec88",
             ),
         ],
     );
@@ -689,19 +689,19 @@ fn elk_root_loop_slots_and_labels_keep_node_local_arithmetic() {
         &[
             (
                 "down",
-                "05b2b42a069665a27986f31eabd273bb19ecef8ce3ba27c3071efc601ff7820e",
+                "cf03ce7bcf27eb235aef43ff95919f2e902847a8aa337fd635c640ed2f036f45",
             ),
             (
                 "up",
-                "bfe5454f422b9459fdf2e95bed0183a8092edc0c0e0c631eb24d43082726d572",
+                "8a1f6a3314fcd1bfab016e5e7c2282222db90f9c9346a44fcb1847d1654f4fb6",
             ),
             (
                 "right",
-                "8026b131ff121aa94a6b3f1d7e4a50e13e50b16d0924f578b8b88e847e239347",
+                "ff2b72a0e8c3b1625d43e38930e4654035a2012625a383cce3f6114f5cba6ca1",
             ),
             (
                 "left",
-                "3a6b18f120926f60c1d04d19bca01716e3cdd279d23f9005a4295d1d96dde6f9",
+                "c3b6101460f2d915a42d7bd80b9d42e2612e91c78da312a4488c6882779e626d",
             ),
         ],
     );
@@ -709,7 +709,7 @@ fn elk_root_loop_slots_and_labels_keep_node_local_arithmetic() {
 
 #[test]
 fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
-    // Complete SVGs from pristine pinned D2 6a7b48378, elk-go v0.2.0.
+    // Complete SVGs from pristine pinned D2 v0.10.0, elk-go v0.3.2.
     // p3order GraphInfoHolder retains the graph Random property; the P5
     // orthogonal generator continues it when splitting critical cycles.
     assert_elk_svg(
@@ -717,19 +717,19 @@ fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
         &[
             (
                 "down",
-                "2f7b0ab8d636593465f43f39c20b89767064ca33db109fffd383251772d16043",
+                "d4f36056a561c0c3ad74d309c7c386abd493d06f9c465953e35df01dcd96af65",
             ),
             (
                 "up",
-                "d21fc152a19be91bd57dedec3f357d87bd6c0a37b0ef825234abf58ca2f41192",
+                "92ccbfd5b5b4acb69f3bbd0d3ec2ab825591d53c717fc28c6ae3da47e80181d1",
             ),
             (
                 "right",
-                "ed83cccf8ae4c50faea058cbaa44b787f9e3d460edef737a43723f2967cd4c76",
+                "efe7d521c9efc6c73ba5f47e3c4cff68b625a4596236f548a2654df35711bc77",
             ),
             (
                 "left",
-                "7a9738737d1a45fa5ae5154c4d997345fc5460a78a1cd642d746d2978ae34038",
+                "ebc6741c8d5553783137307f641d2467a489eaae4f8ea7f2e3d3073e645b8871",
             ),
         ],
     );
@@ -738,19 +738,19 @@ fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
         &[
             (
                 "down",
-                "a0e64a6a18ac589ceef6d4c5e531ad897bfe7cecaf38a4b46a4d1e2eac95e6f9",
+                "372bc096c018b32b9f04ccfad3688b81050f28d566187fd5520ea0e0e8706f31",
             ),
             (
                 "up",
-                "5b2916c1aad1785fa043b1d9af4623235ea695fef3efec93ae52c15868d74446",
+                "dc4bd9c8e7179e5aba69befa1753cc38cf27ab312f6eb750100324c22dac1210",
             ),
             (
                 "right",
-                "e8e5ad05d821fca26c618d286679787070e3b39ed16e4fd4c4a2da83695705f2",
+                "d448f7da0d6c01ac5dbc96d87a0cd624355930e4231c84b8e15cc636ae252fc3",
             ),
             (
                 "left",
-                "372e4b8688b56b8ec34eb136c75434ad3f750aacb8e9ad13d1621fdf16719ba8",
+                "0d6c936de57c1a65236ec3b2542e29266cba8dc42ef9edfb80357825e724ce1c",
             ),
         ],
     );
@@ -759,19 +759,19 @@ fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
         &[
             (
                 "down",
-                "e59515fea3a9c22fda70a99dfcd8c09504b633427374d6181c5ea0c9627044cc",
+                "4cb94019cf049753beed47f311c08b433edcbdf67b2e2ffd11d5a3a5ddc19f23",
             ),
             (
                 "up",
-                "cdea8a35f7c8743827b5a5a60321674218c55b65b14c88403d88ad9d1a4330c5",
+                "43c34cd2f9a5254c2c22ab2f5e559481994ac038986f01480fd2b8e7d8bcd09b",
             ),
             (
                 "right",
-                "9c0fe9af46d389b832b1fdcfff73e1504aabb299276e1c6230be84982ccf242b",
+                "2381a03b2944d7cf5098d2300127a780270edb63f057dc0fd6fd8f3c37c6840c",
             ),
             (
                 "left",
-                "45c456ea964691038dd400d8682d55f65128df723228427b9bb70f2ecf2808b7",
+                "e14dbedd8807b5789dc31a213671a6d8f2817d2d91dc5900ed95462d420f1b07",
             ),
         ],
     );
@@ -780,19 +780,19 @@ fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
         &[
             (
                 "down",
-                "f47efc0469862eeb8dbed8b6cd0f5a2144ae196e9f1cc6acab1049c2d0f0f74e",
+                "3e5f4e76e3fe62505f8b7eec208b6be23a4b3033cce7a0f3c321e29945e37d5b",
             ),
             (
                 "up",
-                "aaec5c6dbf507e8ecb2d176fdaf90c9f5f3d29a8bf0dc52ad66eb0e74c43bc96",
+                "5f78288adef3744e547a10bb3fd39f72b93d0ac216b31558c6da2d1e0197e74f",
             ),
             (
                 "right",
-                "e14f6b155f4727094214dac64df86a4b5bfd3f0891f8d6795e8fa761fea23dd4",
+                "b151d5659b6f7481c138cc62fd4f846d24173349e678db557d50074ecdf90cdd",
             ),
             (
                 "left",
-                "2d3905466f0d3b50e142f4b60a800749a7eb6cd6b388f220e2c365466e2aa3c5",
+                "aeffce910e28c0cc00cb947e01edaa20fdf08bd54f66cd910e7c40b6b4689d50",
             ),
         ],
     );
@@ -800,28 +800,28 @@ fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
 
 #[test]
 fn elk_compound_content_bounds_preserve_negative_coordinate_extents() {
-    // Pinned elk-go v0.2.0 components/components_compactor.go starts the hull's
+    // Pinned elk-go v0.3.2 components/components_compactor.go starts the hull's
     // bottomRight at negative infinity. P4 stores normalization in Graph.Offset;
     // zero is not an extra hull point when all routed geometry is negative.
-    // Complete SVGs from pristine D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVGs from pristine D2 v0.10.0, --layout=elk --omit-version.
     assert_elk_svg(
         "n0: {n1: {n2}; n3; n4}\nn0.n1 -> n0.n3\nn0.n1.n2 -> n0.n3\nn0.n1.n2 -> n0.n4\nn0.n3 -> n0.n1\n",
         &[
             (
                 "down",
-                "b31b3431ebf12a17b84660f69fdea5ac11503d902fabd0a49ef1c98cb2c99c69",
+                "f3ba0713aa74d44f1730e9058c4a4c6abd7b623bdb99c3c9792b612095f690ad",
             ),
             (
                 "up",
-                "d6514676949068f413043536c34529188cfcc7e6c4c34e2302566de5bdd3bb93",
+                "a1449668724dd1b7ef3d5ba8c1acb1c25460157f36c041ae0bd2810d84c70a7e",
             ),
             (
                 "right",
-                "abd6e517e22e8495c7e993d3b1d1d142acfb8a872fc598fd78806e329e0730df",
+                "581f2fcc2478672a0e5d768f8edfd7218952a5449ef34c40ca117685e5b205b7",
             ),
             (
                 "left",
-                "aff74de036208818a0cbf1ddefceb974f59562fc48080609435b3cd35d6de0ac",
+                "0c7fb50f47b3255eab0a09963506145578f2a1bb3847079b9e877d32d8959885",
             ),
         ],
     );
@@ -830,19 +830,19 @@ fn elk_compound_content_bounds_preserve_negative_coordinate_extents() {
         &[
             (
                 "down",
-                "6cd141e360f903e252e8163e44b9c65928b61103d4e8fec774fb48e7867fb0cd",
+                "c700eec881956039475456aac468e1c1167b32865979d2decb9948a4bd4992ab",
             ),
             (
                 "up",
-                "9879d6d9b59d36d9992d53fab4e55425c07a5c88ac40ac994df2ca21caa259ce",
+                "c4146fe0b8cbb39f387751681a453c96aaf6a004fa6e5410dd588ea96bd5a013",
             ),
             (
                 "right",
-                "7b2b222387c2623d7107ed2610206e34ed8c4b85435a9cc432ab5aa229ae517e",
+                "66cadb532fd7478069c81b4443ed6ca0a5867ac6aa418d9c131749487c08a6e3",
             ),
             (
                 "left",
-                "1e456c27f2b294d64d72879ee422d3f0dcf3e839fe9806a4cf548b7439833538",
+                "3ae96030909d7414b68074b1bbfb29523b418094064631d6647aec5f207c1958",
             ),
         ],
     );
@@ -851,19 +851,19 @@ fn elk_compound_content_bounds_preserve_negative_coordinate_extents() {
         &[
             (
                 "down",
-                "c9c0f3dec6e13715ce1caa75271ab7ef9282735cdf2a101fc9aad34e3ee0aff6",
+                "d16fa6dcc46723ab4955ebebcd5afe5740cebc4baabc89442b3dd9fc6f31b63c",
             ),
             (
                 "up",
-                "39cdb0b63903ea961c804e964eacae04cd8953286e80d30f2115623fbce211fe",
+                "1eac7c77353da15067cf3131c81c7c8ce8a3437c970fc06145f19e268baa25f8",
             ),
             (
                 "right",
-                "7c44d90d2bc42d75a870a5211cb550cc94de7ca508f04507fbc1d375f73a0fe8",
+                "54778b2771dc40e73ffbffd4792f7f36bd321761172ebf93f0a6691e2d2e57af",
             ),
             (
                 "left",
-                "b7c90f93b831de68cc0acd3d1a1a3f30b459b93f6b501a866adf5e56714cf557",
+                "05b688ae22fd103c650e0ef968c00f9813ce7a78f81e9b3c94a146f914c65e63",
             ),
         ],
     );
@@ -872,19 +872,19 @@ fn elk_compound_content_bounds_preserve_negative_coordinate_extents() {
         &[
             (
                 "down",
-                "8f759b8ef313d173d6399603879d136a752b3a5f17bba65269797e319ef27ca6",
+                "1af9bd3cac6ceb76341cf7ffdaa02e009e4c335c61039ae9cd0f60f856ca17fa",
             ),
             (
                 "up",
-                "0ea1af90d05f74b4ff840289bbc6c2dfd5bb2b005edef61a9f93afc6382dcea2",
+                "9d9ae01eddf84ddbfb40014399996495a5e092f74f632cdc305a262ca52cbf79",
             ),
             (
                 "right",
-                "a5cf6f252c6b825c92d7dedb01b4b2717852367a0b120bf9b6ac7453a21ed964",
+                "1d15382c86dbf3b53646e6557fdae0d0ffd940d8f28cce571727a1d1a7c529ae",
             ),
             (
                 "left",
-                "9350726923b4c663706b3352627448594b0b0399fee0196f7b80b73aa22ec76d",
+                "ff07cfd8256dadb374a2abb0b1aad15bc384b78e89ed19a299c9f66f878c00e9",
             ),
         ],
     );

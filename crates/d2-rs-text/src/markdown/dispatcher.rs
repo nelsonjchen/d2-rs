@@ -6,6 +6,7 @@ use super::{
     arena::NodeId,
     block_reader::BlockReader,
     context::{Context, NodeKind},
+    delimiter::DelimiterRun,
     inline::Text,
     text::{Segment, is_space},
 };
@@ -134,8 +135,23 @@ impl Context {
                                     node
                                 }
                             }
-                            b'*' | b'_' => self.parse_emphasis(block),
-                            b'~' => self.parse_strikethrough(block),
+                            b'*' | b'_' | b'~' => {
+                                let delimiter = if trigger == b'~' {
+                                    self.parse_strikethrough(block)
+                                } else {
+                                    self.parse_emphasis(block)
+                                };
+                                match delimiter {
+                                    Some(DelimiterRun::Delimiter(id)) => Some(id),
+                                    Some(DelimiterRun::Text(length)) => {
+                                        block.advance(length);
+                                        let segment = saved.1.with_stop(saved.1.start + length);
+                                        self.merge_or_append_text_segment(parent, segment);
+                                        continue 'retry;
+                                    }
+                                    None => None,
+                                }
+                            }
                             _ => unreachable!(),
                         };
                         if let Some(node) = node {

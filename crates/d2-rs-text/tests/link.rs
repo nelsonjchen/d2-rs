@@ -14,6 +14,7 @@ mod table_support;
 // SPDX-License-Identifier: MPL-2.0
 use d2_rs_text::markdown::{
     block_reader::BlockReader,
+    delimiter::DelimiterRun,
     link::{
         extract_link_references, parse_link_destination, parse_link_reference_definition,
         parse_link_title,
@@ -292,7 +293,8 @@ fn evaluate(q: &Request) -> Value {
                 }
                 NodeKind::Delimiter(v) => {
                     data["kind"] = json!("delimiter");
-                    data["segment"] = json!(v.value.segment);
+                    let index = v.value.index;
+                    data["segment"] = json!(Segment::new(index.start, index.stop));
                     data["length"] = json!(v.value.length);
                     data["char"] = json!(v.value.char);
                 }
@@ -337,18 +339,28 @@ fn evaluate(q: &Request) -> Value {
         while let (Some(line), seg) = r.peek_line() {
             let saved = r.position();
             let byte = line.bytes().first().copied();
-            let n = if matches!(byte, Some(b'[' | b'!' | b']')) {
-                c.parse_link(root, &mut r)
-            } else if matches!(byte, Some(b'*' | b'_')) {
-                c.parse_emphasis(&mut r)
-            } else if byte == Some(96) {
-                Some(c.parse_code_span(&mut r))
-            } else if byte == Some(60) {
-                c.parse_autolink(&mut r)
-                    .or_else(|| c.parse_raw_html(&mut r))
-            } else {
-                None
-            };
+            let n =
+                if matches!(byte, Some(b'[' | b'!' | b']')) {
+                    c.parse_link(root, &mut r)
+                } else if matches!(byte, Some(b'*' | b'_')) {
+                    match c.parse_emphasis(&mut r) {
+                        Some(DelimiterRun::Delimiter(id)) => Some(id),
+                        Some(DelimiterRun::Text(length)) => {
+                            r.advance(length);
+                            Some(c.arena.insert(NodeKind::Text(Text::new(
+                                seg.with_stop(seg.start + length),
+                            ))))
+                        }
+                        None => None,
+                    }
+                } else if byte == Some(96) {
+                    Some(c.parse_code_span(&mut r))
+                } else if byte == Some(60) {
+                    c.parse_autolink(&mut r)
+                        .or_else(|| c.parse_raw_html(&mut r))
+                } else {
+                    None
+                };
             if let Some(n) = n {
                 c.arena.append_child(root, n);
             } else {

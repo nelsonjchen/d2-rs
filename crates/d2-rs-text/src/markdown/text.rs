@@ -7,6 +7,20 @@ use super::bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
+/// An inline value's source byte range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Index {
+    pub start: isize,
+    pub stop: isize,
+}
+
+impl Index {
+    pub const fn new(start: isize, stop: isize) -> Self {
+        Self { start, stop }
+    }
+}
+
 /// A range of source bytes with synthetic indentation and an optional EOF newline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]

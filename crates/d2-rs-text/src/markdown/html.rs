@@ -587,7 +587,11 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
         NodeKind::LinkLabel(state) => escape_text(&segment_text(state.segment, source), output),
         NodeKind::ReferenceDefinition(_) => {}
         NodeKind::Delimiter(delimiter) => {
-            escape_text(&segment_text(delimiter.value.segment, source), output);
+            let index = delimiter.value.index;
+            escape_text(
+                &segment_text(Segment::new(index.start, index.stop), source),
+                output,
+            );
         }
     }
 }

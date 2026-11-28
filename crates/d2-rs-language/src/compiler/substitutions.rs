@@ -77,7 +77,7 @@ enum VariableRead {
         source: ast::Child,
     },
     Composite {
-        map: NodeId,
+        node: NodeId,
         scope: usize,
         source: ast::Child,
     },
@@ -240,12 +240,9 @@ impl Compiler {
                 NodeId,
                 Option<ast::Child>,
             ),
-            ArrayValues(
-                super::arrays::ArrayView,
-                VariableScopes,
-                usize,
-                Option<ast::Child>,
-            ),
+            Array(NodeId, VariableScopes, Option<ast::Child>),
+            ArrayValues(NodeId, VariableScopes, usize, Option<ast::Child>),
+            ArrayNext(NodeId, VariableScopes, usize, usize, Option<ast::Child>),
             Resolve(SubstitutionFrame),
         }
         let mut state = SubstitutionState::default();
@@ -327,18 +324,7 @@ impl Compiler {
                             self.composite_scopes(composite, vars)
                         };
                         if matches!(self.arena.node(composite), Node::Array(_)) {
-                            if self.visit_substitution_node(
-                                composite,
-                                source.as_ref(),
-                                &mut state.visited,
-                            ) {
-                                frames.push(Frame::ArrayValues(
-                                    self.array_view(composite),
-                                    vars,
-                                    0,
-                                    source,
-                                ));
-                            }
+                            frames.push(Frame::Array(composite, vars, source));
                         } else if let Some(child) = self.arena.map(field) {
                             if is_vars {
                                 frames.push(Frame::Config(child));
@@ -385,11 +371,20 @@ impl Compiler {
                         frames.push(Frame::Enter(child, vars, source));
                     }
                 }
-                Frame::ArrayValues(values, vars, i, source) => {
-                    if i >= values.len() {
-                        continue;
+                Frame::Array(array, vars, source) => {
+                    if self.visit_substitution_node(array, source.as_ref(), &mut state.visited) {
+                        frames.push(Frame::ArrayValues(array, vars, 0, source));
                     }
-                    let value = values.get(i);
+                }
+                Frame::ArrayValues(array, vars, i, source) => {
+                    let Node::Array(a) = self.arena.node(array) else {
+                        unreachable!()
+                    };
+                    let values = a.values.as_deref().unwrap_or_default();
+                    let Some(&value) = values.get(i) else {
+                        continue;
+                    };
+                    let before = values.len();
                     if !self.visit_substitution_node(value, source.as_ref(), &mut state.visited) {
                         continue;
                     }
@@ -398,10 +393,22 @@ impl Compiler {
                     } else {
                         None
                     };
-                    frames.push(Frame::ArrayValues(values, vars, i + 1, source));
                     if let Some(resolve) = resolve {
+                        frames.push(Frame::ArrayNext(array, vars, i, before, source));
                         frames.push(Frame::Resolve(resolve));
+                    } else {
+                        frames.push(Frame::ArrayValues(array, vars, i + 1, source));
                     }
+                }
+                Frame::ArrayNext(array, vars, i, before, source) => {
+                    // The replacement's members were already walked in
+                    // the source array. Resume at the first original tail value.
+                    let Node::Array(a) = self.arena.node(array) else {
+                        unreachable!()
+                    };
+                    let after = a.values.as_ref().map_or(0, Vec::len);
+                    let next = i + 1 + after - before;
+                    frames.push(Frame::ArrayValues(array, vars, next, source));
                 }
                 Frame::Resolve(mut frame) => {
                     let result = self.continue_substitution(&mut frame, &mut state);
@@ -422,10 +429,19 @@ impl Compiler {
                             frames.push(Frame::Resolve(dependency));
                             continue;
                         }
-                        Err(VariableRead::Composite { map, scope, source }) => {
-                            let vars = self.composite_scopes(map, frame.vars.suffix(scope));
+                        Err(VariableRead::Composite {
+                            node,
+                            scope,
+                            source,
+                        }) => {
+                            let vars = self.composite_scopes(node, frame.vars.suffix(scope));
+                            let walk = if matches!(self.arena.node(node), Node::Array(_)) {
+                                Frame::Array(node, vars, Some(source))
+                            } else {
+                                Frame::Enter(node, vars, Some(source))
+                            };
                             frames.push(Frame::Resolve(frame));
-                            frames.push(Frame::Enter(map, vars, Some(source)));
+                            frames.push(walk);
                             continue;
                         }
                         _ => ScalarResolution::Failed,
@@ -529,7 +545,7 @@ impl Compiler {
                 && self.has_unresolved_map_spread(map, &mut state.maps_without_spreads)
             {
                 return Err(VariableRead::Composite {
-                    map,
+                    node: map,
                     scope,
                     source: ast::Child::Substitution(sub.clone()),
                 });
@@ -675,6 +691,7 @@ impl Compiler {
                 frame.next += 1;
                 continue;
             };
+            let spread = sub.read().spread;
             let mut resolved = None;
             for (scope, &map) in vars.iter().enumerate() {
                 if let Some(field) =
@@ -712,10 +729,9 @@ impl Compiler {
             let resolved_primary = f.primary;
             if !quoted
                 && let Some(composite) = composite
-                && (matches!(self.arena.node(node), Node::Field(_) | Node::Edge(_))
-                    || sub.read().spread)
+                && (matches!(self.arena.node(node), Node::Field(_) | Node::Edge(_)) || spread)
                 && (self.composite_contains(composite, node)
-                    || (sub.read().spread && self.spread_references_node(composite, node, vars)))
+                    || (spread && self.spread_references_node(composite, node, vars)))
             {
                 // A substitution can be visited through multiple valid aliases.
                 let identity = &*sub.read() as *const ast::Substitution as usize;
@@ -728,19 +744,32 @@ impl Compiler {
                 return Err(VariableRead::Failed);
             }
             if !quoted
-                && sub.read().spread
-                && matches!(self.arena.node(node), Node::Field(_))
-                && let Some(map) = self.arena.map(field)
-                && !state.visited.contains(&map)
-                && !self.has_unresolved_map_spread(map, &mut state.maps_without_spreads)
+                && spread
+                && let Some(composite) = composite
+                && !state.visited.contains(&composite)
             {
-                // Copy only after a forward map has bound its child
-                // expressions in the declaration's lexical environment.
-                return Err(VariableRead::Composite {
-                    map,
-                    scope,
-                    source: ast::Child::Substitution(sub),
-                });
+                // Bind source entries in their declaration scope before
+                // copying map fields or sharing array elements.
+                let source = ast::Child::Substitution(sub.clone());
+                let walk_scope = match (self.arena.node(node), self.arena.node(composite)) {
+                    (Node::Field(_), Node::Map(_)) => (!self
+                        .has_unresolved_map_spread(composite, &mut state.maps_without_spreads))
+                    .then_some(scope),
+                    (Node::Scalar(_), Node::Array(_)) => {
+                        if !self.reserve_variable(Some(&source), 1) {
+                            return Err(VariableRead::Failed);
+                        }
+                        Some(0)
+                    }
+                    _ => None,
+                };
+                if let Some(scope) = walk_scope {
+                    return Err(VariableRead::Composite {
+                        node: composite,
+                        scope,
+                        source,
+                    });
+                }
             }
             frame.next += 1;
             if quoted {
@@ -760,7 +789,7 @@ impl Compiler {
                 frame.subbed = true;
                 continue;
             }
-            if sub.read().spread {
+            if spread {
                 let Some(composite) = composite else {
                     self.errors.push(error(
                         &ast::Child::Substitution(sub.clone()),
@@ -886,7 +915,7 @@ impl Compiler {
                     _ => {}
                 }
             }
-            if let Some(composite) = composite.filter(|_| !sub.read().spread) {
+            if let Some(composite) = composite.filter(|_| !spread) {
                 match self.arena.node_mut(node) {
                     Node::Field(_) => self.arena.set_composite(node, Some(composite)),
                     Node::Edge(_) => {

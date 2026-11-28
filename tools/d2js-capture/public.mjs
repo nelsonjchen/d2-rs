@@ -11,7 +11,8 @@
 //   node public.mjs <stage dir> <inputs dir> <commit>
 import {readFileSync, writeFileSync, mkdirSync} from "node:fs";
 import {dirname, join} from "node:path";
-import {canonicalGoStack, publicClient, rawApi} from "./d2js.mjs";
+import {pathToFileURL} from "node:url";
+import {canonicalGoStack, packageDir, publicClient, rawApi} from "./d2js.mjs";
 
 const [stage, inputs, commit] = process.argv.slice(2);
 const seed = (name) => JSON.parse(readFileSync(join(inputs, name), "utf8"));
@@ -161,6 +162,7 @@ try {
 // font-checksum-controls): every request three times in one fresh runtime, so
 // font-registry state carries across requests and repeats. Font options are
 // committed as {"$upstream_font_base64": <upstream path>, "set_bytes": {offset: byte}}.
+const {stringifyCompileRequest} = await import(pathToFileURL(join(packageDir(), "compile-request.js")).href);
 const upstream = process.env.D2RS_UPSTREAM;
 function expandFont(value) {
   if (!value || typeof value !== "object" || !("$upstream_font_base64" in value)) return value;
@@ -198,7 +200,7 @@ for (const [inputFile, file] of [["option-boundaries.json", "public-option-bound
     const inputPath = c.inputPath ?? "index.d2", input = c.input ?? {fs: {...c.files, [inputPath]: c.source}, inputPath};
     const options = {...c.options};
     for (const key of c.typedFonts || []) options[key] = new Uint8Array(options[key]);
-    return {name: c.name, request_json: JSON.stringify({...input, options: {...options, ...input.options}})};
+    return {name: c.name, request_json: stringifyCompileRequest({...input, options: {...options, ...input.options}})};
   });
   const path = join(stage, PREFIX + file);
   mkdirSync(dirname(path), {recursive: true});

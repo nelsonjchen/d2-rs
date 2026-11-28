@@ -72,3 +72,27 @@ fn rename_returns_the_generated_literal_name() {
     assert_eq!(renamed.key, "a.b");
     assert_eq!(renamed.source, "\"a.b\"\n");
 }
+
+#[test]
+fn rename_resolves_literal_names_against_siblings() {
+    let renamed = d2_rs_editor::rename_object("b\nbox: {a}\n", "box.a", "b").unwrap();
+    assert_eq!(renamed.key, "b");
+    assert_eq!(renamed.source, "b\nbox: {b}\n");
+
+    let renamed = d2_rs_editor::rename_object("box: {a; \"b.c\"}\n", "box.a", "b.c").unwrap();
+    assert_eq!(renamed.key, "b.c 2");
+    assert_eq!(renamed.source, "box: {\"b.c 2\"; \"b.c\"}\n");
+
+    let renamed = d2_rs_editor::rename_object_with_options(
+        "layers: {one: {box: {a; b}}}\n",
+        "box.a",
+        "b",
+        &d2_rs_editor::MoveOptions {
+            board_path: vec!["one".to_owned()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(renamed.key, "b 2");
+    assert_eq!(renamed.source, "layers: {one: {box: {b 2; b}}}\n");
+}

@@ -31,21 +31,21 @@ fn elk_svg_digest(source: &str) -> String {
 
 #[test]
 fn elk_label_dummy_keeps_label_node_spacing_from_north_south_port_dummy() {
-    // Complete SVG from pinned D2 6a7b48378, --layout=elk --omit-version.
-    // elk-go v0.2.0 layered/spacings.go separates a north/south-port dummy
+    // Complete SVG from pinned D2 v0.10.0, --layout=elk --omit-version.
+    // elk-go v0.3.2 layered/spacings.go separates a north/south-port dummy
     // (the sql_table's port) from the edge-label dummy in its layer with
     // spacing.labelNode, not spacing.edgeNode.
     assert_eq!(
         elk_svg_digest(
             "direction: left\nn2: {shape: sql_table}\nn2 -> n4\nn1 -> n2\nn3 <- n4: x\n"
         ),
-        "986e83fc4aa651d425b8aac1d25fa08a404dea82c9ab6efc583c1017426f3c4c"
+        "d53f62a10ee262b710a707a629bbe65736cd43b4fda61861d6bf7d2d42683252"
     );
 }
 
 #[test]
 fn elk_edge_into_grid_cell_traces_against_grid_label_position() {
-    // Complete SVG from pinned D2 6a7b48378, --layout=elk --omit-version.
+    // Complete SVG from pinned D2 v0.10.0, --layout=elk --omit-version.
     // d2layouts.DefaultRouter's TraceToShape reads the cell's LabelPosition
     // set by d2grid (InsideMiddleCenter), so the overflowing label of the
     // narrow cell does not clip the edge as an outside-bottom label would.
@@ -54,6 +54,6 @@ fn elk_edge_into_grid_cell_traces_against_grid_label_position() {
             "g: {grid-columns: 1\nc0: {label: \"billing queue\"; width: 40}\nc1\n}\n\
              a -> b\na -> g.c0\n"
         ),
-        "de39d5808536a1b50eb3ffc872207d3e1159ff1231055bd013e44ecd7be2fe0a"
+        "56a03cc29b030b499d5cdb5b3ee130e3ee3a3955141c5d0571c1e568e8c08de7"
     );
 }

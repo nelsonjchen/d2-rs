@@ -829,8 +829,27 @@ impl ArenaGraph {
             let mut cross = false;
             for &reached in &reachable {
                 guard.step()?;
-                if matches!(reached,PackingNodeRef::Node(n) if self.nodes[n.0 as usize].hierarchy.is_some())
-                    || self.packing_external_checked(reached, root, false, edges_placed, guard)?
+                if let PackingNodeRef::Node(id) = reached {
+                    let node = &self.nodes[id.0 as usize];
+                    if node.hierarchy.is_some() {
+                        cross = true;
+                        break;
+                    }
+                    let near_count = node.nears.len();
+                    if near_count > 0 {
+                        // Keep the combiner's placement for attachments across
+                        // owning containers, including during root packing.
+                        guard.add(near_count as i64)?;
+                        let owner = self.packing_owning_container(reached);
+                        if node.nears.any_node(|near| {
+                            self.packing_owning_container(PackingNodeRef::Node(near)) != owner
+                        }) {
+                            cross = true;
+                            break;
+                        }
+                    }
+                }
+                if self.packing_external_checked(reached, root, false, edges_placed, guard)?
                     || self.packing_external_checked(reached, root, true, false, guard)?
                 {
                     cross = true;
@@ -910,6 +929,25 @@ mod tests {
         arena.initialize_shared_topology();
         arena
     }
+
+    #[test]
+    fn root_packing_leaves_cross_container_near_groups_in_place() {
+        // Pinned Go BinPack preserves the relative placement of
+        // box:{child} and other:{inner.near:box.child}.
+        let graph = graph(
+            br#"{
+                "nodes":[{"id":1},{"id":2,"nears":[4]},{"id":3},{"id":4,"nears":[2]}],
+                "containers":{"0":[1,3],"1":[2],"3":[4]}
+            }"#,
+        );
+        let mut guard = limits::WorkGuard::new(Some(&PackingContext), "BinPack", 10_000).unwrap();
+        let (_, to_pack, cross) = graph
+            .packing_subgraphs_checked(None, false, &mut guard)
+            .unwrap();
+        assert!(to_pack.is_empty());
+        assert_eq!(cross, 2);
+    }
+
     #[test]
     fn isolated_reachability_charges_both_ancestry_walks_including_nil() {
         let graph = graph(br#"{"nodes":[{"id":1},{"id":2}],"containers":{"0":[1,2]}}"#);

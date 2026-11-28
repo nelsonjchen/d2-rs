@@ -6,6 +6,7 @@ use d2_rs_text::markdown::{
     arena::NodeId,
     block_reader::BlockReader,
     context::{Context, NodeKind},
+    delimiter::DelimiterRun,
     text::Segment,
 };
 use serde::Deserialize;
@@ -31,10 +32,16 @@ struct Fixture {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn snapshot(c: &Context, r: &mut BlockReader<'_>, returned: Option<NodeId>) -> Value {
+fn snapshot(c: &Context, r: &mut BlockReader<'_>, result: Option<DelimiterRun<NodeId>>) -> Value {
     let text = r.peek_line().0.map(|b| hex(&b.bytes()));
     let (line, pos) = r.position();
-    json!({"nodes":c.arena.nodes(),"first_delimiter":c.first_delimiter,"last_delimiter":c.last_delimiter,"returned":returned,"line":line,"position":pos,"text":text,"source":hex(&r.source().bytes())})
+    let mut row = json!({"nodes":c.arena.nodes(),"first_delimiter":c.first_delimiter,"last_delimiter":c.last_delimiter,"returned":null,"line":line,"position":pos,"text":text,"source":hex(&r.source().bytes())});
+    match result {
+        Some(DelimiterRun::Delimiter(id)) => row["returned"] = json!(id),
+        Some(DelimiterRun::Text(length)) => row["consume_text"] = json!(length),
+        None => {}
+    }
+    row
 }
 #[test]
 fn pinned_goldmark_inline_delimiter_parsers() {
@@ -60,7 +67,7 @@ fn pinned_goldmark_inline_delimiter_parsers() {
             } else {
                 c.parse_emphasis(&mut r)
             };
-            if let Some(node) = returned {
+            if let Some(DelimiterRun::Delimiter(node)) = returned {
                 c.arena.append_child(root, node);
             }
             snapshots.push(snapshot(&c, &mut r, returned));

@@ -31,7 +31,7 @@ fn svg_digest(layout: &str, source: &str) -> String {
 
 #[test]
 fn grid_cell_3d_hexagon_reserves_half_depth_above() {
-    // Complete SVGs from pinned D2 6a7b48378, --omit-version, for each
+    // Complete SVGs from pinned D2 v0.10.0, --omit-version, for each
     // layout. d2grid sizes cells with Object.GetMargin, whose
     // GetModifierElementAdjustments gives a 3D hexagon a top margin of the
     // Go integer constant THREE_DEE_OFFSET / 2 = 7, not the full 15.
@@ -39,17 +39,17 @@ fn grid_cell_3d_hexagon_reserves_half_depth_above() {
     for layout in ["dagre", "elk", "tala"] {
         assert_eq!(
             svg_digest(layout, root),
-            "333bc5ce9c49be3b869eb7be9437f73b73c66a37616bf985d0bb92e8ceb48520",
+            "1134c9076346bb8a3315a81215aff1dd41d31e34d891d2954a8ee25baa64bb0d",
             "{layout}"
         );
     }
     let nested = "g: {grid-columns: 2\na\nb: {shape: hexagon; style.3d: true}\n}\n";
     assert_eq!(
         svg_digest("dagre", nested),
-        "ae2de2f6862f280dda16b6237218dbb7c3576fcd356cfb121bd8ede982bd594e"
+        "805df47869d337b5a0b9b25d124dd9962efb94a98f4cc93847773155dce7cd04"
     );
     assert_eq!(
         svg_digest("elk", nested),
-        "80809a342c13478033c8ea5d83e78c4187b1e901351d695b7f4c0008c80add29"
+        "ab530612a79755107e7649ca75f48749acb6aede7916ac849e54b072643d1370"
     );
 }

@@ -18,12 +18,13 @@ use d2_rs_core::{
     LayoutOptions, LayoutReport, LayoutResult, NodeId, NodeLabelState, Point, Rect, Score,
     ShapeKind, Size,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 #[cfg(feature = "diagnostic-traces")]
 mod diagnostics;
 mod order;
+mod position;
 mod route_geometry;
 mod shape_geometry;
 mod spacing;
@@ -4293,179 +4294,6 @@ fn adjacent_barycenter(
     (count > 0.0).then_some(sum / count)
 }
 
-/// Port the non-dummy portion of Dagro's Brandes-Köpf `positionX` pass.
-///
-/// Dagro runs four alignments (up/down × left/right), compacts each alignment
-/// into blocks, aligns their extrema, and takes the middle two coordinates.
-/// The full upstream implementation also reasons about border dummy nodes;
-/// keeping this helper limited to ordinary nodes makes the remaining
-/// compound work explicit while fixing the common crossing-minimization case.
-fn brandes_koepf_all_coordinates_model(
-    model: &BkModel,
-    node_sep: f64,
-    edge_sep: f64,
-) -> BTreeMap<NodeId, f64> {
-    // Dagre doubles every minimum edge length in `makeSpaceForEdgeLabels`.
-    // The resulting intermediate ranks contain zero-size edge dummies, and
-    // those dummies participate in both crossing minimization and
-    // Brandes–Köpf compaction. Build the same temporary layer graph here
-    // without exposing synthetic nodes through the public layout result.
-    if trace_enabled() {
-        eprintln!("BK_LAYERS {:?}", model.layers);
-        eprintln!("BK_EDGES {:?}", model.edges);
-        eprintln!("BK_RANKS {:?}", model.ranks);
-        eprintln!("BK_DUMMIES {:?}", model.dummies);
-        eprintln!("BK_CHAINS {:?}", model.chains);
-    }
-    let layer_ids = model.layers.clone();
-    let mut alignments = Vec::<BTreeMap<NodeId, f64>>::new();
-    // Dagro verticalAlignment uses indexed Predecessors/Successors. Reuse
-    // the immutable topology across all four oriented coordinate passes.
-    let predecessors = BkNeighbors::predecessors(&model.edges);
-    let successors = BkNeighbors::successors(&model.edges);
-
-    for down in [false, true] {
-        let mut oriented = layer_ids.clone();
-        if down {
-            oriented.reverse();
-        }
-        for reverse in [false, true] {
-            let mut view = oriented.clone();
-            if reverse {
-                for layer in &mut view {
-                    layer.reverse();
-                }
-            }
-            let incident = if down { &successors } else { &predecessors };
-            let alignment = bk_vertical_alignment_model(model, &view, down, incident);
-            if trace_enabled() {
-                eprintln!(
-                    "BK_ALIGN_RUST down={} reverse={} root={:?}",
-                    down, reverse, alignment.root
-                );
-            }
-            #[cfg(feature = "diagnostic-traces")]
-            let alignment_name = match (down, reverse) {
-                (false, false) => "ul",
-                (false, true) => "ur",
-                (true, false) => "dl",
-                (true, true) => "dr",
-            };
-            #[cfg(feature = "diagnostic-traces")]
-            diagnostics::bk_roots(alignment_name, &alignment.root, &model.all_nodes);
-            let mut xs = bk_horizontal_compaction_model(
-                model, &view, &alignment, node_sep, edge_sep, reverse,
-            );
-            if reverse {
-                for value in xs.values_mut() {
-                    *value = -*value;
-                }
-            }
-            #[cfg(feature = "diagnostic-traces")]
-            diagnostics::bk_positions(alignment_name, &xs, &model.all_nodes);
-            alignments.push(xs);
-        }
-    }
-    if alignments.len() != 4 {
-        return BTreeMap::new();
-    }
-    if trace_enabled() {
-        eprintln!("BK_XSS_RUST {:?}", alignments);
-    }
-
-    // Select the narrowest alignment, preserving Dagro's first-on-tie order.
-    let mut smallest_index = 0;
-    let mut smallest_width = f64::INFINITY;
-    for (index, xs) in alignments.iter().enumerate() {
-        let (minimum, maximum) = bk_coordinate_extremes_model(model, xs);
-        let width = maximum - minimum;
-        if width < smallest_width {
-            smallest_width = width;
-            smallest_index = index;
-        }
-    }
-    let (target_min, target_max) = bk_coordinate_value_extremes(&alignments[smallest_index]);
-    for (index, xs) in alignments.iter_mut().enumerate() {
-        let (minimum, maximum) = bk_coordinate_value_extremes(xs);
-        let right_alignment = index % 2 == 1;
-        let delta = if right_alignment {
-            target_max - maximum
-        } else {
-            target_min - minimum
-        };
-        if delta != 0.0 && !delta.is_nan() {
-            for value in xs.values_mut() {
-                *value += delta;
-            }
-        }
-    }
-
-    let ids = model
-        .layers
-        .iter()
-        .flat_map(|layer| layer.iter().copied())
-        .collect::<BTreeSet<_>>();
-    let mut result = ids
-        .into_iter()
-        .filter_map(|id| {
-            let mut values = alignments
-                .iter()
-                .filter_map(|xs| xs.get(&id).copied())
-                .collect::<Vec<_>>();
-            if values.len() != 4 {
-                return None;
-            }
-            values.sort_by(|left, right| {
-                left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            Some((id, (values[1] + values[2]) / 2.0))
-        })
-        .collect::<BTreeMap<_, _>>();
-    // Dagro's translateGraph moves the smallest node border to zero after
-    // compaction. The x values above are centers, so apply the same final
-    // translation before callers convert them back to top-left origins.
-    if trace_enabled() {
-        eprintln!("BK_RESULT_BEFORE {:?}", result);
-    }
-    let left = result
-        .iter()
-        .filter_map(|(id, value)| {
-            // positionSelfEdges removes self-edge dummies before
-            // translateGraph, which measures the restored label boxes
-            // instead (dagro layout.go:421-437, 225-251).
-            if let Some(&label_span) = model.self_edge_label_cross_spans.get(id) {
-                return Some(*value - label_span / 2.0);
-            }
-            let span = model.spans.get(id).copied()?;
-            // Zero-size edge dummies are removed before Dagro's translateGraph
-            // pass. Label dummies survive and therefore participate in the
-            // published minimum border alongside original nodes.
-            (model.originals.contains(id) || span > 0.0 || model.source_border_nodes.contains(id))
-                .then_some(*value - span / 2.0)
-        })
-        .fold(f64::INFINITY, f64::min);
-    if left.is_finite() {
-        for value in result.values_mut() {
-            *value -= left;
-        }
-    }
-    if trace_enabled() {
-        eprintln!("BK_RESULT_AFTER {:?} left={}", result, left);
-        for (&id, &value) in &result {
-            if model.source_border_side.contains_key(&id) {
-                eprintln!(
-                    "BK_BORDER_RESULT {:?} side={:?} x={:.3} rank={:?}",
-                    id,
-                    model.source_border_side.get(&id),
-                    value,
-                    model.ranks.get(&id)
-                );
-            }
-        }
-    }
-    result
-}
-
 /// Reapply Dagro's border-aware cross coordinates after the vessel envelope
 /// pass.  The envelope pass intentionally translates descendants into the
 /// measured content inset; its cross-axis translation must not discard the
@@ -4750,11 +4578,6 @@ fn brandes_koepf_source_container_coordinates(
         result.insert(container, rect);
     }
     result
-}
-
-#[derive(Clone, Debug)]
-struct BkAlignment {
-    root: BTreeMap<NodeId, NodeId>,
 }
 
 #[derive(Clone, Debug)]
@@ -5535,7 +5358,7 @@ impl BkLayout {
         let model = BkModel::from_graph(graph, rank_data, grouped, horizontal)?;
         #[cfg(feature = "diagnostic-traces")]
         diagnostics::bk_model(&model, graph);
-        let coordinates = brandes_koepf_all_coordinates_model(&model, node_sep, edge_sep);
+        let coordinates = position::coordinates(&model, node_sep, edge_sep);
         Ok(Self {
             model,
             coordinates,
@@ -5676,15 +5499,6 @@ fn bk_order_layers(
     layers.clone_from_slice(&best);
     #[cfg(feature = "diagnostic-traces")]
     diagnostics::compound_order_layers("best", -1, Some(best_crossings), &best, all_nodes);
-}
-
-fn bk_has_conflict(model: &BkModel, left: NodeId, right: NodeId) -> bool {
-    let pair = if left <= right {
-        (left, right)
-    } else {
-        (right, left)
-    };
-    model.conflicts.contains(&pair)
 }
 
 /// Dagro's conflict, order and alignment scans use incident-edge indexes.
@@ -5853,6 +5667,7 @@ fn bk_type2_conflicts(
         let mut previous_border = -1.0;
         let mut next_border = -1.0;
         let mut south_start = 0usize;
+        let mut scanned_tail = None;
         for (south_lookahead, &border_position) in border_positions.iter().enumerate() {
             if let Some(position) = border_position {
                 next_border = position;
@@ -5882,8 +5697,12 @@ fn bk_type2_conflicts(
                 south_start = south_lookahead;
                 previous_border = next_border;
             }
-            // Dagro intentionally repeats this tail scan for every south-layer
-            // node, including ordinary nodes after the last border.
+            // Dagro's typed positioning scans a tail once per border. Between
+            // borders, the bounds and all inserted conflict pairs are identical.
+            if scanned_tail == Some(south_start) {
+                continue;
+            }
+            scanned_tail = Some(south_start);
             for &(scan_node, source, source_order) in &segments[segment_starts[south_start]..] {
                 if source_order < next_border || source_order > north.len() as f64 {
                     let pair = if source <= scan_node {
@@ -5908,292 +5727,6 @@ fn bk_type2_conflicts(
         }
     }
     conflicts
-}
-
-fn bk_vertical_alignment_model(
-    model: &BkModel,
-    layers: &[Vec<NodeId>],
-    down: bool,
-    incident: &BkNeighbors,
-) -> BkAlignment {
-    let mut root = BTreeMap::new();
-    // Dagro's verticalAlignment uses lookup-only maps for align and pos.
-    // Keep root ordered for block enumeration and diagnostic output.
-    let node_count = layers.iter().map(Vec::len).sum();
-    let mut align = HashMap::with_capacity(node_count);
-    let mut positions = HashMap::with_capacity(node_count);
-    for layer in layers {
-        for (index, &id) in layer.iter().enumerate() {
-            root.insert(id, id);
-            align.insert(id, id);
-            positions.insert(id, index);
-        }
-    }
-    for (layer_index, layer) in layers.iter().enumerate() {
-        let neighbor_layer_index = layer_index.checked_sub(1);
-        let Some(neighbor_layer_index) = neighbor_layer_index else {
-            continue;
-        };
-        let Some(neighbors) = layers.get(neighbor_layer_index) else {
-            continue;
-        };
-        // Retain the layer-membership guard without scanning the layer for
-        // every incident edge in each of the four alignment sweeps.
-        let neighbors = neighbors.iter().copied().collect::<HashSet<_>>();
-        let current_rank = if down {
-            layers.len().saturating_sub(1).saturating_sub(layer_index)
-        } else {
-            layer_index
-        };
-        let neighbor_rank = if down {
-            current_rank + 1
-        } else {
-            current_rank.saturating_sub(1)
-        };
-        let mut previous_index = -1_isize;
-        for &id in layer {
-            let mut adjacent = Vec::new();
-            for &other in incident.get(id) {
-                if model.ranks.get(&other) == Some(&neighbor_rank) && neighbors.contains(&other) {
-                    adjacent.push(other);
-                }
-            }
-            adjacent.sort_by_key(|other| positions.get(other).copied().unwrap_or(usize::MAX));
-            adjacent.dedup();
-            if adjacent.is_empty() {
-                continue;
-            }
-            let midpoint = (adjacent.len() - 1) as f64 / 2.0;
-            let midpoint_low = midpoint.floor() as usize;
-            let midpoint_high = midpoint.ceil() as usize;
-            for &other in &adjacent[midpoint_low..=midpoint_high] {
-                let Some(&other_index) = positions.get(&other) else {
-                    continue;
-                };
-                if align.get(&id) == Some(&id)
-                    && previous_index < other_index as isize
-                    && !bk_has_conflict(model, id, other)
-                {
-                    let block_root = root.get(&other).copied().unwrap_or(other);
-                    root.insert(id, block_root);
-                    align.insert(other, id);
-                    align.insert(id, block_root);
-                    previous_index = other_index as isize;
-                }
-            }
-        }
-    }
-    BkAlignment { root }
-}
-
-fn bk_horizontal_compaction_model(
-    model: &BkModel,
-    layers: &[Vec<NodeId>],
-    alignment: &BkAlignment,
-    node_sep: f64,
-    edge_sep: f64,
-    reverse: bool,
-) -> BTreeMap<NodeId, f64> {
-    let span = |id: NodeId| model.spans.get(&id).copied().unwrap_or(0.0);
-    // buildBlockGraph inserts block roots while scanning the current layering,
-    // then Graphlib's Object.keys exposes integer-like original IDs first
-    // (ascending) followed by nonnumeric dummy IDs in first-seen insertion
-    // order. Reconstruct that mixed key order explicitly; sorting NodeId
-    // numerically would put the generated dummies before the originals.
-    let mut blocks = BTreeSet::new();
-    for &root in alignment.root.values() {
-        blocks.insert(root);
-    }
-    let mut block_order = blocks
-        .iter()
-        .copied()
-        .filter(|id| model.originals.contains(id))
-        .collect::<Vec<_>>();
-    let mut seen_non_numeric = BTreeSet::new();
-    for layer in layers {
-        for &id in layer {
-            let root = alignment.root[&id];
-            if !model.originals.contains(&root)
-                && blocks.contains(&root)
-                && seen_non_numeric.insert(root)
-            {
-                block_order.push(root);
-            }
-        }
-    }
-    let mut block_edges = Vec::<(NodeId, NodeId, f64)>::new();
-    // Dagro's buildBlockGraph uses EdgeByArgs to look up an existing block
-    // edge. Index the ordered edge list so repeated pairs do not rescan it;
-    // adjacency traversal still uses the original insertion order below.
-    let mut block_edge_indices = HashMap::<(NodeId, NodeId), usize>::new();
-    for (layer_index, layer) in layers.iter().enumerate() {
-        for (pair_index, pair) in layer.windows(2).enumerate() {
-            #[cfg(not(feature = "diagnostic-traces"))]
-            let _ = (layer_index, pair_index);
-            let left = alignment.root[&pair[0]];
-            let right = alignment.root[&pair[1]];
-            if left == right {
-                continue;
-            }
-            let left_sep = if model.dummies.contains(&pair[0]) {
-                edge_sep / 2.0
-            } else {
-                node_sep / 2.0
-            };
-            let right_sep = if model.dummies.contains(&pair[1]) {
-                edge_sep / 2.0
-            } else {
-                node_sep / 2.0
-            };
-            let distance = span(pair[0]) / 2.0 + left_sep + right_sep + span(pair[1]) / 2.0;
-            if let Some(&edge_index) = block_edge_indices.get(&(left, right)) {
-                let existing = &mut block_edges[edge_index].2;
-                *existing = existing.max(distance);
-                #[cfg(feature = "diagnostic-traces")]
-                diagnostics::bk_separation(
-                    model,
-                    layer_index,
-                    pair_index,
-                    pair[0],
-                    pair[1],
-                    left,
-                    right,
-                    distance,
-                    *existing,
-                );
-            } else {
-                block_edge_indices.insert((left, right), block_edges.len());
-                block_edges.push((left, right, distance));
-                #[cfg(feature = "diagnostic-traces")]
-                diagnostics::bk_separation(
-                    model,
-                    layer_index,
-                    pair_index,
-                    pair[0],
-                    pair[1],
-                    left,
-                    right,
-                    distance,
-                    distance,
-                );
-            }
-        }
-    }
-    // Compaction's graph is frozen after buildBlockGraph. Resolve its sparse
-    // roots once, then follow compact adjacency and coordinate slots instead
-    // of searching trees at every visit. Keep both the mixed node order and
-    // each adjacency list's insertion order from Dagro's traversal.
-    let block_ids = blocks.iter().copied().collect::<Vec<_>>();
-    let block_indices = block_ids
-        .iter()
-        .enumerate()
-        .map(|(index, &id)| (id, index))
-        .collect::<HashMap<_, _>>();
-    let block_order = block_order
-        .into_iter()
-        .map(|id| block_indices[&id])
-        .collect::<Vec<_>>();
-    let mut successors = vec![Vec::<(usize, f64)>::new(); block_ids.len()];
-    let mut predecessors = vec![Vec::<(usize, f64)>::new(); block_ids.len()];
-    for &(left, right, distance) in &block_edges {
-        let left = block_indices[&left];
-        let right = block_indices[&right];
-        successors[left].push((right, distance));
-        predecessors[right].push((left, distance));
-    }
-    let mut xs = vec![0.0; block_ids.len()];
-
-    // This is Dagro's iterative postorder traversal. In particular, it starts
-    // with Graphlib's node enumeration and pushes neighbors in adjacency order;
-    // recursive traversal from a sorted set changes which equal extrema win.
-    fn iterate_compaction(
-        nodes: &[usize],
-        next: &[Vec<(usize, f64)>],
-        set_x: impl Fn(usize, &[Vec<(usize, f64)>], &mut [f64]),
-        xs: &mut [f64],
-    ) {
-        let mut stack = nodes.to_vec();
-        let mut visited = vec![false; xs.len()];
-        while let Some(node) = stack.pop() {
-            if visited[node] {
-                set_x(node, next, xs);
-            } else {
-                visited[node] = true;
-                stack.push(node);
-                stack.extend(next[node].iter().map(|(neighbor, _)| *neighbor));
-            }
-        }
-    }
-    iterate_compaction(
-        &block_order,
-        &predecessors,
-        |node, incoming, xs| {
-            let minimum = incoming[node]
-                .iter()
-                .map(|&(parent, distance)| xs[parent] + distance)
-                .fold(0.0, f64::max);
-            xs[node] = minimum;
-        },
-        &mut xs,
-    );
-    iterate_compaction(
-        &block_order,
-        &successors,
-        |node, outgoing, xs| {
-            if let Some(minimum) = outgoing[node]
-                .iter()
-                .map(|&(child, distance)| xs[child] - distance)
-                .reduce(f64::min)
-            {
-                // Dagro's horizontalCompaction leaves the border type that
-                // faces the sweep unconstrained during the right-to-left
-                // pass.  Those zero-width border records are what preserve
-                // a vessel's own lane instead of allowing a cross-vessel
-                // edge block to pull its side across the entire graph.
-                let fixed_border = !diagnostic_env_enabled("DAGRE_NO_BORDER_FIX")
-                    && if reverse {
-                        model.source_border_side.get(&block_ids[node]) == Some(&true)
-                    } else {
-                        model.source_border_side.get(&block_ids[node]) == Some(&false)
-                    };
-                if !fixed_border {
-                    xs[node] = xs[node].max(minimum);
-                }
-            }
-        },
-        &mut xs,
-    );
-
-    alignment
-        .root
-        .iter()
-        .map(|(&id, &root)| (id, xs[block_indices[&root]]))
-        .collect::<BTreeMap<_, _>>()
-}
-
-fn bk_coordinate_value_extremes(xs: &BTreeMap<NodeId, f64>) -> (f64, f64) {
-    let minimum = xs.values().copied().fold(f64::INFINITY, f64::min);
-    let maximum = xs.values().copied().fold(f64::NEG_INFINITY, f64::max);
-    if minimum.is_infinite() {
-        (0.0, 0.0)
-    } else {
-        (minimum, maximum)
-    }
-}
-
-fn bk_coordinate_extremes_model(model: &BkModel, xs: &BTreeMap<NodeId, f64>) -> (f64, f64) {
-    let mut minimum = f64::INFINITY;
-    let mut maximum = f64::NEG_INFINITY;
-    for (&id, &value) in xs {
-        let half = model.spans.get(&id).copied().unwrap_or(0.0) / 2.0;
-        minimum = minimum.min(value - half);
-        maximum = maximum.max(value + half);
-    }
-    if minimum.is_infinite() {
-        (0.0, 0.0)
-    } else {
-        (minimum, maximum)
-    }
 }
 
 fn label_state(graph: &Graph, id: NodeId, node: &d2_rs_core::Node) -> NodeLabelState {

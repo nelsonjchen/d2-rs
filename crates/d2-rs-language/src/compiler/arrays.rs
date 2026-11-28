@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Observable Go []Value append aliasing during substitution (64-bit Go 1.27).
+//! Go []Value storage during array compilation (64-bit Go 1.27).
 //! Growth/size classes follow Go runtime slice.go, msize.go and sizeclasses.go;
 //! Go Authors' BSD notice is retained in the distributed third-party notices.
 use super::Compiler;
@@ -11,12 +11,6 @@ pub(super) struct ArrayView {
     capacity: usize,
 }
 impl ArrayView {
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
-    pub(super) fn get(&self, index: usize) -> NodeId {
-        self.buffer.read()[index]
-    }
     fn append(mut self, values: &[NodeId]) -> Self {
         let new_len = self.len + values.len();
         if new_len > self.capacity {
@@ -104,7 +98,7 @@ impl Compiler {
             },
         );
     }
-    pub(super) fn array_view(&mut self, array: NodeId) -> ArrayView {
+    fn array_view(&mut self, array: NodeId) -> ArrayView {
         self.array_views
             .entry(array)
             .or_insert_with(|| {
@@ -122,26 +116,36 @@ impl Compiler {
             .clone()
     }
     pub(super) fn spread_array(&mut self, array: NodeId, node: NodeId, resolved: NodeId) {
-        let original = self.array_view(array);
+        let mut original = self.array_view(array);
         let insert = self.array_view(resolved);
-        let values = insert.buffer.read()[..insert.len].to_vec();
         let Some(index) = original.buffer.read()[..original.len]
             .iter()
             .position(|v| *v == node)
         else {
             return;
         };
-        let mut prefix = original.clone();
-        prefix.len = index;
-        let prefix = prefix.append(&values);
-        // Read this tail AFTER the inner append, as Go's nested expression does.
-        let tail = original.buffer.read()[index + 1..original.len].to_vec();
-        let result = prefix.append(&tail);
+        // Pinned Go uses slices.Replace. Shift the tail and retain the
+        // source element identities, including when the spread is empty.
+        let len = original.len - 1 + insert.len;
+        if len > original.capacity {
+            original.capacity = grow_capacity(original.capacity, len);
+            let mut copied = Vec::with_capacity(original.capacity);
+            copied.extend_from_slice(&original.buffer.read()[..original.len]);
+            original.buffer = Shared::new(copied);
+        }
+        let values = insert.buffer.read();
+        drop(
+            original
+                .buffer
+                .write()
+                .splice(index..index + 1, values[..insert.len].iter().copied()),
+        );
+        original.len = len;
         let Node::Array(a) = self.arena.node_mut(array) else {
             unreachable!()
         };
-        a.values = Some(result.buffer.read()[..result.len].to_vec());
-        self.array_views.insert(array, result);
+        a.values = Some(original.buffer.read()[..len].to_vec());
+        self.array_views.insert(array, original);
     }
 }
 

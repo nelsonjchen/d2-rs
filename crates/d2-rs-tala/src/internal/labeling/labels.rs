@@ -609,7 +609,12 @@ fn edge_label_overlap_score(
 ) -> f64 {
     // This argument order is the recovered ScoreEdgeLabelOverlaps call
     // contract, including its counterintuitive 10x exact-label weight.
-    2.0 * (node_overlap_area / label_area)
+    let area_penalty = if label_area > 0.0 {
+        2.0 * (node_overlap_area / label_area)
+    } else {
+        0.0
+    };
+    area_penalty
         + 10.0 * exact_label_overlaps as f64
         + almost_label_overlaps as f64
         + 2.0 * node_overlaps as f64

@@ -224,3 +224,26 @@ fn fmt_diff_marks_an_unterminated_stdin_line() {
     );
     assert!(result.stderr.is_empty());
 }
+
+#[cfg(feature = "oracle-fixtures")]
+#[test]
+fn default_svg_output_is_byte_identical_to_upstream_golden() {
+    // The v0.10.0 release emits the stamped sanity/basic/dagre/sketch.exp.svg
+    // golden through the public CLI, including the XML and version attributes.
+    let golden = d2_rs_testdata::oracle_fixture!("tests/fixtures/sanity-basic-dagre-v090.svg");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+        .args(["--layout=dagre", "--pad=0", "--bundle=false", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"a -> b\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), golden);
+}

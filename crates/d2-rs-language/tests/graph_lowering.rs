@@ -1112,6 +1112,47 @@ group: {
 }
 
 #[test]
+fn variable_array_spreads_preserve_source_bindings_and_trailing_elements() {
+    // Pinned d2ir.compileArraySubstitutions walks the source before sharing
+    // its elements, then resumes at the destination's original tail.
+    let source = br#"
+group: {
+  vars: {kind: LOCAL}
+  table: {
+    shape: sql_table
+    column: int {constraint: [PK; ...${empty}; ...${template}; CHECK; ...${single}; FOREIGN]}
+  }
+}
+vars: {
+  kind: UNQ
+  empty: []
+  template: [...${parts}; NOT NULL]
+  parts: [${kind}; FK]
+  single: [EXCLUDE]
+}
+"#;
+    let parsed = parse("array-spread.d2", source, None);
+    assert!(parsed.error.is_none(), "{:?}", parsed.error);
+    let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+    assert!(compiler.errors.is_empty(), "{:?}", compiler.errors);
+    let (graph, _, styles) =
+        compiler::lower_graph_with_measurer_and_labels(&compiler, root, &SqlTableProbeMeasurer)
+            .unwrap();
+    let (table, _) = graph
+        .nodes()
+        .find(|(_, node)| node.external_id == "group.table")
+        .unwrap();
+    let constraints = styles[&table].table_target_columns[0]
+        .constraint
+        .as_deref()
+        .unwrap();
+    assert_eq!(
+        constraints,
+        ["PK", "UNQ", "FK", "NOT NULL", "CHECK", "EXCLUDE", "FOREIGN"]
+    );
+}
+
+#[test]
 fn lowering_prefers_nearest_scope_for_relative_edge_endpoints() {
     let parsed = parse(
         "scoped-edge.d2",

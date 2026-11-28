@@ -682,8 +682,8 @@ fn node_area(
     nodes: &[NodeId],
     partial: bool,
     work: &Work<'_>,
-) -> Result<(f64, usize), Error> {
-    let (mut area, mut count) = (0.0, 0);
+) -> Result<(f64, usize, usize), Error> {
+    let (mut area, mut count, mut exact) = (0.0, 0, 0);
     for &id in nodes {
         work.step()?;
         let node = &graph.nodes[id.0 as usize];
@@ -695,6 +695,7 @@ fn node_area(
             continue;
         }
         if overlaps(rect, other, 0.0) {
+            exact += 1;
             area += overlap_area(rect, other);
             count += 1;
         }
@@ -703,7 +704,7 @@ fn node_area(
             count += 1;
         }
     }
-    Ok((area, count))
+    Ok((area, count, exact))
 }
 fn edge_count(
     graph: &ArenaGraph,
@@ -752,7 +753,7 @@ fn score(
     placed: &[Option<Rect>],
     shared: &[Rect],
     work: &Work<'_>,
-) -> Result<(f64, Rect), Error> {
+) -> Result<((usize, f64), Rect), Error> {
     work.step()?;
     let rect = work.required(label_box(graph, id, position, work)?)?;
     let edge = &graph.edge_records[id];
@@ -774,28 +775,36 @@ fn score(
             }
         }
     }
-    let (a, ac) = node_area(graph, rect, ancestors, true, work)?;
-    let (b, bc) = node_area(graph, rect, others, false, work)?;
+    let (ancestor_area, ancestor_overlaps, exact_ancestors) =
+        node_area(graph, rect, ancestors, true, work)?;
+    let (node_area, node_overlaps, exact_nodes) = node_area(graph, rect, others, false, work)?;
     let ep = edge_count(graph, rect, &edges, 5.0, work)?;
     let ee = edge_count(graph, rect, &edges, 0.0, work)?;
     let ec = ep + (ee as f64 * 0.5).ceil() as usize;
-    let lp = boxes_count(rect, placed.iter().copied(), 5.0, work)?;
-    let le = boxes_count(rect, placed.iter().copied(), 0.0, work)?;
-    let almost = lp + (le as f64 * 0.5).ceil() as usize;
-    let exact = boxes_count(rect, placed.iter().copied(), 0.0, work)?;
+    let (mut label_overlaps, mut exact_labels) = (0, 0);
+    for &other in placed {
+        work.step()?;
+        let other = work.required(other)?;
+        if overlaps(rect, other, 5.0) {
+            label_overlaps += 1;
+            exact_labels += usize::from(overlaps(rect, other, 0.0));
+        }
+    }
+    let almost = label_overlaps + (exact_labels as f64 * 0.5).ceil() as usize;
     let sc = boxes_count(rect, shared.iter().copied().map(Some), 5.0, work)?;
-    Ok((
-        edge_label_overlap_score(
-            rect.size.width * rect.size.height,
-            a + b,
-            exact,
-            ec,
-            almost,
-            ac + bc,
-            sc,
-        ),
-        rect,
-    ))
+    // Go ranks exact intersections with shapes and labels before the
+    // weighted routing and clearance score.
+    let conflicts = exact_ancestors + exact_nodes + exact_labels;
+    let penalty = edge_label_overlap_score(
+        rect.size.width * rect.size.height,
+        ancestor_area + node_area,
+        exact_labels,
+        ec,
+        almost,
+        ancestor_overlaps + node_overlaps,
+        sc,
+    );
+    Ok(((conflicts, penalty), rect))
 }
 fn range(graph: &ArenaGraph, id: usize, length: f64) -> (f64, f64) {
     let edge = &graph.edge_records[id];
@@ -851,11 +860,11 @@ fn best_position(
         }
     }
     let mut best = None;
-    let mut best_score = f64::INFINITY;
+    let mut best_score = (usize::MAX, f64::INFINITY);
     let mut route_length = None;
     for position in positions {
         work.step()?;
-        if best_score == 0.0 {
+        if best_score == (0, 0.0) {
             break;
         }
         if is_unlocked(position) && graph.edge_records[id].label.as_ref().unwrap().percentage == 0.0
@@ -887,7 +896,7 @@ fn best_position(
                     best_score = score;
                     best = Some((Some(rect), position, value));
                 }
-                if best_score == 0.0 {
+                if best_score == (0, 0.0) {
                     break;
                 }
                 value += 0.025;

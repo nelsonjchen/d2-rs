@@ -4,9 +4,9 @@
 // Goldmark v1.8.5 parser/parser.go delimiter context and ast/inline.go merging.
 use super::{
     arena::{Arena, NodeId},
-    delimiter::Delimiter,
+    delimiter::{Delimiter, DelimiterRun},
     inline::Text,
-    text::Segment,
+    text::{Index, Segment},
 };
 use serde::{Deserialize, Serialize};
 
@@ -166,33 +166,38 @@ impl Context {
     pub fn parse_emphasis(
         &mut self,
         reader: &mut impl super::reader_api::ReaderCursor,
-    ) -> Option<NodeId> {
+    ) -> Option<DelimiterRun<NodeId>> {
         self.parse_delimiter(reader, false)
     }
     pub fn parse_strikethrough(
         &mut self,
         reader: &mut impl super::reader_api::ReaderCursor,
-    ) -> Option<NodeId> {
+    ) -> Option<DelimiterRun<NodeId>> {
         self.parse_delimiter(reader, true)
     }
     fn parse_delimiter(
         &mut self,
         reader: &mut impl super::reader_api::ReaderCursor,
         strike: bool,
-    ) -> Option<NodeId> {
+    ) -> Option<DelimiterRun<NodeId>> {
         let before = reader.preceding_character();
         let (line, segment) = reader.peek_line();
-        let line = line.expect("delimiter parser reached EOF");
-        let mut value = super::delimiter::scan_delimiter(
-            &line.bytes(),
+        let line = line?;
+        let bytes = line.bytes();
+        if strike && (before == '~' || bytes.starts_with(b"~~~")) {
+            return None;
+        }
+        let run = super::delimiter::scan_delimiter(
+            &bytes,
             before as i32,
             1,
             if strike { b"~" } else { b"*_" },
         )?;
-        if strike && (value.original_length > 2 || before == '~') {
-            return None;
-        }
-        value.segment = segment.with_stop(segment.start + value.original_length);
+        let mut value = match run {
+            DelimiterRun::Delimiter(value) => value,
+            DelimiterRun::Text(length) => return Some(DelimiterRun::Text(length)),
+        };
+        value.index = Index::new(segment.start, segment.start + value.original_length);
         reader.advance(value.original_length);
         let id = self.arena.insert(NodeKind::Delimiter(LinkedDelimiter {
             value,
@@ -200,7 +205,7 @@ impl Context {
             next_delimiter: None,
         }));
         self.push_delimiter(id);
-        Some(id)
+        Some(DelimiterRun::Delimiter(id))
     }
     /// Process the emphasis and strikethrough delimiter processors used by D2.
     /// Custom third-party processors are not represented by this context yet.
@@ -227,30 +232,13 @@ impl Context {
             DelimiterBottom::Node(id) => Some(id),
             _ => None,
         };
-        let Some(last) = self.last_delimiter else {
-            return;
-        };
-        let mut closer = None;
-        if boundary != DelimiterBottom::Absent {
-            if bottom != Some(last) {
-                let mut current = self.arena.node(last).previous;
-                while let Some(id) = current {
-                    if Some(id) == bottom {
-                        break;
-                    }
-                    if matches!(self.arena.node(id).data, NodeKind::Delimiter(_)) {
-                        closer = Some(id);
-                    }
-                    current = self.arena.node(id).previous;
-                }
-            }
+        let mut closer = if let Some(id) = bottom
+            && let NodeKind::Delimiter(delimiter) = &self.arena.node(id).data
+        {
+            delimiter.next_delimiter
         } else {
-            closer = self.first_delimiter;
-        }
-        if closer.is_none() {
-            self.clear_delimiters(bottom);
-            return;
-        }
+            self.first_delimiter
+        };
         while let Some(close_id) = closer {
             if !self.delimiter(close_id).value.can_close {
                 closer = self.delimiter(close_id).next_delimiter;
@@ -290,7 +278,7 @@ impl Context {
                 .value
                 .consume_characters(consume);
             let open = &self.delimiter(open_id).value;
-            let position = open.segment.start;
+            let position = open.index.start;
             let kind = if open.char == b'~' {
                 NodeKind::Strikethrough { position }
             } else {
@@ -400,12 +388,14 @@ impl Context {
         d.next_delimiter = None;
         d.previous_delimiter = None;
         let length = d.value.length;
-        let segment = d.value.segment;
+        let index = d.value.index;
         let parent = self.arena.node(id).parent.expect("delimiter has no parent");
-        if length != 0 {
-            self.merge_or_replace_text_segment(parent, id, segment);
-        } else {
+        if length == 0 {
             self.arena.remove_child(parent, id);
+        } else {
+            let text = Text::new(Segment::new(index.start, index.stop));
+            let replacement = self.arena.insert(NodeKind::Text(text));
+            self.arena.replace_child_in_place(parent, id, replacement);
         }
     }
     pub fn clear_delimiters(&mut self, bottom: Option<NodeId>) {
@@ -414,10 +404,8 @@ impl Context {
             if Some(id) == bottom {
                 break;
             }
-            let previous = self.arena.node(id).previous;
-            if matches!(self.arena.node(id).data, NodeKind::Delimiter(_)) {
-                self.remove_delimiter(id);
-            }
+            let previous = self.delimiter(id).previous_delimiter;
+            self.remove_delimiter(id);
             current = previous;
         }
     }

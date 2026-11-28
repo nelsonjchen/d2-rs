@@ -1856,13 +1856,11 @@ fn compile_d2_target_json_with_policy(
     options_json: &str,
     public: bool,
 ) -> Result<String, SourceCompileError> {
-    let root_layout = source_layout_with_policy(source, options_json, None, public)?;
     let options = parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
+    let board_context = compile_source_context_typed(source, &options)?;
+    let initial_usage = board_context.0.variable_expansion_usage().1;
+    let root_layout = layout_source_board(&board_context, &options, None, public)?;
     let ast = source_ast_raw(source, &options, options.target.as_deref(), true)?;
-    // Board names, labels and the board tree only read the compiled IR, and
-    // every board target compiles the same source, files and positions: share
-    // one compile instead of recompiling the document for each query.
-    let board_context = compile_source_context(source, &options)?;
     let root = target_metadata(root_layout, Some(ast), &options, &board_context)?;
 
     // d2wasm.Compile returns the complete board tree. A selected target is a
@@ -1895,8 +1893,17 @@ fn compile_d2_target_json_with_policy(
                 .insert("target".to_owned(), serde_json::json!(path));
             let child_options_json = serde_json::to_string(&child_options)
                 .map_err(|error| format!("could not encode board options: {error}"))?;
+            let child_source_options = parse_options::<SourceLayoutOptions>(
+                &child_options_json,
+                SourceLayoutOptions::default,
+            )?;
+            // The same IR supplies every board. Each layout keeps the copy
+            // budget it would have had when compiling the board on its own.
+            board_context
+                .0
+                .restore_variable_expansion_used(initial_usage);
             let child_layout =
-                source_layout_with_policy(source, &child_options_json, None, public)?;
+                layout_source_board(&board_context, &child_source_options, None, public)?;
             let child_ast = source_ast_raw(source, &options, Some(&path), false)?;
             let key = d2_rs_language::parse_key(path.as_bytes()).map_err(|e| e.to_string())?;
             let path_parts = key
@@ -1919,10 +1926,6 @@ fn compile_d2_target_json_with_policy(
                 &path_boxes[..path_boxes.len() - 2],
             ))
             .map_err(|e| e.to_string())?;
-            let child_source_options = parse_options::<SourceLayoutOptions>(
-                &child_options_json,
-                SourceLayoutOptions::default,
-            )?;
             let graph = target_metadata(
                 child_layout,
                 Some(child_ast),
@@ -1942,12 +1945,21 @@ fn compile_d2_target_json_with_policy(
     })
 }
 
+type SourceContext = (compiler::Compiler, d2_rs_core::ir::NodeId);
+
 fn compile_source_context(
     source: &str,
     options: &SourceLayoutOptions,
-) -> Result<(compiler::Compiler, d2_rs_core::ir::NodeId), String> {
+) -> Result<SourceContext, String> {
+    compile_source_context_typed(source, options).map_err(|error| error.to_string())
+}
+
+fn compile_source_context_typed(
+    source: &str,
+    options: &SourceLayoutOptions,
+) -> Result<SourceContext, SourceCompileError> {
     let path = source_path(options.path.as_deref(), !options.files.is_empty());
-    let map = parse_source_map(source, &path, options.utf16_positions)?;
+    let map = parse_source_map_typed(source, &path, options.utf16_positions)?;
     compiler::compile_ir_with_options(
         Shared::new(map),
         compiler::CompileOptions {
@@ -1955,7 +1967,7 @@ fn compile_source_context(
             utf16_positions: options.utf16_positions,
         },
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string().into())
 }
 
 fn source_ast_raw(
@@ -2139,7 +2151,7 @@ fn target_metadata(
     (graph, layout, labels, styles, config): SourceLayout,
     ast: Option<Box<serde_json::value::RawValue>>,
     options: &SourceLayoutOptions,
-    (board_compiler, board_root): &(compiler::Compiler, d2_rs_core::ir::NodeId),
+    (board_compiler, board_root): &SourceContext,
 ) -> Result<TargetMetadata, String> {
     let node_shapes = (0..graph.nodes.len())
         .map(|index| {
@@ -2609,56 +2621,37 @@ fn source_layout_typed(
     options_json: &str,
     cancellation: Option<&CancellationToken>,
 ) -> Result<SourceLayout, SourceCompileError> {
-    source_layout_with_policy(source, options_json, cancellation, false)
+    let options = parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
+    let context = compile_source_context_typed(source, &options)?;
+    layout_source_board(&context, &options, cancellation, false)
 }
 
-fn source_layout_with_policy(
-    source: &str,
-    options_json: &str,
+fn layout_source_board(
+    (compiler, root): &SourceContext,
+    options: &SourceLayoutOptions,
     cancellation: Option<&CancellationToken>,
     public: bool,
 ) -> Result<SourceLayout, SourceCompileError> {
-    let mut options =
-        parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
-    // d2wasm's ASCII compile request substitutes ELK before applyConfigs;
-    // the resulting explicit layout pointer also wins over source config.
-    if options.ascii
-        && options
-            .engine
-            .as_deref()
-            .is_none_or(|engine| engine == "dagre")
-    {
-        options.engine = Some("elk".to_owned());
-    }
-    let path = source_path(options.path.as_deref(), !options.files.is_empty());
-    let map = parse_source_map_typed(source, &path, options.utf16_positions)?;
-    let (compiler, root) = compiler::compile_ir_with_options(
-        Shared::new(map),
-        compiler::CompileOptions {
-            import_opener: source_import_opener(&options.files),
-            utf16_positions: options.utf16_positions,
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let root = *root;
     if !compiler.errors.is_empty() {
         return Err(SourceCompileError::Diagnostics(Some(
             compiler.errors.clone(),
         )));
     }
-    let config = compiler::extract_config_checked(&compiler, root)
+    let config = compiler::extract_config_checked(compiler, root)
         .map_err(|errors| SourceCompileError::Diagnostics(Some(errors)))?;
     let graph_root = match options.target.as_deref() {
         None | Some("") | Some("*") => root,
         Some(target) => {
             let target = target.strip_suffix(".*").unwrap_or(target);
-            compiler::resolve_board_target(&compiler, root, target)
+            compiler::resolve_board_target(compiler, root, target)
                 .map_err(|error| error.to_string())?
         }
     };
     if graph_root != root {
         // d2lib compiles every board before selecting the requested target.
         let used = compiler.variable_expansion_usage().1;
-        compiler::board_is_renderable(&compiler, root).map_err(SourceCompileError::from)?;
+        compiler::board_is_renderable(compiler, root).map_err(SourceCompileError::from)?;
         compiler.restore_variable_expansion_used(used);
     }
     let effective_theme_id = options
@@ -2675,9 +2668,9 @@ fn source_layout_with_policy(
         .or_else(|| config.as_ref().and_then(|config| config.sketch))
         .unwrap_or(false);
     let theme_mono = palette.is_some_and(|palette| palette.special_rules.mono);
-    let measurer = WasmFontGraphMeasurer::from_options_with_sketch(&options, hand_drawn)?;
+    let measurer = WasmFontGraphMeasurer::from_options_with_sketch(options, hand_drawn)?;
     let (mut graph, labels, styles) = compiler::lower_graph_with_measurer_and_labels_theme_options(
-        &compiler, graph_root, &measurer, caps_lock, theme_mono,
+        compiler, graph_root, &measurer, caps_lock, theme_mono,
     )
     .map_err(SourceCompileError::from)?;
     graph.target_theme_id = effective_theme_id;
@@ -2686,7 +2679,13 @@ fn source_layout_with_policy(
     let config_engine = config
         .as_ref()
         .and_then(|config| config.layout_engine.as_deref());
-    let configured_engine = options.engine.as_deref().or(config_engine);
+    // D2.js substitutes ELK for ASCII before it consults source config.
+    let requested_engine = options.engine.as_deref();
+    let configured_engine = if options.ascii && matches!(requested_engine, None | Some("dagre")) {
+        Some("elk")
+    } else {
+        requested_engine.or(config_engine)
+    };
     let engine = if public {
         // d2lib.compileBoard only calls the d2wasm resolver for nonempty
         // Graph.Objects, after graph validation and SetDimensions.
@@ -2714,7 +2713,10 @@ fn source_layout_with_policy(
             .as_ref()
             .and_then(|config| config.tala_seeds().transpose());
     }
-    let seeds = options.seeds.unwrap_or_else(|| D2Options::default().seeds);
+    let seeds = options
+        .seeds
+        .clone()
+        .unwrap_or_else(|| D2Options::default().seeds);
     let result = LayoutDispatcher
         .layout_compiled_with_cancellation(
             &graph,

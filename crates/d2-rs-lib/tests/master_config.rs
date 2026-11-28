@@ -4,25 +4,32 @@ use serde_json::json;
 
 #[cfg(feature = "oracle-fixtures")]
 #[test]
-fn original_config_and_default_calls() {
+fn original_theme_override_config_precedence() {
     let cases: Vec<serde_json::Value> = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
         "tests/fixtures/library-config-api.json"
     ))
     .unwrap();
-    assert_eq!(cases.len(), 10);
+    // d2lib/config_test.go in v0.10.0 has both theme precedence calls.
+    // The isometric configuration and default tests were removed in #3048.
+    assert_eq!(
+        cases
+            .iter()
+            .map(|case| case["test"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "TestApplyConfigsThemeOverridePrecedence/caller_options_win",
+            "TestApplyConfigsThemeOverridePrecedence/config_fills_absent_options",
+        ]
+    );
     for case in cases {
         let req = &case["request"];
+        assert_eq!(req["op"], "configs");
         let mut compile: LibraryCompileOptions =
             serde_json::from_value(req["options"].clone()).unwrap();
         let mut render: LibraryRenderOptions =
             serde_json::from_value(req["options"]["Render"].clone()).unwrap();
-        if req["op"] == "configs" {
-            let config: Option<LibraryConfig> =
-                serde_json::from_value(req["config"].clone()).unwrap();
-            apply_configs(config.as_ref(), &mut compile, &mut render);
-        } else {
-            apply_defaults(&mut compile, &mut render);
-        }
+        let config: Option<LibraryConfig> = serde_json::from_value(req["config"].clone()).unwrap();
+        apply_configs(config.as_ref(), &mut compile, &mut render);
         let mut got = serde_json::to_value(compile).unwrap();
         got["Render"] = serde_json::to_value(render).unwrap();
         assert_eq!(got, case["got"], "{}", case["name"]);

@@ -4,7 +4,7 @@ r###"{program} {version}
 Usage:
   {program} [--watch=false] [--theme=0] file.d2 [file.svg | file.png | file.pdf | file.pptx | file.gif | file.txt]
   {program} layout [name]
-  {program} fmt [--check] [--diff] file.d2|- ...
+  {program} fmt [--check] [--diff] file.d2|file.md|- ...
   {program} play [--theme=0] [--sketch] file.d2
   {program} validate file.d2
   {program} lsp
@@ -26,7 +26,7 @@ Subcommands:
   {program} layout - Lists available layout engine options with short help
   {program} layout [name] - Display long help for a particular layout engine, including its configuration options
   {program} themes - Lists available themes
-  {program} fmt file.d2|- ... - Format D2 files or D2 from stdin
+  {program} fmt file.d2|file.md|- ... - Format D2 files, D2 code fences in Markdown, or D2 from stdin
 	{program} play file.d2 - Opens the file in playground, an online web viewer (https://play.d2lang.com)
   {program} validate file.d2  - Validates file.d2
   {program} lsp - Run a Language Server Protocol server on stdin and stdout for editors

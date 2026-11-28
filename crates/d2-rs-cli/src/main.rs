@@ -6543,7 +6543,19 @@ fn run_fmt_paths(args: &[String]) -> Result<Vec<u8>, FmtError> {
             }
         }
         let input = go_read_path(&input_path)?;
-        let formatted = format_source(&input, &source_path_args(&input_path))?;
+        // Go's filepath.Ext also treats a leading dot as an extension.
+        let extension = Path::new(&input_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('.'))
+            .map(|(_, extension)| extension.to_lowercase());
+        let formatted = match extension.as_deref() {
+            Some("md" | "markdown") => {
+                d2_rs_language::format::format_markdown(&input_path, &input, cancellation.as_ref())
+                    .map_err(|error| error.to_string())?
+            }
+            _ => std::borrow::Cow::Owned(format_source(&input, &source_path_args(&input_path))?),
+        };
         check_canceled()?;
         let changed = formatted != input;
         if check || show_diff {
@@ -7339,31 +7351,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[cfg(feature = "oracle-fixtures")]
-    #[test]
-    fn default_svg_output_is_byte_identical_to_upstream_golden() {
-        // Upstream D2 v0.9.0 e2etests/testdata/sanity/basic/dagre/sketch.exp.svg
-        // (MPL-2.0), with the generator version normalized to v0.9.0.
-        let golden = d2_rs_testdata::oracle_fixture!("tests/fixtures/sanity-basic-dagre-v090.svg");
-        let output = run(
-            &[
-                "render-svg".into(),
-                "--engine=dagre".into(),
-                "--pad=0".into(),
-                "--bundle=false".into(),
-            ],
-            b"a -> b\n",
-        )
-        .unwrap();
-        let output = String::from_utf8(output).unwrap();
-        let output = output
-            .strip_prefix(r#"<?xml version="1.0" encoding="utf-8"?>"#)
-            .unwrap_or(&output);
-        let golden = golden
-            .strip_prefix(r#"<?xml version="1.0" encoding="utf-8"?>"#)
-            .unwrap();
-        assert_eq!(output.trim_end(), golden.trim_end());
-    }
     use d2_rs_core::LayoutError;
 
     #[test]

@@ -5,6 +5,7 @@
 use d2_rs_text::markdown::{
     arena::NodeId,
     context::{Context, DelimiterBottom, NodeKind},
+    text::Index,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,7 +32,33 @@ struct Fixture {
     results: Vec<Value>,
 }
 fn snapshot(c: &Context) -> Value {
-    json!({"nodes":c.arena.nodes(),"first_delimiter":c.first_delimiter,"last_delimiter":c.last_delimiter})
+    let nodes: Vec<_> = c
+        .arena
+        .nodes()
+        .iter()
+        .map(|node| {
+            let data = match &node.data {
+                NodeKind::Text(text) => {
+                    let index = Index::new(text.segment.start, text.segment.stop);
+                    let mut data = json!({"kind":"Text","index":index});
+                    if text.soft_line_break {
+                        data["soft_line_break"] = json!(true);
+                    }
+                    if text.hard_line_break {
+                        data["hard_line_break"] = json!(true);
+                    }
+                    data
+                }
+                NodeKind::Emphasis { level, position } => {
+                    let kind = if *level == 1 { "Emphasis" } else { "Strong" };
+                    json!({"kind":kind,"position":position})
+                }
+                data => serde_json::to_value(data).unwrap(),
+            };
+            json!({"data":data,"parent":node.parent,"previous":node.previous,"next":node.next,"first":node.first,"last":node.last,"child_count":node.child_count})
+        })
+        .collect();
+    json!({"nodes":nodes,"first_delimiter":c.first_delimiter,"last_delimiter":c.last_delimiter})
 }
 #[test]
 fn pinned_goldmark_delimiter_context() {
