@@ -2,6 +2,14 @@
 // Port of lib/color (color.go, gradient.go) used by d2svg and d2themes.
 // Gradient admission/serialization follows pinned master 6a7b48378.
 
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use super::geo::{Point, go_fmadd, gomath, route_get_bounding_box};
+use super::svgtext::format_float;
+use super::target_methods::arrowhead_dimensions;
+use crate::target::TargetConnection;
+
 /// color.IsThemeColor: `^(N[1-7]|B[1-6]|AA[245]|AB[45])$`.
 pub(crate) fn is_theme_color(value: &str) -> bool {
     let b = value.as_bytes();
@@ -335,42 +343,245 @@ pub fn gradient_to_svg(g: &Gradient) -> String {
 
 /// color.parseLinearGradientDirection.
 fn linear_direction(direction: &str) -> (String, String, String, String) {
+    let (coordinates, angle) = linear_gradient_vector(direction);
+    let precision = if angle { 2 } else { 0 };
+    let [x1, y1, x2, y2] = coordinates.map(|v| format!("{:.precision$}%", v * 100.0));
+    (x1, y1, x2, y2)
+}
+
+pub(super) fn linear_gradient_vector(direction: &str) -> ([f64; 4], bool) {
     let direction = direction.trim();
     if let Some(dir) = direction.strip_prefix("to ") {
-        let (mut xs, mut ys, mut xe, mut ye) = ("50%", "50%", "50%", "50%");
-        let (mut x_set, mut y_set) = (false, false);
+        let (mut xs, mut ys, mut xe, mut ye) = (0.5, 0.5, 0.5, 0.5);
         for part in dir.split_whitespace() {
             match part {
-                "left" => (xs, xe, x_set) = ("100%", "0%", true),
-                "right" => (xs, xe, x_set) = ("0%", "100%", true),
-                "top" => (ys, ye, y_set) = ("100%", "0%", true),
-                "bottom" => (ys, ye, y_set) = ("0%", "100%", true),
+                "left" => (xs, xe) = (1.0, 0.0),
+                "right" => (xs, xe) = (0.0, 1.0),
+                "top" => (ys, ye) = (1.0, 0.0),
+                "bottom" => (ys, ye) = (0.0, 1.0),
                 _ => {}
             }
         }
-        if !x_set {
-            (xs, xe) = ("50%", "50%");
-        }
-        if !y_set {
-            (ys, ye) = ("50%", "50%");
-        }
-        return (xs.into(), ys.into(), xe.into(), ye.into());
+        return ([xs, ys, xe, ye], false);
     }
-    if let Some(angle) = direction.strip_suffix("deg") {
-        if let Some(angle) = d2_rs_core::parse_d2_float(angle.trim()) {
-            let svg_angle = (90.0 - angle) * (std::f64::consts::PI / 180.0);
-            // Go ARM64 fuses x1f + 50*cos(a) and y1f + 50*sin(a).
-            let x2 = 50.0f64.mul_add(super::geo::gomath::cos(svg_angle), 50.0);
-            let y2 = 50.0f64.mul_add(super::geo::gomath::sin(svg_angle), 50.0);
-            return (
-                "50.00%".into(),
-                "50.00%".into(),
-                format!("{x2:.2}%"),
-                format!("{y2:.2}%"),
-            );
+    if let Some(angle) = direction.strip_suffix("deg")
+        && let Some(angle) = d2_rs_core::parse_d2_float(angle.trim()).filter(|v| v.is_finite())
+    {
+        let radians = (90.0 - angle) * (std::f64::consts::PI / 180.0);
+        let x2 = super::geo::go_fmadd(0.5, super::geo::gomath::cos(radians), 0.5);
+        let y2 = super::geo::go_fmadd(0.5, super::geo::gomath::sin(radians), 0.5);
+        return ([0.5, 0.5, x2, y2], true);
+    }
+    ([0.0, 0.0, 0.0, 1.0], false)
+}
+
+// d2svg/connection_gradient.go. Each piece samples the authored stops in its
+// own coordinate system.
+#[derive(Clone, Copy)]
+pub(super) struct Matrix([f64; 6]);
+
+impl Matrix {
+    pub(super) const IDENTITY: Self = Self::scale(1.0, 1.0);
+
+    pub(super) const fn translate(x: f64, y: f64) -> Self {
+        Self([1.0, 0.0, 0.0, 1.0, x, y])
+    }
+
+    pub(super) const fn scale(x: f64, y: f64) -> Self {
+        Self([x, 0.0, 0.0, y, 0.0, 0.0])
+    }
+
+    pub(super) fn rotate(angle: f64) -> Self {
+        let (s, c) = (gomath::sin(angle), gomath::cos(angle));
+        Self([c, s, -s, c, 0.0, 0.0])
+    }
+
+    pub(super) fn mul(self, right: Self) -> Self {
+        let [a, b, c, d, e, f] = self.0;
+        let [ra, rb, rc, rd, re, rf] = right.0;
+        Self([
+            go_fmadd(a, ra, c * rb),
+            go_fmadd(b, ra, d * rb),
+            go_fmadd(a, rc, c * rd),
+            go_fmadd(b, rc, d * rd),
+            go_fmadd(a, re, c * rf) + e,
+            go_fmadd(b, re, d * rf) + f,
+        ])
+    }
+
+    pub(super) fn endpoint(p: Point, angle: f64) -> Self {
+        Self::rotate(-angle).mul(Self::translate(-p.x, -p.y))
+    }
+
+    pub(super) fn marker_suffix(self) -> String {
+        let [a, b, c, d, e, f] = self.0.map(super::geo::go_format_v);
+        super::render::hash(&format!("{{{a} {b} {c} {d} {e} {f}}}"))
+    }
+}
+
+pub(super) fn define_gradient(out: &mut String, defs: &mut BTreeSet<String>, gradient: &Gradient) {
+    if defs.insert(gradient.id.clone()) {
+        write!(out, "<defs>{}</defs>", gradient_to_svg(gradient)).unwrap();
+    }
+}
+
+pub(super) struct ConnectionGradient {
+    base: Gradient,
+    bounds: Matrix,
+}
+
+impl ConnectionGradient {
+    pub(super) fn new(c: &TargetConnection, route: &[Point], base: Gradient) -> Self {
+        let stroke = c.stroke_width as f64;
+        let (_, src_height) = arrowhead_dimensions(&c.src_arrow, stroke);
+        let (_, dst_height) = arrowhead_dimensions(&c.dst_arrow, stroke);
+        let min_size = 1.0_f64.max(stroke).max(src_height).max(dst_height);
+        let (tl, br) = route_get_bounding_box(route);
+        let (w, h) = (br.x - tl.x, br.y - tl.y);
+        let (width, height) = (w.max(min_size), h.max(min_size));
+        let bounds = Matrix::translate(tl.x - (width - w) / 2.0, tl.y - (height - h) / 2.0)
+            .mul(Matrix::scale(width, height));
+        Self { base, bounds }
+    }
+
+    pub(super) fn define(&self, out: &mut String, defs: &mut BTreeSet<String>) {
+        define_gradient(out, defs, &self.base);
+    }
+
+    pub(super) fn paint(
+        &self,
+        out: &mut String,
+        defs: &mut BTreeSet<String>,
+        world_to_local: Matrix,
+    ) -> String {
+        let [a, b, c, d, e, f] = world_to_local.mul(self.bounds).0.map(format_float);
+        let transform = format!("matrix({a} {b} {c} {d} {e} {f})");
+        let id = unique_gradient_id(&format!("{}{transform}", self.base.id));
+        if defs.insert(id.clone()) {
+            let base = &self.base.id;
+            let kind = if self.base.kind == "linear" {
+                "linearGradient"
+            } else {
+                "radialGradient"
+            };
+            write!(out, r##"<defs><{kind} id="{id}" gradientUnits="userSpaceOnUse" gradientTransform="{transform}" href="#{base}" xlink:href="#{base}""##).unwrap();
+            if kind == "linearGradient" {
+                let ([x1, y1, x2, y2], _) = linear_gradient_vector(&self.base.direction);
+                let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(format_float);
+                write!(out, r#" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}""#).unwrap();
+            } else {
+                out.push_str(r#" cx="0.5" cy="0.5" r="0.5""#);
+            }
+            out.push_str(" /></defs>");
+        }
+        format!("url(#{id})")
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PathEndpoints {
+    first: Point,
+    last: Point,
+    first_angle: Option<f64>,
+    last_angle: f64,
+}
+
+impl PathEndpoints {
+    pub(super) fn move_to(&mut self, point: Point) {
+        self.first = point;
+        self.last = point;
+    }
+
+    pub(super) fn add(&mut self, point: Point) {
+        if point != self.last {
+            self.last_angle = gomath::atan2(point.y - self.last.y, point.x - self.last.x);
+            self.first_angle.get_or_insert(self.last_angle);
+        }
+        self.last = point;
+    }
+
+    pub(super) fn placement(&self, is_target: bool) -> Matrix {
+        if is_target {
+            Matrix::endpoint(self.last, self.last_angle)
+        } else {
+            Matrix::endpoint(self.first, self.first_angle.unwrap_or(0.0))
         }
     }
-    ("0%".into(), "0%".into(), "0%".into(), "100%".into())
+}
+
+#[cfg(test)]
+mod connection_gradient_tests {
+    use super::super::render::{RenderOpts, render};
+    use crate::target::TargetDiagram;
+
+    #[test]
+    fn gradient_marker_inherits_stops_from_the_shaft() {
+        // Pinned v0.10.0 d2svg.TestConnectionGradientCoordinates, with a
+        // horizontal route so the bounding-box padding is also exercised.
+        let diagram = TargetDiagram::decode_json(
+            br#"{"connections":[{
+                "id":"edge", "opacity":1, "strokeWidth":4, "srcArrow":"none", "dstArrow":"triangle",
+                "stroke":"linear-gradient(to right, red, blue)",
+                "route":[{"x":20,"y":10},{"x":80,"y":10}]
+            }]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let svg = render(&diagram, &RenderOpts::default()).unwrap();
+        let svg = std::str::from_utf8(&svg).unwrap();
+        let doc = roxmltree::Document::parse(svg).unwrap();
+        let by_id = |id: &str| {
+            doc.descendants()
+                .find(|n| n.attribute("id") == Some(id))
+                .unwrap()
+        };
+        let reference = |node: roxmltree::Node<'_, '_>, attr| {
+            let url = node.attribute(attr).unwrap();
+            by_id(
+                url.strip_prefix("url(#")
+                    .unwrap()
+                    .strip_suffix(')')
+                    .unwrap(),
+            )
+        };
+        let shaft = doc
+            .descendants()
+            .find(|n| n.has_attribute("marker-end"))
+            .unwrap();
+        let shaft_gradient = reference(shaft, "stroke");
+        let marker = reference(shaft, "marker-end");
+        let polygon = marker
+            .children()
+            .find(|n| n.has_tag_name("polygon"))
+            .unwrap();
+        let marker_gradient = reference(polygon, "fill");
+        assert_eq!(
+            shaft_gradient.attribute("gradientTransform"),
+            Some("matrix(60 0 0 20 20 0)")
+        );
+        assert_eq!(
+            marker_gradient.attribute("gradientTransform"),
+            Some("matrix(60 0 0 20 -44 0)")
+        );
+        for node in [shaft_gradient, marker_gradient] {
+            assert_eq!(node.attribute("gradientUnits"), Some("userSpaceOnUse"));
+        }
+        assert_eq!(
+            shaft_gradient.attribute("href"),
+            marker_gradient.attribute("href")
+        );
+        let stops = by_id(
+            shaft_gradient
+                .attribute("href")
+                .unwrap()
+                .strip_prefix('#')
+                .unwrap(),
+        );
+        assert_eq!(
+            stops.children().filter(|n| n.has_tag_name("stop")).count(),
+            2
+        );
+    }
 }
 
 /// Minimal SHA-1 (crypto/sha1) for gradient identifiers.

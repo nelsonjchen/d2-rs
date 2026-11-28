@@ -22,10 +22,10 @@ func evaluate(ops []operation) any {
 		ids[nodes[i]] = i
 	}
 	for _, i := range []int{2, 3, 4} {
-		nodes[0].AppendChild(nodes[0], nodes[i])
+		nodes[0].AppendChild(nodes[i])
 	}
 	for _, i := range []int{5, 6} {
-		nodes[1].AppendChild(nodes[1], nodes[i])
+		nodes[1].AppendChild(nodes[i])
 	}
 	id := func(n ast.Node) any {
 		if n == nil {
@@ -50,17 +50,17 @@ func evaluate(ops []operation) any {
 		}
 		switch op.Kind {
 		case "append":
-			parent.AppendChild(parent, child)
+			parent.AppendChild(child)
 		case "remove":
-			parent.RemoveChild(parent, child)
+			parent.RemoveChild(child)
 		case "clear":
-			parent.RemoveChildren(parent)
+			parent.RemoveChildren()
 		case "before":
-			parent.InsertBefore(parent, target, child)
+			parent.InsertBefore(target, child)
 		case "after":
-			parent.InsertAfter(parent, target, child)
+			parent.InsertAfter(target, child)
 		case "replace":
-			parent.ReplaceChild(parent, target, child)
+			parent.ReplaceChild(target, child)
 		default:
 			panic("unknown operation")
 		}

@@ -18,7 +18,12 @@ MANIFEST = json.loads((ROOT / "reference-manifest.json").read_text())
 REFERENCE = ROOT / ".reference"
 # The compatibility target every scoreboard compares against.
 SOURCE_COMMIT = MANIFEST["d2"]["commit"]
-TRACE_CHECKOUT = (ROOT / MANIFEST["d2"]["trace_checkout"]).resolve()
+SOURCE_CHECKOUT = (ROOT / os.environ.get("D2RS_SOURCE_CHECKOUT", MANIFEST["d2"]["checkout"])).resolve()
+TRACE_CHECKOUT = (ROOT / os.environ.get("D2RS_TRACE_CHECKOUT", MANIFEST["d2"]["trace_checkout"])).resolve()
+D2_VERSION = MANIFEST["d2"]["base_tag"]
+VERSION_LDFLAGS = f"-X github.com/d2lang/d2/lib/version.Version={D2_VERSION}"
+RELEASE_BUILD_FLAGS = ("-mod=readonly", "-pgo=off", "-buildvcs=true", "-trimpath",
+                       "-ldflags", f"-s -w {VERSION_LDFLAGS}")
 GO_ORACLE = ROOT / MANIFEST["d2"]["oracle"]
 # The same CLI with seedable map order (scripts/build-mapseed-oracle.py).
 GO_MAPSEED_ORACLE = GO_ORACLE.with_name(GO_ORACLE.name + "-mapseed")
@@ -43,13 +48,27 @@ def command(*args: str, cwd: Path | None = None, env=None) -> str:
     return subprocess.check_output(args, cwd=cwd, env=env, text=True).strip()
 
 
+def release_go_env() -> dict[str, str]:
+    """Use the pinned release settings from upstream ci/release/_build.sh."""
+    os_name, arch = host_name().split("-")
+    env = {**os.environ, "GOTOOLCHAIN": MANIFEST["d2"]["go_toolchain"],
+           "GOMODCACHE": str(REFERENCE / "go-mod/pkg/mod"),
+           "GOCACHE": str(REFERENCE / "go-build"),
+           "GOOS": "darwin" if os_name == "macos" else os_name, "GOARCH": arch,
+           "GOWORK": "off", "GOFLAGS": "", "GOEXPERIMENT": "", "CGO_ENABLED": "0"}
+    env.pop("GOAMD64", None)
+    env.pop("GOARM64", None)
+    env.update({"GOAMD64": "v1"} if arch == "amd64" else {"GOARM64": "v8.0"})
+    return env
+
+
 def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def verify_source() -> Path:
-    source = (ROOT / MANIFEST["d2"]["checkout"]).resolve()
+    source = SOURCE_CHECKOUT
     actual = command("git", "rev-parse", "HEAD", cwd=source)
     if actual != MANIFEST["d2"]["commit"]:
         raise RuntimeError(f"Reference commit mismatch: {actual}")
@@ -97,7 +116,7 @@ def release(host: str, fetch: bool) -> Path:
             partial.unlink(missing_ok=True)
     if not archive.exists() or digest(archive) != pin["sha256"]:
         raise RuntimeError(f"Missing or incorrect release archive: {archive}")
-    binary = directory / "d2-v0.9.0" / "bin" / ("d2.exe" if host.startswith("windows") else "d2")
+    binary = directory / f"d2-{D2_VERSION}" / "bin" / ("d2.exe" if host.startswith("windows") else "d2")
     if fetch:
         with tarfile.open(archive) as contents:
             contents.extractall(directory, filter="data")
@@ -112,7 +131,7 @@ def release(host: str, fetch: bool) -> Path:
     if pin.get("binary_sha256") and digest(binary) != pin["binary_sha256"]:
         raise RuntimeError("Release binary checksum mismatch")
     if host == host_name():
-        if command(str(binary), "--version") != "v0.9.0":
+        if command(str(binary), "--version") != D2_VERSION:
             raise RuntimeError("Release reports an unexpected version")
         metadata = command("go", "version", "-m", str(binary))
         if pin.get("go_toolchain") and pin["go_toolchain"] not in metadata.splitlines()[0]:
@@ -125,9 +144,8 @@ def source_builds() -> None:
         binary = (ROOT / pin["binary"]).resolve()
         if not binary.is_file():
             raise RuntimeError(f"Missing source build {name}: {binary}")
-        if not pin.get("binary_sha256"):
-            raise RuntimeError(f"Source build {name} needs a rebuild and recorded binary_sha256: {binary}")
-        if digest(binary) != pin["binary_sha256"]:
+        expected = pin.get("binary_sha256") or MANIFEST["releases"][host_name()]["binary_sha256"]
+        if digest(binary) != expected:
             raise RuntimeError(f"Source build checksum mismatch: {binary}")
         metadata = command("go", "version", "-m", str(binary))
         if pin["go_toolchain"] not in metadata.splitlines()[0]:

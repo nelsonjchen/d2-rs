@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Port of D2 v0.9.0 d2renderers/d2svg/d2svg.go ThemeCSS/singleThemeRulesets/
-// blendMode and d2renderers/d2svg/theme.go (palette rule pruning).
+// Port of D2 d2renderers/d2svg/d2svg.go ThemeCSS/singleThemeRulesets/
+// blendMode and d2renderers/d2svg/theme.go.
 
 use std::collections::BTreeSet;
 
@@ -129,9 +129,7 @@ pub(crate) fn prune_theme_css_with_classes(
     used.insert("stroke-B2".into());
     for source in sources {
         match scan_classes(source) {
-            Some(classes) => {
-                used.extend(classes.into_iter().filter(|class| is_palette_class(class)))
-            }
+            Some(classes) => used.extend(classes.into_iter().filter(|class| is_theme_class(class))),
             None => return stylesheet.to_owned(),
         }
     }
@@ -198,11 +196,14 @@ fn prune_theme_rules(stylesheet: &str, used: &BTreeSet<String>) -> String {
             continue;
         }
         scan = end + 1;
-        if !is_palette_class(class) || used.contains(class) {
+        if used.contains(class) {
             continue;
         }
         while start > copied && theme_rule_whitespace(bytes[start - 1]) {
             start -= 1;
+        }
+        if copied == 0 {
+            out.reserve(stylesheet.len());
         }
         out.push_str(&stylesheet[copied..start]);
         copied = scan;
@@ -224,6 +225,9 @@ fn theme_rule_selector(stylesheet: &str, open: usize) -> Option<(usize, &str)> {
         return None;
     }
     let class = &stylesheet[start..open];
+    if is_content_class(class) {
+        return Some((start - 1, class));
+    }
     let value;
     if let Some(rest) = class.strip_prefix("sketch-overlay-") {
         value = rest;
@@ -253,7 +257,7 @@ fn theme_rule_selector(stylesheet: &str, open: usize) -> Option<(usize, &str)> {
     {
         return None;
     }
-    Some((start, class))
+    is_palette_class(class).then_some((start, class))
 }
 
 fn theme_rule_word(c: u8) -> bool {
@@ -262,6 +266,14 @@ fn theme_rule_word(c: u8) -> bool {
 
 fn theme_rule_whitespace(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+pub(crate) fn is_theme_class(class: &str) -> bool {
+    is_content_class(class) || is_palette_class(class)
+}
+
+fn is_content_class(class: &str) -> bool {
+    matches!(class, "md" | "light-code" | "dark-code")
 }
 
 fn is_palette_class(class: &str) -> bool {
@@ -275,4 +287,27 @@ fn is_palette_class(class: &str) -> bool {
     .iter()
     .find_map(|prefix| class.strip_prefix(prefix))
     .is_some_and(color::is_theme_color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fonts::collect_font_corpora_and_classes;
+    use super::{prune_theme_css, prune_theme_css_with_classes};
+
+    #[test]
+    fn content_rules_follow_the_rendered_classes() {
+        // Upstream d2svg/theme_test.go TestPruneThemeCSS retains content
+        // rules only when their class appears in the rendered fragments.
+        let css = ".appendix text.text{fill:black}.md{color:blue}.light-code{display:block}.dark-code{display:none}";
+        let body = r#"<g class="md light-code"/>"#;
+        let (_, classes) = collect_font_corpora_and_classes(body);
+        assert!(classes.is_some());
+        let expected = ".appendix text.text{fill:black}.md{color:blue}.light-code{display:block}";
+        assert_eq!(prune_theme_css(css, &[body]), expected);
+        assert_eq!(prune_theme_css_with_classes(css, classes, &[]), expected);
+        assert_eq!(
+            prune_theme_css(css, &[r##"<use href="other.svg#shape"/>"##]),
+            css
+        );
+    }
 }

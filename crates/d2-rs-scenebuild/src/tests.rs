@@ -92,6 +92,57 @@ fn shape_label_materializes_glyphs_and_fonts() {
 }
 
 #[test]
+fn horizontal_gradient_connection_paints_the_shaft_and_arrowhead_in_route_space() {
+    // Pinned v0.10.0 d2scenebuild.TestConnectionPulsePaintsShaftAndArrowheadOnce.
+    let d = diagram(serde_json::json!({
+        "root": {"fill": "#fff"},
+        "shapes": [
+            {"id": "a", "type": "rectangle", "pos": {"x": 0, "y": 0}, "width": 20, "height": 20,
+             "fill": "#fff", "stroke": "#000", "strokeWidth": 2, "opacity": 1},
+            {"id": "b", "type": "rectangle", "pos": {"x": 80, "y": 0}, "width": 20, "height": 20,
+             "fill": "#fff", "stroke": "#000", "strokeWidth": 2, "opacity": 1}
+        ],
+        "connections": [{
+            "id": "a-b", "src": "a", "dst": "b", "route": [{"x": 20, "y": 10}, {"x": 80, "y": 10}],
+            "srcArrow": "none", "dstArrow": "triangle", "strokeWidth": 4, "borderRadius": 10, "opacity": 1,
+            "stroke": "linear-gradient(to right, #466477 70%, orange 70%, orange 85%, #466477 85%)"
+        }]
+    }));
+    let doc = build(&d, &probe_options()).unwrap();
+    let frame = d2_rs_raster::render(
+        &doc,
+        &d2_rs_raster::FrameOptions {
+            scale: 1.0,
+            max_width: 1000,
+            max_height: 1000,
+            max_pixels: 1_000_000,
+            max_nodes: 100,
+            max_depth: 32,
+            max_path_commands: 1000,
+            max_animation_tracks: 3,
+            max_animation_keyframes: 9,
+            max_assets: 10,
+            max_asset_bytes: 10000,
+            max_decoded_asset_bytes: 10000,
+            max_import_depth: 32,
+            max_offscreen_bytes: 100000,
+            max_even_odd_clip_work: 1000000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (x, y, rgba) in [
+        (38, 10, [70, 100, 119, 255]),
+        (66, 6, [255, 165, 0, 255]),
+        (75, 10, [70, 100, 119, 255]),
+    ] {
+        let pixel = (y - doc.view_box.y as i32) as usize * frame.stride
+            + (x - doc.view_box.x as i32) as usize * 4;
+        assert_eq!(frame.pix[pixel..pixel + 4], rgba, "pixel at ({x}, {y})");
+    }
+}
+
+#[test]
 fn metadata_requires_a_link_budget() {
     let mut shape = rectangle("a", 0, "x");
     shape["link"] = "https://example.com".into();
@@ -674,7 +725,7 @@ fn render_catalog_svg(source: &str) -> d2_rs_raster::NrgbaImage {
         panic!("vector")
     };
     let document = d2_rs_scene::Document::new(view_box, *root);
-    let frame = d2_rs_raster::render(
+    d2_rs_raster::render(
         &document,
         &d2_rs_raster::FrameOptions {
             scale: 1.,
@@ -695,8 +746,7 @@ fn render_catalog_svg(source: &str) -> d2_rs_raster::NrgbaImage {
             ..Default::default()
         },
     )
-    .unwrap();
-    frame
+    .unwrap()
 }
 
 #[test]

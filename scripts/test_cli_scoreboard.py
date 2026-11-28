@@ -98,9 +98,14 @@ class CLIGateTests(unittest.TestCase):
                 shutil.copyfile(SCORE.UPSTREAM / relative, target)
             with patch.object(SCORE, "TRACE", trace), patch.object(SCORE, "verify_source"), \
                  patch.object(SCORE.subprocess, "check_output", return_value=SCORE.references.SOURCE_COMMIT + "\n"):
-                self.assertEqual(len(SCORE.install()), 70)
+                # v0.10.0 e2etests-cli/main_test.go adds five cases, and
+                # raster_test.go adds the two LaTeX gradient subtests.
+                names = SCORE.install()
+                self.assertEqual(len(names), 77)
+                self.assertIn("TestLatexGradientFontColor/SVG", names)
+                self.assertIn("TestLatexGradientFontColor/PNG", names)
                 first = {path.relative_to(trace): path.read_bytes() for path in trace.rglob("*.go")}
-                self.assertEqual(len(SCORE.install()), 70)
+                self.assertEqual(SCORE.install(), names)
                 self.assertEqual(first, {path.relative_to(trace): path.read_bytes() for path in trace.rglob("*.go")})
             original = (SCORE.UPSTREAM / "d2cli/validate.go").read_text()
             instrumented = (trace / "d2cli/validate.go").read_text()

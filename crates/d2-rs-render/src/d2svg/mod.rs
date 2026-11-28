@@ -12,13 +12,13 @@ pub(crate) mod shape;
 pub(crate) mod svgpath;
 
 pub(crate) mod animate;
-pub(crate) mod svgframe;
 pub mod color;
 pub(crate) mod element;
 pub(crate) mod fonts;
 pub mod markup;
 mod paint_validation;
 pub(crate) mod render;
+pub(crate) mod svgframe;
 pub(crate) mod svgtext;
 pub(crate) mod target_methods;
 pub(crate) mod target_validation;
@@ -146,7 +146,7 @@ fn theme_overrides_from_map(
     })
 }
 
-/// d2cli's animated SVG: MasterID, RenderMultiboard, d2animate.Wrap.
+/// d2cli's animated SVG: MasterID, Timeline, d2animate.WrapTimed.
 pub fn render_cli_animated(
     json: &[u8],
     options: &crate::RenderOptions,
@@ -168,9 +168,23 @@ pub fn render_cli_animated_with(
         .ok_or("null target diagram")?;
     let mut opts = cli_opts(options, sketch);
     target_validation::validate(&diagram)?;
+    if interval_ms <= 0 {
+        return Err("animation interval must be positive".into());
+    }
     opts.master_id = diagram.hash_id(opts.salt.as_deref())?;
-    let boards = render::render_multiboard_with(&diagram, &opts, options.force_appendix, process)?;
-    animate::wrap(&diagram, &boards, &opts, interval_ms)
+    let timeline = animate::timeline(&diagram, interval_ms, true);
+    let mut boards = Vec::with_capacity(timeline.len());
+    let mut durations = Vec::with_capacity(timeline.len());
+    for (board, duration) in timeline {
+        paint_validation::links(board)?;
+        let mut svg = process(render::render_validated(board, &opts)?)?;
+        if options.force_appendix {
+            svg = self::appendix::append(board, &opts.master_id, &svg)?;
+        }
+        boards.push(svg);
+        durations.push(duration);
+    }
+    animate::wrap_timed(&diagram, &boards, &opts, &durations)
 }
 
 /// d2cli RenderOpts from the hydrated CLI render options.
@@ -292,30 +306,33 @@ fn render_wasm_impl(
         }
         Ok(output)
     }
-    let boards = if descendants {
-        boards(diagram, &opts, options.force_appendix, api_errors)?
-    } else {
-        vec![single(diagram, &opts, options.force_appendix, api_errors)?]
-    };
-    if boards.is_empty() {
-        return Ok(Vec::new());
-    }
     if interval_ms > 0 {
         let interval =
             i64::try_from(interval_ms).map_err(|_| "animate interval is too large".to_owned())?;
-        interval
-            .checked_mul(boards.len() as i64)
-            .ok_or("animate interval is too large")?;
-        animate::wrap(diagram, &boards, &opts, interval).map_err(|error| {
+        let timeline = animate::timeline(diagram, interval, descendants);
+        if timeline.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut boards = Vec::with_capacity(timeline.len());
+        let mut durations = Vec::with_capacity(timeline.len());
+        for (board, duration) in timeline {
+            boards.push(single(board, &opts, options.force_appendix, api_errors)?);
+            durations.push(duration);
+        }
+        return animate::wrap_timed(diagram, &boards, &opts, &durations).map_err(|error| {
             if api_errors {
                 format!("animation failed: {error}")
             } else {
                 error
             }
-        })
-    } else {
-        Ok(boards.into_iter().next().expect("nonempty boards"))
+        });
     }
+    let boards = if descendants {
+        boards(diagram, &opts, options.force_appendix, api_errors)?
+    } else {
+        vec![single(diagram, &opts, options.force_appendix, api_errors)?]
+    };
+    Ok(boards.into_iter().next().unwrap_or_default())
 }
 pub(crate) mod sketch;
 pub(crate) mod tooltip;

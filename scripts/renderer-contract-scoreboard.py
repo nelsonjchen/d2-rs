@@ -149,7 +149,7 @@ def capture_original(capture):
             helper.write_text(hook)
             run = module("cli-scoreboard").bounded_run([
                 "go", "test", "./" + suite["package"], "-json", "-count=1", "-parallel=1",
-                "-ldflags=-X github.com/d2lang/d2/lib/version.Version=v0.9.0",
+                "-ldflags", references.VERSION_LDFLAGS,
                 "-run", "^(" + "|".join(suite["tests"]) + ")$",
             ], env, capture, root / "events.jsonl", 300)
         finally:

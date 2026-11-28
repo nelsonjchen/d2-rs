@@ -1,7 +1,7 @@
 """Run a trace-checkout capture against the runner's upstream tree, read-only.
 
 Historical scoreboard captures (``capture_original`` in
-scripts/isometric-*-scoreboard.py, svg-admission-scoreboard.py, ...) rewrite
+svg-admission-scoreboard.py, ...) rewrite
 upstream test files in place in ``references.TRACE_CHECKOUT``, drop hook files
 next to them, run ``go test``, and restore everything afterwards. The fixture
 runner's patched upstream tree is shared by all recipes of a run and must not

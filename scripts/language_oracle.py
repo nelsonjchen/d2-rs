@@ -46,7 +46,7 @@ def _module(name: str) -> Path:
     if module.exists():
         shutil.rmtree(module)
     module.mkdir(parents=True)
-    go_mod, count = re.subn(r"(?m)^module github\.com/d2lang/d2$", f"module d2rs.local/{name}",
+    go_mod, count = re.subn(r"(?m)^module github\.com/d2lang/d2$", f"module github.com/d2lang/d2/d2rs-oracles/{name}",
                             (source / "go.mod").read_text())
     assert count == 1, "upstream go.mod has no `module github.com/d2lang/d2` line"
     go_mod += ("\nrequire github.com/d2lang/d2 v0.0.0-00010101000000-000000000000\n"

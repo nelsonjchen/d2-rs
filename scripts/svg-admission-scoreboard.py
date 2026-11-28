@@ -60,7 +60,8 @@ def structural_suite():
         "TestRenderAcceptsLegendConnectionWithSynthesizedRoute",
         "TestRenderMultiboardRetainsNestedLinkValidation",
     ]
-    COUNTS = dict(zip(TESTS, [26, 2, 1, 1, 1]))
+    # render_target_validation_test.go adds invalid sampled shape scale.
+    COUNTS = dict(zip(TESTS, [27, 2, 1, 1, 1]))
 
 
 def labels_suite():
@@ -78,7 +79,9 @@ def labels_suite():
         "TestRenderEscapesSQLTableConstraints",
         "TestRenderRejectsExcessiveLatexGroupNesting",
     ]
-    COUNTS = dict.fromkeys(TESTS, 2)
+    # clip_path_escaping_test.go now checks 3 combinations for each of the
+    # image, class and SQL table shapes.
+    COUNTS = dict(zip(TESTS, [2, 9, 2, 2, 2]))
 
 
 def module(name):
@@ -172,7 +175,7 @@ def capture_original(capture):
                 "go",
                 "test",
                 "./d2renderers/d2svg",
-                "-ldflags=-X github.com/d2lang/d2/lib/version.Version=v0.9.0",
+                "-ldflags", references.VERSION_LDFLAGS,
                 "-run",
                 "^(" + "|".join(TESTS) + ")$",
                 "-json",

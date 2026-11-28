@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -44,7 +45,7 @@ func TestD2RSCompileAdmission(t *testing.T) {
 		}
 		rules := []map[string]any{}
 		for _, rule := range i.stylesheetRules {
-			rules = append(rules, map[string]any{"class": rule.class, "declarations": rule.declarations})
+			rules = append(rules, map[string]any{"class": strings.Join(rule.classes, ","), "declarations": rule.declarations})
 		}
 		elements := 0
 		if err == nil {

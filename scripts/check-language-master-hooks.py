@@ -129,7 +129,7 @@ def error_only(case, raw):
 
 
 COMPILE_TESTS = ["d2compiler/compile_test.go", "d2compiler/edge_expansion_test.go",
-                 "d2compiler/gradient_security_test.go", "d2compiler/isometric_config_test.go",
+                 "d2compiler/gradient_security_test.go",
                  "d2compiler/variable_expansion_test.go"]
 
 # family -> runs, output, compact, case order, case transform, layout.
@@ -163,7 +163,7 @@ FAMILIES = {
     "compiler-bounds": ([("d2compiler", "compiler_hook_test.go", {path: compiler for path in COMPILE_TESTS},
                           ["TestNilFSDeniesImports", "TestCompilePreservesSafeOrdinaryLinks",
                            "TestCompileRejectsDangerousOrdinaryLinks", "TestGridCapacityLimit", "TestSingleGridDimensionLimit",
-                           "TestIsometricConfig", "TestIsometricConfigFromImport", "TestCompileRejectsGradientStopMarkup",
+                           "TestCompileRejectsGradientStopMarkup",
                            "TestCompileEdgeExpansionLimit", "TestCompileEdgeExpansionWorkLimit",
                            "TestCompileEdgeSelectorExpansionLimit", "TestCompileEdgeExpansionDoesNotChargeExplicitEdges"])],
                         "master-compiler-bounds.json", False, "dump", None, "cases"),

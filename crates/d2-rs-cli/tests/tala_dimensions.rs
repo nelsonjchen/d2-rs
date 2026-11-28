@@ -623,7 +623,7 @@ fn hierarchy_components_keep_direct_container_edges_before_descendant_edges() {
     // D413 job 686 has both native and abducted source incidences on top2.
     // Pinned layoutgraph/edge.go reconnect appends only the changed endpoint;
     // hierarchy/placement.go shuffles the resulting SplitSubgraphs order.
-    let source = "top2.t->a\ntop2.->b\ntop2.r-\na->bottom.end\nb->m\nc->bottom.d";
+    let source = "top2.t->a\ntop2->b\ntop2.r-\na->bottom.end\nb->m\nc->bottom.d";
     for (seed, viewbox, expected_routes) in [
         (
             1,

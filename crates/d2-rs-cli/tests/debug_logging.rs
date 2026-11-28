@@ -233,7 +233,6 @@ fn ascii_gif_and_theme_debug_lines_match_d2cli() {
         stderr_lines(&result.stderr),
         [
             "debug: using theme Neutral Default (ID: 0)",
-            "debug: switching layout engine to ELK for ASCII format (was unspecified)",
             "debug: using layout engine elk (built-in)",
             "success: successfully compiled input.d2 to out.txt in T",
         ]
@@ -250,12 +249,12 @@ fn ascii_gif_and_theme_debug_lines_match_d2cli() {
             "out.txt",
         ],
     );
-    // Only the exact "dagre" flag spelling is substituted.
+    // d2cli.compile's textLayout matches the engine name with EqualFold.
     assert_eq!(
         stderr_lines(&result.stderr)[..2],
         [
             "debug: using theme Terminal (ID: 300)",
-            "debug: using layout engine dagre (built-in)",
+            "debug: using layout engine elk (built-in)",
         ]
     );
     let result = run(

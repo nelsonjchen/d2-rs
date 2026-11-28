@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The d2target.Diagram JSON boundary read by d2isometric (d2target/d2target.go
-//! at the pinned master). Field order and `omitempty` follow the Go struct
-//! tags, so a decoded and re-encoded value matches Go's encoding/json output;
-//! Go's BuildScene performs the same round trip to own its copy.
+//! The d2target.Diagram JSON boundary (d2target/d2target.go). Field order and
+//! `omitempty` follow the Go struct tags, so a decoded and re-encoded value
+//! matches Go's encoding/json output.
 
 use serde::{Deserialize, Serialize};
 
@@ -72,8 +71,6 @@ impl Diagram {
 #[serde(default)]
 pub struct Config {
     pub sketch: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub isometric: Option<bool>,
     #[serde(rename = "themeID")]
     pub theme_id: Option<i64>,
     #[serde(rename = "darkThemeID")]

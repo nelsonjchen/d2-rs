@@ -46,10 +46,12 @@ class Gate(unittest.TestCase):
         (self.root / "hashes.json").write_text(json.dumps(scoreboard.hashes(self.root)))
 
     def test_complete(self):
-        self.assertEqual(len(scoreboard.verify(self.root)), 41)
+        # D2 v0.10.0 removes the 18 isometric calls in #3048. The SVG
+        # source-syntax ratchet still has to pass, with zero captured calls.
+        self.assertEqual(len(scoreboard.verify(self.root)), 23)
 
     def test_missing_or_extra_even_resealed(self):
-        next((self.root / "svg/calls").glob("*.json")).unlink()
+        next((self.root / "svg_direct/calls").glob("*.json")).unlink()
         self.seal()
         with self.assertRaises(AssertionError):
             scoreboard.verify(self.root)

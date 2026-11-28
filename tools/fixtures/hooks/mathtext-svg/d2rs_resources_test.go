@@ -34,7 +34,7 @@ func TestD2RSResources(t *testing.T) {
 					}
 					target := &svgElement{name: kind}
 					if kind == "linearGradient" {
-						target.gradient = &d2scene.LinearGradient{Transform: d2scene.Identity()}
+						target.gradient = &svgGradient{transform: d2scene.Identity()}
 					}
 					if kind == "uncompiled" {
 						target.name = "linearGradient"
@@ -49,11 +49,11 @@ func TestD2RSResources(t *testing.T) {
 					var current bool
 					var e error
 					if operation == "paint" {
-						var paint d2scene.Paint
-						paint, current, e = i.parseSVGPaint(value)
-						p = d2rsPaint(paint)
+						var paint *svgPaint
+						paint, e = i.parseSVGPaint(value)
+						p, current = d2rsAuthoredPaint(paint)
 					} else {
-						id, e = i.localClipPathID(value)
+						id, e = i.localResourceID(value, "clipPath")
 					}
 					message := ""
 					if e != nil {

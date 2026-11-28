@@ -232,6 +232,12 @@ pub fn prepare_d2_public_compile_request_json(request_json: &str) -> Result<Stri
     public_compile_request::prepare(request_json).map_err(js_error)
 }
 
+/// Decode the source-to-SVG request before compiling any boards.
+#[wasm_bindgen]
+pub fn prepare_d2_public_svg_request_json(request_json: &str) -> Result<String, JsValue> {
+    public_compile_request::prepare_compile(request_json, true).map_err(js_error)
+}
+
 /// Parses D2 source and returns the serialized AST map.
 ///
 /// `options_json` accepts `{"utf16_positions":true}` (or the `utf16` alias).
@@ -442,7 +448,7 @@ pub fn decode(encoded: Option<String>) -> String {
 /// Returns the pinned D2 compatibility version represented by this package.
 #[wasm_bindgen]
 pub fn version() -> String {
-    "0.9.0".to_owned()
+    "v0.10.0".to_owned()
 }
 
 /// Returns the JavaScript binding build marker. Release automation can replace
@@ -1318,8 +1324,6 @@ struct SourceOptions {
 
 #[derive(Default, serde::Deserialize)]
 struct SourceLayoutOptions {
-    #[serde(default)]
-    isometric: Option<bool>,
     /// Normalized public response options; never passed to source layout/render.
     #[serde(default)]
     public_render_options: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1388,8 +1392,7 @@ struct SourceLayoutOptions {
     /// Add the static export appendix for links and tooltips.
     #[serde(default)]
     force_appendix: bool,
-    /// Omit the XML declaration on individual SVGs. Animation's Wrap always
-    /// writes its own declaration, following the original API.
+    /// Omit the XML declaration.
     #[serde(default)]
     no_xml_tag: bool,
     /// Optional standard-base64 custom font faces supplied by a JS caller.
@@ -2066,6 +2069,7 @@ struct TargetMetadata {
     object_order: Vec<d2_rs_core::NodeId>,
     board_name: String,
     font_family: &'static str,
+    custom_fonts: BTreeMap<&'static str, String>,
     target_root: serde_json::Value,
     target_connections: serde_json::Value,
     legend: Option<serde_json::Value>,
@@ -2140,6 +2144,21 @@ fn target_metadata(
     } else {
         "SourceSansPro"
     };
+    // The D2.js wire format carries the original faces once, on the root.
+    // These bytes are outside the diagram hash.
+    let custom_fonts = if is_root {
+        [
+            ("regular", &options.font_regular),
+            ("italic", &options.font_italic),
+            ("bold", &options.font_bold),
+            ("semibold", &options.font_semibold),
+        ]
+        .into_iter()
+        .filter_map(|(style, data)| data.as_ref().map(|data| (style, data.clone())))
+        .collect()
+    } else {
+        BTreeMap::new()
+    };
     let legend = match graph
         .legend
         .as_ref()
@@ -2150,19 +2169,10 @@ fn target_metadata(
         None => None,
     };
     let diagram_config = if is_root {
-        let mut value =
+        Some(
             d2_rs_render::target_config_metadata(config.as_ref(), &render_options, sketch)
-                .map_err(|e| e.to_string())?;
-        // d2lib/d2.go:109–135: resolved false is omitted from the hashed
-        // config, while the public RenderOptions always carries a bool.
-        if options
-            .isometric
-            .or(source_config.isometric)
-            .unwrap_or(false)
-        {
-            value["isometric"] = true.into();
-        }
-        Some(value)
+                .map_err(|e| e.to_string())?,
+        )
     } else {
         None
     };
@@ -2195,6 +2205,7 @@ fn target_metadata(
         object_order,
         board_name,
         font_family,
+        custom_fonts,
         target_root,
         target_connections,
         legend,
@@ -2397,6 +2408,9 @@ impl serde::Serialize for TargetDiagramMetadata<'_> {
         }
         if let Some(config) = &metadata.diagram_config {
             map.serialize_entry("config", config)?;
+        }
+        if !metadata.custom_fonts.is_empty() {
+            map.serialize_entry("customFonts", &metadata.custom_fonts)?;
         }
         map.end()
     }
@@ -2603,18 +2617,6 @@ fn source_layout_with_policy(
         &compiler, graph_root, &measurer, caps_lock, theme_mono,
     )
     .map_err(SourceCompileError::from)?;
-    // d2lib.compileInput rejects the resolved modes after compilation and
-    // before invoking any layout engine (d2.go:117–119).
-    if hand_drawn
-        && options
-            .isometric
-            .or_else(|| config.as_ref().and_then(|config| config.isometric))
-            .unwrap_or(false)
-    {
-        return Err("sketch cannot be combined with isometric rendering"
-            .to_owned()
-            .into());
-    }
     graph.target_theme_id = effective_theme_id;
     // Match d2lib.applyConfigs/applyDefaults: an explicit API option wins,
     // then root vars.d2-config.layout-engine, then the v0.9.0 Dagre default.
@@ -4274,13 +4276,21 @@ mod tests {
 
     #[cfg(feature = "oracle-fixtures")]
     #[test]
-    fn wasm_source_render_preserves_explicit_scale_presence() {
+    fn wasm_target_render_preserves_explicit_scale_presence() {
         let cases: serde_json::Value = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
             "tests/fixtures/svg-scale-presence-source-v090.json"
         ))
         .unwrap();
+        let compiled: serde_json::Value =
+            serde_json::from_str(&compile_d2_target_json_impl("a -> b\n", "{}").unwrap()).unwrap();
+        let target = compiled["diagram"].to_string();
         for case in cases.as_array().unwrap() {
-            let svg = render_d2_source_impl("a -> b\n", &case["options"].to_string()).unwrap();
+            let result = target_render::render(&target, &case["options"].to_string());
+            if let Some(error) = case["error"]["message"].as_str() {
+                assert_eq!(result.unwrap_err(), error, "{}", case["options"]);
+                continue;
+            }
+            let svg = result.unwrap();
             let root = svg
                 .split("<svg ")
                 .nth(1)

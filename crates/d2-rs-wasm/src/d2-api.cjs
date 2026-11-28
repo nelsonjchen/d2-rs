@@ -6,7 +6,7 @@
 
 function sourceRenderResponse(output, options) {
   const target = options?.target;
-  if (output === "" && options?.animateInterval > 0 && typeof target === "string" &&
+  if (output === "" && typeof target === "string" &&
       (target === "*" || target.endsWith(".*"))) {
     // With no rendered boards Go returns a nil []byte, serialized as null.
     // The original worker passes that null to atob, then decodes its bytes.
@@ -35,6 +35,37 @@ function base64Bytes(value) {
   return globalThis.btoa(binary);
 }
 
+const fontFields = ["fontRegular", "fontItalic", "fontBold", "fontSemibold"];
+
+function compileRequest(input, options) {
+  const request = typeof input === "string"
+    ? { fs: { index: input }, options: { ...options } }
+    : { ...input, options: { ...options, ...input?.options } };
+  for (const key of fontFields) {
+    if (request.options[key] instanceof Uint8Array) {
+      request.options[key] = base64Bytes(request.options[key]);
+    }
+  }
+  return request;
+}
+
+function inheritCustomFonts(diagram) {
+  const fonts = diagram?.customFonts;
+  if (!fonts) return diagram;
+  const pending = [diagram];
+  while (pending.length) {
+    const board = pending.pop();
+    for (const children of [board.layers, board.scenarios, board.steps, board.tweenFrames]) {
+      for (const child of children ?? []) {
+        if (!child) continue;
+        Object.defineProperty(child, "customFonts", { value: fonts, configurable: true });
+        pending.push(child);
+      }
+    }
+  }
+  return diagram;
+}
+
 function sourceOptions(options, files, inputPath) {
   const canonicalOverrides = (value) => value && Object.fromEntries(
     Object.entries(value).filter(([, color]) => color !== null).map(([key, color]) => [key.toUpperCase(), color]),
@@ -53,7 +84,6 @@ function sourceOptions(options, files, inputPath) {
     dark_theme_id: options.darkThemeID,
     center: options.center,
     sketch: options.sketch,
-    isometric: options.isometric,
     salt: options.salt,
     force_appendix: options.forceAppendix,
     no_xml_tag: options.noXMLTag,
@@ -78,7 +108,6 @@ function mergeRenderOptions(options, config) {
   if (!config) return { ...options, sketch: effectiveSketch };
   const fromConfig = {};
   if (config.sketch !== null && config.sketch !== undefined) fromConfig.sketch = config.sketch;
-  if (config.isometric !== null && config.isometric !== undefined) fromConfig.isometric = config.isometric;
   if (config.theme_id !== null && config.theme_id !== undefined) fromConfig.themeID = config.theme_id;
   if (config.dark_theme_id !== null && config.dark_theme_id !== undefined) {
     fromConfig.darkThemeID = config.dark_theme_id;
@@ -97,6 +126,68 @@ function mergeRenderOptions(options, config) {
     );
   }
   return { ...fromConfig, ...options, sketch: effectiveSketch };
+}
+
+function prepareCompile(runtime, request, svg = false) {
+  const prepare = svg
+    ? runtime.prepare_d2_public_svg_request_json
+    : runtime.prepare_d2_public_compile_request_json;
+  if (typeof prepare === "function") request = JSON.parse(prepare.call(runtime, JSON.stringify(request)));
+  const fs = { ...request.fs };
+  const inputPath = request.inputPath ?? "index";
+  const source = fs[inputPath];
+  const options = request.options ?? {};
+  if (svg && options.ascii === true) throw new Error("renderSVG does not support ASCII output");
+  if (typeof source !== "string") throw new Error(`missing '${inputPath}' file in input fs`);
+  const optionsJson = JSON.stringify(request.sourceOptions || sourceOptions(options, fs, inputPath));
+  return { fs, inputPath, source, options, optionsJson };
+}
+
+function formatSource(runtime, source) {
+  if (typeof source !== "string") throw new Error("format expects a D2 source string");
+  return runtimeMethod(runtime, "format_d2_source", "formatD2Source")(
+    source, '{"path":"index","utf16_positions":true}',
+  );
+}
+
+async function renderSource(runtime, request) {
+  const { fs, inputPath, source, options, optionsJson } = prepareCompile(runtime, request, true);
+  const target = JSON.parse(await runtimeMethod(runtime, "compile_d2_public_target_json", "compile_d2_target_json")(
+    source, optionsJson,
+  ));
+  const renderOptions = target.source_render_options || mergeRenderOptions(options, target.config);
+  const diagram = makeTargetDiagramTree(target, source, fs, inputPath, renderOptions);
+  return runtimeMethod(runtime, "render_d2_target_json")(JSON.stringify(diagram), JSON.stringify(renderOptions));
+}
+
+async function handleWorkerRequest(runtime, type, data) {
+  switch (type) {
+    case "compile": {
+      const { fs, inputPath, source, options, optionsJson } = prepareCompile(runtime, data);
+      const target = JSON.parse(runtimeMethod(runtime, "compile_d2_public_target_json", "compile_d2_target_json")(
+        source, optionsJson,
+      ));
+      fs[inputPath] = runtimeMethod(runtime, "format_d2_source", "formatD2Source")(source, optionsJson);
+      return { fs, inputPath, source, options, layout: target.layout, target };
+    }
+    case "format": return formatSource(runtime, data);
+    case "renderSVG": return renderSource(runtime, data);
+    case "render":
+      return runtimeMethod(runtime, "render_d2_target_json")(
+        JSON.stringify(data.diagram) ?? "null", JSON.stringify(data.options ?? {}),
+      );
+    case "renderTarget":
+      return runtimeMethod(runtime, "render_d2_target_json")(data.diagram, data.options);
+    case "encode":
+    case "decode": {
+      const response = JSON.parse(runtimeMethod(runtime, type)(data));
+      if (response?.error) throw new Error(response.error.message || String(response.error));
+      return (response?.data ?? response).result;
+    }
+    case "version": return runtimeMethod(runtime, "version")();
+    case "jsVersion": return runtimeMethod(runtime, "js_version", "jsVersion")();
+    default: throw new Error(`unknown D2 request ${type}`);
+  }
 }
 
 function flattenNodes(node, output = []) {
@@ -504,6 +595,10 @@ class D2 {
         return;
       }
       if (data?.type !== "result" && data?.type !== "error") return;
+      if (data.type === "error" && data.id === undefined) {
+        workerError(new Error(data.error || "D2 worker request failed"));
+        return;
+      }
       const request = this.pendingRequests.get(data.id);
       if (!request) return;
       this.pendingRequests.delete(data.id);
@@ -573,6 +668,10 @@ class D2 {
           switch (type) {
             case "compile":
               return this._compile(runtime, data);
+            case "format":
+              return formatSource(runtime, data);
+            case "renderSVG":
+              return renderSource(runtime, data);
             case "render":
               return this._render(runtime, data);
             case "renderTarget":
@@ -605,17 +704,7 @@ class D2 {
   }
 
   async _compile(runtime, request) {
-    if (typeof runtime.prepare_d2_public_compile_request_json === "function") {
-      try {
-        request = JSON.parse(runtime.prepare_d2_public_compile_request_json(JSON.stringify(request)));
-      } catch (error) { throw error instanceof Error ? error : new Error(String(error)); }
-    }
-    const fs = { ...(request.fs || {}) };
-    const inputPath = request.inputPath ?? "index";
-    const source = fs[inputPath];
-    if (typeof source !== "string") throw new Error(`missing '${inputPath}' file in input fs`);
-    const options = { ...(request.options || {}) };
-    const jsonOptions = JSON.stringify(request.sourceOptions || sourceOptions(options, fs, inputPath));
+    const { fs, inputPath, source, options, optionsJson: jsonOptions } = prepareCompile(runtime, request);
     let layout;
     let graph;
     const targetMethod = runtime.compile_d2_public_target_json
@@ -637,7 +726,7 @@ class D2 {
       layout = target.layout || {};
       graph = target;
       const effectiveOptions = { ...mergeRenderOptions(options, target.config), ...target.source_render_options };
-      const diagram = makeTargetDiagramTree(target, source, fs, inputPath, effectiveOptions);
+      const diagram = inheritCustomFonts(makeTargetDiagramTree(target, source, fs, inputPath, effectiveOptions));
       return {
         fs,
         inputPath,
@@ -669,16 +758,15 @@ class D2 {
     return {
       fs,
       inputPath,
-      diagram,
+      diagram: inheritCustomFonts(diagram),
       graph: makeCompiledGraph(graph, layout, inputPath),
       renderOptions: { ...options },
     };
   }
 
   _compileWorkerResponse(response) {
-    const { fs, inputPath, options, source, layout, target, graph } = response;
+    const { fs, inputPath, options, source, target, graph } = response;
     const targetGraph = target || graph;
-    const effectiveLayout = layout || targetGraph?.layout || {};
     const effectiveOptions = { ...mergeRenderOptions(options, targetGraph?.config), ...targetGraph?.source_render_options };
     const diagram = makeTargetDiagramTree(
       targetGraph,
@@ -690,7 +778,7 @@ class D2 {
     return {
       fs,
       inputPath,
-      diagram,
+      diagram: inheritCustomFonts(diagram),
       // Keep the worker response identical to the direct-runtime response:
       // `graph` is the compiled graph/target payload, while `layout` remains
       // an internal input to the diagram projection.
@@ -708,12 +796,7 @@ class D2 {
   }
 
   compile(input, options = {}) {
-    const request = typeof input === "string"
-      ? { fs: { index: input }, options: { ...options } }
-      : {
-          ...input,
-          options: { ...options, ...(input?.options || {}) },
-        };
+    const request = compileRequest(input, options);
     if (this._workerMode) {
       return this.sendMessage("compile", request).then((response) =>
         this._compileWorkerResponse(response)
@@ -722,8 +805,22 @@ class D2 {
     return this.sendMessage("compile", request);
   }
 
+  async format(source) {
+    if (typeof source !== "string") throw new Error("format expects a D2 source string");
+    return this.sendMessage("format", source);
+  }
+
   async render(diagram, options = {}) {
+    if (diagram?.customFonts) diagram = { ...diagram, customFonts: diagram.customFonts };
     return this.sendMessage("render", { diagram, options });
+  }
+
+  format(source) {
+    return this.sendMessage("format", source);
+  }
+
+  renderSVG(input, options = {}) {
+    return this.sendMessage("renderSVG", compileRequest(input, options));
   }
 
   encode(script) {
@@ -761,4 +858,4 @@ class D2 {
   }
 }
 
-module.exports = { D2 };
+module.exports = { D2, handleWorkerRequest };

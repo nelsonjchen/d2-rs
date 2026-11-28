@@ -1,0 +1,30 @@
+# d2svg geometry fixtures. See docs/FIXTURES.md.
+
+[defaults]
+kind = "command"
+timeout = 1800
+
+[defaults.key_deps]
+files = [
+  "scripts/fixture_recipe.py",
+  "scripts/references.py",
+]
+
+[[recipe]]
+name = "d2svg-geometry-golden"
+description = "Shape/connection geometry of every non-sketch e2e board paired with its sketch.exp.svg values"
+upstream = true
+outputs = ["crates/d2-rs-render/tests/fixtures/d2svg-geometry/golden.json"]
+argv = ["{python}", "scripts/d2svg-geometry-fixtures.py", "--golden"]
+key_deps.upstream_paths = ["e2etests/testdata"]
+
+[[recipe]]
+name = "d2svg-geometry-oracle"
+description = "Bit-exact lib/geo, lib/label, lib/shape, lib/svg outputs for fixed-seed inputs (host-architecture dependent)"
+upstream = true
+outputs = ["crates/d2-rs-render/tests/fixtures/d2svg-geometry/oracle.json"]
+argv = ["{python}", "scripts/d2svg-geometry-fixtures.py", "--oracle"]
+key_deps.files = ["scripts/d2svg-geometry-oracle.go"]
+key_deps.go_toolchain = true
+key_deps.upstream_paths = ["lib/geo", "lib/label", "lib/shape", "lib/svg", "go.mod", "go.sum"]
+key_deps.extra = "host-arch-dependent float bits"

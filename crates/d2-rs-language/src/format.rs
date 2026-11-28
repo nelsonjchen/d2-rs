@@ -95,6 +95,7 @@ impl Printer<'_> {
                     &n.value.to_text(),
                     Escape::Single,
                     self.in_key,
+                    true,
                     self.options,
                 );
                 if n.raw.is_empty() {
@@ -191,17 +192,31 @@ impl Printer<'_> {
         }
     }
     fn interpolations(&mut self, boxes: &Option<SharedSlice<InterpolationBox>>, double: bool) {
-        let mut previous_sub = false;
-        for b in boxes.iter().flat_map(SharedSlice::iter) {
+        let Some(boxes) = boxes else { return };
+        let whole_token = boxes.len() == 1;
+        for (index, b) in boxes.iter().enumerate() {
             let b = b.read();
             if let Some(sub) = &b.substitution {
                 self.node(&Child::Substitution(sub.clone()));
-                previous_sub = true;
                 continue;
             }
             let value = b.string.as_ref().expect("nil interpolation string").read();
-            let mut raw: ByteString = match &b.raw_string {
-                None => escape(
+            let last = index + 1 == boxes.len();
+            let spelling = b.raw_string.as_ref().map(Shared::read);
+            let mut raw: ByteString = match spelling.as_deref() {
+                Some(raw)
+                    if whole_token || (!double && matches_unquoted_fragment(raw, &value, last)) =>
+                {
+                    if !double
+                        && raw.starts_with('#')
+                        && (self.in_key || index != 0 || (last && raw == "#"))
+                    {
+                        format!("\\{raw}").into()
+                    } else {
+                        raw.into()
+                    }
+                }
+                _ => escape(
                     &value.to_text(),
                     if double {
                         Escape::Double
@@ -209,17 +224,15 @@ impl Printer<'_> {
                         Escape::Unquoted
                     },
                     self.in_key,
+                    whole_token,
                     self.options,
                 )
                 .into(),
-                Some(_) if previous_sub => value.clone(),
-                Some(raw) => raw.read().clone().into(),
             };
             if !double && is_reserved_keyword(&crate::parser::go_lower(&raw.to_text())) {
                 raw = crate::parser::go_lower(&raw.to_text()).into();
             }
             self.put(raw.as_bytes());
-            previous_sub = false;
         }
     }
     fn block(&mut self, n: &mut BlockString) {
@@ -512,8 +525,37 @@ enum Escape {
     Double,
     Unquoted,
 }
-fn escape(value: &str, kind: Escape, in_key: bool, options: FormatOptions<'_>) -> String {
-    if matches!(kind, Escape::Unquoted) {
+fn matches_unquoted_fragment(raw: &str, value: &ByteString, last: bool) -> bool {
+    if !raw.contains('\\') {
+        return raw.as_bytes() == value.as_bytes();
+    }
+    let text = value.to_text();
+    let mut remaining = text.chars();
+    let mut raw = raw.chars();
+    while let Some(mut rune) = raw.next() {
+        if rune == '\\' {
+            let Some(escaped) = raw.next() else {
+                return false;
+            };
+            rune = crate::parser::decode_escape(escaped);
+        }
+        match remaining.next() {
+            Some(want) if want == rune => {}
+            None if last && crate::parser::is_space(rune) => {}
+            _ => return false,
+        }
+    }
+    remaining.next().is_none()
+}
+
+fn escape(
+    value: &str,
+    kind: Escape,
+    in_key: bool,
+    whole_token: bool,
+    options: FormatOptions<'_>,
+) -> String {
+    if matches!(kind, Escape::Unquoted) && whole_token {
         if value.is_empty() {
             return "\"\"".into();
         }

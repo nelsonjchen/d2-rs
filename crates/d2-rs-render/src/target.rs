@@ -336,6 +336,15 @@ pub struct TargetDiagram {
     scenarios: Option<GoSlice<Option<TargetDiagram>>>,
     #[serde(skip_serializing_if = "empty_boards")]
     steps: Option<GoSlice<Option<TargetDiagram>>>,
+    #[serde(skip_serializing_if = "empty_boards")]
+    tween_frames: Option<GoSlice<Option<TargetDiagram>>>,
+    #[serde(rename = "tweenDurationMS", skip_serializing_if = "is_zero_int")]
+    tween_duration_ms: i64,
+    #[serde(rename = "tweenFrameEndsMS", skip_serializing_if = "empty_slice")]
+    tween_frame_ends_ms: Option<GoSlice<i64>>,
+}
+fn is_zero_int(value: &i64) -> bool {
+    *value == 0
 }
 fn empty_slice<T>(v: &Option<GoSlice<T>>) -> bool {
     v.as_ref().is_none_or(GoSlice::is_empty)
@@ -415,11 +424,19 @@ impl TargetDiagram {
         if let Some(config) = &self.config {
             bytes.extend(escape_go_hash_json(&serde_json::to_vec(config)?));
         }
+        if self.tween_duration_ms != 0 {
+            use std::io::Write as _;
+            write!(bytes, "tween-ms:{}", self.tween_duration_ms).unwrap();
+            for time in self.tween_frame_ends_ms.iter().flatten() {
+                write!(bytes, ",{time}").unwrap();
+            }
+        }
         for board in self
             .layers
             .iter()
             .chain(self.scenarios.iter())
             .chain(self.steps.iter())
+            .chain(self.tween_frames.iter())
             .flatten()
         {
             let board = board.as_ref().ok_or_else(|| {
@@ -441,6 +458,9 @@ impl TargetDiagram {
             .chain(self.steps.iter())
             .flatten()
             .flatten()
+    }
+    fn tween_samples(&self) -> impl Iterator<Item = &TargetDiagram> {
+        self.tween_frames.iter().flatten().flatten()
     }
     /// Original GetBoard accepts explicit wrappers and unqualified child names.
     pub fn get_board(&self, path: &[String]) -> Option<&Self> {

@@ -89,7 +89,8 @@ class CaptureGate(unittest.TestCase):
 
 
 class StructuralCaptureGate(CaptureGate):
-    expected_count = 31
+    # v0.10.0 render_target_validation_test.go adds the sampled-scale case.
+    expected_count = 32
 
     def setUp(self):
         original = scoreboard.TEST_FILES, scoreboard.TESTS, scoreboard.COUNTS
@@ -101,7 +102,8 @@ class StructuralCaptureGate(CaptureGate):
 
 
 class LabelsCaptureGate(CaptureGate):
-    expected_count = 10
+    # v0.10.0 clip_path_escaping_test.go covers the expanded shape matrix.
+    expected_count = 17
 
     def setUp(self):
         original = scoreboard.TEST_FILES, scoreboard.TESTS, scoreboard.COUNTS

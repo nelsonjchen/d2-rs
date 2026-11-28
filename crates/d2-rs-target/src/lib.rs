@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The compiled diagram model: a Rust port of upstream D2's `d2target.Diagram`
 //! JSON boundary (`target`) and D2 theme catalog resolution with overrides
-//! (`theme`), shared by the scene-building and isometric renderers.
+//! (`theme`), shared with the scene builder.
 
 pub mod target;
 pub mod theme;

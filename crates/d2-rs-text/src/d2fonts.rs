@@ -8,8 +8,7 @@
 
 use base64::Engine as _;
 
-use crate::subset_font::utf8_cut_font;
-use crate::woff::sfnt2woff;
+use crate::woff::{sfnt2woff, subset_woff};
 
 /// `FontFamily` (d2fonts_common.go) for the bundled families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -313,11 +312,9 @@ pub fn registered_font_face_digest(name: &str, style: FontStyle) -> Option<(usiz
 pub fn registered_encoded_subset(name: &str, style: FontStyle, corpus: &str) -> Option<String> {
     let registered = registry().lock().unwrap();
     if let Some(registered) = registered.get(&(name.to_owned(), style)) {
-        let subset = utf8_cut_font(&registered.face, &unique_chars(corpus))?;
-        return match sfnt2woff(&subset) {
+        return match subset_woff(&registered.face, &unique_chars(corpus)) {
             Ok(woff) => Some(encode_data_uri(&woff)),
-            Err(crate::woff::Sfnt2WoffError::Checksum { .. }) => registered.encoding.clone(),
-            Err(crate::woff::Sfnt2WoffError::Malformed) => None,
+            Err(_) => registered.encoding.clone(),
         };
     }
     FONT_FAMILIES
@@ -376,14 +373,10 @@ impl CustomFonts {
         }
         let fallback = FontFamily::SourceSansPro.font(style);
         let encoded = if let Some(face) = faces.get(&style) {
-            utf8_cut_font(face, &unique_chars(corpus)).and_then(|subset| {
-                let woff = match sfnt2woff(&subset) {
-                    Ok(woff) => woff,
-                    Err(crate::woff::Sfnt2WoffError::Checksum { .. }) => sfnt2woff(face).ok()?,
-                    Err(crate::woff::Sfnt2WoffError::Malformed) => return None,
-                };
-                Some(encode_data_uri(&woff))
-            })
+            subset_woff(face, &unique_chars(corpus))
+                .or_else(|_| sfnt2woff(face))
+                .ok()
+                .map(|woff| encode_data_uri(&woff))
         } else {
             fallback.get_encoded_subset(corpus)
         };
@@ -404,19 +397,12 @@ impl Font {
     /// `Font.GetEncodedSubset` (d2fonts_common.go): a WOFF data URI of the
     /// face subset to the characters of `corpus`.
     ///
-    /// Returns `None` only where Go panics (a face without a Unicode
-    /// format-4 cmap or otherwise malformed) or where Go's checksum fallback
-    /// would emit an encoding this port does not carry (see
-    /// [`font_encoding`]); neither occurs for the bundled faces.
+    /// Falls back to the full encoding if the face cannot be subset.
     pub fn get_encoded_subset(&self, corpus: &str) -> Option<String> {
         let unique_chars = unique_chars(corpus);
-        let font_buf = utf8_cut_font(font_face(*self), &unique_chars)?;
-        match sfnt2woff(&font_buf) {
+        match subset_woff(font_face(*self), &unique_chars) {
             Ok(woff) => Some(encode_data_uri(&woff)),
-            // If subset fails, return full encoding
-            Err(crate::woff::Sfnt2WoffError::Checksum { .. }) => font_encoding(*self),
-            // Go panics indexing the malformed buffer.
-            Err(crate::woff::Sfnt2WoffError::Malformed) => None,
+            Err(_) => font_encoding(*self),
         }
     }
 }

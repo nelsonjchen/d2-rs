@@ -256,7 +256,7 @@ recipe may see.
 Go oracle output depends on the CPU architecture Go built it for. The Go
 compiler fuses `x*y + z` into one FMA instruction on arm64, which rounds
 once, but not on amd64, which rounds twice. Float-heavy captures (ELK, TALA
-geometry, render paths, rasters, isometric scenes) therefore differ in the
+geometry, render paths and rasters) therefore differ in the
 last bits between the two.
 
 d2-rs mirrors this per architecture. About 69
@@ -350,33 +350,59 @@ build small Go oracles in a minimal module that requires only
 `github.com/yuin/goldmark/v2` at the manifest version, so the key depends on
 that version and the Go toolchain, not on the D2 pin.
 
-## Pending qualification for the 2026-11-21 pin move
+## Grid search
 
-The target is `25e67b4c1f9ff0a879e14e2bb222ddb96ad14d16`, Go 1.27.4,
-with `v0.9.0` retained as the last tagged release. Both trace patches have
-been rebased. Oracle module declarations and Goldmark v2 import paths follow
-the new graph; checked-in checksums come from the target's `go.sum`, without
-running dependency downloads or module resolution. Harness compatibility with
-Goldmark v2 still needs compilation and qualification.
+The `layout-grid-search` recipe validates all 243 calls in
+`TestBoundedGridSearchMatchesReference` and 400 calls in
+`TestGridSearchSkipsRepeatedPasses` from the pinned d2grid tests. A Go overlay
+records the original `getBestLayout` inputs and ordered results while the
+upstream assertions run. The fixture retains both axis directions from
+each test and the 400-object bounded case. The standalone grid search
+scoreboard replays all 643 partitions.
 
-Before claiming parity at this pin:
+## D2 v0.10.0 reference builds
 
-1. Resolve/tidy the changed oracle modules under `tools/` using Go 1.27.4,
-   including the Goldmark v2 migration, and verify their checksums. Rebuild
-   the instrumented ELK dependency at its new manifest version for
-   `tools/elk-oracle-trace`.
-2. Rebuild the manifest's source oracle, record its `binary_sha256` (currently
-   null), rebuild trace/mapseed/clock and probe oracles, and recapture
-   `.reference/e2e-cases-25e67b4c` using `D2RS_E2E_DUMP` and the rebased patch.
-   These steps require a separate checkout at the pin; do not change an
-   upstream checkout that is being kept read-only.
-3. Regenerate all fixtures with `scripts/regen-fixtures.py`, refresh and review
-   generated Rust tables through their documented opt-in generators, then run the
-   default and oracle tiers, both e2e and differential scoreboards, performance
-   boards and generated sweeps required by `AGENTS.md`, per architecture.
+The compatibility target is tag `v0.10.0` at
+`b463ea5d47272f4da6e1e08012dbb15a6a4dbcde`, with Go 1.27.4.
+`reference-manifest.json` records the archive and extracted executable hashes
+for all six release targets. The Linux arm64 stock oracle built with
+upstream's `ci/release/_build.sh` flags has the same hash as the published
+archive's executable.
+
+```sh
+uv run --no-project python scripts/references.py fetch
+uv run --no-project python scripts/build-oracle.py --cli
+uv run --no-project python scripts/references.py verify
+uv run --no-project python scripts/build-oracle.py --cli --trace
+uv run --no-project python scripts/build-mapseed-oracle.py
+uv run --no-project python scripts/build-cli-clock-oracle.py --output <clock-oracle>
+uv run --no-project python scripts/build-cli-clock-oracle.py --mapseed --output <seeded-clock-oracle>
+```
+
+The builders verify the source commit and tracked state. If the sibling
+checkout has local edits, use a separate clean clone at `v0.10.0` and set
+`D2RS_SOURCE_CHECKOUT` to its absolute path. The clock and mapseed builders
+apply Go overlays without writing to the source checkout. For upstream
+test captures, use a separate checkout at the same tag and set
+`D2RS_TRACE_CHECKOUT` if it differs from the manifest's trace checkout.
+
+To recapture the SVG e2e inputs, apply the two manifest patches to the
+separate checkout and run `go test -mod=readonly -count=1 -run '^TestE2E$'
+./e2etests` there with `GOTOOLCHAIN=go1.27.4` and `D2RS_E2E_DUMP` pointing
+to an empty directory. Publish the resulting JSON files to the
+`d2.e2e_cases` location from the manifest. Regenerate the oracle fixtures
+with `scripts/regen-fixtures.py` before running the oracle tier.
 
 The logical artifact `help-master-6a7b4837.txt` retains its historical name
-because Rust tests use that path; its contents must be regenerated from the
-new pin, and its recipe key includes the pin. Release provenance and the
-separate direct-engine development oracle remain historical records with
-their original toolchains. They do not certify this new D2 target.
+for existing Rust readers. The direct-engine development oracle also retains
+its historical pin and toolchain.
+
+## Retired isometric fixtures
+
+D2 v0.10.0 removed isometric rendering in upstream #3048
+(`601086407`), including the renderer packages, e2e SVG/PNG goldens,
+CLI flag and D2.js option. The isometric rendering recipes and dedicated
+scoreboards have no v0.10.0 outputs to capture. Static SVG geometry
+fixtures continue under `tools/fixtures/renderexport-geometry.toml`, and
+the native export performance gate exercises the supported SVG, PNG,
+GIF, PDF, PPTX and text formats.

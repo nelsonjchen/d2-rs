@@ -9759,7 +9759,7 @@ impl Pipeline {
             &mut dyn FnMut(&str, &ArenaGraph),
         >,
     ) -> (go_rng::GoRng, bool) {
-        let (rng, horizontal, _) = self
+        let (rng, horizontal, _, _) = self
             .run_sizeless_anneal_state_and_temperature_for_node_count(
                 node_count,
                 #[cfg(feature = "diagnostic-traces")]
@@ -9777,7 +9777,7 @@ impl Pipeline {
             &mut dyn FnMut(&str, &ArenaGraph),
         >,
         mut owner_session: Option<&mut OwnerScoreSession<'_>>,
-    ) -> Result<(go_rng::GoRng, bool, f64), crate::LayoutError> {
+    ) -> Result<(go_rng::GoRng, bool, f64, bool), crate::LayoutError> {
         let mut optimizer = if let Some(rng) = self.node_placement_rng.take() {
             sizeless::SizelessOptimizer::with_trace_rng(
                 &mut self.graph,
@@ -9791,6 +9791,7 @@ impl Pipeline {
                 Some(&self.trace_root),
             )
         };
+        let idle = optimizer.is_idle();
         let iterations = (90.0 * (node_count as f64).sqrt()) as usize;
         let mut temperature = 2.0 * (node_count as f64).sqrt();
         if iterations == 0 {
@@ -9798,7 +9799,7 @@ impl Pipeline {
             if let Some(observer) = trace_observer.as_deref_mut() {
                 observer("orthogonal-after-sizeless", optimizer.graph());
             }
-            return Ok((optimizer.into_rng(), true, temperature));
+            return Ok((optimizer.into_rng(), true, temperature, idle));
         }
         // Go's math.Pow positive, finite, non-integral path is
         // Exp(y*Log(x)). Rust's libm `powf` rounds this case one ULP away
@@ -9823,10 +9824,12 @@ impl Pipeline {
                         "PlaceNodes: {cause}"
                     )));
                 }
-                optimizer
-                    .optimize_with_owner_session(temperature, session, &SizelessLayoutContext)
-                    .map_err(|e| crate::LayoutError::PlacementTransaction(e.to_string()))?;
-            } else {
+                if !idle {
+                    optimizer
+                        .optimize_with_owner_session(temperature, session, &SizelessLayoutContext)
+                        .map_err(|e| crate::LayoutError::PlacementTransaction(e.to_string()))?;
+                }
+            } else if !idle {
                 optimizer.optimize(temperature);
             }
             if iteration % 9 == 0 {
@@ -9866,7 +9869,7 @@ impl Pipeline {
         if let Some(session) = owner_session {
             optimizer.release_owner_geometry(session);
         }
-        Ok((optimizer.into_rng(), horizontal, temperature))
+        Ok((optimizer.into_rng(), horizontal, temperature, idle))
     }
 
     pub(super) fn run_sizeless_anneal_with_rng(&mut self) -> go_rng::GoRng {
@@ -10024,21 +10027,10 @@ impl Pipeline {
             self.next_rng_float = Some(rng.clone_without_trace().float64());
             return Ok(());
         }
-        let cooling_factor = (1.0 / iterations as f64 * (0.2 / initial_temperature).ln()).exp();
-        if crate::internal::trace_env_enabled("TALA_TRACE_COOLING") {
-            eprintln!(
-                "COOLING_RUST sized node_count={} iterations={} initial_temp={:.17e} factor={:.17e} factor_bits={:016x}",
-                node_count,
-                iterations,
-                initial_temperature,
-                cooling_factor,
-                cooling_factor.to_bits(),
-            );
-        }
-        let mut temperature;
+        let mut cooling_factor = (1.0 / iterations as f64 * (0.2 / initial_temperature).ln()).exp();
         // As in the recovered Go loop, sized compaction continues with the
         // orientation toggle left by the sizeless compaction phase.
-        let (rng, mut horizontal_compaction, carried_temperature) = self
+        let (rng, mut horizontal_compaction, carried_temperature, idle) = self
             .run_sizeless_anneal_state_and_temperature_for_node_count(
                 node_count,
                 #[cfg(feature = "diagnostic-traces")]
@@ -10046,7 +10038,7 @@ impl Pipeline {
                 owner_session.as_deref_mut(),
             )?;
         trace_optimizer_state(format_args!("after-sizeless"), &self.graph);
-        temperature = carried_temperature;
+        let mut temperature = carried_temperature;
         self.graph.transition_compact();
         #[cfg(feature = "diagnostic-traces")]
         if let Some(observer) = trace_observer.as_deref_mut() {
@@ -10057,6 +10049,30 @@ impl Pipeline {
         self.graph.snap_nonfixed_to_cells();
         trace_placement_state("sized-transition", &self.trace_root, &self.graph);
         self.graph.initialize_turn_cost();
+        // Count both ends of the live subgraph edges, as the Go sized phase
+        // does. Dense levels run fewer passes over the same compaction range.
+        const MAX_SIZED_PHASE_WORK: usize = 48_000;
+        const MAX_QUIET_SIZED_PASSES: usize = 20;
+        let first_sized = iterations / 2 + 1;
+        let full_passes = iterations - first_sized;
+        let edge_count = self.graph.edge_order.len();
+        let pass_budget = (MAX_SIZED_PHASE_WORK / 2)
+            .checked_div(edge_count)
+            .unwrap_or(full_passes);
+        let scheduled_passes = full_passes.min(pass_budget.max(1));
+        if scheduled_passes < full_passes {
+            cooling_factor = (1.0 / scheduled_passes as f64 * (0.2 / temperature).ln()).exp();
+        }
+        if crate::internal::trace_env_enabled("TALA_TRACE_COOLING") {
+            eprintln!(
+                "COOLING_RUST sized node_count={} iterations={} initial_temp={:.17e} factor={:.17e} factor_bits={:016x}",
+                node_count,
+                iterations,
+                initial_temperature,
+                cooling_factor,
+                cooling_factor.to_bits(),
+            );
+        }
         trace_optimizer_state(format_args!("constructor-before"), &self.graph);
         let mut optimizer = sized::SizedOptimizer::new(&mut self.graph, rng, edge_abduction_nodes)
             .with_obstacles(self.sized_obstacles.clone());
@@ -10086,8 +10102,14 @@ impl Pipeline {
         } else {
             let trace_sized_pass_target = crate::internal::trace_env_value("TALA_TRACE_SIZED_PASS")
                 .and_then(|target| target.parse::<usize>().ok());
-            for pass_index in 0..pass_count {
-                let iteration = iterations / 2 + 1 + pass_index;
+            let mut quiet_passes = 0;
+            for pass_index in 0..pass_count.min(scheduled_passes) {
+                if let Some(cause) = crate::internal::cancellation_error() {
+                    return Err(crate::LayoutError::PlacementTransaction(format!(
+                        "PlaceNodes: {cause}"
+                    )));
+                }
+                let iteration = first_sized + pass_index;
                 let trace_sized_pass = trace_sized_pass_target == Some(iteration);
                 if trace_sized_pass {
                     eprintln!("SIZED_PASS_RUST begin={iteration}");
@@ -10098,7 +10120,11 @@ impl Pipeline {
                     // placement path single-threaded during trace capture.
                     crate::internal::set_sized_pass_trace_active(true);
                 }
-                if let Some(session) = owner_session.as_deref_mut() {
+                // Idle levels still run their compactions and validate the
+                // sized optimizer's first pass, just as Go does.
+                let changed = if idle && pass_index != 0 {
+                    false
+                } else if let Some(session) = owner_session.as_deref_mut() {
                     optimizer
                         .optimize_with_owner_nears(
                             temperature,
@@ -10108,17 +10134,29 @@ impl Pipeline {
                         )
                         .map_err(|error| {
                             crate::LayoutError::PlacementTransaction(error.to_string())
-                        })?;
+                        })?
                 } else {
-                    optimizer.optimize(temperature);
-                }
-                trace_sized_boundary("after-optimize", optimizer.graph());
+                    optimizer.optimize(temperature)
+                };
                 if trace_sized_pass {
                     crate::internal::set_sized_pass_trace_active(false);
                 }
+                trace_sized_boundary("after-optimize", optimizer.graph());
+                if !idle {
+                    if changed {
+                        quiet_passes = 0;
+                    } else {
+                        quiet_passes += 1;
+                        if quiet_passes >= MAX_QUIET_SIZED_PASSES {
+                            break;
+                        }
+                    }
+                }
                 if compact_during_passes && iteration.is_multiple_of(9) {
+                    let virtual_iteration =
+                        first_sized + pass_index * full_passes / scheduled_passes;
                     let factor = (1.0
-                        + (2.0 * (iterations as f64 - iteration as f64 - 30.0))
+                        + (2.0 * (iterations as f64 - virtual_iteration as f64 - 30.0))
                             / (0.5 * iterations as f64))
                         .max(1.0);
                     if let Some(session) = owner_session.as_deref_mut() {
@@ -10152,12 +10190,13 @@ impl Pipeline {
                     trace_sized_boundary("after-compaction", optimizer.graph());
                 }
                 trace_sized_boundary("before-state-trace", optimizer.graph());
-                trace_optimizer_state(
-                    format_args!("sized-{}", iterations / 2 + 1 + pass_index),
+                trace_optimizer_state(format_args!("sized-{iteration}"), optimizer.graph());
+                #[cfg(feature = "diagnostic-traces")]
+                trace_placement_state(
+                    &format!("sized-{iteration}"),
+                    &self.trace_root,
                     optimizer.graph(),
                 );
-                let placement_phase = format!("sized-{iteration}");
-                trace_placement_state(&placement_phase, &self.trace_root, optimizer.graph());
                 if trace_sized_pass {
                     eprintln!("SIZED_PASS_RUST after={iteration}");
                 }
@@ -10175,7 +10214,8 @@ impl Pipeline {
             optimizer
                 .sync_herd_fences_with_owner(owner_session.as_deref_mut())
                 .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
-            for zero_pass in 0..10 {
+            let zero_passes = if idle { 0 } else { 10 };
+            for zero_pass in 0..zero_passes {
                 let changed = if let Some(session) = owner_session.as_deref_mut() {
                     optimizer
                         .optimize_with_owner_nears(0.0, false, session, &SizelessLayoutContext)

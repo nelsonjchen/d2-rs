@@ -1,5 +1,5 @@
 diff --git a/e2etests/e2e_test.go b/e2etests/e2e_test.go
-index 591b7212b..32af82cff 100644
+index f6a4c1e8f..d78f87b76 100644
 --- a/e2etests/e2e_test.go
 +++ b/e2etests/e2e_test.go
 @@ -3,6 +3,7 @@ package e2etests
@@ -10,7 +10,7 @@ index 591b7212b..32af82cff 100644
  	"encoding/xml"
  	"fmt"
  	"log/slog"
-@@ -318,6 +319,21 @@ func serde(t *testing.T, tc testCase, ruler *textmeasure.Ruler) {
+@@ -300,6 +301,21 @@ func serde(t *testing.T, tc testCase, ruler *textmeasure.Ruler) {
  }
  
  func run(t *testing.T, tc testCase) {

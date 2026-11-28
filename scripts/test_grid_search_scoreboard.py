@@ -5,6 +5,8 @@ import importlib.util
 from pathlib import Path
 import unittest
 
+from layout_oracle_fixtures import grid_search_names
+
 spec = importlib.util.spec_from_file_location('grid', Path(__file__).with_name('grid-search-scoreboard.py'))
 grid = importlib.util.module_from_spec(spec); spec.loader.exec_module(grid)
 
@@ -12,7 +14,7 @@ grid = importlib.util.module_from_spec(spec); spec.loader.exec_module(grid)
 class GateTests(unittest.TestCase):
     def setUp(self):
         self.calls = [dict(test=name,input=dict(values=[1.,2.,3.],ids=['a','b','c'],groups=2,gap=40,target=23.),
-            result=[['a'],['b','c']]) for name in sorted(grid.original_names())]
+            result=[['a'],['b','c']]) for name in sorted(grid_search_names())]
         self.results = [c['result'] for c in self.calls]
 
     def test_complete_results_match(self):

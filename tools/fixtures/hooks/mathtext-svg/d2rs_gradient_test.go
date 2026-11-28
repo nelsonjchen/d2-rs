@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// compileLinearGradient over single-attribute edits x transform budget
+// compileGradient over single-attribute edits x transform budget
 // (recipe mathtext-svg-gradient).
 package d2svgimport
 
@@ -30,7 +30,7 @@ func TestD2RSSvgGradient(t *testing.T) {
 			for _, used := range []int{0, 1} {
 				i := svgImporter{ctx: context.Background(), source: "math", parsedTransforms: used, limits: Limits{MaxAttributeBytes: 10000, MaxTransformFunctions: maximum}}
 				el := &svgElement{name: "linearGradient", attrs: a}
-				err := i.compileLinearGradient(el)
+				err := i.compileGradient(el)
 				rows = append(rows, map[string]any{"attrs": a, "maximum": maximum, "used": used, "after": i.parsedTransforms,
 					"paint": d2rsGradient(el.gradient), "error": d2rsError(err)})
 			}

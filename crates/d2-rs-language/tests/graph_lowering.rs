@@ -303,9 +303,10 @@ fn recreated_suspended_endpoints_receive_object_text_defaults() {
     }
     // d2graph.Connect/EnsureChild recreate suspended fields as newObject;
     // Object.Text selects bold leaves, regular sequence actors.
+    // D2 v0.10.0 d2parser/parse.go:886 requires grouped edges to close.
     for (source, bold) in [
-        ("r\nm{}\n*:suspend\n(*->*", true),
-        ("shape: sequence_diagram\nr\nm\n*:suspend\n(*->*", false),
+        ("r\nm{}\n*:suspend\n(*->*)", true),
+        ("shape: sequence_diagram\nr\nm\n*:suspend\n(*->*)", false),
     ] {
         let parsed = parse("-", source.as_bytes(), None);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
@@ -849,6 +850,24 @@ a
     // nil []interface{} (JSON null) and includes only scalar array entries.
     assert_eq!(config.data["nested"], serde_json::Value::Null);
     assert_eq!(config.data["values"], serde_json::json!(["one", "two"]));
+}
+
+#[test]
+fn source_config_resolves_catalog_theme_names_after_substitution() {
+    // D2 v0.10.0 d2compiler/render_config_test.go TestThemeConfig.
+    let parsed = parse(
+        "theme.d2",
+        b"vars: {night: Dark Flagship Terrastruct; d2-config: {theme-id: terminal-grayscale; dark-theme-id: ${night}}}",
+        None,
+    );
+    assert!(parsed.error.is_none(), "{:?}", parsed.error);
+    let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+    assert!(compiler.errors.is_empty(), "{:?}", compiler.errors);
+    let config = compiler::extract_config_checked(&compiler, root)
+        .unwrap()
+        .expect("source config");
+    assert_eq!(config.theme_id, Some(301));
+    assert_eq!(config.dark_theme_id, Some(201));
 }
 
 #[test]

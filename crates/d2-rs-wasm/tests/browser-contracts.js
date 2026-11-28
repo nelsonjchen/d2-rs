@@ -237,12 +237,16 @@ export async function runContracts() {
     check(await d2.decode(await d2.encode(unicode)) === unicode, "UTF-8 codec roundtrip");
     checks.push("UTF-8 codec roundtrip");
     const versions = await Promise.all([d2.version(), d2.jsVersion(), d2.version()]);
-    check(versions[0] === "0.9.0" && versions[0] === versions[2] && typeof versions[1] === "string", "concurrent response identities");
+    check(versions[0] === "v0.10.0" && versions[0] === versions[2] && typeof versions[1] === "string", "concurrent response identities");
     checks.push("concurrent response identities");
-    let fontError = "";
-    try { await d2.compile("a\n", { fontRegular: new Uint8Array([1, 2, 3]) }); }
-    catch (error) { fontError = message(error); }
-    check(fontError === "invalid JSON input", "original typed-array JSON rejection");
+    const fontErrors = [];
+    for (const fontRegular of [[1, 2, 3], new Uint8Array([1, 2, 3])]) {
+      try { await d2.compile("a\n", { fontRegular }); }
+      catch (error) { fontErrors.push(message(error)); }
+    }
+    check(fontErrors.length === 2 && fontErrors[0] === fontErrors[1] &&
+      fontErrors[0] === "custom fonts could not be initialized: failed to encode ttf to woff: incomplete SFNT table directory", "typed arrays reach font validation");
+    check(await d2.format("a-> b\n") === "a -> b\n", "public source formatter");
     check((await d2.compile("recovered\n")).diagram.shapes.length === 1, "worker survives request error");
     checks.push("typed-array validation and worker error recovery");
     const pending = Promise.allSettled([d2.compile("a -> b\n", { layout: "tala" }), d2.version()]);

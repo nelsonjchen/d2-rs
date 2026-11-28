@@ -81,6 +81,9 @@ fn helper<T>(
 ) -> Result<T, ParseHelperError> {
     let mut parser = Parser::new(String::new(), Utf8Reader::new(input), false);
     let value = parse(&mut parser);
+    if value.is_some() {
+        parser.require_end(name);
+    }
     if !parser.errors.is_empty() {
         return Err(ParseHelperError {
             message: format!(
@@ -96,7 +99,7 @@ fn helper<T>(
         cause: None,
     })
 }
-/// Parse a key prefix, retaining upstream's trailing-input behavior.
+/// Parse a single key path.
 pub fn parse_key(input: &[u8]) -> Result<KeyPath, ParseHelperError> {
     helper(input, "key", |p| p.parse_key())
 }

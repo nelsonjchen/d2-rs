@@ -13,8 +13,8 @@ fn run(directory: &Path, flags: &[&str], output: &str) -> std::process::Output {
 
 #[test]
 fn recursive_outputs_and_board_links_keep_the_requested_suffix() {
-    // Pinned d2cli/board_output.go splitBoardOutputPath and
-    // appendBoardOutputComponent carry filepath.Ext, not the encoder name.
+    // v0.10.0 d2cli/board_output.go preserves filepath.Ext. main.go's
+    // boardLinkID and relink resolve quoted literal dots to those paths.
     let root = std::env::temp_dir().join(format!("d2-suffix-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     for (index, (output, directory, suffix)) in [
@@ -58,7 +58,7 @@ fn recursive_outputs_and_board_links_keep_the_requested_suffix() {
         let child_svg =
             fs::read_to_string(tree.join(format!("layers/one.two{write_suffix}"))).unwrap();
         assert!(root_svg.contains(&format!("href=\"scenarios/review{suffix}\"")));
-        assert!(root_svg.contains("href=\"root.layers.&#34;one.two&#34;\""));
+        assert!(root_svg.contains(&format!("href=\"layers/one.two{suffix}\"")));
         assert!(child_svg.contains(&format!("href=\"../index{suffix}\"")));
         assert!(
             tree.join(format!("scenarios/review{write_suffix}"))

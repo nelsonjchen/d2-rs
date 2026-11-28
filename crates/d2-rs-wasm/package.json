@@ -18,6 +18,9 @@
   "bugs": "https://github.com/nelsonjchen/d2-rs/issues",
   "type": "module",
   "types": "./src/index.d.ts",
+  "bin": {
+    "d2-svg": "./cli/d2-svg.js"
+  },
   "exports": {
     ".": {
       "node": {
@@ -31,6 +34,7 @@
       "types": "./src/index.d.ts",
       "import": "./src/index.js"
     },
+    "./worker": "./src/d2-worker.browser.js",
     "./raw": {
       "node": {
         "types": "./pkg/node/d2_rs_wasm.d.cts",
@@ -41,6 +45,7 @@
     }
   },
   "files": [
+    "cli",
     "src",
     "!src/**/*.rs",
     "pkg",

@@ -4,6 +4,17 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use d2_rs_render::{SvgRenderOptions, target::TargetDiagram};
 use serde_json::{Value, json};
 
+fn render_multiboard(d: &TargetDiagram, opts: &SvgRenderOptions) -> Result<Vec<Vec<u8>>, String> {
+    let mut frames = Vec::new();
+    for child in d.children() {
+        frames.extend(render_multiboard(child, opts)?);
+    }
+    if !d.is_folder_only() {
+        frames.insert(0, d.render_flat_svg(opts)?);
+    }
+    Ok(frames)
+}
+
 fn evaluate(request: &Value) -> Value {
     let operation = request["operation"].as_str().unwrap();
     let result = if operation == "latex_validate" {
@@ -37,25 +48,24 @@ fn evaluate(request: &Value) -> Value {
             .unwrap()
             .unwrap();
         let mut opts = SvgRenderOptions::default();
-        opts.isometric = request["opts"]["Isometric"].as_bool();
         opts.theme_overrides = request["opts"]["ThemeOverrides"]
             .as_object()
             .map(|_| serde_json::from_value(request["opts"]["ThemeOverrides"].clone()).unwrap());
         match operation {
-            "svg" => d2_rs_isometric::svg::render(Some(&d), &opts)
+            "svg" => d
+                .render_flat_svg(&opts)
                 .map(|bytes| json!(STANDARD.encode(bytes))),
-            "isometric" => d2_rs_isometric::svg::render_isometric(None, Some(&d), &opts, None)
-                .map(|bytes| json!(STANDARD.encode(bytes))),
-            "multiboard" => {
-                d2_rs_isometric::svg::render_multiboard(Some(&d), &opts).map(|frames| {
+            "multiboard" => d
+                .validate_render_target()
+                .and_then(|()| render_multiboard(&d, &opts))
+                .map(|frames| {
                     json!(
                         frames
                             .iter()
                             .map(|bytes| STANDARD.encode(bytes))
                             .collect::<Vec<_>>()
                     )
-                })
-            }
+                }),
             _ => panic!("unexpected public operation {operation}"),
         }
     };

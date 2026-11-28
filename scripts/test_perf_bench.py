@@ -133,10 +133,10 @@ class PerfBenchTests(unittest.TestCase):
         self.assertEqual(data["summary"]["dagre"]["outcomes"], {"match": 2})
         self.assertEqual(data["summary"]["dagre"]["max_pdf_go_variants"], 2)
 
-    def test_isometric_gate_covers_every_format_and_engine(self):
+    def test_export_gate_covers_every_format_and_engine(self):
         with tempfile.TemporaryDirectory() as directory:
             cases = Path(directory)
-            for name, _, _ in bench.ISOMETRIC_CASES:
+            for name, _, _ in bench.EXPORT_CASES:
                 (cases / (name.replace("/", "__") + ".json")).write_text(
                     json.dumps({"name": name, "script": "a -> b"}))
             with patch.object(bench.references, "E2E_CASES", cases), patch.object(bench, "pick_cases", return_value=[]):
@@ -146,12 +146,11 @@ class PerfBenchTests(unittest.TestCase):
         self.assertTrue(any(job[1:5] == ("patterns/paper", "a -> b", "dagre", "svg") for job in jobs))
         self.assertTrue(any(job[1:5] == ("stable/us_map", "a -> b", "dagre", "png") for job in jobs))
         self.assertEqual({job[3] for job in jobs if job[1] == "stable/grid_animated"}, set(bench.ENGINES))
-        self.assertEqual({job[4] for job in jobs}, {"svg", "png", "gif", "pdf", "pptx"})
+        self.assertEqual({job[4] for job in jobs}, {"svg", "png", "gif", "pdf", "pptx", "txt"})
         self.assertEqual({job[4] for job in jobs if job[1] == "unicode/emojis"}, {"svg", "gif"})
         for fmt in ("gif", "pdf", "pptx"):
             self.assertGreaterEqual(len({job[1] for job in jobs if job[4] == fmt}), 2)
         self.assertTrue(any(job[1:5] == ("regression/grid_oom", "a -> b", "dagre", "svg") for job in jobs))
-        self.assertTrue(all("--isometric" in job[5] for job in jobs))
         self.assertTrue(all("--animate-interval=125" in job[5] for job in jobs if job[4] == "gif"))
 
     def test_pdf_comparison_ignores_only_dates(self):

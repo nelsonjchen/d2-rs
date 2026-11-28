@@ -144,31 +144,44 @@ def tala_tree_sentinel(_args) -> None:
 
 
 GRID = "d2layouts/d2grid"
+GRID_SEARCH_TEST_FILE = "grid_search_test.go"
+GRID_SEARCH_HOOK = "tools/grid-search-scoreboard/hook_test.go"
+GRID_SEARCH_CAPTURE_ENV = "D2RS_GRID_SEARCH_CAPTURE"
+GRID_SEARCH_REPLACEMENTS = [("got := gd.getBestLayout(target, columns)",
+                             "got := d2rsGridSearch(t, gd, target, columns)", 1)]
+BOUNDED_GRID_SEARCH = "TestBoundedGridSearchMatchesReference"
+REPEATED_GRID_SEARCH = "TestGridSearchSkipsRepeatedPasses"
+GRID_SEARCH_TESTS = (BOUNDED_GRID_SEARCH, REPEATED_GRID_SEARCH)
 
 
-def grid_test_capture(test_file: str, replacements: list[tuple[str, str, int]], hook: str, capture_env: str,
-                      tests: list[str]) -> tuple[Path, dict[str, str]]:
-    """Run upstream d2grid tests with `test_file` rewritten to call the
-    scoreboard hook's recorders (go test -overlay; the shared tree is not
-    modified). Returns the capture directory and each test's outcome."""
-    text = (upstream() / GRID / test_file).read_text()
+def grid_test_command(source: Path, scratch: Path, test_file: str,
+                      replacements: list[tuple[str, str, int]], hook: str, tests) -> list[str]:
+    """Instrument upstream test calls without writing to the source checkout."""
+    text = (source / GRID / test_file).read_text()
     for old, new, count in replacements:
         found = text.count(old)
         assert found == count or (count < 0 and found > 0), f"{test_file}: {old!r} occurs {found} times"
         text = text.replace(old, new)
-    overlay_dir = workdir() / "grid-overlay"
+    overlay_dir = scratch / "grid-overlay"
     overlay_dir.mkdir(parents=True, exist_ok=True)
     (overlay_dir / test_file).write_text(text)
-    overlay = workdir() / "grid-overlay.json"
+    overlay = scratch / "grid-overlay.json"
     overlay.write_text(json.dumps({"Replace": {
-        str(upstream() / GRID / test_file): str(overlay_dir / test_file),
-        str(upstream() / GRID / "d2rs_capture_test.go"): str(ROOT / hook)}}))
+        str(source / GRID / test_file): str(overlay_dir / test_file),
+        str(source / GRID / "d2rs_capture_test.go"): str(ROOT / hook)}}))
+    return ["go", "test", "-mod=readonly", "-count=1", "-parallel=1", "-json", "-overlay", str(overlay),
+            "-run", "^(" + "|".join(tests) + ")$", f"./{GRID}"]
+
+
+def grid_test_capture(test_file: str, replacements: list[tuple[str, str, int]], hook: str, capture_env: str,
+                      tests) -> tuple[Path, dict[str, str]]:
+    """Run the overlaid tests and return the recorded calls and test outcomes."""
+    source = upstream()
+    argv = grid_test_command(source, workdir(), test_file, replacements, hook, tests)
     capture = workdir() / "grid-calls"
     shutil.rmtree(capture, ignore_errors=True)
     events = subprocess.run(
-        ["go", "test", "-mod=readonly", "-count=1", "-parallel=1", "-json", "-overlay", str(overlay),
-         "-run", "^(" + "|".join(tests) + ")$", f"./{GRID}"],
-        cwd=upstream(), env={**go_env(), capture_env: str(capture)}, stdout=subprocess.PIPE, check=True,
+        argv, cwd=source, env={**go_env(), capture_env: str(capture)}, stdout=subprocess.PIPE, check=True,
         timeout=900).stdout
     outcomes = {}
     for line in events.decode().splitlines():
@@ -201,26 +214,44 @@ def grid_capacity(_args) -> None:
         "original_assertions": outcomes, "calls": calls})
 
 
-# Upstream randomized getBestLayout reference cases kept as regressions.
-GRID_SEARCH_CALLS = ["TestGridIntegralSearchMatchesReference/1/columns=true",
-                     "TestGridIntegralSearchMatchesReference/36/columns=false",
-                     "TestGridIntegralSearchMatchesReference/78/columns=false",
-                     "TestGridSearchMatchesReference/22/columns=false",
-                     "TestGridSearchMatchesReference/52/columns=true"]
+def grid_search_names() -> set[str]:
+    return ({f"{test}/{sample}/columns={axis}"
+             for test, samples in [(BOUNDED_GRID_SEARCH, 120), (REPEATED_GRID_SEARCH, 200)]
+             for sample in range(samples) for axis in ("false", "true")}
+            | {f"{BOUNDED_GRID_SEARCH}/bounded_{size}_{rows}" for size, rows in [(50, 8), (100, 10), (400, 20)]})
+
+
+def validate_grid_search_calls(calls: list[dict]) -> None:
+    names = [call["test"] for call in calls]
+    assert len(set(names)) == len(names), "duplicate original call"
+    assert set(names) == grid_search_names(), "incomplete/extra original call inventory"
+    for call in calls:
+        assert set(call) == {"test", "input", "result"}
+        assert set(call["input"]) == {"values", "ids", "groups", "gap", "target"}, "unexpected data in native request"
+        assert len(call["input"]["values"]) == len(call["input"]["ids"]) > 0
+
+
+def read_grid_search_calls(paths, outcomes: dict[str, str]) -> list[dict]:
+    calls = [json.loads(path.read_text()) for path in paths]
+    validate_grid_search_calls(calls)
+    assert all(outcomes.get(name) == "pass" for name in (*GRID_SEARCH_TESTS, *grid_search_names())), (
+        "original assertion missing/failed"
+    )
+    return calls
 
 
 def grid_search(_args) -> None:
-    hook = "tools/grid-search-scoreboard/hook_test.go"
     capture, outcomes = grid_test_capture(
-        "grid_search_test.go",
-        [("got := gd.getBestLayout(target, columns)", "got := d2rsGridSearch(t, gd, target, columns)", 1)],
-        hook, "D2RS_GRID_SEARCH_CAPTURE", ["TestGridSearchMatchesReference", "TestGridIntegralSearchMatchesReference"])
-    calls = {c["test"]: c for c in (json.loads(p.read_text()) for p in sorted(capture.glob("*.json")))}
-    assert len(calls) == 443, len(calls)
+        GRID_SEARCH_TEST_FILE, GRID_SEARCH_REPLACEMENTS, GRID_SEARCH_HOOK, GRID_SEARCH_CAPTURE_ENV, GRID_SEARCH_TESTS)
+    calls = {c["test"]: c for c in read_grid_search_calls(sorted(capture.glob("*.json")), outcomes)}
+    # Keep a compact regression fixture with both axes for each search and the
+    # largest upstream bounded case. The scoreboard replays the full inventory.
+    sample = [f"{test}/0/columns={axis}" for test in GRID_SEARCH_TESTS for axis in ("false", "true")]
+    sample.append(f"{BOUNDED_GRID_SEARCH}/bounded_400_20")
     write_json(LAYOUT + "grid-search-master.json", {
-        "source_commit": SOURCE_COMMIT, "package": GRID, "hook_sha256": sha256((ROOT / hook).read_bytes()),
-        "original_assertions": {t: outcomes[t] for t in GRID_SEARCH_CALLS},
-        "calls": [calls[t] for t in GRID_SEARCH_CALLS]})
+        "source_commit": SOURCE_COMMIT, "package": GRID, "hook_sha256": sha256((ROOT / GRID_SEARCH_HOOK).read_bytes()),
+        "original_assertions": {t: outcomes[t] for t in sample},
+        "calls": [calls[t] for t in sample]})
 
 
 def main() -> None:

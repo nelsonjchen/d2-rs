@@ -4,7 +4,8 @@ use base64::{
     Engine as _,
     engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
 };
-use d2_rs_core::stable_sort::StableSort;
+use d2_rs_core::quote_go_bytes;
+use d2_rs_text::d2fonts::{CustomFonts, FontStyle};
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},
@@ -12,42 +13,45 @@ use serde::{
 use serde_json::{Map, Value};
 use std::{cell::RefCell, collections::BTreeMap, fmt};
 
-#[derive(Default)]
-struct PublicFonts {
-    registered: bool,
-    // AddFontFamily writes regular/italic/bold/semibold in this order.
-    face_errors: [Option<String>; 4],
-}
+const FONT_FIELDS: [(&str, FontStyle); 4] = [
+    ("fontRegular", FontStyle::Regular),
+    ("fontItalic", FontStyle::Italic),
+    ("fontBold", FontStyle::Bold),
+    ("fontSemibold", FontStyle::Semibold),
+];
+
 thread_local! {
-    static PUBLIC_FONTS: RefCell<PublicFonts> = RefCell::new(PublicFonts::default());
+    static PUBLIC_FONTS: RefCell<CustomFonts> = RefCell::new(CustomFonts::default());
 }
 
-fn register_fonts_and_initialize_ruler(options: &Map<String, Value>) -> Result<(), String> {
+fn register_fonts_and_initialize_ruler(fonts: &CustomFonts) -> Result<(), String> {
+    if fonts.regular.is_empty() {
+        return Ok(());
+    }
     PUBLIC_FONTS.with(|state| {
-        let mut fonts = state.borrow_mut();
-        let keys = ["fontRegular", "fontItalic", "fontBold", "fontSemibold"];
-        if keys.iter().any(|key| options.contains_key(*key)) {
-            for (index, key) in keys.iter().enumerate() {
-                if let Some(Value::String(encoded)) = options.get(*key) {
-                    let bytes = STANDARD.decode(encoded).expect("normalized font base64");
-                    // Go commits FontFaces before Sfnt2Woff can fail. Keep
-                    // that partial write visible to a later NewRuler.
-                    fonts.face_errors[index] = ruler_font_error(&bytes);
-                    validate_font_woff(&bytes)?;
-                } else {
-                    fonts.face_errors[index] = None; // SourceSansPro fallback.
-                }
-            }
-            fonts.registered = true;
+        let mut current = state.borrow_mut();
+        if *current == *fonts {
+            return Ok(());
         }
-        if fonts.registered {
-            // textmeasure.NewRuler traverses FontStyles in this order.
-            for index in [0, 2, 3, 1] {
-                if let Some(error) = &fonts.face_errors[index] {
-                    return Err(format!("text ruler cannot be initialized: {error}"));
-                }
+        // v0.10.0 AddFontFamily stages all encodings before the swap.
+        for (_, style) in FONT_FIELDS {
+            if let Some(bytes) = fonts.regular.get(&style) {
+                validate_font_woff(bytes)?;
             }
         }
+        // Check the ruler before replacing the current family, so requests
+        // following a rejected replacement see the last valid faces.
+        for style in d2_rs_text::d2fonts::FONT_STYLES {
+            if let Some(error) = fonts
+                .regular
+                .get(&style)
+                .and_then(|bytes| ruler_font_error(bytes))
+            {
+                return Err(format!("text ruler cannot be initialized: {error}"));
+            }
+        }
+        fonts.register()?;
+        *current = fonts.clone();
         Ok(())
     })
 }
@@ -185,13 +189,13 @@ impl<'de, const COMPILE: bool> Deserialize<'de> for Options<COMPILE> {
                             "sketch",
                             serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
                         ),
-                        "isometric" => (
-                            "isometric",
-                            serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
-                        ),
                         "center" => (
                             "center",
                             serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
+                        ),
+                        "animateduration" if COMPILE => (
+                            "animateDuration",
+                            serde_json::to_value(map.next_value::<Option<i64>>()?).unwrap(),
                         ),
                         "forceappendix" => (
                             "forceAppendix",
@@ -359,7 +363,24 @@ pub(super) fn elk_input(json: &str) -> Result<(BTreeMap<String, String>, String)
 }
 
 pub(super) fn prepare(json: &str) -> Result<String, String> {
+    prepare_compile(json, false)
+}
+
+pub(super) fn prepare_compile(json: &str, svg: bool) -> Result<String, String> {
     let request = decode_request(json)?;
+    let mut options = request.options.unwrap_or_default().0;
+    options.retain(|_, value| !value.is_null());
+    validate_interval(options.get("animateInterval"))?;
+    if options
+        .get("animateDuration")
+        .and_then(Value::as_i64)
+        .is_some_and(|duration| !(0..=600_000).contains(&duration))
+    {
+        return Err("animateDuration must be between 0 and 600000 milliseconds".into());
+    }
+    if svg && options.get("ascii") == Some(&Value::Bool(true)) {
+        return Err("renderSVG does not support ASCII output".into());
+    }
     let files = request
         .files
         .ok_or_else(|| "missing 'fs' field in input JSON".to_owned())?;
@@ -367,9 +388,7 @@ pub(super) fn prepare(json: &str) -> Result<String, String> {
     if !files.contains_key(&path) {
         return Err(format!("missing '{path}' file in input fs"));
     }
-    let mut options = request.options.unwrap_or_default().0;
-    options.retain(|_, value| !value.is_null());
-    register_fonts_and_initialize_ruler(&options)?;
+    compile_fonts(&options)?;
     if options.get("ascii") == Some(&Value::Bool(true))
         && options.get("layout").is_none_or(|v| v == "dagre")
     {
@@ -388,7 +407,6 @@ pub(super) fn prepare(json: &str) -> Result<String, String> {
         ("themeID", "theme_id"),
         ("darkThemeID", "dark_theme_id"),
         ("sketch", "sketch"),
-        ("isometric", "isometric"),
         ("fontRegular", "font_regular"),
         ("fontItalic", "font_italic"),
         ("fontBold", "font_bold"),
@@ -412,84 +430,91 @@ pub(super) fn prepare(json: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-fn font_fault(message: String) -> String {
-    format!("panic recovered: runtime error: {message}\nnative source context: lib/font.Sfnt2Woff")
+pub(super) fn validate_interval(value: Option<&Value>) -> Result<(), String> {
+    if value.and_then(Value::as_i64).is_some_and(|ms| ms < 0) {
+        return Err("animateInterval must be non-negative and fit in the supported range".into());
+    }
+    Ok(())
 }
-fn font_slice(bytes: &[u8], start: usize, end: usize) -> Result<&[u8], String> {
-    if start > bytes.len() {
-        return Err(font_fault(format!(
-            "slice bounds out of range [{start}:{}]",
-            bytes.len()
-        )));
-    }
-    if end > bytes.len() {
-        return Err(font_fault(format!(
-            "slice bounds out of range [:{end}] with capacity {}",
-            bytes.len()
-        )));
-    }
-    if start > end {
-        return Err(font_fault(format!(
-            "slice bounds out of range [{start}:{end}]"
-        )));
-    }
-    Ok(&bytes[start..end])
+
+fn compile_fonts(options: &Map<String, Value>) -> Result<(), String> {
+    let fonts = CustomFonts {
+        regular: FONT_FIELDS
+            .into_iter()
+            .filter_map(|(key, style)| {
+                options.get(key).and_then(Value::as_str).map(|data| {
+                    (
+                        style,
+                        STANDARD.decode(data).expect("normalized font base64"),
+                    )
+                })
+            })
+            .collect(),
+        ..Default::default()
+    };
+    register_fonts_and_initialize_ruler(&fonts)
 }
-fn read_u16(bytes: &[u8]) -> Result<u16, String> {
-    if bytes.len() < 2 {
-        return Err(font_fault(format!(
-            "index out of range [1] with length {}",
-            bytes.len()
-        )));
-    }
-    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-}
-fn read_u32(bytes: &[u8]) -> Result<u32, String> {
-    if bytes.len() < 4 {
-        return Err(font_fault(format!(
-            "index out of range [3] with length {}",
-            bytes.len()
-        )));
-    }
-    Ok(u32::from_be_bytes(bytes[..4].try_into().unwrap()))
-}
-/// Validation accesses/checksums from lib/font.Sfnt2Woff. Actual font metrics
-/// remain in the native TrueType parser; no WOFF encoder or Go runtime is used.
-fn validate_font_woff(bytes: &[u8]) -> Result<(), String> {
-    let tables = read_u16(font_slice(bytes, 4, bytes.len())?)? as usize;
-    let mut entries = Vec::with_capacity(tables);
-    for i in 0..tables {
-        let entry = font_slice(bytes, 12 + i * 16, bytes.len())?;
-        let tag = font_slice(entry, 0, 4)?;
-        let checksum = read_u32(font_slice(entry, 4, entry.len())?)?;
-        let offset = read_u32(font_slice(entry, 8, entry.len())?)? as usize;
-        let length = read_u32(font_slice(entry, 12, entry.len())?)? as usize;
-        entries.push((tag, checksum, offset, length));
-    }
-    entries.stable_sort_by_key(|entry| entry.0);
-    for &(tag, checksum, offset, length) in &entries {
-        if tag != b"head" {
-            let aligned = (length as u32).wrapping_add(3) & !3;
-            let data = font_slice(bytes, offset, offset + aligned as usize)?;
-            let actual = data.chunks_exact(4).fold(0u32, |sum, c| {
-                sum.wrapping_add(u32::from_be_bytes(c.try_into().unwrap()))
-            });
-            if actual != checksum {
-                return Err(format!(
-                    "custom fonts could not be initialized: failed to encode ttf to woff: checksum error in table: {}",
-                    String::from_utf8_lossy(tag)
-                ));
-            }
+
+pub(super) fn render_fonts(value: Option<&Value>) -> Result<CustomFonts, String> {
+    let Some(snapshot) = value.filter(|value| !value.is_null()) else {
+        return Ok(CustomFonts::default());
+    };
+    let snapshot = snapshot.as_object().ok_or("invalid JSON input")?;
+    let mut fonts = CustomFonts::default();
+    for (_, style) in FONT_FIELDS {
+        if let Some(value) = snapshot
+            .iter()
+            .find_map(|(key, value)| (fold_field_name(key) == style.as_str()).then_some(value))
+            && let Some(bytes) = decode_bytes(value.clone()).map_err(|_| "invalid JSON input")?
+        {
+            fonts.regular.insert(style, bytes);
         }
     }
-    font_slice(bytes, 0, 12)?;
-    for &(tag, _, offset, length) in &entries {
-        let data = font_slice(bytes, offset, offset + length)?;
+    register_fonts_and_initialize_ruler(&fonts)?;
+    Ok(fonts)
+}
+
+/// Check the SFNT directory and checksums before registering or measuring a
+/// face, matching lib/font/font.go's v0.10.0 Sfnt2Woff admission.
+fn validate_font_woff(bytes: &[u8]) -> Result<(), String> {
+    const HEADER: usize = 12;
+    const TABLE: usize = 16;
+    let bad_directory = "custom fonts could not be initialized: failed to encode ttf to woff: incomplete SFNT table directory";
+    if bytes.len() < HEADER {
+        return Err(bad_directory.into());
+    }
+    let table_count = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    let directory = bytes
+        .get(HEADER..HEADER + table_count * TABLE)
+        .ok_or(bad_directory)?;
+    let mut entries = Vec::with_capacity(table_count);
+    for entry in directory.chunks_exact(TABLE) {
+        let tag = &entry[..4];
+        let checksum = u32::from_be_bytes(entry[4..8].try_into().unwrap());
+        let offset = u64::from(u32::from_be_bytes(entry[8..12].try_into().unwrap()));
+        let length = u64::from(u32::from_be_bytes(entry[12..16].try_into().unwrap()));
+        let end = offset + ((length + 3) & !3);
+        if end > bytes.len() as u64 || (tag == b"head" && length < 12) {
+            return Err(format!(
+                "custom fonts could not be initialized: failed to encode ttf to woff: invalid SFNT table {}",
+                quote_go_bytes(tag)
+            ));
+        }
+        entries.push((tag, checksum, &bytes[offset as usize..end as usize]));
+    }
+    entries.sort_unstable_by_key(|entry| entry.0);
+    for (tag, expected, data) in entries {
         if tag == b"head" {
-            read_u16(font_slice(data, 4, data.len())?)?;
-            read_u16(font_slice(data, 6, data.len())?)?;
-            read_u32(data)?;
-            font_slice(data, 8, 12)?;
+            continue;
+        }
+        let actual = data.chunks_exact(4).fold(0u32, |sum, chunk| {
+            sum.wrapping_add(u32::from_be_bytes(chunk.try_into().unwrap()))
+        });
+        if actual != expected {
+            return Err(format!(
+                "custom fonts could not be initialized: failed to encode ttf to woff: checksum error in table: {}",
+                String::from_utf8_lossy(tag)
+            ));
         }
     }
     Ok(())
@@ -504,7 +529,4 @@ pub(super) fn render_options(json: &str) -> Result<Map<String, Value>, String> {
     let mut options = decoded.unwrap_or_default().0;
     options.retain(|_, value| !value.is_null());
     Ok(options)
-}
-pub(super) fn initialize_render_ruler() -> Result<(), String> {
-    register_fonts_and_initialize_ruler(&Map::new())
 }

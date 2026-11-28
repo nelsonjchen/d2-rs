@@ -600,6 +600,9 @@ go_struct!(TargetDiagram{
     "layers" => layers: normal,
     "scenarios" => scenarios: normal,
     "steps" => steps: normal,
+    "tweenframes" => tween_frames: normal,
+    "tweendurationms" => tween_duration_ms: normal,
+    "tweenframeendsms" => tween_frame_ends_ms: normal,
 });
 
 go_struct!(TargetLegend{

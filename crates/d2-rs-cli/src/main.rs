@@ -20,6 +20,7 @@ use d2_rs_export::ExportFormat;
 use d2_rs_language::{ParseOptions, compiler, format, parse};
 use d2_rs_layout::EngineKind;
 use d2_rs_render::RenderOptions;
+use d2_rs_scenebuild::ImageLocalFiles;
 #[cfg(test)]
 use d2_rs_text::markdown::html::unescape_html;
 use d2_rs_text::{
@@ -64,7 +65,6 @@ mod layout_resolver;
 mod layout_trace;
 mod pptx_properties;
 use pptx_properties::pptx_document_properties;
-mod isometric_cli;
 mod raster_asset;
 mod watch;
 
@@ -184,14 +184,38 @@ fn compile_ir_with_native_imports(
 }
 
 fn filesystem_import_opener() -> ImportOpener {
-    Box::new(|path| {
-        let file = watch::open_tracked_file(
-            &d2_rs_scenebuild::ImageLocalFiles::Unrestricted,
-            Path::new(path),
-        )
-        .map_err(|error| error.to_string())?;
+    let policy = local_files();
+    Box::new(move |path| {
+        let file = watch::open_tracked_file(&policy, Path::new(path))
+            .map_err(|error| error.to_string())?;
         Ok(Box::new(file))
     })
+}
+
+thread_local! {
+    static ALLOW_LOCAL_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+struct LocalFilesScope(bool);
+
+impl LocalFilesScope {
+    fn enter(allow: bool) -> Self {
+        Self(ALLOW_LOCAL_FILES.replace(allow))
+    }
+}
+
+impl Drop for LocalFilesScope {
+    fn drop(&mut self) {
+        ALLOW_LOCAL_FILES.set(self.0);
+    }
+}
+
+fn local_files() -> ImageLocalFiles {
+    if ALLOW_LOCAL_FILES.get() {
+        ImageLocalFiles::Unrestricted
+    } else {
+        ImageLocalFiles::Denied
+    }
 }
 
 fn parse_source_options(args: &[String]) -> Result<(String, bool), String> {
@@ -632,6 +656,7 @@ fn load_asset_hrefs(
     validate: bool,
 ) -> LoadedAssets {
     let base = raster_asset::resolver_base(source_args);
+    let policy = local_files();
     let load = |icon: &str| {
         if icon.is_empty() {
             return Ok(None);
@@ -648,7 +673,7 @@ fn load_asset_hrefs(
         if imgbundler_remote_reference(icon) && !include_remote {
             return Ok(None);
         }
-        match raster_asset::resolve(icon, &base)? {
+        match raster_asset::resolve(icon, &base, &policy)? {
             raster_asset::Outcome::Data(resolved) => Ok(Some(AssetData {
                 bytes: resolved.bytes,
                 content_type: Some(resolved.mime.to_owned()),
@@ -2121,26 +2146,6 @@ fn animation_subtree_plan(
             .collect(),
     };
     Ok((root, selected))
-}
-
-fn validate_animation_destination(
-    input_path: &str,
-    output_path: Option<&str>,
-    root_target: &str,
-    children: &[String],
-) -> Result<(), String> {
-    let stdout = output_path == Some("-") || (output_path.is_none() && input_path == "-");
-    // Go prepends a selected board's name before recursively checking its
-    // output path. Named subtree animations therefore support stdout; an
-    // unnamed document root with children rejects it, even for empty folders.
-    let named = !root_target.is_empty()
-        && compiled_board_components(root_target)
-            .last()
-            .is_some_and(|name| !name.is_empty());
-    if stdout && !children.is_empty() && !named {
-        return Err("multiboard output cannot be written to stdout".to_owned());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -3778,6 +3783,18 @@ fn finalize_svg_output(mut output: Vec<u8>, no_xml_tag: bool, omit_version: bool
                 .position(|w| w == D2SVG_VERSION)
             {
                 output.drain(at..at + D2SVG_VERSION.len());
+            } else {
+                const ANIMATED_VERSION: &[u8] = b" d2Version=\"";
+                if let Some(start) = output[..head_end]
+                    .windows(ANIMATED_VERSION.len())
+                    .position(|w| w == ANIMATED_VERSION)
+                    && let value = start + ANIMATED_VERSION.len()
+                    && let Some(end) = output[value..head_end]
+                        .iter()
+                        .position(|&byte| byte == b'"')
+                {
+                    output.drain(start..=value + end);
+                }
             }
         }
         if no_xml_tag {
@@ -3807,6 +3824,45 @@ fn finalize_svg_output(mut output: Vec<u8>, no_xml_tag: bool, omit_version: bool
     output
 }
 
+/// d2animate.WrapTimed writes the release tag in the outer SVG.
+fn finalize_animated_svg_output(
+    mut output: Vec<u8>,
+    no_xml_tag: bool,
+    omit_version: bool,
+) -> Vec<u8> {
+    const XML_TAG: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>";
+    const VERSION_ATTR: &[u8] = b" d2Version=\"";
+    const RELEASE: &[u8] = b"v0.10.0";
+    let root = if output.starts_with(XML_TAG) {
+        XML_TAG.len()
+    } else {
+        0
+    };
+    let end = output[root..]
+        .iter()
+        .position(|byte| *byte == b'>')
+        .map_or(root, |end| root + end);
+    if let Some(at) = output[root..end]
+        .windows(VERSION_ATTR.len())
+        .position(|part| part == VERSION_ATTR)
+    {
+        let start = root + at;
+        let value = start + VERSION_ATTR.len();
+        if let Some(end_quote) = output[value..end].iter().position(|byte| *byte == b'"') {
+            let end_quote = value + end_quote;
+            if omit_version {
+                output.drain(start..=end_quote);
+            } else if &output[value..end_quote] != RELEASE {
+                output.splice(value..end_quote, RELEASE.iter().copied());
+            }
+        }
+    }
+    if no_xml_tag && root != 0 {
+        output.drain(..root);
+    }
+    output
+}
+
 const SOURCE_COMMANDS: &[&str] = &[
     "parse",
     "format",
@@ -3826,13 +3882,14 @@ fn source_path_args(path: &str) -> Vec<String> {
     }
 }
 
-fn default_output_path(input: &str, format: ExportFormat) -> Option<PathBuf> {
+fn default_output_path(input: &str) -> Option<PathBuf> {
     if input == "-" {
         return None;
     }
-    let mut output = PathBuf::from(input);
-    output.set_extension(format.extension());
-    Some(output)
+    let path = Path::new(input);
+    let name = path.file_name()?.to_str()?;
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    Some(path.with_file_name(format!("{stem}.svg")))
 }
 
 /// Targets here come from compiler::board_targets or validated --target.
@@ -3870,8 +3927,7 @@ fn rendered_board_ancestors(target: &str, targets: &BTreeSet<String>) -> Vec<(St
         .collect()
 }
 
-/// paged.go indexPagedBoards: every renderable board's ID (literal names
-/// joined below "root") must be unique, checked in page (preorder) order.
+/// paged.go indexPagedBoards checks canonical IDs in page (preorder) order.
 fn check_paged_board_ids(targets: &[String], selected: &str) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for target in targets {
@@ -3899,9 +3955,11 @@ fn paged_board_id(target: &str, selected: &str) -> String {
     } else {
         compiled_board_components(selected)
     };
-    let mut id = vec!["root".to_owned()];
-    id.extend_from_slice(&parts[base.len()..]);
-    id.join(".")
+    let id: Vec<_> = std::iter::once("root")
+        .chain(parts[base.len()..].iter().map(String::as_str))
+        .map(|part| d2_rs_core::ast::raw_string_box(part, true))
+        .collect();
+    String::from_utf8(format::format_key_path(&id)).expect("formatted board ID is UTF-8")
 }
 
 /// d2cli/board_output.go splitBoardOutputPath: keep the authored suffix,
@@ -3986,31 +4044,26 @@ fn relink_board_link(
     targets: &[String],
     suffix: &str,
 ) -> Option<String> {
-    // resolveLinks joins literal names with dots; relink compares that raw
-    // string, without parsing or unquoting it as a D2 key. Boards whose
-    // joined names collide share one map key; resolveLinks merges in board
-    // preorder, so the last board wins, for the current board as well.
-    let resolve = |key: &str| -> Option<&str> {
-        if key == "root" {
-            return Some("");
-        }
-        let path = key.strip_prefix("root.")?;
-        targets
-            .iter()
-            .rfind(|t| compiled_board_components(t).join(".") == path)
-            .map(String::as_str)
-    };
-    let current = if current.is_empty() {
+    // d2cli.boardLinkID formats each literal name as a separate D2 key
+    // component. Compare parsed components when a reference uses quotes.
+    let target = if link == "root" {
         ""
     } else {
-        resolve(&format!(
-            "root.{}",
-            compiled_board_components(current).join(".")
-        ))
-        .unwrap_or(current)
+        let path = link.strip_prefix("root.")?;
+        targets
+            .iter()
+            .find(|target| target.as_str() == path)
+            .or_else(|| {
+                let parts = d2_rs_language::parse_key(path.as_bytes())
+                    .ok()?
+                    .string_ida()?;
+                targets
+                    .iter()
+                    .find(|target| compiled_board_components(target) == parts)
+            })?
+            .as_str()
     };
     let current_path = board_output_path(Some(current), suffix, targets);
-    let target = resolve(link)?;
     let destination = board_output_path(Some(target), suffix, targets);
     Some(relative_board_output_link(&current_path, &destination))
 }
@@ -4124,20 +4177,15 @@ fn run_multiboard_document(
     ascii_mode: &str,
     no_xml_tag: bool,
     omit_version: bool,
-    preview_target: Option<&str>,
+    preview_path: Option<&str>,
     recursive_target: Option<&str>,
     output_written: &mut bool,
 ) -> Result<Vec<u8>, String> {
     let started = std::time::Instant::now();
     let svg_animation = output_format == ExportFormat::Svg && animate_interval.is_some();
-    if svg_animation {
-        validate_animation_destination(
-            input_path,
-            output_path,
-            animation_root_target,
-            hash_targets,
-        )?;
-    } else if (output_path == Some("-") || (output_path.is_none() && input_path == "-"))
+    // Animated SVG is one wrapper even when its frames come from multiple boards.
+    if !svg_animation
+        && (output_path == Some("-") || (output_path.is_none() && input_path == "-"))
         && recursive_target.is_none_or(str::is_empty)
         && !matches!(
             output_format,
@@ -4148,7 +4196,7 @@ fn run_multiboard_document(
     }
     let requested_output = output_path
         .map(PathBuf::from)
-        .or_else(|| default_output_path(input_path, output_format))
+        .or_else(|| default_output_path(input_path))
         .or_else(|| (svg_animation && input_path == "-").then(|| PathBuf::from("-")))
         .or_else(|| recursive_target.is_some().then(|| PathBuf::from("-")))
         .or_else(|| {
@@ -4525,7 +4573,7 @@ fn run_multiboard_document(
         if !failures.is_empty() {
             return Err(report_asset_failures(&failures));
         }
-        let packaged = finalize_svg_output(packaged, no_xml_tag, omit_version);
+        let packaged = finalize_animated_svg_output(packaged, no_xml_tag, omit_version);
         if requested_output.as_os_str() == "-" {
             log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
             return Ok(packaged);
@@ -4700,9 +4748,7 @@ fn run_multiboard_document(
     // main.go skips the workspace for stdout. planBoardOutput then appends a
     // named recursive target before testing for stdout (board_output.go:159),
     // so these boards are ordinary extensionless files below the literal '-'.
-    let selected_target = preview_target.or(recursive_target);
-    // A preview navigation of a leaf board recompiles only that board;
-    // sibling outputs written by earlier visits remain.
+    let selected_target = recursive_target;
     let renders_child_boards = selected_target.is_none_or(|target| {
         target.is_empty()
             || hash_targets
@@ -4710,8 +4756,7 @@ fn run_multiboard_document(
                 .any(|child| child.starts_with(&format!("{target}.")))
     });
     // d2cli/main.go stages a multiboard render and publishes it as one
-    // transaction (board_output.go) whenever the rendered (sub)tree has child
-    // boards; a watch preview of a leaf board is written in place.
+    // transaction (board_output.go) whenever the rendered (sub)tree has children.
     let workspace = if renders_child_boards && !extensionless {
         let selected = selected_target.unwrap_or("");
         let outputs = postorder_targets
@@ -4780,14 +4825,37 @@ fn run_multiboard_document(
     } {
         targets.push(selected.to_owned());
     }
-    let preview_board = if targets.iter().any(|target| target == selected) {
-        Some(selected.to_owned())
-    } else {
-        board_targets
+    let preview_board = preview_path.and_then(|path| {
+        if path.is_empty() {
+            return if root_renderable {
+                Some(String::new())
+            } else {
+                board_targets.first().cloned()
+            };
+        }
+        let base = clean_asset_path(&output_dir.join(path));
+        let candidates = [
+            base.clone(),
+            PathBuf::from(format!("{}{output_suffix}", base.display())),
+            base.join(format!("index{output_suffix}")),
+        ];
+        targets
             .iter()
-            .find(|target| targets.contains(target))
-            .cloned()
-    };
+            .filter_map(|target| {
+                let path = output_dir.join(board_subtree_output_path(
+                    target,
+                    selected,
+                    &output_suffix,
+                    hash_targets,
+                ));
+                candidates
+                    .iter()
+                    .position(|candidate| *candidate == path)
+                    .map(|rank| (rank, target))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, target)| target.clone())
+    });
     let mut preview = Vec::new();
     for target in targets {
         let render_started = std::time::Instant::now();
@@ -4824,12 +4892,27 @@ fn run_multiboard_document(
                 ASCII_NESTED_BOUNDS.with(|slot| slot.set(AsciiNestedBounds::Bounds(bounds)));
             }
         }
-        let (rendered, asset_failures) = if output_format == ExportFormat::Svg {
-            render_source_partial(input, &render_args)?
+        let want_preview = preview_board.as_ref() == Some(&target);
+        let (rendered, asset_failures, raster_preview) = if output_format == ExportFormat::Svg {
+            let (svg, failures) = render_source_partial(input, &render_args)?;
+            (svg, failures, None)
+        } else if output_format == ExportFormat::Png && want_preview {
+            let (image, svg) = render_source_format_with_pptx_properties(
+                input,
+                &render_args,
+                output_format,
+                None,
+                None,
+                true,
+                true,
+                None,
+            )?;
+            (image, Vec::new(), svg)
         } else {
             (
                 render_source_format(input, &render_args, output_format)?,
                 Vec::new(),
+                None,
             )
         };
         let rendered = if output_format == ExportFormat::Svg {
@@ -4843,8 +4926,8 @@ fn run_multiboard_document(
             board_subtree_output_path(&target, selected, &output_suffix, hash_targets);
         let output = write_dir.join(&relative_output);
         let display_output = output_dir.join(&display_relative);
-        if preview_target.is_some() && preview_board.as_ref() == Some(&target) {
-            preview = rendered.clone();
+        if want_preview {
+            preview = raster_preview.unwrap_or_else(|| rendered.clone());
         }
         if output_format == ExportFormat::Ascii {
             write_ascii_file(&output, &rendered)?;
@@ -4868,6 +4951,14 @@ fn run_multiboard_document(
     }
     if let Some(workspace) = workspace {
         *output_written = workspace.publish()?;
+    }
+    if let Some(path) = preview_path.filter(|path| !path.is_empty())
+        && preview_board.is_none()
+    {
+        return Err(format!(
+            "preview board {} not found",
+            d2_rs_core::quote_go_bytes(path.as_bytes())
+        ));
     }
     Ok(preview)
 }
@@ -4895,13 +4986,6 @@ fn run_document_with_stdout(
 ) -> Result<Vec<u8>, String> {
     let mut input_path = None;
     let mut output_path = None;
-    let mut isometric = go_env("D2_ISOMETRIC")
-        .filter(|s| !s.is_empty())
-        .map(|s| parse_bool_flag(&s, "isometric"))
-        .transpose()?;
-    let mut raw_scale = go_env("SCALE")
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(-1.0);
     let mut raw_interval = go_env("D2_ANIMATE_INTERVAL")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
@@ -4989,7 +5073,7 @@ fn run_document_with_stdout(
             .unwrap_or(120),
     );
     let mut target = None;
-    let mut watch_preview = false;
+    let mut watch_preview = None;
     // d2cli/layout_tala.go registers tala-seeds with an empty environment key,
     // so only the flag sets it. pflag's int64SliceValue.Set replaces the
     // default on the first occurrence and appends on every later one.
@@ -5029,7 +5113,9 @@ fn run_document_with_stdout(
         if argument == "--watch" || argument == "-w" {
             // `dispatch` diverts enabled watch invocations to the preview loop.
         } else if argument == "--watch-preview" {
-            watch_preview = true;
+            watch_preview = Some("");
+        } else if let Some(path) = argument.strip_prefix("--watch-preview=") {
+            watch_preview = Some(path);
         } else if let Some(value) = argument.strip_prefix("--watch=") {
             parse_bool_flag(value, "watch")?;
         } else if argument == "--host" || argument == "-h" {
@@ -5133,7 +5219,6 @@ fn run_document_with_stdout(
             let parsed = value
                 .parse::<f64>()
                 .map_err(|error| format!("invalid scale value {value:?}: {error}"))?;
-            raw_scale = parsed;
             scale = (parsed > 0.0).then_some(parsed);
         } else if argument == "--scale" {
             index += 1;
@@ -5143,7 +5228,6 @@ fn run_document_with_stdout(
             let parsed = value
                 .parse::<f64>()
                 .map_err(|error| format!("invalid scale value {value:?}: {error}"))?;
-            raw_scale = parsed;
             scale = (parsed > 0.0).then_some(parsed);
         } else if let Some(value) = argument.strip_prefix("--salt=") {
             if value.is_empty() {
@@ -5221,10 +5305,6 @@ fn run_document_with_stdout(
             center = Some(true);
         } else if argument == "--no-center" {
             center = Some(false);
-        } else if argument == "--isometric" {
-            isometric = Some(true);
-        } else if let Some(value) = argument.strip_prefix("--isometric=") {
-            isometric = Some(parse_bool_flag(value, "isometric")?);
         } else if argument == "--sketch" {
             sketch = Some(true);
         } else if let Some(value) = argument.strip_prefix("--sketch=") {
@@ -5347,34 +5427,27 @@ fn run_document_with_stdout(
             "D2 does not support ppt exports, did you mean \"pptx\"?",
         ));
     }
-    // getOutputFormat treats an explicit empty flag just like an unset one.
-    let stdout_format = stdout_format.filter(|value| !value.is_empty());
+    // d2cli.Run only applies the environment default to stdout. A supplied
+    // flag, including an empty value, takes precedence for either destination.
+    let stdout_format_env =
+        go_env("D2_STDOUT_FORMAT").filter(|_| output_path.as_deref().unwrap_or(&input_path) == "-");
+    let stdout_format = stdout_format
+        .or(stdout_format_env.as_deref())
+        .filter(|value| !value.is_empty());
     let output_format = if let Some(stdout_format) = stdout_format {
         cli_stdout_format(stdout_format)?
     } else {
         cli_export_extension(output_path.as_deref().unwrap_or(""))
     };
-    if isometric == Some(true) {
-        isometric_cli::validate(
-            output_format,
-            output_path.as_deref(),
-            stdout_format.is_some(),
-            force_appendix,
-            raw_scale,
-            raw_interval,
-        )
-        .map_err(command_line::usage)?;
-    }
     // d2cli/main.go:252–258 checks the destination before reading the source.
     // The stdout destination deliberately bypasses this file-only restriction.
     let animation_destination = output_path
         .as_deref()
         .map(PathBuf::from)
-        .or_else(|| default_output_path(&input_path, output_format));
-    if isometric != Some(true)
-        && animate_interval.is_some_and(|interval| interval > 0)
+        .or_else(|| default_output_path(&input_path));
+    if animate_interval.is_some_and(|interval| interval > 0)
         && !matches!(output_format, ExportFormat::Svg | ExportFormat::Gif)
-        && let Some(destination) = animation_destination
+        && let Some(destination) = animation_destination.as_ref()
         && destination.as_os_str() != "-"
     {
         let extension = destination
@@ -5385,9 +5458,30 @@ fn run_document_with_stdout(
             "--animate-interval can only be used when exporting to SVG or GIF.\nYou provided: {extension}"
         )));
     }
-    // main.go:318 and :360 log the flag/environment themes (unset is 0)
-    // before source configuration is read.
-    // Watch mode logged them once in Run, before the watcher started.
+    // d2cli/main.go:231–244 chooses the output from the original argument
+    // before resolving a directory to its index.d2 source. Keep the resolved
+    // source path for imports and diagnostics, and the original output stem.
+    if input_path != "-" && Path::new(&input_path).is_dir() {
+        if output_path.is_none() {
+            output_path =
+                default_output_path(&input_path).map(|path| path.to_string_lossy().into_owned());
+        }
+        input_path = Path::new(&input_path)
+            .join("index.d2")
+            .to_string_lossy()
+            .into_owned();
+    }
+    if input_path != "-"
+        && let Some(destination) = animation_destination.as_ref()
+        && destination.as_os_str() != "-"
+        && board_output::same_file_path(Path::new(&input_path), destination)
+    {
+        return Err(command_line::usage(format!(
+            "input and output refer to the same file: {}",
+            human_path(Path::new(&input_path))
+        )));
+    }
+    // Watch mode logs the themes once before starting the watcher.
     if !WATCH_THEMES_LOGGED.load(std::sync::atomic::Ordering::Relaxed) {
         log_themes(theme_id, dark_theme_id);
     }
@@ -5397,35 +5491,7 @@ fn run_document_with_stdout(
         );
         dark_theme_id = None;
     }
-    // d2cli/main.go:231–244 chooses the output from the original argument
-    // before resolving a directory to its index.d2 source. Keep the resolved
-    // source path for imports and diagnostics, and the original output stem.
-    if input_path != "-" && Path::new(&input_path).is_dir() {
-        if output_path.is_none() {
-            output_path = default_output_path(&input_path, output_format)
-                .map(|path| path.to_string_lossy().into_owned());
-        }
-        input_path = Path::new(&input_path)
-            .join("index.d2")
-            .to_string_lossy()
-            .into_owned();
-    }
     let _deadline_scope = deadline::Scope::document(timeout.and_then(deadline::duration));
-    // d2cli.compile (main.go:453-463) logs the ASCII engine substitution
-    // before reading the input. A nil layout is neither flag nor $D2_LAYOUT.
-    if output_format == ExportFormat::Ascii
-        && isometric != Some(true)
-        && (!layout_explicit || layout == "dagre")
-    {
-        cli_log::command_debug(&format!(
-            "switching layout engine to ELK for ASCII format (was {})",
-            if layout_explicit {
-                layout.as_str()
-            } else {
-                "unspecified"
-            }
-        ));
-    }
     let compile_started = std::time::Instant::now();
     let input = if input_path == "-" {
         read_stdin()?
@@ -5483,16 +5549,8 @@ fn run_document_with_stdout(
     let mut partial_written = false;
     let result = (|| -> Result<Vec<u8>, String> {
         let output_path = output_path.as_deref();
-        // d2cli.compile substitutes ELK for the Dagre flag before source
-        // config is applied, including an explicitly requested Dagre flag.
-        if output_format == ExportFormat::Ascii && layout == "dagre" {
-            layout = "elk".to_owned();
-            // Go passes this substituted non-nil Layout pointer into Compile,
-            // so source configuration cannot override the ASCII default.
-            layout_explicit = true;
-        }
         // Go compiles even when every source option is supplied by flags.
-        // Compiler errors precede layout selection and isometric conflicts.
+        // Compiler errors precede layout selection.
         // d2lib.compileInput receives graph and config from the same
         // d2compiler.Compile call. Keep this IR for the board plan rather
         // than parsing/compiling it again after applying source options.
@@ -5503,12 +5561,8 @@ fn run_document_with_stdout(
         let _compiled_source_scope = CompiledSourceScope::enter(compiled.clone());
         let mut compiled_source = Some(compiled);
         if let Some(config) = config? {
-            if !layout_explicit {
-                if let Some(layout_engine) = config.layout_engine.as_deref() {
-                    layout = layout_engine.to_owned();
-                } else if output_format == ExportFormat::Ascii {
-                    layout = "elk".to_owned();
-                }
+            if !layout_explicit && let Some(layout_engine) = config.layout_engine {
+                layout = layout_engine;
             }
             if pad.is_none()
                 && let Some(configured_pad) = config.pad
@@ -5531,22 +5585,17 @@ fn run_document_with_stdout(
                 }
                 dark_theme_id = Some(configured_theme);
             }
-            if isometric.is_none() {
-                isometric = config.isometric;
-            }
             if center.is_none() {
                 center = config.center;
             }
             if sketch.is_none() {
                 sketch = config.sketch;
             }
-        } else if !layout_explicit && output_format == ExportFormat::Ascii {
-            layout = "elk".to_owned();
         }
-        // d2lib.compileInput checks this after compilation/configuration and
-        // before resolving the layout engine or validating export options.
-        if sketch == Some(true) && isometric == Some(true) {
-            return Err("sketch cannot be combined with isometric rendering".into());
+        // d2cli.compile's textLayout resolver substitutes ELK after resolving
+        // flag, environment and source precedence.
+        if output_format == ExportFormat::Ascii && layout.eq_ignore_ascii_case("dagre") {
+            layout = "elk".to_owned();
         }
         // d2plugin.FindPlugin matches the bundled names with EqualFold.
         let selected_engine = match layout.to_lowercase().as_str() {
@@ -5591,42 +5640,13 @@ fn run_document_with_stdout(
                 ));
             }
         };
-        if isometric == Some(true) {
-            drop(compiled_source);
-            isometric_cli::validate_source_format(output_format)?;
-            isometric_cli::validate(
-                output_format,
-                output_path,
-                stdout_format.is_some(),
-                force_appendix,
-                raw_scale,
-                raw_interval,
-            )?;
-            log_layout_engine();
-            return isometric_cli::run(
-                &input,
-                &input_path,
-                output_path,
-                output_format,
-                raw_interval,
-                target.as_deref(),
-                &selected_engine.to_string(),
-                seeds.as_deref(),
-                pad,
-                scale,
-                salt.as_deref(),
-                theme_id,
-                dark_theme_id,
-                center,
-                &source_adapter_args,
-                no_xml_tag,
-                omit_version,
-                watch_preview,
-                compile_started,
-            );
-        }
-        if !raw_scale.is_finite() {
-            return Err("scale must be finite".into());
+        if scale == Some(f64::INFINITY) {
+            let error = if output_format == ExportFormat::Svg {
+                "SVG scale +Inf produces invalid dimensions"
+            } else {
+                "scale must be finite"
+            };
+            return Err(error.into());
         }
         if output_format == ExportFormat::Gif && raw_interval == 0 {
             cli_log::command_debug(
@@ -5634,8 +5654,12 @@ fn run_document_with_stdout(
             );
         }
         log_layout_engine();
-        let preview_boards =
-            watch_preview && output_format == ExportFormat::Svg && animate_interval.is_none();
+        let preview_boards = watch_preview.is_some()
+            && animate_interval.is_none()
+            && matches!(
+                output_format,
+                ExportFormat::Svg | ExportFormat::Png | ExportFormat::Ascii
+            );
         let package_all_boards =
             target.is_none() || target.as_deref() == Some("*") || preview_boards;
         let animation_subtree = if (output_format == ExportFormat::Svg
@@ -5671,14 +5695,10 @@ fn run_document_with_stdout(
             || recursive_subtree.is_some()
             || paged_target.is_some()
         {
-            let plan_target = if preview_boards {
-                target.as_deref().filter(|t| *t != "*").unwrap_or("")
-            } else {
-                recursive_subtree
-                    .or(animation_subtree)
-                    .or(paged_target.map(|value| value.strip_suffix(".*").unwrap_or(value)))
-                    .unwrap_or("")
-            };
+            let plan_target = recursive_subtree
+                .or(animation_subtree)
+                .or(paged_target.map(|value| value.strip_suffix(".*").unwrap_or(value)))
+                .unwrap_or("");
             let (full_plan, preview_target) = match compiled_source.take() {
                 Some(compiled) => {
                     source_board_plan_from_compiled(&compiled.compiler, compiled.root, plan_target)
@@ -5701,14 +5721,6 @@ fn run_document_with_stdout(
                 board_plan
                     .renderable_targets
                     .retain(|value| value == &animation_root);
-            }
-            if output_format == ExportFormat::Svg && animate_interval.is_some() {
-                validate_animation_destination(
-                    &input_path,
-                    output_path,
-                    &animation_root,
-                    &board_plan.all_targets,
-                )?;
             }
             // D2 emits no files for a document with no renderable boards.
             // Root attributes alone do not turn an empty diagram into a
@@ -5742,7 +5754,7 @@ fn run_document_with_stdout(
                     )
                     && let Some(requested_output) = output_path
                         .map(PathBuf::from)
-                        .or_else(|| default_output_path(&input_path, output_format))
+                        .or_else(|| default_output_path(&input_path))
                 {
                     board_output::BoardOutputWorkspace::new(
                         &split_board_output_path(&requested_output).0,
@@ -5793,7 +5805,7 @@ fn run_document_with_stdout(
                     &ascii_mode,
                     no_xml_tag,
                     omit_version,
-                    preview_boards.then_some(preview_target.as_str()),
+                    watch_preview.filter(|_| preview_boards),
                     recursive_subtree.map(|_| preview_target.as_str()),
                     &mut partial_written,
                 );
@@ -5842,7 +5854,7 @@ fn run_document_with_stdout(
         if output_format == ExportFormat::Svg && animate_interval.is_none() {
             let destination = output_path
                 .map(PathBuf::from)
-                .or_else(|| default_output_path(&input_path, output_format))
+                .or_else(|| default_output_path(&input_path))
                 .unwrap_or_else(|| PathBuf::from("-"));
             render_args.push(format!(
                 "--document-link-suffix={}",
@@ -5885,7 +5897,7 @@ fn run_document_with_stdout(
         let pptx_properties = (output_format == ExportFormat::Pptx)
             .then(|| pptx_document_properties(&input_path, output_path));
         let mut asset_failures = Vec::new();
-        let (rendered, preview) = if watch_preview {
+        let (rendered, preview) = if watch_preview.is_some() {
             let gif_interval =
                 (output_format == ExportFormat::Gif).then_some(animate_interval.unwrap_or(1000));
             let (mut rendered, mut preview) = render_source_format_with_pptx_properties(
@@ -5901,19 +5913,18 @@ fn run_document_with_stdout(
                 ),
                 pptx_properties.as_ref(),
             )?;
-            if output_format == ExportFormat::Svg
-                && let Some(interval) = animate_interval
-            {
-                rendered = animation_context
-                    .as_ref()
-                    .expect("animated SVG context")
-                    .package_svg(interval, &render_args)?;
+            if output_format == ExportFormat::Svg {
+                if let Some(interval) = animate_interval {
+                    rendered = animation_context
+                        .as_ref()
+                        .expect("animated SVG context")
+                        .package_svg(interval, &render_args)?;
+                    rendered = finalize_animated_svg_output(rendered, no_xml_tag, omit_version);
+                } else {
+                    rendered = finalize_svg_output(rendered, no_xml_tag, omit_version);
+                }
                 preview = Some(rendered.clone());
-            }
-            if output_format == ExportFormat::Ascii {
-                preview = Some(rendered.clone());
-            } else if output_format == ExportFormat::Svg {
-                rendered = finalize_svg_output(rendered, no_xml_tag, omit_version);
+            } else if output_format == ExportFormat::Ascii {
                 preview = Some(rendered.clone());
             }
             (rendered, preview)
@@ -5960,7 +5971,9 @@ fn run_document_with_stdout(
             } else {
                 render_source_format(input.as_slice(), &render_args, output_format)?
             };
-            let rendered = if output_format == ExportFormat::Svg {
+            let rendered = if output_format == ExportFormat::Svg && animate_interval.is_some() {
+                finalize_animated_svg_output(rendered, no_xml_tag, omit_version)
+            } else if output_format == ExportFormat::Svg {
                 finalize_svg_output(rendered, no_xml_tag, omit_version)
             } else {
                 rendered
@@ -5969,7 +5982,7 @@ fn run_document_with_stdout(
         };
         let output_path = output_path
             .map(PathBuf::from)
-            .or_else(|| default_output_path(&input_path, output_format));
+            .or_else(|| default_output_path(&input_path));
         if !asset_failures.is_empty()
             && output_path
                 .as_ref()
@@ -6026,6 +6039,15 @@ fn run_document_with_stdout(
                     return Err(report_asset_failures(&asset_failures));
                 }
                 log_compile_success(&display_input_path, &path, compile_started.elapsed());
+                if preview_boards
+                    && let Some(url_path) = watch_preview.filter(|path| !path.is_empty())
+                {
+                    partial_written = true;
+                    return Err(format!(
+                        "preview board {} not found",
+                        d2_rs_core::quote_go_bytes(url_path.as_bytes())
+                    ));
+                }
                 Ok(preview.unwrap_or_default())
             }
         }
@@ -6276,9 +6298,9 @@ fn finish_compile_progress() {
 
 /// A path whose boards are all laid out starts rendering: the compile phase
 /// and its ticker end here.
+#[cfg(test)]
 fn begin_render() {
     finish_compile_progress();
-    #[cfg(test)]
     RENDER_STARTED_WITH_PROGRESS.with(|started| {
         started.set(Some(
             ACTIVE_COMPILE_PROGRESS.with(|active| active.borrow().is_some()),
@@ -6618,7 +6640,7 @@ fn run_play(args: &[String]) -> Result<Vec<u8>, String> {
     // The flag boundary validated every flag and forwarded each explicit one
     // as `--name=value`; xmain registered non-empty environment values as
     // the flag defaults (d2cli/play.go reads theme and sketch from the flag
-    // set). main.go rejects isometric before playCmd counts its arguments.
+    // set).
     let flag_value = |name: &str, env: &str| {
         let prefix = format!("--{name}=");
         args.iter()
@@ -6633,11 +6655,6 @@ fn run_play(args: &[String]) -> Result<Vec<u8>, String> {
             matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
         })
     };
-    if truthy(flag_value("isometric", "D2_ISOMETRIC")) {
-        return Err(command_line::usage(
-            "isometric images are local exports; use an output filename instead of play",
-        ));
-    }
     let positionals = command_line::positional_arguments(args);
     let [source_path] = positionals.as_slice() else {
         return Err(command_line::usage(
@@ -6749,7 +6766,9 @@ fn dispatch(args: &[String]) -> Result<Vec<u8>, CommandError> {
         return match command_line::version_boundary(args)? {
             command_line::Boundary::Output(output) => Ok(output),
             command_line::Boundary::Document(document) => {
-                dispatch_without_version(&apply_network_policy(document))
+                let (document, allow_local_files) = apply_resource_flags(document);
+                let _local_files = LocalFilesScope::enter(allow_local_files);
+                dispatch_without_version(&document)
             }
         };
     }
@@ -6757,13 +6776,16 @@ fn dispatch(args: &[String]) -> Result<Vec<u8>, CommandError> {
 }
 
 /// d2cli.Run: `ctx = netpolicy.WithPolicy(ctx, Policy{AllowPrivateNetworks:
-/// *allowPrivateNetworkFlag})`. The boundary validated the environment default
-/// and normalized explicit flags to `--allow-private-network=<bool>`; the
-/// policy is process state, so the option is consumed here.
-fn apply_network_policy(args: Vec<String>) -> Vec<String> {
-    let mut allow = matches!(
+/// *allowPrivateNetworkFlag})` and `withLocalFiles`. The flag boundary has
+/// already validated the environment and normalized explicit boolean flags.
+fn apply_resource_flags(args: Vec<String>) -> (Vec<String>, bool) {
+    let mut allow_private_network = matches!(
         std::env::var("D2_ALLOW_PRIVATE_NETWORK").as_deref(),
         Ok("1" | "true")
+    );
+    let mut allow_local_files = !matches!(
+        std::env::var("D2_ALLOW_LOCAL_FILES").as_deref(),
+        Ok("0" | "false")
     );
     let mut remaining = Vec::with_capacity(args.len());
     let mut ended = false;
@@ -6771,14 +6793,18 @@ fn apply_network_policy(args: Vec<String>) -> Vec<String> {
         ended |= argument == "--";
         if !ended {
             if let Some(value) = argument.strip_prefix("--allow-private-network=") {
-                allow = value == "true";
+                allow_private_network = value == "true";
+                continue;
+            }
+            if let Some(value) = argument.strip_prefix("--allow-local-files=") {
+                allow_local_files = value == "true";
                 continue;
             }
         }
         remaining.push(argument);
     }
-    http_asset::set_allow_private_network(allow);
-    remaining
+    http_asset::set_allow_private_network(allow_private_network);
+    (remaining, allow_local_files)
 }
 
 fn dispatch_without_version(args: &[String]) -> Result<Vec<u8>, CommandError> {
@@ -9336,7 +9362,7 @@ layers: {
     }
 
     #[test]
-    fn watch_preview_publishes_selected_subtree_and_preserves_user_files() {
+    fn watch_preview_selects_a_file_from_the_complete_export() {
         let input_path =
             std::env::temp_dir().join(format!("d2-rs-watch-tree-{}.d2", std::process::id()));
         let output_path = input_path.with_extension("svg");
@@ -9359,8 +9385,7 @@ layers: {
             run_document(&[
                 input_path.to_string_lossy().into_owned(),
                 output_path.to_string_lossy().into_owned(),
-                "--watch-preview".into(),
-                format!("--target={target}"),
+                format!("--watch-preview={target}"),
             ])
             .unwrap()
         };
@@ -9374,6 +9399,7 @@ layers: {
         assert!(output_dir.join("b/child.svg").is_file());
         assert!(!output_path.exists());
         let sibling = std::fs::read(output_dir.join("sibling.svg")).unwrap();
+        std::fs::remove_file(output_dir.join("sibling.svg")).unwrap();
         std::fs::write(output_dir.join("b/stale.svg"), b"obsolete").unwrap();
         let selected = render("b");
         assert_eq!(
@@ -9385,19 +9411,20 @@ layers: {
                 .unwrap()
                 .contains("href=\"../index.svg\"")
         );
-        // Master's watch compile publishes the selected subtree into the
-        // root output tree: generated files absent from the new manifest
-        // retire, while files D2 never generated remain.
+        // d2cli.compile renders and publishes the entire board tree for
+        // each watch request, preserving files it never generated.
         assert_eq!(
             std::fs::read(output_dir.join("b/stale.svg")).unwrap(),
             b"obsolete"
         );
-        assert!(!output_dir.join("index.svg").exists());
-        assert!(!sibling.is_empty());
-        assert!(!output_dir.join("sibling.svg").exists());
+        assert_eq!(root, std::fs::read(output_dir.join("index.svg")).unwrap());
         assert_eq!(
-            render("b.child"),
-            std::fs::read(output_dir.join("child.svg")).unwrap()
+            sibling,
+            std::fs::read(output_dir.join("sibling.svg")).unwrap()
+        );
+        assert_eq!(
+            render("b/child.svg"),
+            std::fs::read(output_dir.join("b/child.svg")).unwrap()
         );
         std::fs::remove_file(input_path).unwrap();
         std::fs::remove_dir_all(output_dir).unwrap();
@@ -9656,50 +9683,6 @@ layers: {
 
     #[cfg(feature = "oracle-fixtures")]
     #[test]
-    fn animation_destination_policy_matches_original_go_io_boundaries() {
-        let cases: Vec<serde_json::Value> = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
-            "tests/fixtures/animation-io-source-v090.json"
-        ))
-        .unwrap();
-        assert_eq!(cases.len(), 6);
-        for case in cases {
-            let source = case["input"].as_str().unwrap().as_bytes();
-            let full = source_board_plan(source, "index.d2").unwrap();
-            let (root, plan) = match case["target"]
-                .as_str()
-                .and_then(|target| target.strip_suffix(".*"))
-            {
-                Some(target) => animation_subtree_plan(full, target).unwrap(),
-                None => (String::new(), full),
-            };
-            let result = validate_animation_destination(
-                if case["stdin"] == true {
-                    "-"
-                } else {
-                    "index.d2"
-                },
-                Some(if case["stdout"] == true {
-                    "-"
-                } else {
-                    "output.svg"
-                }),
-                &root,
-                &plan.all_targets,
-            );
-            if case["expected_exit"] == 0 {
-                assert!(result.is_ok(), "{}", case["name"]);
-            } else {
-                let error = result.unwrap_err();
-                assert_eq!(
-                    format!("err: failed to compile -: {error}\n"),
-                    case["expected_error"].as_str().unwrap()
-                );
-            }
-        }
-    }
-
-    #[cfg(feature = "oracle-fixtures")]
-    #[test]
     fn animated_svg_canvas_targets_match_original_go_cli() {
         let cases: Vec<serde_json::Value> = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
             "tests/fixtures/animation-target-canvas-source-v090.json"
@@ -9795,7 +9778,8 @@ layers: {
         assert!(output.contains("@keyframes d2Transition-d2-"));
         assert!(output.contains("d2Transition-d2-3591019550-0"));
         assert!(output.contains("animation: d2Transition-d2-"));
-        assert_eq!(output.matches(" 250ms infinite").count(), 2);
+        // v0.10.0 d2animate.WrapTimed switches on exact frame boundaries.
+        assert_eq!(output.matches(" 250ms steps(1,end) infinite").count(), 2);
         assert!(output.contains(">first</text>"));
         assert!(output.contains(">second</text>"));
         assert!(!output.contains(">Architecture</text>"));
@@ -9871,18 +9855,25 @@ layers: {
         );
         let input_path = std::env::temp_dir().join(format!("d2-rs-single-svg-{suffix}.d2"));
         std::fs::write(&input_path, b"a -> b\n").unwrap();
-        let output = run_document(&[
+        let mut args = vec![
             "--stdout-format=svg".into(),
             "--animate-interval=100".into(),
             input_path.to_string_lossy().into_owned(),
             "-".into(),
-        ])
-        .unwrap();
+        ];
+        let output = run_document(&args).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
+        // The released v0.10.0 CLI writes the tag in d2animate.WrapTimed.
+        assert!(output.contains(" d2Version=\"v0.10.0\""));
         assert!(output.contains("@keyframes d2Transition-d2-"));
         assert!(output.contains("animation: d2Transition-d2-"));
-        assert!(output.contains(" 100ms infinite"));
+        // v0.10.0 d2animate.WrapTimed uses discrete playback for one board too.
+        assert!(output.contains(" 100ms steps(1,end) infinite"));
+        args.extend(["--no-xml-tag".into(), "--omit-version".into()]);
+        let output = run_document(&args).unwrap();
+        assert!(output.starts_with(b"<svg"));
+        assert!(!output.windows(10).any(|part| part == b"d2Version="));
         std::fs::remove_file(input_path).unwrap();
     }
 

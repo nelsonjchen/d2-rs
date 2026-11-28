@@ -31,7 +31,9 @@ func TestD2RSXMLBudget(t *testing.T) {
 	for n := range rows {
 		r := &rows[n]
 		l := r.Limits
-		limits := Limits{l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], l[8]}
+		limits := Limits{MaxBytes: l[0], MaxDepth: l[1], MaxElements: l[2], MaxAttributes: l[3],
+			MaxAttributeBytes: l[4], MaxPathCommands: l[5], MaxTransformFunctions: l[6],
+			MaxUseDepth: l[7], MaxResources: l[8]}
 		e := validateImportLimits(limits)
 		if e == nil && len(r.XML) > l[0] {
 			_, e = ImportNode(context.Background(), "math", []byte(r.XML), limits)

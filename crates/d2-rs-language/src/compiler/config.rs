@@ -42,6 +42,24 @@ fn valid_theme_color(value: &str) -> bool {
             .any(|name| name.eq_ignore_ascii_case(value))
 }
 
+fn resolve_theme_id(value: &str) -> Result<i64, String> {
+    if let Ok(id) = value.parse::<i64>() {
+        return theme::find(id)
+            .map(|theme| theme.id)
+            .ok_or_else(|| format!("{id} is not a valid theme ID"));
+    }
+    let name = value.replace('-', " ");
+    theme::LIGHT_CATALOG
+        .iter()
+        .chain(theme::DARK_CATALOG)
+        .find(|theme| equal_fold(theme.name.as_bytes(), name.as_bytes()))
+        .map(|theme| theme.id)
+        .ok_or_else(|| {
+            let value = crate::parser::quote_input(value.as_bytes());
+            format!("unknown theme {value} (run 'd2 themes' to list available themes)")
+        })
+}
+
 /// Configuration compiled from the root `vars.d2-config` map.
 ///
 /// This is deliberately separate from layout-engine options: command-line and
@@ -240,8 +258,8 @@ pub fn extract_config(compiler: &Compiler, root: NodeId) -> Option<DiagramConfig
     output.sketch = text("sketch").and_then(|value| bool_value(&value));
     output.isometric = text("isometric").and_then(|value| bool_value(&value));
     output.center = text("center").and_then(|value| bool_value(&value));
-    output.theme_id = text("theme-id").and_then(|value| value.parse().ok());
-    output.dark_theme_id = text("dark-theme-id").and_then(|value| value.parse().ok());
+    output.theme_id = text("theme-id").and_then(|value| resolve_theme_id(&value).ok());
+    output.dark_theme_id = text("dark-theme-id").and_then(|value| resolve_theme_id(&value).ok());
     output.pad = text("pad").and_then(|value| value.parse().ok());
     output.layout_engine = text("layout-engine");
     if let Some(field) = config_field(compiler, config, "data")
@@ -386,17 +404,17 @@ impl Compiler {
                         self.config_error(field, format!("\"{name}\" needs a map"));
                     }
                 }
-                "theme-id" | "dark-theme-id" | "pad" => {
-                    let Ok(number) = value.parse::<i64>() else {
+                "theme-id" | "dark-theme-id" => {
+                    if let Err(error) = resolve_theme_id(&value) {
+                        self.config_error(field, format!("{name}: {error}"));
+                    }
+                }
+                "pad" => {
+                    if value.parse::<i64>().is_err() {
                         self.config_error(
                             field,
                             format!("expected an integer for \"{name}\", got \"{value}\""),
                         );
-                        continue;
-                    };
-                    // Membership only: the complete theme data/rendering API is separate.
-                    if name != "pad" && theme::find(number).is_none() {
-                        self.config_error(field, format!("{number} is not a valid theme ID"));
                     }
                 }
                 "layout-engine" => {}

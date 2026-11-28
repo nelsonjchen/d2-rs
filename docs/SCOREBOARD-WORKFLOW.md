@@ -33,9 +33,9 @@ the XML declaration, the version stamp and the trailing newline) or
 `error-match` (the expected error). `target-match` means only D2's hash of
 the target diagram matched. Crashes, timeouts and missing output fail;
 `inapplicable-*` and `no-golden` rows are reported apart and never pass.
-Current: 944 of 944 (933 SVGs, 11 errors). `--filter` and `--jobs` narrow or
-speed up a run; `--go <oracle>` also scores the Go CLI through the same
-harness, which rules out harness artifacts.
+`--filter` and `--jobs` narrow or speed up a run. `--go <oracle>` also scores
+the Go CLI through the same harness. For v0.10.0, the released CLI gives a
+different target from the checked-in golden on `stable/complex-layers/tala`.
 
 On Linux, `scripts/windows-e2e-scoreboard.py --go <pinned-Windows-Go.exe>`
 compares the complete output file inventory from Windows Go and Rust under
@@ -110,10 +110,20 @@ the same bodies against d2-rs, using a hook installed in `../d2-trace`. Two
 tiers: the test assertions, and the retained goldens. A golden counts only
 if the pinned Go reproduces it too. SVG uses the e2e normalizations; PNG and
 GIF compare decoded pixels and frames; PDF and PPTX compare exact bytes.
-Skipped, unsupported, timed-out and missing results never pass. Current: all
-67 applicable assertions pass, and 51 of 66 goldens (every one the pinned
-Go still reproduces) match. `--capture` must be a fresh directory; `--reuse`
-rescores a completed capture.
+Skipped, unsupported, timed-out and missing results never pass. The v0.10.0
+inventory includes the LaTeX gradient font-color assertions for SVG and PNG.
+`--capture` requires a fresh directory. `--reuse` rescores a completed capture.
+
+### Grid search
+
+Pass the d2-rs-layout unit-test executable from
+`cargo test -p d2-rs-layout --lib --no-run` to
+`scripts/grid-search-scoreboard.py --native-test <executable> --capture <fresh-dir> --output <report>`.
+The Go overlay captures the 643 calls from v0.10.0's bounded and repeated-pass
+reference tests and requires each original assertion to pass. The native
+runner receives the captured inputs and must reproduce every ordered
+partition. Use `--reuse` to replay the same verified Go capture with a
+different native runner.
 
 ### Performance
 
@@ -222,3 +232,12 @@ uv run --no-project python scripts/cli-scoreboard-delta.py before.json after.jso
 4. Check that the pinned Go CLI behaves correctly on the witness. Then
    compare the Rust code with the Go source and fix the earliest divergence.
    Never special-case a fixture's output.
+
+## D2 v0.10.0 release oracle
+
+Use the manifest's v0.10.0 oracle built with the upstream release flags.
+The Linux arm64 source build matches the published binary byte for byte.
+The architecture rules in [FIXTURES.md](FIXTURES.md) apply to both native
+and seeded captures. Isometric rendering scoreboards were retired with
+upstream #3048. The ordinary export performance and differential boards
+continue to cover the supported formats.

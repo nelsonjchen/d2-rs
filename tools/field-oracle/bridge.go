@@ -3,6 +3,7 @@
 package d2ir
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -38,7 +39,7 @@ type OracleFieldOperation struct {
 func OracleFieldScenario(ops []OracleFieldOperation) []any {
 	root := &Map{}
 	root.initRoot()
-	c := &compiler{err: &d2parser.ParseError{}, globContextStack: [][]*globContext{nil}}
+	c := &compiler{ctx: context.Background(), err: &d2parser.ParseError{}, globContextStack: [][]*globContext{nil}}
 	contexts := []*RefContext{}
 	paths := []*d2ast.KeyPath{}
 	lookup := func(path string) *Field {
@@ -261,7 +262,7 @@ func oracleCompileFields(input, path string, files map[string]string, utf16 bool
 	if parseErr != nil {
 		return map[string]any{"parse_error": parseErr.Error()}
 	}
-	c := &compiler{err: &d2parser.ParseError{}, seenImports: map[string]struct{}{}, parsedImports: map[string]*d2ast.Map{}, importTemplates: map[string]*importTemplate{}}
+	c := &compiler{ctx: context.Background(), err: &d2parser.ParseError{}, seenImports: map[string]struct{}{}, parsedImports: map[string]*d2ast.Map{}, importTemplates: map[string]*importTemplate{}}
 	defer func() { delete(oracleCompilerTraces, c) }()
 	c.utf16Pos = utf16
 	if files != nil {
@@ -478,7 +479,7 @@ func OracleImportLoading(r OracleImportRequest) any {
 		}
 		source.files[name] = &fstest.MapFile{Data: b}
 	}
-	c := &compiler{fs: source, err: &d2parser.ParseError{}, parsedImports: map[string]*d2ast.Map{}, utf16Pos: r.UTF16}
+	c := &compiler{ctx: context.Background(), fs: source, err: &d2parser.ParseError{}, parsedImports: map[string]*d2ast.Map{}, utf16Pos: r.UTF16}
 	var working *d2ast.Map
 	out := []any{}
 	for _, op := range r.Ops {
@@ -563,7 +564,7 @@ func OracleLoadStream(reader io.Reader, seed, utf16 bool) any {
 	if seed {
 		accumulator.Errors = append(accumulator.Errors, d2ast.Error{Message: "existing error"})
 	}
-	c := &compiler{fs: &oracleSingleStreamFS{reader: reader}, parsedImports: map[string]*d2ast.Map{}, utf16Pos: utf16}
+	c := &compiler{ctx: context.Background(), fs: &oracleSingleStreamFS{reader: reader}, parsedImports: map[string]*d2ast.Map{}, utf16Pos: utf16}
 	working, e, ok := c.loadImportAST("stream.d2", nil, accumulator)
 	var openError any
 	if e != nil {

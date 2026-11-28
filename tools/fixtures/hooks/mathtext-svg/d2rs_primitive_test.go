@@ -29,7 +29,7 @@ func TestD2RSSvgPrimitive(t *testing.T) {
 					for _, width := range []float64{0, 2} {
 						for _, visible := range []bool{false, true} {
 							for _, current := range []bool{false, true} {
-								s := svgStyle{visible: visible, fill: fill, stroke: stroke, fillCurrent: current, strokeCurrent: current,
+								s := svgStyle{visible: visible, fill: d2rsPrimitivePaint(fill, current), stroke: d2rsPrimitivePaint(stroke, current),
 									color: color.NRGBA{R: 9, G: 8, B: 7, A: 129}, fillOpacity: op, strokeOpacity: op, strokeWidth: width,
 									lineCap: d2scene.CapRound, lineJoin: d2scene.JoinBevel, miterLimit: 5, dashes: []float64{2, 3}, dashOffset: 1.5, fillRule: d2scene.EvenOdd}
 								beforeFill, beforeStroke := d2rsPaint(fill), d2rsPaint(stroke)
@@ -69,4 +69,20 @@ func TestD2RSSvgPrimitive(t *testing.T) {
 		}
 	}
 	d2rsWrite(t, out, rows)
+}
+
+func d2rsPrimitivePaint(paint d2scene.Paint, current bool) *svgPaint {
+	if current {
+		return &svgPaint{currentColor: true}
+	}
+	switch p := paint.(type) {
+	case d2scene.SolidPaint:
+		return &svgPaint{color: p.Color}
+	case d2scene.LinearGradient:
+		return &svgPaint{gradient: &svgGradient{units: p.Units, transform: p.Transform, spread: p.Spread,
+			startX: gradientLength{value: p.Start.X}, startY: gradientLength{value: p.Start.Y},
+			endX: gradientLength{value: p.End.X}, endY: gradientLength{value: p.End.Y}, stops: p.Stops}}
+	default:
+		return nil
+	}
 }

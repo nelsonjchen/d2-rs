@@ -152,7 +152,7 @@ def main() -> int:
     if f"vcs.revision={references.SOURCE_COMMIT}" not in metadata or "vcs.modified=true" in metadata or references.MANIFEST["d2"]["go_toolchain"] not in metadata.splitlines()[0] or "GOOS=windows" not in metadata or "GOARCH=amd64" not in metadata:
         parser.error("Go binary must be built from the pin with the pinned toolchain for windows/amd64")
     version = subprocess.check_output([args.wine, windows_path(args.go), "--version"], env={**os.environ, "WINEDEBUG": "-all"}, timeout=45).decode().strip()
-    if version != "v0.9.0":
+    if version != references.D2_VERSION:
         parser.error(f"Go binary has unexpected version {version!r}")
     cases = [json.loads(path.read_text()) for path in sorted(args.cases.glob("*.json"))]
     if not cases:

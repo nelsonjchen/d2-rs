@@ -57,7 +57,7 @@ key_deps.files = ["tools/grid-capacity-scoreboard/hook_test.go"]
 
 [[recipe]]
 name = "layout-grid-search"
-description = "Five upstream randomized getBestLayout reference calls (grid_search_test.go, scoreboard hook)"
+description = "Five pinned bounded and repeated-pass grid search regressions, sampled after validating all 643 reference calls"
 outputs = ["crates/d2-rs-layout/tests/fixtures/grid-search-master.json"]
 argv = ["{python}", "scripts/layout_oracle_fixtures.py", "grid-search"]
 key_deps.files = ["tools/grid-search-scoreboard/hook_test.go"]

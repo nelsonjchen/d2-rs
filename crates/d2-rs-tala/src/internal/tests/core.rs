@@ -11360,7 +11360,9 @@ fn sized_anneal_matches_recovered_ent2d2_right_boundary_and_rng() {
             Point { x: 924.0, y: 308.0 },
         ]
     );
-    assert_eq!(snapshot.next_rng_float, Some(0.754_048_363_010_997_4));
+    // D2 v0.10.0, placement/node_placement.go:428, stops after 20 quiet
+    // passes. The next seed-1 draw at the end of the sized phase is below.
+    assert_eq!(snapshot.next_rng_float, Some(0.361_970_490_212_905_4));
 }
 
 #[test]
@@ -11421,7 +11423,9 @@ fn sized_zero_optimize_matches_recovered_ent2d2_right_boundary_and_rng() {
             Point { x: 924.0, y: 308.0 },
         ]
     );
-    assert_eq!(snapshot.next_rng_float, Some(0.570_258_585_120_084_9));
+    // D2 v0.10.0, placement/node_placement.go:467, runs the zero-temperature
+    // passes after the shorter anneal. This is the next seed-1 draw.
+    assert_eq!(snapshot.next_rng_float, Some(0.242_336_424_602_728_6));
 }
 
 #[test]
@@ -11450,7 +11454,7 @@ fn node_placement_matches_recovered_ent2d2_right_boundary() {
             Point { x: 616.0, y: 0.0 },
         ]
     );
-    assert_eq!(snapshot.next_rng_float, Some(0.570_258_585_120_084_9));
+    assert_eq!(snapshot.next_rng_float, Some(0.242_336_424_602_728_6));
 }
 
 #[test]

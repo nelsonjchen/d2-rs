@@ -154,18 +154,6 @@ key_deps.files = ["scripts/fixture_recipe.py", "scripts/upstream_overlay.py", "s
 key_deps.go_toolchain = true
 
 [[recipe]]
-name = "wasm-isometric-master"
-kind = "command"
-description = "Original d2js/d2wasm isometric compile/render tests (GOOS=js): requests and Go responses"
-upstream = true
-argv = ["{python}", "scripts/wasm_oracle_fixtures.py", "scoreboard", "--script", "scripts/wasm-isometric-scoreboard.py",
-        "--output", "crates/d2-rs-wasm/tests/fixtures/isometric-master.json"]
-outputs = ["crates/d2-rs-wasm/tests/fixtures/isometric-master.json"]
-key_deps.files = ["scripts/fixture_recipe.py", "scripts/upstream_overlay.py", "scripts/references.py", "scripts/cli-scoreboard.py",
-                  "scripts/wasm-admission-scoreboard.py", "scripts/wasm-isometric-scoreboard.py", "tools/wasm-isometric-scoreboard/hook_test.go"]
-key_deps.go_toolchain = true
-
-[[recipe]]
 name = "wasm-render-regressions-master"
 kind = "command"
 description = "Retained root-structured/raw-ASCII render and completion regression inputs re-evaluated by d2wasm at the pin (GOOS=js)"

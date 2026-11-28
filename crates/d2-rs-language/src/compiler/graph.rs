@@ -1473,12 +1473,10 @@ mod inherited_link_tooltip_tests {
     }
 
     #[test]
-    fn parseable_single_key_link_has_the_root_boards_empty_pretty_label() {
-        // Pinned d2exporter.toPrettyLink calls d2parser.ParseKey after
-        // net/url.ParseRequestURI rejects this entity-bearing value. For a
-        // one-component key it appends only the unlabeled root graph's name,
-        // producing an explicit empty PrettyLink. Raster export must not
-        // invent the source link as a numbered appendix row.
+    fn link_with_trailing_key_syntax_keeps_its_original_label() {
+        // D2 v0.10.0 d2exporter/export.go:295-302 falls back to the source
+        // link after d2parser.ParseKey rejects the colon and remaining input.
+        // An absent pretty label selects that fallback in the renderer.
         let source = br#"x.link: "j&#x61;va73cript:alert(1)""#;
         let parsed = parse("single-key-link.d2", source, None);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
@@ -1495,7 +1493,7 @@ mod inherited_link_tooltip_tests {
             styles[&node_id].link.as_deref(),
             Some("j&#x61;va73cript:alert(1)")
         );
-        assert_eq!(styles[&node_id].pretty_link.as_deref(), Some(""));
+        assert_eq!(styles[&node_id].pretty_link, None);
     }
 
     #[test]

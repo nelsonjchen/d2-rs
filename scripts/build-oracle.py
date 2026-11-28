@@ -5,24 +5,26 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
-from references import ROOT, REFERENCE, MANIFEST, verify_source
+from references import (
+    ROOT, REFERENCE, MANIFEST, GO_ORACLE, TRACE_CHECKOUT, RELEASE_BUILD_FLAGS,
+    release_go_env, verify_source,
+)
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--trace", action="store_true", help="use the separate instrumented worktree")
+parser.add_argument("--cli", action="store_true", help="build the tagged CLI, with the manifest patch series if --trace is also set")
 args = parser.parse_args()
-verify_source()
-module = ROOT / "tools/oracle"
-output = REFERENCE / "bin" / ("d2-oracle-trace" if args.trace else "d2-oracle")
+source = verify_source()
+environment = release_go_env()
 if args.trace:
-    trace = (ROOT / MANIFEST["d2"]["trace_checkout"]).resolve()
+    trace = TRACE_CHECKOUT
     revision = subprocess.check_output(["git", "-C", str(trace), "rev-parse", "HEAD"], text=True).strip()
     if revision != MANIFEST["d2"]["commit"]:
         raise RuntimeError("Trace worktree revision mismatch")
-    # Permit exactly the checked-in instrumentation patch, not arbitrary edits.
-    expected = (ROOT / "tools/patches/d2-v090-stage-trace.patch").read_bytes()
+    patches = MANIFEST["d2"]["trace_patches"] if args.cli else ["tools/patches/d2-v090-stage-trace.patch"]
+    expected = b"".join((ROOT / patch).read_bytes() for patch in patches)
     # Compare both tracked modifications and new files against the patch.  A
     # new trace helper is untracked in this worktree by design, so relying on
     # `git diff --name-only` alone would reject the exact patch.
@@ -46,24 +48,32 @@ if args.trace:
     # Materialize the intended patch in a disposable index, never the working
     # index. Comparing complete bytes also catches unrelated edits in this file.
     with tempfile.TemporaryDirectory() as scratch:
-        environment = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
-        subprocess.run(["git", "-C", str(trace), "read-tree", "HEAD"], env=environment, check=True)
-        subprocess.run(["git", "-C", str(trace), "apply", "--cached", "-"], input=expected, env=environment, check=True)
+        index_env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        subprocess.run(["git", "-C", str(trace), "read-tree", "HEAD"], env=index_env, check=True)
+        subprocess.run(["git", "-C", str(trace), "apply", "--cached", "-"], input=expected, env=index_env, check=True)
         for path in paths:
-            intended = subprocess.check_output(["git", "-C", str(trace), "show", ":" + path], env=environment)
+            intended = subprocess.check_output(["git", "-C", str(trace), "show", ":" + path], env=index_env)
             if intended != (trace / path).read_bytes():
                 raise RuntimeError("Trace source contains edits outside the pinned patch")
-    module = REFERENCE / "trace-oracle-module"
-    module.mkdir(parents=True, exist_ok=True)
-    for name in ("main.go", "go.mod", "go.sum"):
-        shutil.copy2(ROOT / "tools/oracle" / name, module / name)
-    mod = module / "go.mod"
-    mod.write_text(mod.read_text().replace("../../../d2", str(trace)))
+    source = trace
+if args.cli:
+    output = GO_ORACLE.with_name(GO_ORACLE.name + "-trace") if args.trace else GO_ORACLE
+    output.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["go", "build", *RELEASE_BUILD_FLAGS, "-o", str(output), "."],
+                   cwd=source, env=environment, check=True)
+    verify_source()
+    print(output)
+    raise SystemExit(0)
+
+output = REFERENCE / "bin" / ("d2-oracle-trace" if args.trace else "d2-oracle")
 output.parent.mkdir(parents=True, exist_ok=True)
-subprocess.run(["go", "build", "-mod=readonly", "-o", str(output), "."],
-               cwd=module, check=True,
-               env={**os.environ, "GOTOOLCHAIN": MANIFEST["d2"]["go_toolchain"],
-                    "GOMODCACHE": str(REFERENCE / "go-mod/pkg/mod")})
+with tempfile.TemporaryDirectory() as scratch:
+    package = "cmd/d2rs-oracle"
+    overlay = Path(scratch) / "overlay.json"
+    overlay.write_text(json.dumps({"Replace": {str(source / package / "main.go"):
+                                               str(ROOT / "tools/oracle/main.go")}}))
+    subprocess.run(["go", "build", *RELEASE_BUILD_FLAGS, "-overlay", str(overlay),
+                    "-o", str(output), f"./{package}"], cwd=source, env=environment, check=True)
 verify_source()
 record = {"source_commit": MANIFEST["d2"]["commit"],
           "go_toolchain": MANIFEST["d2"]["go_toolchain"],

@@ -1,33 +1,64 @@
 // SPDX-License-Identifier: MPL-2.0
-// Port of D2 v0.9.0 d2renderers/d2animate/d2animate.go.
+// Port of D2 d2renderers/d2animate/d2animate.go.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
 
 use super::render::{BASE_STYLESHEET, RenderOpts, VERSION};
 use crate::target::TargetDiagram;
 
-const TRANSITION_DURATION_MS: i64 = 1;
+fn percentage(milliseconds: i64, total_ms: i64) -> String {
+    let value = format!("{:.9}", 100. * milliseconds as f64 / total_ms as f64);
+    let trimmed = value.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}%")
+}
 
-/// d2animate.makeKeyframe.
-fn make_keyframe(
-    delay_ms: i64,
-    duration_ms: i64,
-    total_ms: i64,
-    identifier: usize,
-    diagram_hash: &str,
-) -> String {
-    let before =
-        ((0.0f64).max((delay_ms - TRANSITION_DURATION_MS) as f64) / total_ms as f64) * 100.;
-    let start = (delay_ms as f64 / total_ms as f64) * 100.;
-    let end = ((delay_ms + duration_ms - TRANSITION_DURATION_MS) as f64 / total_ms as f64) * 100.;
-    if end.ceil() as i64 == 100 {
-        return format!(
-            "@keyframes d2Transition-{diagram_hash}-{identifier} {{\n\t\t0%, {before:.6}% {{\n\t\t\t\topacity: 0;\n\t\t}}\n\t\t{start:.6}%, {:.6}% {{\n\t\t\t\topacity: 1;\n\t\t}}\n}}",
-            end.ceil()
-        );
+/// d2animate.Timeline. The caller has validated the target and interval.
+pub(crate) fn timeline(
+    root: &TargetDiagram,
+    interval_ms: i64,
+    descendants: bool,
+) -> Vec<(&TargetDiagram, i64)> {
+    fn walk<'a>(
+        frames: &mut Vec<(&'a TargetDiagram, i64)>,
+        board: &'a TargetDiagram,
+        interval_ms: i64,
+        descendants: bool,
+    ) {
+        if !board.is_folder_only || !descendants {
+            let samples = board.tween_samples();
+            let count = board.tween_frames.as_deref().unwrap_or_default().len();
+            let duration = board.tween_duration_ms;
+            let slot = interval_ms.max(duration);
+            let ends = board.tween_frame_ends_ms.as_deref().unwrap_or_default();
+            let mut start = 0;
+            for (i, sample) in samples.enumerate() {
+                let mut end = if ends.is_empty() {
+                    (i as i64 + 1) * duration / count as i64
+                } else {
+                    ends[i]
+                };
+                if i + 1 == count && end == slot {
+                    // Reserve half the last sample's time for the authored endpoint.
+                    end = start + (end - start) / 2;
+                }
+                if end > start {
+                    frames.push((sample, end - start));
+                }
+                start = end;
+            }
+            frames.push((board, slot - start));
+        }
+        if descendants {
+            for child in board.children() {
+                walk(frames, child, interval_ms, true);
+            }
+        }
     }
-    let after = ((delay_ms + duration_ms) as f64 / total_ms as f64) * 100.;
-    format!(
-        "@keyframes d2Transition-{diagram_hash}-{identifier} {{\n\t\t0%, {before:.6}% {{\n\t\t\t\topacity: 0;\n\t\t}}\n\t\t{start:.6}%, {end:.6}% {{\n\t\t\t\topacity: 1;\n\t\t}}\n\t\t{after:.6}%, 100% {{\n\t\t\t\topacity: 0;\n\t\t}}\n}}"
-    )
+
+    let mut frames = Vec::new();
+    walk(&mut frames, root, interval_ms, descendants);
+    frames
 }
 
 /// d2animate.Wrap.
@@ -37,13 +68,46 @@ pub(crate) fn wrap(
     opts: &RenderOpts,
     interval_ms: i64,
 ) -> Result<Vec<u8>, String> {
+    if interval_ms <= 0 || svgs.len() as u64 > (i64::MAX / interval_ms) as u64 {
+        return Err("SVG animation duration must be positive and fit in milliseconds".into());
+    }
+    wrap_timed(root, svgs, opts, &vec![interval_ms; svgs.len()])
+}
+
+/// d2animate.WrapTimed.
+pub(crate) fn wrap_timed(
+    root: &TargetDiagram,
+    svgs: &[Vec<u8>],
+    opts: &RenderOpts,
+    durations_ms: &[i64],
+) -> Result<Vec<u8>, String> {
     super::target_validation::validate(root)?;
+    if svgs.len() != durations_ms.len() {
+        return Err("animation requires one duration per SVG frame".into());
+    }
+    let mut total_ms = 0i64;
+    let mut uniform = true;
+    for &duration in durations_ms {
+        if duration <= 0 || duration > i64::MAX - total_ms {
+            return Err("animation duration must be positive and fit in milliseconds".into());
+        }
+        total_ms += duration;
+        uniform &= duration == durations_ms[0];
+    }
+
     let ((tlx, tly), (brx, bry)) = root.nested_go_bounding_box()?;
     let pad = opts.pad.unwrap_or(super::render::DEFAULT_PADDING);
-    let (mut left, mut top) = (tlx - pad, tly - pad);
-    let (mut right, mut bottom) = (brx + pad, bry + pad);
+    let dimensions_error = || "animation viewport dimensions exceed the supported range".to_owned();
+    let x1 = tlx.checked_sub(pad).ok_or_else(dimensions_error)?;
+    let y1 = tly.checked_sub(pad).ok_or_else(dimensions_error)?;
+    let x2 = brx.checked_add(pad).ok_or_else(dimensions_error)?;
+    let y2 = bry.checked_add(pad).ok_or_else(dimensions_error)?;
+    let (mut left, mut top) = (x1.min(x2), y1.min(y2));
+    let (mut right, mut bottom) = (x1.max(x2), y1.max(y2));
     for svg in svgs {
-        if let Some(frame) = super::svgframe::read(&String::from_utf8_lossy(svg)) {
+        if let Some(end) = svg.iter().position(|&byte| byte == b'>')
+            && let Some(frame) = super::svgframe::read(&String::from_utf8_lossy(&svg[..=end]))
+        {
             if frame.left >= frame.right || frame.top >= frame.bottom {
                 continue;
             }
@@ -57,44 +121,55 @@ pub(crate) fn wrap(
             }
         }
     }
-    let dimensions_error = || "animation viewport dimensions exceed the supported range".to_owned();
     let width = right.checked_sub(left).ok_or_else(dimensions_error)?;
     let height = bottom.checked_sub(top).ok_or_else(dimensions_error)?;
-    if width < 0 || height < 0 {
-        return Err(dimensions_error());
+    let mut buf = String::new();
+    if opts.no_xml_tag != Some(true) {
+        buf.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
     }
-    let dimensions = opts
-        .scale
-        .map(|scale| {
-            format!(
-                r#" width="{}" height="{}""#,
-                (scale * width as f64).ceil() as i64,
-                (scale * height as f64).ceil() as i64
-            )
-        })
-        .unwrap_or_default();
-    let mut buf = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" d2Version="{VERSION}" preserveAspectRatio="xMinYMin meet" viewBox="0 0 {width} {height}"{dimensions}>"#
+    buf.push_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink""#,
     );
-    buf += &format!(
-        r#"<svg class="d2-svg" width="{width}" height="{height}" viewBox="{left} {top} {width} {height}">"#
-    );
-    let mut svgs_str = String::new();
+    if opts.omit_version != Some(true) {
+        write!(buf, r#" d2Version="{VERSION}""#).unwrap();
+    }
+    let alignment = if opts.center == Some(true) {
+        "xMidYMid"
+    } else {
+        "xMinYMin"
+    };
+    write!(
+        buf,
+        r#" preserveAspectRatio="{alignment} meet" viewBox="0 0 {width} {height}""#
+    )
+    .unwrap();
+    if let Some(scale) = opts.scale {
+        let scaled_width = (scale * width as f64).ceil();
+        let scaled_height = (scale * height as f64).ceil();
+        let limit = i64::MAX as f64;
+        if !(scale > 0.
+            && (0. ..limit).contains(&scaled_width)
+            && (0. ..limit).contains(&scaled_height))
+        {
+            let scale = super::geo::go_format_v(scale);
+            return Err(format!("SVG scale {scale} produces invalid dimensions"));
+        }
+        write!(
+            buf,
+            r#" width="{}" height="{}""#,
+            scaled_width as i64, scaled_height as i64
+        )
+        .unwrap();
+    }
+    write!(buf, r#"><svg class="d2-svg" width="{width}" height="{height}" viewBox="{left} {top} {width} {height}">"#).unwrap();
+
+    let artwork_size: usize = svgs.iter().map(Vec::len).sum();
+    let mut svgs_str = String::with_capacity(artwork_size + svgs.len());
     for svg in svgs {
         svgs_str += &String::from_utf8_lossy(svg);
         svgs_str.push(' ');
     }
     let diagram_hash = root.hash_id(opts.salt.as_deref())?;
-    super::fonts::embed_fonts(
-        &mut buf,
-        &diagram_hash,
-        &svgs_str,
-        root.font_family.as_deref(),
-        root.mono_font_family.as_deref(),
-        &root.get_nested_corpus()?,
-        None,
-        &opts.custom_fonts,
-    )?;
     let theme_stylesheet = super::theme_css::theme_css(
         &diagram_hash,
         opts.theme_id,
@@ -102,26 +177,102 @@ pub(crate) fn wrap(
         opts.theme_overrides.as_ref(),
         opts.dark_theme_overrides.as_ref(),
     )?;
-    buf += &format!(
+    let (corpora, classes) = super::fonts::collect_font_corpora_and_classes(&svgs_str);
+    super::fonts::embed_fonts(
+        &mut buf,
+        &diagram_hash,
+        &svgs_str,
+        root.font_family.as_deref(),
+        root.mono_font_family.as_deref(),
+        &root.get_nested_corpus()?,
+        corpora.as_ref(),
+        &opts.custom_fonts,
+    )?;
+    let theme_stylesheet = match classes {
+        None => super::theme_css::prune_theme_css(&theme_stylesheet, &[&svgs_str]),
+        Some(classes) => {
+            super::theme_css::prune_theme_css_with_classes(&theme_stylesheet, Some(classes), &[])
+        }
+    };
+    write!(
+        buf,
         r#"<style type="text/css"><![CDATA[{BASE_STYLESHEET}{theme_stylesheet}]]></style>"#
-    );
+    )
+    .unwrap();
     if opts.sketch == Some(true) {
         super::sketch::define_fill_patterns(&mut buf, &diagram_hash);
     }
     buf += r#"<style type="text/css"><![CDATA["#;
-    let total = svgs.len() as i64 * interval_ms;
-    for i in 0..svgs.len() {
-        buf += &make_keyframe(i as i64 * interval_ms, interval_ms, total, i, &diagram_hash);
+    let (mut hidden, mut visible) = if !uniform || svgs.len() > 100 {
+        (
+            String::from("{clip-path:inset(50%)"),
+            String::from("{clip-path:none"),
+        )
+    } else {
+        (String::from("{opacity:0"), String::from("{opacity:1"))
+    };
+    // Transparent frames still receive pointer and keyboard events.
+    if svgs_str.contains("<a ") || svgs_str.contains("<title>") {
+        write!(
+            buf,
+            ".{diagram_hash} a{{visibility:var(--d2-link-visibility,inherit)}}"
+        )
+        .unwrap();
+        hidden.push_str(";pointer-events:none;--d2-link-visibility:hidden");
+        visible.push_str(";pointer-events:inherit;--d2-link-visibility:initial");
     }
+    hidden.push('}');
+    visible.push('}');
+    let mut start_ms = 0;
+    for (i, duration) in durations_ms.iter().enumerate() {
+        write!(buf, "@keyframes d2Transition-{diagram_hash}-{i}{{").unwrap();
+        if start_ms > 0 {
+            write!(buf, "0%{hidden}").unwrap();
+        }
+        write!(buf, "{}{visible}", percentage(start_ms, total_ms)).unwrap();
+        let end_ms = start_ms + duration;
+        if end_ms < total_ms {
+            write!(buf, "{},100%{hidden}", percentage(end_ms, total_ms)).unwrap();
+        } else {
+            write!(buf, "100%{visible}").unwrap();
+        }
+        buf.push('}');
+        start_ms = end_ms;
+    }
+    drop(svgs_str);
     buf += "]]></style>";
+
+    let style_prefix = format!(r#"<g style="animation: d2Transition-{diagram_hash}-"#);
+    let style_suffix = format!(r#" {total_ms}ms steps(1,end) infinite""#);
+    let attribute_size = style_prefix.len() + style_suffix.len() + svgs.len().to_string().len();
+    let mut output = buf.into_bytes();
+    output.reserve(artwork_size + svgs.len() * attribute_size + "</svg></svg>".len());
     for (i, svg) in svgs.iter().enumerate() {
-        let s = String::from_utf8_lossy(svg);
-        buf += &s.replacen(
-            "<g",
-            &format!(r#"<g style="animation: d2Transition-{diagram_hash}-{i} {total}ms infinite""#),
-            1,
-        );
+        if let Some(opening) = svg.windows(2).position(|bytes| bytes == b"<g") {
+            output.extend_from_slice(&svg[..opening]);
+            write!(output, "{style_prefix}{i}{style_suffix}").unwrap();
+            output.extend_from_slice(&svg[opening + 2..]);
+        } else {
+            output.extend_from_slice(svg);
+        }
     }
-    buf += "</svg></svg>";
-    Ok(buf.into_bytes())
+    output.extend_from_slice(b"</svg></svg>");
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sampled_step_preserves_the_authored_endpoint_in_svg_playback() {
+        // v0.10.0 d2animate.TestTimelineSampleBoundaries splits the last 34ms
+        // between the interpolated board and the exact authored endpoint.
+        let target = br#"{"steps":[{"tweenDurationMS":101,"tweenFrames":[{},{},{}]}]}"#;
+        let options = crate::RenderOptions::default();
+        let svg = super::super::render_cli_animated(target, &options, false, 101).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        assert_eq!(svg.matches("202ms steps(1,end) infinite").count(), 5);
+        for boundary in ["50%", "66.336633663%", "83.168316832%", "91.584158416%"] {
+            assert!(svg.contains(&format!("{boundary}{{clip-path:none}}")));
+        }
+    }
 }

@@ -88,7 +88,7 @@ outputs = ["crates/d2-rs-render/tests/fixtures/svg-font-api.json"]
 argv = ["{python}", "scripts/render_scoreboard_fixtures.py", "--script", "scripts/svg-font-scoreboard.py",
         "--output", "crates/d2-rs-render/tests/fixtures/svg-font-api.json"]
 key_deps.files = ["scripts/svg-font-scoreboard.py", "scripts/svg-admission-scoreboard.py",
-                  "scripts/svg-isometric-scoreboard.py", "tools/svg-font-scoreboard"]
+                  "tools/svg-font-scoreboard"]
 key_deps.upstream_paths = ["d2renderers", "d2target", "d2themes", "d2layouts/d2sequence", "d2ast", "d2format",
                            "d2graph", "d2parser", "internal", "lib", "go.mod", "go.sum"]
 

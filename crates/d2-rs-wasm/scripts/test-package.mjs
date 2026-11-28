@@ -31,7 +31,7 @@ try {
   assert.equal(rawEsm.default, raw);
   assert.equal(esm.D2, undefined, "Node ESM uses the documented default import");
   assert.equal(cjs.WasmCancellationToken, raw.WasmCancellationToken);
-  assert.equal(cjs.version(), "0.9.0");
+  assert.equal(cjs.version(), "v0.10.0");
   assert.equal(cjs.jsVersion(), "HEAD");
   assert.equal(await cjs.load(), cjs);
   assert.equal(await cjs.raw(), cjs);
@@ -49,6 +49,47 @@ try {
   assert.equal(next.version(), raw.version());
   assert.equal(reads, 1, "one payload read for raw, facade and replacement instances");
   assert.equal(compilations, 1, "one compilation per Node isolate");
+
+  const d2 = new cjs.D2();
+  const fresh = new esm.default.D2();
+  try {
+    assert.deepEqual(await Promise.all([d2.version(), fresh.version()]), ["v0.10.0", "v0.10.0"]);
+    assert.equal(await d2.format("x:   hello"), "x: hello\n");
+    await assert.rejects(d2.format(1), { message: "format expects a D2 source string" });
+    await assert.rejects(d2.renderSVG("x", { ascii: true }), { message: "renderSVG does not support ASCII output" });
+    await assert.rejects(d2.compile("x", { animateInterval: -1 }), /animateInterval must be non-negative/);
+    const input = {
+      fs: { "main.d2": "a; layers: {details: {a}}" },
+      inputPath: "main.d2",
+      options: { noXMLTag: true, themeOverrides: { B1: "#123456" }, isometric: "ignored" },
+    };
+    const compiled = await d2.compile(input);
+    assert.equal(compiled.renderOptions.themeOverrides.b1, "#123456");
+    assert.equal(Object.hasOwn(compiled.renderOptions, "isometric"), false);
+    const svg = await d2.render(compiled.diagram, compiled.renderOptions);
+    assert.ok(svg.startsWith("<svg") && svg.includes("#123456"));
+    assert.equal(await d2.renderSVG(input), svg);
+
+    const ttf = originalRead(new URL("../../d2-rs-text/assets/SourceCodePro-Regular.ttf", import.meta.url));
+    const storage = new Uint8Array(ttf.length + 2);
+    storage.set(ttf, 1);
+    const font = storage.subarray(1, 1 + ttf.length);
+    const source = "hello world; layers: {details: {hello world}}";
+    const first = await d2.compile(source, { fontRegular: font, fontBold: font, fontSemibold: font });
+    assert.equal(first.diagram.fontFamily, "custom");
+    const before = await d2.render(first.diagram);
+    const details = first.diagram.layers[0];
+    const beforeLayer = await d2.render(details);
+    const saved = JSON.stringify(first.diagram);
+    assert.equal((saved.match(/"customFonts"/g) ?? []).length, 1);
+    const second = await d2.compile(source, { fontItalic: font });
+    assert.notEqual(await d2.render(second.diagram), before);
+    assert.equal(await d2.render(first.diagram), before);
+    assert.equal(await fresh.render(JSON.parse(saved)), before);
+    assert.equal(await fresh.render(details), beforeLayer);
+  } finally {
+    await Promise.all([d2.dispose(), fresh.dispose()]);
+  }
 } finally {
   fs.readFileSync = originalRead;
   WebAssembly.Module = OriginalModule;

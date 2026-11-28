@@ -22,7 +22,6 @@ oracle-fixtures = []
 [dependencies]
 base64.workspace = true
 d2-rs-render.workspace = true
-d2-rs-isometric.workspace = true
 d2-rs-layout.workspace = true
 d2-rs-elk.workspace = true
 d2-rs-editor.workspace = true

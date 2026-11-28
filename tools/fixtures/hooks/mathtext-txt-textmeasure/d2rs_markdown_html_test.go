@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/yuin/goldmark/v2/ast"
-	gmtext "github.com/yuin/goldmark/v2/text"
 )
 
 func d2rsMarkdownIO(t *testing.T, v any) string {
@@ -77,7 +76,7 @@ func TestD2RSMarkdownListGrammar(t *testing.T) {
 	out := d2rsMarkdownIO(t, &requests)
 	rows := []map[string]any{}
 	for _, r := range requests {
-		doc := markdownRenderer.Parser().Parse(gmtext.NewReader([]byte(r.Markdown)))
+		doc := markdownParser.Parse([]byte(r.Markdown))
 		nodes := []map[string]any{}
 		ids := map[ast.Node]int{}
 		err := ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
@@ -90,14 +89,14 @@ func TestD2RSMarkdownListGrammar(t *testing.T) {
 			if n.Parent() != nil {
 				parent = ids[n.Parent()]
 			}
-			if n.Type() == ast.TypeBlock {
-				v := map[string]any{"id": id, "parent": parent, "kind": n.Kind().String(), "blank_previous": n.HasBlankPreviousLines(),
+			if block, ok := n.(ast.BlockNode); ok && n.Kind() != ast.KindDocument {
+				v := map[string]any{"id": id, "parent": parent, "kind": n.Kind().String(), "blank_previous": block.HasBlankPreviousLines(),
 					"position": n.Pos(), "children": n.ChildCount()}
 				if l, ok := n.(*ast.List); ok {
 					v["tight"] = l.IsTight
 				}
 				if item, ok := n.(*ast.ListItem); ok {
-					v["offset"] = item.Offset
+					v["offset"] = item.Offset()
 				}
 				nodes = append(nodes, v)
 			}

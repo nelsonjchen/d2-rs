@@ -139,59 +139,8 @@ fn probe(
     })
 }
 
-/// os.PathError text for an open failure, as Go prints it on Unix.
-fn path_error_detail(error: &io::Error) -> String {
-    #[cfg(unix)]
-    return match error.kind() {
-        io::ErrorKind::NotFound => "no such file or directory".to_owned(),
-        io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
-        io::ErrorKind::IsADirectory => "is a directory".to_owned(),
-        _ => error.to_string(),
-    };
-    #[cfg(not(unix))]
-    error.to_string()
-}
-
-/// localfile.Unrestricted().Open: a nonblocking read-only open verified from
-/// the opened descriptor, so FIFOs, devices and directories are rejected
-/// without blocking.
-fn open_regular(path: &Path) -> Result<std::fs::File, (bool, String)> {
-    let display = path.to_string_lossy();
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path).map_err(|error| {
-        (
-            error.kind() == io::ErrorKind::NotFound,
-            format!("open {display}: {}", path_error_detail(&error)),
-        )
-    })?;
-    let info = file.metadata().map_err(|error| {
-        (
-            false,
-            format!(
-                "localfile: stat opened file {}: {}",
-                go_quote(&display),
-                path_error_detail(&error)
-            ),
-        )
-    })?;
-    if !info.is_file() {
-        return Err((
-            false,
-            format!("localfile: {} is not a regular file", go_quote(&display)),
-        ));
-    }
-    Ok(file)
-}
-
-/// imageasset.Resolver.Resolve with localfile.Unrestricted and the process
-/// network policy. `base` is the resolver's BaseDir (the input's directory).
-pub(super) fn resolve(icon: &str, base: &Path) -> Result<Outcome, String> {
+/// imageasset.Resolver.Resolve with the CLI's file and network policies.
+pub(super) fn resolve(icon: &str, base: &Path, files: &ImageLocalFiles) -> Result<Outcome, String> {
     context()?;
     if icon.is_empty() {
         return Err(source_error("classify source", "", "empty source"));
@@ -281,15 +230,20 @@ pub(super) fn resolve(icon: &str, base: &Path) -> Result<Outcome, String> {
         base.join(path)
     };
     let resolved = clean_asset_path(&joined);
+    if matches!(files, ImageLocalFiles::Denied) {
+        files
+            .policy_cache_key(&resolved)
+            .map_err(|error| source_error("classify source", &display_source(icon), error))?;
+    }
     watch::record_dependency(&resolved);
     let display = resolved.to_string_lossy().into_owned();
     let load_error = |detail: String| source_error("load", icon, detail);
-    let file = match open_regular(&resolved) {
+    let file = match files.open(&resolved) {
         Ok(file) => file,
-        Err((missing, detail)) => {
+        Err(error) => {
             context()?;
-            let message = load_error(format!("open local file {}: {detail}", go_quote(&display)));
-            return if missing {
+            let message = load_error(format!("open local file {}: {error}", go_quote(&display)));
+            return if error.unavailable {
                 Ok(Outcome::Unavailable(message))
             } else {
                 Err(message)
@@ -336,7 +290,7 @@ pub(super) fn resolver_base(source_args: &[String]) -> PathBuf {
 }
 
 fn acquire(icon: &str, base: &Path) -> Result<Acquired, String> {
-    match resolve(icon, base)? {
+    match resolve(icon, base, &local_files())? {
         Outcome::Data(resolved) => Ok(Acquired::Data(AssetData {
             bytes: resolved.bytes,
             content_type: Some(resolved.mime.to_owned()),

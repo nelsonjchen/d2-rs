@@ -381,8 +381,7 @@ fn compile_and_publish<F>(
     F: FnMut(&[String]) -> (Result<Vec<u8>, String>, DependencySet),
 {
     let mut arguments = config.render_args.clone();
-    arguments.push(format!("--target={target}"));
-    arguments.push("--watch-preview".into());
+    arguments.push(format!("--watch-preview={target}"));
     let _remote_cache_scope = use_remote_asset_cache(remote_cache);
     if let Ok(mut tracked) = TRACKED_FS_OPENED.lock() {
         tracked.clear();
@@ -969,22 +968,7 @@ fn escape_html(value: &str) -> String {
 }
 
 fn board_target_for_path(path: &str) -> String {
-    let mut board_path = path.trim_start_matches('/').to_owned();
-    if let Some((head, _)) = board_path.rsplit_once('.')
-        && !head.is_empty()
-    {
-        board_path = head.to_owned();
-    }
-    board_path = board_path.trim_end_matches("/index").to_owned();
-    if board_path == "index" {
-        board_path.clear();
-    }
-    board_path
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(percent_decode)
-        .collect::<Vec<_>>()
-        .join(".")
+    percent_decode(path.strip_prefix('/').unwrap_or(path))
 }
 
 fn percent_decode(value: &str) -> String {
@@ -1162,7 +1146,6 @@ impl WatchConfig {
         let mut input_path = None;
         let mut output_path = None;
         let mut render_flags = Vec::new();
-        let mut output_format = None;
         let mut target = None;
         let mut index = 0;
         while index < args.len() {
@@ -1196,7 +1179,6 @@ impl WatchConfig {
                 }
                 "--stdout-format" => {
                     let value = option_value(args, &mut index, flag, inline_value)?;
-                    output_format = Some(value.to_owned());
                     render_flags.push(format!("--stdout-format={value}"));
                 }
                 "--target" => {
@@ -1208,10 +1190,7 @@ impl WatchConfig {
                     let parsed = value
                         .parse::<f64>()
                         .map_err(|error| format!("invalid scale value {value:?}: {error}"))?;
-                    if !parsed.is_finite() || parsed <= 0.0 {
-                        return Err("scale must be a finite positive number".into());
-                    }
-                    scale = Some(parsed);
+                    scale = (parsed.is_finite() && parsed > 0.0).then_some(parsed);
                     render_flags.push(format!("--scale={value}"));
                 }
                 _ if is_value_flag(flag) => {
@@ -1257,20 +1236,8 @@ impl WatchConfig {
             ));
         }
         let default_output_path = output_path.clone().unwrap_or_else(|| {
-            let mut output_path = PathBuf::from(&input_path);
-            let extension = output_format
-                .as_deref()
-                .map(|value| match value.to_ascii_lowercase().as_str() {
-                    "ascii" | "txt" | "text" => "txt",
-                    "png" => "png",
-                    "gif" => "gif",
-                    "pdf" => "pdf",
-                    "pptx" | "ppt" => "pptx",
-                    _ => "svg",
-                })
-                .unwrap_or("svg");
-            output_path.set_extension(extension);
-            output_path.display().to_string()
+            super::default_output_path(&input_path)
+                .map_or_else(|| input_path.clone(), |path| path.display().to_string())
         });
         let output_title = Path::new(&default_output_path)
             .file_name()
@@ -1338,19 +1305,13 @@ fn is_value_flag(flag: &str) -> bool {
 }
 
 fn parse_scale_env() -> Result<Option<f64>, String> {
-    let Some(value) = std::env::var("SCALE").ok() else {
+    let Some(value) = super::go_env("SCALE") else {
         return Ok(None);
     };
     let scale = value
         .parse::<f64>()
         .map_err(|error| format!("invalid SCALE value {value:?}: {error}"))?;
-    if scale == -1.0 {
-        return Ok(None);
-    }
-    if !scale.is_finite() || scale <= 0.0 {
-        return Err("SCALE must be -1 or a finite positive number".into());
-    }
-    Ok(Some(scale))
+    Ok((scale.is_finite() && scale > 0.0).then_some(scale))
 }
 
 fn parse_bool(value: &str, name: &str) -> Result<bool, String> {
@@ -1377,13 +1338,13 @@ mod tests {
     #[test]
     fn watch_board_paths_match_upstream_board_path_shape() {
         assert_eq!(board_target_for_path("/"), "");
-        assert_eq!(board_target_for_path("/index"), "");
-        assert_eq!(board_target_for_path("/layers/a.svg"), "layers.a");
+        assert_eq!(board_target_for_path("/index"), "index");
+        assert_eq!(board_target_for_path("/layers/a.svg"), "layers/a.svg");
         assert_eq!(
             board_target_for_path("/layers/a/steps/one"),
-            "layers.a.steps.one"
+            "layers/a/steps/one"
         );
-        assert_eq!(board_target_for_path("/layers/a%20b.svg"), "layers.a b");
+        assert_eq!(board_target_for_path("/layers/a%20b.svg"), "layers/a b.svg");
     }
 
     #[test]

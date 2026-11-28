@@ -21,14 +21,14 @@ def row(fmt, engine, wall_ratio, rss_ratio, go_exit=0):
 
 
 class CorpusPerfSweepTests(unittest.TestCase):
-    def test_isometric_jobs_preserve_formats_engines_and_animation_flags(self):
+    def test_gif_jobs_retain_animation_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             cases = Path(tmp)
             (cases / "case.json").write_text(json.dumps({"name": "case", "script": "a"}))
             with patch.object(sweep.references, "E2E_CASES", cases):
-                normal, iso = sweep.corpus_jobs(), sweep.corpus_jobs(isometric=True)
-        self.assertEqual(len(normal), 18)
-        self.assertEqual(iso, [(*job[:4], (*job[4], "--isometric")) for job in normal])
+                jobs = sweep.corpus_jobs()
+        self.assertEqual(len(jobs), 18)
+        self.assertTrue(all("--animate-interval=125" in job[4] for job in jobs if job[3] == "gif"))
 
     def test_summary_counts_rows_over_go_and_skips_go_failures(self):
         lines = sweep.summarize([row("png", "dagre", 0.5, 1.2), row("png", "dagre", 1.5, 0.8),

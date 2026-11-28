@@ -13,7 +13,7 @@ oracle.json  -- bit-exact outputs of the pinned Go lib/geo, lib/label,
                 `go build -overlay` so the pristine checkout is not modified).
 
 Run through the fixture runner (recipes d2svg-geometry-golden and
-d2svg-geometry-oracle in tools/fixtures/renderexport-isometric.toml):
+d2svg-geometry-oracle in tools/fixtures/renderexport-geometry.toml):
     uv run --no-project python scripts/regen-fixtures.py --only 'd2svg-geometry-*'
 The outputs go to the recipe's staged paths (oracle-cache/fixtures/...), never
 into the repository. Both read the runner's pinned upstream tree; oracle builds inside the runner's upstream tree ($D2RS_UPSTREAM).

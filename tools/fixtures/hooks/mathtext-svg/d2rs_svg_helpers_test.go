@@ -108,11 +108,23 @@ func d2rsStroke(s *d2scene.Stroke) any {
 
 func d2rsStyle(s svgStyle) any {
 	dashes := append([]float64{}, s.dashes...)
-	return map[string]any{"paint": map[string]any{"visible": s.visible, "fill": d2rsPaint(s.fill), "stroke": d2rsPaint(s.stroke),
-		"fill_current": s.fillCurrent, "stroke_current": s.strokeCurrent, "color": [4]uint8{s.color.R, s.color.G, s.color.B, s.color.A},
+	fill, fillCurrent := d2rsAuthoredPaint(s.fill)
+	stroke, strokeCurrent := d2rsAuthoredPaint(s.stroke)
+	return map[string]any{"paint": map[string]any{"visible": s.visible, "fill": fill, "stroke": stroke,
+		"fill_current": fillCurrent, "stroke_current": strokeCurrent, "color": [4]uint8{s.color.R, s.color.G, s.color.B, s.color.A},
 		"fill_opacity": s.fillOpacity, "stroke_opacity": s.strokeOpacity, "stroke_width": s.strokeWidth, "cap": s.lineCap,
 		"join": s.lineJoin, "miter_limit": s.miterLimit, "dashes": dashes, "dash_offset": s.dashOffset, "fill_rule": s.fillRule},
 		"opacity": s.opacity, "display": s.display, "clip_rule": s.clipRule, "clip_path": s.clipPathID}
+}
+
+func d2rsAuthoredPaint(p *svgPaint) (any, bool) {
+	if p == nil || p.currentColor {
+		return nil, p != nil
+	}
+	if p.gradient != nil {
+		return d2rsGradient(p.gradient), false
+	}
+	return d2rsPaint(d2scene.SolidPaint{Color: p.color}), false
 }
 
 func d2rsViewport(e *svgElement) any {
@@ -132,11 +144,28 @@ func d2rsGradientStop(s *d2scene.GradientStop) any {
 	return map[string]any{"offset": s.Offset, "color": [4]uint8{s.Color.R, s.Color.G, s.Color.B, s.Color.A}}
 }
 
-func d2rsGradient(g *d2scene.LinearGradient) any {
+func d2rsGradient(g *svgGradient) any {
 	if g == nil {
 		return nil
 	}
-	return d2rsPaint(*g)
+	stops := []any{}
+	for _, stop := range g.stops {
+		stops = append(stops, d2rsGradientStop(&stop))
+	}
+	result := map[string]any{"kind": "linear", "start": [2]float64{g.startX.value, g.startY.value},
+		"end": [2]float64{g.endX.value, g.endY.value}, "stops": stops, "units": g.units,
+		"transform": d2rsMatrix(g.transform), "spread": g.spread}
+	if g.units == d2scene.UserSpaceOnUse {
+		result["coordinate_percentages"] = [4]bool{g.startX.percent, g.startY.percent, g.endX.percent, g.endY.percent}
+	}
+	if g.radial {
+		result["kind"] = "radial"
+		result["radii"] = [2]float64{g.innerRadius.value, g.outerRadius.value}
+		if g.units == d2scene.UserSpaceOnUse {
+			result["radius_percentages"] = [2]bool{g.innerRadius.percent, g.outerRadius.percent}
+		}
+	}
+	return result
 }
 
 func d2rsClip(c *compiledClipPath) any {

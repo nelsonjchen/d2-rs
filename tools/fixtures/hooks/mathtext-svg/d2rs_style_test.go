@@ -53,7 +53,7 @@ func TestD2RSSvgStyle(t *testing.T) {
 		parent := defaultSVGStyle()
 		if parentKind == 1 {
 			parent.color = color.NRGBA{R: 1, G: 2, B: 3, A: 4}
-			parent.fillCurrent, parent.strokeCurrent = true, true
+			parent.fill, parent.stroke = &svgPaint{currentColor: true}, &svgPaint{currentColor: true}
 			parent.fillOpacity, parent.strokeOpacity, parent.strokeWidth = .25, .75, 3
 			parent.lineCap, parent.lineJoin = d2scene.CapSquare, d2scene.JoinBevel
 			parent.dashes, parent.dashOffset = []float64{2, 3}, -1
@@ -62,8 +62,8 @@ func TestD2RSSvgStyle(t *testing.T) {
 		}
 		for _, values := range declarations {
 			i := svgImporter{ctx: context.Background(), source: "math", ids: map[string]*svgElement{"g": {name: "linearGradient",
-				gradient: &d2scene.LinearGradient{Start: d2scene.Point{}, End: d2scene.Point{X: 1}, Transform: d2scene.Identity(),
-					Stops: []d2scene.GradientStop{{Offset: 0, Color: color.NRGBA{R: 255, A: 255}}, {Offset: 1, Color: color.NRGBA{B: 255, A: 255}}}}},
+				gradient: &svgGradient{endX: gradientLength{value: 1}, transform: d2scene.Identity(),
+					stops: []d2scene.GradientStop{{Offset: 0, Color: color.NRGBA{R: 255, A: 255}}, {Offset: 1, Color: color.NRGBA{B: 255, A: 255}}}}},
 				"c": {name: "clipPath"}, "🙂": {name: "clipPath"}}}
 			s, err := i.computeStyle(parent, &svgElement{name: "path", declarations: values})
 			var output any

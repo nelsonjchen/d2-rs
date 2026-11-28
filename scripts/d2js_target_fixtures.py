@@ -137,8 +137,17 @@ def svg_attributes(node):
 def sdk_observation(svg: str, options) -> dict:
     root = ET.fromstring(svg)
     inner = next((c for c in root if c.tag == NS + "svg"), None)
-    frames = [{"hash": h, "index": int(i), "total_ms": int(ms)}
-              for h, i, ms in re.findall(r"animation: d2Transition-(d2-\d+)-(\d+) (\d+)ms infinite", svg)]
+    frames = []
+    for node in root.iter(NS + "g"):
+        style = node.get("style", "")
+        if not style.startswith("animation: d2Transition-"):
+            continue
+        # d2animate.Wrap sets a stepped timing function on each board frame.
+        match = re.fullmatch(r"animation: d2Transition-(d2-\d+)-(\d+) (\d+)ms steps\(1,end\) infinite", style)
+        if match is None:
+            raise ValueError(f"unexpected Go frame animation style {style!r}")
+        diagram_hash, index, total_ms = match.groups()
+        frames.append({"hash": diagram_hash, "index": int(index), "total_ms": int(total_ms)})
     out = {"attributes": svg_attributes(root), "inner_attributes": svg_attributes(inner),
            "xml": svg.startswith("<?xml"), "frames": frames}
     if not options.get("animateInterval"):

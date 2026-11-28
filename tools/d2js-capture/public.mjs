@@ -62,8 +62,7 @@ try {
     const cases = [];
     for (const c of seed(`graph-${family}.json`)) {
       const {request, result, error} = await compileCase(c);
-      if (error) throw Error(`${c.name}: ${error.message}`);
-      cases.push({name: c.name, request, graph: result.graph});
+      cases.push({name: c.name, request, graph: result?.graph ?? null, error});
     }
     write(file, {upstream_commit: commit, source_capture: "tools/d2js-capture/public.mjs (" + family + ")", cases});
   }
@@ -93,9 +92,9 @@ try {
     const cases = [];
     for (const c of seed("render-options.json")) {
       const {result, error} = await compileCase(c);
-      if (error) throw Error(`${c.name}: ${error.message}`);
       const requestWire = JSON.stringify({fs: {"index.d2": c.source}, inputPath: "index.d2", options: c.options});
-      cases.push({name: c.name, request: JSON.parse(requestWire), requestWire, renderOptions: result.renderOptions, diagram: result.diagram});
+      cases.push({name: c.name, request: JSON.parse(requestWire), requestWire,
+        renderOptions: result?.renderOptions ?? null, diagram: result?.diagram ?? null, error});
     }
     write("public-render-options-source-v090.json", {upstream_commit: commit, source_capture: "tools/d2js-capture/public.mjs (render-options)", scope: "Actual JSON.stringify CompileRequest wire bytes; capture preserves response negative zero.", cases});
   }

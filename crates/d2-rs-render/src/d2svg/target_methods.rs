@@ -7,6 +7,7 @@ use super::geo::{self, Point};
 use super::label::{self, Position};
 use super::shape;
 use super::svgpath::get_stroke_dash_attributes;
+use super::svgtext::format_float;
 use crate::target::{TargetConnection, TargetDiagram, TargetShape};
 
 pub(crate) const DEFAULT_ICON_SIZE: i64 = 32;
@@ -34,7 +35,11 @@ impl TargetShape {
         if self.stroke_dash.0 != 0.0 {
             let (dash, gap) =
                 get_stroke_dash_attributes(self.stroke_width as f64, self.stroke_dash.0);
-            out += &format!("stroke-dasharray:{dash:.6},{gap:.6};");
+            out += &format!(
+                "stroke-dasharray:{},{};",
+                format_float(dash),
+                format_float(gap)
+            );
         }
         out
     }
@@ -83,6 +88,26 @@ impl TargetShape {
     pub(crate) fn top_left(&self) -> Point {
         Point::new(self.pos.x as f64, self.pos.y as f64)
     }
+
+    /// Shape.OuterLabelBox, including the painted extent of stacked shapes.
+    pub(crate) fn outer_label_box(&self, mut bounds: geo::Box) -> geo::Box {
+        let (dx, dy) = if self.three_dee {
+            let dy = if self.shape_type == "hexagon" {
+                THREE_DEE_OFFSET / 2
+            } else {
+                THREE_DEE_OFFSET
+            };
+            (THREE_DEE_OFFSET, dy)
+        } else if self.multiple {
+            (MULTIPLE_OFFSET, MULTIPLE_OFFSET)
+        } else {
+            return bounds;
+        };
+        bounds.top_left.y -= dy as f64;
+        bounds.width += dx as f64;
+        bounds.height += dy as f64;
+        bounds
+    }
 }
 
 impl TargetConnection {
@@ -95,14 +120,20 @@ impl TargetConnection {
         }
         if stroke_dash != 0.0 {
             let (dash, gap) = get_stroke_dash_attributes(self.stroke_width as f64, stroke_dash);
-            out += &format!("stroke-dasharray:{dash:.6},{gap:.6};");
             if self.animated {
+                out += &format!("stroke-dasharray:{dash:.6},{gap:.6};");
                 let mut dash_offset = -10.0;
                 if self.src_arrow != "none" && self.dst_arrow == "none" {
                     dash_offset = 10.0;
                 }
                 out += &format!("stroke-dashoffset:{:.6};", dash_offset * (dash + gap));
                 out += &format!("animation: dashdraw {:.6}s linear infinite;", gap * 0.5);
+            } else {
+                out += &format!(
+                    "stroke-dasharray:{},{};",
+                    format_float(dash),
+                    format_float(gap)
+                );
             }
         }
         out
@@ -351,33 +382,27 @@ impl TargetDiagram {
             }
             if !s.label.is_empty() {
                 let position = Position::from_string(s.label_position_str());
-                let shape = shape::new_shape(
-                    shape::dsl_shape_to_shape_type(&s.shape_type),
-                    geo::Box::new(s.top_left(), s.width as f64, s.height as f64),
-                );
-                let mut tl = position.get_point_on_box(
-                    &shape.get_box(),
+                let mut bounds = geo::Box::new(s.top_left(), s.width as f64, s.height as f64);
+                if position.is_outside() || position.is_border() {
+                    bounds = s.outer_label_box(bounds);
+                }
+                let tl = position.get_point_on_box(
+                    &bounds,
                     label::PADDING,
                     s.label_width as f64,
                     s.label_height as f64,
                 );
-                if s.three_dee {
-                    let offset = if s.shape_type == "hexagon" {
-                        THREE_DEE_OFFSET / 2
-                    } else {
-                        THREE_DEE_OFFSET
-                    };
-                    if s.label_position_str().starts_with("OUTSIDE_RIGHT") {
-                        tl.x += offset as f64;
-                    }
-                    if s.label_position_str().starts_with("OUTSIDE_TOP") {
-                        tl.y -= offset as f64;
-                    }
+                let (mut left, mut top) = (tl.x as i64, tl.y as i64);
+                let (mut right, mut bottom) = (left + s.label_width, top + s.label_height);
+                if position.is_border() {
+                    (left, top) = (tl.x.floor() as i64, tl.y.floor() as i64);
+                    right = (tl.x + s.label_width as f64).ceil() as i64;
+                    bottom = (tl.y + s.label_height as f64).ceil() as i64;
                 }
-                x1 = x1.min(tl.x as i64);
-                y1 = y1.min(tl.y as i64);
-                x2 = x2.max(tl.x as i64 + s.label_width);
-                y2 = y2.max(tl.y as i64 + s.label_height);
+                x1 = x1.min(left);
+                y1 = y1.min(top);
+                x2 = x2.max(right);
+                y2 = y2.max(bottom);
             }
         }
         for c in self.connections_slice() {
@@ -420,7 +445,7 @@ impl TargetDiagram {
     /// Diagram.NestedBoundingBox.
     pub(crate) fn nested_go_bounding_box(&self) -> Result<((i64, i64), (i64, i64)), String> {
         let ((mut x1, mut y1), (mut x2, mut y2)) = self.go_bounding_box()?;
-        for child in self.child_boards() {
+        for child in self.child_boards().chain(self.tween_samples()) {
             let ((cx1, cy1), (cx2, cy2)) = child.nested_go_bounding_box()?;
             x1 = x1.min(cx1);
             y1 = y1.min(cy1);
@@ -433,7 +458,7 @@ impl TargetDiagram {
     /// Diagram.GetNestedCorpus.
     pub(crate) fn get_nested_corpus(&self) -> Result<String, String> {
         let mut corpus = self.get_corpus()?;
-        for child in self.child_boards() {
+        for child in self.child_boards().chain(self.tween_samples()) {
             corpus += &child.get_nested_corpus()?;
         }
         Ok(corpus)

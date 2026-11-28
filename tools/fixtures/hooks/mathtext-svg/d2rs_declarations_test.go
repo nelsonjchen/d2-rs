@@ -27,10 +27,10 @@ func TestD2RSSvgDeclarations(t *testing.T) {
 					i := svgImporter{ctx: context.Background(), source: "math"}
 					rules := []map[string]any{}
 					if hasRule {
-						i.stylesheetRules = []stylesheetRule{{class: "a", declarations: map[string]string{"fill": "green", "stroke": "white"}},
-							{class: "b", declarations: map[string]string{"fill": "pink"}}, {class: "a", declarations: map[string]string{"stroke": "yellow"}}}
+						i.stylesheetRules = []stylesheetRule{{classes: []string{"a"}, declarations: map[string]string{"fill": "green", "stroke": "white"}},
+							{classes: []string{"b"}, declarations: map[string]string{"fill": "pink"}}, {classes: []string{"a"}, declarations: map[string]string{"stroke": "yellow"}}}
 						for _, r := range i.stylesheetRules {
-							rules = append(rules, map[string]any{"class": r.class, "declarations": r.declarations})
+							rules = append(rules, map[string]any{"class": strings.Join(r.classes, ","), "declarations": r.declarations})
 						}
 					}
 					d, err := i.declarationsFor(element)

@@ -31,7 +31,7 @@ fn original_config_and_default_calls() {
 #[test]
 fn explicit_empty_palette_false_and_zero_win_and_own_their_values() {
     let mut source = LibraryConfig {
-        isometric: Some(true),
+        sketch: Some(true),
         theme_id: Some(300),
         pad: Some(42),
         theme_overrides: Some([("b1".into(), Some("red".into()))].into()),
@@ -39,7 +39,7 @@ fn explicit_empty_palette_false_and_zero_win_and_own_their_values() {
     };
     let mut c = LibraryCompileOptions::default();
     let mut r = LibraryRenderOptions {
-        isometric: Some(false),
+        sketch: Some(false),
         theme_id: Some(0),
         pad: Some(0),
         theme_overrides: Some(Default::default()),
@@ -49,7 +49,7 @@ fn explicit_empty_palette_false_and_zero_win_and_own_their_values() {
     assert_eq!(r.theme_overrides, Some(Default::default()));
     assert_eq!(r.pad, Some(0));
     assert_eq!(r.theme_id, Some(0));
-    assert_eq!(resolved.isometric, None);
+    assert_eq!(resolved.sketch, Some(false));
     source
         .theme_overrides
         .as_mut()
@@ -61,22 +61,15 @@ fn explicit_empty_palette_false_and_zero_win_and_own_their_values() {
     );
 }
 #[test]
-fn sketch_controls_only_its_own_font_default_and_conflict() {
+fn sketch_controls_the_default_font() {
     let mut c = LibraryCompileOptions::default();
-    let mut r = LibraryRenderOptions {
-        isometric: Some(true),
-        ..Default::default()
-    };
+    let mut r = LibraryRenderOptions::default();
     resolve_config(None, &mut c, &mut r).unwrap();
     assert_eq!(c.font_family, None);
     r.sketch = Some(true);
-    assert_eq!(
-        resolve_config(None, &mut c, &mut r).unwrap_err(),
-        "sketch cannot be combined with isometric rendering"
-    );
+    resolve_config(None, &mut c, &mut r).unwrap();
     assert_eq!(c.font_family.as_deref(), Some("HandDrawn"));
     c.font_family = Some("custom".into());
-    r.isometric = Some(false);
     resolve_config(None, &mut c, &mut r).unwrap();
     assert_eq!(c.font_family.as_deref(), Some("custom"));
 }

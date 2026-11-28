@@ -309,7 +309,8 @@ let customFontRejected = false;
 try {
   await d2.compile("a\n", { fontRegular: new Uint8Array([1, 2, 3]) });
 } catch (error) {
-  customFontRejected = error instanceof Error && error.message === "invalid JSON input";
+  customFontRejected = error instanceof Error &&
+    error.message === "custom fonts could not be initialized: failed to encode ttf to woff: incomplete SFNT table directory";
 }
 if (!customFontRejected) throw new Error("D2 facade did not validate custom font data");
 const importedCompiled = await d2.compile({
@@ -595,7 +596,7 @@ if (JSON.parse(runtime.getParentID()).error?.message !== "missing id argument" |
     JSON.parse(runtime.decode()).error?.message !== "missing script argument") {
   throw new Error("legacy helper missing-argument messages diverged from v0.9.0");
 }
-if (runtime.version() !== "0.9.0" || runtime.jsVersion() !== "HEAD") {
+if (runtime.version() !== "v0.10.0" || runtime.jsVersion() !== "HEAD") {
   throw new Error("version exports did not report pinned compatibility versions");
 }
 

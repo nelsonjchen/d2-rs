@@ -49,7 +49,7 @@ fn elk_sequence_lifelines_ignore_restored_grid_crossings() {
 h->sequence diagram.x->you can\n\
 you can{grid-rows:2\n\
 d{d{}}\n\
-n->sequence diagram.{class:n}}}}\n";
+n->sequence diagram{class:n}}}}\n";
     let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
         .args(["--layout=elk", "-", "-"])
         .stdin(Stdio::piped())

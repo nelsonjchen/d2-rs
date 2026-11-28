@@ -353,6 +353,10 @@ impl<'a> SizelessOptimizer<'a> {
         self.graph
     }
 
+    pub(super) fn is_idle(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
     pub(super) fn new(graph: &'a mut ArenaGraph, seed: i64) -> Self {
         Self::with_trace_root(graph, seed, None)
     }

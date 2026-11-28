@@ -1,8 +1,8 @@
 diff --git a/d2renderers/d2svgimport/compile.go b/d2renderers/d2svgimport/compile.go
-index 9b370c5e0..849535344 100644
+index fb956b489..4d049e966 100644
 --- a/d2renderers/d2svgimport/compile.go
 +++ b/d2renderers/d2svgimport/compile.go
-@@ -341,6 +341,11 @@ func (i *svgImporter) compileElement(element *svgElement) error {
+@@ -355,6 +355,11 @@ func (i *svgImporter) compileElement(element *svgElement) error {
  		element.viewportY = y
  	}
  

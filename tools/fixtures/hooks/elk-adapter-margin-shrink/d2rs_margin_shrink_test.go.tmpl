@@ -18,6 +18,18 @@ import (
 )
 
 func d2rsUpstreamMarginBlock(g *d2graph.Graph, adjustments map[*d2graph.Object]geo.Spacing) {
+	scratch := acquireScratch(g)
+	defer releaseScratch(scratch)
+	objects := scratch.objectStates
+	visits, rootRange := walkObjects(g, objects, &scratch.objects, nil)
+	for _, visit := range visits {
+		visit.state.visited = true
+		visit.state.margin = adjustments[visit.obj]
+	}
+	edgeStates := scratch.edgeStates
+	for _, edge := range g.Edges {
+		edgeStates[edge] = scratch.edgeStateValues.new()
+	}
 	// D2RS-UPSTREAM-MARGIN-BLOCK
 }
 

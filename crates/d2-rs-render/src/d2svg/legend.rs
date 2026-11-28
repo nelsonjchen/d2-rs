@@ -3,6 +3,7 @@
 // renderLegendShapeIcon, renderLegendConnectionIcon and the legend parts of
 // dimensions/Render.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::classtable::html_escape;
@@ -128,6 +129,7 @@ pub(crate) fn render_legend(
     diagram: &TargetDiagram,
     diagram_hash: &str,
     theme: Option<&Theme>,
+    defined: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     if !has_items(diagram) {
         return Ok(());
@@ -206,6 +208,7 @@ pub(crate) fn render_legend(
             &mut shape_buf,
             &mut appendix,
             diagram_hash,
+            diagram_hash,
             &icon,
             false,
             theme,
@@ -245,7 +248,7 @@ pub(crate) fn render_legend(
     for c in connections.iter().filter(|c| !c.label.is_empty()) {
         let icon_x = legend_x + LEGEND_PADDING;
         let icon_y = current_y + LEGEND_ICON_SIZE / 2;
-        buf.push_str(&legend_connection_icon(c, icon_x, icon_y, theme)?);
+        buf.push_str(&legend_connection_icon(c, icon_x, icon_y, theme, defined)?);
         let (_, h) = text_dimensions(&c.label, &c.font_family)?;
         let row_height = h.max(LEGEND_ICON_SIZE);
         let text_y = current_y + row_height / 2 + (h as f64 * 0.2) as i64;
@@ -267,6 +270,7 @@ fn legend_connection_icon(
     x: i64,
     y: i64,
     theme: Option<&Theme>,
+    defined: &mut BTreeSet<String>,
 ) -> Result<String, String> {
     let route = vec![
         Some(crate::target::HashPoint {
@@ -296,13 +300,12 @@ fn legend_connection_icon(
     };
     let legend_hash = format!("legend-{}", hash(&format!("{}-{x}-{y}", c.id)));
     let mut out = String::new();
-    let mut markers = std::collections::BTreeSet::new();
     let id_to_shape = std::collections::HashMap::new();
     draw_connection(
         &mut out,
         &legend_hash,
         &legend_conn,
-        &mut markers,
+        defined,
         &id_to_shape,
         false,
         theme,

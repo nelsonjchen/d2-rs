@@ -39,11 +39,7 @@ fn lsp_mode_returns_partial_ast_before_compilation() {
         "...@missing",
         "a: \"<>&\u{2028}\u{2029}雪\"",
     ] {
-        let output = run(
-            source,
-            &["--sketch", "--isometric", "--layout=missing", "-", "-"],
-            "1",
-        );
+        let output = run(source, &["--sketch", "--layout=missing", "-", "-"], "1");
         assert_eq!(output.status.code(), Some(42), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

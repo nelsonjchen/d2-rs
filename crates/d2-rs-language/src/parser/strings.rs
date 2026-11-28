@@ -15,7 +15,7 @@ fn literal(value: String, raw: Option<String>) -> InterpolationBox {
         ..Default::default()
     }
 }
-fn decode_escape(r: char) -> char {
+pub(crate) fn decode_escape(r: char) -> char {
     match r {
         'a' => '\u{7}',
         'b' => '\u{8}',
@@ -27,9 +27,24 @@ fn decode_escape(r: char) -> char {
         _ => r,
     }
 }
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct StringContext {
+    pub in_key: bool,
+    pub in_array: bool,
+    pub before_edge: bool,
+}
+
 impl<R: RuneReader> Parser<R> {
     /// Parse an import after `@` (or `...@`) has been consumed.
     pub fn parse_import(&mut self, spread: bool) -> d2_rs_core::ast::Import {
+        self.parse_import_in(spread, false)
+    }
+    pub(super) fn parse_import_in(
+        &mut self,
+        spread: bool,
+        in_array: bool,
+    ) -> d2_rs_core::ast::Import {
         // Upstream subtracts "$" here; its byte/column width equals "@".
         let mut start = self.position.subtract('$', self.utf16_positions);
         if spread {
@@ -46,7 +61,19 @@ impl<R: RuneReader> Parser<R> {
             pre.push(r);
             self.commit();
         }
-        let mut path = self.parse_key().and_then(|key| key.path);
+        let mut path = self
+            .parse_key_path(
+                StringContext {
+                    in_array,
+                    ..Default::default()
+                },
+                false,
+            )
+            .0
+            .and_then(|key| key.path);
+        if path.is_none() {
+            self.error(start, self.position, "import requires a path");
+        }
         if let Some(parts) = &path
             && parts.len() > 1
         {
@@ -73,6 +100,12 @@ impl<R: RuneReader> Parser<R> {
         }
     }
     pub fn parse_string(&mut self, in_key: bool) -> StringBox {
+        self.parse_string_in(StringContext {
+            in_key,
+            ..Default::default()
+        })
+    }
+    pub(super) fn parse_string_in(&mut self, context: StringContext) -> StringBox {
         let (r, newlines) = self.peek_not_space();
         if r.is_none() || newlines > 0 {
             self.rewind();
@@ -82,7 +115,9 @@ impl<R: RuneReader> Parser<R> {
         self.commit();
         match r {
             '"' => StringBox {
-                double_quoted_string: Some(Shared::new(self.parse_double_quoted_string(in_key))),
+                double_quoted_string: Some(Shared::new(
+                    self.parse_double_quoted_string(context.in_key),
+                )),
                 ..Default::default()
             },
             '\'' => StringBox {
@@ -96,38 +131,52 @@ impl<R: RuneReader> Parser<R> {
             _ => {
                 self.replay(r);
                 StringBox {
-                    unquoted_string: self.parse_unquoted_string(in_key).map(Shared::new),
+                    unquoted_string: self.parse_unquoted_string_in(context).map(Shared::new),
                     ..Default::default()
                 }
             }
         }
     }
     pub fn parse_key(&mut self) -> Option<KeyPath> {
+        self.parse_key_path(
+            StringContext {
+                before_edge: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .0
+    }
+    pub(super) fn parse_key_path(
+        &mut self,
+        mut context: StringContext,
+        allow_scoped_group: bool,
+    ) -> (Option<KeyPath>, bool) {
+        context.in_key = true;
         let mut range = Range {
             path: self.path.clone(),
             start: self.position,
             ..Default::default()
         };
         let mut path = Vec::new();
+        let mut after_dot = false;
+        let mut scoped_group = false;
         loop {
             let (r, newlines) = self.peek_not_space();
-            let Some(r) = r else {
+            if allow_scoped_group && after_dot && newlines == 0 && r == Some('(') {
+                self.commit();
+                scoped_group = true;
                 break;
-            };
-            if newlines > 0 || r == '(' {
-                self.rewind();
-                break;
-            }
-            if r == '.' {
-                continue;
             }
             self.rewind();
-            let sb = self.parse_string(true);
-            let Some(s) = sb.unbox() else {
-                break;
+            let part = if newlines == 0 && !matches!(r, None | Some('(' | '.')) {
+                self.parse_string_in(context)
+            } else {
+                StringBox::default()
             };
-            if sb.unquoted_string.is_some() && sb.scalar_bytes().starts_with(b"@") {
-                let text = sb.scalar_string();
+            let Some(s) = part.unbox() else { break };
+            if part.unquoted_string.is_some() && part.scalar_bytes().starts_with(b"@") {
+                let text = part.scalar_string();
                 self.error(
                     s.range().start,
                     s.range().end,
@@ -137,7 +186,7 @@ impl<R: RuneReader> Parser<R> {
             if path.is_empty() {
                 range.start = s.range().start;
             }
-            path.push(Some(Shared::new(sb)));
+            path.push(Some(Shared::new(part)));
             let (r, newlines) = self.peek_not_space();
             let Some(r) = r else {
                 break;
@@ -147,9 +196,10 @@ impl<R: RuneReader> Parser<R> {
                 break;
             }
             self.commit();
+            after_dot = true;
         }
         if path.is_empty() {
-            return None;
+            return (None, false);
         }
         range.end = path
             .last()
@@ -172,10 +222,13 @@ impl<R: RuneReader> Parser<R> {
                 break;
             }
         }
-        Some(KeyPath {
-            range,
-            path: Some(path.into()),
-        })
+        (
+            Some(KeyPath {
+                range,
+                path: Some(path.into()),
+            }),
+            scoped_group,
+        )
     }
     pub fn parse_substitution(&mut self, spread: bool) -> Option<Substitution> {
         let mut start = self.position.subtract('$', self.utf16_positions);
@@ -184,19 +237,30 @@ impl<R: RuneReader> Parser<R> {
                 start = start.subtract('.', self.utf16_positions);
             }
         }
+        self.consume_substitution_open()
+            .then(|| self.substitution_body(start, spread))
+    }
+    pub(super) fn consume_substitution_open(&mut self) -> bool {
         let (r, newlines) = self.peek_not_space();
-        let r = r?;
-        if newlines > 0 {
+        if newlines > 0 || r != Some('{') {
             self.rewind();
-            return None;
-        }
-        if r != '{' {
-            self.rewind();
-            self.error(start, self.reader_position, "substitutions must begin on {");
-            return None;
+            return false;
         }
         self.commit();
-        let path = self.parse_key().and_then(|k| k.path);
+        true
+    }
+    pub(super) fn substitution_body(&mut self, start: Position, spread: bool) -> Substitution {
+        let path = self
+            .parse_key_path(StringContext::default(), false)
+            .0
+            .and_then(|k| k.path);
+        if path.is_none() {
+            self.error(
+                start,
+                self.position,
+                "substitution requires a variable name",
+            );
+        }
         let (r, newlines) = self.peek_not_space();
         if r.is_none() {
             self.error(
@@ -214,7 +278,7 @@ impl<R: RuneReader> Parser<R> {
         } else {
             self.commit();
         }
-        Some(Substitution {
+        Substitution {
             range: Range {
                 path: self.path.clone(),
                 start,
@@ -222,7 +286,7 @@ impl<R: RuneReader> Parser<R> {
             },
             spread,
             path,
-        })
+        }
     }
     pub fn parse_double_quoted_string(&mut self, in_key: bool) -> DoubleQuotedString {
         let start = self.position.subtract('"', self.utf16_positions);
@@ -307,11 +371,18 @@ impl<R: RuneReader> Parser<R> {
         }
     }
     pub fn parse_unquoted_string(&mut self, in_key: bool) -> Option<UnquotedString> {
+        self.parse_unquoted_string_in(StringContext {
+            in_key,
+            ..Default::default()
+        })
+    }
+    fn parse_unquoted_string_in(&mut self, context: StringContext) -> Option<UnquotedString> {
         let start = self.position;
         let mut last_non_space = start;
         let mut decoded = String::new();
         let mut raw = String::new();
         let mut has_raw = false;
+        let mut hash_prefixed = false;
         let mut values = Vec::new();
         let mut pattern: Option<Vec<d2_rs_core::ast::ByteString>> = None;
         let mut last_pattern = 0;
@@ -336,13 +407,9 @@ impl<R: RuneReader> Parser<R> {
                 "unquoted strings cannot begin with ...@ as that's import spread syntax",
             );
         }
-        while let Some(mut r) = self.peek() {
+        while let Some(r) = self.peek() {
             if self.in_edge_group && r == ')' {
-                let (r2, newlines) = self.peek_not_space();
-                if r2.is_none()
-                    || newlines > 0
-                    || matches!(r2, Some('\n' | '#' | '{' | '}' | '[' | ']' | ':' | '.'))
-                {
+                if self.ends_edge_group() {
                     self.rewind();
                     break;
                 }
@@ -356,38 +423,43 @@ impl<R: RuneReader> Parser<R> {
                 }
                 continue;
             }
-            if matches!(r, '\n' | ';' | '#' | '{' | '}' | '[' | ']') {
+            if matches!(r, '\n' | ';' | '{' | '}') || (r == ']' && context.in_array) {
                 self.rewind();
                 break;
             }
-            if in_key {
-                if matches!(r, ':' | '.' | '<' | '>' | '&') {
+            if r == '#' {
+                if context.in_key || context.in_array || self.position != start {
                     self.rewind();
                     break;
                 }
+                let next = self.peek();
+                self.rewind();
+                if next.is_none_or(|next| is_space(next) || matches!(next, '#' | ';' | '{' | '}')) {
+                    break;
+                }
+                hash_prefixed = true;
+                self.peek();
+            }
+            if context.in_key {
+                if matches!(r, ':' | '.') {
+                    self.rewind();
+                    break;
+                }
+                if r == '<' && context.before_edge {
+                    let edge = self.starts_left_arrow(!decoded.is_empty());
+                    self.rewind();
+                    if edge {
+                        break;
+                    }
+                    self.peek();
+                }
                 if r == '-' {
-                    let Some(r2) = self.peek() else {
-                        break;
-                    };
-                    if matches!(r2, '\n' | ';' | '#' | '{' | '}' | '[' | ']') {
-                        self.rewind();
-                        self.peek();
-                        self.commit();
-                        decoded.push(r);
-                        if has_raw {
-                            raw.push(r);
-                        }
+                    let next = self.peek();
+                    self.rewind();
+                    if matches!(next, Some('-' | '>' | '*')) {
                         break;
                     }
-                    if matches!(r2, '-' | '>' | '*') {
-                        self.rewind();
-                        break;
-                    }
-                    decoded.push(r);
-                    if has_raw {
-                        raw.push(r);
-                    }
-                    r = r2;
+                    self.peek();
                 }
             }
             if r == '*' {
@@ -413,22 +485,24 @@ impl<R: RuneReader> Parser<R> {
             if !is_space(r) {
                 last_non_space = self.position;
             }
-            if !in_key && r == '$' {
-                if let Some(sub) = self.parse_substitution(false) {
-                    if !decoded.is_empty() {
-                        let spelling = if has_raw {
-                            std::mem::take(&mut raw)
-                        } else {
-                            decoded.clone()
-                        };
-                        values.push(literal(std::mem::take(&mut decoded), Some(spelling)));
-                        raw.clear();
-                        has_raw = false;
-                    }
-                    values.push(InterpolationBox {
-                        substitution: Some(Shared::new(sub)),
-                        ..Default::default()
-                    });
+            if !context.in_key && r == '$' && self.consume_substitution_open() {
+                let sub_start = last_non_space.subtract('$', self.utf16_positions);
+                if !decoded.is_empty() {
+                    let spelling = if has_raw {
+                        std::mem::take(&mut raw)
+                    } else {
+                        decoded.clone()
+                    };
+                    values.push(literal(std::mem::take(&mut decoded), Some(spelling)));
+                    has_raw = false;
+                }
+                let sub = self.substitution_body(sub_start, false);
+                values.push(InterpolationBox {
+                    substitution: Some(Shared::new(sub)),
+                    ..Default::default()
+                });
+                if hash_prefixed {
+                    last_non_space = self.position;
                 }
                 continue;
             }
@@ -464,10 +538,22 @@ impl<R: RuneReader> Parser<R> {
             decoded.push(decode_escape(r2));
             raw.push('\\');
             raw.push(r2);
+            if hash_prefixed {
+                last_non_space = self.position;
+            }
         }
         let decoded = decoded.trim_end_matches(is_space).to_owned();
         let spelling = if has_raw {
-            raw.trim_end_matches(is_space).to_owned()
+            let trimmed = raw.trim_end_matches(is_space);
+            // Keep the first escaped whitespace when the trailing backslash is unpaired.
+            let backslashes = trimmed.len() - trimmed.trim_end_matches('\\').len();
+            if backslashes % 2 == 1
+                && let Some(escaped) = raw[trimmed.len()..].chars().next()
+            {
+                raw[..trimmed.len() + escaped.len_utf8()].to_owned()
+            } else {
+                trimmed.to_owned()
+            }
         } else {
             decoded.clone()
         };
@@ -491,5 +577,34 @@ impl<R: RuneReader> Parser<R> {
             value: Some(values.into()),
             pattern: pattern.map(Into::into),
         })
+    }
+    fn ends_edge_group(&mut self) -> bool {
+        let (next, newlines) = self.peek_not_space();
+        newlines > 0
+            || next.is_none_or(|r| matches!(r, ';' | '#' | '{' | '}' | '[' | ']' | ':' | '.'))
+    }
+    fn starts_left_arrow(&mut self, has_source: bool) -> bool {
+        let mut next = self.peek();
+        if next == Some('\\') {
+            while let Some(r) = self.peek().filter(|r| is_space(*r)) {
+                if r == '\n' {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if matches!(next, Some('-' | '>' | '*')) {
+            return true;
+        }
+        if !has_source {
+            return false;
+        }
+        while next.is_some_and(|r| r != '\n' && is_space(r)) {
+            next = self.peek();
+        }
+        if self.in_edge_group && next == Some(')') {
+            return !self.ends_edge_group();
+        }
+        next.is_some_and(|r| !matches!(r, '\n' | ';' | '#' | '{' | '}' | ':' | '.' | '(' | '@'))
     }
 }

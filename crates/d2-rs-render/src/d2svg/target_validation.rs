@@ -32,6 +32,7 @@ pub(crate) fn validate(root: &TargetDiagram) -> Result<(), String> {
     // TargetDiagram owns its children by value: cycles and reused allocations
     // cannot be constructed. JSON null children must still be rejected.
     while let Some((diagram, path, depth)) = stack.pop() {
+        tween_timing(diagram, &path)?;
         font(
             diagram.font_family.as_deref(),
             &format!("{path}.fontFamily"),
@@ -75,6 +76,7 @@ pub(crate) fn validate(root: &TargetDiagram) -> Result<(), String> {
             }
         }
         for (name, children) in [
+            ("tweenFrames", &diagram.tween_frames),
             ("steps", &diagram.steps),
             ("scenarios", &diagram.scenarios),
             ("layers", &diagram.layers),
@@ -85,6 +87,20 @@ pub(crate) fn validate(root: &TargetDiagram) -> Result<(), String> {
                     let child = child
                         .as_ref()
                         .ok_or_else(|| format!("render target board {path} is nil"))?;
+                    if name == "tweenFrames"
+                        && [
+                            &child.layers,
+                            &child.scenarios,
+                            &child.steps,
+                            &child.tween_frames,
+                        ]
+                        .into_iter()
+                        .any(|boards| !crate::target::empty_boards(boards))
+                    {
+                        return Err(format!(
+                            "render target tween frame {path} must not contain other boards"
+                        ));
+                    }
                     if depth + 1 > 1024 {
                         return Err(format!(
                             "render target board tree exceeds depth 1024 at {path}"
@@ -97,6 +113,48 @@ pub(crate) fn validate(root: &TargetDiagram) -> Result<(), String> {
                     stack.push((child, path, depth + 1));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn tween_timing(diagram: &TargetDiagram, path: &str) -> Result<(), String> {
+    const MAX_TWEEN_FRAMES: usize = 120;
+    const MAX_TWEEN_DURATION_MS: i64 = 600_000;
+
+    let frames = diagram.tween_frames.as_deref().unwrap_or_default().len();
+    if frames > MAX_TWEEN_FRAMES {
+        return Err(format!(
+            "render target {path} has more than {MAX_TWEEN_FRAMES} tween frames"
+        ));
+    }
+    let duration = diagram.tween_duration_ms;
+    if duration > MAX_TWEEN_DURATION_MS
+        || duration < frames as i64
+        || (frames == 0 && duration != 0)
+    {
+        return Err(format!(
+            "render target {path} has inconsistent tween duration {duration}ms for {frames} frames"
+        ));
+    }
+    if let Some(times) = diagram
+        .tween_frame_ends_ms
+        .as_deref()
+        .filter(|times| !times.is_empty())
+    {
+        if times.len() != frames {
+            return Err(format!(
+                "render target {path} requires one end time per tween frame"
+            ));
+        }
+        let mut previous = 0;
+        for (i, &time) in times.iter().enumerate() {
+            if time <= previous || time > duration {
+                return Err(format!(
+                    "render target {path} has invalid tween frame time {time}ms at index {i}"
+                ));
+            }
+            previous = time;
         }
     }
     Ok(())

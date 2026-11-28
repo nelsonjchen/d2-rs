@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
 
 fn render(directory: &Path, flags: &[&str], output: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_d2-rs"))
@@ -10,6 +15,97 @@ fn render(directory: &Path, flags: &[&str], output: &str) -> std::process::Outpu
         .args(["input.d2", output])
         .output()
         .unwrap()
+}
+
+#[test]
+fn stdout_format_environment_applies_only_to_stdout() {
+    // d2cli/stdout_format_env_test.go and main.go preserve explicit
+    // --stdout-format, including the empty value, for both destinations.
+    let root = std::env::temp_dir().join(format!("d2-stdout-format-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("input.d2"), "a\n").unwrap();
+    let run = |value: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+            .current_dir(&root)
+            .env("D2_STDOUT_FORMAT", value)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ascii = run("TXT", &["input.d2", "-"]);
+    assert!(ascii.status.success(), "{ascii:?}");
+    assert!(ascii.stdout.starts_with("┌".as_bytes()), "{ascii:?}");
+    let named = run("invalid", &["input.d2", "named.svg"]);
+    assert!(named.status.success(), "{named:?}");
+    assert!(
+        fs::read(root.join("named.svg"))
+            .unwrap()
+            .starts_with(b"<?xml")
+    );
+    let explicit = run("invalid", &["--stdout-format=", "input.d2", "-"]);
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert!(explicit.stdout.starts_with(b"<?xml"), "{explicit:?}");
+    assert!(!run("invalid", &["input.d2", "-"]).status.success());
+    let inferred = run("invalid", &["--stdout-format=txt", "input.d2"]);
+    assert!(inferred.status.success(), "{inferred:?}");
+    assert!(
+        fs::read(root.join("input.svg"))
+            .unwrap()
+            .starts_with("┌".as_bytes())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn render_refuses_to_overwrite_input_or_its_aliases() {
+    // d2cli/export_test.go TestRefuseToOverwriteSource.
+    let root = std::env::temp_dir().join(format!("d2-same-file-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let source = b"a -> b\n";
+    fs::write(root.join("input.d2"), source).unwrap();
+    fs::hard_link(root.join("input.d2"), root.join("hard.svg")).unwrap();
+    std::os::unix::fs::symlink("input.d2", root.join("sym.svg")).unwrap();
+    for output in ["input.d2", "hard.svg", "sym.svg"] {
+        let result = render(&root, &[], output);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("input and output refer to the same file: input.d2")
+        );
+        assert_eq!(fs::read(root.join(output)).unwrap(), source);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn text_export_applies_layout_substitution_after_source_config() {
+    // d2cli/export_test.go TestTextExportHonorsSourceLayout.
+    let root = std::env::temp_dir().join(format!("d2-text-layout-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("input.d2"),
+        "vars: {d2-config: {layout-engine: tala}}\na: {top: 60; left: 30}\na -> b",
+    )
+    .unwrap();
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+            .current_dir(&root)
+            .env_remove("D2_LAYOUT")
+            .args(flags)
+            .args(["--stdout-format=txt", "input.d2", "-"])
+            .output()
+            .unwrap()
+    };
+    let configured = run(&[]);
+    assert!(configured.status.success(), "{configured:?}");
+    let explicit = run(&["--layout=tala"]);
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert_eq!(configured.stdout, explicit.stdout);
+    let dagre = run(&["--layout=DAGRE"]);
+    assert_eq!(dagre.status.code(), Some(1), "{dagre:?}");
+    assert!(String::from_utf8_lossy(&dagre.stderr).contains("layout engine \"elk\""));
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -30,6 +126,8 @@ fn render_ignores_values_that_only_other_modes_consume() {
         &["--check=false"],
         &["--check"],
         &["--debug=false"],
+        &["--scale=NaN"],
+        &["--scale=-Inf"],
     ]
     .into_iter()
     .enumerate()
@@ -51,17 +149,12 @@ fn render_ignores_values_that_only_other_modes_consume() {
 }
 
 #[test]
-fn colliding_joined_board_names_link_to_the_last_board_in_preorder() {
-    // main.go resolveLinks merges child maps in board preorder, so a literal
-    // layer "x.layers.y" and the nested x -> y share one key and the later
-    // board wins; relink then compares that raw key.
+fn links_distinguish_dotted_board_names_from_board_paths() {
+    // v0.10.0 d2cli/main.go boardLinkID and relink quote each literal name.
     let root = std::env::temp_dir().join(format!("d2-link-collide-{}", std::process::id()));
-    for (index, (layers, href)) in [
-        (r#"{"x.layers.y": {a}; x: {layers: {y: {b}}}}"#, "x/y.svg"),
-        (
-            r#"{x: {layers: {y: {b}}}; "x.layers.y": {a}}"#,
-            "x.layers.y.svg",
-        ),
+    for (index, layers) in [
+        r#"{"x.layers.y": {a}; x: {layers: {y: {b}}}}"#,
+        r#"{x: {layers: {y: {b}}}; "x.layers.y": {a}}"#,
     ]
     .into_iter()
     .enumerate()
@@ -70,13 +163,16 @@ fn colliding_joined_board_names_link_to_the_last_board_in_preorder() {
         fs::create_dir_all(&work).unwrap();
         fs::write(
             work.join("input.d2"),
-            format!("z: {{link: root.layers.x.layers.y}}\nlayers: {layers}\n"),
+            format!(
+                "z: {{link: root.layers.x.layers.y}}\nq: {{link: root.layers.\"x.layers.y\"}}\nlayers: {layers}\n"
+            ),
         )
         .unwrap();
         let result = render(&work, &[], "out.svg");
         assert!(result.status.success(), "{result:?}");
         let index_svg = fs::read_to_string(work.join("out/index.svg")).unwrap();
-        assert!(index_svg.contains(&format!("href=\"{href}\"")), "{layers}");
+        assert!(index_svg.contains("href=\"x/y.svg\""), "{layers}");
+        assert!(index_svg.contains("href=\"x.layers.y.svg\""), "{layers}");
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -149,31 +245,98 @@ fn explicit_and_environment_sketch_values_precede_source_config() {
 }
 
 #[test]
-fn paged_exports_reject_duplicate_board_ids() {
-    // d2cli/paged.go indexPagedBoards, used by PDF, PPTX and isometric paged
-    // exports; GIF and SVG board trees have no such check.
+fn paged_exports_resolve_dotted_board_links() {
+    // v0.10.0 d2cli/paged.go indexPagedBoards uses boardLinkID, including
+    // literal dots in quoted names (TestPagedLinksToDottedBoardName).
     let root = std::env::temp_dir().join(format!("d2-paged-dup-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("input.d2"),
-        "layers: {\"x.layers.y\": {a}; x: {layers: {y: {b}}}}\n",
+        "a.link: layers.\"x.layers.y\"\nlayers: {\"x.layers.y\": {a}; x: {layers: {y: {b}}}}\n",
     )
     .unwrap();
-    for (flags, output) in [
-        (&[][..], "out.pdf"),
-        (&[], "out.pptx"),
-        (&["--isometric"], "iso.pdf"),
-    ] {
-        let result = render(&root, flags, output);
-        assert_eq!(result.status.code(), Some(1), "{result:?}");
-        let error = String::from_utf8(result.stderr).unwrap();
-        assert!(
-            error.contains(
-                "failed to compile input.d2: paged board tree contains duplicate board ID \"root.layers.x.layers.y\""
-            ),
-            "{error}"
-        );
-        assert!(!root.join(output).exists());
+    for (output, signature) in [("out.pdf", &b"%PDF"[..]), ("out.pptx", &b"PK"[..])] {
+        let result = render(&root, &[], output);
+        assert!(result.status.success(), "{result:?}");
+        let bytes = fs::read(root.join(output)).unwrap();
+        assert!(bytes.starts_with(signature));
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+fn run_animation(flags: &[&str], input: &str, output: &str, stdin: Option<&str>) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+        .args(["--layout=dagre", "--animate-interval=500", "--pad=20"])
+        .args(flags)
+        .args([input, output])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(source) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn animated_document_from_stdin_writes_one_svg_to_stdout() {
+    // v0.10.0 d2cli/main.go renders frames in memory, then writes the wrapper
+    // through writeWithStatus. There is no multi-file output in this path.
+    let output = run_animation(&[], "-", "-", Some("a -> b\nlayers: {one: {c -> d}}"));
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    assert!(svg.starts_with("<?xml"));
+    assert!(svg.contains("d2Version=\"v0.10.0\""));
+    assert_eq!(svg.matches("animation: d2Transition-").count(), 2);
+
+    let empty = run_animation(&[], "-", "-", Some("layers: {one: {}}"));
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(empty.stdout.is_empty());
+}
+
+#[cfg(feature = "oracle-fixtures")]
+#[test]
+fn animated_destination_matches_upstream_cli_exit_status() {
+    let cases: Vec<serde_json::Value> = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
+        "tests/fixtures/animation-io-source-v090.json"
+    ))
+    .unwrap();
+    assert_eq!(cases.len(), 6);
+    let root = std::env::temp_dir().join(format!("d2-animation-io-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for case in cases {
+        let source = case["input"].as_str().unwrap();
+        let path = root.join("input.d2");
+        let output_path = root.join("output.svg");
+        std::fs::write(&path, source).unwrap();
+        let input = if case["stdin"] == true {
+            "-"
+        } else {
+            path.to_str().unwrap()
+        };
+        let output = if case["stdout"] == true {
+            "-"
+        } else {
+            output_path.to_str().unwrap()
+        };
+        let target = case["target"]
+            .as_str()
+            .map(|target| format!("--target={target}"));
+        let flags: Vec<_> = target.as_deref().into_iter().collect();
+        let result = run_animation(&flags, input, output, (input == "-").then_some(source));
+        assert_eq!(
+            result.status.code().map(i64::from),
+            case["expected_exit"].as_i64(),
+            "{}: {result:?}",
+            case["name"]
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -5,6 +5,8 @@ import json
 import unittest
 from pathlib import Path
 
+from fixture_recipe import cached_fixture
+
 
 def module(name):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
@@ -23,7 +25,7 @@ class CaptureGate(original.CaptureGate):
 
     def setUp(self):
         super().setUp()
-        fixture = Path(__file__).resolve().parents[1] / 'crates/d2-rs-render/tests/fixtures/svg-font-api.json'
+        fixture = cached_fixture('crates/d2-rs-render/tests/fixtures/svg-font-api.json')
         cases = json.loads(fixture.read_text())
         for path in (self.capture / 'go').glob('*.json'):
             path.unlink()

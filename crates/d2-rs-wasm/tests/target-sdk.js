@@ -13,7 +13,7 @@ export function checkTargetSvgOutcome(svg, row) {
   check(svg.startsWith("<?xml") === row.xml, "XML declaration differs");
   check(JSON.stringify(attributes(svg)) === JSON.stringify(row.attributes), "SVG attributes differ");
   check(JSON.stringify(attributes(svg, true)) === JSON.stringify(row.inner_attributes), "inner SVG attributes differ");
-  const frames = [...svg.matchAll(/animation: d2Transition-(d2-\d+)-(\d+) (\d+)ms infinite/g)].map(m => ({ hash:m[1], index:Number(m[2]), total_ms:Number(m[3]) }));
+  const frames = [...svg.matchAll(/animation: d2Transition-(d2-\d+)-(\d+) (\d+)ms steps\(1,end\) infinite/g)].map(m => ({ hash:m[1], index:Number(m[2]), total_ms:Number(m[3]) }));
   check(JSON.stringify(frames) === JSON.stringify(row.frames), "animation hash/order/timing differs");
   if (row.hash !== undefined) check(svg.includes(row.hash), "target hash differs");
   if (row.root_omits_fill) {

@@ -70,8 +70,8 @@ def provenance(args):
     expected = ["vcs.revision=" + references.SOURCE_COMMIT, "vcs.modified=false",
                 "GOARCH=" + references.host_name().split("-")[-1],
                 "\tdep\tgithub.com/alecthomas/chroma/v2\t" + chroma_version + "\t"]
-    if version != "v0.9.0" or any(item not in metadata for item in expected):
-        raise RuntimeError("Go oracle must be the pristine, host-architecture pin, stamped v0.9.0, with pinned Chroma")
+    if version != references.D2_VERSION or any(item not in metadata for item in expected):
+        raise RuntimeError(f"Go oracle must be the pristine, host-architecture pin, stamped {references.D2_VERSION}, with pinned Chroma")
     upstream = references.ROOT / references.MANIFEST["d2"]["checkout"]
     go_head = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
     if go_head != references.SOURCE_COMMIT:

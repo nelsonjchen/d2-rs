@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 
-use super::color;
+use super::color::{self, ConnectionGradient, Matrix, PathEndpoints, define_gradient};
 use super::element::{ThemableElement, Theme};
 use super::geo::{self, Point, Vector};
 use super::label::{self, Position};
@@ -223,13 +223,13 @@ pub(crate) fn render_validated(
         define_shadow_filter(&mut buf);
     }
     let root = &diagram.root;
+    let mut defined = BTreeSet::new();
     // d2svg.defineGradients, in Render's order.
     let mut define = |value: &str| {
-        if color::is_gradient(value) {
-            let svg = color::parse_gradient(value)
-                .map(|g| color::gradient_to_svg(&g))
-                .unwrap_or_default();
-            write!(buf, "<defs>{svg}</defs>").unwrap();
+        if color::is_gradient(value)
+            && let Some(gradient) = color::parse_gradient(value)
+        {
+            define_gradient(&mut buf, &mut defined, &gradient);
         }
     };
     define(&root.fill);
@@ -240,7 +240,6 @@ pub(crate) fn render_validated(
         define(&s.color);
     }
     for c in connections {
-        define(&c.stroke);
         define(c.fill_str());
     }
 
@@ -261,7 +260,6 @@ pub(crate) fn render_validated(
 
     let mut appendix_buf = String::new();
     let mut label_masks = Vec::new();
-    let mut markers = BTreeSet::new();
     let inline_theme_owned = dark_theme_id.is_none().then(|| {
         let mut theme = Theme::find(theme_id);
         theme.apply_overrides(opts.theme_overrides.as_ref());
@@ -280,7 +278,7 @@ pub(crate) fn render_validated(
                 &mut buf,
                 &isolated_diagram_hash,
                 c,
-                &mut markers,
+                &mut defined,
                 &id_to_shape,
                 sketch,
                 inline_theme,
@@ -290,6 +288,7 @@ pub(crate) fn render_validated(
                 &mut buf,
                 &mut appendix_buf,
                 &diagram_hash,
+                &isolated_diagram_hash,
                 s,
                 sketch,
                 inline_theme,
@@ -303,7 +302,13 @@ pub(crate) fn render_validated(
     buf += &appendix_buf;
     if super::legend::has_items(diagram) {
         let mut legend_buf = String::new();
-        super::legend::render_legend(&mut legend_buf, diagram, &diagram_hash, inline_theme)?;
+        super::legend::render_legend(
+            &mut legend_buf,
+            diagram,
+            &diagram_hash,
+            inline_theme,
+            &mut defined,
+        )?;
         buf += &legend_buf;
     }
 
@@ -315,13 +320,19 @@ pub(crate) fn render_validated(
     if w < 0 || h < 0 {
         return Err(invalid_padding_error(pad));
     }
-    buf += &[
-        format!(r#"<mask id="{isolated_diagram_hash}" maskUnits="userSpaceOnUse" x="{left}" y="{top}" width="{w}" height="{h}">"#),
-        format!(r#"<rect x="{left}" y="{top}" width="{w}" height="{h}" fill="white"></rect>"#),
-        label_masks.join("\n"),
-        "</mask>".to_owned(),
-    ]
-    .join("\n");
+    // Border labels and legend connections can reference the mask on an
+    // otherwise edgeless board.
+    if !connections.is_empty() || buf.contains(&format!("url(#{isolated_diagram_hash})")) {
+        write!(
+            buf,
+            r#"<mask id="{isolated_diagram_hash}" maskUnits="userSpaceOnUse" x="{left}" y="{top}" width="{w}" height="{h}"><rect x="{left}" y="{top}" width="{w}" height="{h}" fill="white"/>"#
+        )
+        .unwrap();
+        for label_mask in label_masks {
+            buf.push_str(&label_mask);
+        }
+        buf.push_str("</mask>");
+    }
 
     let mut theme_stylesheet = String::new();
     if opts.master_id.is_empty() {
@@ -485,7 +496,12 @@ fn define_shadow_filter(buf: &mut String) {
 }
 
 /// d2svg.arrowheadMarkerID.
-fn arrowhead_marker_id(diagram_hash: &str, is_target: bool, c: &TargetConnection) -> String {
+fn arrowhead_marker_id(
+    diagram_hash: &str,
+    is_target: bool,
+    c: &TargetConnection,
+    paint: &str,
+) -> String {
     let arrowhead = if is_target {
         &c.dst_arrow
     } else {
@@ -494,8 +510,8 @@ fn arrowhead_marker_id(diagram_hash: &str, is_target: bool, c: &TargetConnection
     format!(
         "mk-{diagram_hash}-{}",
         hash(&format!(
-            "{arrowhead},{is_target},{},{}",
-            c.stroke_width, c.stroke
+            "{arrowhead},{is_target},{},{paint}",
+            c.stroke_width
         ))
     )
 }
@@ -514,6 +530,8 @@ fn arrowhead_marker(
     id: &str,
     c: &TargetConnection,
     theme: Option<&Theme>,
+    paint: &str,
+    cross_paint: Option<&str>,
 ) -> String {
     let arrowhead = if is_target {
         c.dst_arrow.as_str()
@@ -521,12 +539,12 @@ fn arrowhead_marker(
         c.src_arrow.as_str()
     };
     let stroke_width = c.stroke_width as f64;
-    let (mut width, height) = arrowhead_dimensions(arrowhead, stroke_width);
+    let (width, height) = arrowhead_dimensions(arrowhead, stroke_width);
     let stroke_attr = format!(r#"stroke-width="{}""#, c.stroke_width);
     let path = match arrowhead {
         "arrow" => {
             let mut el = ThemableElement::new("polygon", theme);
-            el.fill.clone_from(&c.stroke);
+            el.fill = paint.to_owned();
             el.class_name = "connection".into();
             el.attributes.clone_from(&stroke_attr);
             el.points = if is_target {
@@ -557,7 +575,7 @@ fn arrowhead_marker(
         "unfilled-triangle" => {
             let mut el = ThemableElement::new("polygon", theme);
             el.fill = BG_COLOR.into();
-            el.stroke.clone_from(&c.stroke);
+            el.stroke = paint.to_owned();
             el.class_name = "connection".into();
             el.attributes.clone_from(&stroke_attr);
             let inset = stroke_width / 2.;
@@ -584,7 +602,7 @@ fn arrowhead_marker(
         }
         "triangle" => {
             let mut el = ThemableElement::new("polygon", theme);
-            el.fill.clone_from(&c.stroke);
+            el.fill = paint.to_owned();
             el.class_name = "connection".into();
             el.attributes.clone_from(&stroke_attr);
             el.points = if is_target {
@@ -598,7 +616,7 @@ fn arrowhead_marker(
             let mut el = ThemableElement::new("polyline", theme);
             el.fill = "none".into();
             el.class_name = "connection".into();
-            el.stroke.clone_from(&c.stroke);
+            el.stroke = paint.to_owned();
             el.attributes.clone_from(&stroke_attr);
             let s = stroke_width / 2.;
             el.points = if is_target {
@@ -611,7 +629,7 @@ fn arrowhead_marker(
         "filled-diamond" => {
             let mut el = ThemableElement::new("polygon", theme);
             el.class_name = "connection".into();
-            el.fill.clone_from(&c.stroke);
+            el.fill = paint.to_owned();
             el.attributes.clone_from(&stroke_attr);
             el.points = points(&[
                 0.,
@@ -629,7 +647,7 @@ fn arrowhead_marker(
             let mut el = ThemableElement::new("polygon", theme);
             el.class_name = "connection".into();
             el.fill = BG_COLOR.into();
-            el.stroke.clone_from(&c.stroke);
+            el.stroke = paint.to_owned();
             el.attributes.clone_from(&stroke_attr);
             el.points = if is_target {
                 points(&[
@@ -662,12 +680,12 @@ fn arrowhead_marker(
             el.cy = radius;
             if arrowhead == "filled-circle" {
                 el.r = radius - stroke_width / 2.;
-                el.fill.clone_from(&c.stroke);
+                el.fill = paint.to_owned();
                 el.class_name = "connection".into();
             } else {
                 el.r = radius - stroke_width;
                 el.fill = BG_COLOR.into();
-                el.stroke.clone_from(&c.stroke);
+                el.stroke = paint.to_owned();
             }
             el.attributes.clone_from(&stroke_attr);
             el.cx = if is_target {
@@ -709,6 +727,9 @@ fn arrowhead_marker(
                 format_float(-new_origin.x + width / 2.),
                 format_float(-new_origin.y + height / 2.)
             );
+            if let Some(paint) = cross_paint {
+                cross.stroke = paint.to_owned();
+            }
             let mut child = ThemableElement::new("path", theme);
             child.d = if is_target {
                 format!("M{} {}", p(width / 2., height / 2.), p(width, height / 2.))
@@ -717,7 +738,7 @@ fn arrowhead_marker(
             };
             let mut g = ThemableElement::new("g", theme);
             g.fill = BG_COLOR.into();
-            g.stroke.clone_from(&c.stroke);
+            g.stroke = paint.to_owned();
             g.class_name = "connection".into();
             g.attributes.clone_from(&stroke_attr);
             g.content = format!("{}{}", cross.render(), child.render());
@@ -726,7 +747,7 @@ fn arrowhead_marker(
         "filled-box" => {
             let mut el = ThemableElement::new("polygon", theme);
             el.class_name = "connection".into();
-            el.fill.clone_from(&c.stroke);
+            el.fill = paint.to_owned();
             el.attributes.clone_from(&stroke_attr);
             el.points = points(&[0., 0., 0., height, width, height, width, 0.]);
             el.render()
@@ -735,7 +756,7 @@ fn arrowhead_marker(
             let mut el = ThemableElement::new("polygon", theme);
             el.class_name = "connection".into();
             el.fill = BG_COLOR.into();
-            el.stroke.clone_from(&c.stroke);
+            el.stroke = paint.to_owned();
             el.attributes.clone_from(&stroke_attr);
             el.style = format!("{}stroke-linejoin:miter;", el.style);
             let inset = stroke_width / 2.;
@@ -766,7 +787,7 @@ fn arrowhead_marker(
                 modifier.r = offset / 2.0;
             }
             modifier.fill = BG_COLOR.into();
-            modifier.stroke.clone_from(&c.stroke);
+            modifier.stroke = paint.to_owned();
             modifier.class_name = "connection".into();
             modifier.attributes.clone_from(&stroke_attr);
             let mut child = ThemableElement::new("path", theme);
@@ -798,7 +819,7 @@ fn arrowhead_marker(
                 );
             }
             g.fill = BG_COLOR.into();
-            g.stroke.clone_from(&c.stroke);
+            g.stroke = paint.to_owned();
             g.class_name = "connection".into();
             g.attributes.clone_from(&stroke_attr);
             g.content = format!("{}{}", modifier.render(), child.render());
@@ -806,23 +827,13 @@ fn arrowhead_marker(
         }
         _ => return String::new(),
     };
-    let ref_y = height / 2.;
-    let ref_x;
-    if arrowhead == "diamond" {
-        // Go ARM64 fuses width - 0.6*sw and width/8 + 0.6*sw.
-        ref_x = if is_target {
-            (-0.6f64).mul_add(stroke_width, width)
-        } else {
-            0.6f64.mul_add(stroke_width, width / 8.)
-        };
-        width *= 1.1;
+    let ref_y = height / 2.0;
+    let ref_x = marker_ref_x(arrowhead, is_target, stroke_width, width);
+    let width = if arrowhead == "diamond" {
+        width * 1.1
     } else {
-        ref_x = if is_target {
-            (-1.5f64).mul_add(stroke_width, width)
-        } else {
-            1.5 * stroke_width
-        };
-    }
+        width
+    };
     [
         format!(
             r#"<marker id="{id}" markerWidth="{}" markerHeight="{}" refX="{}" refY="{}""#,
@@ -841,6 +852,15 @@ fn arrowhead_marker(
         "</marker>".to_owned(),
     ]
     .join(" ")
+}
+
+fn marker_ref_x(arrowhead: &str, is_target: bool, stroke_width: f64, width: f64) -> f64 {
+    match (arrowhead, is_target) {
+        ("diamond", true) => geo::go_fmsub(0.6, stroke_width, width),
+        ("diamond", false) => geo::go_fmadd(0.6, stroke_width, width / 8.0),
+        (_, true) => geo::go_fmsub(1.5, stroke_width, width),
+        (_, false) => 1.5 * stroke_width,
+    }
 }
 
 /// d2svg.arrowheadAdjustment.
@@ -893,36 +913,36 @@ fn get_arrowhead_adjustments(
 }
 
 /// d2svg.pathData.
-fn path_data(c: &TargetConnection, route: &[Point], src_adj: Point, dst_adj: Point) -> String {
+fn path_data(
+    c: &TargetConnection,
+    route: &[Point],
+    src_adj: Point,
+    dst_adj: Point,
+    mut endpoints: Option<&mut PathEndpoints>,
+) -> String {
+    let start = Point::new(route[0].x + src_adj.x, route[0].y + src_adj.y);
+    let last = route[route.len() - 1];
+    let end = Point::new(last.x + dst_adj.x, last.y + dst_adj.y);
     let f = format_float;
-    let mut path = vec![format!(
-        "M {} {}",
-        f(route[0].x + src_adj.x),
-        f(route[0].y + src_adj.y)
-    )];
-    if c.is_curve {
-        let mut i = 1;
-        while i + 3 < route.len() {
-            path.push(format!(
-                "C {} {} {} {} {} {}",
-                f(route[i].x),
-                f(route[i].y),
-                f(route[i + 1].x),
-                f(route[i + 1].y),
-                f(route[i + 2].x),
-                f(route[i + 2].y)
-            ));
-            i += 3;
+    let mut path = format!("M {} {}", f(start.x), f(start.y));
+    if let Some(endpoints) = &mut endpoints {
+        endpoints.move_to(start);
+    }
+    let mut emit = |kind, points: &[Point]| {
+        write!(&mut path, " {kind}").unwrap();
+        for point in points {
+            write!(&mut path, " {} {}", f(point.x), f(point.y)).unwrap();
+            if let Some(endpoints) = &mut endpoints {
+                endpoints.add(*point);
+            }
         }
-        path.push(format!(
-            "C {} {} {} {} {} {}",
-            f(route[i].x),
-            f(route[i].y),
-            f(route[i + 1].x),
-            f(route[i + 1].y),
-            f(route[i + 2].x + dst_adj.x),
-            f(route[i + 2].y + dst_adj.y)
-        ));
+    };
+    if c.is_curve {
+        let last = route.len() - 1;
+        for i in (1..last).step_by(3) {
+            let target = if i + 2 == last { end } else { route[i + 2] };
+            emit('C', &[route[i], route[i + 1], target]);
+        }
     } else {
         let mut i = 1;
         while i + 1 < route.len() {
@@ -937,45 +957,37 @@ fn path_data(c: &TargetConnection, route: &[Point], src_adj: Point, dst_adj: Poi
             let units = radius.min(dist / 2.);
             let prev_t = prev_vector.unit().multiply(units).to_point();
             let curr_t = curr_vector.unit().multiply(units).to_point();
-            path.push(format!(
-                "L {} {}",
-                f(prev_target.x - prev_t.x),
-                f(prev_target.y - prev_t.y)
-            ));
+            let line_end = Point::new(prev_target.x - prev_t.x, prev_target.y - prev_t.y);
+            emit('L', &[line_end]);
             if units < radius && i + 2 < route.len() {
                 let next_target = route[i + 2];
-                let next_vector =
-                    Vector::new(&[next_target.x - curr_target.x, next_target.y - curr_target.y]);
+                let next_vector = curr_target.vector_to(&next_target);
                 i += 1;
                 let next_t = next_vector.unit().multiply(units).to_point();
-                path.push(format!(
-                    "C {} {} {} {} {} {}",
-                    f(prev_target.x + prev_t.x),
-                    f(prev_target.y + prev_t.y),
-                    f(curr_target.x - next_t.x),
-                    f(curr_target.y - next_t.y),
-                    f(curr_target.x + next_t.x),
-                    f(curr_target.y + next_t.y)
-                ));
+                emit(
+                    'C',
+                    &[
+                        Point::new(prev_target.x + prev_t.x, prev_target.y + prev_t.y),
+                        Point::new(curr_target.x - next_t.x, curr_target.y - next_t.y),
+                        Point::new(curr_target.x + next_t.x, curr_target.y + next_t.y),
+                    ],
+                );
             } else {
-                path.push(format!(
-                    "S {} {} {} {}",
-                    f(prev_target.x),
-                    f(prev_target.y),
-                    f(prev_target.x + curr_t.x),
-                    f(prev_target.y + curr_t.y)
-                ));
+                // The reflected control point following a line is line_end,
+                // already visited by emit().
+                emit(
+                    'S',
+                    &[
+                        prev_target,
+                        Point::new(prev_target.x + curr_t.x, prev_target.y + curr_t.y),
+                    ],
+                );
             }
             i += 1;
         }
-        let last = route[route.len() - 1];
-        path.push(format!(
-            "L {} {}",
-            f(last.x + dst_adj.x),
-            f(last.y + dst_adj.y)
-        ));
+        emit('L', &[end]);
     }
-    path.join(" ")
+    path
 }
 
 /// d2svg.makeLabelMask.
@@ -986,7 +998,7 @@ fn make_label_mask(tl: Point, width: i64, height: i64, opacity: f64) -> String {
         "black".into()
     };
     format!(
-        r#"<rect x="{}" y="{}" width="{}" height="{height}" fill="{fill}"></rect>"#,
+        r#"<rect x="{}" y="{}" width="{}" height="{height}" fill="{fill}"/>"#,
         format_float(tl.x - 2.),
         format_float(tl.y),
         width + 4
@@ -1048,7 +1060,7 @@ fn make_border_label_mask(
         None => (x, y),
     };
     format!(
-        r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{fill}"></rect>"#,
+        r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{fill}"/>"#,
         format_float(x),
         format_float(y),
         format_float(w),
@@ -1111,7 +1123,7 @@ pub(crate) fn draw_connection(
     w: &mut String,
     diagram_hash: &str,
     c: &TargetConnection,
-    markers: &mut BTreeSet<String>,
+    defined: &mut BTreeSet<String>,
     id_to_shape: &std::collections::HashMap<&str, &TargetShape>,
     sketch: bool,
     theme: Option<&Theme>,
@@ -1130,30 +1142,83 @@ pub(crate) fn draw_connection(
         super::markup::escape_attribute(classes.join(" "))
     )
     .unwrap();
-    let mut marker_start = String::new();
-    if c.src_arrow != "none" {
-        let id = arrowhead_marker_id(diagram_hash, false, c);
-        if markers.insert(id.clone()) {
-            let marker = arrowhead_marker(false, &id, c, theme);
+    let route = c.route_points();
+    let (src_adj, dst_adj) = get_arrowhead_adjustments(c, &route, id_to_shape)?;
+    let gradient = if color::is_gradient(&c.stroke) {
+        let base = color::parse_gradient(&c.stroke).ok_or("invalid connection stroke gradient")?;
+        let gradient = ConnectionGradient::new(c, &route, base);
+        gradient.define(w, defined);
+        Some(gradient)
+    } else {
+        None
+    };
+    let stroke = gradient
+        .as_ref()
+        .map(|gradient| gradient.paint(w, defined, Matrix::IDENTITY));
+    let stroke = stroke.as_deref().unwrap_or(&c.stroke);
+    let mut endpoints = PathEndpoints::default();
+    let path = path_data(
+        c,
+        &route,
+        src_adj,
+        dst_adj,
+        (gradient.is_some() && !sketch).then_some(&mut endpoints),
+    );
+    let mut marker = |is_target: bool, arrowhead: &str| -> Result<String, String> {
+        if arrowhead == "none" || (sketch && gradient.is_some()) {
+            return Ok(String::new());
+        }
+        let mut id = arrowhead_marker_id(diagram_hash, is_target, c, stroke);
+        let world_to_endpoint = gradient.as_ref().map(|_| endpoints.placement(is_target));
+        if let Some(placement) = world_to_endpoint {
+            id.push('-');
+            id.push_str(&placement.marker_suffix());
+        }
+        if !defined.contains(&id) {
+            let (mut paint, mut cross_paint) = (None, None);
+            if let Some((gradient, placement)) = gradient.as_ref().zip(world_to_endpoint) {
+                let sw = c.stroke_width as f64;
+                let (width, height) = arrowhead_dimensions(arrowhead, sw);
+                let ref_x = marker_ref_x(arrowhead, is_target, sw, width);
+                let mut transform = Matrix::translate(ref_x, height / 2.0).mul(placement);
+                if !is_target && arrowhead.starts_with("cf-") {
+                    transform = Matrix::translate(width, height)
+                        .mul(Matrix::scale(-1.0, -1.0))
+                        .mul(transform);
+                }
+                paint = Some(gradient.paint(w, defined, transform));
+                if arrowhead == "cross" {
+                    let (x, y) = (width / 2.0, height / 2.0);
+                    let cross_transform = Matrix::translate(x, y)
+                        .mul(Matrix::rotate(-std::f64::consts::FRAC_PI_4))
+                        .mul(Matrix::translate(-x, -y))
+                        .mul(transform);
+                    cross_paint = Some(gradient.paint(w, defined, cross_transform));
+                }
+            }
+            let marker = arrowhead_marker(
+                is_target,
+                &id,
+                c,
+                theme,
+                paint.as_deref().unwrap_or(stroke),
+                cross_paint.as_deref(),
+            );
             if marker.is_empty() {
                 return Err(format!("received empty arrow head marker for: {}", c.id));
             }
             w.push_str(&marker);
+            defined.insert(id.clone());
         }
-        marker_start = format!(r#"marker-start="url(#{id})" "#);
-    }
-    let mut marker_end = String::new();
-    if c.dst_arrow != "none" {
-        let id = arrowhead_marker_id(diagram_hash, true, c);
-        if markers.insert(id.clone()) {
-            let marker = arrowhead_marker(true, &id, c, theme);
-            if marker.is_empty() {
-                return Err(format!("received empty arrow head marker for: {}", c.id));
-            }
-            w.push_str(&marker);
-        }
-        marker_end = format!(r#"marker-end="url(#{id})" "#);
-    }
+        let attr = if is_target {
+            "marker-end"
+        } else {
+            "marker-start"
+        };
+        Ok(format!(r#"{attr}="url(#{id})" "#))
+    };
+    let marker_start = marker(false, &c.src_arrow)?;
+    let marker_end = marker(true, &c.dst_arrow)?;
     if let Some(icon) = &c.icon {
         if let Some(position) = c.get_icon_position() {
             let clip = if c.icon_border_radius.0 != 0.0 {
@@ -1177,7 +1242,7 @@ pub(crate) fn draw_connection(
     let mut label_tl = Point::new(0., 0.);
     let mut label_mask = String::new();
     if !c.label.is_empty() {
-        if c.route_points().len() < 2 {
+        if route.len() < 2 {
             return Err(crate::RenderError::SourceNilPointer {
                 source_site: "d2svg.drawConnection:1136",
             }
@@ -1209,9 +1274,6 @@ pub(crate) fn draw_connection(
             );
         }
     }
-    let route = c.route_points();
-    let (src_adj, dst_adj) = get_arrowhead_adjustments(c, &route, id_to_shape)?;
-    let path = path_data(c, &route, src_adj, dst_adj);
     let mask = format!(r#"mask="url(#{diagram_hash})""#);
     let animated_class = if c.animated {
         " animated-connection"
@@ -1220,15 +1282,29 @@ pub(crate) fn draw_connection(
     };
     let both_or_neither = (c.dst_arrow == "none") == (c.src_arrow == "none");
     if sketch {
-        w.push_str(&super::sketch::connection(c, &path, &mask)?);
-        // Sketch arrowheads are rendered separately.
-        w.push_str(&super::sketch::arrowheads(c, &route, src_adj, dst_adj));
+        let attributes = super::markup::parse_attributes(&mask)?;
+        w.push_str(&super::sketch::connection_with_paint(
+            c,
+            &path,
+            &attributes,
+            stroke,
+        )?);
+        let arrows = super::sketch::arrowheads(c, &route, src_adj, dst_adj, |point, angle| {
+            gradient.as_ref().map(|gradient| {
+                gradient.paint(
+                    w,
+                    defined,
+                    Matrix::endpoint(point, angle * std::f64::consts::PI / 180.0),
+                )
+            })
+        });
+        w.push_str(&arrows);
     } else if c.animated && both_or_neither {
         let (path1, path2) = svgpath::split_path(&path, 0.5)?;
         let mut el1 = ThemableElement::new("path", theme);
         el1.d = path1;
         el1.fill = "none".into();
-        el1.stroke.clone_from(&c.stroke);
+        el1.stroke = stroke.to_owned();
         el1.class_name = format!("connection{animated_class}");
         el1.style = c.css_style() + "animation-direction: reverse;";
         el1.attributes = format!("{marker_start}{mask}");
@@ -1236,7 +1312,7 @@ pub(crate) fn draw_connection(
         let mut el2 = ThemableElement::new("path", theme);
         el2.d = path2;
         el2.fill = "none".into();
-        el2.stroke.clone_from(&c.stroke);
+        el2.stroke = stroke.to_owned();
         el2.class_name = format!("connection{animated_class}");
         el2.style = c.css_style();
         el2.attributes = format!("{marker_end}{mask}");
@@ -1245,7 +1321,7 @@ pub(crate) fn draw_connection(
         let mut el = ThemableElement::new("path", theme);
         el.d = path;
         el.fill = "none".into();
-        el.stroke.clone_from(&c.stroke);
+        el.stroke = stroke.to_owned();
         el.class_name = format!("connection{animated_class}");
         el.style = c.css_style();
         el.attributes = format!("{marker_start}{marker_end}{mask}");
@@ -1556,6 +1632,7 @@ pub(crate) fn draw_shape(
     w: &mut String,
     appendix: &mut String,
     diagram_hash: &str,
+    resource_hash: &str,
     s: &TargetShape,
     sketch: bool,
     theme: Option<&Theme>,
@@ -1570,7 +1647,7 @@ pub(crate) fn draw_shape(
     // This clipPath must be defined outside the shape's `g` element.
     if s.border_radius != 0 && matches!(s.shape_type.as_str(), "class" | "sql_table") {
         w.push_str(&super::classtable::clip_path_for_border_radius(
-            diagram_hash,
+            resource_hash,
             s,
         ));
     }
@@ -1578,7 +1655,7 @@ pub(crate) fn draw_shape(
     let mut icon_clip_path_id = String::new();
     if s.icon_border_radius != 0 && s.shape_type == "image" {
         icon_border_radius = icon_border_radius.min(s.width.min(s.height) / 2);
-        icon_clip_path_id = format!("{diagram_hash}-{}-icon", svg_id(&s.id));
+        icon_clip_path_id = format!("{resource_hash}-{}-icon", svg_id(&s.id));
         w.push_str(&apply_icon_border_radius(
             &icon_clip_path_id,
             s,
@@ -1639,9 +1716,9 @@ pub(crate) fn draw_shape(
                     super::sketch::table(s)?
                 });
             } else if s.shape_type == "class" {
-                super::classtable::draw_class(w, diagram_hash, s, theme)?;
+                super::classtable::draw_class(w, resource_hash, s, theme)?;
             } else {
-                super::classtable::draw_table(w, diagram_hash, s, theme)?;
+                super::classtable::draw_table(w, resource_hash, s, theme)?;
             }
             add_appendix_items(appendix, diagram_hash, s, sh.as_ref(), markdown)?;
             w.push_str("</g>");
@@ -1678,7 +1755,7 @@ pub(crate) fn draw_shape(
                     ));
                 }
                 if sketch {
-                    w.push_str(&super::sketch::double_oval(s, diagram_hash)?);
+                    w.push_str(&super::sketch::double_oval(s, resource_hash)?);
                 } else {
                     w.push_str(&render_double_oval(
                         tl,
@@ -1705,7 +1782,7 @@ pub(crate) fn draw_shape(
                     ));
                 }
                 if sketch {
-                    w.push_str(&super::sketch::oval(s, diagram_hash)?);
+                    w.push_str(&super::sketch::oval(s, resource_hash)?);
                 } else {
                     w.push_str(&render_oval(
                         tl,
@@ -1727,7 +1804,7 @@ pub(crate) fn draw_shape(
                 f64::MAX
             };
             if s.three_dee {
-                w.push_str(&render_3d_rect(diagram_hash, s, theme));
+                w.push_str(&render_3d_rect(resource_hash, s, theme));
             } else {
                 let rect = |x: f64, y: f64, w2: f64, h2: f64, fill: &str, pattern: &str| {
                     let mut el = ThemableElement::new("rect", theme);
@@ -1749,11 +1826,11 @@ pub(crate) fn draw_shape(
                         w.push_str(&rect(x + 10., y - 10., width, height, &fill, "").render());
                     }
                     if sketch {
-                        w.push_str(&super::sketch::rect(s, diagram_hash)?);
+                        w.push_str(&super::sketch::rect(s, resource_hash)?);
                     } else {
                         let mut el = rect(x, y, width, height, &fill, fill_pattern);
                         if border_label {
-                            el.mask = format!("url(#{diagram_hash})");
+                            el.set_mask_url(resource_hash);
                         }
                         w.push_str(&el.render());
                     }
@@ -1775,7 +1852,7 @@ pub(crate) fn draw_shape(
                         );
                     }
                     if sketch {
-                        w.push_str(&super::sketch::double_rect(s, diagram_hash)?);
+                        w.push_str(&super::sketch::double_rect(s, resource_hash)?);
                     } else {
                         w.push_str(&rect(x, y, width, height, &fill, fill_pattern).render());
                         w.push_str(
@@ -1793,7 +1870,7 @@ pub(crate) fn draw_shape(
                 }
             }
         }
-        "hexagon" if s.three_dee => w.push_str(&render_3d_hexagon(diagram_hash, s, theme)),
+        "hexagon" if s.three_dee => w.push_str(&render_3d_hexagon(resource_hash, s, theme)),
         "text" | "code" => {}
         _ => {
             if s.multiple {
@@ -1811,7 +1888,7 @@ pub(crate) fn draw_shape(
             if sketch {
                 w.push_str(&super::sketch::paths(
                     s,
-                    diagram_hash,
+                    resource_hash,
                     &sh.get_svg_path_data(),
                 )?);
             } else {
@@ -1822,7 +1899,7 @@ pub(crate) fn draw_shape(
                 el.style.clone_from(&style);
                 // drawShape's hexagon branch never masks border labels.
                 if border_label && s.shape_type != "hexagon" {
-                    el.mask = format!("url(#{diagram_hash})");
+                    el.set_mask_url(resource_hash);
                 }
                 for d in sh.get_svg_path_data() {
                     el.d = d;
@@ -1867,22 +1944,7 @@ pub(crate) fn draw_shape(
             position = Position::InsideMiddleCenter;
         }
         let b = if position.is_outside() || position.is_border() {
-            let mut b = sh.get_box();
-            if s.three_dee {
-                let offset_y = if s.shape_type == "hexagon" {
-                    THREE_DEE_OFFSET / 2
-                } else {
-                    THREE_DEE_OFFSET
-                };
-                b.top_left.y -= offset_y as f64;
-                b.height += offset_y as f64;
-                b.width += THREE_DEE_OFFSET as f64;
-            } else if s.multiple {
-                b.top_left.y -= MULTIPLE_OFFSET as f64;
-                b.height += MULTIPLE_OFFSET as f64;
-                b.width += MULTIPLE_OFFSET as f64;
-            }
-            b
+            s.outer_label_box(sh.get_box())
         } else {
             sh.get_inner_box()
         };

@@ -34,7 +34,7 @@ if __name__ == "__main__":
             if mutation == "layer": options["target"] = "layers.differential_layer"
             for probability, key, value in ((12, "darkThemeID", 200), (10, "center", True),
                     (12, "scale", 0.5), (16, "forceAppendix", True), (12, "noXMLTag", True),
-                    (12, "salt", "differential"), (100, "isometric", True), (30, "ascii", True)):
+                    (12, "salt", "differential"), (100, "scale", 0.2), (30, "ascii", True)):
                 if option_rng.randrange(probability) == 0: options[key] = value
             if options.get("ascii"): options["asciiMode"] = option_rng.choice(("standard", "extended"))
             if option_rng.randrange(4) == 0: options["themeID"] = option_rng.choice((1, 3, 4, 5, 100, 101, 300, 301))
@@ -126,7 +126,7 @@ classes: {
         if name.startswith("fixed:review-"):
             jobs.append(dict(name=name, source=source, mutation="original", options={"layout": "dagre"}))
     for options in ({"darkThemeID": 200}, {"scale": 0.5}, {"center": True},
-                    {"ascii": True, "asciiMode": "standard"}, {"isometric": True},
+                    {"ascii": True, "asciiMode": "standard"},
                     {"target": "layers.differential_layer"}):
         jobs.append(dict(name="fixed:options-" + next(iter(options)), mutation="original",
                          source="a -> b\nlayers: {differential_layer: {c -> d}}\n", options=options))

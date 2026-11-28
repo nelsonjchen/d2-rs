@@ -43,7 +43,7 @@ func TestD2RSPositionedTooltip(t *testing.T) {
 					diagram := &d2target.Diagram{Shapes: []d2target.Shape{s}, FontFamily: &font, MonoFontFamily: &mono}
 					topLeft, bottomRight := diagram.BoundingBox()
 					markdown := newMarkdownRenderer(&font, &mono, nil)
-					layout, layoutErr := markdown.layout(text, family, d2fonts.FONT_SIZE_M)
+					layout, layoutErr := markdown.layout(text, family, d2fonts.FONT_SIZE_M, nil)
 					row := map[string]any{"name": name, "shape": s, "top_left": topLeft, "bottom_right": bottomRight, "layout": layout, "layout_error": "", "render_error": ""}
 					if layoutErr != nil {
 						row["layout_error"] = layoutErr.Error()

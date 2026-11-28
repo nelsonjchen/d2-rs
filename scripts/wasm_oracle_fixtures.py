@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import fixture_recipe  # noqa: E402
 import upstream_overlay  # noqa: E402
+import references  # noqa: E402
 
 
 def load(script: Path):
@@ -43,7 +44,6 @@ def scoreboard(args):
     work = fixture_recipe.workdir()
     upstream_overlay.redirect(work / "overlay")
     score = load(ROOT / args.script)
-    score = getattr(score, "base", score)  # wasm-isometric configures the admission module
     capture = work / "capture"
     score.capture_original(capture)
     cases = score.verify(capture)
@@ -80,7 +80,7 @@ def legacy(args):
     env = dict(os.environ, GOOS="js", GOARCH="wasm", GOMAXPROCS="1", TMPDIR=str(capture / "tmp"),
                D2RS_WASM_REGRESSION_INPUT=str(requests), D2RS_WASM_REGRESSION_OUTPUT=str(capture / "responses.json"))
     result = cli.bounded_run(["go", "test", "./d2js/d2wasm", "-exec", "bash " + str(wasm.wasm_exec(env)),
-                              "-ldflags=-X github.com/d2lang/d2/lib/version.Version=v0.9.0",
+                              "-ldflags", references.VERSION_LDFLAGS,
                               "-run", "^TestD2rsRefreshLegacyWASM$", "-json", "-count=1"],
                              env, capture, capture / "go.jsonl", 600)
     if result != dict(exit=0, failure=None):

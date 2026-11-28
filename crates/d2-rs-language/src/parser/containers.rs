@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //! Map/array recovery and value dispatch from pinned d2parser/parse.go.
+use super::strings::StringContext;
 use super::*;
 use d2_rs_core::ast::{
     Array, ArrayNodeBox, Boolean, Child, Map, MapNodeBox, Node, Null, Number, Scalar, Shared,
@@ -20,7 +21,7 @@ fn equal_keyword(value: &str, keyword: &str) -> bool {
         })
         .eq(keyword.chars())
 }
-fn quote_rune(r: char) -> String {
+pub(super) fn quote_rune(r: char) -> String {
     let body = match r {
         '\u{7}' => "\\a".into(),
         '\u{8}' => "\\b".into(),
@@ -40,6 +41,9 @@ fn quote_rune(r: char) -> String {
 }
 impl<R: RuneReader> Parser<R> {
     pub fn parse_value(&mut self) -> ValueBox {
+        self.parse_value_in(false)
+    }
+    fn parse_value_in(&mut self, in_array: bool) -> ValueBox {
         let (r, newlines) = self.peek_not_space();
         if r.is_none() || newlines > 0 {
             self.rewind();
@@ -62,14 +66,17 @@ impl<R: RuneReader> Parser<R> {
             }
             '@' => {
                 return ValueBox {
-                    import: Some(Shared::new(self.parse_import(false))),
+                    import: Some(Shared::new(self.parse_import_in(false, in_array))),
                     ..Default::default()
                 };
             }
             _ => {}
         }
         self.replay(r);
-        let strings = self.parse_string(false);
+        let strings = self.parse_string_in(StringContext {
+            in_array,
+            ..Default::default()
+        });
         if strings.double_quoted_string.is_some() {
             return ValueBox {
                 double_quoted_string: strings.double_quoted_string,
@@ -91,8 +98,24 @@ impl<R: RuneReader> Parser<R> {
         let Some(unquoted) = strings.unquoted_string else {
             return ValueBox::default();
         };
-        let text = unquoted.read().scalar_string().into_owned();
-        let range = unquoted.read().range.clone();
+        let string = unquoted.read();
+        let literal = string
+            .value
+            .as_ref()
+            .filter(|parts| parts.len() == 1)
+            .and_then(|parts| parts.get(0))
+            .and_then(|part| part.read().string.clone());
+        let Some(literal) = literal else {
+            drop(string);
+            return ValueBox {
+                unquoted_string: Some(unquoted),
+                ..Default::default()
+            };
+        };
+        let text = literal.read();
+        let text = text.to_text();
+        let range = string.range.clone();
+        drop(string);
         if equal_keyword(&text, "null") {
             return ValueBox {
                 null: Some(Shared::new(Null { range })),
@@ -121,7 +144,7 @@ impl<R: RuneReader> Parser<R> {
             return ValueBox {
                 number: Some(Shared::new(Number {
                     range,
-                    raw: text,
+                    raw: text.into_owned(),
                     value: Some(Shared::new(value)),
                 })),
                 ..Default::default()
@@ -132,8 +155,7 @@ impl<R: RuneReader> Parser<R> {
             ..Default::default()
         }
     }
-    // Some(empty box) is meaningful: a recognized spread may yield nil.
-    fn special_node(&mut self, r: char) -> Option<MapNodeBox> {
+    fn special_node(&mut self, r: char, in_array: bool) -> Option<MapNodeBox> {
         match r {
             '#' => {
                 return Some(MapNodeBox {
@@ -157,26 +179,18 @@ impl<R: RuneReader> Parser<R> {
                 });
             }
             '.' => {
-                let (text, eof) = self.peek_n(2);
-                if eof {
-                    return None;
-                }
-                if text != ".." {
-                    self.rewind();
-                    return None;
-                }
-                let next = self.peek()?;
-                if next == '$' {
-                    self.commit();
+                let start = self.position.subtract('.', self.utf16_positions);
+                let (prefix, eof) = self.peek_n(3);
+                if !eof && prefix == "..$" && self.consume_substitution_open() {
                     return Some(MapNodeBox {
-                        substitution: self.parse_substitution(true).map(Shared::new),
+                        substitution: Some(Shared::new(self.substitution_body(start, true))),
                         ..Default::default()
                     });
                 }
-                if next == '@' {
+                if !eof && prefix == "..@" {
                     self.commit();
                     return Some(MapNodeBox {
-                        import: Some(Shared::new(self.parse_import(true))),
+                        import: Some(Shared::new(self.parse_import_in(true, in_array))),
                         ..Default::default()
                     });
                 }
@@ -228,7 +242,7 @@ impl<R: RuneReader> Parser<R> {
                 }
                 break;
             }
-            let node = if let Some(node) = self.special_node(r) {
+            let node = if let Some(node) = self.special_node(r, false) {
                 node
             } else {
                 self.replay(r);
@@ -317,11 +331,11 @@ impl<R: RuneReader> Parser<R> {
             if r == ']' {
                 break;
             }
-            let node = if let Some(special) = self.special_node(r) {
+            let node = if let Some(special) = self.special_node(r, true) {
                 ArrayNodeBox::from_child(special.unbox())
             } else {
                 self.replay(r);
-                let value = self.parse_value();
+                let value = self.parse_value_in(true);
                 if let Some(unquoted) = &value.unquoted_string {
                     let unquoted = unquoted.read();
                     let substitution = unquoted
@@ -337,7 +351,6 @@ impl<R: RuneReader> Parser<R> {
                         );
                     }
                 }
-                // Upstream omits Suspension when transferring fields to ArrayNodeBox.
                 ArrayNodeBox {
                     null: value.null,
                     boolean: value.boolean,

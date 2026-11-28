@@ -52,28 +52,55 @@ fn base_options(stroke_width: f64) -> Options {
     }
 }
 
-/// patternassets.StreaksSVG, already formatted with its three `%s` verbs.
-fn streaks_svg(luminance_category: &str, diagram_hash: &str, fill: &str) -> String {
-    format!(
-        "<pattern id=\"streaks-{luminance_category}-{diagram_hash}\" x=\"0\" y=\"0\" width=\"100\" height=\"100\" patternUnits=\"userSpaceOnUse\">\n    <path fill=\"{fill}\" fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"{}\" />\n</pattern>\n",
-        crate::patternassets::streak_path()
-    )
-}
-
-/// sketch.go `DefineFillPatterns`: reusable streak overlays, defined only when
-/// the (already written) buffer references them.
+/// sketch.go `DefineSharedFillPatterns`: define the referenced streak inks
+/// and reuse their geometry when more than one ink is needed.
 pub(crate) fn define_fill_patterns(buf: &mut String, diagram_hash: &str) {
-    let source = buf.clone();
-    buf.push_str("<defs>");
-    for (category, fill) in [
+    let inks = [
         ("bright", "rgba(0, 0, 0, 0.1)"),
         ("normal", "rgba(0, 0, 0, 0.16)"),
         ("dark", "rgba(0, 0, 0, 0.32)"),
         ("darker", "rgba(255, 255, 255, 0.24)"),
-    ] {
-        if source.contains(&format!("url(#streaks-{category}-{diagram_hash})")) {
-            buf.push_str(&streaks_svg(category, diagram_hash, fill));
+    ];
+    let used: Vec<_> = inks
+        .into_iter()
+        .filter_map(|(category, ink)| {
+            let id = format!("streaks-{category}-{diagram_hash}");
+            buf.contains(&format!("url(#{id})")).then_some((id, ink))
+        })
+        .collect();
+    if used.is_empty() {
+        return;
+    }
+    let path_data = crate::patternassets::streak_path();
+    let share_path = used.len() > 1;
+    buf.push_str("<defs>");
+    if share_path {
+        write!(
+            buf,
+            r#"<path id="streak-path-{diagram_hash}" d="{path_data}" fill-rule="evenodd" clip-rule="evenodd" />"#
+        )
+        .unwrap();
+    }
+    for (id, ink) in used {
+        write!(
+            buf,
+            r#"<pattern id="{id}" patternUnits="userSpaceOnUse" width="100" height="100">"#
+        )
+        .unwrap();
+        if share_path {
+            write!(
+                buf,
+                r##"<use href="#streak-path-{diagram_hash}" xlink:href="#streak-path-{diagram_hash}" fill="{ink}" />"##
+            )
+            .unwrap();
+        } else {
+            write!(
+                buf,
+                r#"<path d="{path_data}" fill="{ink}" fill-rule="evenodd" clip-rule="evenodd" />"#
+            )
+            .unwrap();
         }
+        buf.push_str("</pattern>");
     }
     buf.push_str("</defs>");
 }
@@ -400,6 +427,15 @@ pub(crate) fn connection_with_attributes(
     path: &str,
     attributes: &[super::markup::Attribute],
 ) -> Result<String, String> {
+    connection_with_paint(c, path, attributes, &c.stroke)
+}
+
+pub(crate) fn connection_with_paint(
+    c: &TargetConnection,
+    path: &str,
+    attributes: &[super::markup::Attribute],
+    stroke: &str,
+) -> Result<String, String> {
     let mut seen = std::collections::HashSet::from(["class", "d", "fill", "stroke", "style"]);
     for attribute in attributes {
         let name = attribute.name();
@@ -423,7 +459,7 @@ pub(crate) fn connection_with_attributes(
             let mut el = ThemableElement::new("path", None);
             el.d = d;
             el.fill = "none".into();
-            el.stroke.clone_from(&c.stroke);
+            el.stroke = stroke.to_owned();
             el.class_name = format!("connection{animated_class}");
             el.style = c.css_style();
             el.add_attributes(attributes.iter().cloned());
@@ -453,7 +489,7 @@ pub(crate) fn connection_with_attributes(
     let mut output = String::new();
     let mut el = ThemableElement::new("path", None);
     el.fill = "none".into();
-    el.stroke.clone_from(&c.stroke);
+    el.stroke = stroke.to_owned();
     el.class_name = format!("connection{animated_class}");
     el.style = c.css_style();
     el.add_attributes(attributes.iter().cloned());
@@ -866,14 +902,15 @@ fn arrowhead_drawable(
 
 /// One end of sketch.go `Arrowheads`; `None` is the source's early `"", nil`.
 fn arrowhead_paths(
-    c: &TargetConnection,
+    stroke_width: i64,
+    stroke: &str,
     arrowhead: &str,
     at: Point,
     angle: f64,
     out: &mut Vec<String>,
 ) -> Option<()> {
     let mut g = new_generator();
-    let (arrow, extra) = arrowhead_drawable(&mut g, arrowhead, &c.stroke, c.stroke_width)?;
+    let (arrow, extra) = arrowhead_drawable(&mut g, arrowhead, stroke, stroke_width)?;
     let transform = format!(
         r#"transform="translate({:.6} {:.6}) rotate({})""#,
         at.x,
@@ -903,13 +940,24 @@ pub(crate) fn arrowheads(
     route: &[Point],
     src_adj: Point,
     dst_adj: Point,
+    mut gradient_paint: impl FnMut(Point, f64) -> Option<String>,
 ) -> String {
     let mut arrow_paths = Vec::new();
     if c.src_arrow != "none" {
         let starting = geo::Segment::new(route[0], route[1]);
         let angle = starting.to_vector().reverse().degrees();
         let at = Point::new(starting.start.x + src_adj.x, starting.start.y + src_adj.y);
-        if arrowhead_paths(c, &c.src_arrow, at, angle, &mut arrow_paths).is_none() {
+        let paint = gradient_paint(at, angle);
+        if arrowhead_paths(
+            c.stroke_width,
+            paint.as_deref().unwrap_or(&c.stroke),
+            &c.src_arrow,
+            at,
+            angle,
+            &mut arrow_paths,
+        )
+        .is_none()
+        {
             return String::new();
         }
     }
@@ -918,7 +966,17 @@ pub(crate) fn arrowheads(
         let ending = geo::Segment::new(route[length - 2], route[length - 1]);
         let angle = ending.to_vector().degrees();
         let at = Point::new(ending.end.x + dst_adj.x, ending.end.y + dst_adj.y);
-        if arrowhead_paths(c, &c.dst_arrow, at, angle, &mut arrow_paths).is_none() {
+        let paint = gradient_paint(at, angle);
+        if arrowhead_paths(
+            c.stroke_width,
+            paint.as_deref().unwrap_or(&c.stroke),
+            &c.dst_arrow,
+            at,
+            angle,
+            &mut arrow_paths,
+        )
+        .is_none()
+        {
             return String::new();
         }
     }

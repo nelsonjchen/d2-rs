@@ -1,6 +1,6 @@
 # Go CLI oracle fixtures for crates/d2-rs-cli (also read by d2-rs-wasm):
 # the pinned Go `d2` command, built from the runner's patched upstream tree
-# with version stamp v0.9.0 (the version d2-rs reports), run on the
+# with the manifest's version stamp, run on the
 # hand-composed requests of the historical v0.9.0-era witness scripts. See
 # scripts/cli_go_fixtures.py for the request sources and docs/FIXTURES.md.
 #
@@ -93,21 +93,11 @@ argv = ["{python}", "scripts/cli_go_fixtures.py", "version-flags"]
 
 [[recipe]]
 name = "cli-sanity-svg"
-description = "Upstream sanity/basic/dagre golden SVG stamped v0.9.0"
+description = "Upstream sanity/basic/dagre golden SVG stamped with the pinned version"
 outputs = ["crates/d2-rs-cli/tests/fixtures/sanity-basic-dagre-v090.svg"]
 argv = ["{python}", "scripts/cli_go_fixtures.py", "sanity-svg"]
 key_deps.go_toolchain = false
 key_deps.upstream_paths = ["e2etests/testdata/sanity/basic/dagre/sketch.exp.svg"]
-
-[[recipe]]
-name = "cli-isometric-hash"
-description = "Diagram.Bytes() behind the isometric SVG hash for the root board and the whole board tree"
-outputs = ["crates/d2-rs-cli/tests/fixtures/isometric-root-hash-master.bytes", "crates/d2-rs-cli/tests/fixtures/isometric-tree-hash-master.bytes"]
-argv = ["{python}", "scripts/cli_go_fixtures.py", "isometric-hash"]
-
-# Upstream test-call observations (scripts/cli_go_api_fixtures.py): pinned Go
-# tests with their calls routed through env-gated hooks, supplied as go
-# -overlay entries; the original assertions stay active.
 
 [[recipe]]
 name = "cli-board-output-unicode"

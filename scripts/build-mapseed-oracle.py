@@ -16,7 +16,6 @@ usage: build-mapseed-oracle.py [--output PATH]
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -34,9 +33,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     source = references.verify_source()
     toolchain = references.MANIFEST["d2"]["go_toolchain"]
-    env = {**os.environ, "GOTOOLCHAIN": toolchain,
-           "GOMODCACHE": str(references.REFERENCE / "go-mod/pkg/mod"),
-           "GOCACHE": str(references.REFERENCE / "go-build"), "GOFLAGS": "-mod=readonly"}
+    env = references.release_go_env()
     version = subprocess.check_output(["go", "env", "GOVERSION"], env=env, text=True).strip()
     if version != toolchain:
         raise RuntimeError(f"Go toolchain {version} is not the pinned {toolchain}")
@@ -44,8 +41,7 @@ def main(argv=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mapseed-") as scratch:
         overlay = mapseed.runtime_overlay(scratch, env)
-        subprocess.run(["go", "build", "-overlay", str(overlay),
-                        "-ldflags", "-X github.com/d2lang/d2/lib/version.Version=v0.9.0",
+        subprocess.run(["go", "build", *references.RELEASE_BUILD_FLAGS, "-overlay", str(overlay),
                         "-o", str(output), "."], cwd=source, env=env, check=True, timeout=900)
     references.verify_source()
     record = {"source_commit": references.SOURCE_COMMIT, "go_toolchain": toolchain,

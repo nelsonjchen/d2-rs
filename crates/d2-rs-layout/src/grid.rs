@@ -59,6 +59,7 @@ const GRID_MIN_THRESHOLD_ATTEMPTS: usize = 1;
 const GRID_MAX_THRESHOLD_ATTEMPTS: usize = 3;
 const GRID_ATTEMPT_LIMIT: usize = 100_000;
 const GRID_SKIP_LIMIT: usize = 10_000_000;
+const GRID_MAX_REPEATED_PASSES: usize = 1 << 24;
 
 #[derive(Clone, Copy, Debug)]
 struct GridScopeConfig {
@@ -744,9 +745,9 @@ fn apply_scope(
     children: Vec<NodeId>,
     config: GridScopeConfig,
 ) {
-    let margins = prepare_grid_objects(graph, result, scope, &children);
+    let cells = prepare_grid_objects(graph, result, scope, &children);
     if let Some(axis) = config.dynamic_axis {
-        apply_dynamic_scope(graph, result, scope, children, config, axis, margins);
+        apply_dynamic_scope(graph, result, scope, children, config, axis, cells);
         return;
     }
     // The document root is synthetic in D2 and does not draw a container
@@ -950,7 +951,7 @@ fn apply_scope(
             }
         }
     }
-    finish_grid_objects(graph, result, &children, &margins, &mut deltas);
+    finish_grid_objects(graph, result, &children, &cells, &mut deltas);
     apply_grid_label_states(graph, result, scope, &children);
     if scope.is_none() {
         update_grid_routes(graph, result, scope, &deltas);
@@ -1020,7 +1021,7 @@ fn apply_dynamic_scope(
     children: Vec<NodeId>,
     config: GridScopeConfig,
     axis: DynamicAxis,
-    margins: BTreeMap<NodeId, Insets>,
+    cells: Vec<Option<GridCellMeasurement>>,
 ) {
     let horizontal_gap = config
         .horizontal_gap
@@ -1300,7 +1301,7 @@ fn apply_dynamic_scope(
             }
         }
     }
-    finish_grid_objects(graph, result, &children, &margins, &mut deltas);
+    finish_grid_objects(graph, result, &children, &cells, &mut deltas);
     apply_grid_label_states(graph, result, scope, &children);
     update_grid_routes(graph, result, scope, &deltas);
 }
@@ -1311,20 +1312,19 @@ fn apply_dynamic_scope(
 /// the layout crate depend on the renderer's path implementation.
 pub(super) fn grid_shape_size(node: &d2_rs_core::Node, content: Size, existing: Size) -> Size {
     let mut size = shape_dimensions_to_fit(node.shape, content);
+    // SizeToContent treats authored grid dimensions as minimums. Prefer the
+    // source dimensions over the temporary box from the parent layout.
     if node.fixed_width {
-        // The first parent TALA pass can resize a shaped grid placeholder
-        // while it still contains its authored children.  D2's nested-grid
-        // extraction keeps the declared fixed dimension when the grid is
-        // later fitted, so use that source value instead of the temporary
-        // pre-extraction box.
-        size.width = node
+        let declared_width = node
             .declared_size
             .map_or(existing.width, |declared| declared.width);
+        size.width = size.width.max(declared_width);
     }
     if node.fixed_height {
-        size.height = node
+        let declared_height = node
             .declared_size
             .map_or(existing.height, |declared| declared.height);
+        size.height = size.height.max(declared_height);
     }
     if matches!(
         node.shape,
@@ -1704,39 +1704,41 @@ fn callout_tip_height(height: f64) -> f64 {
     }
 }
 
-/// D2's grid layout adds temporary clearance for labels and icons before
-/// choosing rows/columns. The layout then removes the margin and shifts the
-/// object (and its descendants) by the remaining left/top clearance. Keeping
-/// this as a pair of explicit phases is important: cell widths are computed
-/// from the inflated boxes, while final target geometry is still the original
-/// object size.
+#[derive(Clone, Copy)]
+struct GridCellMeasurement {
+    size: Size,
+    margin: Insets,
+}
+
+/// Measures each cell before adding the clearance for its labels and icons.
+/// The final placement uses these measurements to restore clearance and fit
+/// constrained shapes within the allocated tracks.
 fn prepare_grid_objects(
     graph: &Graph,
     result: &mut LayoutResult,
     scope: Option<NodeId>,
     children: &[NodeId],
-) -> BTreeMap<NodeId, Insets> {
-    let mut margins = BTreeMap::new();
-    for child in children.iter().copied() {
-        let Some(node) = graph.node(child) else {
-            continue;
-        };
-        let (label_position, icon_position) =
-            effective_grid_positions(graph, Some(result), child, true);
-        let Some(rect) = result.boxes.get_mut(&child) else {
-            continue;
-        };
-        let margin = grid_object_margin(
-            node,
-            has_label(graph, child),
-            label_position,
-            icon_position,
-            rect.size,
-        );
-        rect.size.width += margin.left + margin.right;
-        rect.size.height += margin.top + margin.bottom;
-        margins.insert(child, margin);
-    }
+) -> Vec<Option<GridCellMeasurement>> {
+    let cells = children
+        .iter()
+        .map(|&child| {
+            let node = graph.node(child)?;
+            let (label_position, icon_position) =
+                effective_grid_positions(graph, Some(result), child, true);
+            let rect = result.boxes.get_mut(&child)?;
+            let size = rect.size;
+            let margin = grid_object_margin(
+                node,
+                has_label(graph, child),
+                label_position,
+                icon_position,
+                size,
+            );
+            rect.size.width += margin.left + margin.right;
+            rect.size.height += margin.top + margin.bottom;
+            Some(GridCellMeasurement { size, margin })
+        })
+        .collect();
     // A grid scope itself gets the same default label/icon positions as the
     // upstream root object. Its own label is handled by the container sizing
     // stage, but recording the position here keeps target serialization and
@@ -1744,17 +1746,20 @@ fn prepare_grid_objects(
     if let Some(scope) = scope {
         apply_grid_label_states(graph, result, Some(scope), &[]);
     }
-    margins
+    cells
 }
 
 fn finish_grid_objects(
     graph: &Graph,
     result: &mut LayoutResult,
     children: &[NodeId],
-    original_margins: &BTreeMap<NodeId, Insets>,
+    cells: &[Option<GridCellMeasurement>],
     deltas: &mut BTreeMap<NodeId, Point>,
 ) {
-    for child in children.iter().copied() {
+    for (&child, &cell) in children.iter().zip(cells) {
+        let Some(cell) = cell else {
+            continue;
+        };
         let Some(node) = graph.node(child) else {
             continue;
         };
@@ -1768,23 +1773,21 @@ fn finish_grid_objects(
         // difference is restored; the final translation uses the new left/top
         // margin. This two-step cleanup is observable for nested grids whose
         // outside label is wider than the original object.
-        let old_margin = original_margins
-            .get(&child)
-            .copied()
-            .unwrap_or_else(|| Insets::uniform(0.0));
-        let old_width = rect.size.width;
-        let old_height = rect.size.height;
-        rect.size.width = (old_width - old_margin.left - old_margin.right).max(0.0);
-        rect.size.height = (old_height - old_margin.top - old_margin.bottom).max(0.0);
-        let margin = grid_object_margin(
-            node,
-            has_label(graph, child),
-            label_position,
-            icon_position,
-            rect.size,
-        );
-        let old_margin_x = old_margin.left + old_margin.right;
-        let old_margin_y = old_margin.top + old_margin.bottom;
+        let slot = rect.size;
+        let old_margin_x = cell.margin.left + cell.margin.right;
+        let old_margin_y = cell.margin.top + cell.margin.bottom;
+        rect.size.width = (slot.width - old_margin_x).max(0.0);
+        rect.size.height = (slot.height - old_margin_y).max(0.0);
+        let measure_margin = |size| {
+            grid_object_margin(
+                node,
+                has_label(graph, child),
+                label_position,
+                icon_position,
+                size,
+            )
+        };
+        let mut margin = measure_margin(rect.size);
         let margin_x = margin.left + margin.right;
         let margin_y = margin.top + margin.bottom;
         if margin_x < old_margin_x {
@@ -1792,6 +1795,11 @@ fn finish_grid_objects(
         }
         if margin_y < old_margin_y {
             rect.size.height += old_margin_y - margin_y;
+        }
+        if fit_grid_cell_aspect_ratio(node.shape, cell.size, &mut rect.size) {
+            margin = measure_margin(rect.size);
+            margin.left += (slot.width - rect.size.width - margin.left - margin.right) / 2.0;
+            margin.top += (slot.height - rect.size.height - margin.top - margin.bottom) / 2.0;
         }
         if margin.left != 0.0 || margin.top != 0.0 {
             shift_subtree(
@@ -1806,6 +1814,31 @@ fn finish_grid_objects(
             );
         }
     }
+}
+
+// d2grid.fitGridAspectRatio preserves the measured minimum and centers the
+// painted shape inside the track's allocated box.
+fn fit_grid_cell_aspect_ratio(
+    shape: d2_rs_core::ShapeKind,
+    measured: Size,
+    size: &mut Size,
+) -> bool {
+    use d2_rs_core::ShapeKind;
+    let ratio = match shape {
+        ShapeKind::Circle | ShapeKind::RealSquare => 1.0,
+        ShapeKind::Person => PERSON_ASPECT_LIMIT,
+        ShapeKind::Oval => OVAL_ASPECT_LIMIT,
+        ShapeKind::C4Person if measured.width > 0.0 && measured.height > 0.0 => {
+            let scale = (size.width / measured.width).min(size.height / measured.height);
+            size.width = measured.width * scale;
+            size.height = measured.height * scale;
+            return true;
+        }
+        _ => return false,
+    };
+    size.width = size.width.min(measured.width.max(ratio * size.height));
+    size.height = size.height.min(measured.height.max(ratio * size.width));
+    true
 }
 
 fn apply_grid_label_states(
@@ -2434,9 +2467,9 @@ fn best_grid_cuts(values: &[f64], groups: usize, gap: f64, target: f64) -> Vec<u
         return Vec::new();
     }
     let cuts_needed = groups - 1;
-    let mut best = None;
-    let mut best_dist = f64::MAX;
-    let mut fast_is_best = false;
+    if groups == values.len() {
+        return (0..cuts_needed).collect();
+    }
 
     // d2grid first tries its debt-carrying greedy layout.  This is not merely
     // an optimization: an exact zero-distance result returns immediately.
@@ -2461,98 +2494,130 @@ fn best_grid_cuts(values: &[f64], groups: usize, gap: f64, target: f64) -> Vec<u
             row_size += gap + size;
         }
     }
+    let mut search = GridDivisionSearch {
+        measurements: GridRowMeasurements::new(values, gap),
+        target,
+        checks: None,
+        attempt_count: 0,
+        best: None,
+        best_dist: f64::MAX,
+        fast_is_best: false,
+    };
     if fast.len() == cuts_needed {
         let distance = grid_cuts_distance(values, &fast, gap, target);
         if distance == 0.0 {
             return fast;
         }
-        best_dist = distance;
-        best = Some(fast);
-        fast_is_best = true;
+        search.best_dist = distance;
+        search.best = Some(fast);
+        search.fast_is_best = true;
     }
 
-    let standard_deviation = grid_stddev(values);
-    let mut threshold_attempts = standard_deviation.ceil() as usize;
-    threshold_attempts =
-        threshold_attempts.clamp(GRID_MIN_THRESHOLD_ATTEMPTS, GRID_MAX_THRESHOLD_ATTEMPTS);
+    if let Some(cuts) = search.measurements.integral_cuts(groups) {
+        return cuts;
+    }
 
+    let mut cuts = vec![0; cuts_needed];
+    if affordable_grid_partitions(values.len(), cuts_needed) {
+        search.visit_divisions(&mut cuts, values.len(), cuts_needed);
+        return search.finish();
+    }
+
+    let standard_deviation = grid_stddev(values).ceil() as usize;
+    let mut threshold_attempts =
+        standard_deviation.clamp(GRID_MIN_THRESHOLD_ATTEMPTS, GRID_MAX_THRESHOLD_ATTEMPTS);
+    let mut threshold_attempt = 0;
     let mut threshold = GRID_STARTING_THRESHOLD;
-    let mut starting_cache = BTreeMap::<usize, bool>::new();
-    let mut measurements = GridRowMeasurements::new(values, gap);
+    search.checks = Some(GridRowChecks::new());
+    while threshold_attempt < threshold_attempts || search.best.is_none() {
+        threshold_attempt += 1;
+        search.attempt_count = 0;
+        search.checks.as_mut().unwrap().reset(threshold);
+        search.visit_divisions(&mut cuts, values.len(), cuts_needed);
+        let checks = search.checks.as_ref().unwrap();
+        threshold += GRID_THRESHOLD_STEP;
+        if checks.skip_count == 0 {
+            break;
+        }
+        if search.attempt_count > 0 {
+            continue;
+        }
+        threshold_attempts = (threshold_attempts + 1).min(GRID_MAX_THRESHOLD_ATTEMPTS);
+        if search.best.is_some() {
+            continue;
+        }
+        let Some((passes, next_threshold)) = checks.passes_before_accepting(threshold, target)
+        else {
+            // Beyond the relaxation budget, score divisions without size checks.
+            // Seed the first division even if its distance cannot improve the bound.
+            search.best = Some((values.len() - groups..values.len() - 1).collect());
+            search.checks = None;
+            search.visit_divisions(&mut cuts, values.len(), cuts_needed);
+            break;
+        };
+        threshold = next_threshold;
+        threshold_attempt += passes;
+        threshold_attempts = (threshold_attempts + passes).min(GRID_MAX_THRESHOLD_ATTEMPTS);
+    }
+    search.finish()
+}
 
+fn affordable_grid_partitions(count: usize, cuts: usize) -> bool {
+    const MAX_MEASUREMENTS: usize = 1 << 17;
+    let limit = MAX_MEASUREMENTS / count;
+    if limit == 0 {
+        return false;
+    }
+    let mut choices = 1;
+    for i in 1..=cuts.min(count - 1 - cuts) {
+        choices = choices * (count - i) / i;
+        if choices > limit {
+            return false;
+        }
+    }
+    true
+}
+
+struct GridDivisionSearch<'a> {
+    measurements: GridRowMeasurements<'a>,
+    target: f64,
+    checks: Option<GridRowChecks>,
+    attempt_count: usize,
+    best: Option<Vec<usize>>,
+    best_dist: f64,
+    fast_is_best: bool,
+}
+
+impl GridDivisionSearch<'_> {
     // This mirrors d2grid.iterDivisions.  The final group is visited first,
     // so later cuts win ties exactly as in the Go implementation.
-    // Keep the argument shape explicit: these are the mutable search state
-    // carried through d2grid.iterDivisions and changing their order changes
-    // the first accepted cut.
-    #[allow(clippy::too_many_arguments)]
-    fn visit_divisions(
-        measurements: &mut GridRowMeasurements<'_>,
-        cuts: &mut [usize],
-        end: usize,
-        remaining: usize,
-        gap: f64,
-        target: f64,
-        threshold: f64,
-        skip_count: &mut usize,
-        starting_cache: &mut BTreeMap<usize, bool>,
-        attempt_count: &mut usize,
-        best: &mut Option<Vec<usize>>,
-        best_dist: &mut f64,
-        fast_is_best: &mut bool,
-    ) -> bool {
+    fn visit_divisions(&mut self, cuts: &mut [usize], end: usize, remaining: usize) -> bool {
         for index in (remaining..end).rev() {
-            if !grid_row_ok(
-                measurements,
-                gap,
-                target,
-                threshold,
-                index,
-                end,
-                false,
-                skip_count,
-                starting_cache,
-            ) {
+            if !self.row_ok(index, end, false) {
                 continue;
             }
             cuts[remaining - 1] = index - 1;
             if remaining > 1 {
-                if visit_divisions(
-                    measurements,
-                    cuts,
-                    index,
-                    remaining - 1,
-                    gap,
-                    target,
-                    threshold,
-                    skip_count,
-                    starting_cache,
-                    attempt_count,
-                    best,
-                    best_dist,
-                    fast_is_best,
-                ) {
+                if self.visit_divisions(cuts, index, remaining - 1) {
                     return true;
                 }
-            } else if grid_row_ok(
-                measurements,
-                gap,
-                target,
-                threshold,
-                0,
-                index,
-                true,
-                skip_count,
-                starting_cache,
-            ) {
-                let distance = measurements.cuts_distance(cuts, target);
-                if distance < *best_dist || (*fast_is_best && distance == *best_dist) {
-                    *best_dist = distance;
-                    *best = Some(cuts.to_vec());
-                    *fast_is_best = false;
+            } else if self.row_ok(0, index, true) {
+                let distance = self.measurements.cuts_distance(cuts, self.target);
+                if distance < self.best_dist || (self.fast_is_best && distance == self.best_dist) {
+                    self.best_dist = distance;
+                    match &mut self.best {
+                        Some(best) => best.copy_from_slice(cuts),
+                        None => self.best = Some(cuts.to_vec()),
+                    }
+                    self.fast_is_best = false;
                 }
-                *attempt_count += 1;
-                if *attempt_count >= GRID_ATTEMPT_LIMIT || *skip_count >= GRID_SKIP_LIMIT {
+                self.attempt_count += 1;
+                if self.attempt_count >= GRID_ATTEMPT_LIMIT
+                    || self
+                        .checks
+                        .as_ref()
+                        .is_some_and(|checks| checks.skip_count >= GRID_SKIP_LIMIT)
+                {
                     return true;
                 }
             }
@@ -2560,40 +2625,92 @@ fn best_grid_cuts(values: &[f64], groups: usize, gap: f64, target: f64) -> Vec<u
         false
     }
 
-    let mut threshold_attempt = 0;
-    // getBestLayout keeps relaxing the threshold until there is a layout.
-    // Replacing this with an arbitrary partition changes sparse/uneven grids.
-    while threshold_attempt < threshold_attempts || best.is_none() {
-        threshold_attempt += 1;
-        let mut attempt_count = 0usize;
-        let mut skip_count = 0usize;
-        let mut cuts = vec![0; cuts_needed];
-        visit_divisions(
-            &mut measurements,
-            &mut cuts,
-            values.len(),
-            cuts_needed,
-            gap,
-            target,
-            threshold,
-            &mut skip_count,
-            &mut starting_cache,
-            &mut attempt_count,
-            &mut best,
-            &mut best_dist,
-            &mut fast_is_best,
-        );
-        threshold += GRID_THRESHOLD_STEP;
-        starting_cache.clear();
-        if skip_count == 0 {
-            break;
+    fn row_ok(&mut self, start: usize, end: usize, starting: bool) -> bool {
+        let Some(checks) = &mut self.checks else {
+            return true;
+        };
+        let length = end - start;
+        if starting && let Some(ok) = checks.starting_cache.get(&length) {
+            return *ok;
         }
-        if attempt_count == 0 && threshold_attempts < GRID_MAX_THRESHOLD_ATTEMPTS {
-            threshold_attempts += 1;
+
+        let mut size = self.measurements.get(start, end).0;
+        if length > 1 {
+            size += self.measurements.gap * (length - 1) as f64;
+        }
+        let ok = if length > 1 && size > checks.threshold * self.target {
+            checks.min_too_large = checks.min_too_large.min(size);
+            checks.skip_count += 1;
+            checks.skip_count >= GRID_SKIP_LIMIT
+        } else if size < self.target / checks.threshold {
+            checks.max_too_small = checks.max_too_small.max(size);
+            checks.skip_count += 1;
+            checks.skip_count >= GRID_SKIP_LIMIT
+        } else {
+            true
+        };
+        if starting {
+            checks.starting_cache.insert(length, ok);
+        }
+        ok
+    }
+
+    fn finish(self) -> Vec<usize> {
+        self.best
+            .expect("grid division search finds a layout before terminating")
+    }
+}
+
+struct GridRowChecks {
+    threshold: f64,
+    skip_count: usize,
+    min_too_large: f64,
+    max_too_small: f64,
+    starting_cache: BTreeMap<usize, bool>,
+}
+
+impl GridRowChecks {
+    fn new() -> Self {
+        Self {
+            threshold: GRID_STARTING_THRESHOLD,
+            skip_count: 0,
+            min_too_large: f64::INFINITY,
+            max_too_small: f64::NEG_INFINITY,
+            starting_cache: BTreeMap::new(),
         }
     }
 
-    best.expect("grid division search finds a layout before terminating")
+    fn reset(&mut self, threshold: f64) {
+        self.threshold = threshold;
+        self.skip_count = 0;
+        self.min_too_large = f64::INFINITY;
+        self.max_too_small = f64::NEG_INFINITY;
+        self.starting_cache.clear();
+    }
+
+    fn passes_before_accepting(&self, mut threshold: f64, target: f64) -> Option<(usize, f64)> {
+        let mut needed = f64::INFINITY;
+        if target > 0.0 {
+            needed = self.min_too_large / target;
+            if self.max_too_small > 0.0 {
+                needed = needed.min(target / self.max_too_small);
+            }
+        }
+        let within_budget =
+            (needed - threshold) / GRID_THRESHOLD_STEP < GRID_MAX_REPEATED_PASSES as f64;
+        if !within_budget {
+            return None;
+        }
+        // Step in the same order as the search so each threshold rounds identically.
+        for passes in 0..=GRID_MAX_REPEATED_PASSES {
+            if self.min_too_large > threshold * target && self.max_too_small < target / threshold {
+                threshold += GRID_THRESHOLD_STEP;
+            } else {
+                return Some((passes, threshold));
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2658,6 +2775,9 @@ impl<'a> GridRowMeasurements<'a> {
     // d2grid/grid_search.go:initIntegralPrefix: integer arithmetic remains
     // exact through 2^53, including the original trailing-gap intermediate.
     fn init_integral_prefix(&mut self) {
+        if self.prefix_checked {
+            return;
+        }
         self.prefix_checked = true;
         const MAX_EXACT: u64 = 1 << 53;
         let exact =
@@ -2685,6 +2805,92 @@ impl<'a> GridRowMeasurements<'a> {
         self.integral_prefix = Some(prefix);
     }
 
+    // d2grid/grid_partition.go minimizes deviation from the mean exactly for
+    // integral measurements, using one linear pass per track.
+    fn integral_cuts(&mut self, tracks: usize) -> Option<Vec<usize>> {
+        const MAX_STATES: usize = 1_000_000;
+        let count = self.values.len();
+        let span = count - tracks + 1;
+        if tracks > MAX_STATES / span {
+            return None;
+        }
+        self.init_integral_prefix();
+        let integral_prefix = self.integral_prefix.as_ref()?;
+        let gap = self.gap as i64;
+        let total = integral_prefix[count] as i64 + count as i64 * gap;
+        if total > i64::MAX / 4 / tracks as i64 {
+            return None;
+        }
+
+        // Include each cell's trailing gap and scale all costs by the track
+        // count to represent the exact mean, including a fractional mean.
+        let prefix: Vec<i64> = integral_prefix
+            .iter()
+            .enumerate()
+            .map(|(index, &size)| (size as i64 + index as i64 * gap) * tracks as i64)
+            .collect();
+        let mut previous = vec![0; count + 1];
+        let mut next = vec![0; count + 1];
+        for end in 1..=span {
+            previous[end] = (prefix[end] - total).abs();
+        }
+        let mut parents = vec![0u32; (tracks - 1) * span];
+        let mut queue = std::collections::VecDeque::with_capacity(span);
+        for track in 2..=tracks {
+            // The last cut j costs previous[j] + |x - prefix[j]|. Both x
+            // and the prefix increase, so cuts move once from right to left.
+            let mut pending = track - 1;
+            let mut left_best = None::<usize>;
+            queue.clear();
+            for end in track..track + span {
+                let cut = end - 1;
+                let right_cost = previous[cut] + prefix[cut];
+                while queue
+                    .back()
+                    .is_some_and(|&last| previous[last] + prefix[last] >= right_cost)
+                {
+                    queue.pop_back();
+                }
+                queue.push_back(cut);
+
+                let x = prefix[end] - total;
+                while pending < end && prefix[pending] <= x {
+                    if left_best.is_none_or(|best| {
+                        previous[pending] - prefix[pending] <= previous[best] - prefix[best]
+                    }) {
+                        left_best = Some(pending);
+                    }
+                    pending += 1;
+                }
+                while queue.front().is_some_and(|&first| first < pending) {
+                    queue.pop_front();
+                }
+
+                let mut best = left_best.unwrap_or(0);
+                let mut cost = left_best.map_or(i64::MAX, |cut| previous[cut] + x - prefix[cut]);
+                if let Some(&right) = queue.front() {
+                    let candidate = previous[right] + prefix[right] - x;
+                    // Reverse traversal prefers the later final cut on ties.
+                    if candidate <= cost {
+                        best = right;
+                        cost = candidate;
+                    }
+                }
+                next[end] = cost;
+                parents[(track - 2) * span + end - track] = best as u32;
+            }
+            std::mem::swap(&mut previous, &mut next);
+        }
+
+        let mut cuts = vec![0; tracks - 1];
+        let mut end = count;
+        for track in (2..=tracks).rev() {
+            end = parents[(track - 2) * span + end - track] as usize;
+            cuts[track - 2] = end - 1;
+        }
+        Some(cuts)
+    }
+
     fn cuts_distance(&mut self, cuts: &[usize], target: f64) -> f64 {
         let mut start = 0;
         let mut distance = 0.0;
@@ -2699,55 +2905,6 @@ impl<'a> GridRowMeasurements<'a> {
         }
         distance
     }
-}
-
-// This mirrors the source helper's explicit search-state parameters.
-#[allow(clippy::too_many_arguments)]
-fn grid_row_ok(
-    measurements: &mut GridRowMeasurements<'_>,
-    gap: f64,
-    target: f64,
-    threshold: f64,
-    start: usize,
-    end: usize,
-    starting: bool,
-    skip_count: &mut usize,
-    starting_cache: &mut BTreeMap<usize, bool>,
-) -> bool {
-    let length = end - start;
-    if starting && let Some(ok) = starting_cache.get(&length) {
-        return *ok;
-    }
-    let row_size = measurements.get(start, end).0 + gap * length.saturating_sub(1) as f64;
-    let mut ok = true;
-    if length > 1 && row_size > threshold * target {
-        *skip_count += 1;
-        ok = *skip_count >= GRID_SKIP_LIMIT;
-        // In Go, a failed check with skip_count below the limit skips this
-        // candidate; reaching the limit stops the search.  The caller cannot
-        // distinguish those booleans, so encode the stop as true only at the
-        // limit and let the caller's budget check terminate the traversal.
-        if !ok {
-            if starting {
-                starting_cache.insert(length, false);
-            }
-            return false;
-        }
-    }
-    if row_size < target / threshold {
-        *skip_count += 1;
-        ok = *skip_count >= GRID_SKIP_LIMIT;
-        if !ok {
-            if starting {
-                starting_cache.insert(length, false);
-            }
-            return false;
-        }
-    }
-    if starting {
-        starting_cache.insert(length, ok);
-    }
-    ok
 }
 
 fn grid_cuts_distance(values: &[f64], cuts: &[usize], gap: f64, target: f64) -> f64 {
@@ -3917,7 +4074,7 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_grid_search_matches_d2_reverse_order_and_thresholds() {
+    fn dynamic_grid_search_matches_d2_exact_partitions_and_tie_order() {
         let cases = [
             (vec![100.0, 10.0, 20.0, 30.0, 40.0], 2, vec![1]),
             (vec![10.0, 100.0, 20.0, 90.0, 30.0, 80.0], 3, vec![1, 3]),
@@ -3926,7 +4083,8 @@ mod tests {
                 3,
                 vec![2, 5],
             ),
-            (vec![20.0, 20.0, 20.0, 20.0, 20.0], 3, vec![0, 2]),
+            // D2 v0.10.0 d2grid/grid_partition.go prefers later cuts for integral ties.
+            (vec![20.0, 20.0, 20.0, 20.0, 20.0], 3, vec![1, 3]),
             (
                 vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
                 4,
@@ -3938,6 +4096,67 @@ mod tests {
                 + 40.0 * values.len().saturating_sub(groups) as f64)
                 / groups as f64;
             assert_eq!(best_grid_cuts(&values, groups, 40.0, target), expected);
+        }
+    }
+
+    #[test]
+    fn dynamic_grid_minimizes_deviation_for_integral_and_small_fractional_tracks() {
+        // D2 v0.10.0 d2grid/grid_partition_test.go.
+        let values = [40.0, 60.0, 140.0, 40.0, 100.0];
+        assert_eq!(best_grid_cuts(&values, 4, 40.0, 105.0), [1, 2, 3]);
+
+        let values = [
+            40.0, 100.0, 40.0, 60.0, 60.0, 40.0, 60.0, 100.0, 100.0, 40.0, 40.0, 140.0, 60.0,
+            100.0, 40.0, 100.0, 60.5,
+        ];
+        // Joining the two adjacent 40 px cells gives the minimum deviation.
+        let expected: Vec<_> = (0..16).filter(|&cut| cut != 9).collect();
+        assert_eq!(best_grid_cuts(&values, 16, 40.0, 76.28125), expected);
+    }
+
+    #[test]
+    fn dynamic_grid_search_handles_extreme_outliers() {
+        // D2 v0.10.0 d2grid/grid_search_test.go: TestGridSearchFinishesWithOutlier.
+        let mut values: Vec<_> = (0..50).map(|i| (50 + (i * 37) % 200) as f64).collect();
+        for (size, expected) in [(1e12, [0, 44, 45, 46, 47, 48]), (1e17, [0, 1, 2, 3, 4, 5])] {
+            values[0] = size;
+            let target = (values.iter().sum::<f64>() + 40.0 * 43.0) / 7.0;
+            assert_eq!(best_grid_cuts(&values, 7, 40.0, target), expected);
+        }
+    }
+
+    #[test]
+    fn grid_tracks_center_circles_at_their_measured_aspect_ratio() {
+        // D2 v0.10.0 d2lib/grid_geometry_test.go: TestGridAspectConstrainedShapes.
+        for rows in [None, Some(2)] {
+            let mut graph = Graph {
+                root_grid_rows: rows,
+                root_grid_columns: Some(1),
+                root_grid_gap: Some(0.0),
+                ..Graph::default()
+            };
+            let size = Size {
+                width: 60.0,
+                height: 60.0,
+            };
+            let circle = graph.add_node(Node {
+                shape: ShapeKind::Circle,
+                ..Node::new("circle", size)
+            });
+            let peer = graph.add_node(Node::new(
+                "peer",
+                Size {
+                    width: 400.0,
+                    height: 400.0,
+                },
+            ));
+
+            let result = layout(&graph, &LayoutOptions::default()).unwrap();
+            assert_eq!(result.boxes[&circle].size, size);
+            assert_eq!(
+                result.boxes[&circle].center().x,
+                result.boxes[&peer].center().x
+            );
         }
     }
 

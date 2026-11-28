@@ -30,7 +30,7 @@ func TestD2RSGradientStops(t *testing.T) {
 				ctx, c = context.WithDeadline(ctx, time.Unix(0, 0))
 				defer c()
 			}
-			g := &d2scene.LinearGradient{Transform: d2scene.Identity(), Stops: []d2scene.GradientStop{{Offset: .5, Color: color.NRGBA{G: 2, A: 200}}}}
+			g := &svgGradient{transform: d2scene.Identity(), stops: []d2scene.GradientStop{{Offset: .5, Color: color.NRGBA{G: 2, A: 200}}}}
 			root := &svgElement{name: "linearGradient", gradient: g}
 			input := []any{}
 			for _, s := range stops {
@@ -47,7 +47,7 @@ func TestD2RSGradientStops(t *testing.T) {
 			if e != nil {
 				message = e.Error()
 			}
-			rows = append(rows, map[string]any{"stops": input, "cancel": mode, "after": d2rsPaint(*g), "error": message})
+			rows = append(rows, map[string]any{"stops": input, "cancel": mode, "after": d2rsGradient(g), "error": message})
 		}
 	}
 	data, e := json.MarshalIndent(rows, "", "  ")

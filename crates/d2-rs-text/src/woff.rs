@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Port of D2 v0.9.0 `lib/font/font.go` (`Sfnt2Woff`, itself a Go port of
+//! Port of D2 `lib/font/font.go` (`Sfnt2Woff`, itself a Go port of
 //! the JavaScript library <https://github.com/fontello/ttf2woff>) and
 //! `lib/font/woff_compression.go`.
 //!
 //! Each table is compressed as an independent zlib stream with Go's
 //! `compress/zlib` default-level writer, exactly as
 //! `woffCompression.compressTable` does: `Write(data)`, `Flush()`, `Close()`.
+//! Compact SVG subsets omit the intermediate flush.
 //! Byte-identical WOFF output therefore depends on a byte-exact port of Go's
 //! encoder; [`sfnt2woff_with`] takes the table compressor as a parameter so
 //! the container layout can be verified independently of it.
@@ -20,7 +21,6 @@ const SFNT_OFFSET_OFFSET: usize = 8;
 const SFNT_OFFSET_LENGTH: usize = 12;
 
 // sfnt2Woff entry offset
-const SFNT_ENTRY_OFFSET_FLAVOR: usize = 0;
 const SFNT_ENTRY_OFFSET_VERSION_MAJ: usize = 4;
 const SFNT_ENTRY_OFFSET_VERSION_MIN: usize = 6;
 const SFNT_ENTRY_OFFSET_CHECKSUM_ADJUSTMENT: usize = 8;
@@ -153,17 +153,28 @@ pub fn sfnt2woff(font_buf: &[u8]) -> Result<Vec<u8>, Sfnt2WoffError> {
     sfnt2woff_with(font_buf, compress_table)
 }
 
+/// `SubsetWOFF`: compact a TrueType face for SVG, then encode it without
+/// the legacy sync flush between writing each table and closing its stream.
+pub(crate) fn subset_woff(face: &[u8], chars: &str) -> Result<Vec<u8>, Sfnt2WoffError> {
+    match face.get(..4) {
+        Some(b"\0\x01\0\0" | b"true") => {}
+        _ => return Err(Sfnt2WoffError::Malformed),
+    }
+    let subset =
+        crate::subset_font::compact_cut_font(face, chars).ok_or(Sfnt2WoffError::Malformed)?;
+    sfnt2woff_with(&subset, d2_rs_goflate::zlib_compress_default)
+}
+
 /// `Sfnt2Woff` with an explicit table compressor (see [`compress_table`]).
 ///
 /// Go writes the computed `checkSumAdjustment` into the caller's `head`
-/// table before compressing it; this port applies that write to a private
-/// copy, which yields the same output.
+/// table before compressing it. Copy only that table.
 pub fn sfnt2woff_with(
     font_buf: &[u8],
     mut compress: impl FnMut(&[u8]) -> Vec<u8>,
 ) -> Result<Vec<u8>, Sfnt2WoffError> {
-    let mut font_buf = font_buf.to_vec();
-    let num_tables = be_u16(&font_buf, 4)?;
+    let num_tables = be_u16(font_buf, 4)?;
+    let flavor = be_u32(font_buf, 0)?;
 
     let mut woff_header = vec![0_u8; SIZE_OF_WOFF_HEADER];
     put_u32(&mut woff_header, WOFF_OFFSET_MAGIC, MAGIC_WOFF);
@@ -181,12 +192,19 @@ pub fn sfnt2woff_with(
         let tag = font_buf
             .get(table + SFNT_OFFSET_TAG..table + SFNT_OFFSET_TAG + 4)
             .ok_or(Sfnt2WoffError::Malformed)?;
-        entries.push(TableEntry {
+        let entry = TableEntry {
             tag: [tag[0], tag[1], tag[2], tag[3]],
-            check_sum: be_u32(&font_buf, table + SFNT_OFFSET_CHECKSUM)?,
-            offset: be_u32(&font_buf, table + SFNT_OFFSET_OFFSET)?,
-            length: be_u32(&font_buf, table + SFNT_OFFSET_LENGTH)?,
-        });
+            check_sum: be_u32(font_buf, table + SFNT_OFFSET_CHECKSUM)?,
+            offset: be_u32(font_buf, table + SFNT_OFFSET_OFFSET)?,
+            length: be_u32(font_buf, table + SFNT_OFFSET_LENGTH)?,
+        };
+        let padded_length = (u64::from(entry.length) + 3) & !3;
+        if u64::from(entry.offset) + padded_length > font_buf.len() as u64
+            || (&entry.tag == b"head" && entry.length < 12)
+        {
+            return Err(Sfnt2WoffError::Malformed);
+        }
+        entries.push(entry);
     }
     // Go uses the unstable sort.Slice; tags are unique in valid fonts, where
     // every sort yields the same order.
@@ -201,7 +219,7 @@ pub fn sfnt2woff_with(
             let end = table_entry
                 .offset
                 .wrapping_add(long_align(table_entry.length));
-            let align_table = &font_buf[range(&font_buf, table_entry.offset, end)?];
+            let align_table = &font_buf[range(font_buf, table_entry.offset, end)?];
 
             if calc_checksum(align_table) != table_entry.check_sum {
                 return Err(Sfnt2WoffError::Checksum {
@@ -252,31 +270,28 @@ pub fn sfnt2woff_with(
 
     let mut major_version = 0_u16;
     let mut min_version = 1_u16;
-    let mut flavor = 0_u32;
     let mut offset = SIZE_OF_WOFF_HEADER + num_tables as usize * SIZE_OF_WOFF_ENTRY;
     let mut table_bytes = Vec::new();
 
     for (i, table_entry) in entries.iter().enumerate() {
         let sfnt_range = range(
-            &font_buf,
+            font_buf,
             table_entry.offset,
             table_entry.offset.wrapping_add(table_entry.length),
         )?;
+        let mut sfnt_data = &font_buf[sfnt_range];
+        let mut head_table;
         if &table_entry.tag == b"head" {
-            let sfnt_data = &mut font_buf[sfnt_range.clone()];
             major_version = be_u16(sfnt_data, SFNT_ENTRY_OFFSET_VERSION_MAJ)?;
             min_version = be_u16(sfnt_data, SFNT_ENTRY_OFFSET_VERSION_MIN)?;
-            flavor = be_u32(sfnt_data, SFNT_ENTRY_OFFSET_FLAVOR)?;
-            if sfnt_data.len() < SFNT_ENTRY_OFFSET_CHECKSUM_ADJUSTMENT + 4 {
-                return Err(Sfnt2WoffError::Malformed);
-            }
+            head_table = sfnt_data.to_vec();
             put_u32(
-                sfnt_data,
+                &mut head_table,
                 SFNT_ENTRY_OFFSET_CHECKSUM_ADJUSTMENT,
                 checksum_adjustment,
             );
+            sfnt_data = &head_table;
         }
-        let sfnt_data = &font_buf[sfnt_range];
 
         let compressed = compress(sfnt_data);
 

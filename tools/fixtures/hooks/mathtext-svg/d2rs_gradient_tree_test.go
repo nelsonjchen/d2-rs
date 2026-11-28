@@ -60,7 +60,7 @@ func TestD2RSGradientStopElement(t *testing.T) {
 			i := svgImporter{ctx: context.Background(), source: "math"}
 			rules := []map[string]any{}
 			if ruleMode {
-				i.stylesheetRules = []stylesheetRule{{class: "a", declarations: map[string]string{"stop-color": "red"}}}
+				i.stylesheetRules = []stylesheetRule{{classes: []string{"a"}, declarations: map[string]string{"stop-color": "red"}}}
 				rules = append(rules, map[string]any{"class": "a", "declarations": map[string]string{"stop-color": "red"}})
 			}
 			e := i.compileGradientElement(el)

@@ -16,6 +16,19 @@ import (
 
 var d2rsCounts = map[string]int{}
 
+func d2rsRender(t *testing.T, args []js.Value) (any, error) {
+	t.Helper()
+	var result any
+	var renderErr error
+	call := wrapWASMCall(func(args []js.Value) (any, error) {
+		result, renderErr = Render(args)
+		return result, renderErr
+	})
+	defer call.Release()
+	d2rsInvoke(t, call, args[0].String())
+	return result, renderErr
+}
+
 func d2rsInvoke(t *testing.T, call js.Func, args ...any) js.Value {
 	t.Helper()
 	got := call.Invoke(args...)

@@ -78,6 +78,21 @@ impl Info {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn same_file_path(first: &Path, second: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let identity = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS, for directories.
+            .open(path)
+            .and_then(|file| Info::from_file(&file))
+    };
+    matches!((identity(second), identity(first)),
+        (Ok(new), Ok(old)) if old.same_file(&new))
+}
+
 #[cfg(unix)]
 mod platform {
     use super::*;

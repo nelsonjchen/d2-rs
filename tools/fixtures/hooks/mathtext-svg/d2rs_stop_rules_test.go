@@ -39,7 +39,7 @@ func TestD2RSStopRules(t *testing.T) {
 					output = map[string]any{"offset": stop.Offset, "color": [4]uint8{stop.Color.R, stop.Color.G, stop.Color.B, stop.Color.A}}
 				}
 			} else {
-				i.stylesheetRules = []stylesheetRule{{class: "unused", declarations: values}}
+				i.stylesheetRules = []stylesheetRule{{classes: []string{"unused"}, declarations: values}}
 				e = i.validateStylesheetRules()
 			}
 			message := ""

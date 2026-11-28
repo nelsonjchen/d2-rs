@@ -28,7 +28,7 @@ let raw = null;
 export async function rawApi() {
   if (raw) return raw;
   if (!globalThis.crypto) globalThis.crypto = webcrypto;
-  const dir = packageDir();
+  const dir = join(packageDir(), "../wasm");
   new Function(readFileSync(join(dir, "wasm_exec.js"), "utf8")).call(globalThis);
   const ready = new Promise((r) => (globalThis.onWasmInitialized = r));
   const go = new globalThis.Go();

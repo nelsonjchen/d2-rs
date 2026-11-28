@@ -17,13 +17,15 @@ upstream = true
 argv = ["{python}", "scripts/d2js_node_package.py"]
 outputs = [
   "tools/d2js-node/package/index.js",
+  "tools/d2js-node/package/compile-request.js",
+  "tools/d2js-node/package/init-wasm.js",
   "tools/d2js-node/package/worker.js",
   "tools/d2js-node/package/platform.js",
   "tools/d2js-node/package/package.json",
-  "tools/d2js-node/package/wasm_exec.js",
-  "tools/d2js-node/package/d2.wasm",
+  "tools/d2js-node/wasm/wasm_exec.js",
+  "tools/d2js-node/wasm/d2.wasm",
 ]
-key_deps.files = ["scripts/fixture_recipe.py"]
+key_deps.files = ["scripts/fixture_recipe.py", "scripts/references.py"]
 key_deps.go_toolchain = true
 
 [[recipe]]

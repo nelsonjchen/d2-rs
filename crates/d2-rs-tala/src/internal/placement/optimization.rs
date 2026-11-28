@@ -2355,6 +2355,77 @@ impl ArenaGraph {
         })
     }
 
+    fn nearest_swap_candidates(
+        &self,
+        node: NodeId,
+        node_to_tree: &BTreeSet<NodeId>,
+    ) -> impl Iterator<Item = NodeId> + use<> {
+        const SWAP_NEIGHBORHOOD: usize = 6;
+        let mut nearest = [(0, f64::INFINITY, node); SWAP_NEIGHBORHOOD];
+        let mut found = 0;
+        let center = |id| {
+            let point = self.active_node_position(id)?;
+            let size = self.active_node_size(id);
+            #[cfg(target_arch = "aarch64")]
+            let center = Point {
+                x: size.width.mul_add(0.5, point.x),
+                y: size.height.mul_add(0.5, point.y),
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let center = Point {
+                x: point.x + size.width / 2.0,
+                y: point.y + size.height / 2.0,
+            };
+            Some(center)
+        };
+        if let Some(origin) = center(node) {
+            let container = self.nodes[node.0 as usize].container;
+            for (index, candidate) in self.container_node_order(container).into_iter().enumerate() {
+                let sibling = &self.nodes[candidate.0 as usize];
+                if candidate == node
+                    || node_to_tree.contains(&candidate)
+                    || sibling.hierarchy.is_some()
+                    || sibling.fixed_top_left.is_some()
+                    || sibling.container != container
+                    || self.hidden_swap_aggregate_member(candidate)
+                {
+                    continue;
+                }
+                let Some(point) = center(candidate) else {
+                    continue;
+                };
+                let dx = point.x - origin.x;
+                let dy = point.y - origin.y;
+                #[cfg(target_arch = "aarch64")]
+                let distance = dy.mul_add(dy, dx * dx);
+                #[cfg(not(target_arch = "aarch64"))]
+                let distance = dx * dx + dy * dy;
+                let distance = if distance.is_nan() {
+                    f64::INFINITY
+                } else {
+                    distance
+                };
+                let mut slot = found;
+                if found < SWAP_NEIGHBORHOOD {
+                    found += 1;
+                } else if distance < nearest[SWAP_NEIGHBORHOOD - 1].1 {
+                    slot = SWAP_NEIGHBORHOOD - 1;
+                } else {
+                    continue;
+                }
+                while slot > 0 && distance < nearest[slot - 1].1 {
+                    nearest[slot] = nearest[slot - 1];
+                    slot -= 1;
+                }
+                nearest[slot] = (index, distance, candidate);
+            }
+        }
+        // Equal distances favor the earlier sibling. Run the chosen trials
+        // in sibling order so the first tied swap score still wins.
+        nearest[..found].sort_unstable_by_key(|candidate| candidate.0);
+        nearest.into_iter().take(found).map(|candidate| candidate.2)
+    }
+
     pub(super) fn swap_optimize(&mut self) -> bool {
         if crate::internal::trace_env_enabled("TALA_TRACE_DISABLE_SWAP_OPTIMIZE") {
             return false;
@@ -2440,23 +2511,8 @@ impl ArenaGraph {
             let mut best: Option<(NodeId, bool)> = None;
             let mut best_global = f64::INFINITY;
 
-            // Nodes.SwapOptimize gets candidates from the owning container's
-            // live child slice.  The sized optimizer has a separate
-            // getBestSwapCandidate path that shuffles Graph.Nodes; this
-            // SwapStuff pass is the direct SwapOptimize implementation.
-            let candidates = self.container_node_order(self.nodes[node.0 as usize].container);
             let mut baseline = None;
-            for candidate in candidates {
-                if candidate == node
-                    || node_to_tree.contains(&candidate)
-                    || self.nodes[candidate.0 as usize].hierarchy.is_some()
-                    || self.nodes[candidate.0 as usize].fixed_top_left.is_some()
-                    || self.hidden_swap_aggregate_member(candidate)
-                    || self.nodes[candidate.0 as usize].container
-                        != self.nodes[node.0 as usize].container
-                {
-                    continue;
-                }
+            for candidate in self.nearest_swap_candidates(node, &node_to_tree) {
                 let mut regular_global_pruned = false;
                 let mut regular = self.evaluate_swap_trial_with_score_filter(
                     node,
@@ -3827,6 +3883,45 @@ mod trial_geometry_controls {
                 .iter()
                 .map(|node| (node.position, node.rect))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn nearest_swaps_keep_sibling_order_and_use_center_distance() {
+        let mut input = Graph::default();
+        let size = Size {
+            width: 20.0,
+            height: 20.0,
+        };
+        let source = input.add_node(crate::Node::new("source", size));
+        let positions = [-75.0, 50.0, -50.0, 10.0, 40.0, 30.0, 20.0, 0.0, 1.0];
+        let siblings = positions.map(|x| {
+            let mut size = size;
+            if x == -75.0 {
+                // This sibling's width brings its center closer to the source.
+                size.width = 80.0;
+            }
+            input.add_node(crate::Node::new(format!("sibling-{x}"), size))
+        });
+        let mut graph = ArenaGraph::from_input(&input);
+        graph.set_position(source, Point::default());
+        for (sibling, x) in siblings.into_iter().zip(positions) {
+            graph.set_position(sibling, Point { x, y: 0.0 });
+        }
+        graph.nodes[siblings[7].0 as usize].fixed_top_left = Some(Point::default());
+        let trees = BTreeSet::from([siblings[8]]);
+        assert_eq!(
+            graph
+                .nearest_swap_candidates(source, &trees)
+                .collect::<Vec<_>>(),
+            [
+                siblings[0],
+                siblings[1],
+                siblings[3],
+                siblings[4],
+                siblings[5],
+                siblings[6],
+            ]
         );
     }
 

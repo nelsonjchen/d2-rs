@@ -60,7 +60,7 @@ fn play_reads_theme_and_sketch_from_flags_or_environment() {
     assert!(
         String::from_utf8(result.stderr)
             .unwrap()
-            .contains("isometric images are local exports; use an output filename instead of play")
+            .contains("failed to parse flags: unknown flag: --isometric")
     );
     // xbrowser.Open runs `sh -sc '<BROWSER> "$1"'`; a failure only warns.
     // A function keeps the URL argument away from `exit`: bash (macOS's sh)
@@ -89,7 +89,6 @@ fn subcommands_dispatch_on_the_first_positional_after_flags() {
         &["--theme=3", "themes"],
         &["-s", "layout", "elk"],
         &["layout", "--sketch", "elk"],
-        &["--isometric", "layout"],
         &["--center", "version"],
     ] {
         let result = d2(&root, &[], args);

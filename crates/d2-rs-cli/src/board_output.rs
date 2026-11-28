@@ -241,24 +241,30 @@ fn file_digest(path: &Path) -> Result<String, String> {
 /// file on a spelling-sensitive filesystem. Retire only the actual old file.
 #[cfg(test)]
 fn same_output_path(root: &Path, previous: &str, current: &str) -> bool {
-    if previous == current {
+    same_file_path(&root.join(previous), &root.join(current))
+}
+
+pub(crate) fn same_file_path(first: &Path, second: &Path) -> bool {
+    if first == second {
         return true;
     }
-    let (Ok(old), Ok(new)) = (
-        std::fs::metadata(root.join(previous)),
-        std::fs::metadata(root.join(current)),
-    ) else {
-        return false;
-    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        old.dev() == new.dev() && old.ino() == new.ino()
+        let Ok(second) = std::fs::metadata(second) else {
+            return false;
+        };
+        std::fs::metadata(first)
+            .is_ok_and(|first| first.dev() == second.dev() && first.ino() == second.ino())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = (old, new);
-        matches!((std::fs::canonicalize(root.join(previous)), std::fs::canonicalize(root.join(current))), (Ok(old), Ok(new)) if old == new)
+        root::same_file_path(first, second)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        matches!((std::fs::canonicalize(first), std::fs::canonicalize(second)),
+            (Ok(old), Ok(new)) if old == new)
     }
 }
 

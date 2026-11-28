@@ -12,9 +12,6 @@ pub type Palette = BTreeMap<String, Option<String>>;
 pub struct LibraryConfig {
     /// Sketch mode authored in source.
     pub sketch: Option<bool>,
-    /// Effective true mode contributes to the appearance hash; false is absent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub isometric: Option<bool>,
     /// Light palette identifier.
     #[serde(rename = "themeID")]
     pub theme_id: Option<i64>,
@@ -46,8 +43,6 @@ pub struct LibraryRenderOptions {
     pub pad: Option<i64>,
     /// Sketch rendering selection.
     pub sketch: Option<bool>,
-    /// Isometric selection, resolved independently of sketch/font selection.
-    pub isometric: Option<bool>,
     /// Center the SVG.
     pub center: Option<bool>,
     /// Light theme selection.
@@ -103,7 +98,6 @@ pub fn apply_configs(
         theme_id,
         dark_theme_id,
         sketch,
-        isometric,
         pad,
         center,
         theme_overrides,
@@ -116,7 +110,6 @@ pub fn apply_defaults(compile: &mut LibraryCompileOptions, render: &mut LibraryR
     compile.layout.get_or_insert_with(|| "dagre".into());
     render.theme_id.get_or_insert(0);
     render.sketch.get_or_insert(false);
-    render.isometric.get_or_insert(false);
     if render.sketch == Some(true) && compile.font_family.is_none() {
         compile.font_family = Some("HandDrawn".into());
     }
@@ -126,23 +119,17 @@ pub fn apply_defaults(compile: &mut LibraryCompileOptions, render: &mut LibraryR
 
 /// Resolve a library compile's options and retain only appearance-changing fields.
 /// Source padding/centering/layout stay authored, while theme/sketch reflect defaults.
-/// Disabled isometric never changes an existing diagram's ordinary appearance hash.
 pub fn resolve_config(
     config: Option<&LibraryConfig>,
     compile: &mut LibraryCompileOptions,
     render: &mut LibraryRenderOptions,
 ) -> Result<LibraryConfig, String> {
     apply_configs(config, compile, render);
-    let isometric = render.isometric.filter(|enabled| *enabled);
     apply_defaults(compile, render);
-    if render.sketch == Some(true) && render.isometric == Some(true) {
-        return Err("sketch cannot be combined with isometric rendering".into());
-    }
     let mut result = config.cloned().unwrap_or_default();
     result.theme_id = render.theme_id;
     result.dark_theme_id = render.dark_theme_id;
     result.sketch = render.sketch;
-    result.isometric = isometric;
     Ok(result)
 }
 
@@ -163,7 +150,6 @@ impl From<&d2_rs_language::compiler::DiagramConfig> for LibraryConfig {
         }
         Self {
             sketch: config.sketch,
-            isometric: config.isometric,
             theme_id: config.theme_id,
             dark_theme_id: config.dark_theme_id,
             pad: config.pad,

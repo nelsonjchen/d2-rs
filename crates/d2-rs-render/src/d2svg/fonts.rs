@@ -3,6 +3,7 @@
 // embedFonts/appendOnTrigger.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use super::xml::{self, Token};
 
@@ -115,7 +116,7 @@ pub(crate) fn collect_font_corpora_and_classes(
                                 .split([' ', '\t', '\n', '\r', '\x0c'])
                                 .filter(|c| !c.is_empty())
                             {
-                                if is_palette_class(class) {
+                                if super::theme_css::is_theme_class(class) {
                                     classes.insert(class.to_owned());
                                 }
                                 for (i, font_class) in EMBEDDED_FONT_CLASSES.iter().enumerate() {
@@ -183,19 +184,6 @@ pub(crate) fn collect_font_corpora_and_classes(
         return (None, None);
     }
     (Some(result), classes_safe.then_some(classes))
-}
-
-fn is_palette_class(class: &str) -> bool {
-    [
-        "fill-",
-        "stroke-",
-        "background-color-",
-        "color-",
-        "sketch-overlay-",
-    ]
-    .iter()
-    .find_map(|prefix| class.strip_prefix(prefix))
-    .is_some_and(super::color::is_theme_color)
 }
 
 /// font_corpus.go fontCorpusStyleSafe.
@@ -288,7 +276,9 @@ pub(crate) fn embed_fonts(
     let mono = mono_font_family
         .filter(|f| !f.is_empty())
         .unwrap_or("SourceCodePro");
+    let start = buf.len();
     buf.push_str(r#"<style type="text/css"><![CDATA["#);
+    let content_start = buf.len();
     let font = |buf: &mut String,
                 triggers: &[&str],
                 class: &'static str,
@@ -362,11 +352,12 @@ pub(crate) fn embed_fonts(
         &["text-link"],
         "\n.text-link {\n\tfill: blue;\n}\n\n.text-link:visited {\n\tfill: purple;\n}",
     );
-    on_trigger(
-        buf,
-        &["animated-connection"],
-        "\n@keyframes dashdraw {\n\tfrom {\n\t\tstroke-dashoffset: 0;\n\t}\n}\n",
-    );
+    if source.contains("animated-connection") {
+        write!(
+            buf,
+            "\n@keyframes dashdraw {{\n\tfrom {{\n\t\tstroke-dashoffset: 0;\n\t}}\n}}\n@media (prefers-reduced-motion: reduce) {{\n\t.{diagram_hash} .animated-connection {{\n\t\tanimation: none !important;\n\t}}\n}}\n"
+        ).unwrap();
+    }
     on_trigger(
         buf,
         &["animated-shape"],
@@ -439,7 +430,11 @@ pub(crate) fn embed_fonts(
             ),
         );
     }
-    buf.push_str("]]></style>");
+    if buf.len() == content_start {
+        buf.truncate(start);
+    } else {
+        buf.push_str("]]></style>");
+    }
     Ok(())
 }
 

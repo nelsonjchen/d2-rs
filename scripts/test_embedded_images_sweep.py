@@ -13,7 +13,7 @@ SPEC.loader.exec_module(SWEEP)
 
 class ExportValidationTests(unittest.TestCase):
     def capture(self, directory, fmt):
-        return SWEEP.capture(Path('/unused/d2'), directory, 'a', 'dagre', fmt, False, 1)
+        return SWEEP.capture(Path('/unused/d2'), directory, 'a', 'dagre', fmt, 1)
 
     def test_success_without_output_is_failure(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(SWEEP.subprocess, 'run') as run:

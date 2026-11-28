@@ -23,7 +23,7 @@ export async function checkMultiBoardAnimation(createD2, cases) {
         throw new Error(`incorrect frame inventory: ${c.name}`);
       }
       for (let frame = 0; frame < c.transitions; frame++) {
-        if (!svg.includes(`animation: d2Transition-${c.hash}-${frame} ${c.options.animateInterval * c.transitions}ms infinite`)) {
+        if (!svg.includes(`animation: d2Transition-${c.hash}-${frame} ${c.options.animateInterval * c.transitions}ms steps(1,end) infinite`)) {
           throw new Error(`incorrect frame hash/index/duration: ${c.name} ${frame}`);
         }
       }

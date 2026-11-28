@@ -12,6 +12,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const arg = (name, fallback) => { const i = args.indexOf(name); return i < 0 ? fallback : args[i + 1]; };
 const goPackage = resolve(arg('--go-package', resolve(root, 'oracle-cache/reports/wasm-differential/go-package/index.js')));
+const goWasmDir = resolve(arg('--go-wasm-dir', join(dirname(goPackage), '../wasm')));
 const rustPackage = resolve(arg('--rust-package', resolve(root, 'crates/d2-rs-wasm/src/node.cjs')));
 const env = {PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/nonexistent', NO_COLOR: '1', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', TZ: 'UTC', GOMAXPROCS: '2'};
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -54,9 +55,9 @@ function packageHashes(entry, rust) {
       else if (item.isFile()) paths.push(path);
     }
   }
-  const base = rust ? resolve(dirname(entry), '..') : dirname(entry);
+  const base = resolve(dirname(entry), '..');
   if (rust) { walk(dirname(entry)); walk(join(base, 'pkg/node')); }
-  else walk(base);
+  else { walk(dirname(entry)); if (goWasmDir !== dirname(entry)) walk(goWasmDir); }
   return Object.fromEntries(paths.sort().map(path => [relative(base, path), hash(readFileSync(path))]));
 }
 function command(program, argv) {
@@ -87,13 +88,14 @@ if (args[0] === '--child') {
   const output = resolve(arg('--output', resolve(root, 'oracle-cache/reports/wasm-differential/latest.json')));
   if (!Number.isInteger(cap) || cap < 1 || !Number.isInteger(offset) || offset < 0 || !Number.isInteger(seed) || !Number.isFinite(timeout) || timeout < 1) throw Error('Invalid cap, offset, seed or timeout');
   const manifest = JSON.parse(readFileSync(join(root, 'reference-manifest.json')));
-  const upstream = resolve(root, manifest.d2.checkout);
+  const upstream = resolve(root, process.env.D2RS_SOURCE_CHECKOUT ?? manifest.d2.checkout);
+  const d2Version = manifest.d2.base_tag;
   const goCli = resolve(arg('--go', join(root, manifest.d2.oracle)));
   const cliVersion = command(goCli, ['--version']);
   const cliBuild = command('go', ['version', '-m', goCli]);
   // go version -m does not understand wasm containers. Read its embedded
   // module-info block and verify the version through the running public API.
-  const wasmBytes = readFileSync(join(dirname(goPackage), 'd2.wasm'));
+  const wasmBytes = readFileSync(join(goWasmDir, 'd2.wasm'));
   const infoStart = wasmBytes.indexOf('path\tgithub.com/d2lang/d2/d2js\n');
   const infoEnd = wasmBytes.indexOf('build\tvcs.modified=false\n', infoStart);
   if (infoStart < 0 || infoEnd < infoStart) throw Error('Missing Go WASM build provenance');
@@ -105,8 +107,9 @@ if (args[0] === '--child') {
   }
   const goWasmVersion = packageVersion('go'), rustWasmVersion = packageVersion('rust');
   const upstreamHead = command('git', ['-C', upstream, 'rev-parse', 'HEAD']);
-  if (goWasmVersion !== 'v0.9.0' || cliVersion !== 'v0.9.0' || upstreamHead !== manifest.d2.commit ||
-      !cliBuild.includes('github.com/d2lang/d2/lib/version.Version=v0.9.0') || [cliBuild, wasmBuild].some(build => !build.includes(`vcs.revision=${manifest.d2.commit}`) || !build.includes('vcs.modified=false'))) throw Error('Go CLI and WASM must be clean pinned builds stamped v0.9.0');
+  const stamped = cliBuild.includes(`github.com/d2lang/d2/lib/version.Version=${d2Version}`) || cliBuild.includes('-trimpath=true');
+  if (goWasmVersion !== d2Version || cliVersion !== d2Version || upstreamHead !== manifest.d2.commit ||
+      !stamped || [cliBuild, wasmBuild].some(build => !build.includes(`vcs.revision=${manifest.d2.commit}`) || !build.includes('vcs.modified=false'))) throw Error(`Go CLI and WASM must be clean pinned builds stamped ${d2Version}`);
   const arch = {x64: 'amd64', arm64: 'arm64'}[process.arch];
   if (!cliBuild.includes(`GOARCH=${arch}`) || !cliBuild.split('\n')[0].includes(manifest.d2.go_toolchain)) throw Error('Go CLI architecture or toolchain mismatch');
   const provenance = {source_head: command('git', ['-C', root, 'rev-parse', 'HEAD']), upstream_head: upstreamHead,

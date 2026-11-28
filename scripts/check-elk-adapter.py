@@ -28,8 +28,8 @@ from references import ROOT
 FIXTURES = "crates/d2-rs-elk/src/fixtures/"
 PACKAGE = "d2layouts/d2elklayout"
 HOOKS = ROOT / "tools/fixtures/hooks"
-MARGIN_START = "\tobjEdges := make(map[*d2graph.Object][]*d2graph.Edge)\n"
-MARGIN_END = "\n\tfor _, edge := range g.Edges {\n\t\tpoints := edge.Route\n"
+MARGIN_START = "\tcollectIncidentEdges(g, objects, &scratch.edgeRefs)\n"
+MARGIN_END = "\n\tvar keepRoutes map[*d2graph.Edge]bool\n"
 
 
 def run_hook(name, hook: Path, test: str, cases, fixture):

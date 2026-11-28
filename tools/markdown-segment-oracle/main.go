@@ -31,11 +31,12 @@ func main() {
 			widths = append(widths, s.TrimLeftSpaceWidth(w, source))
 		}
 		other := text.NewSegmentPadding(s.Stop, s.Stop, 0)
+		padding := text.NewSegmentPadding(s.Start, s.Start, s.Padding).Bytes(source)
 		results = append(results, map[string]any{
-			"value": hex.EncodeToString(s.Value(source)), "len": s.Len(), "empty": s.IsEmpty(),
+			"value": hex.EncodeToString(s.Bytes(source)), "len": s.Len(), "empty": s.IsEmpty(),
 			"left": s.TrimLeftSpace(source), "right": s.TrimRightSpace(source), "widths": widths,
 			"start": s.WithStart(s.Stop), "stop": s.WithStop(s.Start), "between": s.Between(other),
-			"concat": hex.EncodeToString(s.ConcatPadding([]byte("prefix"))),
+			"concat": hex.EncodeToString(append([]byte("prefix"), padding...)),
 		})
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(results); err != nil {

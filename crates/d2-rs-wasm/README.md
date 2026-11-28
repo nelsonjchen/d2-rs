@@ -38,9 +38,9 @@ pnpm build
 `cargo build --locked --release --target wasm32-unknown-unknown -p d2-rs-wasm`,
 then `wasm-bindgen` twice: once with `--target web` into `pkg/web/` and once
 with `--target nodejs` into `pkg/node/`. It also generates the browser ESM
-copy of the `D2` facade. Both loaders share the single WASM payload in
-`pkg/web/`; Node reads and compiles it once per isolate, including when a
-replacement instance is needed after a trap. Workers have separate isolates.
+copy of the `D2` facade. Both loaders share the WASM binary in `pkg/web/`.
+Node shares the compiled module with its workers and replacement instances.
+Each instance keeps its own memory.
 `pkg/` is not checked in, so rebuild it for every
 distribution. `pnpm test` runs the Node contract tests against the built
 package. `pnpm test:types` checks the browser declarations and real Node
@@ -95,8 +95,27 @@ document.body.innerHTML = await d2.render(result.diagram, {
 ```
 
 The browser entry point (`src/index.js`) loads `src/d2-worker.browser.js`
-and the generated `pkg/web/` modules and `d2_rs_wasm_bg.wasm` relative to its
-own URL, so serve or bundle `src/` and `pkg/web/` together with your app.
+and the generated `pkg/web/` modules and WASM binary relative to its own URL.
+Serve or bundle `src/` and `pkg/web/` together with your app.
+To use a self-hosted module worker, serve the same package files and pass
+`new D2({ workerURL: "/assets/d2/src/d2-worker.browser.js" })`.
+The package also exports the browser worker as `@d2-rs/wasm/worker`.
+
+For a self-hosted worker on a server that serves the WASM binary without HTTP
+compression, `pnpm build --embed-browser-wasm` also generates a
+Brotli-compressed payload. Serve the generated files and pass
+`new D2({ workerURL: "/assets/d2/src/d2-worker.browser.js?embedded" })`.
+The worker decodes the payload during startup.
+
+### Command line
+
+```sh
+pnpm exec d2-svg diagram.d2
+printf 'x -> y\n' | pnpm exec d2-svg
+```
+
+File input defaults to a sibling `.svg` file. Piped input defaults to stdout.
+Use `-` for stdin or stdout. The command renders one source file.
 
 ### Imports and multiple files
 
@@ -119,6 +138,8 @@ The `D2` class (see `src/index.d.ts` for the full types):
 | Method | Returns |
 |---|---|
 | `compile(input: string \| CompileRequest, options?: CompileOptions)` | `Promise<CompileResponse>` |
+| `format(source: string)` | `Promise<string>` containing formatted D2 source |
+| `renderSVG(input: string \| CompileRequest, options?: CompileOptions)` | `Promise<string>` containing SVG |
 | `render(diagram: Diagram, options?: RenderOptions)` | `Promise<string>` (SVG, or text for ASCII) |
 | `encode(script: string)` / `decode(encoded: string)` | `Promise<string>`: D2 playground URL encoding |
 | `version()` / `jsVersion()` | `Promise<string>` |
@@ -126,10 +147,7 @@ The `D2` class (see `src/index.d.ts` for the full types):
 
 `CompileRequest` is `{ fs: Record<string, string>, inputPath?: string, options?: CompileOptions }`.
 
-`version()` returns `"0.9.0"`, the pinned D2 compatibility version, rather
-than this npm package's version. Upstream d2js returns Go's build-injected
-version (`"v0.8.1-HEAD"` in an unstamped source build, `"v0.9.0"` in our
-stamped oracle); the existing d2-rs API omits the `v` prefix.
+`version()` returns the pinned D2 compatibility version, `"v0.10.0"`.
 `jsVersion()` returns `"HEAD"`, matching d2js's default for a source build.
 Upstream d2js's release build injects its own npm version into that field.
 The installed d2-rs package version is recorded separately in `package.json`.
@@ -139,13 +157,13 @@ The installed d2-rs package version is recorded separately in `package.json`.
 - `layout`: `"dagre"`, `"elk"` or `"tala"`;
 - `fontRegular`, `fontItalic`, `fontBold`, `fontSemibold`: custom font bytes,
   as base64 strings, number arrays (as in Go's JSON `[]byte`) or
-  `Uint8Array`s, used to measure text. Go's `d2js` does not accept
-  `Uint8Array`.
+  `Uint8Array`s. Compiled diagrams carry the fonts needed for later rendering,
+  including after serialization.
 
 `RenderOptions` (all optional):
 
 - `themeID`, `darkThemeID`, `themeOverrides`, `darkThemeOverrides`;
-- `sketch`, `isometric`, `center`, `pad`, `scale`, `forceAppendix`, `salt`,
+- `sketch`, `center`, `pad`, `scale`, `forceAppendix`, `salt`,
   `noXMLTag`;
 - `target` (a board path such as `layers.name`, or `*` for all boards) and
   `animateInterval` (milliseconds, for animated multi-board SVGs);

@@ -10,7 +10,7 @@ v0.9.0 captures these fixtures started from:
 - `wires(requests)` builds tools/elk-adapter-wire-oracle in the runner's
   patched upstream tree ($D2RS_UPSTREAM) with an overlaid copy of
   d2layouts/d2elklayout/layout.go whose only change is a call to
-  `D2RSWireHook(raw)` right after the ELK graph is marshalled.
+  `D2RSWireHook(raw)` to capture the typed graph passed to runELK as JSON.
 - `e2e_scripts(names)` reads upstream e2e case scripts through the manifest
   patch d2-e2e-case-dump.patch (D2RS_E2E_DUMP).
 
@@ -32,8 +32,16 @@ from references import ROOT
 
 ORACLE = ROOT / "tools/elk-adapter-wire-oracle"
 LAYOUT = "d2layouts/d2elklayout/layout.go"
-MARSHAL = "\traw, err := json.Marshal(elkGraph)\n\tif err != nil {\n\t\treturn err\n\t}\n"
-HOOK_CALL = "\tif D2RSWireHook != nil {\n\t\tD2RSWireHook(raw)\n\t}\n"
+RUN_ELK = "\tif err := runELK(ctx, elkGraph, &scratch.request); err != nil {\n"
+HOOK_CALL = """\
+\tif D2RSWireHook != nil {
+\t\traw, err := json.Marshal(elkGraph)
+\t\tif err != nil {
+\t\t\treturn err
+\t\t}
+\t\tD2RSWireHook(raw)
+\t}
+"""
 DIRECTIONS = ["down", "right", "up", "left"]
 
 
@@ -41,10 +49,11 @@ DIRECTIONS = ["down", "right", "up", "left"]
 def _oracle():
     upstream = Path(os.environ["D2RS_UPSTREAM"])
     layout = (upstream / LAYOUT).read_text()
-    if layout.count(MARSHAL) != 1:
-        raise SystemExit(f"{LAYOUT}: the json.Marshal(elkGraph) marker moved; update scripts/elk_cases/adapter_wire.py")
+    if layout.count(RUN_ELK) != 1:
+        raise SystemExit(f"{LAYOUT}: the runELK marker moved; update scripts/elk_cases/adapter_wire.py")
+    layout = layout.replace('import (\n', 'import (\n\t"encoding/json"\n', 1)
     patched = workdir() / "d2rs-adapter-layout.go"
-    patched.write_text(layout.replace(MARSHAL, MARSHAL + HOOK_CALL))
+    patched.write_text(layout.replace(RUN_ELK, HOOK_CALL + RUN_ELK))
     return build_upstream("d2rs-elk-adapter-wire", "d2rs_elk_adapter_wire", {
         "d2rs_elk_adapter_wire/main.go": ORACLE / "main.go",
         LAYOUT: patched,

@@ -80,7 +80,8 @@ func TestD2RSDeleteBends(t *testing.T) {
 			g.Edges = append(g.Edges, &d2graph.Edge{Src: g.Objects[e.Source], Dst: g.Objects[e.Target], Route: route,
 				SrcTableColumnIndex: e.SourceColumn, DstTableColumnIndex: e.TargetColumn})
 		}
-		index := newBendCollisionIndex(g)
+		options := DefaultOpts.LayeredOptions
+		index := newBendCollisionIndex(g, options)
 		for _, q := range c.Queries {
 			e := g.Edges[q.Edge]
 			s := *geo.NewSegment(q.Segment[0], q.Segment[1])
@@ -88,7 +89,7 @@ func TestD2RSDeleteBends(t *testing.T) {
 			b, d, f, h := index.countEdgeIntersects(e, s)
 			c.Counts = append(c.Counts, [5]int{a, b, d, f, h})
 		}
-		deleteBends(g)
+		deleteBends(g, options, nil)
 		for _, e := range g.Edges {
 			c.Expected = append(c.Expected, e.Route)
 		}

@@ -35,10 +35,12 @@ export const load = init;
 
 /** High-level D2.js-compatible compile/render lifecycle facade. */
 export class D2 extends d2Api.D2 {
-  constructor() {
+  constructor({ workerURL } = {}) {
     super(
       () => init(),
-      async () => new Worker(new URL("./d2-worker.browser.js", import.meta.url), { type: "module" }),
+      async () => workerURL === undefined
+        ? new Worker(new URL("./d2-worker.browser.js", import.meta.url), { type: "module" })
+        : new Worker(workerURL, { type: "module" }),
     );
   }
 }

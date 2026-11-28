@@ -83,7 +83,7 @@ func TestD2RSElementsPass(t *testing.T) {
 				}
 				var gradient, stop any
 				if e.gradient != nil {
-					gradient = d2rsPaint(*e.gradient)
+					gradient = d2rsGradient(e.gradient)
 				}
 				if e.gradientStop != nil {
 					s := e.gradientStop

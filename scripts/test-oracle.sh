@@ -13,19 +13,8 @@ cd "$repo_root"
 # shellcheck disable=SC2086 # D2RS_REGEN_ARGS is intentionally word-split.
 eval "uv run --no-project python scripts/regen-fixtures.py ${D2RS_REGEN_ARGS:---jobs 4}"
 
-oracle_features=""
-for manifest_path in crates/*/Cargo.toml vendor/*/Cargo.toml; do
-    if grep -q '^oracle-fixtures *=' "$manifest_path"; then
-        crate_name=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$manifest_path" | head -n 1)
-        oracle_features="${oracle_features}${oracle_features:+,}${crate_name}/oracle-fixtures"
-    fi
-done
-if [ -z "$oracle_features" ]; then
-    echo "no crate declares an oracle-fixtures feature" >&2
-    exit 1
-fi
-
 if [ "$#" -eq 0 ]; then
     set -- --workspace
 fi
-exec cargo test "$@" --features "$oracle_features"
+# Cargo enables the feature on the packages selected by --workspace or -p.
+exec cargo test --features oracle-fixtures "$@"

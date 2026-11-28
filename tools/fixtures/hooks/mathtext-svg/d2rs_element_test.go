@@ -40,7 +40,7 @@ func TestD2RSSvgElement(t *testing.T) {
 						if child != "absent" {
 							e.children = []*svgElement{{name: child}}
 						}
-						rules := []stylesheetRule{{class: "a", declarations: map[string]string{"fill": "red"}}}
+						rules := []stylesheetRule{{classes: []string{"a"}, declarations: map[string]string{"fill": "red"}}}
 						i := svgImporter{ctx: context.Background(), source: "math", d2rsElementAdmissionOnly: true, parsedTransforms: used,
 							stylesheetRules: rules, limits: Limits{MaxAttributeBytes: 10000, MaxTransformFunctions: 2}}
 						err := i.compileElement(e)

@@ -158,10 +158,11 @@ func rawLabeled() any {
 		fail(err)
 	}
 	type row struct {
-		Concurrency int     `json:"concurrency"`
-		Error       string  `json:"error"`
-		Input       string  `json:"input"`
-		Seeds       []int64 `json:"seeds"`
+		Concurrency int             `json:"concurrency"`
+		Error       string          `json:"error"`
+		Input       string          `json:"input"`
+		Seeds       []int64         `json:"seeds"`
+		Graph       json.RawMessage `json:"graph,omitempty"`
 	}
 	rows := []row{}
 	for _, input := range []string{"raw-labeled.json", "raw-labeled-explicit.json"} {
@@ -196,11 +197,17 @@ func rawLabeled() any {
 				if err := d2graph.DeserializeGraph(data, g); err != nil {
 					fail(err)
 				}
-				err := d2talalayout.Layout(probeContext(), g, &d2talalayout.Options{Seeds: seeds, MaxConcurrency: concurrency})
-				if err == nil {
-					fail(fmt.Errorf("%s seeds %v: layout unexpectedly succeeded", input, seeds))
+				result := row{Concurrency: concurrency, Input: input, Seeds: seeds}
+				if err := d2talalayout.Layout(probeContext(), g, &d2talalayout.Options{Seeds: seeds, MaxConcurrency: concurrency}); err != nil {
+					result.Error = err.Error()
+				} else {
+					data, err := d2graph.SerializeGraph(g)
+					if err != nil {
+						fail(err)
+					}
+					result.Graph = data
 				}
-				rows = append(rows, row{concurrency, err.Error(), input, seeds})
+				rows = append(rows, result)
 			}
 		}
 	}

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/d2-rs-text", "crates/d2-rs-core", "crates/d2-rs-language", "crates/d2-rs-tala", "crates/d2-rs-dagre", "crates/d2-rs-elk", "crates/d2-rs-layout", "crates/d2-rs-lib", "crates/d2-rs-wasm", "crates/d2-rs-cli", "crates/d2-rs-render", "crates/d2-rs-editor", "crates/d2-rs-math", "crates/d2-rs-sketch", "crates/d2-rs-export", "crates/d2-rs-goflate", "crates/d2-rs-isometric", "crates/d2-rs-scene", "crates/d2-rs-fontface", "crates/d2-rs-scenebuild", "crates/d2-rs-raster", "crates/d2-rs-target", "crates/d2-rs-testdata"]
+members = ["crates/d2-rs-text", "crates/d2-rs-core", "crates/d2-rs-language", "crates/d2-rs-tala", "crates/d2-rs-dagre", "crates/d2-rs-elk", "crates/d2-rs-layout", "crates/d2-rs-lib", "crates/d2-rs-wasm", "crates/d2-rs-cli", "crates/d2-rs-render", "crates/d2-rs-editor", "crates/d2-rs-math", "crates/d2-rs-sketch", "crates/d2-rs-export", "crates/d2-rs-goflate", "crates/d2-rs-scene", "crates/d2-rs-fontface", "crates/d2-rs-scenebuild", "crates/d2-rs-raster", "crates/d2-rs-target", "crates/d2-rs-testdata"]
 resolver = "2"
 
 [workspace.package]
@@ -207,10 +207,6 @@ version = "0.1.11"
 
 [workspace.dependencies.d2-rs-scene]
 path = "crates/d2-rs-scene"
-version = "0.1.11"
-
-[workspace.dependencies.d2-rs-isometric]
-path = "crates/d2-rs-isometric"
 version = "0.1.11"
 
 [workspace.dependencies.d2-rs-export]

@@ -20,9 +20,9 @@ file for an empty diagram; both are reported as inapplicable, never passing.
 from __future__ import annotations
 
 import argparse
-import references
 import collections
 import concurrent.futures
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,8 +30,10 @@ import re
 import subprocess
 import tempfile
 
+import references
+
 ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM = ROOT.parent / "d2"
+UPSTREAM = references.SOURCE_CHECKOUT
 HASH = re.compile(r'class="d2-([0-9]+) d2-svg"')
 # d2animate.Wrap names every frame's keyframes after the master hash (the
 # recursive HashID of the whole board tree); per-board classes are SVG-tier.
@@ -64,6 +66,9 @@ def run_case(binary: Path, case: dict, engine: str, timeout: int, go: Path | Non
         row["go_outcome"] = go_row["outcome"]
         if "hash" in row and "hash" in go_row:
             row["rust_go_target_match"] = row["hash"] == go_row["hash"]
+        if "svg_sha256" in row and "svg_sha256" in go_row:
+            row["go_svg_sha256"] = go_row["svg_sha256"]
+            row["rust_go_svg_match"] = row["svg_sha256"] == go_row["svg_sha256"]
     return row
 
 
@@ -117,7 +122,9 @@ def run_binary(binary: Path, case: dict, engine: str, timeout: int, env: dict[st
             row["exit"] = process.returncode
             row["stderr"] = stderr[-1500:]
             return row
-        actual = normalize(output.read_text(encoding="utf-8", errors="replace"))
+        svg = output.read_bytes()
+        row["svg_sha256"] = hashlib.sha256(svg).hexdigest()
+        actual = normalize(svg.decode("utf-8", errors="replace"))
     animated = is_animated(expected)
     expected_hash = target_hash(expected, animated)
     actual_hash = target_hash(actual, animated)
@@ -151,7 +158,7 @@ def main() -> int:
     for case in cases:
         if args.filter and not re.search(args.filter, case["name"]):
             continue
-        for engine in ["dagre"] if case["justDagre"] else ["dagre", "elk", "tala"]:
+        for engine in ["dagre"] if case["justDagre"] or case["hasMtexts"] else ["dagre", "elk", "tala"]:
             if engine in engines:
                 jobs.append((case, engine))
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:

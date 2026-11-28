@@ -24,9 +24,6 @@ TEST_FILES = [
 ]
 TESTS = {
     "TestApplyConfigsThemeOverridePrecedence": 2,
-    "TestIsometricConfigUsesSketchPrecedence": 8,
-    "TestIsometricCompilePreservesUnspecifiedConfig": 3,
-    "TestDisabledIsometricRendersIdenticallyToDefault": 4,
     "TestCompileRejectsExcessiveLatexGroupNesting": 2,
     "TestCompileReusesStyleOnlyScenarioAndStepGeometry": 2,
     "TestCompileLayoutReuseRejectsGeometryChangesAndLayers": 2,
@@ -49,7 +46,7 @@ base = module("asset-policy-scoreboard")
 
 
 def source():
-    pinned = ROOT / references.MANIFEST["d2"]["checkout"]
+    pinned = references.verify_source()
     paths = TEST_FILES + ["d2lib/d2.go", "d2lib/layout_reuse.go"]
     return {
         "commit": references.SOURCE_COMMIT,
@@ -125,7 +122,7 @@ def capture_original(capture):
             [
                 "go",
                 "test",
-                "-ldflags=-X github.com/d2lang/d2/lib/version.Version=v0.9.0",
+                "-ldflags", references.VERSION_LDFLAGS,
                 "./d2lib",
                 "-run",
                 "^(" + "|".join(TESTS) + ")$",

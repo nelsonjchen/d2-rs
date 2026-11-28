@@ -44,7 +44,7 @@ import mapseed
 import references
 
 ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM = (ROOT / references.MANIFEST["d2"]["checkout"]).resolve()
+UPSTREAM = references.SOURCE_CHECKOUT
 DURATION = re.compile(r" in [0-9.]+(?:ns|µs|us|ms|s|m[0-9.]+s|h[0-9hms.]+)$", re.M)
 SCRIPT = re.compile(r"\bscript\s*:\s*`([^`]*)`", re.S)
 KEY = re.compile(r"(?m)^\s*([a-zA-Z_][\w-]*)\s*(?::|$)")
@@ -144,7 +144,7 @@ def validate_output(path, data, suffix):
         if ET.fromstring(data).tag.rsplit("}", 1)[-1] != "svg": raise ValueError("not SVG")
     elif suffix == ".png":
         # Native exports include both RGB and RGBA. The raster scoreboard's
-        # RGB-only decoder cannot validate transparent isometric exports.
+        # RGB-only decoder cannot validate transparent exports.
         if not data.startswith(b"\x89PNG\r\n\x1a\n"): raise ValueError("not PNG")
         offset, compressed, header, ended = 8, bytearray(), None, False
         while offset + 12 <= len(data):
@@ -280,7 +280,7 @@ def compare(job, args, resolve_mapseed=True):
     if budget_exhausted.is_set(): return dict(row, outcome="budget-exceeded")
     epoch = getattr(args, "epoch", None)
     render_timeout = getattr(args, "render_timeout", max(getattr(args, "png_timeout", args.timeout), getattr(args, "tala_timeout", args.timeout)))
-    timeout = max(args.timeout, render_timeout) if (format_of(options) in ("png", "pdf", "pptx", "gif") or "--layout=tala" in options or "--isometric" in options) else args.timeout
+    timeout = max(args.timeout, render_timeout) if (format_of(options) in ("png", "pdf", "pptx", "gif") or "--layout=tala" in options) else args.timeout
     if getattr(args, "baseline_matrix", False):
         timeout = args.png_timeout if "--png" in options else args.tala_timeout if "--layout=tala" in options else args.timeout
     registry = getattr(args, "mapseed_registry_entries", None)
@@ -373,7 +373,7 @@ def widened_options(options, index, source, rng):
         options.append("--target=layers.differential_layer")
     if rng.randrange(100) == 0:
         options = [o for o in options if o != "--png" and not o.startswith("--scale=")]
-        options += ["--isometric", "--scale=0.2"]
+        options.append("--scale=0.2")
     return options
 
 
@@ -877,21 +877,12 @@ def rendering_detail_jobs(seed, cap):
 
 
 def stamped(metadata):
-    """Build info shows the v0.9.0 version stamp (reference-manifest.json source_builds).
-
-    The pinned source reports v0.8.1-HEAD (lib/version), so a clean build at the
-    pin prints v0.9.0 only through `-ldflags -X ...Version=v0.9.0`. Go records
-    -ldflags in build info except under -trimpath (cmd/go/internal/load/pkg.go,
-    `if !cfg.BuildTrimpath { appendSetting("-ldflags", ldflags) }`), so for a
-    trimpath build the caller's `--version == v0.9.0` check, together with
-    vcs.modified=false, is the stamp's evidence. Any recorded -ldflags must
-    still carry the stamp.
-    """
+    """For trimpath builds, Go omits linker flags and callers verify --version."""
     lines = [line.split(None, 2) for line in metadata.splitlines()]
     settings = {parts[1].split("=", 1)[0]: line for line, parts in zip(metadata.splitlines(), lines)
                 if len(parts) >= 2 and parts[0] == "build"}
     if "-ldflags" in settings:
-        return "Version=v0.9.0" in settings["-ldflags"]
+        return references.VERSION_LDFLAGS in settings["-ldflags"]
     return ("-trimpath" in settings and "-trimpath=true" in settings["-trimpath"]
             and "vcs.modified" in settings and "vcs.modified=false" in settings["vcs.modified"])
 
@@ -902,8 +893,8 @@ def provenance(binary, oracle=False, clock=False):
     if oracle:
         metadata = subprocess.check_output(["go", "version", "-m", str(binary)], text=True, timeout=10)
         arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
-        if version != "v0.9.0" or references.MANIFEST["d2"]["go_toolchain"] not in metadata.splitlines()[0] or f"vcs.revision={references.SOURCE_COMMIT}" not in metadata or f"GOARCH={arch}" not in metadata or not stamped(metadata):
-            raise ValueError("Go oracle must be the pinned, v0.9.0-stamped host build")
+        if version != references.D2_VERSION or references.MANIFEST["d2"]["go_toolchain"] not in metadata.splitlines()[0] or f"vcs.revision={references.SOURCE_COMMIT}" not in metadata or f"GOARCH={arch}" not in metadata or not stamped(metadata):
+            raise ValueError(f"Go oracle must be the pinned, {references.D2_VERSION}-stamped host build")
         if not clock and "vcs.modified=false" not in metadata:
             raise ValueError("Go oracle must be a clean pinned build")
         record["build_metadata"] = metadata

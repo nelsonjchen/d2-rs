@@ -18,6 +18,7 @@ export interface Runtime {
   compile_d2_target_json(source: string, optionsJson: string): string;
   compile_d2_public_target_json(source: string, optionsJson: string): string;
   prepare_d2_public_compile_request_json(requestJson: string): string;
+  prepare_d2_public_svg_request_json(requestJson: string): string;
   parse_d2_source(source: string, optionsJson: string): string;
   format_d2_source(source: string, optionsJson: string): string;
   layout_d2_source(source: string, optionsJson: string): string;
@@ -123,7 +124,6 @@ export const js_version: typeof jsVersion;
 
 export interface RenderOptions {
   sketch?: boolean | null;
-  isometric?: boolean | null;
   themeID?: number | null;
   darkThemeID?: number | null;
   center?: boolean | null;
@@ -143,8 +143,8 @@ export interface RenderOptions {
 
 export interface CompileOptions extends RenderOptions {
   layout?: "dagre" | "elk" | "tala";
-  /** Base64 strings and byte arrays follow Go's JSON []byte decoding.
-   * Uint8Array serializes as an object and is rejected by the original API. */
+  animateDuration?: number | null;
+  /** Custom font bytes as a base64 string, byte array, or Uint8Array. */
   fontRegular?: string | number[] | Uint8Array;
   fontItalic?: string | number[] | Uint8Array;
   fontBold?: string | number[] | Uint8Array;
@@ -261,7 +261,6 @@ export interface CompiledGraph {
 export interface CompiledRenderOptions {
   pad: number;
   sketch: boolean;
-  isometric: boolean;
   center: boolean;
   themeID: number;
   darkThemeID: number | null;
@@ -298,6 +297,7 @@ export interface Diagram {
   steps?: Array<Diagram | undefined>;
   description?: string;
   legend?: Legend;
+  customFonts?: Partial<Record<"regular" | "italic" | "bold" | "semibold", string>>;
 }
 
 export interface Legend {
@@ -443,8 +443,12 @@ export interface TextLabel {
 }
 
 export class D2 {
-  constructor();
+  constructor(options?: { workerURL?: string | URL });
+  readonly ready: Promise<void>;
   compile(input: string | CompileRequest, options?: CompileOptions): Promise<CompileResponse>;
+  /** Formats one D2 source file without resolving imports or running layout. */
+  format(source: string): Promise<string>;
+  renderSVG(input: string | CompileRequest, options?: CompileOptions): Promise<string>;
   render(diagram: Diagram, options?: RenderOptions): Promise<string>;
   encode(script: string): Promise<string>;
   decode(encoded: string): Promise<string>;

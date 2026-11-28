@@ -69,7 +69,7 @@ class DifferentialContracts(unittest.TestCase):
 
     def test_oracle_stamp_evidence(self):
         base = "x: go1.27.0\n\tbuild\tGOARCH=arm64\n"
-        stamp = '\tbuild\t-ldflags="-X github.com/d2lang/d2/lib/version.Version=v0.9.0"\n'
+        stamp = f'\tbuild\t-ldflags="{D.references.VERSION_LDFLAGS}"\n'
         self.assertTrue(D.stamped(base + stamp + "\tbuild\tvcs.modified=false\n"))
         # Go omits -ldflags from build info under -trimpath; a clean tree is then required.
         self.assertTrue(D.stamped(base + "\tbuild\t-trimpath=true\n\tbuild\tvcs.modified=false\n"))
@@ -85,12 +85,12 @@ class DifferentialContracts(unittest.TestCase):
 
         def fake(version):
             return lambda argv, **kw: metadata if argv[0] == "go" else version + "\n"
-        with patch.object(D.subprocess, "check_output", fake("v0.9.0")):
+        with patch.object(D.subprocess, "check_output", fake(D.references.D2_VERSION)):
             self.assertIn("build_metadata", D.provenance(binary, True))
         with patch.object(D.subprocess, "check_output", fake("v0.8.1-HEAD")), self.assertRaises(ValueError):
             D.provenance(binary, True)
         with patch.object(D.subprocess, "check_output", lambda argv, **kw: metadata.replace("vcs.modified=false", "vcs.modified=true")
-                          if argv[0] == "go" else "v0.9.0\n"), self.assertRaises(ValueError):
+                          if argv[0] == "go" else D.references.D2_VERSION + "\n"), self.assertRaises(ValueError):
             D.provenance(binary, True)
 
     def test_seed_reaches_the_environment(self):
@@ -222,7 +222,7 @@ class DifferentialContracts(unittest.TestCase):
         for index in range(2000):
             flags.update(D.widened_options([], index, "layers: {differential_layer: {a -> b}}", rng))
         for flag in ("--format=pdf", "--format=pptx", "--format=gif", "--format=txt", "--stdout",
-                     "--dark-theme=200", "--center", "--isometric", "--target=layers.differential_layer"):
+                     "--dark-theme=200", "--center", "--scale=0.2", "--target=layers.differential_layer"):
             self.assertIn(flag, flags)
         corpus = [(str(i), "a -> b\n") for i in range(100)]
         expanded = list(D.expanded_jobs(corpus, 20261102, 1200))

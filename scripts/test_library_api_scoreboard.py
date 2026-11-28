@@ -64,12 +64,9 @@ class LibraryGates(unittest.TestCase):
         )
 
     def test_original_assertions_unchanged_and_benchmark_untouched(self):
+        pinned = library.references.verify_source()
         for name in library.TEST_FILES:
-            original = (
-                library.references.ROOT
-                / library.references.MANIFEST["d2"]["checkout"]
-                / name
-            ).read_text()
+            original = (pinned / name).read_text()
             actual = library.instrument(original)
             for assertion in ["t.Fatal(", "t.Fatalf(", "t.Error(", "t.Errorf("]:
                 self.assertEqual(original.count(assertion), actual.count(assertion))
@@ -82,7 +79,9 @@ class LibraryGates(unittest.TestCase):
                         "func compileForLayoutReuseTest"
                     )[0],
                 )
-        self.assertEqual(sum(library.TESTS.values()), 29)
+        # D2 v0.10.0 d2lib/config_test.go retains the theme precedence
+        # cases after the isometric assertions were removed in #3048.
+        self.assertEqual(sum(library.TESTS.values()), 14)
 
     def test_byte_limits_and_bounded_runner_failure_are_nonpassing(self):
         # The production bounded runner is shared with existing CLI gates.

@@ -88,7 +88,6 @@ fn complete_public_requests_and_stateful_font_failures_follow_original_go() {
     .unwrap();
     let requests = fixture["requests"].as_array().unwrap();
     assert_eq!(requests.len(), 355);
-    let (mut faults, mut probe_errors) = (0, 0);
     for rows in fixture["repeats"].as_array().unwrap() {
         assert_eq!(rows.as_array().unwrap().len(), requests.len());
         for (request, row) in requests.iter().zip(rows.as_array().unwrap()) {
@@ -97,28 +96,18 @@ fn complete_public_requests_and_stateful_font_failures_follow_original_go() {
             let actual = public_request(request["request_json"].as_str().unwrap());
             if let Some(error) = row["error"]["message"].as_str() {
                 let actual = actual.unwrap_err();
-                if error.starts_with("panic recovered:") {
-                    assert_eq!(actual.lines().next(), error.lines().next(), "{name}");
-                    assert_ne!(actual, error, "Go runtime stacks remain unmatched");
-                    faults += 1;
-                } else {
-                    assert_eq!(actual, error, "{name}");
-                }
+                assert_eq!(actual, error, "{name}");
             } else {
                 assert_complete_board_targets(&row["result"], &actual.unwrap(), name);
             }
             let probe =
                 public_request(r#"{"fs":{"index":"a -> b\n"},"options":{"layout":"dagre"}}"#);
-            if let Some(error) = row["healthyError"].as_str() {
-                assert_eq!(probe.unwrap_err(), error, "{name}: poisoned ruler state");
-                probe_errors += 1;
-            } else {
-                assert_complete_board_targets(&row["healthy"], &probe.unwrap(), name);
-            }
+            // v0.10.0 AddFontFamily validates every face before swapping
+            // families, and customFonts.newRuler restores a rejected family.
+            assert!(row["healthyError"].is_null(), "{name}");
+            assert_complete_board_targets(&row["healthy"], &probe.unwrap(), name);
         }
     }
-    assert_eq!(faults, 48);
-    assert_eq!(probe_errors, 96);
 }
 
 #[test]
@@ -159,12 +148,8 @@ fn complete_public_render_options_and_targets_follow_original_go() {
     assert_eq!(cases.len(), 147);
     for case in cases {
         let actual = public_request(case["requestWire"].as_str().unwrap()).unwrap();
-        // Master adds a resolved Isometric pointer (default false). Preserve
-        // every v0.9.0 value and compare the complete current object shape.
-        let mut expected_options = case["renderOptions"].clone();
-        expected_options["isometric"] = false.into();
         sequence_target_export_tests::assert_target(
-            &expected_options,
+            &case["renderOptions"],
             &actual["source_render_options"],
             &format!("{}.renderOptions", case["name"]),
         );

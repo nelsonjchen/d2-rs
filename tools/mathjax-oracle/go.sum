@@ -1,2 +1,4 @@
-github.com/d2lang/mathjax-go v0.1.1-0.20261002175158-94d80186bfd7 h1:XcUw18xS4RuQO7VjxYsabddvUbzKNeUyUWxTR8iE52o=
-github.com/d2lang/mathjax-go v0.1.1-0.20261002175158-94d80186bfd7/go.mod h1:ltfD9ACCPWhnU2KVOCKaUyBa3vUDGZoc1njExXypym4=
+github.com/d2lang/brotli v0.1.0 h1:mBCR+Zv//tttabboXRRPhmbUADayVLH/ZBK2yOqqlmY=
+github.com/d2lang/brotli v0.1.0/go.mod h1:sD8PChep19LfG0tr6T/sLCQ4BOhJSctb1tk/e2YAhGU=
+github.com/d2lang/mathjax-go v0.1.2 h1:Y7Bj50kLmVWoO+nL/Xhza+XnSbOktEFVlHxTnyazqWo=
+github.com/d2lang/mathjax-go v0.1.2/go.mod h1:mS1WmZFH8IBXogtHLM2Ruw1k0rs/jciRAZKnua/skCc=

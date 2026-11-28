@@ -34,7 +34,6 @@ d2-rs-language.workspace = true
 d2-rs-layout.workspace = true
 d2-rs-text.workspace = true
 d2-rs-math.workspace = true
-d2-rs-isometric.workspace = true
 d2-rs-scenebuild.workspace = true
 d2-rs-scene.workspace = true
 d2-rs-tala.workspace = true

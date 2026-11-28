@@ -126,12 +126,10 @@ def normalized(data, suffix):
     return data
 
 
-def capture(binary, directory, source, engine, fmt, iso, timeout, extra_env=None):
+def capture(binary, directory, source, engine, fmt, timeout, extra_env=None):
     directory.mkdir()
     (directory / "input.d2").write_text(source)
     flags = [f"--layout={engine}", "--tala-seeds=1", "--omit-version"]
-    if iso:
-        flags.append("--isometric")
     if fmt == "gif":
         flags.append("--animate-interval=100")
     try:
@@ -172,7 +170,6 @@ def main():
     parser.add_argument("--go", type=Path, default=references.GO_ORACLE)
     parser.add_argument("--engines", default="dagre,elk,tala")
     parser.add_argument("--formats", default="svg,png,pdf,pptx,gif")
-    parser.add_argument("--modes", default="normal,isometric")
     parser.add_argument("--assets", help="comma separated asset filenames; default all")
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--jobs", type=int, choices=range(1, 7), default=3)
@@ -180,8 +177,7 @@ def main():
     mapseed.add_arguments(parser)
     args = parser.parse_args()
     for field, allowed in [("engines", {"dagre", "elk", "tala"}),
-                           ("formats", {"svg", "png", "pdf", "pptx", "gif"}),
-                           ("modes", {"normal", "isometric"})]:
+                           ("formats", {"svg", "png", "pdf", "pptx", "gif"})]:
         values = getattr(args, field).split(',')
         if not set(values) <= allowed or len(values) != len(set(values)):
             parser.error(f"--{field} must select distinct values from {', '.join(sorted(allowed))}")
@@ -191,21 +187,21 @@ def main():
 
     def probe(binary):
         with tempfile.TemporaryDirectory(prefix="embedded-probe-") as tmp:
-            return capture(binary.resolve(), Path(tmp) / "probe", "a -> b\n", "dagre", "svg", False, args.timeout)
+            return capture(binary.resolve(), Path(tmp) / "probe", "a -> b\n", "dagre", "svg", args.timeout)
     oracle = mapseed.Oracle((args.go_mapseed or mapseed.default_oracle(args.go)).resolve(), args.go, probe)
     with tempfile.TemporaryDirectory(prefix="inputs-", dir=args.out) as temporary:
         root = Path(temporary)
         assets = generate(root / "assets")
         names = args.assets.split(',') if args.assets else assets
         matrix = itertools.product(names, ("local", "data"), ("icon", "image"),
-                                   args.engines.split(','), args.formats.split(','), args.modes.split(','))
+                                   args.engines.split(','), args.formats.split(','))
         def run_case(item):
-            index, (name, transport, shape, engine, fmt, mode) = item
+            index, (name, transport, shape, engine, fmt) = item
+            mode = "normal"  # Preserve the registry identity of these inputs.
             source = source_for(assets[name], transport, shape, fmt == "gif")
             directory = root / f"case-{index:04}"
             directory.mkdir()
-            got = {label: capture(binary.resolve(), directory / label, source, engine, fmt,
-                                  mode == "isometric", args.timeout)
+            got = {label: capture(binary.resolve(), directory / label, source, engine, fmt, args.timeout)
                    for label, binary in [("go", args.go), ("rust", args.rust)]}
             failures = [key for key in got['go'] if got['go'].get(key) != got['rust'].get(key)]
             invalid = any(r["invalid"] or r["exit"] == "timeout" for r in got.values())
@@ -215,8 +211,7 @@ def main():
             if (failures or known) and not invalid:
                 def seeded(seed):
                     target = directory / f"go-mapseed-{seed}"
-                    result = capture(oracle.path, target, source, engine, fmt,
-                                     mode == "isometric", args.timeout, {mapseed.ENV: str(seed)})
+                    result = capture(oracle.path, target, source, engine, fmt, args.timeout, {mapseed.ENV: str(seed)})
                     shutil.rmtree(target)
                     return result
                 resolution = mapseed.resolve([got['go']], [got['rust']], seeded, oracle, args.mapseed_seeds, known,

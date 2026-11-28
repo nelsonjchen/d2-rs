@@ -13,8 +13,8 @@ non-PDF Go disagreement is resolved only by the seedable-map oracle
 (--go-mapseed, --mapseed-seeds; scripts/mapseed.py): mapseed-match or
 known-mapseed when every Rust repeat equals a seeded Go output, else
 go-nondeterministic-no-rust-match or mapseed-oracle-missing. Rust PDFs must
-equal an observed Go PDF with only the CreationDate/ModDate digits masked. Pass --isometric to measure isometric
-exports. Writes a JSON report and prints a per-format summary, outcome counts
+equal an observed Go PDF with only the CreationDate/ModDate digits masked.
+Writes a JSON report and prints a per-format summary, outcome counts
 and every row still slower or larger than Go.
 
 usage: corpus-perf-sweep.py --rust <d2-rs> --output <report.json>
@@ -47,7 +47,7 @@ perf_bench = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(perf_bench)
 
 
-def corpus_jobs(isometric=False):
+def corpus_jobs():
     jobs = []
     for path in sorted(references.E2E_CASES.glob("*.json")):
         case = json.loads(path.read_text())
@@ -56,9 +56,6 @@ def corpus_jobs(isometric=False):
         if script.strip() and not REMOTE_ICON.search(script):
             jobs += [(case["name"], script, engine, fmt, extra)
                      for engine in ENGINES for fmt, extra in (("svg", ()), *EXPORTS)]
-    if isometric:
-        jobs = [(name, script, engine, fmt, (*extra, "--isometric"))
-                for name, script, engine, fmt, extra in jobs]
     return jobs
 
 
@@ -158,7 +155,6 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--flag", type=float, default=1.0, help="re-time rows whose wall or RSS ratio exceeds this")
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--isometric", action="store_true")
     parser.add_argument("--formats", default="svg,png,pdf,pptx,gif,txt", help="comma-separated formats")
     parser.add_argument("--engines", default=",".join(ENGINES), help="comma-separated engines")
     parser.add_argument("--case", default="", help="regular expression selecting case names")
@@ -170,7 +166,7 @@ def main():
     formats, engines = args.formats.split(","), args.engines.split(",")
     if set(formats) - {"svg", *(fmt for fmt, _ in EXPORTS)} or set(engines) - set(ENGINES):
         parser.error("unknown format or engine")
-    jobs = [job for job in corpus_jobs(args.isometric)
+    jobs = [job for job in corpus_jobs()
             if job[2] in engines and job[3] in formats and re.search(args.case, job[0])]
     if not jobs:
         parser.error("no jobs selected")
@@ -189,7 +185,7 @@ def main():
             rows[k] = run_job(jobs[k], implementations, work, args.repeat, oracle, args.mapseed_seeds, registry)
     over = [r for r in rows if r["go"]["exit"] == 0 and max(r["wall_ratio"], r["rss_ratio"]) > 1.0]
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps({"source_commit": references.SOURCE_COMMIT, "isometric": args.isometric,
+    args.output.write_text(json.dumps({"source_commit": references.SOURCE_COMMIT,
                                       "rows": rows, "over_go": over}, indent=1) + "\n")
     print("\n".join(summarize(rows)))
     outcomes = {outcome: sum(r["outcome"] == outcome for r in rows) for outcome in sorted({r["outcome"] for r in rows})}

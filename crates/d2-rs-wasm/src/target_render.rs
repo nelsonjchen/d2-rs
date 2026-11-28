@@ -4,7 +4,7 @@ use crate::public_compile_request;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use d2_rs_render::{RenderOptions, target::TargetDiagram};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 pub(super) fn render(diagram_json: &str, options_json: &str) -> Result<String, String> {
     render_checked(diagram_json, options_json).map_err(|error| error.message)
@@ -43,14 +43,35 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
     let diagram = TargetDiagram::decode_json(diagram_json.as_bytes())
         .map_err(|_| RenderError::bad_request("invalid JSON input"))?
         .ok_or_else(|| RenderError::bad_request("missing 'diagram' field in input JSON"))?;
-    let options =
+    let mut options =
         public_compile_request::render_options(options_json).map_err(RenderError::bad_request)?;
-    // functions.go:363: validate the original tree before GetBoard and before
+    let metadata = target_metadata(diagram_json)?;
+    let fonts =
+        public_compile_request::render_fonts(metadata.get("customFonts")).map_err(|message| {
+            if message.starts_with("text ruler cannot be initialized:") {
+                RenderError::from(message)
+            } else {
+                RenderError::bad_request(message)
+            }
+        })?;
+    // functions.go:502: validate the original tree before GetBoard and before
     // single-board rendering removes descendants. Invalid unselected boards
     // are still errors at this public boundary.
     diagram
         .validate_render_target()
         .map_err(|error| RenderError::bad_request(format!("invalid diagram: {error}")))?;
+    if let Some(config) = metadata.get("config") {
+        for key in ["animateInterval", "forceAppendix", "scale"] {
+            if let Some(value) = config.get(key).filter(|value| !value.is_null()) {
+                options.entry(key).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    public_compile_request::validate_interval(options.get("animateInterval"))
+        .map_err(RenderError::bad_request)?;
+    if options.get("scale").and_then(Value::as_f64) == Some(-1.0) {
+        options.remove("scale");
+    }
     let target = options.get("target").and_then(Value::as_str).unwrap_or("");
     let (selected, descendants) = if target == "*" {
         ("", true)
@@ -79,27 +100,6 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
     let board = diagram.get_board(&path).ok_or_else(|| {
         RenderError::bad_request(format!("render target '{}' not found", path.join(".")))
     })?;
-    let isometric = options.get("isometric") == Some(&Value::Bool(true));
-    if isometric {
-        // The public ruler/font state is checked before format admission.
-        public_compile_request::initialize_render_ruler()?;
-        // functions.go:452–463: format errors precede renderer mode checks.
-        if options.get("ascii") == Some(&Value::Bool(true)) {
-            return Err(RenderError::bad_request(
-                "isometric rendering requires SVG output; ASCII cannot preserve its geometry",
-            ));
-        }
-        if interval > 0 {
-            return Err(RenderError::bad_request(
-                "isometric rendering does not yet support multi-board SVG animation",
-            ));
-        }
-        if options.get("forceAppendix") == Some(&Value::Bool(true)) {
-            return Err(RenderError::bad_request(
-                "isometric rendering does not yet support an SVG appendix",
-            ));
-        }
-    }
     if options.get("ascii") == Some(&Value::Bool(true)) {
         if descendants {
             return Err(RenderError::bad_request(
@@ -117,9 +117,9 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
         .map_err(|error| format!("ASCII render failed: {error}").into());
     }
     let board = if descendants {
-        board.clone()
+        Cow::Borrowed(board)
     } else {
-        board.without_children()
+        Cow::Owned(board.without_children())
     };
     // Render computes the selected target's recursive hash before rendering
     // any frames, including when a folder-only tree has no painted boards.
@@ -128,71 +128,55 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
             .hash_input()
             .map_err(|error| format!("cannot process animate interval: {error}"))?;
     }
-    if !isometric {
-        public_compile_request::initialize_render_ruler()?;
-    }
-    if interval > 0 && options.get("forceAppendix") == Some(&Value::Bool(true)) {
-        return Err(RenderError::bad_request(
-            "forceAppendix is not supported for animated SVGs",
-        ));
+    if let Some(scale) = options.get("scale").and_then(Value::as_f64)
+        && scale <= 0.0
+    {
+        // An animated folder-only hierarchy can return nil before any render.
+        fn has_painted_board(board: &TargetDiagram) -> bool {
+            !board.is_folder_only() || board.children().any(has_painted_board)
+        }
+        if descendants && !has_painted_board(&board) {
+            return Ok(String::new());
+        }
+        return Err(format!("render failed: SVG scale {scale} produces invalid dimensions").into());
     }
     let sketch = options.get("sketch") == Some(&Value::Bool(true));
     let no_xml = options.get("noXMLTag") == Some(&Value::Bool(true));
-    let dark_overrides_supplied = options
-        .get("darkThemeOverrides")
-        .is_some_and(|v| !v.is_null());
-    let pad = options.get("pad").and_then(Value::as_i64).unwrap_or(100);
-    let options = native_options(&options);
-    if isometric {
-        let overrides = |values: &BTreeMap<String, String>| {
-            serde_json::from_value(Value::Object(
-                values
-                    .iter()
-                    .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-                    .collect(),
-            ))
-            .map_err(|error| error.to_string())
-        };
-        let rendered = (|| {
-            let document = d2_rs_render::SvgRenderOptions {
-                pad: Some(pad),
-                sketch: Some(sketch),
-                isometric: Some(true),
-                theme_id: options.theme_id,
-                dark_theme_id: options.dark_theme_id,
-                theme_overrides: if options.theme_overrides.is_empty() {
-                    None
-                } else {
-                    Some(overrides(&options.theme_overrides)?)
-                },
-                dark_theme_overrides: if dark_overrides_supplied {
-                    Some(overrides(&options.dark_theme_overrides)?)
-                } else {
-                    None
-                },
-                scale: options.scale,
-                center: Some(options.center),
-                salt: options.salt.clone(),
-                no_xml_tag: Some(no_xml),
-                ..Default::default()
-            };
-            let bytes =
-                d2_rs_isometric::svg::render_isometric(None, Some(&board), &document, None)?;
-            String::from_utf8(bytes).map_err(|error| error.to_string())
-        })();
-        return rendered.map_err(|e: String| format!("render failed: render failed: {e}").into());
-    }
+    let options = RenderOptions {
+        custom_fonts: fonts,
+        ..native_options(&options)
+    };
     let bytes = board
-        .render_wasm_svg(
-            &options,
-            sketch,
-            no_xml,
-            interval.max(0) as u64,
-            descendants,
-        )
+        .render_wasm_svg(&options, sketch, no_xml, interval as u64, descendants)
         .map_err(RenderError::from)?;
     String::from_utf8(bytes).map_err(|error| error.to_string().into())
 }
+// Only read the SDK-specific root metadata here. TargetDiagram separately
+// decodes the renderable tree with the target's Go JSON rules.
+fn target_metadata(json: &str) -> Result<Value, RenderError> {
+    use serde_json::value::RawValue;
+    let invalid = |_| RenderError::bad_request("invalid JSON input");
+    let json = d2_rs_lib::prepare_go_json_input(json.as_bytes()).map_err(invalid)?;
+    let root: BTreeMap<String, &RawValue> = serde_json::from_slice(&json)
+        .map_err(|_| RenderError::bad_request("invalid JSON input"))?;
+    let mut fields = Map::new();
+    for (key, raw) in root {
+        let canonical = if key.eq_ignore_ascii_case("customFonts") {
+            "customFonts"
+        } else if key.eq_ignore_ascii_case("config") {
+            "config"
+        } else {
+            continue;
+        };
+        fields.insert(
+            canonical.into(),
+            serde_json::from_str(raw.get())
+                .map_err(|_| RenderError::bad_request("invalid JSON input"))?,
+        );
+    }
+    Ok(Value::Object(fields))
+}
+
 fn native_options(options: &Map<String, Value>) -> RenderOptions {
     let colors = |name: &str| -> BTreeMap<String, String> {
         options
@@ -232,46 +216,6 @@ mod tests {
 
     #[cfg(feature = "oracle-fixtures")]
     #[test]
-    fn original_master_isometric_compile_and_render_calls() {
-        let cases: Vec<Value> = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
-            "tests/fixtures/isometric-master.json"
-        ))
-        .unwrap();
-        assert_eq!(cases.len(), 12);
-        for case in cases {
-            let request: Value = serde_json::from_str(case["request"].as_str().unwrap()).unwrap();
-            let input = &request["input"];
-            let got: Value = if request["operation"] == "compile" {
-                let prepared: Value = serde_json::from_str(
-                    &public_compile_request::prepare(&input.to_string()).unwrap(),
-                )
-                .unwrap();
-                let source = prepared["fs"][prepared["inputPath"].as_str().unwrap()]
-                    .as_str()
-                    .unwrap();
-                let compiled: Value = serde_json::from_str(
-                    &crate::compile_d2_target_json_with_policy(
-                        source,
-                        &prepared["sourceOptions"].to_string(),
-                        true,
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-                serde_json::json!({"data":{"diagram":compiled["diagram"], "renderOptions":compiled["source_render_options"]}})
-            } else {
-                serde_json::from_str(&response(
-                    &input["diagram"].to_string(),
-                    &input["options"].to_string(),
-                ))
-                .unwrap()
-            };
-            assert_eq!(got, case["got"], "{}", case["name"]);
-        }
-    }
-
-    #[cfg(feature = "oracle-fixtures")]
-    #[test]
     fn original_master_render_admission_responses() {
         let cases: Vec<Value> = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
             "tests/fixtures/render-admission-master.json"
@@ -291,7 +235,7 @@ mod tests {
 
     #[cfg(feature = "oracle-fixtures")]
     #[test]
-    fn legacy_source_animation_keeps_the_original_wrap_xml_declaration() {
+    fn source_animation_honors_no_xml_tag() {
         let fixture: Value = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
             "tests/fixtures/target-sdk-source-v090.json"
         ))
@@ -303,13 +247,9 @@ mod tests {
             .find(|row| row["name"] == "options-edge-clone-7")
             .unwrap();
         assert_eq!(row["options"]["noXMLTag"], true);
-        assert_eq!(row["xml"], true);
-        let svg = crate::render_d2_source_impl(
-            "a -> b: message",
-            r#"{"engine":"dagre","animate_interval":500,"no_xml_tag":true,"scale":0.5,"pad":20}"#,
-        )
-        .unwrap();
-        assert!(svg.starts_with("<?xml"));
+        assert_eq!(row["xml"], false);
+        let svg = render(&row["diagram"].to_string(), &row["options"].to_string()).unwrap();
+        assert!(svg.starts_with("<svg"));
     }
 
     #[cfg(feature = "oracle-fixtures")]
@@ -382,7 +322,7 @@ mod tests {
             for frame in frames {
                 assert!(
                     svg.contains(&format!(
-                        "animation: d2Transition-{}-{} {}ms infinite",
+                        "animation: d2Transition-{}-{} {}ms steps(1,end) infinite",
                         frame["hash"].as_str().unwrap(),
                         frame["index"],
                         frame["total_ms"]

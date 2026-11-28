@@ -25,10 +25,11 @@ pub(super) fn bundle(
         Err(error) => return (svg.to_vec(), vec![(String::new(), error)]),
     };
     let base = raster_asset::resolver_base(source_args);
+    let policy = local_files();
     let budget = Mutex::new(Budget::new(imgbundler::MAX_BUNDLED_BYTES));
     let load = |raw: &str| {
         let href = imgbundler::decode_href(raw);
-        match raster_asset::resolve(&href, &base)? {
+        match raster_asset::resolve(&href, &base, &policy)? {
             raster_asset::Outcome::Data(resolved) => {
                 let uri = format!(
                     "data:{};base64,{}",

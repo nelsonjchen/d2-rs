@@ -86,6 +86,7 @@ pub mod indent;
 pub mod numeric;
 mod strings;
 mod unicode;
+pub(crate) use strings::decode_escape;
 /// Pinned Go 1.27 Unicode letter/digit categories shared by source-compatible consumers.
 pub use unicode::is_letter_or_digit as is_go_letter_or_digit;
 
@@ -168,6 +169,26 @@ pub struct Parser<R> {
     pub(crate) context_error: Option<d2_rs_core::LayoutError>,
 }
 impl<R: RuneReader> Parser<R> {
+    pub(crate) fn require_end(&mut self, kind: &str) {
+        if !self.errors.is_empty() {
+            return;
+        }
+        loop {
+            let start = self.position;
+            let Some(r) = self.read() else {
+                return;
+            };
+            if !is_space(r) {
+                let r = containers::quote_rune(r);
+                self.error(
+                    start,
+                    self.position,
+                    &format!("unexpected {r} after {kind}"),
+                );
+                return;
+            }
+        }
+    }
     pub fn peek_not_space(&mut self) -> (Option<char>, usize) {
         let mut newlines = 0;
         loop {

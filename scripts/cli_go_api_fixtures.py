@@ -151,10 +151,9 @@ def renderer_contract(work: Path, upstream: Path):
 
 
 def library_config(work: Path, upstream: Path):
-    keep = {"TestApplyConfigsThemeOverridePrecedence", "TestIsometricConfigUsesSketchPrecedence"}
+    keep = {"TestApplyConfigsThemeOverridePrecedence"}
     cases = [c for c in scoreboard_cases("library-api-scoreboard", work) if c["test"].split("/")[0] in keep]
-    if collections.Counter(c["test"].split("/")[0] for c in cases) != {"TestApplyConfigsThemeOverridePrecedence": 2,
-                                                                       "TestIsometricConfigUsesSketchPrecedence": 8}:
+    if collections.Counter(c["test"].split("/")[0] for c in cases) != {"TestApplyConfigsThemeOverridePrecedence": 2}:
         sys.exit("unexpected configuration call inventory")
     write("crates/d2-rs-lib/tests/fixtures/library-config-api.json", sorted(cases, key=lambda c: c["name"]),
           indent=2, sort_keys=True)

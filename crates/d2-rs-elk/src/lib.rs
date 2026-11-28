@@ -3722,6 +3722,36 @@ fn layout_with_wire_pipeline(
             LayoutError::BadRouteState(error.to_string())
         }
     })?;
+    // d2elklayout checks routes before applying margins or tracing endpoints.
+    // The wire providers preserve the edges' input order.
+    if let Some(((_, edge), wire_edge)) = graph
+        .edges()
+        .zip(&elk.edges)
+        .find(|(_, wire_edge)| wire_edge.sections.is_empty())
+    {
+        let algorithm = graph
+            .d2_config_data
+            .get("elk-algorithm")
+            .and_then(serde_json::Value::as_str)
+            .or(graph.layout_engine_options.elk_algorithm.as_deref())
+            .filter(|name| !name.is_empty())
+            .map_or_else(
+                || codec::algorithm_name(&elk_options).to_owned(),
+                options::algorithm_name,
+            );
+        let kind = if edge.source == edge.target {
+            "self-loop"
+        } else {
+            "edge"
+        };
+        return Err(LayoutError::Context {
+            context: "failed to ELK layout",
+            source: Box::new(LayoutError::EngineValidation(format!(
+                "ELK algorithm {algorithm:?} returned no route for {kind} {}",
+                wire_edge.id,
+            ))),
+        });
+    }
     // Keep the shared report/label contract while replacing its geometry with
     // the source-shaped ELK result. This base contains no solver geometry;
     // `apply_elk_graph_result` overwrites every node box and route below.
@@ -4027,6 +4057,27 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn box_layout_reports_the_unrouted_edge_at_the_adapter_boundary() {
+        // D2 v0.10.0 d2elklayout.TestMissingELKRouteReturnsError.
+        let mut graph = Graph::default();
+        let size = Size {
+            width: 20.0,
+            height: 20.0,
+        };
+        let source = graph.add_node(Node::new("a", size));
+        let target = graph.add_node(Node::new("b", size));
+        graph.add_edge(Edge { source, target });
+        graph
+            .d2_config_data
+            .insert("elk-algorithm".into(), json!("org.eclipse.elk.box"));
+        let error = layout(&graph, &LayoutOptions::default()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "failed to ELK layout: ELK algorithm \"org.eclipse.elk.box\" returned no route for edge (a -- b)[0]"
+        );
+    }
 
     #[test]
     fn algorithm_lookup_preserves_source_suffix_and_error_contract() {
@@ -7543,18 +7594,22 @@ mod tests {
             source: first,
             target: second,
         });
-        let result = layout_with_options(
-            &graph,
-            &LayoutOptions::default(),
-            ElkOptions {
-                algorithm: ElkAlgorithm::Fixed,
-                ..ElkOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(result.boxes[&first].origin, d2_rs_core::Point::default());
-        assert_eq!(result.boxes[&second].origin, d2_rs_core::Point::default());
-        assert!(result.routes[&EdgeId(0)].is_empty());
+        let options = ElkOptions {
+            algorithm: ElkAlgorithm::Fixed,
+            ..ElkOptions::default()
+        };
+        let mut wire = graph_to_elk_graph(&graph, &graph.node_labels, options);
+        super::fixed_layout::layout(&mut wire, options).unwrap();
+        assert_eq!((wire.children[0].x, wire.children[0].y), (0.0, 0.0));
+        assert_eq!((wire.children[1].x, wire.children[1].y), (0.0, 0.0));
+        assert!(wire.edges[0].sections.is_empty());
+
+        // D2 v0.10.0 d2elklayout.layoutWith rejects missing sections.
+        let error = layout_with_options(&graph, &LayoutOptions::default(), options).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "failed to ELK layout: ELK algorithm \"fixed\" returned no route for edge (a -- b)[0]"
+        );
     }
 
     #[test]

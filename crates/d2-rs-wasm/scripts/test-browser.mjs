@@ -17,6 +17,7 @@ const fixtureNames = new Set(["public-error-types-source-v090", "target-sdk-sour
 // Every served fixture is a regenerated oracle artifact (docs/FIXTURES.md), read from the fixture cache.
 const mime = { ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json" };
 const report = { channel, complete: false, page_errors: [], requests_failed: [], workers: [], raw: [] };
+const workerStartupAssets = new Set();
 const server = createServer(async (req, res) => {
   try {
     const pathname = new URL(req.url, "http://localhost").pathname;
@@ -30,6 +31,7 @@ const server = createServer(async (req, res) => {
       file = resolve(app, decodeURIComponent(pathname.slice(5))); assert(file.startsWith(app + sep));
     }
     const body = await readFile(file);
+    if (pathname.startsWith("/app/pkg/web/")) workerStartupAssets.add(pathname);
     res.writeHead(200, { "Content-Type": mime[extname(file)] || "application/octet-stream", "Cache-Control": "no-store" }); res.end(body);
   } catch (error) { res.writeHead(404, { "Content-Type": "text/plain" }); res.end(String(error)); }
 });
@@ -52,6 +54,21 @@ try {
   page.on("worker", (worker) => report.workers.push(worker.url()));
   await page.goto(origin);
   report.user_agent = await page.evaluate(() => navigator.userAgent);
+  const embeddedWorker = process.argv.includes("--embedded");
+  for (const embedded of embeddedWorker ? [false, true] : [false]) {
+    workerStartupAssets.clear();
+    await bounded(page.evaluate(async (embedded) => {
+      const { D2 } = await import("/app/src/index.js");
+      const d2 = new D2(embedded ? { workerURL: "/app/src/d2-worker.browser.js?embedded" } : undefined);
+      try {
+        if (await d2.format("x->y") !== "x -> y\n") throw new Error("Browser worker could not format D2");
+      } finally {
+        await d2.dispose();
+      }
+    }, embedded), 30_000, "browser worker startup");
+    assert.equal(workerStartupAssets.has("/app/pkg/web/d2_wasm_payload.js"), embedded);
+    assert.equal(workerStartupAssets.has("/app/pkg/web/d2_rs_wasm_bg.wasm"), !embedded);
+  }
   report.contracts = await bounded(page.evaluate(async () => (await import("/app/tests/browser-contracts.js")).runContracts()), 180_000, "browser contracts");
   if (process.env.D2_RS_BROWSER_MATRIX) {
     const inputs = JSON.parse(await readFile(process.env.D2_RS_BROWSER_MATRIX, "utf8"));
@@ -63,7 +80,7 @@ try {
     assert.equal(report.raw.length, inputs.length);
   }
   assert.equal(report.page_errors.length, 0); assert.equal(report.requests_failed.length, 0);
-  assert(report.workers.length > 0 && report.workers.every((url) => url.endsWith("/src/d2-worker.browser.js")));
+  assert(report.workers.length > 0 && report.workers.every((url) => new URL(url).pathname.endsWith("/src/d2-worker.browser.js")));
   report.complete = true;
   console.log(`${channel} ${report.browser_version}: ${report.contracts.checks.length} browser contracts, ${report.raw.length} raw calls`);
 } catch (error) {

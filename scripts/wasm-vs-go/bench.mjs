@@ -52,7 +52,7 @@ for (const engine of engines) for (const i of indices) {
   }
   const valid = Object.values(samples).every(xs => xs.length === repeats && xs.every(s =>
     !s.error && s.svgLen > 0 && s.medianMs > 0 && s.cpuMs > 0 && s.hashes.length === 1 && s.hashes[0] === s.svgSha));
-  if (samples.go.some(s => s.version !== "v0.9.0")) throw Error("Go WASM version must be v0.9.0");
+  if (samples.go.some(s => s.version !== manifest.d2.base_tag)) throw Error(`Go WASM version must be ${manifest.d2.base_tag}`);
   const identical = valid && new Set(Object.values(samples).flat().map(s => s.svgSha)).size === 1;
   const times = Object.fromEntries(Object.entries(samples).map(([impl, xs]) => [impl, {
     wall_ms: median(xs.map(s => s.medianMs ?? Infinity)), cpu_ms: median(xs.map(s => s.cpuMs ?? Infinity)),

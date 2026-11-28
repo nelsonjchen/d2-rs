@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Literal port of D2 v0.9.0 `lib/font/subsetFont.go` (`font.UTF8CutFont`).
+//! Port of D2 `lib/font/subsetFont.go` (`font.UTF8CutFont` and `font.SubsetWOFF`).
 //!
 //! The Go file is derived from `github.com/jung-kurt/gofpdf`; its notice is
 //! retained below and in `THIRD_PARTY_NOTICES.md`:
@@ -26,7 +26,7 @@
 //! is modelled as `i64`. Where Go would panic (out-of-range slicing, a nil
 //! table description, a missing `post` table) the Rust port returns `None`;
 //! where Go returns a nil font (no Unicode format-4 cmap) it also returns
-//! `None`. Both outcomes abort Go's `GetEncodedSubset`.
+//! `None`.
 //!
 //! Go slices returned by `fileReader.Read` alias the input buffer and keep
 //! its spare capacity, so two `append` calls in the Go code write into the
@@ -127,18 +127,25 @@ struct Utf8FontFile {
     out_tables_data: BTreeMap<String, OutTable>,
     symbol_offsets: LocaOffsets,
     char_symbol_dictionary: BTreeMap<i64, i64>,
-    fpdf_cmap_length: bool,
+    mode: SubsetMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubsetMode {
+    D2,
+    Fpdf,
+    Compact,
 }
 
 /// `newUTF8Font` (subsetFont.go).
-fn new_utf8_font(reader: FileReader) -> Utf8FontFile {
+fn new_utf8_font(reader: FileReader, mode: SubsetMode) -> Utf8FontFile {
     Utf8FontFile {
         file_reader: reader,
         table_descriptions: BTreeMap::new(),
         out_tables_data: BTreeMap::new(),
         symbol_offsets: LocaOffsets::default(),
         char_symbol_dictionary: BTreeMap::new(),
-        fpdf_cmap_length: false,
+        mode,
     }
 }
 
@@ -421,14 +428,17 @@ impl Utf8FontFile {
         cmap.push(1);
         cmap.extend(std::iter::repeat_n(0, cid_array.len()));
         cmap.push(0);
-        for start in &cid_array_keys {
-            cmap.extend_from_slice(&cid_array[start]);
+        // Every segment uses idDelta. No idRangeOffset references glyphIdArray.
+        if self.mode != SubsetMode::Compact {
+            for start in &cid_array_keys {
+                cmap.extend_from_slice(&cid_array[start]);
+            }
+            cmap.push(0);
         }
-        cmap.push(0);
 
         // The 3 extra fields are format, length and language, which are also
         // part of the cmap subtable.
-        let length = if self.fpdf_cmap_length {
+        let length = if self.mode == SubsetMode::Fpdf {
             // The PDF dependency retains the older formula. D2's SVG font
             // helper corrects it; preserve each caller's source contract.
             16 + 8 * seg_count + num_symbols + 1
@@ -452,6 +462,28 @@ impl Utf8FontFile {
         self.out_tables_data = BTreeMap::new();
         self.skip(4);
         self.generate_table_descriptions()?;
+        if self.mode == SubsetMode::Compact {
+            let size = self.file_reader.array.len() as i64;
+            if self.table_descriptions.values().any(|table| {
+                table.position < 0 || table.size < 0 || table.position > size - table.size
+            }) {
+                return None;
+            }
+            for (tag, min_size) in [
+                (b"head", 54),
+                (b"hhea", 36),
+                (b"maxp", 6),
+                (b"cmap", 4),
+                (b"loca", 2),
+                (b"glyf", 0),
+                (b"hmtx", 4),
+                (b"post", 16),
+            ] {
+                if self.table_descriptions.get(tag.as_slice())?.size < min_size {
+                    return None;
+                }
+            }
+        }
 
         self.seek_table(b"head")?;
         self.skip(50);
@@ -511,6 +543,12 @@ impl Utf8FontFile {
         let mut glyf_data: Vec<u8> = Vec::new();
         let mut pos = 0_i64;
         let mut hmtx_data: Vec<u8> = Vec::new();
+        // Compact glyphs need only word alignment for short loca offsets.
+        let alignment = if self.mode == SubsetMode::Compact {
+            2
+        } else {
+            4
+        };
 
         for &original_symbol_idx in &symbol_collection_keys {
             let hm = self.get_metrics(old_metrics, original_symbol_idx)?;
@@ -569,8 +607,8 @@ impl Utf8FontFile {
 
             glyf_data.extend_from_slice(&data);
             pos += symbol_len;
-            if pos % 4 != 0 {
-                let padding = 4 - (pos % 4);
+            if pos % alignment != 0 {
+                let padding = alignment - pos % alignment;
                 glyf_data.resize(glyf_data.len() + padding as usize, 0);
                 pos += padding;
             }
@@ -579,6 +617,9 @@ impl Utf8FontFile {
         offsets.push(pos);
         self.set_out_table("glyf", Some(OutTable::Owned(glyf_data)));
 
+        if self.mode == SubsetMode::Compact {
+            metrics_count = compact_horizontal_metrics(&mut hmtx_data) as i64;
+        }
         self.set_out_table("hmtx", Some(OutTable::Owned(hmtx_data)));
 
         let mut loca_data = Vec::new();
@@ -908,6 +949,23 @@ fn pack_uint16(n1: i64) -> [u8; 2] {
     (n1 as u16).to_be_bytes()
 }
 
+/// Trailing glyphs with the last long metric's advance need only their left
+/// side bearings. The first long metric always belongs to glyph zero.
+fn compact_horizontal_metrics(metrics: &mut Vec<u8>) -> usize {
+    let mut count = metrics.len() / 4;
+    let last_advance = [metrics[metrics.len() - 4], metrics[metrics.len() - 3]];
+    while count > 1 && metrics[(count - 2) * 4..(count - 2) * 4 + 2] == last_advance {
+        count -= 1;
+    }
+    let mut end = count * 4;
+    for start in (count * 4..metrics.len()).step_by(4) {
+        metrics.copy_within(start + 2..start + 4, end);
+        end += 2;
+    }
+    metrics.truncate(end);
+    count
+}
+
 /// `UTF8CutFont` (lib/font/subsetFont.go): generates a TrueType font composed
 /// only of the runes included in `cutset`.
 ///
@@ -915,21 +973,28 @@ fn pack_uint16(n1: i64) -> [u8; 2] {
 /// face; the Go code mutates that copy. Returns `None` where Go returns nil
 /// or panics.
 pub fn utf8_cut_font(in_buf: &[u8], cutset: &str) -> Option<Vec<u8>> {
-    cut_font(in_buf, cutset, false)
+    cut_font(in_buf, cutset, SubsetMode::D2)
 }
 
 /// FPDF v0.12.0 GenerateCutFont, whose format-4 cmap length formula predates
 /// D2's correction in lib/font/subsetFont.go. Used only by PDF font embedding.
 pub fn utf8_cut_font_fpdf(in_buf: &[u8], cutset: &str) -> Option<Vec<u8>> {
-    cut_font(in_buf, cutset, true)
+    cut_font(in_buf, cutset, SubsetMode::Fpdf)
 }
 
-fn cut_font(in_buf: &[u8], cutset: &str, fpdf_cmap_length: bool) -> Option<Vec<u8>> {
-    let mut f = new_utf8_font(FileReader {
-        reader_position: 0,
-        array: in_buf.to_vec(),
-    });
-    f.fpdf_cmap_length = fpdf_cmap_length;
+/// The compact TrueType subset used by `SubsetWOFF`.
+pub(crate) fn compact_cut_font(in_buf: &[u8], cutset: &str) -> Option<Vec<u8>> {
+    cut_font(in_buf, cutset, SubsetMode::Compact)
+}
+
+fn cut_font(in_buf: &[u8], cutset: &str, mode: SubsetMode) -> Option<Vec<u8>> {
+    let mut f = new_utf8_font(
+        FileReader {
+            reader_position: 0,
+            array: in_buf.to_vec(),
+        },
+        mode,
+    );
     // Go keys the runes by byte index; only the set of values is observable.
     let runes: Vec<i64> = cutset.chars().map(|r| r as i64).collect();
     f.generate_cut_font(&runes)

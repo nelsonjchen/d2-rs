@@ -4,6 +4,7 @@
 // `.wasm` file. This CommonJS entrypoint is selected by package exports for
 // Node while the browser entrypoint remains the lazy ESM wrapper in index.js.
 const createRuntime = require("../pkg/node/d2_runtime.cjs");
+const d2WasmModule = require("../pkg/node/d2_wasm_module.cjs");
 const { recoverRuntime } = require("./recover-runtime.cjs");
 const { D2: BaseD2 } = require("./d2-api.cjs");
 const { Worker } = require("node:worker_threads");
@@ -68,7 +69,7 @@ exported.D2 = class D2 extends BaseD2 {
   constructor() {
     super(
       () => exported,
-      async () => new Worker(join(__dirname, "d2-worker.node.mjs"), { type: "module" }),
+      async () => new Worker(join(__dirname, "d2-worker.node.mjs"), { workerData: { d2WasmModule } }),
     );
   }
 };

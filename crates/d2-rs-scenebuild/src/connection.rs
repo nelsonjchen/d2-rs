@@ -7,7 +7,7 @@
 
 use d2_rs_scene::{
     AnimationProperty, Easing, EasingKind, Ellipse, Keyframe, LineCap, LineJoin, Matrix, Node,
-    Paint, Path, PathCommand, PathCommandKind, Point, Primitive, Stroke, Track,
+    Paint, PaintUnits, Path, PathCommand, PathCommandKind, Point, Primitive, Stroke, Track,
 };
 use d2_rs_target::{Connection, Shape};
 
@@ -126,6 +126,20 @@ impl Builder<'_> {
             ));
             geometry_children.extend(src_arrow_node);
             geometry_children.extend(dst_arrow_node);
+        }
+        // The native sketch CLI still has a contract test for local arrow paint.
+        // Switch sketch along with that test when its v0.10.0 pixels are adopted.
+        if !self.options.sketch
+            && matches!(
+                stroke_paint,
+                Some(Paint::LinearGradient(_) | Paint::RadialGradient(_))
+            )
+        {
+            let transform = connection_gradient_transform(c, &points);
+            for node in &mut geometry_children {
+                apply_connection_gradient(node, transform)
+                    .map_err(|e| Error(format!("scene: connection {} gradient: {e}", q(&c.id))))?;
+            }
         }
         match &self.connection_mask {
             None => group_children.extend(geometry_children),
@@ -464,6 +478,61 @@ impl Builder<'_> {
             .mul(Matrix::translate(-ref_x, -height / 2.0));
         Ok(n)
     }
+}
+
+/// Anchor the paint to the original route, including a cross section for
+/// straight connections and their markers (d2target.Connection.GradientBounds).
+fn connection_gradient_transform(c: &Connection, points: &[geo::Point]) -> Matrix {
+    let width = c.stroke_width as f64;
+    let (_, src_height) = arrowhead_dimensions(&c.src_arrow, width);
+    let (_, dst_height) = arrowhead_dimensions(&c.dst_arrow, width);
+    let min_size = 1.0_f64.max(width).max(src_height).max(dst_height);
+    let mut min = points[0];
+    let mut max = points[0];
+    for point in &points[1..] {
+        min.x = min.x.min(point.x);
+        min.y = min.y.min(point.y);
+        max.x = max.x.max(point.x);
+        max.y = max.y.max(point.y);
+    }
+    let (w, h) = (max.x - min.x, max.y - min.y);
+    let (width, height) = (w.max(min_size), h.max(min_size));
+    Matrix::translate(min.x - (width - w) / 2.0, min.y - (height - h) / 2.0)
+        .mul(Matrix::scale(width, height))
+}
+
+/// The shaft and each marker sample the same gradient in their own coordinates.
+fn apply_connection_gradient(
+    node: &mut Node,
+    transform: Matrix,
+) -> std::result::Result<(), String> {
+    let transform = node.transform.inverse()?.mul(transform);
+    let apply = |paint: &mut Option<Paint>| match paint {
+        Some(Paint::LinearGradient(g)) => {
+            g.units = PaintUnits::USER_SPACE_ON_USE;
+            g.transform = transform;
+        }
+        Some(Paint::RadialGradient(g)) => {
+            g.units = PaintUnits::USER_SPACE_ON_USE;
+            g.transform = transform;
+        }
+        _ => {}
+    };
+    let paints = match node.primitive.as_mut() {
+        Some(Primitive::Path(path)) => Some((&mut path.fill, &mut path.stroke)),
+        Some(Primitive::Ellipse(ellipse)) => Some((&mut ellipse.fill, &mut ellipse.stroke)),
+        _ => None,
+    };
+    if let Some((fill, stroke)) = paints {
+        apply(fill);
+        if let Some(stroke) = stroke {
+            apply(&mut stroke.paint);
+        }
+    }
+    for child in node.children.iter_mut().flatten() {
+        apply_connection_gradient(child, transform)?;
+    }
+    Ok(())
 }
 
 fn animated_connection_path_node(id: String, path: Path, track: Option<Track>) -> Node {

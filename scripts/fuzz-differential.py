@@ -107,7 +107,7 @@ def parse_args(argv=None):
     parser.add_argument("--cases", default=str(references.E2E_CASES))
     parser.add_argument(
         "--upstream",
-        default=str((Path(__file__).resolve().parents[1] / references.MANIFEST["d2"]["checkout"]).resolve()),
+        default=str(references.SOURCE_CHECKOUT),
     )
     parser.add_argument("--jobs", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=1)

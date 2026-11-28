@@ -4,8 +4,8 @@
 usage: cli_go_fixtures.py <family>
 
 Builds the pinned Go `d2` command from the runner's patched upstream tree
-($D2RS_UPSTREAM), stamped `v0.9.0` like every CLI scoreboard oracle
-(d2-rs reports that version), runs the family's requests and writes the
+($D2RS_UPSTREAM) with the manifest's version stamp, runs the family's requests
+and writes the
 family's outputs (their historical logical paths; the content is captured at
 the manifest pin). Requests are the hand-composed inputs of the historical
 v0.9.0-era witness scripts (.reference/codex-runs/witness-inputs/run3*-*.py,
@@ -40,10 +40,10 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_recipe import go_env, output, workdir  # noqa: E402
+from references import D2_VERSION, SOURCE_COMMIT, VERSION_LDFLAGS  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = json.loads((ROOT / "reference-manifest.json").read_text())
-PIN = MANIFEST["d2"]["commit"]
+PIN = SOURCE_COMMIT
 FIXTURES = "crates/d2-rs-cli/tests/fixtures/"
 # argv[0] of every oracle run: help text prints it, and the Rust tests compare
 # it as "{program}".
@@ -70,7 +70,7 @@ def cli() -> Path:
             sys.exit("D2RS_UPSTREAM is unset: the recipe must set upstream = true")
         binary = workdir() / "bin" / "d2"
         subprocess.run(["go", "build", "-mod=readonly",
-                        "-ldflags=-X github.com/d2lang/d2/lib/version.Version=v0.9.0",
+                        "-ldflags", VERSION_LDFLAGS,
                         "-o", str(binary), "."], cwd=upstream, env=go_env(), check=True)
         _BINARY = binary
     return _BINARY
@@ -276,7 +276,9 @@ def animation_io():
         row = dict(name=name, input=source, target=target, stdin=use_stdin, stdout=use_stdout,
                    expected_exit=proc.returncode, expected_error=None, expected=None)
         if proc.returncode == 0:
-            row['expected'] = svg_canvas(out.read_text(), False)
+            svg = out.read_text()
+            if svg:
+                row['expected'] = svg_canvas(svg, False)
         else:
             row['expected_error'] = proc.stderr.decode()
         fixtures.append(row)
@@ -436,7 +438,8 @@ def paged_rgba():
 PAGED_LINK_SOURCES = [
     ('node-edge', 1, 'document', [], 'label: Links\na: A {link: https://example.com/a; tooltip: Node help; style.stroke-width: 3}\nb: B\na -> b: Edge {link: https://example.com/edge; tooltip: Edge help}\n'),
     ('multiboard', 2, 'document', [], 'cat: how does the cat go? {\n  link: layers.cat\n}\nlayers: {\n  cat: {\n    home: {\n      link: _\n    }\n    the cat -> meow: goes\n  }\n}\n'),
-    ('quoted', 3, 'error', [], 'label: Root title\na: {link: layers."a.b"}\nlayers: {"a.b": Section {b: {link: _}; scenarios: {"x.y": Detail {c: {link: _._}}}}}\n'),
+    # Upstream 24560552b resolves dotted board links in paged exports.
+    ('quoted', 3, 'document', [], 'label: Root title\na: {link: layers."a.b"}\nlayers: {"a.b": Section {b: {link: _}; scenarios: {"x.y": Detail {c: {link: _._}}}}}\n'),
     ('markdown', 1, 'document', [], 'a: |md\n  [External](https://example.com/md "Help") and [Relative](root.html)\n|\n'),
     ('themed', 1, 'document', ['--theme=200', '--scale=1.25', '--center=true'], 'label: Themed\nstyle.fill: "#112233"\na: A {link: https://example.com/themed; style.stroke-width: 5}\n'),
     ('sequence', 1, 'document', [], 'shape: sequence_diagram\na: Alice {link: https://example.com/alice}\nb: Bob\na -> b: Message {link: https://example.com/message}\n'),
@@ -630,56 +633,13 @@ def version_flags():
 # Upstream golden copy
 
 def sanity_svg():
-    """Upstream e2etests/testdata/sanity/basic/dagre/sketch.exp.svg, stamped v0.9.0 like the d2-rs CLI."""
+    """Upstream e2etests/testdata/sanity/basic/dagre/sketch.exp.svg, stamped with the pinned version."""
     upstream = Path(os.environ["D2RS_UPSTREAM"])
     text = (upstream / "e2etests/testdata/sanity/basic/dagre/sketch.exp.svg").read_text()
-    text, count = re.subn(r'data-d2-version="[^"]*"', 'data-d2-version="v0.9.0"', text)
+    text, count = re.subn(r'data-d2-version="[^"]*"', f'data-d2-version="{D2_VERSION}"', text)
     if count != 1:
         sys.exit("golden has no single data-d2-version attribute")
     output(FIXTURES + "sanity-basic-dagre-v090.svg").write_text(text + "\n")
-
-
-# ---------------------------------------------------------------------------
-# Isometric board hash inputs
-
-ISOMETRIC_SOURCE = "a: {link: layers.detail}\nlayers: {detail: {b: {link: root}}}\nscenarios: {alternate: {c}}\nsteps: {next: {d}}\n"
-HASH_ID = ("func (diagram Diagram) HashID(salt *string) (string, error) {\n\tbytes, err := diagram.Bytes()\n"
-           "\tif err != nil {\n\t\treturn \"\", err\n\t}\n")
-HASH_DUMP = ("\tif d2rsPath := os.Getenv(\"D2RS_HASH_DUMP\"); d2rsPath != \"\" {\n"
-             "\t\tif _, err := os.Stat(d2rsPath); os.IsNotExist(err) {\n"
-             "\t\t\t_ = os.WriteFile(d2rsPath, bytes, 0o644)\n\t\t}\n\t}\n")
-
-
-def isometric_hash():
-    """Diagram.Bytes() of the first HashID call (the SVG renderer's diagram hash)
-    of `d2 --isometric` for the root board alone and for the whole board tree.
-    The CLI is rebuilt with an env-gated dump in d2target.HashID, supplied as a
-    go -overlay; the dump is inert unless D2RS_HASH_DUMP is set."""
-    upstream = Path(os.environ["D2RS_UPSTREAM"])
-    work = workdir() / "isometric-hash"
-    work.mkdir(parents=True, exist_ok=True)
-    text = (upstream / "d2target/d2target.go").read_text()
-    if text.count(HASH_ID) != 1:
-        sys.exit("d2target.HashID changed shape")
-    text = text.replace(HASH_ID, HASH_ID + HASH_DUMP)
-    if '\t"os"\n' not in text:
-        text = text.replace("import (\n", "import (\n\t\"os\"\n", 1)
-    (work / "d2target.go").write_text(text)
-    (work / "overlay.json").write_text(json.dumps({"Replace": {str(upstream / "d2target/d2target.go"): str(work / "d2target.go")}}))
-    binary = work / "d2"
-    subprocess.run(["go", "build", "-mod=readonly", "-overlay", str(work / "overlay.json"),
-                    "-ldflags=-X github.com/d2lang/d2/lib/version.Version=v0.9.0", "-o", str(binary), "."],
-                   cwd=upstream, env=go_env(), check=True)
-    for name, args in [("root", ["--target=", "--scale=.2"]), ("tree", ["--target=*"])]:
-        directory = fresh(f"isometric-{name}")
-        (directory / "input.d2").write_text(ISOMETRIC_SOURCE)
-        dump = directory / "hash-input.bytes"
-        proc = subprocess.run([PROGRAM, "--isometric", "--layout=dagre", *args, str(directory / "input.d2"),
-                               str(directory / "out.svg")], executable=str(binary), cwd=directory, capture_output=True,
-                              env=dict(os.environ, D2RS_HASH_DUMP=str(dump)), timeout=300)
-        if proc.returncode != 0 or not dump.is_file():
-            sys.exit(f"isometric {name}: {proc.stderr.decode(errors='replace')}")
-        output(FIXTURES + f"isometric-{name}-hash-master.bytes").write_bytes(dump.read_bytes())
 
 
 # ---------------------------------------------------------------------------
@@ -724,7 +684,7 @@ FAMILIES = {
     'animation-io': animation_io, 'badge-paint-order': badge_paint_order, 'braket-png': braket_png,
     'unavailable-image': unavailable_image, 'tala-structured-font': tala_structured_font, 'paged-rgba': paged_rgba,
     'engine-options': engine_options, 'version-flags': version_flags, 'sanity-svg': sanity_svg,
-    'paged-links': paged_links, 'isometric-hash': isometric_hash,
+    'paged-links': paged_links,
 }
 
 if __name__ == "__main__":

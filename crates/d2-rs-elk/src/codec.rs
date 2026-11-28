@@ -355,7 +355,7 @@ fn inline_label_layout_options() -> Value {
 #[path = "elk_options_api_tests.rs"]
 mod options_api_tests;
 
-fn algorithm_name(options: &ElkOptions) -> &'static str {
+pub(super) fn algorithm_name(options: &ElkOptions) -> &'static str {
     match options.algorithm {
         crate::ElkAlgorithm::Layered => "layered",
         crate::ElkAlgorithm::Fixed => "fixed",
@@ -607,7 +607,6 @@ fn options_padding(graph: &Graph) -> Option<crate::GraphPadding> {
 /// shape for the inner box of that estimate. The resulting shape clearance is
 /// merged with ELK's default 50px padding. Doing this before the nested scope
 /// is laid out is what moves children below package/diamond title bands.
-
 fn source_container_padding(
     graph: &Graph,
     source_graph: &Graph,

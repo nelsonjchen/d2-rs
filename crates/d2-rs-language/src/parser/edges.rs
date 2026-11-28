@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //! Map keys, edge groups and indices from pinned d2parser/parse.go.
+use super::strings::StringContext;
 use super::*;
-use d2_rs_core::ast::{Edge, EdgeIndex, Key, KeyPath, Shared, SharedSlice};
+use d2_rs_core::ast::{Edge, EdgeIndex, Key, KeyPath, Shared};
 fn has_key(k: &Key) -> bool {
     k.key.is_some() || k.edges.as_ref().is_some_and(|e| !e.is_empty())
 }
@@ -26,10 +27,7 @@ impl<R: RuneReader> Parser<R> {
             return;
         };
         if r == '!' {
-            let Some(r) = self.peek() else {
-                return;
-            };
-            if r == '&' {
+            if self.peek() == Some('&') {
                 self.commit();
                 key.not_ampersand = true;
             } else {
@@ -41,6 +39,21 @@ impl<R: RuneReader> Parser<R> {
         } else {
             self.rewind();
         }
+        let marker_end = self.position;
+        let errors_before = self.errors.errors.as_ref().map_or(0, Vec::len);
+        self.map_key_operand(key);
+        if (key.ampersand || key.not_ampersand)
+            && !has_key(key)
+            && self.errors.errors.as_ref().map_or(0, Vec::len) == errors_before
+        {
+            self.error(
+                key.range.start,
+                marker_end,
+                "filter requires a key or connection",
+            );
+        }
+    }
+    fn map_key_operand(&mut self, key: &mut Key) {
         let Some(r) = self.peek() else {
             return;
         };
@@ -50,8 +63,19 @@ impl<R: RuneReader> Parser<R> {
             return;
         }
         self.rewind();
-        let path = self.parse_key().map(Shared::new);
+        let (path, scoped_group) = self.parse_key_path(
+            StringContext {
+                before_edge: true,
+                ..Default::default()
+            },
+            true,
+        );
+        let path = path.map(Shared::new);
         key.key = path.clone();
+        if scoped_group {
+            self.parse_edge_group(key);
+            return;
+        }
         let (r, newlines) = self.peek_not_space();
         let Some(r) = r else {
             return;
@@ -63,6 +87,13 @@ impl<R: RuneReader> Parser<R> {
         match r {
             '(' => {
                 self.commit();
+                if path.is_some() {
+                    self.error(
+                        self.position.subtract('(', self.utf16_positions),
+                        self.position,
+                        "expected . before scoped connection",
+                    );
+                }
                 self.parse_edge_group(key);
             }
             '<' | '>' | '-' => {
@@ -126,22 +157,16 @@ impl<R: RuneReader> Parser<R> {
         }
     }
     fn parse_edge_group(&mut self, key: &mut Key) {
+        let group_start = self.position.subtract('(', self.utf16_positions);
         self.in_edge_group = true;
-        self.edge_group_contents(key);
-        self.in_edge_group = false;
-    }
-    fn edge_group_contents(&mut self, key: &mut Key) {
         let src = self.parse_key().map(Shared::new);
         self.parse_edges(key, src);
+        self.in_edge_group = false;
         let (r, newlines) = self.peek_not_space();
-        if r.is_none() || newlines > 0 {
-            self.rewind();
-            return;
-        }
-        if r != Some(')') {
+        if r != Some(')') || newlines > 0 {
             self.rewind();
             self.error(
-                key.range.start,
+                group_start,
                 self.position,
                 "edge groups must be terminated with )",
             );
@@ -166,11 +191,13 @@ impl<R: RuneReader> Parser<R> {
         }
         if r == Some('.') {
             self.commit();
-            key.edge_key = self.parse_key().map(Shared::new);
+            key.edge_key = self
+                .parse_key_path(StringContext::default(), false)
+                .0
+                .map(Shared::new);
         } else {
             self.rewind();
         }
-        self.in_edge_group = false;
         self.parse_map_key_value(key);
     }
     pub fn parse_edge_index(&mut self) -> Option<EdgeIndex> {
@@ -182,80 +209,52 @@ impl<R: RuneReader> Parser<R> {
             },
             ..Default::default()
         };
-        let valid = self.edge_index_contents(&mut index);
-        index.range.end = self.position;
-        valid.then_some(index)
-    }
-    fn edge_index_contents(&mut self, index: &mut EdgeIndex) -> bool {
-        let (r, newlines) = self.peek_not_space();
-        let Some(r) = r else {
-            self.rewind();
-            return false;
-        };
-        if newlines > 0 {
-            self.rewind();
-            return false;
-        }
-        if unicode::is_digit(r) {
+        let mut text = String::new();
+        loop {
+            // Leave entry, value and comment delimiters for the enclosing parser.
+            let Some(r) = self
+                .peek()
+                .filter(|r| !matches!(r, '\n' | ';' | ':' | '{' | '}' | '#'))
+            else {
+                self.rewind();
+                self.error(index.range.start, self.position, "unterminated edge index");
+                return None;
+            };
             self.commit();
-            let mut digits = r.to_string();
-            loop {
-                let (r, newlines) = self.peek_not_space();
-                if r.is_none() || newlines > 0 {
-                    self.rewind();
-                    self.error(index.range.start, self.position, "unterminated edge index");
-                    return false;
-                }
-                let r = r.unwrap();
-                if r == ']' {
-                    self.rewind();
-                    break;
-                }
-                self.commit();
-                if !unicode::is_digit(r) {
-                    self.error(
-                        self.position.subtract(r, self.utf16_positions),
-                        self.position,
-                        "unexpected character in edge index",
-                    );
-                    continue;
-                }
-                digits.push(r);
+            if r == ']' {
+                break;
             }
-            let value = digits.parse::<i64>().unwrap_or_else(|error| {
-                if *error.kind() == std::num::IntErrorKind::PosOverflow {
-                    i64::MAX
-                } else {
-                    0
-                }
-            });
-            index.int = Some(Shared::new(value));
-        } else if r == '*' {
-            self.commit();
+            text.push(r);
+        }
+        index.range.end = self.position;
+        let token = text.trim_matches(is_space);
+        if token == "*" {
             index.glob = true;
-        } else {
-            self.error(
-                self.position.subtract(r, self.utf16_positions),
-                self.position,
-                "unexpected character in edge index",
-            );
+            return Some(index);
         }
-        let (r, newlines) = self.peek_not_space();
-        if r != Some(']') || newlines > 0 {
-            self.rewind();
-            self.error(index.range.start, self.position, "unterminated edge index");
-        } else {
-            self.commit();
+        // Rust's integer parser accepts a leading sign, so check the first byte.
+        if token.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            match token.parse::<i64>() {
+                Ok(value) => {
+                    index.int = Some(Shared::new(value));
+                    return Some(index);
+                }
+                Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => {
+                    self.error(index.range.start, self.position, "edge index is too large");
+                    return None;
+                }
+                Err(_) => {}
+            }
         }
-        true
+        self.error(
+            index.range.start,
+            self.position,
+            "edge index must be a nonnegative decimal integer or *",
+        );
+        None
     }
     fn parse_edges(&mut self, key: &mut Key, mut src: Option<Shared<KeyPath>>) {
-        let mut edges: Vec<_> = key
-            .edges
-            .iter()
-            .flat_map(SharedSlice::iter)
-            .map(|e| e.read().clone())
-            .collect();
+        let mut edges = Vec::new();
         loop {
             let mut edge = Edge {
                 range: Range {
@@ -305,11 +304,13 @@ impl<R: RuneReader> Parser<R> {
             edges.push(Some(Shared::new(edge)));
             src = dst;
         }
-        if !edges.is_empty() || key.edges.is_some() {
+        if !edges.is_empty() {
             key.edges = Some(edges.into());
         }
     }
     fn edge_contents(&mut self, edge: &mut Edge) -> bool {
+        let first_char_end = self.position;
+        let mut single_hyphen = edge.src_arrow.is_empty();
         loop {
             let Some(r) = self.peek() else {
                 self.error(
@@ -347,9 +348,19 @@ impl<R: RuneReader> Parser<R> {
                     self.commit();
                     self.replay(r);
                 }
-                '-' => self.commit(),
+                '-' => {
+                    self.commit();
+                    single_hyphen = false;
+                }
                 _ => {
                     self.rewind();
+                    if single_hyphen {
+                        self.error(
+                            first_char_end.subtract('-', self.utf16_positions),
+                            first_char_end,
+                            "use -- for an undirected connection",
+                        );
+                    }
                     return true;
                 }
             }

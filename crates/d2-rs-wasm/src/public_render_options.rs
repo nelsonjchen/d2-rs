@@ -3,10 +3,9 @@
 use d2_rs_language::compiler::DiagramConfig;
 use serde_json::{Map, Value, json};
 
-pub(super) const FIELDS: [&str; 16] = [
+pub(super) const FIELDS: [&str; 15] = [
     "pad",
     "sketch",
-    "isometric",
     "center",
     "themeID",
     "darkThemeID",
@@ -22,8 +21,11 @@ pub(super) const FIELDS: [&str; 16] = [
     "asciiMode",
 ];
 
-fn overrides(values: &std::collections::BTreeMap<String, String>) -> Value {
-    if values.is_empty() {
+fn overrides(
+    supplied: Option<&Map<String, Value>>,
+    source: &std::collections::BTreeMap<String, String>,
+) -> Value {
+    if supplied.is_none() && source.is_empty() {
         return Value::Null;
     }
     [
@@ -34,7 +36,13 @@ fn overrides(values: &std::collections::BTreeMap<String, String>) -> Value {
     .map(|key| {
         (
             key.to_ascii_lowercase(),
-            values.get(key).map_or(Value::Null, |value| json!(value)),
+            match supplied {
+                Some(values) => values
+                    .get(&key.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                None => source.get(key).map_or(Value::Null, |value| json!(value)),
+            },
         )
     })
     .collect::<Map<String, Value>>()
@@ -57,7 +65,6 @@ pub(super) fn project(options: &Map<String, Value>, config: Option<&DiagramConfi
     for (key, value) in [
         ("pad", json!(config.pad.unwrap_or(100))),
         ("sketch", json!(config.sketch.unwrap_or(false))),
-        ("isometric", json!(config.isometric.unwrap_or(false))),
         ("center", json!(config.center.unwrap_or(false))),
         ("themeID", json!(config.theme_id.unwrap_or(0))),
         ("darkThemeID", json!(config.dark_theme_id)),
@@ -66,11 +73,11 @@ pub(super) fn project(options: &Map<String, Value>, config: Option<&DiagramConfi
             output.insert(key.to_owned(), value);
         }
     }
-    // d2wasm Compile never forwards input.Opts.ThemeOverrides into renderOpts.
-    output.insert("themeOverrides".into(), overrides(&config.theme_overrides));
-    output.insert(
-        "darkThemeOverrides".into(),
-        overrides(&config.dark_theme_overrides),
-    );
+    for (key, source) in [
+        ("themeOverrides", &config.theme_overrides),
+        ("darkThemeOverrides", &config.dark_theme_overrides),
+    ] {
+        output.insert(key.into(), overrides(output[key].as_object(), source));
+    }
     Value::Object(output)
 }

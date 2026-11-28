@@ -67,8 +67,15 @@ func d2rsAssetBuild(t *testing.T, ctx context.Context, diagram *d2target.Diagram
 			t.Fatal(err)
 		}
 	}
+	var assets any
+	if options.Assets != nil {
+		assets = struct {
+			*AssetOptions
+			OnUnavailableImage bool `json:"OnUnavailableImage,omitempty"`
+		}{options.Assets, options.Assets.OnUnavailableImage != nil}
+	}
 	write("input.json", object{"test": t.Name(), "diagram": diagram, "pad": options.Pad,
-		"configured": options.Assets != nil && options.Assets.Resolver != nil, "assets": options.Assets,
+		"configured": options.Assets != nil && options.Assets.Resolver != nil, "assets": assets,
 		"resources": d2rsAssetResources})
 	if buildErr != nil {
 		if err := os.WriteFile(filepath.Join(dir, "expected.err"), []byte(buildErr.Error()), 0644); err != nil {

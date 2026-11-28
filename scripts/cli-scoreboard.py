@@ -31,14 +31,15 @@ import references
 
 ROOT = Path(__file__).resolve().parents[1]
 TRACE = references.TRACE_CHECKOUT
-UPSTREAM = ROOT.parent / "d2"
+UPSTREAM = references.SOURCE_CHECKOUT
 PPTX_RELEASE_CASES = {
     "TestCLI_E2E/" + name for name in [
         "how_to_solve_problems_pptx", "pptx-theme-overrides", "stdout_pptx", "no-nav-pptx",
     ]
 }
-# ci/release/_build.sh stamps this symbol for the pinned v0.9.0 release.
-PPTX_RELEASE = {"version": "v0.9.0", "ldflags": "-X github.com/d2lang/d2/lib/version.Version=v0.9.0"}
+# ci/release/_build.sh stamps this symbol for the pinned release.
+PPTX_RELEASE = {"version": references.D2_VERSION, "ldflags": references.VERSION_LDFLAGS}
+CLI_TESTS = ("TestCLI_E2E", "TestPNGFixtures", "TestGIFFixtures", "TestLatexGradientFontColor")
 
 
 def module(name, path):
@@ -79,6 +80,15 @@ def install():
         text = text.replace("assert.TestdataDir(t,", "d2rsCLITestdataDir(t,")
         if file.name == "raster_test.go":
             text = text.replace("directory := t.TempDir()", "directory := t.TempDir()\n            defer d2rsCLICapture(t, directory)") if "defer d2rsCLICapture" not in text else text
+            for old, new in [
+                ('svg := runRasterCLI(t, t.TempDir(), gradient, "labels.svg")',
+                 'dir := t.TempDir()\n\t\tdefer d2rsCLICapture(t, dir)\n\t\tsvg := runRasterCLI(t, dir, gradient, "labels.svg")'),
+                ('dir := t.TempDir()\n\t\twant := runRasterCLI(t, dir,',
+                 'dir := t.TempDir()\n\t\tdefer d2rsCLICapture(t, dir)\n\t\twant := runRasterCLI(t, dir,'),
+            ]:
+                if new not in text:
+                    assert text.count(old) == 1, old
+                    text = text.replace(old, new)
         file.write_text(text)
     shutil.copyfile(ROOT / "tools/cli-scoreboard/hook_test.go", TRACE / "e2etests-cli/d2rs_scoreboard_test.go")
     # validateCmd prints directly to process stdout, bypassing xmain.State.
@@ -103,15 +113,17 @@ def install():
     png_names = re.search(r'fixture := range \[\]string\{([^}]+)\}', raster).group(1)
     extra = ["TestPNGFixtures/" + name for name in re.findall(r'"([^"]+)"', png_names)]
     extra += ["TestGIFFixtures/" + value for value in re.findall(r'\{intervalMS:\s*(\d+)', raster)]
+    latex = raster.split("func TestLatexGradientFontColor(", 1)[1].split("\nfunc ", 1)[0]
+    extra += ["TestLatexGradientFontColor/" + name for name in re.findall(r'\bt\.Run\("([^"]+)"', latex)]
     return ["TestCLI_E2E/" + name for name in names] + extra
 
 
-def bounded_run(command, env, directory, log, timeout, extra_directories=()):
+def bounded_run(command, env, directory, log, timeout, extra_directories=(), *, cwd=None):
     """Bound both captures and logs, and stop the whole subprocess tree."""
     started = time.monotonic()
     reason = None
     with log.open("wb") as stream:
-        process = subprocess.Popen(command, cwd=TRACE, env=env, stdout=stream,
+        process = subprocess.Popen(command, cwd=TRACE if cwd is None else cwd, env=env, stdout=stream,
                                    stderr=subprocess.STDOUT, start_new_session=True)
         try:
             while process.poll() is None:
@@ -183,7 +195,7 @@ def compare_file(expected, actual, *, golden=False):
     if extension == ".pptx" and left != right:
         # Classification only: the strict complete-artifact verdict stays false.
         # lib/version/version.go is v0.8.1-HEAD in the pinned source; release
-        # builds stamp v0.9.0. Do not rewrite the native release's AppVersion.
+        # builds stamp the manifest's release version. Do not rewrite the native release's AppVersion.
         try:
             versions = []
             for path in [expected, actual]:
@@ -194,7 +206,7 @@ def compare_file(expected, actual, *, golden=False):
                 return {"matched": False, "metadata_differences": [{
                     "field": "docProps/app.xml/AppVersion", "go": versions[0], "rust": versions[1],
                     "reason": "Pinned Go source lib/version/version.go is v0.8.1-HEAD; "
-                              "the native CLI reports release v0.9.0. No version normalization applied.",
+                              f"the native CLI reports release {references.D2_VERSION}. No version normalization applied.",
                 }]}
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, ET.ParseError):
             pass
@@ -366,7 +378,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--reuse", action="store_true", help="score an existing completed capture")
     parser.add_argument("--pdf-epoch", type=int, help="opt-in shared UTC Unix clock and FPDF catalog sort; full PDF bytes still compare exactly")
-    parser.add_argument("--pptx-release", action="store_true", help="also run all four PPTX output cases with the pinned Go v0.9.0 release linker stamp; preserve source captures and golden qualification")
+    parser.add_argument("--pptx-release", action="store_true", help="also run all four PPTX output cases with the pinned Go release linker stamp; preserve source captures and golden qualification")
     args = parser.parse_args()
     if args.pdf_epoch is not None and not 0 <= args.pdf_epoch <= 253402300799:
         parser.error("--pdf-epoch must be in 0..=253402300799")
@@ -415,7 +427,8 @@ def main():
         # Never allow inherited golden-accept settings to rewrite the oracle.
         env.pop("TESTDATA_ACCEPT", None)
         env.pop("TA", None)
-        command = ["go", "test", "-json", "./e2etests-cli", "-run", "^(TestCLI_E2E|TestPNGFixtures|TestGIFFixtures)$", "-count=1", "-parallel=4", "-timeout=12m"]
+        command = ["go", "test", "-json", "./e2etests-cli", "-run", "^(" + "|".join(CLI_TESTS) + ")$",
+                   "-count=1", "-parallel=4", "-timeout=12m"]
         run_results = {}
         for engine in ["go", "rust"]:
             env["D2RS_CLI_CAPTURE"] = str(capture / engine)
@@ -433,7 +446,7 @@ def main():
             release_command = ["go", "test", "-json", "-ldflags=" + PPTX_RELEASE["ldflags"],
                                "./e2etests-cli", "-run", "^TestCLI_E2E$/(" + selected + ")$",
                                "-count=1", "-parallel=4", "-timeout=12m"]
-            print("Running pinned CLI PPTX contracts: Go release v0.9.0", flush=True)
+            print(f"Running pinned CLI PPTX contracts for Go release {references.D2_VERSION}", flush=True)
             run_results["go_release"] = bounded_run(release_command, env, capture, capture / "go-release.jsonl", 780)
             print(run_results["go_release"], flush=True)
         (capture / "runs.json").write_text(json.dumps(run_results, indent=2) + "\n")

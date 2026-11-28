@@ -2,8 +2,8 @@
 """Compare d2-rs and the pinned Go D2 oracle on wall time, CPU and peak RSS.
 
 Inputs are e2e case sources from references.E2E_CASES, picked by size so the
-corpus is fixed: the largest N cases plus a spread of smaller ones, and nineteen
-isometric exports covering SVG, PNG, GIF, PDF, PPTX and every engine. Each
+corpus is fixed: the largest N cases plus a spread of smaller ones, and
+exports covering SVG, PNG, GIF, PDF, PPTX, text and every engine. Each
 (case, engine, implementation) runs --repeat times; medians are reported.
 Outputs are compared byte for byte, so a speed-up can never hide a parity
 change: non-PDF Go repeats must agree with each other and with every Rust
@@ -40,7 +40,7 @@ import references
 
 ENGINES = ("dagre", "elk", "tala")
 REMOTE_ICON = re.compile(r"^[^#\n]*\bicon\s*:\s*\"?https?://", re.M)
-ISOMETRIC_CASES = (
+EXPORT_CASES = (
     ("real_world/fulcro_rad", "elk", "svg"),
     ("real_world/fulcro_rad", "elk", "png"),
     ("stable/arrowhead_scaling", "dagre", "svg"),
@@ -64,6 +64,7 @@ ISOMETRIC_CASES = (
     ("stable/complex-layers", "elk", "pptx"),
     ("unicode/emojis", "dagre", "svg"),
     ("unicode/emojis", "dagre", "gif"),
+    ("sanity/basic", "dagre", "txt"),
 )
 
 
@@ -87,10 +88,10 @@ def benchmark_jobs(count):
     for size, name, script in pick_cases(count):
         for engine in ENGINES:
             yield size, name, script, engine, "svg", ()
-    for name, engine, fmt in ISOMETRIC_CASES:
+    for name, engine, fmt in EXPORT_CASES:
         path = references.E2E_CASES / (name.replace("/", "__") + ".json")
         script = json.loads(path.read_text())["script"]
-        extra = ("--isometric",) + (("--animate-interval=125",) if fmt == "gif" else ())
+        extra = ("--animate-interval=125",) if fmt == "gif" else ()
         yield len(script), name, script, engine, fmt, extra
 
 
@@ -118,7 +119,7 @@ def run(binary, engine, source, out, extra=()):
 def output_bytes(path):
     """Ignore only PDF clock digits, retaining every other byte and offset.
 
-    Mirrors the date masking in the CLI's isometric PDF contract. Keep each
+    Mirrors the date masking in the CLI's PDF contract. Keep each
     field's length so PDF cross-reference offsets remain part of the check.
     """
     data = path.read_bytes()

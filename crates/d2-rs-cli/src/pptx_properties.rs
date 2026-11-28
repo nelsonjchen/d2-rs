@@ -10,7 +10,7 @@ pub(super) fn pptx_document_properties(
     input: &str,
     output: Option<&str>,
 ) -> d2_rs_export::PptxDocumentProperties {
-    let default_output = super::default_output_path(input, d2_rs_export::ExportFormat::Pptx);
+    let default_output = super::default_output_path(input);
     let output = output
         .map(Path::new)
         .or(default_output.as_deref())

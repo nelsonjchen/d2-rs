@@ -18,6 +18,7 @@ import (
 	"math/big"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,9 +47,6 @@ func markStructureChanged(*d2ir.Map)
 //go:linkname appendMapField github.com/d2lang/d2/d2ir.(*Map).appendField
 func appendMapField(*d2ir.Map, *d2ir.Field)
 
-//go:linkname insertMapField github.com/d2lang/d2/d2ir.(*Map).insertField
-func insertMapField(*d2ir.Map, int, *d2ir.Field)
-
 //go:linkname removeMapField github.com/d2lang/d2/d2ir.(*Map).removeField
 func removeMapField(*d2ir.Map, int) *d2ir.Field
 
@@ -76,8 +74,8 @@ func overlayFieldIndexed(*d2ir.Field, *d2ir.Field)
 //go:linkname overlayEdgeMode github.com/d2lang/d2/d2ir.overlayEdge
 func overlayEdgeMode(*d2ir.Edge, *d2ir.Edge, bool)
 
-//go:linkname expandSubstitutionIndexed github.com/d2lang/d2/d2ir.expandSubstitutionIndexed
-func expandSubstitutionIndexed(*d2ir.Map, *d2ir.Map, *d2ir.Field)
+//go:linkname expandSubstitution github.com/d2lang/d2/d2ir.expandSubstitution
+func expandSubstitution(*d2ir.Map, *d2ir.Map, *d2ir.Field, bool, unsafe.Pointer)
 
 //go:linkname cloneImportMap github.com/d2lang/d2/d2ir.cloneImportMap
 func cloneImportMap(*d2ir.Map) *d2ir.Map
@@ -716,8 +714,14 @@ func main() {
 			continue
 		}
 		if request.Mode == "indent" {
-			a, b := splitLeadingIndent(string(data), request.Max)
-			rows = append(rows, map[string]any{"indent": hex.EncodeToString([]byte(a)), "remainder": hex.EncodeToString([]byte(b)), "trim": hex.EncodeToString([]byte(trimIndent(string(data), strings.Repeat(" ", request.Max+1)))), "common": hex.EncodeToString([]byte(trimCommonIndent(string(data)))), "last": hex.EncodeToString([]byte(trimSpaceAfterLastNewline(string(data))))})
+			width, remainder := splitLeadingIndent(string(data), request.Max)
+			lines := strings.Split(string(data), "\n")
+			for i, line := range lines {
+				_, lines[i] = splitLeadingIndent(line, request.Max+1)
+			}
+			rows = append(rows, map[string]any{"indent": hex.EncodeToString([]byte(strings.Repeat(" ", width))),
+				"remainder": hex.EncodeToString([]byte(remainder)), "trim": hex.EncodeToString([]byte(strings.Join(lines, "\n"))),
+				"common": hex.EncodeToString([]byte(trimCommonIndent(string(data)))), "last": hex.EncodeToString([]byte(trimSpaceAfterLastNewline(string(data))))})
 			continue
 		}
 		p := &parser{path: "input.d2", reader: &oracleReader{reader: strings.NewReader(string(data)), fail: request.Fail}, utf16Pos: request.UTF16, err: &ParseError{}}
@@ -726,13 +730,14 @@ func main() {
 			p.inEdgeGroup = request.Edge
 			var node any
 			var patternHex []string
+			ctx := stringContext{inKey: request.InKey, beforeEdge: request.InKey}
 			switch request.Mode {
 			case "key":
-				node = p.parseKey()
+				node = p.parseKey(stringContext{beforeEdge: true})
 			case "string":
-				node = p.parseString(request.InKey)
+				node = p.parseString(ctx)
 			case "unquoted":
-				u := p.parseUnquotedString(request.InKey)
+				u := p.parseUnquotedString(ctx)
 				node = u
 				if u != nil {
 					for _, part := range u.Pattern {
@@ -753,8 +758,9 @@ func main() {
 				for i := 0; i < count; i++ {
 					p.read()
 				}
-				node = p.parseImport(request.Spread)
+				node = p.parseImport(request.Spread, false)
 			case "sub":
+				start := p.pos
 				count := 1
 				if request.Spread {
 					count = 4
@@ -762,7 +768,7 @@ func main() {
 				for i := 0; i < count; i++ {
 					p.read()
 				}
-				node = p.parseSubstitution(request.Spread)
+				node = p.parseSubstitution(start, request.Spread)
 			}
 			tail := ""
 			for {
@@ -793,7 +799,7 @@ func main() {
 				p.read()
 				node = p.parseArray()
 			case "value":
-				node = p.parseValue()
+				node = p.parseValue(false)
 			case "mapkey":
 				node = p.parseMapKey()
 			case "index":
@@ -1440,7 +1446,8 @@ func irMapsOracle(data []byte) any {
 			if op.Op == "append" {
 				appendMapField(m, f)
 			} else if op.Op == "insert" {
-				insertMapField(m, op.Index, f)
+				m.Fields = slices.Insert(m.Fields, op.Index, f)
+				markStructureChanged(m)
 			} else {
 				m.Fields = append(m.Fields, f)
 			}
@@ -1547,7 +1554,7 @@ func irMapsOracle(data []byte) any {
 			register(m)
 		case "expand":
 			if op.Child {
-				expandSubstitutionIndexed(m, maps[op.ID], fields[op.Index])
+				expandSubstitution(m, maps[op.ID], fields[op.Index], true, nil)
 			} else {
 				d2ir.ExpandSubstitution(m, maps[op.ID], fields[op.Index])
 			}

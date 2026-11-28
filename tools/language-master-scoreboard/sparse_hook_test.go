@@ -27,7 +27,7 @@ func d2rsSparseAllocs(t *testing.T, matcher *markdownSubstitutionMatcher, input 
 				sparse = false
 			}
 		}
-		got, used, err := matcher.replaceBounded(context.Background(), input, 32)
+		got, used, err := matcher.replaceBounded(context.Background(), input, 32, nil)
 		errorText := ""
 		if err != nil {
 			errorText = err.Error()

@@ -262,7 +262,6 @@ mod tests {
             "Target\na.near: tArGeT\n",
             "İ\na.near: i\n",
             "\"图. 名\"\na.near: '\"图. 名\"'\n",
-            "target\na.near: \"target: ignored\"\n",
             "target\na.near: target.width\n",
             "target\na.near: target.stroke\n",
         ] {
@@ -305,6 +304,11 @@ mod tests {
 
     #[test]
     fn malformed_keys_and_shared_diagnostics_preserve_source_errors() {
+        // D2 v0.10.0 d2compiler/compile.go:1014-1018 reports the complete
+        // ParseKey diagnostic for trailing characters in a near key.
+        let errors = diagnostics("target\na.near: \"target: ignored\"\n");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.ends_with("1:7: unexpected ':' after key"));
         for (value, detail) in [
             ("\"\"", "empty key: \"\""),
             ("'\"unfinished'", "failed to parse key"),

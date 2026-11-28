@@ -113,7 +113,7 @@ try {
     write("sql-column-target-source-v090.json", {source_commit: commit, source: "d2js public compile of SQL table sources", scope: "Complete SQL shape outcomes and exact color-rejection errors. Whole diagrams/other shapes unqualified.", cases});
   }
 
-  // public-diagnostic-json capture.mjs: compiler failures through the public facade.
+  // public-diagnostic-json capture.mjs: compiler diagnostics through the public facade.
   {
     const cases = [];
     for (const row of seed("public-compiler-diagnostics.json")) {
@@ -121,9 +121,8 @@ try {
       let error = null;
       try { await d2.compile({fs: {...row.files, [inputPath]: row.source}, inputPath}, {layout: "dagre", ...row.options}); }
       catch (e) { error = errorOf(e); }
-      if (!error) throw Error(`${row.name}: public compile must reject`);
       await healthyCompile();
-      cases.push({...row, error, diagnostics: JSON.parse(error.message)});
+      cases.push({...row, error, diagnostics: error ? JSON.parse(error.message) : []});
     }
     write("public-compiler-diagnostics-source-v090.json", {upstream_commit: commit, scope: "Unmodified Go WASM through the original standard Node facade. Complete Error name/message/code including ordered ranges.", cases});
   }
@@ -153,13 +152,15 @@ try {
     const rows = [], compiled = new Map();
     for (const c of seed("svg-scale-render.json")) {
       if (!compiled.has(c.name)) compiled.set(c.name, await d2.compile(c.input, c.compile_options));
-      const svg = await d2.render(compiled.get(c.name).diagram, c.options);
-      rows.push({...c, attributes: attributesOf(svg.match(/<svg\b[^>]*>/)?.[0]), transitions: transitionsOf(svg)});
+      let svg = "", error = null;
+      try { svg = await d2.render(compiled.get(c.name).diagram, c.options); }
+      catch (e) { error = errorOf(e); }
+      rows.push({...c, attributes: attributesOf(svg.match(/<svg\b[^>]*>/)?.[0]), transitions: transitionsOf(svg), error});
     }
     write("svg-scale-render-source-v090.json", rows);
     // The source-render scale presence contract: the "ordinary" a -> b rows.
     write("svg-scale-presence-source-v090.json", rows.filter((r) => r.name === "ordinary").map((r) => ({
-      options: r.options, svg_attributes: Object.fromEntries(["viewBox", "width", "height"].map((n) => [n, r.attributes[n]])),
+      options: r.options, svg_attributes: r.attributes && Object.fromEntries(["viewBox", "width", "height"].map((n) => [n, r.attributes[n]])), error: r.error,
     })));
   }
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Observe original master renderer calls; compare complete native results.
 
-Eight original functions; 41 calls plus the Go source-syntax ratchet. No output normalization. Original assertions
-remain active. Streaming limits: 1 GiB total, 128 MiB/file, 20 GiB free;
+23 calls plus the Go source-syntax ratchet. Original assertions remain active
+and output comparisons are exact. Streaming limits: 1 GiB total, 128 MiB/file, 20 GiB free;
 300-second subprocess deadline, fresh capture and native paths.
 """
 
@@ -23,20 +23,13 @@ GRAPH = ROOT / "tools/renderer-contract-scoreboard/graph.go.txt"
 SUITES = {
     "svg": {
         "package": "d2renderers/d2svg",
-        "files": ["isometric_test.go", "serialization_ratchet_test.go"],
-        "tests": {
-            "TestRenderIsometricValidatesRawTargets": 18,
-            "TestSVGSerializationRatchet": 0,
-        },
-        "imports": '"context"\n"math"\n"github.com/d2lang/d2/lib/geo"\n"github.com/d2lang/d2/d2target"\n"github.com/d2lang/d2/d2renderers/d2isometric/d2isometricimg"',
-        "replacements": {
-            "Render(": "d2rsRender(t, ",
-            "RenderIsometric(": "d2rsIsometric(t, ",
-            "RenderMultiboard(": "d2rsMultiboard(t, ",
-        },
-        "wrappers": 'func d2rsRender(t *testing.T, d *d2target.Diagram, opts *RenderOpts) ([]byte,error) {\n    out,err:=Render(d,opts)\n    d2rsRecord(t,map[string]any{"operation":"svg", "graph":d2rsGraph(d),"opts":opts},out,err)\n    return out,err\n}\nfunc d2rsIsometric(t *testing.T, ctx context.Context, d *d2target.Diagram, opts *RenderOpts, native *d2isometricimg.Options) ([]byte,error) {\n    out,err:=RenderIsometric(ctx,d,opts,native)\n    d2rsRecord(t,map[string]any{"operation":"isometric", "graph":d2rsGraph(d),"opts":opts},out,err)\n    return out,err\n}\nfunc d2rsMultiboard(t *testing.T, d *d2target.Diagram, opts *RenderOpts) ([][]byte,error) {\n    out,err:=RenderMultiboard(d,opts)\n    d2rsRecord(t,map[string]any{"operation":"multiboard", "graph":d2rsGraph(d),"opts":opts},out,err)\n    return out,err\n}',
-        "graph": True,
-        "sources": ["d2svg.go", "isometric.go", "../../d2target/render_validation.go"],
+        "files": ["serialization_ratchet_test.go"],
+        "tests": {"TestSVGSerializationRatchet": 0},
+        "imports": "",
+        "replacements": {},
+        "wrappers": "",
+        "graph": False,
+        "sources": ["d2svg.go"],
     },
     "svg_direct": {
         "package": "d2renderers/d2svg",
@@ -226,7 +219,7 @@ def capture_original(capture):
                     "-json",
                     "-count=1",
                     "-parallel=1",
-                    "-ldflags=-X github.com/d2lang/d2/lib/version.Version=v0.9.0",
+                    "-ldflags", references.VERSION_LDFLAGS,
                     "-run",
                     "^(" + "|".join(suite["tests"]) + ")$",
                 ],

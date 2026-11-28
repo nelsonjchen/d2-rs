@@ -24,7 +24,7 @@ TEST_FILES = ["d2js/d2wasm/api_test.go"]
 TESTS = [
     "TestRenderRejectsMalformedDiagramBeforeBoardTraversal",
     "TestRenderAnimationDefaultsMissingPadding",
-    "TestRenderRejectsAppendixAnimation",
+    "TestRenderAnimatedAppendix",
     "TestRenderRejectsDangerousLegendShapeLinks",
 ]
 COUNTS = dict(zip(TESTS, [1, 1, 1, 2]))
@@ -34,7 +34,10 @@ GO_TIMEOUT = 600
 
 
 def transform_tests(text):
-    return text.replace("call.Invoke(", "d2rsInvoke(t, call, ")
+    # api_test.go drives animated appendix through Render directly at v0.10.0.
+    return text.replace("call.Invoke(", "d2rsInvoke(t, call, ").replace(
+        "out, err := Render(wasmJSONArgument(", "out, err := d2rsRender(t, wasmJSONArgument("
+    )
 
 
 def module(name):
@@ -160,7 +163,7 @@ def capture_original(capture):
                 "./d2js/d2wasm",
                 "-exec",
                 "bash " + str(wasm_exec(env)),
-                "-ldflags=-X github.com/d2lang/d2/lib/version.Version=v0.9.0",
+                "-ldflags", references.VERSION_LDFLAGS,
                 "-run",
                 "^(" + "|".join(TESTS) + ")$",
                 "-json",

@@ -5,9 +5,11 @@ Complete documents/stylesheets and errors compare, with input-only font
 registration operations. Capture limits: 1 GiB / 128 MiB per file / 20 GiB
 free, streaming checks and 300-second deadline from svg-admission-scoreboard.
 """
+import base64
 import importlib.util
 import json
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 spec = importlib.util.spec_from_file_location("svg_admission", Path(__file__).with_name("svg-admission-scoreboard.py"))
 base = importlib.util.module_from_spec(spec)
@@ -46,8 +48,12 @@ def validate_case(case):
             assert response["output"] == ""
     else:
         assert request["api"] == "Render"
-        validator = base.module("svg-isometric-scoreboard")
-        validator.validate_response({"api": "Render"}, response)
+        if response["error"]:
+            assert response["output"] is None
+        else:
+            assert isinstance(response["output"], str)
+            svg = base64.b64decode(response["output"], validate=True)
+            assert svg and ET.fromstring(svg).tag == "{http://www.w3.org/2000/svg}svg"
         assert isinstance(request["families"], list) and request["families"]
         for family in request["families"]:
             assert set(family) == {"name", "regular", "italic", "bold", "semibold"}
