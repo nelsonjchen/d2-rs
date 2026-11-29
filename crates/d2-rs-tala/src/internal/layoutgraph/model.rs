@@ -3286,9 +3286,9 @@ pub(super) struct ArenaGraph {
     ///
     /// The projected child boxes are mutable, so only cache this topological
     /// relation; callers continue to read live vessel geometry.
-    pub(super) active_aggregate_vessels_by_member: Arc<HashMap<i64, i64>>,
+    pub(super) active_aggregate_vessels_by_member: Arc<crate::internal::IdHashMap<i64, i64>>,
     /// Current local aggregate vessel carrier by stable TALA identity.
-    pub(super) active_aggregate_vessel_nodes: Arc<HashMap<i64, NodeId>>,
+    pub(super) active_aggregate_vessel_nodes: Arc<crate::internal::IdHashMap<i64, NodeId>>,
     /// Per TALA identity in Graph.Nodes: its first node, and whether another
     /// distinct node carries it. Built with the membership caches; `None`
     /// until a membership refresh.

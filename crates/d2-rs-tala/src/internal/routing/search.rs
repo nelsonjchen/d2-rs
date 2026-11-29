@@ -1762,6 +1762,32 @@ fn build_route_ovg_context_mut(
     fixed_routes: Option<&[Vec<Point>]>,
     ovg_budget: &super::route_search_guard::OvgBuildBudget,
 ) -> Result<RouteOvgContext, String> {
+    // buildOVGFromGraphWithGuard: the steps still pending for the stage
+    // aggregate are added once construction returns. A construction error
+    // takes precedence over the flush's.
+    let built = build_route_ovg_context_steps(
+        graph,
+        scope_nodes,
+        nearby_nodes,
+        ordered_edges,
+        fixed_routes,
+        ovg_budget,
+    );
+    let flushed = ovg_budget.flush_stage();
+    match (built, flushed) {
+        (Ok(_), Err(())) => Err("OVG construction cancelled or exceeded its work limit".to_owned()),
+        (built, _) => built,
+    }
+}
+
+fn build_route_ovg_context_steps(
+    graph: &mut ArenaGraph,
+    scope_nodes: &[NodeId],
+    nearby_nodes: &[NodeId],
+    ordered_edges: &[usize],
+    fixed_routes: Option<&[Vec<Point>]>,
+    ovg_budget: &super::route_search_guard::OvgBuildBudget,
+) -> Result<RouteOvgContext, String> {
     ovg_budget
         .check()
         .map_err(|_| "OVG construction cancelled".to_owned())?;
@@ -1790,7 +1816,7 @@ fn build_route_ovg_context_mut(
     let mut seen = BTreeSet::new();
     for &node in scope_nodes {
         ovg_budget
-            .reserve_work(1)
+            .step()
             .map_err(|_| "OVG classification cancelled".to_owned())?;
         if let Some(&index) = lane_membership.get(&node) {
             let group = &lane_groups[index];
@@ -1883,7 +1909,7 @@ fn build_route_ovg_context_mut(
     if fixed_routes.is_some() {
         let mut imported = Vec::new();
         for edge_id in graph.edge_order.header().iter_slots() {
-            ovg_budget.reserve_work(1).map_err(|_| {
+            ovg_budget.step().map_err(|_| {
                 "OVG fixed-route import cancelled or exceeded its work limit".to_owned()
             })?;
             let edge_id =
@@ -3682,7 +3708,9 @@ fn route_edge_subset(
         if flavor_index == 0
             && let Some(mut fallback) = prepared.tree_fallback.take()
         {
-            if ovg_budget.step_n(fallback.ovg_steps as u64).is_err() {
+            if ovg_budget.step_n(fallback.ovg_steps as u64).is_err()
+                || ovg_budget.flush_stage().is_err()
+            {
                 let _ = work.finish();
                 return Err(
                     crate::internal::cancellation_layout_error().unwrap_or_else(stage_limit)

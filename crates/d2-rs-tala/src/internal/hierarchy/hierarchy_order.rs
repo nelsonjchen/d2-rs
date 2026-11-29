@@ -161,12 +161,16 @@ impl ArenaGraph {
                 })
                 .collect(),
         );
-        let mut aggregate_vessels_by_member = HashMap::with_capacity(
-            self.transaction_external_aggregate_children
-                .values()
-                .map(Vec::len)
-                .sum(),
-        );
+        // Lookup-only (never iterated): the identity hasher cannot reach
+        // output.
+        let mut aggregate_vessels_by_member: crate::internal::IdHashMap<i64, i64> =
+            std::collections::HashMap::with_capacity_and_hasher(
+                self.transaction_external_aggregate_children
+                    .values()
+                    .map(Vec::len)
+                    .sum(),
+                Default::default(),
+            );
         for (&vessel_tala_id, members) in &self.transaction_external_aggregate_children {
             for member in members {
                 // The uncached lookup walks the BTreeMap in key order and
@@ -178,7 +182,11 @@ impl ArenaGraph {
             }
         }
         self.active_aggregate_vessels_by_member = Arc::new(aggregate_vessels_by_member);
-        let mut aggregate_vessel_nodes = HashMap::with_capacity(self.nodes.len());
+        let mut aggregate_vessel_nodes: crate::internal::IdHashMap<i64, NodeId> =
+            std::collections::HashMap::with_capacity_and_hasher(
+                self.nodes.len(),
+                Default::default(),
+            );
         for (index, node) in self.nodes.iter().enumerate() {
             if node.scoring_is_aggregate_vessel && node.position.is_some() {
                 aggregate_vessel_nodes
@@ -209,6 +217,20 @@ impl ArenaGraph {
     }
 
     pub(super) fn numerical_aggregate_node(&self, node: NodeId) -> NodeId {
+        // Without any vessel binding the carrier lookup below always misses,
+        // so the node maps to itself whether or not it is visible. The
+        // visibility reads are pure, so skipping them changes nothing.
+        if self.topology_has_no_vessels() {
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
+                assert_eq!(self.numerical_aggregate_node_full(node), node);
+            }
+            return node;
+        }
+        self.numerical_aggregate_node_full(node)
+    }
+
+    fn numerical_aggregate_node_full(&self, node: NodeId) -> NodeId {
         // Both graph_node_order and its indexed view filter node_order by
         // active_aggregate_owner(node) == node. Test just this candidate even
         // when the index is invalid: constructing the entire visible slice

@@ -88,18 +88,7 @@ impl ArenaGraph {
         if let Some(binding) = self.shared_topology.node_herds.get(&node) {
             let herd = binding.as_ref()?;
             let fields = herd.fields.read().expect("owner herd read");
-            let orientation = match fields.orientation {
-                0 => super::Orientation::TopLeft,
-                1 => super::Orientation::TopRight,
-                2 => super::Orientation::BottomLeft,
-                3 => super::Orientation::BottomRight,
-                4 => super::Orientation::Top,
-                5 => super::Orientation::Right,
-                6 => super::Orientation::Bottom,
-                7 => super::Orientation::Left,
-                8 => super::Orientation::None,
-                raw => panic!("numeric herd projection cannot represent raw source orientation {raw}"),
-            };
+            let orientation = Self::herd_orientation_from_raw(fields.orientation);
             let keys = |map: &OwnerHerdMap| map.keys().into_iter()
                 .map(|key| key.map_or(-1, |node| i64::from(node.0))).collect();
             return Some(super::HerdAssignment {
@@ -109,6 +98,46 @@ impl ArenaGraph {
             });
         }
         self.nodes[node.0 as usize].herd_assignment.clone()
+    }
+
+    fn herd_orientation_from_raw(raw: i64) -> super::Orientation {
+        match raw {
+            0 => super::Orientation::TopLeft,
+            1 => super::Orientation::TopRight,
+            2 => super::Orientation::BottomLeft,
+            3 => super::Orientation::BottomRight,
+            4 => super::Orientation::Top,
+            5 => super::Orientation::Right,
+            6 => super::Orientation::Bottom,
+            7 => super::Orientation::Left,
+            8 => super::Orientation::None,
+            raw => panic!("numeric herd projection cannot represent raw source orientation {raw}"),
+        }
+    }
+
+    /// The orientation and value of `herd_assignment_snapshot`, read from the
+    /// same record without copying its pairing sets. Node.edgeLength's fence
+    /// term reads only these two fields.
+    pub(super) fn herd_fence_snapshot(&self, node: NodeId) -> Option<(super::Orientation, f64)> {
+        let fence = if let Some(binding) = self.shared_topology.node_herds.get(&node) {
+            let herd = binding.as_ref()?;
+            let fields = herd.fields.read().expect("owner herd read");
+            Some((Self::herd_orientation_from_raw(fields.orientation), fields.value))
+        } else {
+            self.nodes[node.0 as usize]
+                .herd_assignment
+                .as_ref()
+                .map(|assignment| (assignment.orientation, assignment.value))
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
+            let full = self.herd_assignment_snapshot(node);
+            assert_eq!(
+                fence.map(|(orientation, value)| (orientation, value.to_bits())),
+                full.map(|assignment| (assignment.orientation, assignment.value.to_bits()))
+            );
+        }
+        fence
     }
 
     pub(super) fn herd_orientation_raw(orientation: super::Orientation) -> i64 {

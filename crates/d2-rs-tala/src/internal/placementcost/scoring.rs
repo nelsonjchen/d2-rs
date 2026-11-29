@@ -1253,6 +1253,59 @@ struct SymmetryNeighbor {
 }
 
 thread_local! {
+    /// The open symmetry container-order cache (see SymmetryOrderCacheScope).
+    static SYMMETRY_ORDER_CACHE: std::cell::RefCell<Option<SymmetryOrderCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct SymmetryOrderCache {
+    /// Address of the graph whose orders are cached.
+    graph: usize,
+    orders: Vec<(Option<NodeId>, Vec<NodeId>)>,
+}
+
+/// Caches the sibling orders symmetry's obstruction scans read
+/// (Graph.Containers in symmetry.go obstructed) for one graph while it stays
+/// open. Only for spans in which that graph's topology cannot change (a
+/// move-to-best under a stable context moves geometry only): the orders are
+/// pure functions of the topology. Scopes nest; dropping one restores the
+/// cache that was open before it.
+pub(super) struct SymmetryOrderCacheScope {
+    previous: Option<SymmetryOrderCache>,
+}
+
+impl SymmetryOrderCacheScope {
+    pub(super) fn open(graph: &ArenaGraph) -> Self {
+        let previous = SYMMETRY_ORDER_CACHE.with(|cache| {
+            cache.borrow_mut().replace(SymmetryOrderCache {
+                graph: std::ptr::from_ref(graph) as usize,
+                orders: Vec::new(),
+            })
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for SymmetryOrderCacheScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        SYMMETRY_ORDER_CACHE.with(|cache| *cache.borrow_mut() = previous);
+    }
+}
+
+/// Verify mode of the symmetry order cache: every cached order is checked
+/// against a fresh one.
+#[cfg(feature = "diagnostic-traces")]
+fn symmetry_order_cache_verify() -> bool {
+    crate::internal::trace_env_enabled("D2RS_VERIFY_SYMMETRY_ORDER_CACHE")
+}
+
+#[cfg(not(feature = "diagnostic-traces"))]
+const fn symmetry_order_cache_verify() -> bool {
+    false
+}
+
+thread_local! {
     static SYMMETRY_NODE_SCRATCH: std::cell::RefCell<Vec<(Vec<i64>, Vec<SymmetryNeighbor>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -4438,6 +4491,87 @@ impl ArenaGraph {
     /// endpoint-to-shared-ancestor visit order. Cancellation resets its inner
     /// index at each source slice, including an empty slice.
     fn scoring_obstruction_sets(
+        &self,
+        node: NodeId,
+        adjacent: NodeId,
+        tree_children_restored: bool,
+    ) -> Vec<Vec<NodeId>> {
+        // Container chains, nil-terminated, read in place: Go walks
+        // EffectiveContainer pointers without copying either chain, and
+        // tracks visited keys in reused scratch rather than a fresh set.
+        let container = |scope: Option<NodeId>| {
+            scope.and_then(|parent| self.nodes[parent.0 as usize].container)
+        };
+        let in_chain = |endpoint: NodeId, wanted: Option<NodeId>| {
+            let mut scope = self.nodes[endpoint.0 as usize].container;
+            loop {
+                if scope == wanted {
+                    return true;
+                }
+                if scope.is_none() {
+                    return false;
+                }
+                scope = container(scope);
+            }
+        };
+        let ancestor = {
+            let mut scope = self.nodes[node.0 as usize].container;
+            loop {
+                if in_chain(adjacent, scope) {
+                    break scope;
+                }
+                if scope.is_none() {
+                    break None;
+                }
+                scope = container(scope);
+            }
+        };
+        let mut seen_inline = [None; 16];
+        let mut seen_len = 0;
+        let mut seen_spill = Vec::new();
+        let mut insert = |scope: Option<NodeId>| {
+            if seen_inline[..seen_len].contains(&scope) || seen_spill.contains(&scope) {
+                return false;
+            }
+            if seen_len < seen_inline.len() {
+                seen_inline[seen_len] = scope;
+                seen_len += 1;
+            } else {
+                seen_spill.push(scope);
+            }
+            true
+        };
+        let mut sets = Vec::new();
+        for endpoint in [node, adjacent] {
+            let mut scope = self.nodes[endpoint.0 as usize].container;
+            loop {
+                if !insert(scope) {
+                    break;
+                }
+                sets.push(self.obstruction_container_node_order_with_materialized(
+                    scope,
+                    tree_children_restored,
+                ));
+                let Some(parent) = scope else { break };
+                scope = self.nodes[parent.0 as usize].container;
+                if scope == ancestor {
+                    break;
+                }
+            }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
+            assert_eq!(
+                sets,
+                self.scoring_obstruction_sets_copied(node, adjacent, tree_children_restored)
+            );
+        }
+        sets
+    }
+
+    /// The previous allocation-per-chain form, kept to verify the in-place walk.
+    #[cfg(feature = "diagnostic-traces")]
+    fn scoring_obstruction_sets_copied(
         &self,
         node: NodeId,
         adjacent: NodeId,
@@ -8848,7 +8982,7 @@ impl ArenaGraph {
             let canonical = frame.canonical_node(node).map_err(owner_score_error)?;
             let near_map = frame
                 .owner()
-                .owner_node_near_map(canonical)
+                .owner_node_near_map_ref(canonical)
                 .map_err(owner_score_error)?;
             near_count = near_map.len();
             if !near_map.is_empty() {
@@ -8875,7 +9009,7 @@ impl ArenaGraph {
             // edge_length.go1276–1292 reads the actual shared Near map and
             // actual TopLeft pointers, including nodes outside this workspace.
             let near_map = owner
-                .owner_node_near_map(canonical)
+                .owner_node_near_map_ref(canonical)
                 .map_err(owner_score_error)?;
             near_count = near_map.len();
             if !near_map.is_empty() {
@@ -8924,7 +9058,7 @@ impl ArenaGraph {
             self.topology_node_owner(node).map(|_| node)
         }) {
             let near_map = self
-                .owner_node_near_map(vessel)
+                .owner_node_near_map_ref(vessel)
                 .map_err(owner_score_error)?;
             near_count = near_map.len();
             if !near_map.is_empty() {
@@ -9702,6 +9836,40 @@ impl ArenaGraph {
     /// `container_orders` keeps the sibling orders already read during one
     /// center's pair scan. They are reused only under a context whose polls
     /// cannot mutate the owner, where the order cannot change in between.
+    /// container_node_order for symmetry's obstruction scan, answered from
+    /// the topology-stable order cache while one is open for this graph.
+    fn symmetry_container_order(&self, scope: Option<NodeId>) -> Vec<NodeId> {
+        let cached = SYMMETRY_ORDER_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let cache = cache
+                .as_mut()
+                .filter(|cache| cache.graph == std::ptr::from_ref(self) as usize)?;
+            Some(
+                match cache.orders.iter().position(|(cached, _)| *cached == scope) {
+                    Some(index) => cache.orders[index].1.clone(),
+                    None => {
+                        let order = self.container_node_order(scope);
+                        cache.orders.push((scope, order.clone()));
+                        order
+                    }
+                },
+            )
+        });
+        match cached {
+            Some(order) => {
+                if symmetry_order_cache_verify() {
+                    assert_eq!(
+                        order,
+                        self.container_node_order(scope),
+                        "symmetry order cache differs from a fresh container order"
+                    );
+                }
+                order
+            }
+            None => self.container_node_order(scope),
+        }
+    }
+
     fn symmetry_pair_obstructed_checked(
         &self,
         center: NodeId,
@@ -9748,7 +9916,7 @@ impl ArenaGraph {
                 {
                     Some(index) => &container_orders[index].1,
                     None => {
-                        container_orders.push((scope, self.container_node_order(scope)));
+                        container_orders.push((scope, self.symmetry_container_order(scope)));
                         &container_orders.last().expect("just pushed").1
                     }
                 }
@@ -12560,9 +12728,8 @@ mod projected_symmetry_tests {
         arena.set_position(carrier, Point { x: 600.0, y: 100.0 });
         arena.set_position(left, Point { x: 0.0, y: 100.0 });
         arena.set_position(right, Point { x: 400.0, y: 100.0 });
-        arena.active_aggregate_vessels_by_member = std::sync::Arc::new(
-            std::collections::HashMap::from([(CHILD_TALA_ID, VESSEL_TALA_ID)]),
-        );
+        arena.active_aggregate_vessels_by_member =
+            std::sync::Arc::new([(CHILD_TALA_ID, VESSEL_TALA_ID)].into_iter().collect());
 
         let child = ProjectedAdjacent {
             owner: carrier,

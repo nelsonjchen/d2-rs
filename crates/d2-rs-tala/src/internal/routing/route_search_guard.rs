@@ -166,26 +166,6 @@ impl RouteStageWork {
         self.reserve_in_scope(units, None)
     }
 
-    /// Charges up to `units` single units that `reserve_in_scope(1,
-    /// Some(true))` would each accept without polling: only while one thread
-    /// owns the aggregate, within its limit and before the next 1024-unit
-    /// boundary. Returns how many were charged.
-    #[inline]
-    fn charge_unpolled(&self, units: u64) -> u64 {
-        if self.parallel.load(Ordering::Acquire) {
-            return 0;
-        }
-        let previous = self.used.load(Ordering::Relaxed);
-        if previous > self.limit {
-            return 0;
-        }
-        let run = units.min(self.limit - previous).min(1023 - previous % 1024);
-        if run > 0 {
-            self.used.store(previous + run, Ordering::Relaxed);
-        }
-        run
-    }
-
     /// `reserve` for a caller that cached its installed cancellation scope's
     /// Done presence (`Some`), as `OvgBuildBudget::for_current_scope` does;
     /// `None` reads that presence from the thread-local scope.
@@ -264,6 +244,19 @@ pub(super) struct OvgBuildBudget<'a> {
     work: Cell<u64>,
     exhausted: Cell<bool>,
     aggregate: Option<Arc<RouteStageWork>>,
+    // ovgBuildGuard.pending and .room: OVG construction is the aggregate's
+    // only user while it runs, so its ordinary steps are not added one by
+    // one. `pending` counts steps not yet added; `room` is how many units the
+    // aggregate accepted beyond its count when last read. A step that would
+    // not fit, and every other charge, first adds `pending`, so the
+    // aggregate fails at exactly the same unit; `flush_stage` adds the rest
+    // before anyone else charges the aggregate.
+    pending: Cell<u64>,
+    room: Cell<u64>,
+    /// Verify mode: the aggregate count at the last room read, which no
+    /// other charge may move while steps are pending.
+    #[cfg(feature = "diagnostic-traces")]
+    synced_used: Cell<u64>,
     /// Tests: run the stepped scans where the counted ones would run.
     #[cfg(test)]
     force_stepped: Cell<bool>,
@@ -281,6 +274,10 @@ impl<'a> OvgBuildBudget<'a> {
             work: Cell::new(0),
             exhausted: Cell::new(false),
             aggregate: None,
+            pending: Cell::new(0),
+            room: Cell::new(0),
+            #[cfg(feature = "diagnostic-traces")]
+            synced_used: Cell::new(0),
             #[cfg(test)]
             force_stepped: Cell::new(false),
         }
@@ -294,7 +291,75 @@ impl<'a> OvgBuildBudget<'a> {
         let mut budget = Self::new();
         budget.aggregate = aggregate;
         budget.current_scope_has_done = Some(crate::internal::cancellation_done().is_some());
+        budget.sync_stage_room();
         budget
+    }
+
+    /// ovgBuildGuard.syncStageRoom: re-read how many units the aggregate
+    /// still accepts.
+    fn sync_stage_room(&self) {
+        let Some(aggregate) = &self.aggregate else {
+            self.room.set(0);
+            return;
+        };
+        let used = aggregate.used.load(Ordering::Acquire);
+        #[cfg(feature = "diagnostic-traces")]
+        self.synced_used.set(used);
+        self.room.set(aggregate.limit.saturating_sub(used));
+    }
+
+    /// ovgBuildGuard.flushStage: add the pending steps to the aggregate.
+    /// They fit, since `pending` never exceeds `room`.
+    pub(super) fn flush_stage(&self) -> Result<(), ()> {
+        let pending = self.pending.get();
+        if pending == 0 {
+            return Ok(());
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
+            let aggregate = self
+                .aggregate
+                .as_ref()
+                .expect("pending steps need an aggregate");
+            assert_eq!(
+                aggregate.used.load(Ordering::Acquire),
+                self.synced_used.get(),
+                "the OVG stage aggregate was charged while steps were pending"
+            );
+            assert!(
+                pending <= self.room.get(),
+                "pending OVG steps exceed the room"
+            );
+        }
+        self.pending.set(0);
+        let result = self.reserve_aggregate_work(pending);
+        self.sync_stage_room();
+        result
+    }
+
+    /// ovgBuildGuard.step: `reserve_work(1)` when it would neither fail nor
+    /// poll and the aggregate has room; that unit stays pending.
+    #[inline(always)]
+    pub(super) fn step(&self) -> Result<(), ()> {
+        let next = self.work.get() + 1;
+        if next <= MAX_OVG_WORK_UNITS
+            && !next.is_multiple_of(1024)
+            && self.current_scope_has_done == Some(true)
+        {
+            if self.aggregate.is_none() {
+                self.work.set(next);
+                return Ok(());
+            }
+            if self.pending.get() == 0 {
+                self.sync_stage_room();
+            }
+            if self.pending.get() < self.room.get() {
+                self.work.set(next);
+                self.pending.set(self.pending.get() + 1);
+                return Ok(());
+            }
+        }
+        self.reserve_work(1)
     }
 
     fn has_done_signal(&self) -> bool {
@@ -396,6 +461,10 @@ impl<'a> OvgBuildBudget<'a> {
         // charges retain the complete source path below.
         // This must inline even when LLVM's size estimate includes aggregate
         // failure handling: an ordinary step only updates the two counters.
+        // ovgBuildGuard.reserveWork first adds the pending steps.
+        if self.pending.get() != 0 {
+            self.flush_stage()?;
+        }
         let previous = self.work.get();
         if self.current_scope_has_done == Some(true)
             && amount != 0
@@ -410,11 +479,11 @@ impl<'a> OvgBuildBudget<'a> {
     }
 
     /// ovgBuildGuard.stepN: charges `units` exactly as that many consecutive
-    /// `reserve_work(1)` calls would. Runs of units that take reserve_work's
-    /// ordinary path (Done present, within the work limit, no 1024-unit poll
-    /// boundary, and a serial stage aggregate with room and no poll boundary)
-    /// are added in one update; every other unit takes reserve_work(1), with
-    /// its polls, failure and counts left behind.
+    /// `step` calls would. Runs of units that take step's ordinary path
+    /// (Done present, within the work limit, no 1024-unit poll boundary, and
+    /// room in the stage aggregate) are added in one update and left pending
+    /// for the aggregate; every other unit takes `step`, with its polls,
+    /// failure and counts left behind.
     pub(super) fn step_n(&self, mut units: u64) -> Result<(), ()> {
         while units > 0 {
             if self.current_scope_has_done == Some(true) {
@@ -423,17 +492,23 @@ impl<'a> OvgBuildBudget<'a> {
                     let mut run = units
                         .min(MAX_OVG_WORK_UNITS - previous)
                         .min(1023 - previous % 1024);
-                    if let Some(aggregate) = &self.aggregate {
-                        run = aggregate.charge_unpolled(run);
+                    if self.aggregate.is_some() {
+                        if self.pending.get() == 0 {
+                            self.sync_stage_room(); // a batch starts
+                        }
+                        run = run.min(self.room.get().saturating_sub(self.pending.get()));
                     }
                     if run > 0 {
                         self.work.set(previous + run);
+                        if self.aggregate.is_some() {
+                            self.pending.set(self.pending.get() + run);
+                        }
                         units -= run;
                         continue;
                     }
                 }
             }
-            self.reserve_work(1)?;
+            self.step()?;
             units -= 1;
         }
         Ok(())
@@ -1570,6 +1645,87 @@ mod tests {
         });
         assert_eq!(over_limit.work.get(), MAX_OVG_WORK_UNITS);
         assert!(!over_limit.exhausted());
+    }
+
+    #[test]
+    fn ovg_build_batches_against_current_stage_room() {
+        // ovg_stage_room_test.go TestOVGBuildGuardBatchesAgainstCurrentStageRoom:
+        // the stage aggregate is charged directly between flushed OVG step
+        // batches, as the routing stage does between subgraph builds, and
+        // batched steps (step, step_n) must exhaust it at the same unit,
+        // with the same counts, as one reserve_work(1) per unit. Both the
+        // serial and the parallel aggregate paths are checked.
+        const LIMIT: u64 = 10_000;
+        let run = |mode: &str, parallel: bool, between: &[u64], steps: u64| {
+            let aggregate = RouteStageWork::new(LIMIT);
+            if parallel {
+                aggregate.enable_parallel();
+            }
+            let token = crate::CancellationToken::new();
+            crate::internal::with_cancellation(Some(&token), || {
+                let budget = OvgBuildBudget::for_current_scope(Some(aggregate.clone()));
+                let outcome = |ok: bool| {
+                    (
+                        ok,
+                        aggregate.used(),
+                        budget.work.get(),
+                        aggregate.exhausted(),
+                        budget.exhausted(),
+                    )
+                };
+                for &charge in between {
+                    // The end of a build adds every pending step.
+                    if budget.flush_stage().is_err() {
+                        return outcome(false);
+                    }
+                    // Work charged straight to the stage before the next build.
+                    if aggregate.reserve(charge).is_err() {
+                        return outcome(false);
+                    }
+                    let mut done = 0;
+                    while done < steps {
+                        let mut n = 1;
+                        let result = match mode {
+                            "literal" => budget.reserve_work(1),
+                            "step" => budget.step(),
+                            _ => {
+                                n = 7.min(steps - done);
+                                budget.step_n(n)
+                            }
+                        };
+                        if result.is_err() {
+                            return outcome(false);
+                        }
+                        done += n;
+                    }
+                }
+                let flushed = budget.flush_stage().is_ok();
+                outcome(flushed)
+            })
+        };
+        let cases: [(&[u64], u64, bool); 8] = [
+            (&[9_990], 100, true),
+            (&[100, 9_000, 601], 100, true),
+            (&[100, 9_000, 600], 100, false),
+            (&[5_000, 4_000, 700], 150, true),
+            (&[0, 9_995], 3, true),
+            (&[0, 9_994], 3, false),
+            (&[3_000, 3_000, 1_001], 1_000, true),
+            (&[1, 1, 1], 1_200, false),
+        ];
+        for parallel in [false, true] {
+            for (between, steps, fails) in cases {
+                let want = run("literal", parallel, between, steps);
+                assert_eq!(!want.0, fails, "{between:?} {steps} literal {want:?}");
+                for mode in ["step", "step_n"] {
+                    assert_eq!(
+                        run(mode, parallel, between, steps),
+                        want,
+                        "{between:?} {steps} {mode} parallel={parallel}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

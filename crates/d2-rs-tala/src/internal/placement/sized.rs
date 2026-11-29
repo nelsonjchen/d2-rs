@@ -336,6 +336,105 @@ pub(super) struct SizedOptimizer<'a> {
     /// starting bits (Go's moveExact, with "not moved").
     move_exact: bool,
     position_scratch: Vec<PositionBits>,
+    /// optimizer_move.go optimizerCurrentScore: the scores of a leaf at its
+    /// own position that its last move-to-best computed, for the swap search
+    /// that follows when the node did not move.
+    current: Option<CurrentScore>,
+    /// Whether the last move-to-best ran under a context that lets the score
+    /// memo answer (sized_optimizer.go scoreInPlace's memo.usable).
+    memo_context: bool,
+}
+
+/// optimizer_move.go optimizerCurrentScore. The scores are pure functions of
+/// the graph, which nothing changes between the move-to-best that recorded
+/// them and the swap search, as long as the node is back on the bits, size
+/// and edges it had when they were recorded and the move left every node on
+/// its exact starting bits.
+#[derive(Clone, Copy)]
+struct CurrentScore {
+    node: NodeId,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+    edges: usize,
+    /// score_memo::EDGE_LENGTH or score_memo::ALL.
+    level: u8,
+    edge_length: f64,
+    column: f64,
+    symmetry: f64,
+}
+
+impl CurrentScore {
+    fn shape(
+        graph: &ArenaGraph,
+        node: NodeId,
+        position: Option<Point>,
+    ) -> Option<(u64, u64, u64, u64, usize)> {
+        let position = position?;
+        let record = &graph.nodes[node.0 as usize];
+        Some((
+            position.x.to_bits(),
+            position.y.to_bits(),
+            record.rect.size.width.to_bits(),
+            record.rect.size.height.to_bits(),
+            record.edges.len(),
+        ))
+    }
+
+    fn matches(&self, graph: &ArenaGraph, node: NodeId) -> bool {
+        self.node == node
+            && Self::shape(graph, node, graph.position(node))
+                == Some((self.x, self.y, self.width, self.height, self.edges))
+    }
+
+    /// optimizerCurrentScore.record: keeps the scores unless more of them
+    /// are already kept for the same position. `position` is the node's
+    /// position the scores saw.
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        current: &mut Option<Self>,
+        graph: &ArenaGraph,
+        node: NodeId,
+        position: Option<Point>,
+        level: u8,
+        edge_length: f64,
+        column: f64,
+        symmetry: f64,
+    ) {
+        let shape = Self::shape(graph, node, position);
+        if current.is_some_and(|kept| {
+            kept.node == node
+                && kept.level >= level
+                && shape == Some((kept.x, kept.y, kept.width, kept.height, kept.edges))
+        }) {
+            return;
+        }
+        *current = shape.map(|(x, y, width, height, edges)| Self {
+            node,
+            x,
+            y,
+            width,
+            height,
+            edges,
+            level,
+            edge_length,
+            column,
+            symmetry,
+        });
+    }
+}
+
+/// Verify mode of the swap search's score reuse: every reused or skipped
+/// score is also computed fresh and checked.
+#[cfg(feature = "diagnostic-traces")]
+fn verify_swap_reuse() -> bool {
+    crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_SWAP_REUSE")
+}
+
+#[cfg(not(feature = "diagnostic-traces"))]
+const fn verify_swap_reuse() -> bool {
+    false
 }
 
 impl<'a> SizedOptimizer<'a> {
@@ -462,6 +561,8 @@ impl<'a> SizedOptimizer<'a> {
             memo: Default::default(),
             move_exact: false,
             position_scratch: Vec::new(),
+            current: None,
+            memo_context: false,
         }
     }
 
@@ -1426,6 +1527,10 @@ impl<'a> SizedOptimizer<'a> {
         if reuse_frame_validation {
             scorer.use_stable_owner_topology();
         }
+        // The same moves change no topology of the workspace either, so the
+        // sibling orders symmetry's obstruction scans read hold throughout.
+        let _symmetry_orders = reuse_frame_validation
+            .then(|| super::scoring::SymmetryOrderCacheScope::open(self.graph));
         // Under the same contexts only candidate translations change the
         // owner between this loop's publications, so a complete position
         // projection stays complete (movement_adapter::mirror_known).
@@ -1526,6 +1631,13 @@ impl<'a> SizedOptimizer<'a> {
             cache
         });
         self.move_exact = false;
+        // optimizer_move.go: moveNodeToBest starts with no current score;
+        // only leaves record their own scores for the swap search.
+        self.current = None;
+        self.memo_context = reuse_frame_validation;
+        let mut record_current = owner_session
+            .as_deref()
+            .is_some_and(|session| self.memo_leaf(node, session));
         let mut start_positions = std::mem::take(&mut self.position_scratch);
         workspace_positions(self.graph, &mut start_positions);
         // optimizer_score_memo.go: owner-scored leaves under a context whose
@@ -1553,7 +1665,7 @@ impl<'a> SizedOptimizer<'a> {
                 _ => "memo-on",
             },
         );
-        let mut score = |optimizer: &mut Self| -> Result<f64, OptimizationError> {
+        let mut score = |optimizer: &mut Self| -> Result<(f64, f64, f64, f64), OptimizationError> {
             // Keep the baseline operation order used by Go's mustImprove
             // path: score the edge, add column crossings, then subtract the
             // symmetry credit.  Writing this as one expression permits a
@@ -1653,10 +1765,23 @@ impl<'a> SizedOptimizer<'a> {
             // use the explicit fused form so the baseline keeps the same ULP
             // as the candidate totals.
             baseline = (-symmetry).mul_add(symmetry_cost, baseline);
-            Ok(baseline)
+            Ok((baseline, edge_length, column, symmetry))
         };
         let mut least = if must_improve {
-            score(self)?
+            let (baseline, edge_length, column, symmetry) = score(self)?;
+            if record_current {
+                CurrentScore::record(
+                    &mut self.current,
+                    self.graph,
+                    node,
+                    self.graph.position(node),
+                    score_memo::ALL,
+                    edge_length,
+                    column,
+                    symmetry,
+                );
+            }
+            baseline
         } else {
             f64::INFINITY
         };
@@ -1687,6 +1812,8 @@ impl<'a> SizedOptimizer<'a> {
             .is_none_or(|movement| movement.captured_nodes().len() != 1)
         {
             memo_costs = None;
+            record_current = false;
+            self.current = None;
         }
         for point_index in 0..points.len() {
             Self::step_owner_work(
@@ -1915,6 +2042,29 @@ impl<'a> SizedOptimizer<'a> {
                 self.memo
                     .store(node, x, y, costs, level, edge_length, 0.0, 0.0);
             }
+            // optimizer_move.go:259-261: the score at the node's own position
+            // is kept for the swap search when it is the full edge length
+            // (not an early-exit partial sum or a lower bound).
+            let at_current = record_current && point == current;
+            if at_current && !exited && !lower_bound_hit {
+                let position = movement.as_mut().and_then(|movement| {
+                    let session = movement.session();
+                    session
+                        .canonical_node(node)
+                        .ok()
+                        .and_then(|canonical| session.owner().position(canonical))
+                });
+                CurrentScore::record(
+                    &mut self.current,
+                    self.graph,
+                    node,
+                    position,
+                    score_memo::EDGE_LENGTH,
+                    edge_length,
+                    0.0,
+                    0.0,
+                );
+            }
             #[cfg(feature = "diagnostic-traces")]
             {
                 let scored_position = if let Some(movement) = movement.as_mut() {
@@ -2007,6 +2157,25 @@ impl<'a> SizedOptimizer<'a> {
                 }
                 (column_crossing, symmetry)
             };
+            if at_current && !exited && !lower_bound_hit {
+                let position = movement.as_mut().and_then(|movement| {
+                    let session = movement.session();
+                    session
+                        .canonical_node(node)
+                        .ok()
+                        .and_then(|canonical| session.owner().position(canonical))
+                });
+                CurrentScore::record(
+                    &mut self.current,
+                    self.graph,
+                    node,
+                    position,
+                    score_memo::ALL,
+                    edge_length,
+                    column_crossing,
+                    symmetry,
+                );
+            }
             #[cfg(feature = "diagnostic-traces")]
             if known.level == score_memo::ALL && quiet::verify() {
                 assert_eq!(
@@ -2274,6 +2443,77 @@ impl<'a> SizedOptimizer<'a> {
         Ok(score)
     }
 
+    /// sized_optimizer.go scoreInPlace: score() of a swap candidate at its
+    /// own position, answered from the score memo when it may be.
+    fn score_in_place(
+        &mut self,
+        node: NodeId,
+        owner_session: &mut Option<&mut OwnerScoreSession>,
+    ) -> Result<f64, OptimizationError> {
+        let Some(session) = owner_session.as_deref_mut() else {
+            return self.score(node, owner_session);
+        };
+        if !self.memo_context || !self.memo_leaf(node, session) {
+            return self.score(node, owner_session);
+        }
+        // The publication score() makes first, so the key is the position the
+        // score sees.
+        session
+            .update_current_member_positions(self.graph)
+            .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
+        let Some((costs, (x, y))) = Self::memo_receiver_costs(session, node)
+            .and_then(|costs| self.memo.usable(self.graph, node, costs))
+            .zip(Self::memo_key(session, node))
+        else {
+            return self.score(node, owner_session);
+        };
+        let known = self.memo.lookup(node, x, y, costs);
+        let edge_length = if known.level >= score_memo::EDGE_LENGTH {
+            known.score
+        } else {
+            self.candidate_edge_length(
+                node,
+                None,
+                owner_session,
+                None,
+                true,
+                None,
+                super::scoring_context::ScoreContext::none(),
+                None,
+                None,
+            )?
+        };
+        let (column, symmetry) = if known.level == score_memo::ALL {
+            (known.column, known.symmetry)
+        } else {
+            let column = self.graph.column_to_column_crossing_cost(node, false);
+            let symmetry = self.graph.sized_symmetry(node, true);
+            self.memo.store(
+                node,
+                x,
+                y,
+                costs,
+                score_memo::ALL,
+                edge_length,
+                column,
+                symmetry,
+            );
+            (column, symmetry)
+        };
+        let symmetry_cost = self.cell_size * self.graph.nodes[node.0 as usize].edges.len() as f64;
+        let mut score = edge_length + column;
+        score = (-symmetry).mul_add(symmetry_cost, score);
+        if verify_swap_reuse() {
+            let fresh = self.score(node, owner_session)?;
+            assert_eq!(
+                score.to_bits(),
+                fresh.to_bits(),
+                "sized swap search: in-place score differs from a fresh score"
+            );
+        }
+        Ok(score)
+    }
+
     fn overlaps_except(&self, node: NodeId, point: Point, ignored: &[NodeId]) -> bool {
         self.graph.nodes.iter().any(|other| {
             if other.input_id == node || ignored.contains(&other.input_id) {
@@ -2342,7 +2582,42 @@ impl<'a> SizedOptimizer<'a> {
         node: NodeId,
         mut owner_session: Option<&mut OwnerScoreSession>,
     ) -> Result<Option<NodeId>, OptimizationError> {
-        let current_score = self.score(node, &mut owner_session)?;
+        // sized_optimizer.go bestSwapCandidateAfterMove: node's own scores at
+        // its position, when its move-to-best computed them, are reused.
+        let kept = self
+            .current
+            .take()
+            .filter(|kept| self.move_exact && kept.matches(self.graph, node));
+        let current_score = match kept {
+            Some(kept) => {
+                let symmetry_cost =
+                    self.cell_size * self.graph.nodes[node.0 as usize].edges.len() as f64;
+                let (column, symmetry) = if kept.level == score_memo::ALL {
+                    (kept.column, kept.symmetry)
+                } else {
+                    (
+                        self.graph.column_to_column_crossing_cost(node, false),
+                        self.graph.sized_symmetry(node, true),
+                    )
+                };
+                let mut score = kept.edge_length + column;
+                score = (-symmetry).mul_add(symmetry_cost, score);
+                if verify_swap_reuse() {
+                    let fresh = self.score(node, &mut owner_session)?;
+                    assert_eq!(
+                        score.to_bits(),
+                        fresh.to_bits(),
+                        "sized swap search: kept current score differs from a fresh score"
+                    );
+                }
+                score
+            }
+            None => self.score(node, &mut owner_session)?,
+        };
+        // The trial swaps below move geometry only.
+        let _symmetry_orders = self
+            .memo_context
+            .then(|| super::scoring::SymmetryOrderCacheScope::open(self.graph));
         // Recovered getBestSwapCandidate shuffles all `g.Nodes` indices, then
         // rejects self, fixed, tree, and non-adjacent candidates in the loop.
         // Prefiltering changes the shared RNG stream even when every rejected
@@ -2428,7 +2703,7 @@ impl<'a> SizedOptimizer<'a> {
             if pre_node_overlaps || pre_candidate_overlaps {
                 continue;
             }
-            let candidate_score = self.score(candidate, &mut owner_session)?;
+            let candidate_score = self.score_in_place(candidate, &mut owner_session)?;
             if trace_swap
                 && self.graph.nodes[node.0 as usize].tala_id == 6_334_824_724_549_167_320
                 && self.graph.nodes[candidate.0 as usize].tala_id == 2_039_569_393
@@ -2488,7 +2763,15 @@ impl<'a> SizedOptimizer<'a> {
                 continue;
             }
             let swapped_node_score = self.score(node, &mut owner_session)?;
-            let swapped_candidate_score = self.score(candidate, &mut owner_session)?;
+            // sized_optimizer.go: the candidate's swapped score is computed
+            // only when node's swapped score improves; otherwise the swap is
+            // rejected whatever it is.
+            let node_improves = swapped_node_score + PRECISION < current_score;
+            let swapped_candidate_score = if node_improves || verify_swap_reuse() {
+                self.score(candidate, &mut owner_session)?
+            } else {
+                f64::INFINITY
+            };
             if trace_swap
                 && self.graph.nodes[node.0 as usize].tala_id == 6_334_824_724_549_167_320
                 && self.graph.nodes[candidate.0 as usize].tala_id == 2_039_569_393
@@ -2518,7 +2801,7 @@ impl<'a> SizedOptimizer<'a> {
                 );
             }
             let combined = swapped_node_score + swapped_candidate_score;
-            if swapped_node_score + PRECISION < current_score
+            if node_improves
                 && combined + PRECISION < current_score + candidate_score
                 && combined + PRECISION < best_score
             {

@@ -547,7 +547,7 @@ impl PortBuild {
         point: Point,
         budget: &OvgBuildBudget<'_>,
     ) -> Result<usize, ()> {
-        budget.reserve_work(1)?;
+        budget.step()?;
         let reflexive = !point.x.is_nan() && !point.y.is_nan();
         let key = super::go_point_map_key(point);
         if reflexive && let Some(index) = self.occupied.get(&key).map(occupant_slot) {
@@ -738,7 +738,7 @@ impl PortBuild {
         index: usize,
         budget: &OvgBuildBudget<'_>,
     ) -> Result<usize, ()> {
-        budget.reserve_work(1)?;
+        budget.step()?;
         let point = self.nodes[index].point();
         if !point.x.is_nan()
             && !point.y.is_nan()
@@ -1323,10 +1323,10 @@ impl PortBuild {
         budget.check()?;
         let mut skip_pathing = BTreeSet::new();
         for children in graph.containers.values() {
-            budget.reserve_work(1)?;
+            budget.step()?;
             let mut connected = false;
             for &child in &children {
-                budget.reserve_work(1)?;
+                budget.step()?;
                 if !graph.nodes[child.0 as usize].edges.is_empty() {
                     connected = true;
                     break;
@@ -1334,13 +1334,13 @@ impl PortBuild {
             }
             if !connected {
                 for child in children {
-                    budget.reserve_work(1)?;
+                    budget.step()?;
                     skip_pathing.insert(child);
                 }
             }
         }
         for &owner in nodes {
-            budget.reserve_work(1)?;
+            budget.step()?;
             if skip_pathing.contains(&owner) {
                 continue;
             }
@@ -1366,9 +1366,9 @@ impl PortBuild {
                 PortSide::Bottom,
                 PortSide::Right,
             ] {
-                budget.reserve_work(1)?;
+                budget.step()?;
                 for snap in relative.iter().copied().filter(|point| point.side == side) {
-                    budget.reserve_work(1)?;
+                    budget.step()?;
                     let rect = Rect {
                         origin: graph.position(owner).expect(
                             "runtime error: invalid memory address or nil pointer dereference",
@@ -1403,7 +1403,7 @@ impl PortBuild {
                 .enumerate()
                 .filter(|(_, point)| point.is_center)
             {
-                budget.reserve_work(1)?;
+                budget.step()?;
                 let node_index = self.ports[&owner][index].0;
                 self.nodes[node_index]
                     .write()
@@ -1462,7 +1462,7 @@ impl PortBuild {
         let mut seen = BTreeSet::new();
         let mut result = Vec::new();
         for &(index, _) in self.ports.get(&owner).into_iter().flatten() {
-            budget.reserve_work(1)?;
+            budget.step()?;
             if !seen.insert(index) {
                 continue;
             }

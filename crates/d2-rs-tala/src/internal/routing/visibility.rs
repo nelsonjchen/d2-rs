@@ -2177,7 +2177,7 @@ impl VisibilityGraph {
         );
         if let Some(hierarchies) = hierarchies {
             for hierarchy in hierarchies {
-                charge(budget.reserve_work(1))?;
+                charge(budget.step())?;
                 charge(intersections.merge_hierarchy_ports(
                     &hierarchy.ports,
                     hierarchy.nodes.len(),
@@ -2205,7 +2205,7 @@ impl VisibilityGraph {
         let mut rejected_hierarchy_points = BTreeSet::new();
         if let Some(hierarchies) = hierarchies {
             for hierarchy in hierarchies {
-                charge(budget.reserve_work(1))?;
+                charge(budget.step())?;
                 charge(intersections.merge_hierarchy_nonports(&hierarchy.ports, budget))?;
             }
             points = intersections.member_nodes().map(|n| n.point()).collect();

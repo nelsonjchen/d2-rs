@@ -737,7 +737,11 @@ mod tests {
                 (
                     result.is_ok(),
                     budget.observed_resources(),
-                    aggregate.used(),
+                    {
+                        // Counted scans leave steps pending, as ovgBuildGuard does.
+                        let _ = budget.flush_stage();
+                        aggregate.used()
+                    },
                     budget.exhausted(),
                     points,
                 )

@@ -1642,6 +1642,13 @@ impl ArenaGraph {
         Ok(())
     }
 
+    /// `topology_node_vessel` returns `None` for every node: neither a group
+    /// binding nor a vessel reference is recorded.
+    #[inline]
+    pub(super) fn topology_has_no_vessels(&self) -> bool {
+        self.shared_topology.group_bindings.is_empty() && self.shared_topology.vessels.is_empty()
+    }
+
     pub(super) fn topology_node_vessel(&self, node: NodeId) -> Option<TopologyVessel> {
         if let Some(vessel) =
             self.shared_topology

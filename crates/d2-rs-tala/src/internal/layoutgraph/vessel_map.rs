@@ -61,6 +61,15 @@ impl<T> VesselMap<T> {
         slots.get_mut(index)?.take().map(|(_, value)| value)
     }
 
+    /// No vessel slot holds an entry, so every reverse lookup misses.
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.clusters
+            .iter()
+            .chain(&self.sequences)
+            .all(Option::is_none)
+    }
+
     /// Preserve the previous BTreeMap order: clusters before sequences, then
     /// increasing index. Reverse vessel lookup must keep its first match.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&TopologyVessel, &T)> {

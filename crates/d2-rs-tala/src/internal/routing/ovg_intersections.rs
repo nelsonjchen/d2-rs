@@ -17,7 +17,9 @@ pub(super) fn check(budget: Budget<'_, '_>) -> Result<(), ()> {
 // restore the per-step call even when reserve_work's ordinary path inlines.
 #[inline(always)]
 pub(super) fn step(budget: Budget<'_, '_>) -> Result<(), ()> {
-    budget.reserve_work(1)
+    // ovgBuildGuard.step, whose ordinary units stay pending for the stage
+    // aggregate until the build adds them.
+    budget.step()
 }
 pub(super) fn rect(graph: &ArenaGraph, node: NodeId) -> Rect {
     Rect {
@@ -1271,7 +1273,11 @@ mod tests {
                 (
                     result.is_ok(),
                     budget.observed_resources(),
-                    aggregate.used(),
+                    {
+                        // Counted scans leave steps pending, as ovgBuildGuard does.
+                        let _ = budget.flush_stage();
+                        aggregate.used()
+                    },
                     budget.exhausted(),
                     points,
                 )

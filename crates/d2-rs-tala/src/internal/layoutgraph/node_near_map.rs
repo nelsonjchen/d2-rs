@@ -340,6 +340,27 @@ impl ArenaGraph {
             .retained())
     }
 
+    /// Borrow the node's Near map header for a read that ends before any
+    /// mutation, as Go reads `node.Near` in place. Unlike
+    /// `owner_node_near_map`, no retained header (and reference count) is
+    /// taken.
+    pub(super) fn owner_node_near_map_ref(
+        &self,
+        node: NodeId,
+    ) -> Result<&NodeNearMap, OwnerTopologyError> {
+        let nears = &self
+            .topology_node(node)
+            .ok_or(OwnerTopologyError::UnknownNode(node))?
+            .nears;
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
+            let retained = self.owner_node_near_map(node)?;
+            assert!(nears.same_allocation(&retained));
+            assert_eq!(nears.raw_keys(), retained.raw_keys());
+        }
+        Ok(nears)
+    }
+
     /// Raw field assignment permits nil/self keys without AddNear filtering.
     /// Validate actual node keys before writing this one node's map header.
     pub(super) fn set_owner_node_near_map(

@@ -624,8 +624,8 @@ impl ArenaGraph {
             active_sequence_owners: Vec::new(),
             active_cluster_owners: Vec::new(),
             active_node_containers: Arc::new(Vec::new()),
-            active_aggregate_vessels_by_member: Arc::new(HashMap::new()),
-            active_aggregate_vessel_nodes: Arc::new(HashMap::new()),
+            active_aggregate_vessels_by_member: Arc::default(),
+            active_aggregate_vessel_nodes: Arc::default(),
             node_order_tala_carriers: None,
             active_graph_node_order: Vec::new(),
             #[cfg(feature = "diagnostic-traces")]
@@ -2466,8 +2466,8 @@ impl ArenaGraph {
             active_sequence_owners: Vec::new(),
             active_cluster_owners: Vec::new(),
             active_node_containers: Arc::new(Vec::new()),
-            active_aggregate_vessels_by_member: Arc::new(HashMap::new()),
-            active_aggregate_vessel_nodes: Arc::new(HashMap::new()),
+            active_aggregate_vessels_by_member: Arc::default(),
+            active_aggregate_vessel_nodes: Arc::default(),
             node_order_tala_carriers: None,
             active_graph_node_order: Vec::new(),
             #[cfg(feature = "diagnostic-traces")]

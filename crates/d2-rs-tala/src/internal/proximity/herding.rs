@@ -669,7 +669,7 @@ impl ArenaGraph {
                 self.topology_node(vessel).map(|_| vessel)
             });
         let assignment_node = actual_vessel.unwrap_or(node);
-        let Some(assignment) = self.herd_assignment_snapshot(assignment_node) else {
+        let Some((orientation, value)) = self.herd_fence_snapshot(assignment_node) else {
             return None;
         };
         let position = actual_vessel
@@ -679,11 +679,11 @@ impl ArenaGraph {
         let size = actual_vessel
             .map(|vessel| self.nodes[vessel.0 as usize].rect.size)
             .unwrap_or_else(|| self.active_node_size(node));
-        let distance = match assignment.orientation {
-            Orientation::Top => position.y - assignment.value,
-            Orientation::Right => assignment.value - (position.x + size.width),
-            Orientation::Bottom => assignment.value - (position.y + size.height),
-            Orientation::Left => position.x - assignment.value,
+        let distance = match orientation {
+            Orientation::Top => position.y - value,
+            Orientation::Right => value - (position.x + size.width),
+            Orientation::Bottom => value - (position.y + size.height),
+            Orientation::Left => position.x - value,
             _ => 0.0,
         };
         Some(distance)
