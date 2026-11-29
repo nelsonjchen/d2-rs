@@ -80,6 +80,8 @@ pub(crate) enum Counter {
     StageNudgeEdgeChannels,
     StageShortcutEdgeRoutes,
     StageNormalize,
+    AggregateProjectionReconcile,
+    AggregateProjectionReconcileHit,
 }
 const NAMES: &[&str] = &[
     "sized_optimize",
@@ -140,6 +142,8 @@ const NAMES: &[&str] = &[
     "stage.NudgeEdgeChannels",
     "stage.ShortcutEdgeRoutes",
     "stage.Normalize",
+    "aggregate_projection_reconcile",
+    "aggregate_projection_reconcile_hit",
 ];
 static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 

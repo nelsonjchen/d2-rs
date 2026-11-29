@@ -4626,6 +4626,8 @@ impl ArenaGraph {
                     scope,
                     tree_children_restored,
                 ));
+                #[cfg(feature = "diagnostic-traces")]
+                record_route_scope(scope, sets.last().unwrap().len());
                 let Some(parent) = scope else { break };
                 scope = self.nodes[parent.0 as usize].container;
                 if scope == ancestor {
@@ -4680,8 +4682,6 @@ impl ArenaGraph {
                     scope,
                     tree_children_restored,
                 ));
-                #[cfg(feature = "diagnostic-traces")]
-                record_route_scope(scope, sets.last().unwrap().len());
                 let Some(parent) = scope else { break };
                 scope = self.nodes[parent.0 as usize].container;
                 if scope == ancestor {

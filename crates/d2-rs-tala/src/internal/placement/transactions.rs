@@ -730,13 +730,16 @@ impl ArenaGraph {
             return false;
         };
         last.generations == self.projection_generations()
-            && last.owners.len() == self.nodes.len()
-            && last
-                .owners
+            && self.reconcile_owner_positions_match(&last.owners)
+            && last.children.iter().copied().eq(self.external_child_bits())
+    }
+
+    fn reconcile_owner_positions_match(&self, owners: &[Option<(u64, u64)>]) -> bool {
+        owners.len() == self.nodes.len()
+            && owners
                 .iter()
                 .zip(&self.nodes)
                 .all(|(bits, node)| *bits == node.position.map(point_bits))
-            && last.children.iter().copied().eq(self.external_child_bits())
     }
 
     fn record_external_reconcile(&mut self) {
@@ -763,17 +766,71 @@ impl ArenaGraph {
         &mut self,
         vessel_tala_id: i64,
     ) {
+        if !self.has_sized_projections() {
+            return;
+        }
         let Some(members) = self
             .transaction_external_aggregate_children
             .get(&vessel_tala_id)
         else {
             return;
         };
-        let positions = members
-            .iter()
-            .map(|member| (member.tala_id, member.position))
-            .collect::<IdHashMap<_, _>>();
-        self.reconcile_projected_offsets_from_positions(&positions);
+        if members.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(AggregateProjectionReconcile);
+        // Go shares the rearranged member pointers. A flattened projection
+        // already in the same frame can reuse a fixpoint before allocating
+        // either the member position map or the owner position snapshot.
+        let collect_positions = || {
+            members
+                .iter()
+                .map(|member| (member.tala_id, member.position))
+                .collect::<IdHashMap<_, _>>()
+        };
+        let mut member_positions = None;
+        let generations = self.projection_generations();
+        let memo_hit = !crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE")
+            && self.projection_memo.reconciled.iter().rev().any(
+                |(recorded_generations, owners, positions)| {
+                    if *recorded_generations != generations || positions.len() > members.len() {
+                        return false;
+                    }
+                    if positions.iter().copied().eq(members
+                        .iter()
+                        .map(|member| (member.tala_id, member.position.map(point_bits))))
+                    {
+                        return self.reconcile_owner_positions_match(owners);
+                    }
+                    // An earlier reconcile can record the same keys in map
+                    // order. Only materialize that map when the entry can
+                    // still match the member IDs and the owner positions.
+                    positions.first().is_some_and(|(tala_id, _)| {
+                        members.iter().any(|member| member.tala_id == *tala_id)
+                    }) && self.reconcile_owner_positions_match(owners)
+                        && Self::reconcile_child_positions_match(
+                            positions,
+                            member_positions.get_or_insert_with(collect_positions),
+                        )
+                },
+            );
+        if memo_hit {
+            #[cfg(feature = "diagnostic-traces")]
+            if member_positions.is_none() {
+                crate::internal::call_counts::count!(AggregateProjectionReconcileHit);
+            }
+            if !verify_external_reconcile() {
+                return;
+            }
+        }
+        let positions = member_positions.unwrap_or_else(collect_positions);
+        self.reconcile_projected_offsets_from_positions_impl(
+            &positions,
+            Some(vessel_tala_id),
+            generations,
+            memo_hit,
+        );
     }
 
     fn has_sized_projections(&self) -> bool {
@@ -792,6 +849,45 @@ impl ArenaGraph {
         if positions.is_empty() || !self.has_sized_projections() {
             return;
         }
+        let generations = self.projection_generations();
+        let memo_hit = !crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE")
+            && self.projection_memo.reconciled.iter().rev().any(
+                |(recorded_generations, recorded_owners, recorded_positions)| {
+                    *recorded_generations == generations
+                        && Self::reconcile_child_positions_match(recorded_positions, positions)
+                        && self.reconcile_owner_positions_match(recorded_owners)
+                },
+            );
+        if memo_hit && !verify_external_reconcile() {
+            return;
+        }
+        self.reconcile_projected_offsets_from_positions_impl(
+            positions,
+            None,
+            generations,
+            memo_hit,
+        );
+    }
+
+    fn reconcile_child_positions_match(
+        recorded: &[(i64, Option<(u64, u64)>)],
+        positions: &IdHashMap<i64, Option<Point>>,
+    ) -> bool {
+        recorded.len() == positions.len()
+            && recorded.iter().all(|(tala_id, bits)| {
+                positions
+                    .get(tala_id)
+                    .is_some_and(|position| position.map(point_bits) == *bits)
+            })
+    }
+
+    fn reconcile_projected_offsets_from_positions_impl(
+        &mut self,
+        positions: &IdHashMap<i64, Option<Point>>,
+        ordered_vessel: Option<i64>,
+        generations: ProjectionGenerations,
+        memo_hit: bool,
+    ) {
         // Projected owners are stable arena IDs. Keep their indexed values
         // directly instead of rebuilding a TALA-ID tree map on every trial.
         let owner_positions = self
@@ -800,35 +896,6 @@ impl ArenaGraph {
             .map(|node| node.position)
             .collect::<Vec<_>>();
         let trace_reconcile = crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE");
-        // The pass writes each matched offset from the child and owner
-        // positions alone, so once it has run, rerunning it with bit-equal
-        // positions over caches of unchanged generation is a no-op.
-        let generations = self.projection_generations();
-        let owner_bits = owner_positions
-            .iter()
-            .map(|position| position.map(point_bits))
-            .collect::<Vec<_>>();
-        let same_positions = |recorded: &[(i64, Option<(u64, u64)>)]| {
-            recorded.len() == positions.len()
-                && recorded.iter().all(|(tala_id, bits)| {
-                    positions
-                        .get(tala_id)
-                        .is_some_and(|position| position.map(point_bits) == *bits)
-                })
-        };
-        let memo_hit = !trace_reconcile
-            && self.projection_memo.reconciled.iter().any(
-                |(recorded_generations, recorded_owners, recorded_positions)| {
-                    *recorded_generations == generations
-                        && *recorded_owners == owner_bits
-                        && same_positions(recorded_positions)
-                },
-            );
-        // In verify mode a memo hit still runs the full pass, which must then
-        // change nothing; a skipped external reconcile relies on that pass.
-        if memo_hit && !verify_external_reconcile() {
-            return;
-        }
         // Only the trace below names owners.
         let owner_tala_ids = if trace_reconcile {
             self.nodes
@@ -954,11 +1021,27 @@ impl ArenaGraph {
         if !changed.get() {
             self.restore_unchanged_projection_generations(generations);
         }
-        let recorded_positions = positions
-            .iter()
-            .map(|(&tala_id, position)| (tala_id, position.map(point_bits)))
-            .collect();
+        // Keep the member order so a later sync can match the slice. With
+        // repeated IDs the map's last occurrence wins, so record its unique
+        // keys and retain the ordinary lookup path for that input.
+        let recorded_positions = match ordered_vessel
+            .and_then(|vessel| self.transaction_external_aggregate_children.get(&vessel))
+            .filter(|members| members.len() == positions.len())
+        {
+            Some(members) => members
+                .iter()
+                .map(|member| (member.tala_id, member.position.map(point_bits)))
+                .collect(),
+            None => positions
+                .iter()
+                .map(|(&tala_id, position)| (tala_id, position.map(point_bits)))
+                .collect(),
+        };
         let generations = self.projection_generations();
+        let owner_bits = owner_positions
+            .into_iter()
+            .map(|position| position.map(point_bits))
+            .collect();
         let memo = &mut self.projection_memo.reconciled;
         if memo.len() == PROJECTION_MEMO_ENTRIES {
             memo.remove(0);
