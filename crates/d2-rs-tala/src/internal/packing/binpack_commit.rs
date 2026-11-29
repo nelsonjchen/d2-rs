@@ -400,19 +400,17 @@ fn delta(
     let mut connected = false;
     let mut width = f64::NEG_INFINITY;
     let mut height = f64::NEG_INFINITY;
-    for edge in graph.packing_segment_incidents(a) {
+    let stable_incidents = guard.context().polls_runtime_cancellation();
+    let incomplete = || {
+        limits::Error::Invalid(
+            "layout invariant violated: spacing check encountered an incomplete edge".into(),
+        )
+    };
+    let mut visit = |edge: Option<EdgeId>| {
         guard.step()?;
-        let edge = edge.ok_or_else(|| {
-            limits::Error::Invalid(
-                "layout invariant violated: spacing check encountered an incomplete edge".into(),
-            )
-        })?;
-        let from = graph.owner_edge_endpoint(edge, false).ok().flatten();
-        let to = graph.owner_edge_endpoint(edge, true).ok().flatten();
-        let (Some(from), Some(to)) = (from, to) else {
-            return Err(limits::Error::Invalid(
-                "layout invariant violated: spacing check encountered an incomplete edge".into(),
-            ));
+        let edge = edge.ok_or_else(incomplete)?;
+        let Ok((Some(from), Some(to))) = graph.owner_edge_endpoint_pair(edge) else {
+            return Err(incomplete());
         };
         let from = graph.packing_effective_node(from);
         let to = graph.packing_effective_node(to);
@@ -422,30 +420,46 @@ fn delta(
             width = width.max(e.min_width);
             height = height.max(e.min_height);
         }
+        Ok(())
+    };
+    if stable_incidents
+        && let PackingNodeRef::Node(node) = a
+        && let Some(node) = graph.topology_node(node)
+    {
+        node.edges
+            .with_header(|header| header.borrowed_slots().try_for_each(&mut visit))?;
+    } else {
+        // A custom poll can change an incident slot through a retained header.
+        graph
+            .packing_segment_incidents(a)
+            .into_iter()
+            .try_for_each(visit)?;
     }
     let (pa, sa, ma) = graph.packing_bounds_geometry(a);
     let (pb, sb, mb) = graph.packing_bounds_geometry(b);
     let pa = pa.expect(NIL);
     let pb = pb.expect(NIL);
-    let d = graph.spacing_delta_for_geometry(
-        pa,
-        sa,
-        pb,
-        sb,
-        ma.is_some_and(|n| n.shape == ShapeKind::SqlTable)
-            || mb.is_some_and(|n| n.shape == ShapeKind::SqlTable),
-        ma.map(|n| n.layout_margins).unwrap_or(Insets::uniform(0.)),
-        mb.map(|n| n.layout_margins).unwrap_or(Insets::uniform(0.)),
-        (connected, width, height),
-    );
+    let table = ma.is_some_and(|n| n.shape == ShapeKind::SqlTable)
+        || mb.is_some_and(|n| n.shape == ShapeKind::SqlTable);
+    let margin_a = ma.map_or(Insets::uniform(0.0), |n| n.layout_margins);
+    let margin_b = mb.map_or(Insets::uniform(0.0), |n| n.layout_margins);
+    let loops_a = ma.and_then(|n| n.loop_offsets.as_ref());
+    let loops_b = mb.and_then(|n| n.loop_offsets.as_ref());
+    let metrics = (connected, width, height);
+    // Node.deltaToCounted returns the common axis gap before orientation.
+    if margin_a == Insets::uniform(0.0)
+        && margin_b == Insets::uniform(0.0)
+        && loops_a.is_none_or(|offsets| offsets.is_empty())
+        && loops_b.is_none_or(|offsets| offsets.is_empty())
+    {
+        let (horizontal, vertical) = ArenaGraph::spacing_axis_deltas(table, metrics);
+        if horizontal == vertical {
+            return Ok(horizontal);
+        }
+    }
+    let d = graph.spacing_delta_for_geometry(pa, sa, pb, sb, table, margin_a, margin_b, metrics);
     Ok(ArenaGraph::spacing_delta_with_loop_geometry(
-        d,
-        pa,
-        sa,
-        pb,
-        sb,
-        ma.and_then(|n| n.loop_offsets.as_ref()),
-        mb.and_then(|n| n.loop_offsets.as_ref()),
+        d, pa, sa, pb, sb, loops_a, loops_b,
     ))
 }
 fn exact(graph: &ArenaGraph, a: PackingNodeRef, b: PackingNodeRef) -> bool {
@@ -549,16 +563,25 @@ impl CommitState {
             }
         }
         guard.finish()?;
+        let stable_geometry =
+            !ignore_container_escape && guard.context().polls_runtime_cancellation();
         for &n in &nodes {
             guard.step()?;
             guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
-            let (p, _, meta) = graph.packing_bounds_geometry(n);
+            let (p, size, meta) = graph.packing_bounds_geometry(n);
             let Some(p) = p else { continue };
             guard.step()?;
             if raw_group(graph, n, OwnerGroupKind::Cluster) {
                 continue;
             }
-            if !ignore_container_escape && containment_bad(graph, n, guard)? {
+            if !ignore_container_escape
+                && containment_bad(
+                    graph,
+                    n,
+                    stable_geometry.then_some(Rect { origin: p, size }),
+                    guard,
+                )?
+            {
                 return Ok(false);
             }
             if origins
@@ -680,46 +703,22 @@ pub(super) fn standalone_bad_state(
     node: PackingNodeRef,
     guard: &mut limits::WorkGuard<'_>,
 ) -> Result<bool, limits::Error> {
-    if graph.packing_bounds_geometry(node).0.is_none() {
+    let (point, size, _) = graph.packing_bounds_geometry(node);
+    let Some(point) = point else {
         return Err(limits::Error::Invalid(
             "layout invariant violated: transaction bad-state check received an incomplete node"
                 .into(),
         ));
-    }
+    };
     guard.step()?;
     if raw_group(graph, node, OwnerGroupKind::Cluster) {
         return guard.finish().map(|()| false);
     }
-    let surrounds = |outer: PackingNodeRef, inner: PackingNodeRef| {
-        let (a, sa, _) = graph.packing_bounds_geometry(outer);
-        let (b, sb, _) = graph.packing_bounds_geometry(inner);
-        let a = a.expect(NIL);
-        let b = b.expect(NIL);
-        b.x > a.x
-            && b.y > a.y
-            && b.x + sb.width < a.x + sa.width
-            && b.y + sb.height < a.y + sa.height
-    };
-    if let Some(container) = parent(graph, node, true) {
-        if graph.packing_bounds_geometry(container).0.is_some() && !surrounds(container, node) {
-            return Ok(true);
-        }
+    let bounds = checked_body_snapshot(guard, point, size);
+    if containment_bad(graph, node, bounds, guard)? {
+        return Ok(true);
     }
     let container = physical(node).is_some_and(|n| graph.nodes[n.0 as usize].is_container);
-    if container {
-        for child in graph.packing_direct_refs(physical(node)) {
-            guard.step()?;
-            if graph.packing_bounds_geometry(child).0.is_none() {
-                return Err(limits::Error::Invalid(
-                    "layout invariant violated: transaction container has an incomplete child"
-                        .into(),
-                ));
-            }
-            if !surrounds(node, child) {
-                return Ok(true);
-            }
-        }
-    }
     let owning = parent(graph, node, true);
     let origin = primary(graph).into_iter().find_map(|n| {
         // Only a fixed node yields an origin, so test that before the
@@ -738,7 +737,10 @@ pub(super) fn standalone_bad_state(
             y: p.y - fixed.y,
         })
     });
-    let point = graph.packing_bounds_geometry(node).0.expect(NIL);
+    let point = bounds.map_or_else(
+        || graph.packing_bounds_geometry(node).0.expect(NIL),
+        |r| r.origin,
+    );
     if origin.is_some_and(|origin| point.x < origin.x || point.y < origin.y) {
         return Ok(true);
     }
@@ -823,24 +825,42 @@ pub(super) fn standalone_bad_state(
     guard.finish().map(|()| false)
 }
 
-// Source pre-sync validation retains GraphState fixed positions and overlap exceptions.
+// Match Node.Surrounds with zero padding using the body geometry read by validation.
+fn surrounds(outer: Rect, inner: Rect) -> bool {
+    inner.origin.x > outer.origin.x
+        && inner.origin.y > outer.origin.y
+        && inner.origin.x + inner.size.width < outer.origin.x + outer.size.width
+        && inner.origin.y + inner.size.height < outer.origin.y + outer.size.height
+}
+
+fn checked_body_snapshot(guard: &limits::WorkGuard<'_>, origin: Point, size: Size) -> Option<Rect> {
+    guard
+        .context()
+        .polls_runtime_cancellation()
+        .then_some(Rect { origin, size })
+}
+
 fn containment_bad(
     graph: &ArenaGraph,
     node: PackingNodeRef,
+    bounds: Option<Rect>,
     guard: &mut limits::WorkGuard<'_>,
 ) -> Result<bool, limits::Error> {
-    let surrounds = |outer: PackingNodeRef, inner: PackingNodeRef| {
-        let (a, sa, _) = graph.packing_bounds_geometry(outer);
-        let (b, sb, _) = graph.packing_bounds_geometry(inner);
-        let a = a.expect(NIL);
-        let b = b.expect(NIL);
-        b.x > a.x
-            && b.y > a.y
-            && b.x + sb.width < a.x + sa.width
-            && b.y + sb.height < a.y + sa.height
+    // Custom context polls can change coordinates through shared point handles.
+    let body = || {
+        bounds.unwrap_or_else(|| {
+            let (origin, size, _) = graph.packing_bounds_geometry(node);
+            Rect {
+                origin: origin.expect(NIL),
+                size,
+            }
+        })
     };
     if let Some(container) = parent(graph, node, true) {
-        if graph.packing_bounds_geometry(container).0.is_some() && !surrounds(container, node) {
+        let (origin, size, _) = graph.packing_bounds_geometry(container);
+        if let Some(origin) = origin
+            && !surrounds(Rect { origin, size }, body())
+        {
             return Ok(true);
         }
     }
@@ -848,13 +868,14 @@ fn containment_bad(
     if container {
         for child in graph.packing_direct_refs(physical(node)) {
             guard.step()?;
-            if graph.packing_bounds_geometry(child).0.is_none() {
+            let (origin, size, _) = graph.packing_bounds_geometry(child);
+            let Some(origin) = origin else {
                 return Err(limits::Error::Invalid(
                     "layout invariant violated: transaction container has an incomplete child"
                         .into(),
                 ));
-            }
-            if !surrounds(node, child) {
+            };
+            if !surrounds(body(), Rect { origin, size }) {
                 return Ok(true);
             }
         }
@@ -862,6 +883,7 @@ fn containment_bad(
     Ok(false)
 }
 
+// Source pre-sync validation retains GraphState fixed positions and overlap exceptions.
 pub(super) fn transaction_container_bad_state(
     graph: &ArenaGraph,
     node: PackingNodeRef,
@@ -870,17 +892,19 @@ pub(super) fn transaction_container_bad_state(
     ignore_container_escape: bool,
     guard: &mut limits::WorkGuard<'_>,
 ) -> Result<bool, limits::Error> {
-    if graph.packing_bounds_geometry(node).0.is_none() {
+    let (point, size, _) = graph.packing_bounds_geometry(node);
+    let Some(point) = point else {
         return Err(limits::Error::Invalid(
             "layout invariant violated: transaction bad-state check received an incomplete node"
                 .into(),
         ));
-    }
+    };
     guard.step()?;
     if raw_group(graph, node, OwnerGroupKind::Cluster) {
         return guard.finish().map(|()| false);
     }
-    if !ignore_container_escape && containment_bad(graph, node, guard)? {
+    let bounds = checked_body_snapshot(guard, point, size);
+    if !ignore_container_escape && containment_bad(graph, node, bounds, guard)? {
         return Ok(true);
     }
     let container = physical(node).is_some_and(|n| graph.nodes[n.0 as usize].is_container);
@@ -901,7 +925,10 @@ pub(super) fn transaction_container_bad_state(
             y: p.y - fixed.y,
         })
     });
-    let point = graph.packing_bounds_geometry(node).0.expect(NIL);
+    let point = bounds.map_or_else(
+        || graph.packing_bounds_geometry(node).0.expect(NIL),
+        |r| r.origin,
+    );
     if origin.is_some_and(|origin| point.x < origin.x || point.y < origin.y) {
         return Ok(true);
     }
@@ -1012,3 +1039,120 @@ fn transaction_node_geometry(graph: &ArenaGraph, node: NodeId) -> (Option<Point>
     (graph.position(node), graph.nodes[node.0 as usize].rect.size)
 }
 include!("binpack_prefilter.rs");
+
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+    use crate::internal::owner_pointer_slices::SharedEdgeSlice;
+    use crate::internal::owner_points::SharedOwnerPoint;
+    use std::cell::Cell;
+
+    #[test]
+    fn spacing_preserves_incident_snapshot_and_charges_before_validation() {
+        struct ClearIncidentOnPoll {
+            header: SharedEdgeSlice,
+            polls: Cell<usize>,
+        }
+        impl limits::Context for ClearIncidentOnPoll {
+            fn done(&self) -> Option<bool> {
+                None
+            }
+
+            fn error(&self) -> Option<limits::ContextError> {
+                self.polls.set(self.polls.get() + 1);
+                if self.polls.get() == 2 {
+                    self.header.write_capacity_slot(0, None).unwrap();
+                }
+                None
+            }
+        }
+
+        let input = crate::internal::graphjson::graphjson_to_graph(
+            br#"{
+                "nodes": [
+                    {"id":1,"width":20,"height":20,"topLeft":{"x":0,"y":0},"shapeType":"Square"},
+                    {"id":2,"width":20,"height":20,"topLeft":{"x":50,"y":0},"shapeType":"Square"}
+                ],
+                "edges": [{"id":-1,"from":1,"to":2,"minWidth":80,"minHeight":80}],
+                "containers": {"0":[1,2]}
+            }"#,
+        )
+        .unwrap();
+        let graph = ArenaGraph::from_input(&input);
+        let a = PackingNodeRef::Node(NodeId(0));
+        let b = PackingNodeRef::Node(NodeId(1));
+        let context = ClearIncidentOnPoll {
+            header: graph.nodes[0].edges.header(),
+            polls: Cell::new(0),
+        };
+        let mut guard = limits::WorkGuard::new(Some(&context), "spacing", 100).unwrap();
+        guard.steps(63).unwrap();
+        assert_eq!(delta(&graph, a, b, &mut guard).unwrap(), 80.0);
+        assert_eq!(guard.used(), 64);
+        assert_eq!(context.header.get(0), Some(None));
+
+        let mut guard = limits::WorkGuard::new(Some(&PackingContext), "spacing", 0).unwrap();
+        assert!(matches!(
+            delta(&graph, a, b, &mut guard),
+            Err(limits::Error::Limit { .. })
+        ));
+        assert_eq!(guard.used(), 1);
+        let mut guard = limits::WorkGuard::new(Some(&PackingContext), "spacing", 1).unwrap();
+        assert!(matches!(
+            delta(&graph, a, b, &mut guard),
+            Err(limits::Error::Invalid(_))
+        ));
+        assert_eq!(guard.used(), 1);
+    }
+
+    #[test]
+    fn containment_reads_container_position_after_work_poll() {
+        struct MoveOnPoll {
+            point: SharedOwnerPoint,
+            polls: Cell<usize>,
+        }
+        impl limits::Context for MoveOnPoll {
+            fn done(&self) -> Option<bool> {
+                None
+            }
+
+            fn error(&self) -> Option<limits::ContextError> {
+                self.polls.set(self.polls.get() + 1);
+                if self.polls.get() == 2 {
+                    self.point.set(Point { x: 40.0, y: 40.0 });
+                }
+                None
+            }
+        }
+
+        let input = crate::internal::graphjson::graphjson_to_graph(
+            br#"{
+                "nodes": [
+                    {"id":1,"width":100,"height":100,"topLeft":{"x":0,"y":0},"shapeType":"Square"},
+                    {"id":2,"width":20,"height":20,"topLeft":{"x":30,"y":30},"shapeType":"Square"}
+                ],
+                "edges": [],
+                "containers": {"0":[1],"1":[2]},
+                "clusters": {}
+            }"#,
+        )
+        .unwrap();
+        let mut graph = ArenaGraph::from_input(&input);
+        let container = NodeId(0);
+        graph.initialize_shared_topology();
+        graph.materialize_owner_node_point(container).unwrap();
+        let context = MoveOnPoll {
+            point: graph
+                .owner_node_point(container)
+                .unwrap()
+                .shared_point()
+                .unwrap(),
+            polls: Cell::new(0),
+        };
+        let mut guard = limits::WorkGuard::new(Some(&context), "containment", 100).unwrap();
+        // The entry check charges unit 63. The visit to the child polls at 64.
+        guard.steps(62).unwrap();
+        assert!(standalone_bad_state(&graph, PackingNodeRef::Node(container), &mut guard).unwrap());
+        assert_eq!(guard.used(), 64);
+    }
+}

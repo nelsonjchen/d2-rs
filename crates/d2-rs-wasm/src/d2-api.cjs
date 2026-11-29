@@ -156,6 +156,17 @@ function formatSource(runtime, source) {
   );
 }
 
+function parseCompileResponse(response) {
+  try {
+    return JSON.parse(response);
+  } catch (error) {
+    // d2wasm can return an empty body when Go cannot marshal the response.
+    // D2.js forwards the worker's parse message as an ordinary Error.
+    if (response === "") throw new Error(error.message);
+    throw error;
+  }
+}
+
 async function renderSource(runtime, request) {
   const directRequest = typeof runtime.render_d2_public_request_svg === "function";
   let requestJson;
@@ -194,7 +205,7 @@ async function handleWorkerRequest(runtime, type, data, serializedTarget = false
           && typeof runtime.compile_d2_public_target_json === "function") {
         return { fs, inputPath, options, targetJson };
       }
-      const target = JSON.parse(targetJson);
+      const target = parseCompileResponse(targetJson);
       fs[inputPath] = target.formatted_source ??
         runtimeMethod(runtime, "format_d2_source", "formatD2Source")(source, optionsJson);
       delete target.formatted_source;
@@ -323,6 +334,9 @@ function makeCompiledGraph(target, layout, inputPath) {
   const includeFields = !target?.source_graph;
   const ast = includeFields || target?.edges?.length ? target?.ast : undefined;
   const references = astReferenceIndex(ast, includeFields);
+  const parentFor = (metadata) => metadata.parent == null
+    ? null
+    : byIndex.get(metadata.parent)?.id || null;
   const objectFor = (metadata) => {
     const node = metadata.node || {};
     const style = metadata.style || {};
@@ -357,14 +371,16 @@ function makeCompiledGraph(target, layout, inputPath) {
         constraint: null,
       },
       zIndex: 0,
-      parent: metadata.parent === null || metadata.parent === undefined
-        ? null
-        : byIndex.get(metadata.parent)?.id || null,
+      parent: parentFor(metadata),
       references: references.fields.get(metadata.id) || [],
       target: metadata,
     };
   };
-  const objects = metadataNodes.map(objectFor);
+  // The source graph objects already carry their public fields.
+  const objects = metadataNodes.map(includeFields ? objectFor : (metadata) => ({
+    parent: parentFor(metadata),
+    target: metadata,
+  }));
   const edges = (target?.edges || []).map((edge, index) => {
     const sourceObject = byIndex.get(edge.source);
     const targetObject = byIndex.get(edge.target);
@@ -746,7 +762,7 @@ class D2 {
     if (typeof targetMethod === "function") {
       let target;
       try {
-        target = JSON.parse(await targetMethod.call(runtime, source, jsonOptions));
+        target = parseCompileResponse(await targetMethod.call(runtime, source, jsonOptions));
       } catch (error) {
         // wasm-bindgen's native helpers throw strings. The public facade,
         // like the original Node worker, rejects with an Error instance.
@@ -798,11 +814,11 @@ class D2 {
 
   _compileWorkerResponse(response) {
     const serializedRequest = typeof response === "string";
-    if (serializedRequest) response = JSON.parse(response);
+    if (serializedRequest) response = parseCompileResponse(response);
     const { fs, inputPath, options, source = fs[inputPath], target, graph, targetJson } = response;
     let targetGraph = target || graph;
     if (typeof targetJson === "string") {
-      targetGraph = JSON.parse(targetJson);
+      targetGraph = parseCompileResponse(targetJson);
     }
     if (serializedRequest || typeof targetJson === "string") {
       fs[inputPath] = targetGraph.formatted_source;

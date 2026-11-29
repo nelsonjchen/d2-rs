@@ -195,6 +195,7 @@ mod source_compile_error;
 mod source_graph_metadata;
 mod target_render;
 use source_compile_error::SourceCompileError;
+use target_render::source_ratios as source_target_ratios;
 
 /// Compiles D2 source into the ordered intermediate-representation summary
 /// used by the native compiler boundary.
@@ -1887,6 +1888,9 @@ fn compile_d2_target_json_with_policy(
 ) -> Result<String, SourceCompileError> {
     let options = parse_options::<SourceLayoutOptions>(options_json, SourceLayoutOptions::default)?;
     let response = compile_source_target(source, &options, Some(options_json), public)?;
+    if public && response.has_nonfinite_content_ratio() {
+        return Ok(String::new());
+    }
     serde_json::to_string(&response).map_err(target_encoding_error)
 }
 
@@ -1895,6 +1899,11 @@ fn compile_d2_public_request_json_impl(request_json: &str) -> Result<String, Sou
         public_compile_request::prepare_request(request_json, false)?.into_source_options();
     let path = options.path.as_deref().expect("prepared input path");
     let target = compile_source_target(&options.files[path], &options, None, true)?;
+    // wrapWASMCall ignores json.Marshal's error and returns an empty string.
+    // The JS worker then reports its own JSON.parse error (d2wasm/api.go:89).
+    if target.has_nonfinite_content_ratio() {
+        return Ok(String::new());
+    }
     let files: BTreeMap<_, _> = options.files.iter().collect();
     serde_json::to_string(&PublicTargetResponse {
         fs: files,
@@ -1940,7 +1949,7 @@ fn compile_source_target(
     let mut continuities =
         BoardContinuities::new(&board_context, options, &root_layout.0, board_targets);
     continuities.record("", &root_layout.0);
-    let mut root = target_metadata(root_layout, options, target, &board_context)?;
+    let mut root = target_metadata(root_layout, options, target, &board_context, public)?;
 
     let mut boards = if board_targets.is_empty() {
         Vec::new()
@@ -2027,7 +2036,13 @@ fn compile_child_boards(
                 &path_boxes[..path_boxes.len() - 2],
             ))
             .map_err(|e| e.to_string())?;
-            let graph = target_metadata(layout, options, Some(path), context)?;
+            let graph = target_metadata(
+                layout,
+                options,
+                Some(path),
+                context,
+                mode == SourceLayoutMode::PublicCompile,
+            )?;
             boards.push(TargetBoard {
                 path_parts,
                 parent_path,
@@ -2239,14 +2254,11 @@ fn render_public_source_svg(
     // The SDK's previous compile-to-render path projected authored padding
     // through JavaScript numbers in both the diagram and the render options.
     const MAX_SAFE_JS_INTEGER: u64 = (1 << 53) - 1;
-    if layout
+    let needs_js_padding = layout
         .4
         .as_ref()
         .and_then(|config| config.pad)
-        .is_some_and(|pad| pad.unsigned_abs() > MAX_SAFE_JS_INTEGER)
-    {
-        return Ok(None);
-    }
+        .is_some_and(|pad| pad.unsigned_abs() > MAX_SAFE_JS_INTEGER);
     let default_options = serde_json::Map::new();
     let render_options = public_render_options::project(
         options
@@ -2255,7 +2267,8 @@ fn render_public_source_svg(
             .unwrap_or(&default_options),
         layout.4.as_ref(),
     );
-    let mut root = target_diagram_metadata(&layout, tween.as_ref(), options, target, &context)?;
+    let mut root =
+        target_diagram_metadata(&layout, tween.as_ref(), options, target, &context, true)?;
     drop(tween);
     if fonts.is_some() {
         root.custom_fonts.clear();
@@ -2270,11 +2283,18 @@ fn render_public_source_svg(
         ));
     }
     drop(layout);
-    let diagram = if board_targets.is_empty() {
-        if let Some(transitions) = &transitions {
-            sample_metadata_transitions(&root_parts, &mut root, Vec::new(), graphs, transitions)?;
+    let (diagram, has_nonfinite_ratio) = if board_targets.is_empty() {
+        let has_nonfinite_ratio = root.has_nonfinite_content_ratio();
+        if !has_nonfinite_ratio && let Some(transitions) = &transitions {
+            sample_metadata_transitions(
+                &root_parts,
+                &mut root,
+                Vec::new(),
+                std::mem::take(&mut graphs),
+                transitions,
+            )?;
         }
-        serde_json::to_string(&root)
+        (serde_json::to_string(&root), has_nonfinite_ratio)
     } else {
         let mut boards = Vec::with_capacity(board_targets.len());
         layout_child_boards(
@@ -2297,6 +2317,7 @@ fn render_public_source_svg(
                     options,
                     Some(path),
                     &context,
+                    true,
                 )?;
                 if transitions.is_some() {
                     graphs.push((parts.clone(), d2_rs_render::transition_graph(&layout.0)));
@@ -2305,7 +2326,11 @@ fn render_public_source_svg(
                 Ok(())
             },
         )?;
-        if let Some(transitions) = &transitions {
+        let has_nonfinite_ratio = root.has_nonfinite_content_ratio()
+            || boards
+                .iter()
+                .any(|(_, board)| board.has_nonfinite_content_ratio());
+        if !has_nonfinite_ratio && let Some(transitions) = &transitions {
             sample_metadata_transitions(
                 &root_parts,
                 &mut root,
@@ -2313,14 +2338,30 @@ fn render_public_source_svg(
                     .iter_mut()
                     .map(|(parts, diagram)| (parts.as_slice(), diagram))
                     .collect(),
-                graphs,
+                std::mem::take(&mut graphs),
                 transitions,
             )?;
         }
-        serde_json::to_string(&render_diagram_tree(root, boards))
-    }
-    .map_err(|error| error.to_string())?;
+        let tree = render_diagram_tree(root, boards);
+        (serde_json::to_string(&tree), has_nonfinite_ratio)
+    };
+    let diagram = diagram.map_err(|error| error.to_string())?;
     drop(context);
+    if has_nonfinite_ratio {
+        return render_source_with_nonfinite_ratio(
+            &diagram,
+            &root_parts,
+            graphs,
+            transitions.as_ref(),
+            render_options,
+            fonts,
+        )
+        .map(Some)
+        .map_err(SourceCompileError::from);
+    }
+    if needs_js_padding {
+        return Ok(None);
+    }
     if let Some(fonts) = fonts {
         return target_render::render_compiled(&diagram, render_options, fonts)
             .map(Some)
@@ -2331,6 +2372,32 @@ fn render_public_source_svg(
     target_render::render(&diagram, &render_options)
         .map(Some)
         .map_err(SourceCompileError::from)
+}
+
+#[cold]
+fn render_source_with_nonfinite_ratio(
+    diagram: &str,
+    root_parts: &[String],
+    graphs: Vec<(
+        Vec<String>,
+        d2_rs_render::target::transitions::TransitionGraph,
+    )>,
+    transitions: Option<&d2_rs_render::BoardTransitions>,
+    render_options: serde_json::Map<String, serde_json::Value>,
+    fonts: Option<CustomFonts>,
+) -> Result<String, String> {
+    let encoded =
+        serde_json::from_str::<serde_json::Value>(diagram).map_err(|error| error.to_string())?;
+    let mut decoded = source_target_ratios::decode_value(&encoded)?;
+    if let Some(transitions) = transitions {
+        sample_projected_diagram(&mut decoded, root_parts, graphs, transitions)?;
+    }
+    target_render::render_compiled_diagram(
+        decoded,
+        render_options,
+        fonts,
+        encoded.get("customFonts"),
+    )
 }
 
 struct RenderDiagramTree<B> {
@@ -2605,6 +2672,8 @@ struct TargetDiagramMetadata {
     /// `diagram.shapes`. The latter lists the records in `object_order`.
     node_shapes: Vec<Box<serde_json::value::RawValue>>,
     object_order: Vec<d2_rs_core::NodeId>,
+    nonfinite_shape_ratio: bool,
+    nonfinite_tween_ratio: bool,
     board_name: String,
     font_family: &'static str,
     custom_fonts: BTreeMap<&'static str, String>,
@@ -2644,6 +2713,16 @@ struct TargetResponse {
     formatted_source: Option<String>,
 }
 
+impl TargetResponse {
+    fn has_nonfinite_content_ratio(&self) -> bool {
+        self.root.diagram.has_nonfinite_content_ratio()
+            || self
+                .boards
+                .iter()
+                .any(|board| board.graph.diagram.has_nonfinite_content_ratio())
+    }
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicTargetResponse<'a> {
@@ -2659,13 +2738,19 @@ fn target_diagram_metadata(
     options: &SourceLayoutOptions,
     target: Option<&str>,
     (board_compiler, board_root): &SourceContext,
+    public: bool,
 ) -> Result<TargetDiagramMetadata, String> {
+    let mut nonfinite_shape_ratio = false;
     let node_shapes = (0..graph.nodes.len())
         .map(|index| {
             let id = d2_rs_core::NodeId(index as u32);
-            let shape = d2_rs_render::target_shape_metadata(graph, layout, labels, styles, id)
+            let mut shape = d2_rs_render::target_shape_metadata(graph, layout, labels, styles, id)
                 .map_err(|error| format!("could not encode target shape: {error}"))?
                 .ok_or_else(|| "missing target shape".to_owned())?;
+            if public && graph.nodes[index].shape == d2_rs_core::ShapeKind::Cloud {
+                nonfinite_shape_ratio |=
+                    source_target_ratios::retain(&mut shape, layout, styles, id);
+            }
             let encoded = serde_json::value::to_raw_value(&shape)
                 .map_err(|error| format!("could not encode target shape: {error}"))?;
             debug_assert_eq!(
@@ -2686,8 +2771,18 @@ fn target_diagram_metadata(
         ..Default::default()
     };
     let sketch = options.sketch.or(source_config.sketch).unwrap_or(false);
+    let mut nonfinite_tween_ratio = false;
     let tween = tween
-        .map(|tween| tween_sample_json(tween, &render_options, sketch, &board_name))
+        .map(|tween| {
+            tween_sample_json(
+                tween,
+                &render_options,
+                sketch,
+                &board_name,
+                public,
+                &mut nonfinite_tween_ratio,
+            )
+        })
         .transpose()?;
     let target_root =
         d2_rs_render::target_root_metadata(graph, &render_options).map_err(|e| e.to_string())?;
@@ -2763,6 +2858,8 @@ fn target_diagram_metadata(
         is_folder_only: graph.nodes.is_empty(),
         node_shapes,
         object_order,
+        nonfinite_shape_ratio,
+        nonfinite_tween_ratio,
         board_name,
         font_family,
         custom_fonts,
@@ -2902,21 +2999,19 @@ fn sample_metadata_transitions(
             .collect(),
     ))
     .map_err(|error| error.to_string())?;
-    let mut diagram = d2_rs_render::target::TargetDiagram::decode_json(&json)
-        .map_err(|error| error.to_string())?
-        .ok_or("null animation target")?;
+    let has_nonfinite_ratio = root.has_nonfinite_content_ratio()
+        || boards
+            .iter()
+            .any(|(_, board)| board.has_nonfinite_content_ratio());
+    let mut diagram = if has_nonfinite_ratio {
+        source_target_ratios::decode_diagram(&json)?
+    } else {
+        d2_rs_render::target::TargetDiagram::decode_json(&json)
+            .map_err(|error| error.to_string())?
+            .ok_or("null animation target")?
+    };
     drop(json);
-    let graph = d2_rs_render::target::transitions::TransitionGraph::tree(root_parts, graphs)
-        .unwrap_or_default();
-    d2_rs_render::target::transitions::sample_board_transitions_with_fonts(
-        &mut diagram,
-        &graph,
-        transitions.duration_ms,
-        d2_rs_render::target::transitions::MAX_RENDER_TARGET_BOARDS,
-        transitions.sketch,
-        transitions.structural,
-        &transitions.custom_fonts,
-    )?;
+    sample_projected_diagram(&mut diagram, root_parts, graphs, transitions)?;
     let apply = |board: &mut TargetDiagramMetadata, location: &Location| {
         let sampled = location
             .iter()
@@ -2931,12 +3026,25 @@ fn sample_metadata_transitions(
             grid_motion,
             layout_continuity,
         };
-        let frames = sampled
+        match sampled
             .tween_samples()
             .map(serde_json::value::to_raw_value)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        board.tween = (!frames.is_empty()).then_some((duration, frames));
+        {
+            Ok(frames) => {
+                board.nonfinite_tween_ratio = false;
+                board.tween = (!frames.is_empty()).then_some((duration, frames));
+            }
+            Err(error)
+                if has_nonfinite_ratio
+                    && error.to_string() == "unsupported nonfinite target float" =>
+            {
+                // A resampled frame still carries the ratio. Its outgoing
+                // compile response will fail to marshal (d2wasm/api.go:89).
+                board.nonfinite_tween_ratio = true;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
         Ok::<(), String>(())
     };
     apply(root, &Vec::new())?;
@@ -2946,6 +3054,28 @@ fn sample_metadata_transitions(
     Ok(())
 }
 
+fn sample_projected_diagram(
+    diagram: &mut d2_rs_render::target::TargetDiagram,
+    root_parts: &[String],
+    graphs: Vec<(
+        Vec<String>,
+        d2_rs_render::target::transitions::TransitionGraph,
+    )>,
+    transitions: &d2_rs_render::BoardTransitions,
+) -> Result<(), String> {
+    let graph = d2_rs_render::target::transitions::TransitionGraph::tree(root_parts, graphs)
+        .unwrap_or_default();
+    d2_rs_render::target::transitions::sample_board_transitions_with_fonts(
+        diagram,
+        &graph,
+        transitions.duration_ms,
+        d2_rs_render::target::transitions::MAX_RENDER_TARGET_BOARDS,
+        transitions.sketch,
+        transitions.structural,
+        &transitions.custom_fonts,
+    )
+}
+
 /// Encode a board's laid-out step-tween samples as d2target diagrams.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn tween_sample_json(
@@ -2953,6 +3083,8 @@ fn tween_sample_json(
     render_options: &RenderOptions,
     sketch: bool,
     board_name: &str,
+    public: bool,
+    nonfinite_tween_ratio: &mut bool,
 ) -> Result<(i64, Vec<Box<serde_json::value::RawValue>>), String> {
     let mut samples = Vec::with_capacity(frames.len());
     for (graph, result, labels, styles, _) in frames {
@@ -2973,6 +3105,25 @@ fn tween_sample_json(
             fields.insert("name".to_owned(), serde_json::json!(board_name));
             fields.remove("config");
             fields.remove("explicitDefaultStrokeWidths");
+            if public
+                && graph
+                    .nodes
+                    .iter()
+                    .any(|node| node.shape == d2_rs_core::ShapeKind::Cloud)
+                && let Some(shapes) = fields
+                    .get_mut("shapes")
+                    .and_then(serde_json::Value::as_array_mut)
+            {
+                for (id, shape) in d2_rs_render::source_graph_object_order(graph)
+                    .into_iter()
+                    .zip(shapes)
+                {
+                    if graph.nodes[id.0 as usize].shape == d2_rs_core::ShapeKind::Cloud {
+                        *nonfinite_tween_ratio |=
+                            source_target_ratios::retain(shape, result, styles, id);
+                    }
+                }
+            }
             // Diagram.LayoutContinuity of the continued sample (d2.go:276),
             // after the sample's last field.
             if graph.target_layout_continuity {
@@ -3002,8 +3153,10 @@ fn target_metadata(
     options: &SourceLayoutOptions,
     target: Option<&str>,
     context: &SourceContext,
+    public: bool,
 ) -> Result<TargetMetadata, String> {
-    let diagram = target_diagram_metadata(&layout, tween.as_ref(), options, target, context)?;
+    let diagram =
+        target_diagram_metadata(&layout, tween.as_ref(), options, target, context, public)?;
     drop(tween);
     let (graph, layout, labels, styles, config) = layout;
     let source_config = config.as_ref();
@@ -3235,6 +3388,10 @@ impl serde::Serialize for TargetDiagramMetadata {
 }
 
 impl TargetDiagramMetadata {
+    fn has_nonfinite_content_ratio(&self) -> bool {
+        self.nonfinite_shape_ratio || self.nonfinite_tween_ratio
+    }
+
     fn serialize_fields<M: serde::ser::SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
         map.serialize_entry("name", &self.board_name)?;
         map.serialize_entry(

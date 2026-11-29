@@ -23,6 +23,66 @@ impl<T: Default> From<limits::Error> for BoundsFailure<T> {
 }
 type BoundsResult = Result<(Point, Point), BoundsFailure<(Option<Point>, Option<Point>)>>;
 
+/// Like Go's BodyExtrema, reuse measured body edges across one peer set.
+/// Keep the extrema of each visited prefix so a cached scan still charges
+/// exactly through its first disqualifying peer.
+#[derive(Default)]
+struct PackingPeerExtrema {
+    prefixes: Vec<[f64; 4]>,
+}
+
+fn body_edges(position: Point, size: Size) -> [f64; 4] {
+    // Negate the right and bottom so each disqualification is a strict
+    // less-than comparison. Ties and NaNs do not disqualify a peer.
+    [
+        position.x,
+        position.y,
+        -(position.x + size.width),
+        -(position.y + size.height),
+    ]
+}
+
+impl PackingPeerExtrema {
+    fn is_extreme(
+        &mut self,
+        graph: &ArenaGraph,
+        peers: &[Option<PackingNodeRef>],
+        side: usize,
+        edge: f64,
+        guard: &mut limits::WorkGuard<'_>,
+    ) -> Result<bool, limits::Error> {
+        let known = self.prefixes.len();
+        if self.prefixes.last().is_some_and(|edges| edges[side] < edge) {
+            let first = self.prefixes.partition_point(|edges| edges[side] >= edge);
+            guard.steps(first + 1)?;
+            return Ok(false);
+        }
+        if known != 0 {
+            guard.steps(known)?;
+        }
+        let mut edges = self.prefixes.last().copied().unwrap_or([f64::INFINITY; 4]);
+        for &peer in &peers[known..] {
+            guard.step()?;
+            let peer =
+                peer.expect("runtime error: invalid memory address or nil pointer dereference");
+            if let (Some(position), size, _) = graph.packing_bounds_geometry(peer) {
+                // The current node may be in the peer set. Its body edges
+                // equal its query edges when polls cannot change geometry.
+                for (minimum, coordinate) in edges.iter_mut().zip(body_edges(position, size)) {
+                    if coordinate < *minimum {
+                        *minimum = coordinate;
+                    }
+                }
+            }
+            self.prefixes.push(edges);
+            if edges[side] < edge {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl ArenaGraph {
     pub(super) fn packing_bounds_geometry(
         &self,
@@ -94,7 +154,7 @@ impl ArenaGraph {
     ) -> Result<bool, limits::Error> {
         for &other in nodes {
             guard.step()?;
-            // Go first compares pointers; otherwise a nil node is dereferenced.
+            // Preserve the existing nil-peer failure after the guard step.
             if other == Some(node) {
                 continue;
             }
@@ -119,6 +179,16 @@ impl ArenaGraph {
         &self,
         node: Option<PackingNodeRef>,
         all: Option<&[Option<PackingNodeRef>]>,
+        guard: &mut limits::WorkGuard<'_>,
+    ) -> BoundsResult {
+        self.packing_node_bounds_with_extrema(node, all, None, guard)
+    }
+
+    fn packing_node_bounds_with_extrema(
+        &self,
+        node: Option<PackingNodeRef>,
+        all: Option<&[Option<PackingNodeRef>]>,
+        mut extrema: Option<&mut PackingPeerExtrema>,
         guard: &mut limits::WorkGuard<'_>,
     ) -> BoundsResult {
         guard.step()?;
@@ -161,12 +231,18 @@ impl ArenaGraph {
                     if !extends {
                         continue;
                     }
-                    let padding =
-                        if self.packing_bounds_extreme(all, node, position, size, side, guard)? {
-                            5.0
-                        } else {
-                            10.0
-                        };
+                    let extreme = if let Some(extrema) = extrema.as_deref_mut() {
+                        extrema.is_extreme(
+                            self,
+                            all,
+                            side,
+                            body_edges(position, size)[side],
+                            guard,
+                        )?
+                    } else {
+                        self.packing_bounds_extreme(all, node, position, size, side, guard)?
+                    };
+                    let padding = if extreme { 5.0 } else { 10.0 };
                     match side {
                         0 => low.x = (label_point.x - padding).floor(),
                         1 => low.y = (label_point.y - padding).floor(),
@@ -224,8 +300,15 @@ impl ArenaGraph {
             x: f64::NEG_INFINITY,
             y: f64::NEG_INFINITY,
         };
+        let reuse_extrema = nodes.len() > 1 && guard.context().polls_runtime_cancellation();
+        let mut extrema = PackingPeerExtrema::default();
         for &node in nodes {
-            let (a, b) = self.packing_node_bounds_checked(node, Some(nodes), guard)?;
+            let (a, b) = self.packing_node_bounds_with_extrema(
+                node,
+                Some(nodes),
+                reuse_extrema.then_some(&mut extrema),
+                guard,
+            )?;
             low.x = routing::channel_solver::minimum(low.x, a.x);
             low.y = routing::channel_solver::minimum(low.y, a.y);
             high.x = routing::channel_solver::maximum(high.x, b.x);
@@ -611,6 +694,52 @@ mod tests {
             Some("runtime error: invalid memory address or nil pointer dereference")
         );
         assert_eq!(g.used(), 2);
+    }
+
+    #[test]
+    fn cached_peer_extrema_charge_through_the_first_hit() {
+        let graph = arena(json!({"nodes":[
+                {"id":1,"width":80,"height":60,"topLeft":{"x":10,"y":0},"shapeType":"Square"},
+                {"id":2,"width":80,"height":60,"topLeft":{"x":0,"y":0},"shapeType":"Square"}
+            ],"edges":[],"containers":{"0":[1,2]},"clusters":{}}));
+        let peers = [node(), Some(PackingNodeRef::Node(NodeId(1))), None];
+        let mut extrema = PackingPeerExtrema::default();
+        let c = context(0);
+
+        let mut guard = limits::WorkGuard::new(Some(&c), "BinPack", 2).unwrap();
+        assert!(
+            !extrema
+                .is_extreme(&graph, &peers, 0, 5.0, &mut guard)
+                .unwrap()
+        );
+        assert_eq!(guard.used(), 2);
+
+        let mut guard = limits::WorkGuard::new(Some(&c), "BinPack", 1).unwrap();
+        assert!(
+            !extrema
+                .is_extreme(&graph, &peers, 0, 20.0, &mut guard)
+                .unwrap()
+        );
+        assert_eq!(guard.used(), 1);
+
+        let mut guard = limits::WorkGuard::new(Some(&c), "BinPack", 2).unwrap();
+        assert!(matches!(
+            extrema.is_extreme(&graph, &peers, 0, 0.0, &mut guard),
+            Err(limits::Error::Limit { .. })
+        ));
+        assert_eq!(guard.used(), 3);
+
+        let c = context(2);
+        let mut guard = limits::WorkGuard::new(Some(&c), "BinPack", 100).unwrap();
+        guard.steps(63).unwrap();
+        assert!(matches!(
+            extrema.is_extreme(&graph, &peers, 0, 20.0, &mut guard),
+            Err(limits::Error::Context {
+                cause: limits::ContextError::Cancelled,
+                ..
+            })
+        ));
+        assert_eq!(guard.used(), 64);
     }
 
     #[test]

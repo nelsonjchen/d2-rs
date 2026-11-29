@@ -31,6 +31,140 @@ pub(super) fn render_compiled(
     render_prepared(diagram, options, Map::new(), fonts).map_err(|error| error.message)
 }
 
+// The normal source path decodes its own JSON projection. When a ratio
+// cannot be represented in JSON, decode its original bits before sampling or
+// render validation. The raw target API still uses the public JSON decoder.
+pub(super) fn render_compiled_diagram(
+    diagram: TargetDiagram,
+    options: Map<String, Value>,
+    fonts: Option<CustomFonts>,
+    source_fonts: Option<&Value>,
+) -> Result<String, String> {
+    let fonts = if let Some(fonts) = fonts {
+        if !fonts.regular.is_empty() {
+            public_compile_request::register_fonts_and_initialize_ruler(&fonts)?;
+        }
+        fonts
+    } else {
+        public_compile_request::render_source_font_snapshot(source_fonts)?
+    };
+    // Source projection has already resolved every render config field.
+    render_prepared(diagram, options, Map::new(), fonts).map_err(|error| error.message)
+}
+
+/// Private source target transport for cloud ratios outside the JSON number
+/// domain. Go's exporter passes these values to its typed target as-is
+/// (d2exporter/export.go:258-261), even in an intermediate step sample.
+pub(super) mod source_ratios {
+    use super::{TargetDiagram, Value};
+    use d2_rs_core::NodeId;
+    use d2_rs_language::compiler::SourceNodeStyle;
+    use d2_rs_tala::LayoutResult;
+    use serde::de::value::{MapDeserializer, SeqDeserializer};
+    use serde::{
+        Deserialize, Deserializer,
+        de::{IntoDeserializer, Visitor},
+    };
+    use std::collections::BTreeMap;
+
+    #[cold]
+    pub(crate) fn retain(
+        shape: &mut Value,
+        layout: &LayoutResult,
+        styles: &BTreeMap<NodeId, SourceNodeStyle>,
+        id: NodeId,
+    ) -> bool {
+        if shape.get("contentAspectRatio") != Some(&Value::Null) {
+            return false;
+        }
+        let ratio = layout.content_aspect_ratios.get(&id).copied().or_else(|| {
+            styles
+                .get(&id)?
+                .content_aspect_ratio_bits
+                .map(f64::from_bits)
+        });
+        if let Some(ratio) = ratio.filter(|ratio| !ratio.is_finite()) {
+            shape["contentAspectRatio"] = Value::String(ratio.to_bits().to_string());
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    pub(crate) fn decode_diagram(encoded: &[u8]) -> Result<TargetDiagram, String> {
+        let value = serde_json::from_slice(encoded).map_err(|error| error.to_string())?;
+        decode_value(&value)
+    }
+
+    pub(crate) fn decode_value(value: &Value) -> Result<TargetDiagram, String> {
+        TargetDiagram::deserialize(SourceValue::Json(value)).map_err(|error| error.to_string())
+    }
+
+    enum SourceValue<'a> {
+        Json(&'a Value),
+        Ratio(f64),
+    }
+
+    impl<'de> IntoDeserializer<'de, serde_json::Error> for SourceValue<'de> {
+        type Deserializer = Self;
+
+        fn into_deserializer(self) -> Self {
+            self
+        }
+    }
+
+    impl<'de> Deserializer<'de> for SourceValue<'de> {
+        type Error = serde_json::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::Ratio(value) => visitor.visit_f64(value),
+                Self::Json(Value::Object(map)) => {
+                    MapDeserializer::new(map.iter().map(|(key, value)| {
+                        let decoded = if key == "contentAspectRatio"
+                            && let Some(bits) = value.as_str().and_then(|text| text.parse().ok())
+                        {
+                            Self::Ratio(f64::from_bits(bits))
+                        } else {
+                            Self::Json(value)
+                        };
+                        (key.as_str(), decoded)
+                    }))
+                    .deserialize_any(visitor)
+                }
+                Self::Json(Value::Array(items)) => {
+                    SeqDeserializer::new(items.iter().map(Self::Json)).deserialize_any(visitor)
+                }
+                Self::Json(value) => value.deserialize_any(visitor),
+            }
+        }
+
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::Json(Value::Null) => visitor.visit_none(),
+                value => visitor.visit_some(value),
+            }
+        }
+
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::Json(value) => value.deserialize_newtype_struct(name, visitor),
+                value => visitor.visit_newtype_struct(value),
+            }
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+            byte_buf unit unit_struct seq tuple tuple_struct map struct enum
+            identifier ignored_any
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct RenderError {
     message: String,

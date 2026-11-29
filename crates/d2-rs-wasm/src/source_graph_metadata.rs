@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Compiled source graph metadata, distinct from the rendered target root.
-use d2_rs_core::{Graph, LayoutResult, Node, NodeId};
+use d2_rs_core::{Graph, LayoutResult, Node, NodeId, NodeLabelState, Point, Size};
 use serde_json::{Map, Value, json};
 
 /// Formatting Graph.AST populates source-spelling caches on Go's shared AST
@@ -86,8 +86,7 @@ pub(super) fn root(graph: &Graph, layout: &LayoutResult) -> Value {
         // LayoutNested initializes a zero box with a nil TopLeft before the
         // backend. Specialized engines may commit a real root rectangle.
         let state = layout.synthetic_root.unwrap_or_default();
-        root["box"] =
-            json!({"TopLeft":state.top_left,"Width":state.size.width,"Height":state.size.height});
+        root["box"] = graph_box(state.top_left, state.size);
         if let Some(position) = state.label_position {
             root["labelPosition"] = Value::from(position.d2_name());
         }
@@ -96,6 +95,12 @@ pub(super) fn root(graph: &Graph, layout: &LayoutResult) -> Value {
         }
     }
     root
+}
+
+/// The embedded geo.Box has the same wire representation on the root and objects.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn graph_box(top_left: Option<Point>, size: Size) -> Value {
+    json!({"TopLeft":top_left,"Width":size.width,"Height":size.height})
 }
 
 pub(super) fn theme(id: i64) -> Option<Value> {
@@ -212,8 +217,7 @@ fn objects(
         }
         let rect = layout.boxes.get(&id);
         let size = rect.map(|r| r.size).unwrap_or(node.size);
-        value["box"] =
-            json!({"TopLeft":rect.map(|r|r.origin),"Width":size.width,"Height":size.height});
+        value["box"] = graph_box(rect.map(|r| r.origin), size);
         let state = layout.node_labels.get(&id);
         let (span_scalars, sequence_actor, z_index) = if has_sequence {
             apply_sequence_object(graph, id, node, &mut value)
@@ -240,21 +244,13 @@ fn objects(
         ) && value["attributes"]["label"]["value"]
             .as_str()
             .is_some_and(|v| !v.is_empty());
-        // LayoutNested restores the extracted grid root after laying out its
-        // placeholder, so the placeholder's TALA font patch is discarded.
-        let extracted_grid = (node.grid_rows.is_some() || node.grid_columns.is_some())
-            && graph.nodes().any(|(_, child)| child.parent == Some(id));
-        if let Some(state) = state.filter(|s| s.font_size_committed && !extracted_grid) {
-            if let Some(font) = state.font_size {
-                value["attributes"]["style"]["fontSize"] = json!({"value":font.to_string()});
-            }
-            if has_label {
-                if let Some(size) = state.size {
-                    value["attributes"]["labelDimensions"] =
-                        json!({"width":size.width,"height":size.height});
-                }
-            }
+        #[cfg(debug_assertions)]
+        let previous_font = previous_layout_font(graph, id, node, state, has_label, &value);
+        if let Some(state) = state.filter(|s| s.font_size_committed) {
+            apply_layout_font(graph, id, node, state, has_label, &mut value);
         }
+        #[cfg(debug_assertions)]
+        assert_eq!(value["attributes"].to_string(), previous_font.to_string());
         // Clearing a span's text does not clear an authored position pointer.
         if (has_label
             || sequence_actor
@@ -318,6 +314,53 @@ fn apply_sequence_object(
         sequence_actor,
         d2_rs_render::source_graph_object_z_index(graph, id),
     )
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn apply_layout_font(
+    graph: &Graph,
+    id: NodeId,
+    node: &Node,
+    state: &NodeLabelState,
+    has_label: bool,
+    value: &mut Value,
+) {
+    // LayoutNested restores an extracted grid root; its placeholder's
+    // TALA font patch does not reach the source graph.
+    if (node.grid_rows.is_some() || node.grid_columns.is_some())
+        && graph.nodes().any(|(_, child)| child.parent == Some(id))
+    {
+        return;
+    }
+    if let Some(font) = state.font_size {
+        value["attributes"]["style"]["fontSize"] = json!({"value":font.to_string()});
+    }
+    if has_label && let Some(size) = state.size {
+        value["attributes"]["labelDimensions"] = json!({"width":size.width,"height":size.height});
+    }
+}
+
+#[cfg(debug_assertions)]
+fn previous_layout_font(
+    graph: &Graph,
+    id: NodeId,
+    node: &Node,
+    state: Option<&NodeLabelState>,
+    has_label: bool,
+    value: &Value,
+) -> Value {
+    let mut attributes = value["attributes"].clone();
+    let extracted_grid = (node.grid_rows.is_some() || node.grid_columns.is_some())
+        && graph.nodes().any(|(_, child)| child.parent == Some(id));
+    if let Some(state) = state.filter(|s| s.font_size_committed && !extracted_grid) {
+        if let Some(font) = state.font_size {
+            attributes["style"]["fontSize"] = json!({"value":font.to_string()});
+        }
+        if let Some(size) = state.size.filter(|_| has_label) {
+            attributes["labelDimensions"] = json!({"width":size.width,"height":size.height});
+        }
+    }
+    attributes
 }
 
 fn edges(graph: &Graph, layout: &LayoutResult, has_sequence: bool) -> Result<Value, String> {

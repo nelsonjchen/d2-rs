@@ -602,6 +602,22 @@ pub(super) fn render_fonts(fonts: Option<DecodedFonts>) -> Result<CustomFonts, S
     Ok(fonts)
 }
 
+/// The source projection emits one object containing canonical base64 faces.
+#[cold]
+pub(super) fn render_source_font_snapshot(snapshot: Option<&Value>) -> Result<CustomFonts, String> {
+    let Some(snapshot) = snapshot else {
+        return render_fonts(None);
+    };
+    let mut fonts = DecodedFonts::default();
+    for (_, style) in FONT_FIELDS {
+        if let Some(face) = snapshot.get(style.as_str()).and_then(Value::as_str) {
+            Visitor::visit_str::<serde_json::Error>(fonts.0.entry(style).or_default(), face)
+                .map_err(|_| "invalid JSON input".to_owned())?;
+        }
+    }
+    render_fonts(Some(fonts))
+}
+
 pub(super) struct SavedFonts<'a>(pub &'a mut DecodedFonts);
 
 impl<'de> Visitor<'de> for SavedFonts<'_> {

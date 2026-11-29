@@ -5,6 +5,7 @@ import { checkMultiBoardAnimation } from "../tests/render-multi-animation.js";
 
 import runtime from "../src/node.cjs";
 import { deepStrictEqual, doesNotReject, doesNotThrow, rejects, throws } from "node:assert";
+import { readFileSync } from "node:fs";
 import { checkCompiledEdgeIdentity } from "../tests/compiled-edge-identity.js";
 import { checkSketchPrecedence } from "./check-sketch-precedence.mjs";
 import { checkSeedConfig } from "./check-seed-config.mjs";
@@ -173,6 +174,47 @@ if (!compiled.diagram || compiled.diagram.shapes.length !== 2) {
 if (compiled.fs.index !== "a -> b\n") {
   throw new Error("D2.compile did not return the formatted input filesystem");
 }
+// d2graph/d2graph.go:1272 produces NaN for a measured 0/0 cloud label.
+// d2wasm/api.go:89 returns an empty compile response on marshal failure.
+// renderSVG validates the typed diagram before selecting a board
+// (d2wasm/functions.go:502, d2target/render_validation.go:359).
+const whitespaceCloud = 'A -> B\nB: " " {shape: cloud; width: 60}';
+const cloudRatioError = "invalid diagram: render target root.shapes[1].contentAspectRatio has invalid value NaN: must be finite and greater than zero";
+for (const layout of ["dagre", "elk", "tala"]) {
+  await rejects(() => d2.compile(whitespaceCloud, { layout }), {
+    name: "Error",
+    message: "Unexpected end of JSON input",
+  });
+  await rejects(() => d2.renderSVG(whitespaceCloud, { layout }), {
+    message: cloudRatioError,
+  });
+}
+const cloudFont = readFileSync(
+  new URL("../../d2-rs-text/assets/SourceSansPro-Regular.ttf", import.meta.url),
+).toString("base64");
+throws(
+  () => runtime.render_d2_public_source_svg(whitespaceCloud, JSON.stringify({ font_regular: cloudFont })),
+  error => String(error.message ?? error) === cloudRatioError,
+);
+const nestedWhitespaceCloud = `A\nlayers: { good: { ok }; bad: { ${whitespaceCloud} } }`;
+await rejects(() => d2.renderSVG(nestedWhitespaceCloud, { target: "layers.good" }), {
+  message: "invalid diagram: render target root.layers[1].shapes[1].contentAspectRatio has invalid value NaN: must be finite and greater than zero",
+});
+// The interpolated class adds an explicit width only in the middle sample.
+const tweenWhitespaceCloud = `vars: { n: 1 }
+classes: { "1": {}; "2": { width: 60 }; "3": {} }
+A -> B
+B: " " { shape: cloud; class: \${n} }
+steps: { next: { vars.n: 3 } }
+`;
+const tweenCloudOptions = { layout: "dagre", target: "*", animateDuration: 80, animateInterval: 100 };
+await rejects(() => d2.compile(tweenWhitespaceCloud, tweenCloudOptions), {
+  name: "Error",
+  message: "Unexpected end of JSON input",
+});
+await rejects(() => d2.renderSVG(tweenWhitespaceCloud, tweenCloudOptions), {
+  message: "invalid diagram: render target root.steps[0].tweenFrames[1].shapes[1].contentAspectRatio has invalid value NaN: must be finite and greater than zero",
+});
 if (!compiled.graph || !Array.isArray(compiled.graph.nodes) ||
     !Array.isArray(compiled.graph.edges) || !Array.isArray(compiled.graph.objects) ||
     !compiled.graph.root || !compiled.graph.layout ||

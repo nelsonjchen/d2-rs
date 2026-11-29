@@ -5831,7 +5831,7 @@ impl ArenaGraph {
     }
 
     #[inline]
-    fn spacing_axis_deltas(
+    pub(super) fn spacing_axis_deltas(
         table: bool,
         (connected, max_edge_width, max_edge_height): (bool, f64, f64),
     ) -> (f64, f64) {
