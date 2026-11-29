@@ -1698,6 +1698,20 @@ pub(crate) fn layout_result_with_cancellation(
     let canonical = canonical_tala_input(input);
     let mut result = race_seed_layouts(&canonical, &seeds, max_concurrency, cancellation.cloned())?;
     restore_declared_edge_orientation(input, &mut result.routes, &mut result.edge_labels);
+    // patch.go buildEdgePatch (v0.10.0): a zero-length polyline leg has no
+    // geometry and is rejected by the renderer. On a curve a repeated point
+    // can be a control point.
+    let curves = result
+        .routes
+        .keys()
+        .filter(|id| result.route_is_curve(input, **id))
+        .copied()
+        .collect::<BTreeSet<_>>();
+    for (id, route) in &mut result.routes {
+        if !curves.contains(id) {
+            route.dedup();
+        }
+    }
     Ok(result)
 }
 
@@ -2173,6 +2187,10 @@ fn race_seed_layouts(
     let moved_tile = whole_layout
         .then(|| pinned_near::tighten_pinned_near(&input, &mut winner.value.graph))
         .flatten();
+    // layout.go (v0.10.0): clearPinnedFrameNeighbor precedes
+    // clearIsolatedFrameDecoration.
+    let pinned_frame =
+        whole_layout && pinned_frame::clear_pinned_frame_neighbor(&input, &mut winner.value.graph);
     let framed = whole_layout
         .then(|| frame_clearance::clear_isolated_frame_decoration(&input, &mut winner.value.graph))
         .flatten();
@@ -2180,6 +2198,43 @@ fn race_seed_layouts(
         let node = &winner.value.graph.nodes[tile.0 as usize];
         if let Some(bounds) = winner.value.result.boxes.get_mut(&node.input_id) {
             bounds.origin = winner.value.graph.position(tile).expect("positioned tile");
+        }
+    }
+    // layout.go (v0.10.0): clearCrowdedCaptions, clearStepConnectorDecorations,
+    // then RefineCrowdedTreeFace and clearPackedTreeTile.
+    let captions_moved = whole_layout
+        && decoration_clearance::clear_crowded_captions(&input, &mut winner.value.graph);
+    let tree_captions = whole_layout
+        && routing::supports_route_refinements(&input)
+        && packed_tree_tile::has_competing_tree_captions(&winner.value.graph)
+        && packed_tree_tile::supports_tree_caption_comparison(&input, &winner.value.graph);
+    let tree_face = tree_captions && routing::refine_crowded_tree_face(&mut winner.value.graph);
+    let tree_tile = tree_captions
+        .then(|| packed_tree_tile::clear_packed_tree_tile(&input, &mut winner.value.graph))
+        .flatten();
+    let post_passes_changed = pinned_frame || captions_moved || tree_face || tree_tile.is_some();
+    if post_passes_changed {
+        let graph = &winner.value.graph;
+        let result = &mut winner.value.result;
+        for &node in &graph.node_order {
+            let record = &graph.nodes[node.0 as usize];
+            if let Some(bounds) = result.boxes.get_mut(&record.input_id)
+                && let Some(origin) = graph.position(node)
+            {
+                bounds.origin = origin;
+                bounds.size = record.rect.size;
+            }
+            if let Some(label) = result.node_labels.get_mut(&record.input_id) {
+                label.position = record.label_position;
+            }
+        }
+        for edge in graph.member_edges() {
+            if let Some(route) = result.routes.get_mut(&edge.input_id) {
+                let points = edge.route.read();
+                if route.as_slice() != &*points {
+                    *route = points.clone();
+                }
+            }
         }
     }
     // layout.go considerHandoffs (v0.10.0): accepted when it shortens the
@@ -2219,6 +2274,7 @@ fn race_seed_layouts(
         || moved_tile.is_some()
         || framed.is_some()
         || handed_off
+        || post_passes_changed
         || !slot_nodes.is_empty()
         || centered
     {

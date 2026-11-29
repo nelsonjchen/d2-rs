@@ -58,62 +58,151 @@ impl Entity {
     }
 }
 
-/// A membership set over dense arena indices. Node and edge handles are
-/// indices into the owning arena, so a bit per slot replaces hashing, and
-/// iteration in index order is the former sorted (BTreeSet) order.
-struct DenseSeen {
-    marks: Vec<bool>,
-    len: usize,
+/// layoutgraph's preflightSlot hint: the inventory of one arena's nodes (or
+/// edges) in first-reached order. `slots[index]` names the entity's position
+/// in `order` while it is a member. Values left by earlier validations, of
+/// this or any other arena, are harmless: a hit is confirmed against `order`.
+/// Membership therefore costs the inventory, not the arena.
+#[derive(Default)]
+struct SlotInventory {
+    slots: Vec<u32>,
+    order: Vec<u32>,
 }
-impl DenseSeen {
-    fn with_capacity(slots: usize) -> Self {
-        Self {
-            marks: vec![false; slots],
-            len: 0,
+impl SlotInventory {
+    fn reset(&mut self, slots: usize) {
+        self.order.clear();
+        if self.slots.len() < slots {
+            self.slots.resize(slots, u32::MAX);
         }
+    }
+    fn slot(&self, index: usize) -> Option<usize> {
+        let slot = *self.slots.get(index)? as usize;
+        (self.order.get(slot) == Some(&(index as u32))).then_some(slot)
     }
     fn contains(&self, index: usize) -> bool {
-        self.marks.get(index).copied().unwrap_or(false)
+        self.slot(index).is_some()
     }
+    /// Adds a non-member.
     fn insert(&mut self, index: usize) {
-        if index >= self.marks.len() {
-            self.marks.resize(index + 1, false);
+        if index >= self.slots.len() {
+            self.slots.resize(index + 1, u32::MAX);
         }
-        if !self.marks[index] {
-            self.marks[index] = true;
-            self.len += 1;
-        }
+        self.slots[index] = self.order.len() as u32;
+        self.order.push(index as u32);
     }
     fn len(&self) -> usize {
-        self.len
-    }
-    fn ascending(&self) -> impl Iterator<Item = usize> + '_ {
-        self.marks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &seen)| seen.then_some(index))
+        self.order.len()
     }
 }
 
-/// Per-node marks for the parent and descendant walks, indexed like
-/// `DenseSeen` (absent entries read as zero).
-struct DenseMarks<T> {
+/// Per-node marks for the parent and descendant walks, indexed by inventory
+/// slot (layoutgraph's parentRelationScratch), with a map for any node
+/// outside the inventory. Absent entries read as zero.
+#[derive(Default)]
+struct SlotMarks<T> {
     values: Vec<T>,
+    extra: IdHashMap<u32, T>,
 }
-impl<T: Copy + Default> DenseMarks<T> {
-    fn with_capacity(slots: usize) -> Self {
-        Self {
-            values: vec![T::default(); slots],
+impl<T: Copy + Default> SlotMarks<T> {
+    fn reset(&mut self, slots: usize) {
+        self.values.clear();
+        self.values.resize(slots, T::default());
+        self.extra.clear();
+    }
+    fn get(&self, slot: Option<usize>, index: u32) -> T {
+        match slot {
+            Some(slot) => self.values[slot],
+            None => self.extra.get(&index).copied().unwrap_or_default(),
         }
     }
-    fn get(&self, index: usize) -> T {
-        self.values.get(index).copied().unwrap_or_default()
-    }
-    fn set(&mut self, index: usize, value: T) {
-        if index >= self.values.len() {
-            self.values.resize(index + 1, T::default());
+    fn set(&mut self, slot: Option<usize>, index: u32, value: T) {
+        match slot {
+            Some(slot) => self.values[slot] = value,
+            None => {
+                self.extra.insert(index, value);
+            }
         }
-        self.values[index] = value;
+    }
+}
+
+/// One descendant-walk frame: its children are `children[begin..end]` of the
+/// walk's flat child buffer, popped with the frame.
+struct DescendantFrame {
+    node: Option<NodeId>,
+    begin: usize,
+    end: usize,
+    next: usize,
+}
+
+/// Preflight's working storage, kept per thread because layout stages
+/// validate their (sub)graphs thousands of times per layout
+/// (layoutgraph.preflightScratchPool). Everything is emptied before use.
+#[derive(Default)]
+struct PreflightScratch {
+    seen: [IdHashSet<Entity>; 8],
+    nodes: SlotInventory,
+    edges: SlotInventory,
+    queues: [VecDeque<Entity>; 8],
+    herd_allocations: IdHashSet<usize>,
+    hierarchy_allocations: IdHashSet<usize>,
+    sorted_nodes: Vec<NodeId>,
+    state: SlotMarks<u8>,
+    depths: SlotMarks<usize>,
+    path: Vec<NodeId>,
+    children: Vec<NodeId>,
+    stack: Vec<DescendantFrame>,
+}
+impl PreflightScratch {
+    fn reset(&mut self, nodes: usize, edges: usize) {
+        for set in &mut self.seen {
+            set.clear();
+        }
+        for queue in &mut self.queues {
+            queue.clear();
+        }
+        self.nodes.reset(nodes);
+        self.edges.reset(edges);
+        self.herd_allocations.clear();
+        self.hierarchy_allocations.clear();
+        self.sorted_nodes.clear();
+        self.path.clear();
+        self.children.clear();
+        self.stack.clear();
+    }
+    /// Whether the scratch is small enough to keep (MAX_NODES bounds the
+    /// node inventory; hints for huge arenas are not retained).
+    fn retainable(&self) -> bool {
+        self.nodes.slots.len() <= 4 * MAX_EDGES && self.edges.slots.len() <= 4 * MAX_EDGES
+    }
+}
+
+thread_local! {
+    static PREFLIGHT_SCRATCH: std::cell::Cell<Option<Box<PreflightScratch>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn group_labels(kind: OwnerGroupKind) -> [&'static str; 8] {
+    match kind {
+        OwnerGroupKind::Cluster => [
+            "cluster vessel key",
+            "cluster record",
+            "cluster vessel",
+            "cluster container",
+            "cluster nodes",
+            "cluster node",
+            "cluster edge abductions",
+            "cluster edge abduction",
+        ],
+        OwnerGroupKind::Sequence => [
+            "sequence vessel key",
+            "sequence record",
+            "sequence vessel",
+            "sequence container",
+            "sequence nodes",
+            "sequence node",
+            "sequence edge abductions",
+            "sequence edge abduction",
+        ],
     }
 }
 
@@ -124,13 +213,8 @@ struct Preflight<'a, 'b> {
     references: usize,
     points: usize,
     // Membership only; the walks that iterate a set sort it first. Nodes and
-    // edges (queues 0 and 1) use the dense sets below instead.
-    seen: [IdHashSet<Entity>; 8],
-    seen_nodes: DenseSeen,
-    seen_edges: DenseSeen,
-    queues: [VecDeque<Entity>; 8],
-    herd_allocations: IdHashSet<usize>,
-    hierarchy_allocations: IdHashSet<usize>,
+    // edges (queues 0 and 1) use the slot inventories instead.
+    scratch: Box<PreflightScratch>,
 }
 impl<'a, 'b> Preflight<'a, 'b> {
     fn queue(&mut self, entity: Option<Entity>, required: bool, kind: &str) -> Result<(), Error> {
@@ -146,19 +230,19 @@ impl<'a, 'b> Preflight<'a, 'b> {
         self.guard.step()?;
         let index = entity.queue();
         let seen = match entity {
-            Entity::Node(node) => self.seen_nodes.contains(node.0 as usize),
-            Entity::Edge(edge) => self.seen_edges.contains(edge.0 as usize),
-            _ => self.seen[index].contains(&entity),
+            Entity::Node(node) => self.scratch.nodes.contains(node.0 as usize),
+            Entity::Edge(edge) => self.scratch.edges.contains(edge.0 as usize),
+            _ => self.scratch.seen[index].contains(&entity),
         };
         if seen {
             return Ok(());
         }
-        if index == 0 && self.seen_nodes.len() >= MAX_NODES {
+        if index == 0 && self.scratch.nodes.len() >= MAX_NODES {
             return Err(invalid(format!(
                 "TALA engine unique node count exceeds limit {MAX_NODES}"
             )));
         }
-        if index == 1 && self.seen_edges.len() >= MAX_EDGES {
+        if index == 1 && self.scratch.edges.len() >= MAX_EDGES {
             return Err(invalid(format!(
                 "TALA engine unique edge count exceeds limit {MAX_EDGES}"
             )));
@@ -167,7 +251,7 @@ impl<'a, 'b> Preflight<'a, 'b> {
         // The node handle locates the record; the actual allocation de-duplicates it.
         if let Entity::Herd(node) = entity {
             if let Some(Some(herd)) = self.graph.shared_topology.node_herds.get(&node) {
-                if !self.herd_allocations.insert(herd.allocation_key()) {
+                if !self.scratch.herd_allocations.insert(herd.allocation_key()) {
                     return Ok(());
                 }
             }
@@ -179,6 +263,7 @@ impl<'a, 'b> Preflight<'a, 'b> {
                 .map_err(|error| invalid(error.to_string()))?
                 .expect("queued hierarchy");
             if !self
+                .scratch
                 .hierarchy_allocations
                 .insert(hierarchy.allocation_key())
             {
@@ -186,28 +271,35 @@ impl<'a, 'b> Preflight<'a, 'b> {
             }
         }
         match entity {
-            Entity::Node(node) => self.seen_nodes.insert(node.0 as usize),
-            Entity::Edge(edge) => self.seen_edges.insert(edge.0 as usize),
+            Entity::Node(node) => self.scratch.nodes.insert(node.0 as usize),
+            Entity::Edge(edge) => self.scratch.edges.insert(edge.0 as usize),
             _ => {
-                self.seen[index].insert(entity);
+                self.scratch.seen[index].insert(entity);
             }
         }
-        self.queues[index].push_back(entity);
+        self.scratch.queues[index].push_back(entity);
         Ok(())
     }
     /// One seen set in its former BTreeSet order.
     fn sorted_seen(&self, index: usize) -> Vec<Entity> {
         debug_assert!(index > 1, "nodes and edges use sorted_seen_nodes");
-        let mut entities = self.seen[index].iter().copied().collect::<Vec<_>>();
+        let mut entities = self.scratch.seen[index].iter().copied().collect::<Vec<_>>();
         entities.sort_unstable();
         entities
     }
-    /// The seen nodes in ascending handle order (the former sorted order).
-    fn sorted_seen_nodes(&self) -> Vec<NodeId> {
-        self.seen_nodes
-            .ascending()
-            .map(|index| NodeId(index as u32))
-            .collect()
+    /// Fills `scratch.sorted_nodes` with the seen nodes in ascending handle
+    /// order (the former sorted order).
+    fn sort_seen_nodes(&mut self) {
+        let scratch = &mut *self.scratch;
+        scratch.sorted_nodes.clear();
+        scratch
+            .sorted_nodes
+            .extend(scratch.nodes.order.iter().map(|&index| NodeId(index)));
+        scratch.sorted_nodes.sort_unstable();
+    }
+    /// A node's inventory slot (None outside the inventory).
+    fn node_slot(&self, node: NodeId) -> Option<usize> {
+        self.scratch.nodes.slot(node.0 as usize)
     }
     fn node(&mut self, node: Option<NodeId>, required: bool, kind: &str) -> Result<(), Error> {
         self.queue(node.map(Entity::Node), required, kind)
@@ -287,17 +379,15 @@ impl<'a, 'b> Preflight<'a, 'b> {
             self.node(container, false, "container key")?;
             self.nodes(&children, "container children", "container child")?;
         }
-        for (kind, label) in [
-            (OwnerGroupKind::Cluster, "cluster"),
-            (OwnerGroupKind::Sequence, "sequence"),
-        ] {
+        for kind in [OwnerGroupKind::Cluster, OwnerGroupKind::Sequence] {
+            let labels = group_labels(kind);
             let entries = match kind {
                 OwnerGroupKind::Cluster => self.view().clusters.entries(),
                 OwnerGroupKind::Sequence => self.view().sequences.entries(),
             };
             for (vessel, group) in entries {
-                self.node(vessel, true, &format!("{label} vessel key"))?;
-                self.queue(group.map(Entity::Group), true, &format!("{label} record"))?;
+                self.node(vessel, true, labels[0])?;
+                self.queue(group.map(Entity::Group), true, labels[1])?;
             }
         }
         for (root, roots) in self.view().tree_roots.entries() {
@@ -343,7 +433,7 @@ impl<'a, 'b> Preflight<'a, 'b> {
     }
     fn inventory(&mut self) -> Result<(), Error> {
         self.inventory_roots()?;
-        while let Some(entity) = self.queues.iter_mut().find_map(VecDeque::pop_front) {
+        while let Some(entity) = self.scratch.queues.iter_mut().find_map(VecDeque::pop_front) {
             match entity {
                 Entity::Node(id) => {
                     let node = &self.graph.nodes[id.0 as usize];
@@ -418,17 +508,10 @@ impl<'a, 'b> Preflight<'a, 'b> {
                 Entity::Group(id) => {
                     let group = self.graph.owner_group(id).expect("owning group");
                     let fields = group.fields();
-                    let label = match id.kind() {
-                        OwnerGroupKind::Cluster => "cluster",
-                        OwnerGroupKind::Sequence => "sequence",
-                    };
-                    self.node(fields.vessel, true, &format!("{label} vessel"))?;
-                    self.node(fields.container, false, &format!("{label} container"))?;
-                    self.nodes(
-                        &fields.nodes,
-                        &format!("{label} nodes"),
-                        &format!("{label} node"),
-                    )?;
+                    let labels = group_labels(id.kind());
+                    self.node(fields.vessel, true, labels[2])?;
+                    self.node(fields.container, false, labels[3])?;
+                    self.nodes(&fields.nodes, labels[4], labels[5])?;
                     let abductions = match id.kind() {
                         OwnerGroupKind::Cluster => group.policy().edge_abductions,
                         OwnerGroupKind::Sequence => group.sequence_abductions(),
@@ -436,13 +519,13 @@ impl<'a, 'b> Preflight<'a, 'b> {
                     let (len, cap) = abductions
                         .as_ref()
                         .map_or((0, 0), |h| (h.len(), h.capacity()));
-                    self.spare(&format!("{label} edge abductions"), len, cap)?;
+                    self.spare(labels[6], len, cap)?;
                     if let Some(abductions) = abductions {
                         for index in 0..len {
                             self.queue(
                                 abductions.get(index).flatten().map(Entity::Abduction),
                                 true,
-                                &format!("{label} edge abduction"),
+                                labels[7],
                             )?;
                         }
                     }
@@ -561,55 +644,79 @@ impl Preflight<'_, '_> {
         record.container
     }
     fn parents(&mut self) -> Result<(), Error> {
-        let nodes = self.sorted_seen_nodes();
-        let slots = self.graph.nodes.len();
-        for (relation, name) in [
-            (0, "container parent"),
-            (1, "effective container parent"),
-            (2, "ancestry parent"),
-        ] {
-            let mut state = DenseMarks::<u8>::with_capacity(slots);
-            let mut depths = DenseMarks::<usize>::with_capacity(slots);
-            for &node in &nodes {
-                if state.get(node.0 as usize) == 2 {
-                    continue;
-                }
-                let mut path = Vec::new();
-                let mut current = Some(node);
-                while let Some(node) = current {
-                    if state.get(node.0 as usize) != 0 {
-                        break;
+        self.sort_seen_nodes();
+        let mut nodes = std::mem::take(&mut self.scratch.sorted_nodes);
+        let result = self.parent_relations(&nodes);
+        nodes.clear();
+        self.scratch.sorted_nodes = nodes;
+        result
+    }
+    fn parent_relations(&mut self, nodes: &[NodeId]) -> Result<(), Error> {
+        let slots = self.scratch.nodes.len();
+        let mut state = std::mem::take(&mut self.scratch.state);
+        let mut depths = std::mem::take(&mut self.scratch.depths);
+        let mut path = std::mem::take(&mut self.scratch.path);
+        let result = (|| {
+            for (relation, name) in [
+                (0, "container parent"),
+                (1, "effective container parent"),
+                (2, "ancestry parent"),
+            ] {
+                state.reset(slots);
+                depths.reset(slots);
+                for &node in nodes {
+                    if state.get(self.node_slot(node), node.0) == 2 {
+                        continue;
                     }
-                    self.guard.step()?;
-                    state.set(node.0 as usize, 1);
-                    path.push(node);
-                    current = self.parent(node, relation);
-                }
-                if let Some(node) = current {
-                    if state.get(node.0 as usize) == 1 {
-                        return Err(invalid(format!(
-                            "TALA engine {name} cycle detected at node {}",
-                            self.graph.nodes[node.0 as usize].tala_id
-                        )));
+                    path.clear();
+                    let mut current = Some(node);
+                    while let Some(node) = current {
+                        let slot = self.node_slot(node);
+                        if state.get(slot, node.0) != 0 {
+                            break;
+                        }
+                        self.guard.step()?;
+                        state.set(slot, node.0, 1);
+                        path.push(node);
+                        current = self.parent(node, relation);
                     }
-                }
-                let mut depth = current.map_or(0, |node| depths.get(node.0 as usize));
-                for node in path.into_iter().rev() {
-                    depth += 1;
-                    if depth > MAX_DEPTH {
-                        return Err(invalid(format!(
-                            "TALA engine {name} depth exceeds limit {MAX_DEPTH}"
-                        )));
+                    if let Some(node) = current {
+                        if state.get(self.node_slot(node), node.0) == 1 {
+                            return Err(invalid(format!(
+                                "TALA engine {name} cycle detected at node {}",
+                                self.graph.nodes[node.0 as usize].tala_id
+                            )));
+                        }
                     }
-                    depths.set(node.0 as usize, depth);
-                    state.set(node.0 as usize, 2);
+                    let mut depth =
+                        current.map_or(0, |node| depths.get(self.node_slot(node), node.0));
+                    for &node in path.iter().rev() {
+                        depth += 1;
+                        if depth > MAX_DEPTH {
+                            return Err(invalid(format!(
+                                "TALA engine {name} depth exceeds limit {MAX_DEPTH}"
+                            )));
+                        }
+                        let slot = self.node_slot(node);
+                        depths.set(slot, node.0, depth);
+                        state.set(slot, node.0, 2);
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.scratch.state = state;
+        self.scratch.depths = depths;
+        path.clear();
+        self.scratch.path = path;
+        result
     }
-    fn descendant_children(&self, node: Option<NodeId>) -> Result<Vec<NodeId>, Error> {
-        let mut children = Vec::new();
+    /// Appends the descendant walk's children of `node` to `children`.
+    fn descendant_children(
+        &self,
+        node: Option<NodeId>,
+        children: &mut Vec<NodeId>,
+    ) -> Result<(), Error> {
         if node.is_none() || node.is_some_and(|id| self.graph.nodes[id.0 as usize].is_container) {
             if let Some(header) = self.graph.containers.get_header(&node) {
                 children.extend(header.require_nodes());
@@ -644,78 +751,105 @@ impl Preflight<'_, '_> {
                     .copied_nodes(),
             );
         }
-        Ok(children)
+        Ok(())
     }
     fn descendants(&mut self) -> Result<(), Error> {
-        struct Frame {
-            node: Option<NodeId>,
-            children: Vec<NodeId>,
-            next: usize,
-        }
-        let mut starts = Vec::new();
-        if self.graph.containers.get_header(&None).is_some() {
-            starts.push(None);
-        }
-        starts.extend(self.sorted_seen_nodes().into_iter().map(Some));
-        // Slot 0 is the root container (None); node n is slot n + 1.
-        let slot = |node: Option<NodeId>| node.map_or(0, |node| node.0 as usize + 1);
-        let slots = self.graph.nodes.len() + 1;
-        let mut color = DenseMarks::<u8>::with_capacity(slots);
-        let mut heights = DenseMarks::<usize>::with_capacity(slots);
-        for start in starts {
-            if color.get(slot(start)) != 0 {
-                continue;
-            }
-            let children = self.descendant_children(start)?;
-            color.set(slot(start), 1);
-            let mut stack = vec![Frame {
-                node: start,
-                children,
-                next: 0,
-            }];
-            while let Some(frame) = stack.last_mut() {
-                if frame.next == frame.children.len() {
-                    let own = usize::from(frame.node.is_some());
-                    let height = frame
-                        .children
-                        .iter()
-                        .map(|child| own + heights.get(slot(Some(*child))))
-                        .max()
-                        .unwrap_or(own);
-                    if height > MAX_DEPTH {
-                        return Err(invalid(format!(
-                            "TALA engine descendant depth exceeds limit {MAX_DEPTH}"
-                        )));
-                    }
-                    heights.set(slot(frame.node), height);
-                    color.set(slot(frame.node), 2);
-                    stack.pop();
+        self.sort_seen_nodes();
+        let starts = std::mem::take(&mut self.scratch.sorted_nodes);
+        let mut color = std::mem::take(&mut self.scratch.state);
+        let mut heights = std::mem::take(&mut self.scratch.depths);
+        let mut children = std::mem::take(&mut self.scratch.children);
+        let mut stack = std::mem::take(&mut self.scratch.stack);
+        // The root container (None) uses the slot after the inventory.
+        let root = self.scratch.nodes.len();
+        color.reset(root + 1);
+        heights.reset(root + 1);
+        let result = (|| {
+            let slot = |this: &Self, node: Option<NodeId>| match node {
+                None => (Some(root), u32::MAX),
+                Some(node) => (this.node_slot(node), node.0),
+            };
+            let root_start = self
+                .graph
+                .containers
+                .get_header(&None)
+                .is_some()
+                .then_some(None);
+            for start in root_start
+                .into_iter()
+                .chain(starts.iter().map(|&node| Some(node)))
+            {
+                let (start_slot, start_index) = slot(self, start);
+                if color.get(start_slot, start_index) != 0 {
                     continue;
                 }
-                let child = frame.children[frame.next];
-                frame.next += 1;
-                self.guard.step()?;
-                match color.get(slot(Some(child))) {
-                    1 => {
-                        return Err(invalid(format!(
-                            "TALA engine descendant cycle detected at node {}",
-                            self.graph.nodes[child.0 as usize].tala_id
-                        )));
+                children.clear();
+                stack.clear();
+                self.descendant_children(start, &mut children)?;
+                color.set(start_slot, start_index, 1);
+                stack.push(DescendantFrame {
+                    node: start,
+                    begin: 0,
+                    end: children.len(),
+                    next: 0,
+                });
+                while let Some(frame) = stack.last_mut() {
+                    if frame.next == frame.end {
+                        let own = usize::from(frame.node.is_some());
+                        let height = children[frame.begin..frame.end]
+                            .iter()
+                            .map(|&child| own + heights.get(self.node_slot(child), child.0))
+                            .max()
+                            .unwrap_or(own);
+                        if height > MAX_DEPTH {
+                            return Err(invalid(format!(
+                                "TALA engine descendant depth exceeds limit {MAX_DEPTH}"
+                            )));
+                        }
+                        let (frame_slot, frame_index) = slot(self, frame.node);
+                        heights.set(frame_slot, frame_index, height);
+                        color.set(frame_slot, frame_index, 2);
+                        children.truncate(frame.begin);
+                        stack.pop();
+                        continue;
                     }
-                    0 => {
-                        let children = self.descendant_children(Some(child))?;
-                        color.set(slot(Some(child)), 1);
-                        stack.push(Frame {
-                            node: Some(child),
-                            children,
-                            next: 0,
-                        });
+                    let child = children[frame.next];
+                    frame.next += 1;
+                    self.guard.step()?;
+                    let child_slot = self.node_slot(child);
+                    match color.get(child_slot, child.0) {
+                        1 => {
+                            return Err(invalid(format!(
+                                "TALA engine descendant cycle detected at node {}",
+                                self.graph.nodes[child.0 as usize].tala_id
+                            )));
+                        }
+                        0 => {
+                            let begin = children.len();
+                            self.descendant_children(Some(child), &mut children)?;
+                            color.set(child_slot, child.0, 1);
+                            stack.push(DescendantFrame {
+                                node: Some(child),
+                                begin,
+                                end: children.len(),
+                                next: begin,
+                            });
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        let scratch = &mut *self.scratch;
+        scratch.sorted_nodes = starts;
+        scratch.state = color;
+        scratch.depths = heights;
+        children.clear();
+        scratch.children = children;
+        stack.clear();
+        scratch.stack = stack;
+        result
     }
     fn tree_fields(&self, tree: OwnerTreeId) -> super::super::owner_tree_map::OwnerTreeFields {
         self.graph
@@ -938,24 +1072,27 @@ impl ArenaGraph {
         if self.owner_graph_view(receiver).is_none() {
             return Err(invalid("TALA engine requires a graph"));
         }
+        let mut scratch = PREFLIGHT_SCRATCH.take().unwrap_or_default();
+        scratch.reset(self.nodes.len(), self.edge_records.len());
         let mut state = Preflight {
             graph: self,
             receiver,
             guard,
             references: 0,
             points: 0,
-            seen: std::array::from_fn(|_| IdHashSet::default()),
-            seen_nodes: DenseSeen::with_capacity(self.nodes.len()),
-            seen_edges: DenseSeen::with_capacity(self.edge_records.len()),
-            queues: std::array::from_fn(|_| VecDeque::new()),
-            herd_allocations: IdHashSet::default(),
-            hierarchy_allocations: IdHashSet::default(),
+            scratch,
         };
-        state.inventory()?;
-        state.parents()?;
-        state.descendants()?;
-        state.trees()?;
-        state.guard.finish()
+        let result = (|| {
+            state.inventory()?;
+            state.parents()?;
+            state.descendants()?;
+            state.trees()?;
+            state.guard.finish()
+        })();
+        if state.scratch.retainable() {
+            PREFLIGHT_SCRATCH.set(Some(state.scratch));
+        }
+        result
     }
     pub(in crate::internal) fn validate_owner_graph_topology(
         &self,

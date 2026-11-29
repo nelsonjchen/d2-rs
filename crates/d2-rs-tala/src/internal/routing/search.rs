@@ -799,6 +799,53 @@ impl RouteInteractionIndex {
         )
     }
 
+    /// The Route record `add_generated_route_with_node_ids` would publish,
+    /// without publishing it (coordinator.go keeps treeFallback routes that
+    /// no flavor router receives).
+    fn unpublished_route(
+        &self,
+        edge_index: usize,
+        route: &[Point],
+        ovg_node_ids: &[usize],
+        visibility: &super::visibility::VisibilityGraph,
+    ) -> super::published_route::PublishedRoute {
+        let mut route_nodes = Vec::with_capacity(route.len() + 2);
+        if let Some((source, _)) = self.route_centers[edge_index] {
+            route_nodes.push(source);
+        }
+        route_nodes.extend(route.iter().copied());
+        if let Some((_, target)) = self.route_centers[edge_index] {
+            route_nodes.push(target);
+        }
+        if let (Some(point), Some(&id)) = (route_nodes.first_mut(), ovg_node_ids.first()) {
+            *point = visibility.point(id);
+        }
+        if let (Some(point), Some(&id)) = (route_nodes.last_mut(), ovg_node_ids.last()) {
+            *point = visibility.point(id);
+        }
+        let mut live = ovg_node_ids
+            .iter()
+            .map(|&id| self.shared_points.get(id).and_then(Clone::clone))
+            .collect::<Vec<_>>();
+        if live.iter().all(Option::is_none) {
+            live.clear();
+        }
+        let point_at = |index: usize| {
+            live.get(index)
+                .and_then(Option::as_ref)
+                .map_or_else(|| route_nodes[index], |point| point.get())
+        };
+        let nodes = (0..route_nodes.len()).map(point_at).collect::<Vec<_>>();
+        let endpoints = (nodes.len() >= 2).then(|| [point_at(1), point_at(route_nodes.len() - 2)]);
+        super::published_route::PublishedRoute::new(
+            edge_index,
+            nodes,
+            Some(ovg_node_ids.to_vec()),
+            endpoints,
+            live,
+        )
+    }
+
     fn add_imported_route(
         &mut self,
         graph: &ArenaGraph,
@@ -1920,6 +1967,31 @@ struct PreparedRouteFlavor {
     selected_ports: Vec<Option<(Port, Port)>>,
     preexisting_route_order: Vec<usize>,
     router_edges: Vec<usize>,
+    tree_fallback: Option<TreeFallback>,
+}
+
+/// coordinator.go routeEdgesWithResourceGuards (v0.10.0): a complete tree
+/// drawing kept while the router scores alternate ports for branches whose
+/// annotations compete at one parent junction.
+struct TreeFallback {
+    /// `treeFallback`, in `existingRoutes` order. Empty unless requested.
+    records: Vec<super::published_route::PublishedRoute>,
+    /// `parentByAnnotation`, keyed by edge index.
+    parents: BTreeMap<usize, NodeId>,
+    /// `annotationCount`, without parents that have too few ports.
+    counts: BTreeMap<NodeId, usize>,
+    /// `ovgGuard.step` calls charged by the decision.
+    ovg_steps: usize,
+}
+
+impl TreeFallback {
+    fn count(&self, edge_index: usize) -> usize {
+        self.parents
+            .get(&edge_index)
+            .and_then(|parent| self.counts.get(parent))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 fn prepare_route_flavor(
@@ -1941,6 +2013,7 @@ fn prepare_route_flavor(
         fixed_routes,
         shared_context.clone(),
         budget,
+        false,
     )
 }
 
@@ -1955,6 +2028,7 @@ fn prepare_route_flavor_owned(
     fixed_routes: Option<&[Vec<Point>]>,
     context: RouteOvgContext,
     budget: Option<&LocalRouteSearchWork>,
+    collect_tree_fallback: bool,
 ) -> Result<PreparedRouteFlavor, RouteFlavorResponse> {
     let RouteOvgContext {
         boxes,
@@ -2101,6 +2175,8 @@ fn prepare_route_flavor_owned(
     let mut preexisting_route_order = Vec::new();
     let mut preexisting_route_node_ids = BTreeMap::new();
     let mut tree_port_arrowheads = BTreeMap::<usize, BTreeSet<String>>::new();
+    let mut annotation_parents = BTreeMap::<usize, NodeId>::new();
+    let mut annotation_counts = BTreeMap::<NodeId, usize>::new();
     if fixed_routes.is_none() {
         for node in scope_nodes.iter().copied() {
             if let Some(tree) = graph.tree_routing_nodes.get(&node) {
@@ -2163,6 +2239,12 @@ fn prepare_route_flavor_owned(
                     .iter()
                     .map(|index| visibility.point(*index))
                     .collect();
+                if (edge.from == tree.parent && edge.source_arrowhead_label.is_some())
+                    || (edge.to == tree.parent && edge.target_arrowhead_label.is_some())
+                {
+                    annotation_parents.insert(edge_index, tree.parent);
+                    *annotation_counts.entry(tree.parent).or_default() += 1;
+                }
                 preexisting_route_node_ids.insert(edge_index, node_ids);
                 selected_ports[edge_index] = Some((route.source_port, route.target_port));
                 routes[edge_index] = route.points;
@@ -2241,6 +2323,55 @@ fn prepare_route_flavor_owned(
             preexisting_route_node_ids.insert(edge_index, node_ids);
             routes[edge_index] = route;
             preexisting_route_order.push(edge_index);
+        }
+    }
+    // coordinator.go: keep a complete tree drawing as a fallback. A shared
+    // trunk cannot show multiple annotations anchored at the same port, so
+    // the router scores alternate ports for those branches.
+    let mut tree_fallback = None;
+    if !annotation_counts.is_empty() {
+        let mut ovg_steps = annotation_counts.len();
+        let mut competing = false;
+        annotation_counts.retain(|parent, count| {
+            // Giving each caption its own port is impossible at this junction.
+            if *count > node_ports.get(parent).map_or(0, Vec::len) {
+                false
+            } else {
+                competing |= *count > 1;
+                true
+            }
+        });
+        if competing && preexisting_route_order.len() == ordered_edges.len() {
+            ovg_steps += preexisting_route_order.len();
+            let mut fallback = TreeFallback {
+                records: Vec::new(),
+                parents: annotation_parents,
+                counts: annotation_counts,
+                ovg_steps,
+            };
+            if collect_tree_fallback {
+                fallback.records = preexisting_route_order
+                    .iter()
+                    .map(|&edge_index| {
+                        interaction_index.unpublished_route(
+                            edge_index,
+                            &routes[edge_index],
+                            &preexisting_route_node_ids[&edge_index],
+                            &visibility,
+                        )
+                    })
+                    .collect();
+            }
+            preexisting_route_order.retain(|&edge_index| {
+                let keep = fallback.count(edge_index) <= 1;
+                if !keep {
+                    routes[edge_index].clear();
+                    selected_ports[edge_index] = None;
+                    preexisting_route_node_ids.remove(&edge_index);
+                }
+                keep
+            });
+            tree_fallback = Some(fallback);
         }
     }
     let preexisting_edges = preexisting_route_order
@@ -2355,6 +2486,7 @@ fn prepare_route_flavor_owned(
         selected_ports,
         preexisting_route_order,
         router_edges,
+        tree_fallback,
     })
 }
 
@@ -2377,6 +2509,7 @@ fn generate_route_flavor(
         mut selected_ports,
         preexisting_route_order,
         router_edges,
+        tree_fallback: _,
     } = prepared;
     let mut fixed_overlaps_cache = None::<std::sync::Arc<BTreeSet<NodeId>>>;
     let mut unrouted = 0;
@@ -3487,6 +3620,8 @@ fn route_edge_subset(
     let mut routers = Vec::with_capacity(flavors.len());
     let flavor_count = flavors.len();
     let mut shared_context = Some(shared_context);
+    let mut tree_fallback: Option<TreeFallback> = None;
+    let mut fallback_updates = None;
     for (flavor_index, flavor) in flavors.into_iter().enumerate() {
         let limit = budget_limit.unwrap_or(super::MAX_ROUTE_SEARCH_WORK_UNITS);
         let work = aggregate.map_or_else(
@@ -3528,10 +3663,51 @@ fn route_edge_subset(
             None,
             flavor_context.expect("the coordinator builds one shared OVG context"),
             Some(&work),
+            flavor_index == 0,
         ) {
             Ok(prepared) => prepared,
+            // coordinator.go skips a router whose constructor exhausts its
+            // own search limit while a complete tree fallback exists.
+            Err(_)
+                if fallback_updates.is_some()
+                    && work.exhausted()
+                    && !work.has_context_failure() =>
+            {
+                let _ = work.finish();
+                continue;
+            }
             Err(response) => return Err(finish_failed_route_constructor(&work, response.4)),
         };
+        let mut prepared = prepared;
+        if flavor_index == 0
+            && let Some(mut fallback) = prepared.tree_fallback.take()
+        {
+            if ovg_budget.step_n(fallback.ovg_steps as u64).is_err() {
+                let _ = work.finish();
+                return Err(
+                    crate::internal::cancellation_layout_error().unwrap_or_else(stage_limit)
+                );
+            }
+            // Sentinel edges have one route per parent-child pair, and loops
+            // never exchange routes. Their original endpoints are prepared
+            // without reordering or mutating any route used by the workers.
+            let order = (0..fallback.records.len()).map(Some).collect::<Vec<_>>();
+            fallback_updates = Some(
+                super::finalize::selected(
+                    Some(graph),
+                    &mut fallback.records,
+                    &order,
+                    None,
+                    Some(&work),
+                    &parent,
+                    flavor,
+                    false,
+                )
+                .map_err(super::finalize::Error::into_layout_error)?,
+            );
+            tree_fallback = Some(fallback);
+        }
+        prepared.tree_fallback = None;
         if work.check().is_err() {
             let error = work.failure();
             let _ = work.finish();
@@ -3573,14 +3749,31 @@ fn route_edge_subset(
             Ok((flavor, order, work.into_state(), candidate))
         },
     )?;
-    let successes = super::workers::successful(
-        responses.into_iter().map(|(_, response)| response),
-        aggregate
-            .filter(|guard| guard.exhausted())
-            .map(|_| stage_limit()),
-    )?;
+    let mut responses = responses
+        .into_iter()
+        .map(|(_, response)| response)
+        .collect::<Vec<_>>();
+    if fallback_updates.is_some() {
+        // Only the individual search limit can abandon an optional trial.
+        responses.retain(|response| {
+            !matches!(
+                response,
+                Err(crate::LayoutError::RouteSearchWorkLimit { .. })
+            )
+        });
+    }
+    let successes = if !responses.is_empty() || fallback_updates.is_none() {
+        super::workers::successful(
+            responses,
+            aggregate
+                .filter(|guard| guard.exhausted())
+                .map(|_| stage_limit()),
+        )?
+    } else {
+        Vec::new()
+    };
     let mut best = None;
-    for (_flavor, _order, state, candidate) in successes {
+    for (_flavor, _order, mut state, candidate) in successes {
         #[cfg(feature = "diagnostic-traces")]
         trace_route_flavor(
             graph,
@@ -3612,28 +3805,248 @@ fn route_edge_subset(
                 RouteFlavorResponse,
             )| previous.2,
         );
-        if routing_precision_compare(candidate.2, least_distance).is_lt() {
-            best = Some((_flavor, state, candidate));
+        if !routing_precision_compare(candidate.2, least_distance).is_lt() {
+            continue;
+        }
+        // If changed ports would hide text behind a node, leave those routes
+        // out of the comparison.
+        if let Some(fallback) = &tree_fallback {
+            let work = state.resume();
+            let clear = tree_captions_clear_nodes(
+                graph,
+                &candidate.6,
+                fallback,
+                scope_nodes,
+                nearby_nodes,
+                &work,
+                &parent,
+            );
+            if work.finish().is_err() {
+                return Err(super::finalize::failure(&work, _flavor).into_layout_error());
+            }
+            if clear.is_err() && work.has_context_failure() {
+                return Err(work.failure());
+            }
+            state = work.into_state();
+            if clear != Ok(true) {
+                continue;
+            }
+        }
+        best = Some((_flavor, state, candidate));
+    }
+    if let Some(fallback) = &tree_fallback
+        && fallback.parents.len() == 2
+        && let Some((flavor, state, candidate)) = best.take()
+    {
+        let work = state.resume();
+        let hide = obscures_opposing_tree_captions(
+            graph,
+            &fallback.records,
+            &candidate.6,
+            fallback,
+            scope_nodes,
+            nearby_nodes,
+            &work,
+            &parent,
+        );
+        if work.finish().is_err() {
+            return Err(super::finalize::failure(&work, flavor).into_layout_error());
+        }
+        if hide.is_err() && work.has_context_failure() {
+            return Err(work.failure());
+        }
+        if hide == Ok(false) {
+            best = Some((flavor, work.into_state(), candidate));
         }
     }
-    let Some((flavor, state, (_, _, _, _, _, _, mut records))) = best else {
-        return Err(crate::LayoutError::InvariantViolation(
-            "selected edge-routing flavor has no work guard".into(),
-        ));
-    };
-    let work = state.resume();
-    let order = (0..records.len()).map(Some).collect::<Vec<_>>();
-    super::finalize::selected(
-        Some(graph),
-        &mut records,
-        &order,
-        None,
-        Some(&work),
-        &parent,
-        flavor,
-        true,
+    if best.is_some() || fallback_updates.is_none() {
+        let Some((flavor, state, (_, _, _, _, _, _, mut records))) = best else {
+            return Err(crate::LayoutError::InvariantViolation(
+                "selected edge-routing flavor has no work guard".into(),
+            ));
+        };
+        let work = state.resume();
+        let order = (0..records.len()).map(Some).collect::<Vec<_>>();
+        let finalized = super::finalize::selected(
+            Some(graph),
+            &mut records,
+            &order,
+            None,
+            Some(&work),
+            &parent,
+            flavor,
+            true,
+        )
+        .map_err(super::finalize::Error::into_layout_error);
+        match finalized {
+            Err(crate::LayoutError::RouteSearchWorkLimit { .. }) if fallback_updates.is_some() => {}
+            finalized => return finalized,
+        }
+    }
+    if let Some(error) = crate::internal::cancellation_layout_error() {
+        return Err(error);
+    }
+    Ok(fallback_updates.expect("a tree fallback exists"))
+}
+
+fn arena_node_box(graph: &ArenaGraph, node: NodeId) -> Option<Rect> {
+    let record = &graph.nodes[node.0 as usize];
+    Some(Rect {
+        origin: graph.position(node)?,
+        size: record.rect.size,
+    })
+}
+
+fn strict_overlap(a: Rect, b: Rect) -> bool {
+    a.origin.x < b.origin.x + b.size.width
+        && a.origin.x + a.size.width > b.origin.x
+        && a.origin.y < b.origin.y + b.size.height
+        && a.origin.y + a.size.height > b.origin.y
+}
+
+fn arrowhead_caption(
+    graph: &ArenaGraph,
+    edge_index: usize,
+    points: &[Point],
+    target: bool,
+) -> Option<Rect> {
+    crate::internal::labels::positioned_arrowhead_label_for_route(
+        edge_index,
+        &graph.edge_records[edge_index],
+        points,
+        target,
     )
-    .map_err(super::finalize::Error::into_layout_error)
+    .map(|label| label.rect)
+}
+
+/// coordinator.go treeCaptionsClearNodes: a long caption can follow the path
+/// past its first bend and land on a different body. Err is a guard failure.
+fn tree_captions_clear_nodes<'a>(
+    graph: &ArenaGraph,
+    routes: &[super::published_route::PublishedRoute],
+    fallback: &TreeFallback,
+    nodes: &[NodeId],
+    nearby: &[NodeId],
+    work: &LocalRouteSearchWork<'a>,
+    context: &'a dyn crate::internal::limits::Context,
+) -> Result<bool, ()> {
+    work.bind(context).map_err(|_| ())?;
+    for route in routes {
+        work.step()?;
+        if fallback.count(route.edge) <= 1 {
+            continue;
+        }
+        work.add(route.len() as u64)?;
+        let points = route.endpoint_slice().read();
+        let src = arrowhead_caption(graph, route.edge, &points, false);
+        let dst = arrowhead_caption(graph, route.edge, &points, true);
+        for group in [nodes, nearby] {
+            for &n in group {
+                work.step()?;
+                if graph.nodes[n.0 as usize].is_container {
+                    continue;
+                }
+                let Some(body) = arena_node_box(graph, n) else {
+                    continue;
+                };
+                if src.is_some_and(|caption| strict_overlap(caption, body))
+                    || dst.is_some_and(|caption| strict_overlap(caption, body))
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// coordinator.go obscuresOpposingTreeCaptions: a shared port can display
+/// two captions on opposite sides of its trunk when one edge was authored in
+/// reverse. Keep that port if separating the branches would make the two
+/// captions overlap, and the shared routes clear all bodies.
+#[allow(clippy::too_many_arguments)]
+fn obscures_opposing_tree_captions<'a>(
+    graph: &ArenaGraph,
+    ready: &[super::published_route::PublishedRoute],
+    selected: &[super::published_route::PublishedRoute],
+    fallback: &TreeFallback,
+    nodes: &[NodeId],
+    nearby: &[NodeId],
+    work: &LocalRouteSearchWork<'a>,
+    context: &'a dyn crate::internal::limits::Context,
+) -> Result<bool, ()> {
+    let mut reversed = 0;
+    for (&edge_index, &parent) in &fallback.parents {
+        let e = &graph.edge_records[edge_index];
+        if graph.nodes[parent.0 as usize].edges.len() < 3
+            || e.label.is_some()
+            || (e.from == parent && e.target_arrowhead_label.is_some())
+            || (e.to == parent && e.source_arrowhead_label.is_some())
+        {
+            return Ok(false);
+        }
+        if e.reversed_for_layout {
+            reversed += 1;
+        }
+    }
+    if reversed != 1 {
+        return Ok(false);
+    }
+    for (pass, routes) in [selected, ready].into_iter().enumerate() {
+        let mut first: Option<(Rect, Point)> = None;
+        for route in routes {
+            work.step()?;
+            let Some(&parent) = fallback.parents.get(&route.edge) else {
+                continue;
+            };
+            work.add(route.len() as u64)?;
+            let points = route.endpoint_slice().read();
+            // Straightening and segment balancing can still move doglegs and
+            // centered ports. Only compare two off-center, one-bend exits.
+            if pass == 0 && points.len() != 3 {
+                return Ok(false);
+            }
+            let target = graph.edge_records[route.edge].to == parent;
+            let Some(caption) = arrowhead_caption(graph, route.edge, &points, target)
+                .filter(|caption| caption.size.width > 0.0 && caption.size.height > 0.0)
+            else {
+                return Ok(false);
+            };
+            let port = if target {
+                points[points.len() - 1]
+            } else {
+                points[0]
+            };
+            let Some((first_caption, first_port)) = first else {
+                first = Some((caption, port));
+                continue;
+            };
+            let overlap = strict_overlap(first_caption, caption);
+            if pass == 0 {
+                let Some(body) = arena_node_box(graph, parent) else {
+                    return Ok(false);
+                };
+                let center = Point {
+                    x: body.origin.x + body.size.width / 2.0,
+                    y: body.origin.y + body.size.height / 2.0,
+                };
+                let straddle =
+                    |a: f64, b: f64, mid: f64| a.min(b) < mid - 1.0 && a.max(b) > mid + 1.0;
+                let same_face = (port.x == first_port.x
+                    && straddle(port.y, first_port.y, center.y))
+                    || (port.y == first_port.y && straddle(port.x, first_port.x, center.x));
+                if !same_face || !overlap {
+                    return Ok(false);
+                }
+                break;
+            }
+            if overlap || port != first_port {
+                return Ok(false);
+            }
+            return tree_captions_clear_nodes(graph, ready, fallback, nodes, nearby, work, context);
+        }
+    }
+    Ok(false)
 }
 
 /// Recovered `Graph.routeAdditionalEdges`: route only `requested` on one

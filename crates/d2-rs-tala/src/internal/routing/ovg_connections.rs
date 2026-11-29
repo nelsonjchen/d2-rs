@@ -137,15 +137,20 @@ impl PortBuild {
         b: usize,
         horizontal: bool,
     ) -> (bool, u64) {
-        let first_owners = self.owner_directions(a).collect::<Vec<_>>();
-        let second_owners = self.owner_directions(b).collect::<Vec<_>>();
+        // Read both owner maps in place (owner_directions' order) instead of
+        // copying their keys: nothing below writes an OVG node.
+        let first_node = self.nodes[a].read();
+        let second_node = self.nodes[b].read();
+        let (first_owners, second_owners) = (&first_node.owners, &second_node.owners);
         if first_owners.is_empty() || second_owners.is_empty() {
             return (false, 0);
         }
         let mut units = 0;
-        for &(first, first_bits) in &first_owners {
+        for (&first, first_metadata) in first_owners.iter() {
+            let first_bits = first_metadata.directions();
             units += 1;
-            for &(second, second_bits) in &second_owners {
+            for (&second, second_metadata) in second_owners.iter() {
+                let second_bits = second_metadata.directions();
                 units += 1;
                 if first == second {
                     return (false, units);
@@ -213,10 +218,11 @@ impl PortBuild {
         nodes: &mut [usize],
         position: f64,
         horizontal: bool,
+        candidates: &mut Vec<(usize, super::Rect)>,
         budget: Budget<'_, '_>,
     ) -> Result<(), ()> {
         check(budget)?;
-        let mut candidates = Vec::new();
+        candidates.clear();
         for (k, line_rect) in view.rects.iter().enumerate() {
             if line_rect.fixed {
                 continue;
@@ -232,7 +238,7 @@ impl PortBuild {
         }
         budget.step_n(view.rects.len() as u64)?;
         sort_work(budget, candidates.len())?;
-        crate::internal::go_sort::sort_by(&mut candidates, |a, b| {
+        crate::internal::go_sort::sort_by(candidates, |a, b| {
             if horizontal {
                 a.1.origin.x < b.1.origin.x
             } else {
@@ -517,12 +523,13 @@ impl PortBuild {
         let view = budget
             .counted_scans()
             .then(|| LineView::new(self, graph, bounding, &fixed));
+        let mut candidates = Vec::new();
         for y in sorted_keys(&horizontal, budget).map_err(|_| failure())? {
             step(budget).map_err(|_| failure())?;
             // NaN map keys never look up their own entries in Go.
             let mut nodes = horizontal.get(y).cloned().unwrap_or_default();
             if let Some(view) = &view {
-                self.connect_line_counted(graph, view, &mut nodes, y, true, budget)
+                self.connect_line_counted(graph, view, &mut nodes, y, true, &mut candidates, budget)
             } else {
                 self.connect_line(graph, bounding, &mut nodes, y, true, &fixed, budget)
             }
@@ -532,7 +539,15 @@ impl PortBuild {
             step(budget).map_err(|_| failure())?;
             let mut nodes = vertical.get(x).cloned().unwrap_or_default();
             if let Some(view) = &view {
-                self.connect_line_counted(graph, view, &mut nodes, x, false, budget)
+                self.connect_line_counted(
+                    graph,
+                    view,
+                    &mut nodes,
+                    x,
+                    false,
+                    &mut candidates,
+                    budget,
+                )
             } else {
                 self.connect_line(graph, bounding, &mut nodes, x, false, &fixed, budget)
             }

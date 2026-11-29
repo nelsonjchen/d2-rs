@@ -1398,14 +1398,31 @@ impl<'a> OwnerScoreSession<'a> {
         &self,
         workspace: &mut ArenaGraph,
     ) -> Result<(), OwnerScoreSessionError> {
-        // The owner is immutably borrowed for the entire refresh. Each
-        // carrier's explicit handles are validated, in the original order,
-        // before that carrier is written, then its current geometry is read
-        // directly. An unknown handle restores the plain fields of every
-        // carrier already written, so an error still leaves the numerical
-        // transport unmodified, exactly as a separate validation pass did.
-        let mut written = Vec::new();
-        let mut unknown = None;
+        // The owner is immutably borrowed for the entire refresh. Every
+        // carrier's explicit handles are validated first, in the original
+        // order, so an unknown handle leaves the numerical transport
+        // unmodified; then each carrier's current geometry is read directly.
+        let unknown = workspace
+            .transaction_external_containers
+            .iter()
+            .chain(
+                workspace
+                    .transaction_external_container_children
+                    .values()
+                    .flatten(),
+            )
+            .chain(
+                workspace
+                    .transaction_external_aggregate_children
+                    .values()
+                    .flatten(),
+            )
+            .flat_map(|node| [node.owner_geometry_source, node.owner_geometry_anchor])
+            .flatten()
+            .find(|&canonical| self.owner.topology_node(canonical).is_none());
+        if let Some(canonical) = unknown {
+            return Err(OwnerTopologyError::UnknownNode(canonical).into());
+        }
         for node in workspace
             .transaction_external_containers
             .iter_mut()
@@ -1422,22 +1439,9 @@ impl<'a> OwnerScoreSession<'a> {
                     .flatten(),
             )
         {
-            unknown = [node.owner_geometry_source, node.owner_geometry_anchor]
-                .into_iter()
-                .flatten()
-                .find(|&canonical| self.owner.topology_node(canonical).is_none());
-            if unknown.is_some() {
-                break;
-            }
             let Some(canonical) = node.owner_geometry_source else {
-                written.push(None);
                 continue;
             };
-            written.push(Some((
-                node.position,
-                node.rect,
-                node.transaction_anchor_offset,
-            )));
             let geometry = OwnerNodeGeometry::from_graph(self.owner, canonical);
             node.position = geometry.position;
             node.rect = geometry.rect;
@@ -1453,32 +1457,6 @@ impl<'a> OwnerScoreSession<'a> {
             if let Some(point) = geometry.position {
                 node.rect.origin = point;
             }
-        }
-        if let Some(canonical) = unknown {
-            for (node, prior) in workspace
-                .transaction_external_containers
-                .iter_mut()
-                .chain(
-                    workspace
-                        .transaction_external_container_children
-                        .values_mut()
-                        .flatten(),
-                )
-                .chain(
-                    workspace
-                        .transaction_external_aggregate_children
-                        .values_mut()
-                        .flatten(),
-                )
-                .zip(written)
-            {
-                if let Some((position, rect, offset)) = prior {
-                    node.position = position;
-                    node.rect = rect;
-                    node.transaction_anchor_offset = offset;
-                }
-            }
-            return Err(OwnerTopologyError::UnknownNode(canonical).into());
         }
         Ok(())
     }

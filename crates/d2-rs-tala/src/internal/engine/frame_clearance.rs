@@ -8,21 +8,21 @@
 use super::{ArenaGraph, Graph, LabelPosition, NodeId, Point, Rect, ShapeKind, Size};
 
 /// label.PADDING.
-const LABEL_PADDING: f64 = 5.0;
+pub(super) const LABEL_PADDING: f64 = 5.0;
 /// layoutgraph.NodeGap.
-const NODE_GAP: f64 = 20.0;
+pub(super) const NODE_GAP: f64 = 20.0;
 /// d2target.DEFAULT_ICON_SIZE and MAX_ICON_SIZE.
 const DEFAULT_ICON_SIZE: i64 = 32;
 const MAX_ICON_SIZE: i64 = 64;
 
 /// decoration_clearance.go nodeDecorationBoxes.
-struct DecorationBoxes {
-    body: Rect,
-    caption: Option<Rect>,
-    icon: Option<Rect>,
+pub(super) struct DecorationBoxes {
+    pub(super) body: Rect,
+    pub(super) caption: Option<Rect>,
+    pub(super) icon: Option<Rect>,
 }
 
-fn is_outside(position: LabelPosition) -> bool {
+pub(super) fn is_outside(position: LabelPosition) -> bool {
     ArenaGraph::label_position_is_outside(position)
 }
 
@@ -68,7 +68,7 @@ fn icon_size(bounds: Rect, position: LabelPosition) -> f64 {
     size as f64
 }
 
-fn overlaps(a: Rect, b: Rect) -> bool {
+pub(super) fn overlaps(a: Rect, b: Rect) -> bool {
     a.origin.x < b.origin.x + b.size.width
         && a.origin.x + a.size.width > b.origin.x
         && a.origin.y < b.origin.y + b.size.height
@@ -84,7 +84,7 @@ fn center(rect: Rect) -> Point {
 
 /// decoration_clearance.go renderedDecorationBoxes: the exporter's integer
 /// body and the decorations painted on it.
-fn rendered_decoration_boxes(graph: &ArenaGraph, id: NodeId) -> Option<DecorationBoxes> {
+pub(super) fn rendered_decoration_boxes(graph: &ArenaGraph, id: NodeId) -> Option<DecorationBoxes> {
     let node = &graph.nodes[id.0 as usize];
     let position = graph.position(id)?;
     let body = Rect {
@@ -156,13 +156,13 @@ fn frame_contains(frame: Rect, content: Rect, delta: Point, oval: bool, margin: 
 }
 
 /// layoutgraph.PlainCaptionSpacing.
-fn plain_caption_spacing(text: &str) -> bool {
+pub(super) fn plain_caption_spacing(text: &str) -> bool {
     text.trim() == text && !text.contains("  ") && !text.contains(['\r', '\n', '\t'])
 }
 
-/// The source-object gate: font size is already measured; other
-/// presentation styles can change the painted or visible footprint.
-fn plain_source_objects(input: &Graph) -> bool {
+/// Source objects whose style is font size alone, with no icon style,
+/// tooltip, link, language, classes, grid or content aspect ratio.
+pub(super) fn plain_source_styles(input: &Graph) -> bool {
     let lowered = input
         .nodes()
         .all(|(_, node)| node.d2_tala_attributes.is_some());
@@ -189,6 +189,26 @@ fn plain_source_objects(input: &Graph) -> bool {
         return false;
     }
     input.nodes().all(|(id, node)| {
+        node.grid_rows.is_none()
+            && node.grid_columns.is_none()
+            && !node.d2_tala_attributes.is_some_and(|attrs| {
+                attrs.link || attrs.tooltip || attrs.style_beyond_font_size || attrs.icon_style
+            })
+            && !input.node_has_language(id)
+            && input
+                .target_node_classes
+                .get(&id)
+                .is_none_or(|classes| classes.is_empty())
+    })
+}
+
+/// The source-object gate: font size is already measured; other
+/// presentation styles can change the painted or visible footprint.
+fn plain_source_objects(input: &Graph) -> bool {
+    if !plain_source_styles(input) {
+        return false;
+    }
+    input.nodes().all(|(id, node)| {
         node.d2_near_key.is_none()
             && node.near.is_none()
             && node.canvas_position.is_none()
@@ -199,16 +219,6 @@ fn plain_source_objects(input: &Graph) -> bool {
                 .d2_authored_geometry
                 .as_ref()
                 .is_some_and(|geometry| geometry.left.is_some() || geometry.top.is_some())
-            && node.grid_rows.is_none()
-            && node.grid_columns.is_none()
-            && !node.d2_tala_attributes.is_some_and(|attrs| {
-                attrs.link || attrs.tooltip || attrs.style_beyond_font_size || attrs.icon_style
-            })
-            && !input.node_has_language(id)
-            && input
-                .target_node_classes
-                .get(&id)
-                .is_none_or(|classes| classes.is_empty())
             && plain_caption_spacing(input.node_labels.get(&id).map_or("", String::as_str))
     })
 }

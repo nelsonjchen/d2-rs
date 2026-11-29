@@ -11,7 +11,9 @@ use super::routing::{
 use crate::{Point, Rect};
 
 mod owner_inspect;
-pub(super) use owner_inspect::{inspect_owner, owner_ancestry_parent};
+pub(super) use owner_inspect::{
+    LoopInspection, inspect_loop_clearance, inspect_owner, owner_ancestry_parent,
+};
 
 pub(super) struct Node {
     pub rect: Rect,

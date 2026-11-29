@@ -8,7 +8,88 @@ use crate::internal::routing::channel_safety::classify_crossing;
 use crate::internal::{ArenaGraph, OwnerGraphId, labels, limits};
 use crate::{EdgeId, LabelPosition, NodeId, ShapeKind};
 use limits::{Context, Error, WorkGuard};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+
+/// loop_inspection.go inspectionItem parts.
+const NODE_BODY: u8 = 0;
+const NODE_TEXT: u8 = 1;
+const NODE_ICON: u8 = 2;
+const EDGE_ROUTE: u8 = 3;
+const EDGE_TEXT: u8 = 4;
+const SOURCE_TEXT: u8 = 5;
+const TARGET_TEXT: u8 = 6;
+const INTERIOR_ROUTE: u8 = 7;
+type Item = (i64, u8);
+
+/// loop_inspection.go LoopInspection: multiplicities per obstacle pair.
+#[derive(Default)]
+pub(in crate::internal) struct LoopInspection {
+    pairs: HashMap<[Item; 2], i64>,
+    loop_conflicts: i64,
+    incomplete: bool,
+}
+
+impl LoopInspection {
+    fn add(&mut self, a: Item, b: Item, count: i64, concerns_loop: bool) {
+        if count == 0 || self.incomplete {
+            return;
+        }
+        let key = if b < a { [b, a] } else { [a, b] };
+        // An incomplete comparison never wins.
+        if !self.pairs.contains_key(&key) && self.pairs.len() == 4096 {
+            self.incomplete = true;
+            self.loop_conflicts = 0;
+            return;
+        }
+        *self.pairs.entry(key).or_default() += count;
+        if concerns_loop {
+            self.loop_conflicts += count;
+        }
+    }
+
+    /// Preserves checks every contact between two distinct pieces of painted
+    /// geometry.
+    pub(in crate::internal) fn preserves(&self, before: &Self) -> bool {
+        !self.incomplete
+            && !before.incomplete
+            && self
+                .pairs
+                .iter()
+                .all(|(pair, count)| *count <= before.pairs.get(pair).copied().unwrap_or(0))
+    }
+}
+
+fn add_issue(
+    issues: &mut Option<&mut LoopInspection>,
+    a: Item,
+    b: Item,
+    count: i64,
+    concerns_loop: bool,
+) {
+    if let Some(issues) = issues {
+        issues.add(a, b, count, concerns_loop);
+    }
+}
+
+fn node_item(graph: &ArenaGraph, node: NodeId) -> Item {
+    (graph.nodes[node.0 as usize].tala_id, NODE_BODY)
+}
+
+fn route_item(graph: &ArenaGraph, edge: EdgeId) -> Item {
+    (graph.edge_records[edge.0 as usize].tala_id, EDGE_ROUTE)
+}
+
+fn has_loop_offsets(graph: &ArenaGraph, node: NodeId) -> bool {
+    graph.nodes[node.0 as usize]
+        .loop_offsets
+        .as_ref()
+        .is_some_and(|offsets| !offsets.is_empty())
+}
+
+fn is_loop(graph: &ArenaGraph, edge: EdgeId) -> bool {
+    let e = &graph.edge_records[edge.0 as usize];
+    e.from == e.to
+}
 
 pub(in crate::internal) fn owner_ancestry_parent(
     graph: &ArenaGraph,
@@ -189,22 +270,40 @@ struct PlacedLabel {
     rect: Rect,
     node: Option<NodeId>,
     edge: Option<EdgeId>,
+    item: Item,
+}
+impl PlacedLabel {
+    fn on_loop(&self, graph: &ArenaGraph) -> bool {
+        self.edge.is_some_and(|edge| is_loop(graph, edge))
+            || self.node.is_some_and(|node| has_loop_offsets(graph, node))
+    }
 }
 fn measure_labels(
     graph: &ArenaGraph,
     receiver: OwnerGraphId,
     score: &mut Metrics,
     work: &mut WorkGuard<'_>,
+    issues: &mut Option<&mut LoopInspection>,
 ) -> Result<(), Error> {
     work.step()?;
     let view = graph.owner_graph_view(receiver).unwrap();
     let mut positioned = Vec::new();
-    let mut append = |rect: Option<Rect>, node, edge| {
+    let mut append = |rect: Option<Rect>, node: Option<NodeId>, edge: Option<EdgeId>, part: u8| {
         if let Some(rect) = rect
             && rect.size.width > 0.0
             && rect.size.height > 0.0
         {
-            positioned.push(PlacedLabel { rect, node, edge });
+            let id = match (node, edge) {
+                (Some(node), _) => graph.nodes[node.0 as usize].tala_id,
+                (None, Some(edge)) => graph.edge_records[edge.0 as usize].tala_id,
+                (None, None) => 0,
+            };
+            positioned.push(PlacedLabel {
+                rect,
+                node,
+                edge,
+                item: (id, part),
+            });
         }
     };
     for node in view.nodes.require_nodes() {
@@ -221,6 +320,7 @@ fn measure_labels(
                 labels::positioned_node_label_rect(graph, node),
                 Some(node),
                 None,
+                NODE_TEXT,
             );
         }
         if n.has_icon && n.shape != ShapeKind::Image {
@@ -231,6 +331,7 @@ fn measure_labels(
                 labels::positioned_icon_label_rect(graph, node),
                 Some(node),
                 None,
+                NODE_ICON,
             );
         }
     }
@@ -253,6 +354,7 @@ fn measure_labels(
                 labels::label_rect(e, label.position, label.percentage),
                 None,
                 Some(edge),
+                EDGE_TEXT,
             );
         }
         for target in [false, true] {
@@ -268,6 +370,7 @@ fn measure_labels(
                     labels::arrowhead_label_rect_for_route(e, &e.route.read(), target),
                     None,
                     Some(edge),
+                    if target { TARGET_TEXT } else { SOURCE_TEXT },
                 );
             }
         }
@@ -278,13 +381,21 @@ fn measure_labels(
             work.step()?;
             if overlaps(placed.rect, other.rect) {
                 score.text_occlusions += 1;
+                add_issue(
+                    issues,
+                    placed.item,
+                    other.item,
+                    1,
+                    placed.on_loop(graph) || other.on_loop(graph),
+                );
             }
         }
         for node in view.nodes.require_nodes() {
             work.step()?;
             let n = &graph.nodes[node.0 as usize];
+            let is_rectangular = rectangular(graph, node);
             if n.is_invisible
-                || !rectangular(graph, node)
+                || (!is_rectangular && issues.is_none())
                 || !overlaps(placed.rect, rectangle(graph, node))
             {
                 continue;
@@ -300,7 +411,16 @@ fn measure_labels(
             if related && covers(rectangle(graph, node), placed.rect) {
                 continue;
             }
-            score.text_occlusions += 1;
+            if is_rectangular {
+                score.text_occlusions += 1;
+            }
+            add_issue(
+                issues,
+                placed.item,
+                node_item(graph, node),
+                1,
+                is_rectangular && (placed.on_loop(graph) || has_loop_offsets(graph, node)),
+            );
         }
         for &edge in &visible {
             work.step()?;
@@ -312,6 +432,13 @@ fn measure_labels(
                 work.step()?;
                 if enters(placed.rect, e.route.point(j - 1), e.route.point(j)) {
                     score.text_occlusions += 1;
+                    add_issue(
+                        issues,
+                        placed.item,
+                        route_item(graph, edge),
+                        1,
+                        placed.on_loop(graph) || is_loop(graph, edge),
+                    );
                     break;
                 }
             }
@@ -323,6 +450,38 @@ pub(in crate::internal) fn inspect_owner(
     graph: &ArenaGraph,
     receiver: OwnerGraphId,
     context: &dyn Context,
+) -> Result<Metrics, Error> {
+    inspect_owner_with_issues(graph, receiver, context, None)
+}
+
+/// loop_inspection.go InspectLoopClearance over the owner graph.
+pub(in crate::internal) fn inspect_loop_clearance(
+    graph: &ArenaGraph,
+    receiver: OwnerGraphId,
+    context: &dyn Context,
+) -> Result<LoopInspection, Error> {
+    let view = graph.owner_graph_view(receiver).unwrap();
+    for edge in view.edges.header().iter_slots().map(Option::unwrap) {
+        context_check(context, "Inspect")?;
+        let e = &graph.edge_records[edge.0 as usize];
+        // The route-point model does not certify the interior of a Bezier curve.
+        if !e.is_invisible() && e.is_curve {
+            return Ok(LoopInspection {
+                incomplete: true,
+                ..LoopInspection::default()
+            });
+        }
+    }
+    let mut result = LoopInspection::default();
+    inspect_owner_with_issues(graph, receiver, context, Some(&mut result))?;
+    Ok(result)
+}
+
+fn inspect_owner_with_issues(
+    graph: &ArenaGraph,
+    receiver: OwnerGraphId,
+    context: &dyn Context,
+    mut issues: Option<&mut LoopInspection>,
 ) -> Result<Metrics, Error> {
     validate_positioned(graph, receiver, context)?;
     let mut work = WorkGuard::new(Some(context), "Inspect", 50_000_000)?;
@@ -368,7 +527,9 @@ pub(in crate::internal) fn inspect_owner(
         let e = &graph.edge_records[edge.0 as usize];
         for &other in &visible[i + 1..] {
             work.step()?;
+            let other_id = other;
             let other = &graph.edge_records[other.0 as usize];
+            let before = (crossings, score.interior_crossings);
             for i in 1..e.route.len() {
                 work.step()?;
                 for j in 1..other.route.len() {
@@ -387,19 +548,35 @@ pub(in crate::internal) fn inspect_owner(
                     }
                 }
             }
+            add_issue(
+                &mut issues,
+                route_item(graph, edge),
+                route_item(graph, other_id),
+                crossings - before.0,
+                false,
+            );
+            add_issue(
+                &mut issues,
+                (e.tala_id, INTERIOR_ROUTE),
+                (other.tala_id, INTERIOR_ROUTE),
+                (score.interior_crossings - before.1) as i64,
+                false,
+            );
         }
     }
     score.crossings = crossings as f64;
     for (index, node) in view.nodes.require_nodes().enumerate() {
         work.step()?;
         let n = &graph.nodes[node.0 as usize];
-        if n.is_invisible || !rectangular(graph, node) {
+        let is_rectangular = rectangular(graph, node);
+        if n.is_invisible || (!is_rectangular && issues.is_none()) {
             continue;
         }
         for other in view.nodes.require_nodes().skip(index + 1) {
             work.step()?;
+            let known = is_rectangular && rectangular(graph, other);
             if graph.nodes[other.0 as usize].is_invisible
-                || !rectangular(graph, other)
+                || (!known && issues.is_none())
                 || !overlaps(rectangle(graph, node), rectangle(graph, other))
             {
                 continue;
@@ -407,7 +584,16 @@ pub(in crate::internal) fn inspect_owner(
             if !ancestor(graph, Some(node), Some(other), &mut work)?
                 && !ancestor(graph, Some(other), Some(node), &mut work)?
             {
-                score.node_overlaps += 1;
+                if known {
+                    score.node_overlaps += 1;
+                }
+                add_issue(
+                    &mut issues,
+                    node_item(graph, node),
+                    node_item(graph, other),
+                    1,
+                    known && (has_loop_offsets(graph, node) || has_loop_offsets(graph, other)),
+                );
             }
         }
         for edge in view.edges.header().iter_slots().map(Option::unwrap) {
@@ -429,13 +615,22 @@ pub(in crate::internal) fn inspect_owner(
                     e.route.point(i - 1),
                     e.route.point(i),
                 ) {
-                    score.route_obstructions += 1;
+                    if is_rectangular {
+                        score.route_obstructions += 1;
+                    }
+                    add_issue(
+                        &mut issues,
+                        node_item(graph, node),
+                        route_item(graph, edge),
+                        1,
+                        is_rectangular && (e.from == e.to || has_loop_offsets(graph, node)),
+                    );
                     break;
                 }
             }
         }
     }
-    measure_labels(graph, receiver, &mut score, &mut work)?;
+    measure_labels(graph, receiver, &mut score, &mut work, &mut issues)?;
     if !score.route_length.is_finite() || !score.detour.is_finite() {
         return Err(invalid("TALA Inspect produced non-finite geometry".into()));
     }

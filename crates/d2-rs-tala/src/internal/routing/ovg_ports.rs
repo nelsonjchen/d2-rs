@@ -26,6 +26,11 @@ pub(super) struct Metadata {
     directions: u16,
     center: bool,
 }
+impl Metadata {
+    pub(super) fn directions(&self) -> u16 {
+        self.directions
+    }
+}
 
 /// Go leaves portOwnersByNode nil on ordinary visibility nodes. Most port
 /// nodes have one owner: keep that entry in a single small allocation instead

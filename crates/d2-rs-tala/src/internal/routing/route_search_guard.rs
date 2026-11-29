@@ -994,6 +994,10 @@ impl<'a> LocalRouteSearchWork<'a> {
         self.exhausted.get() || self.context_failure.borrow().is_some()
     }
 
+    pub(super) fn has_context_failure(&self) -> bool {
+        self.context_failure.borrow().is_some()
+    }
+
     #[cfg(any(test, feature = "diagnostic-traces"))]
     pub(super) fn used(&self) -> u64 {
         self.used.get()

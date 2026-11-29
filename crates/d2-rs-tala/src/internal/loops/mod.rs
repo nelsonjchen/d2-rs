@@ -307,13 +307,49 @@ pub(crate) fn self_loop_routes_selected(
         if points.len() < 2 {
             continue;
         }
+        // Edge.BoundingBoxValues: the route and its positioned labels, with
+        // each corner rounded.
+        let edge = &graph.edge_records[edge_index];
         let (mut low, mut high) = (points[0], points[0]);
+        let mut include = |origin: Point, width: f64, height: f64| {
+            low.x = low.x.min(origin.x);
+            low.y = low.y.min(origin.y);
+            high.x = high.x.max(origin.x + width);
+            high.y = high.y.max(origin.y + height);
+        };
         for point in &points {
-            low.x = low.x.min(point.x);
-            low.y = low.y.min(point.y);
-            high.x = high.x.max(point.x);
-            high.y = high.y.max(point.y);
+            include(*point, 0.0, 0.0);
         }
+        if let Some(label) = &edge.label
+            && label.position != crate::LabelPosition::Unset
+            && let Some(origin) = crate::internal::labels::route_label_top_left(
+                &points,
+                label.position,
+                label.percentage,
+                label.size.width,
+                label.size.height,
+                3.0,
+            )
+        {
+            include(origin, label.size.width, label.size.height);
+        }
+        for target in [false, true] {
+            if let Some(rect) =
+                crate::internal::labels::arrowhead_label_rect_for_route(edge, &points, target)
+            {
+                include(rect.origin, rect.size.width, rect.size.height);
+            }
+        }
+        let (low, high) = (
+            Point {
+                x: low.x.round(),
+                y: low.y.round(),
+            },
+            Point {
+                x: high.x.round(),
+                y: high.y.round(),
+            },
+        );
         for slot in &mut slots {
             let (mut h_port, mut v_port) = (slot.source.point, slot.target.point);
             let (mut h_side, mut v_side) = (slot.source_side, slot.target_side);

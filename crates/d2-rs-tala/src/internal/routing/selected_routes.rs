@@ -2425,6 +2425,412 @@ pub(in crate::internal) fn refine_selected_routes(
     Ok(accepted && changed)
 }
 
+// RefineCrowdedTreeFace (tree_caption_lanes.go, v0.10.0)
+
+/// layoutgraph.TreeParentSpacing.
+const TREE_PARENT_SPACING: f64 = 100.0;
+
+fn strict_overlaps(a: Rect, b: Rect) -> bool {
+    a.origin.x < b.origin.x + b.size.width
+        && a.origin.x + a.size.width > b.origin.x
+        && a.origin.y < b.origin.y + b.size.height
+        && a.origin.y + a.size.height > b.origin.y
+}
+
+/// layoutgraph.LabelBoxFits: outer completely contains inner.
+fn label_box_fits(outer: Rect, inner: Rect) -> bool {
+    inner.origin.x >= outer.origin.x
+        && inner.origin.y >= outer.origin.y
+        && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width
+        && inner.origin.y + inner.size.height <= outer.origin.y + outer.size.height
+}
+
+/// shortcut_routes.go shortcutLength.
+fn manhattan_length(points: &[Point]) -> f64 {
+    points
+        .windows(2)
+        .map(|pair| (pair[1].x - pair[0].x).abs() + (pair[1].y - pair[0].y).abs())
+        .sum()
+}
+
+/// balance_crossings.go balanceCollinearOverlap.
+fn collinear_overlap(a: Point, b: Point, c: Point, d: Point) -> f64 {
+    if a.x == b.x && c.x == d.x && a.x == c.x {
+        return 0f64.max(a.y.max(b.y).min(c.y.max(d.y)) - a.y.min(b.y).max(c.y.min(d.y)));
+    }
+    if a.y == b.y && c.y == d.y && a.y == c.y {
+        return 0f64.max(a.x.max(b.x).min(c.x.max(d.x)) - a.x.min(b.x).max(c.x.min(d.x)));
+    }
+    0.0
+}
+
+/// tree_routes.go treeEdgeMidpoints.
+fn tree_edge_midpoints(
+    parent: Rect,
+    orientation: Orientation,
+    port: Point,
+    child: Point,
+) -> (Point, Point) {
+    let (mut first, mut last) = (Point::default(), Point::default());
+    match orientation {
+        Orientation::Left | Orientation::Right => {
+            first.y = port.y;
+            last.y = child.y;
+            let x = if orientation == Orientation::Left {
+                parent.origin.x - TREE_PARENT_SPACING / 2.0
+            } else {
+                parent.origin.x + parent.size.width + TREE_PARENT_SPACING / 2.0
+            };
+            first.x = x;
+            last.x = x;
+        }
+        Orientation::Top | Orientation::Bottom => {
+            first.x = port.x;
+            last.x = child.x;
+            let y = if orientation == Orientation::Top {
+                parent.origin.y - TREE_PARENT_SPACING / 2.0
+            } else {
+                parent.origin.y + parent.size.height + TREE_PARENT_SPACING / 2.0
+            };
+            first.y = y;
+            last.y = y;
+        }
+        _ => {}
+    }
+    (first, last)
+}
+
+fn arrowhead_caption(
+    graph: &ArenaGraph,
+    id: EdgeId,
+    points: &[Point],
+    target: bool,
+) -> Option<Rect> {
+    labels::arrowhead_label_rect_for_route(&graph.edge_records[id.0 as usize], points, target)
+}
+
+/// treeMarkersClear: an endpoint marker occupies more space than the centerline.
+fn tree_markers_clear(graph: &ArenaGraph, id: EdgeId, points: &[Point], ink: &[Ink]) -> bool {
+    let e = &graph.edge_records[id.0 as usize];
+    for n in [e.from, e.to] {
+        let (tip, next) = fan_endpoint(e, points, n);
+        let Ok(marker) = node_marker_box(e, n, tip, next) else {
+            return false;
+        };
+        if marker.is_some_and(|marker| ink.iter().any(|part| strict_overlaps(marker, part.rect))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// tree_caption_lanes.go treeCaptionLaneClear.
+fn tree_caption_lane_clear(
+    graph: &ArenaGraph,
+    id: EdgeId,
+    points: &[Point],
+    canvas: Rect,
+    before: &quality::LoopInspection,
+) -> bool {
+    let original = route(graph, id);
+    install(graph, id, points);
+    let clear = tree_caption_lane_clear_installed(graph, id, points, &original, canvas, before);
+    install(graph, id, &original);
+    clear
+}
+
+fn tree_caption_lane_clear_installed(
+    graph: &ArenaGraph,
+    id: EdgeId,
+    points: &[Point],
+    original: &[Point],
+    canvas: Rect,
+    before: &quality::LoopInspection,
+) -> bool {
+    let edge = &graph.edge_records[id.0 as usize];
+    for endpoint in [edge.from, edge.to] {
+        let (tip, _) = fan_endpoint(edge, points, endpoint);
+        let old = if endpoint == edge.to {
+            original[original.len() - 1]
+        } else {
+            original[0]
+        };
+        if tip == old {
+            continue;
+        }
+        for other in graph.nodes[endpoint.0 as usize].edges.read() {
+            if other == id {
+                continue;
+            }
+            let other_points = route(graph, other);
+            let (port, _) = fan_endpoint(
+                &graph.edge_records[other.0 as usize],
+                &other_points,
+                endpoint,
+            );
+            if hypot(tip.x - port.x, tip.y - port.y) < MARKER_PITCH {
+                return false;
+            }
+        }
+    }
+    let Some(moved) = edge_label_ink(edge, points) else {
+        return false;
+    };
+    if moved.iter().any(|part| !label_box_fits(canvas, part.rect)) {
+        return false;
+    }
+    let ids = edges(graph);
+    for &other in &ids {
+        if other == id {
+            continue;
+        }
+        let other_points = route(graph, other);
+        let Some(stationary) = edge_label_ink(&graph.edge_records[other.0 as usize], &other_points)
+        else {
+            return false;
+        };
+        if !tree_markers_clear(graph, id, points, &stationary)
+            || !tree_markers_clear(graph, other, &other_points, &moved)
+        {
+            return false;
+        }
+        for pair in points.windows(2) {
+            for other_pair in other_points.windows(2) {
+                if collinear_overlap(pair[0], pair[1], other_pair[0], other_pair[1]) > 0.0 {
+                    return false;
+                }
+            }
+        }
+    }
+    let mut captions: Vec<Rect> = Vec::new();
+    for &e in &ids {
+        let e_points = route(graph, e);
+        for target in [false, true] {
+            let Some(caption) = arrowhead_caption(graph, e, &e_points, target) else {
+                continue;
+            };
+            // Keep a pixel of clearance across exporter rounding.
+            let padded = box_at(
+                caption.origin.x - 1.0,
+                caption.origin.y - 1.0,
+                caption.size.width + 2.0,
+                caption.size.height + 2.0,
+            );
+            if graph
+                .node_order
+                .iter()
+                .any(|&n| strict_overlaps(padded, node_box(graph, n)))
+                || captions.iter().any(|other| strict_overlaps(padded, *other))
+            {
+                return false;
+            }
+            captions.push(caption);
+        }
+    }
+    quality::inspect_loop_clearance(graph, OWNER, &RuntimeRouteContext)
+        .is_ok_and(|after| after.preserves(before))
+}
+
+struct CaptionBranch {
+    child: NodeId,
+    edge: EdgeId,
+    parent: NodeId,
+    orientation: Orientation,
+    face: Orientation,
+    caption: Rect,
+}
+
+/// tree_caption_lanes.go RefineCrowdedTreeFace: move one of two colliding
+/// upright captions from the same top or bottom face back to the side facing
+/// the horizontal tree. Only a shorter or equal-length wire that clears the
+/// captions and introduces no new contact is eligible. Returns whether a
+/// route changed.
+pub(in crate::internal) fn refine_crowded_tree_face(graph: &mut ArenaGraph) -> bool {
+    let graph = &*graph;
+    let ids = edges(graph);
+    if graph.root_hierarchy || graph.node_order.len() > 16 || ids.len() > 16 {
+        return false;
+    }
+    for &id in &ids {
+        let e = &graph.edge_records[id.0 as usize];
+        if e.label.is_some()
+            || e.from == e.to
+            || e.is_invisible()
+            || e.is_curve
+            || e.has_table_column()
+            || e.route.len() > 6
+        {
+            return false;
+        }
+    }
+    let mut branches: Vec<CaptionBranch> = Vec::new();
+    for &n in &graph.node_order {
+        let node = &graph.nodes[n.0 as usize];
+        if !ordinary_rectangle(graph, n)
+            || node.is_container
+            || node.container.is_some()
+            || node.has_icon
+            || node.sequence.is_some()
+            || node.force_hierarchy
+        {
+            return false;
+        }
+        if has_node_label(graph, n) {
+            let Some(text) = node_text_box(graph, n) else {
+                return false;
+            };
+            if !label_box_fits(node_box(graph, n), text) {
+                return false;
+            }
+        }
+        let Some(tree) = graph.tree_routing_nodes.get(&n) else {
+            continue;
+        };
+        let (id, parent) = (tree.sentinel_edge, tree.parent);
+        let e = &graph.edge_records[id.0 as usize];
+        let points = route(graph, id);
+        let Some(caption) = arrowhead_caption(graph, id, &points, parent == e.to) else {
+            continue;
+        };
+        let (tip, next) = fan_endpoint(e, &points, parent);
+        let face = fan_face(node_box(graph, parent), tip, next);
+        if branches.len() == 2
+            || points.len() != 3
+            || !tree.orientation.is_horizontal()
+            || !face.is_vertical()
+        {
+            return false;
+        }
+        branches.push(CaptionBranch {
+            child: n,
+            edge: id,
+            parent,
+            orientation: tree.orientation,
+            face,
+            caption,
+        });
+    }
+    let [a, b] = &branches[..] else {
+        return false;
+    };
+    if a.parent != b.parent
+        || a.face != b.face
+        || !strict_overlaps(a.caption, b.caption)
+        || graph.edge_records[a.edge.0 as usize].reversed_for_layout
+            != graph.edge_records[b.edge.0 as usize].reversed_for_layout
+    {
+        return false;
+    }
+    // Integer node bounds are already on the exported canvas. Keep the
+    // proposed stroke, turns, markers and text within that envelope.
+    let (mut left, mut top, mut right, mut bottom) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &n in &graph.node_order {
+        let body = node_box(graph, n);
+        let (x, y) = (body.origin.x.trunc(), body.origin.y.trunc());
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + body.size.width.trunc());
+        bottom = bottom.max(y + body.size.height.trunc());
+    }
+    let canvas = box_at(
+        left - 1.0,
+        top - 1.0,
+        right - left + 2.0,
+        bottom - top + 2.0,
+    );
+    let Ok(before) = quality::inspect_loop_clearance(graph, OWNER, &RuntimeRouteContext) else {
+        return false;
+    };
+    // An unannotated child port may also slide on its existing face when the
+    // two rectangles already have enough common height for a straight wire.
+    for branch in &branches {
+        let e = &graph.edge_records[branch.edge.0 as usize];
+        let (child, parent) = (branch.child, branch.parent);
+        if (child == e.to && e.target_arrowhead_label.is_some())
+            || (child == e.from && e.source_arrowhead_label.is_some())
+        {
+            continue;
+        }
+        let direction = branch.orientation;
+        let current = route(graph, branch.edge);
+        let (child_tip, next) = fan_endpoint(e, &current, child);
+        let child_box = node_box(graph, child);
+        let parent_box = node_box(graph, parent);
+        if fan_face(child_box, child_tip, next) != direction.opposite() {
+            continue;
+        }
+        let lo = parent_box.origin.y.max(child_box.origin.y) + MARKER_PITCH / 2.0;
+        let hi = (parent_box.origin.y + parent_box.size.height)
+            .min(child_box.origin.y + child_box.size.height)
+            - MARKER_PITCH / 2.0;
+        if lo.ceil() > hi.floor() {
+            continue;
+        }
+        let y = ((lo + hi) / 2.0).round();
+        let mut x = parent_box.origin.x;
+        if direction == Orientation::Right {
+            x += parent_box.size.width;
+        }
+        let mut points = vec![Point { x, y }, Point { x: child_tip.x, y }];
+        if fan_face(parent_box, points[0], points[1]) != direction {
+            continue;
+        }
+        if e.to == parent {
+            points.reverse();
+        }
+        if manhattan_length(&points) > manhattan_length(&current) {
+            continue;
+        }
+        if tree_caption_lane_clear(graph, branch.edge, &points, canvas, &before) {
+            install(graph, branch.edge, &points);
+            return true;
+        }
+    }
+    for branch in &branches {
+        let e = &graph.edge_records[branch.edge.0 as usize];
+        let (child, direction) = (branch.child, branch.orientation);
+        let current = route(graph, branch.edge);
+        let (tip, next) = fan_endpoint(e, &current, child);
+        let child_box = node_box(graph, child);
+        let parent_box = node_box(graph, branch.parent);
+        let child_face = fan_face(child_box, tip, next);
+        if child_face != direction.opposite() {
+            continue;
+        }
+        // Rectangles supply three ports on each side, independent of body size.
+        for port in ports_by_orientation(graph, branch.parent, direction) {
+            for offset in [0.0, -MARKER_PITCH, MARKER_PITCH] {
+                let (mut first, mut last) = tree_edge_midpoints(parent_box, direction, port, tip);
+                first.x += offset;
+                last.x += offset;
+                if fan_face(parent_box, port, first) != direction
+                    || fan_face(child_box, tip, last) != child_face
+                    || first.y == last.y
+                {
+                    continue;
+                }
+                let mut points = vec![port, first, last, tip];
+                if e.to == branch.parent {
+                    points.reverse();
+                }
+                if manhattan_length(&points) > manhattan_length(&current) {
+                    continue;
+                }
+                if tree_caption_lane_clear(graph, branch.edge, &points, canvas, &before) {
+                    install(graph, branch.edge, &points);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

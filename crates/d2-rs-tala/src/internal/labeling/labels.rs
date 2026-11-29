@@ -260,25 +260,26 @@ pub(super) fn label_rect(
     })
 }
 
-fn arrowhead_height(enabled: bool, explicit: &Option<String>) -> f64 {
+fn arrowhead_height(enabled: bool, explicit: &Option<String>, stroke_width: f64) -> f64 {
     if !enabled {
         return 0.0;
     }
-    // d2target.Arrowhead.Dimensions at BaseConnection's two-pixel stroke.
-    // An enabled arrow without an explicit shape is D2's triangle default.
-    match explicit.as_deref().unwrap_or("triangle") {
-        "none" => 0.0,
-        "arrow" | "triangle" => 12.0,
-        "unfilled-triangle" => 15.0,
-        "line" => 16.0,
-        "filled-diamond" => 14.0,
-        "diamond" => 18.0,
-        "cross" => 17.0,
-        "filled-circle" | "circle" => 18.0,
-        "filled-box" | "box" => 16.0,
-        "cf-one" | "cf-many" | "cf-one-required" | "cf-many-required" => 18.0,
-        _ => 0.0,
-    }
+    // d2target.Arrowhead.Dimensions: base + max(MIN_ARROWHEAD_STROKE_WIDTH,
+    // stroke) * multiplier. An enabled arrow without an explicit shape is
+    // D2's triangle default.
+    let (base, multiplier) = match explicit.as_deref().unwrap_or("triangle") {
+        "arrow" | "triangle" => (4.0, 4.0),
+        "unfilled-triangle" => (7.0, 4.0),
+        "line" => (0.0, 8.0),
+        "filled-diamond" => (7.0, 3.5),
+        "diamond" => (9.0, 4.5),
+        "cross" => (7.0, 5.0),
+        "filled-circle" | "circle" => (8.0, 5.0),
+        "filled-box" | "box" => (6.0, 5.0),
+        "cf-one" | "cf-many" | "cf-one-required" | "cf-many-required" => (9.0, 4.5),
+        _ => return 0.0,
+    };
+    base + stroke_width.max(2.0) * multiplier
 }
 
 /// Recovered `Edge.GetPositionedArrowheadLabel`, including D2's deliberate
@@ -296,6 +297,32 @@ pub(super) fn arrowhead_label_rect_for_route(
     if route.len() < 2 {
         return None;
     }
+    // layoutgraph Edge.ArrowheadLabelTopLeft (v0.10.0): a reversed edge is
+    // measured in its authored orientation, with its own stroke width.
+    let reversed;
+    let (route, is_target, source, target) = if edge.reversed_for_layout {
+        reversed = route.iter().rev().copied().collect::<Vec<_>>();
+        (
+            &reversed[..],
+            !is_target,
+            (edge.target_arrow, &edge.target_arrowhead),
+            (edge.source_arrow, &edge.source_arrowhead),
+        )
+    } else {
+        (
+            route,
+            is_target,
+            (edge.source_arrow, &edge.source_arrowhead),
+            (edge.target_arrow, &edge.target_arrowhead),
+        )
+    };
+    // BaseConnection's stroke unless the edge style parses as an integer.
+    let stroke_width = edge
+        .style
+        .stroke_width
+        .as_deref()
+        .and_then(|value| value.parse::<i64>().ok())
+        .map_or(2.0, |value| value as f64);
 
     let width = label.size.width as i64 as f64;
     let height = label.size.height as i64 as f64;
@@ -329,23 +356,20 @@ pub(super) fn arrowhead_label_rect_for_route(
         percentage,
         width,
         height,
-        2.0,
+        stroke_width,
     )?;
 
     // d2target checks the destination arrow first for a target label, then
     // deliberately falls back to the source arrowhead.
     // Raw explicit strings participate in the source fallback test. An empty
     // target string has zero dimensions but still differs from "none".
-    let target_has_arrow = edge
-        .target_arrowhead
-        .as_deref()
-        .map_or(edge.target_arrow, |name| name != "none");
+    let target_has_arrow = target.1.as_deref().map_or(target.0, |name| name != "none");
     let arrow_height = if is_target && target_has_arrow {
-        arrowhead_height(edge.target_arrow, &edge.target_arrowhead)
+        arrowhead_height(target.0, target.1, stroke_width)
     } else {
-        arrowhead_height(edge.source_arrow, &edge.source_arrowhead)
+        arrowhead_height(source.0, source.1, stroke_width)
     };
-    let offset = (arrow_height / 2.0 + 2.0) - 1.0 - 5.0;
+    let offset = (arrow_height / 2.0 + 2.0) - stroke_width / 2.0 - 5.0;
     if offset > 0.0 {
         origin.x = label_mul_add(normal_x, offset, origin.x);
         origin.y = label_mul_add(normal_y, offset, origin.y);
