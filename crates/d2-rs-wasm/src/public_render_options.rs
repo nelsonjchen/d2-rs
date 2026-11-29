@@ -2,6 +2,7 @@
 //! d2wasm.CompileResponse.RenderOptions after d2lib configuration/defaults.
 use d2_rs_language::compiler::DiagramConfig;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 pub(super) const FIELDS: [&str; 15] = [
     "pad",
@@ -21,11 +22,10 @@ pub(super) const FIELDS: [&str; 15] = [
     "asciiMode",
 ];
 
-fn overrides(
-    supplied: Option<&Map<String, Value>>,
-    source: &std::collections::BTreeMap<String, String>,
-) -> Value {
-    if supplied.is_none() && source.is_empty() {
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn overrides(supplied: Option<&Value>, source: Option<&BTreeMap<String, String>>) -> Value {
+    let supplied = supplied.and_then(Value::as_object);
+    if supplied.is_none() && source.is_none_or(BTreeMap::is_empty) {
         return Value::Null;
     }
     [
@@ -41,7 +41,9 @@ fn overrides(
                     .get(&key.to_ascii_lowercase())
                     .cloned()
                     .unwrap_or(Value::Null),
-                None => source.get(key).map_or(Value::Null, |value| json!(value)),
+                None => source
+                    .and_then(|colors| colors.get(key))
+                    .map_or(Value::Null, |value| json!(value)),
             },
         )
     })
@@ -50,6 +52,49 @@ fn overrides(
 }
 
 pub(super) fn project(
+    options: &Map<String, Value>,
+    config: Option<&DiagramConfig>,
+) -> Map<String, Value> {
+    let mut output = Map::with_capacity(FIELDS.len());
+    for field in FIELDS {
+        let requested = options.get(field);
+        let value = match field {
+            "themeOverrides" => overrides(requested, config.map(|config| &config.theme_overrides)),
+            "darkThemeOverrides" => {
+                overrides(requested, config.map(|config| &config.dark_theme_overrides))
+            }
+            _ if let Some(value) = requested.filter(|value| !value.is_null()) => value.clone(),
+            "pad" => config.and_then(|config| config.pad).unwrap_or(100).into(),
+            "sketch" => config
+                .and_then(|config| config.sketch)
+                .unwrap_or(false)
+                .into(),
+            "center" => config
+                .and_then(|config| config.center)
+                .unwrap_or(false)
+                .into(),
+            "themeID" => config
+                .and_then(|config| config.theme_id)
+                .unwrap_or(0)
+                .into(),
+            "darkThemeID" => json!(config.and_then(|config| config.dark_theme_id)),
+            "scale" => json!(config.and_then(|config| config.scale)),
+            "forceAppendix" => json!(config.and_then(|config| config.force_appendix)),
+            "animateInterval" => json!(config.and_then(|config| config.animate_interval)),
+            _ => Value::Null,
+        };
+        output.insert(field.to_owned(), value);
+    }
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        serde_json::to_vec(&output).unwrap(),
+        serde_json::to_vec(&project_with_defaults(options, config)).unwrap(),
+    );
+    output
+}
+
+#[cfg(debug_assertions)]
+fn project_with_defaults(
     options: &Map<String, Value>,
     config: Option<&DiagramConfig>,
 ) -> Map<String, Value> {
@@ -84,7 +129,7 @@ pub(super) fn project(
         ("themeOverrides", &config.theme_overrides),
         ("darkThemeOverrides", &config.dark_theme_overrides),
     ] {
-        output.insert(key.into(), overrides(output[key].as_object(), source));
+        output.insert(key.into(), overrides(output.get(key), Some(source)));
     }
     output
 }

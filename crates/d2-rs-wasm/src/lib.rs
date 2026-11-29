@@ -1904,7 +1904,12 @@ fn compile_d2_public_request_json_impl(request_json: &str) -> Result<String, Sou
     if target.has_nonfinite_content_ratio() {
         return Ok(String::new());
     }
-    let files: BTreeMap<_, _> = options.files.iter().collect();
+    let files = PublicRequestFiles(&options.files);
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        serde_json::to_vec(&files).unwrap(),
+        serde_json::to_vec(&options.files.iter().collect::<BTreeMap<_, _>>()).unwrap(),
+    );
     serde_json::to_string(&PublicTargetResponse {
         fs: files,
         input_path: path,
@@ -2726,10 +2731,31 @@ impl TargetResponse {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicTargetResponse<'a> {
-    fs: BTreeMap<&'a String, &'a String>,
+    fs: PublicRequestFiles<'a>,
     input_path: &'a str,
     options: serde_json::Map<String, serde_json::Value>,
     target: TargetResponse,
+}
+
+struct PublicRequestFiles<'a>(&'a HashMap<String, String>);
+
+impl serde::Serialize for PublicRequestFiles<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.len() <= 1 {
+            serializer.collect_map(self.0)
+        } else {
+            serialize_sorted_request_files(self.0, serializer)
+        }
+    }
+}
+
+// Match Go's JSON object key order when the request contains multiple files.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn serialize_sorted_request_files<S: serde::Serializer>(
+    files: &HashMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&files.iter().collect::<BTreeMap<_, _>>(), serializer)
 }
 
 #[cold]
@@ -2784,15 +2810,38 @@ fn target_diagram_metadata(
     }
     let (board_name, root_label, is_root) =
         source_board_metadata_in(board_compiler, *board_root, target)?;
-    let empty = compiler::DiagramConfig::default();
-    let source_config = config.as_ref().unwrap_or(&empty);
+    let source_config = config.as_ref();
     let render_options = RenderOptions {
         target_root_label: root_label,
-        theme_id: options.theme_id.or(source_config.theme_id),
-        dark_theme_id: options.dark_theme_id.or(source_config.dark_theme_id),
+        theme_id: options
+            .theme_id
+            .or_else(|| source_config.and_then(|config| config.theme_id)),
+        dark_theme_id: options
+            .dark_theme_id
+            .or_else(|| source_config.and_then(|config| config.dark_theme_id)),
         ..Default::default()
     };
-    let sketch = options.sketch.or(source_config.sketch).unwrap_or(false);
+    let sketch = options
+        .sketch
+        .or_else(|| source_config.and_then(|config| config.sketch))
+        .unwrap_or(false);
+    #[cfg(debug_assertions)]
+    let empty = compiler::DiagramConfig::default();
+    #[cfg(debug_assertions)]
+    let previous_config = source_config.unwrap_or(&empty);
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        (
+            render_options.theme_id,
+            render_options.dark_theme_id,
+            sketch
+        ),
+        (
+            options.theme_id.or(previous_config.theme_id),
+            options.dark_theme_id.or(previous_config.dark_theme_id),
+            options.sketch.or(previous_config.sketch).unwrap_or(false),
+        ),
+    );
     let mut nonfinite_tween_ratio = false;
     let tween = tween
         .map(|tween| {
@@ -2853,7 +2902,9 @@ fn target_diagram_metadata(
         if let Some(fields) = value.as_object_mut() {
             // d2lib retains authored render config on the root target.
             // d2compiler replaces the transition duration with its compile override.
-            let duration = options.animate_duration.or(source_config.animate_duration);
+            let duration = options
+                .animate_duration
+                .or_else(|| source_config.and_then(|config| config.animate_duration));
             #[cfg(debug_assertions)]
             let previous = {
                 let mut previous = fields.clone();
@@ -2861,13 +2912,20 @@ fn target_diagram_metadata(
                     [
                         (
                             "animateInterval",
-                            serde_json::json!(source_config.animate_interval),
+                            serde_json::json!(previous_config.animate_interval),
                         ),
-                        ("animateDuration", serde_json::json!(duration)),
-                        ("scale", serde_json::json!(source_config.scale)),
+                        (
+                            "animateDuration",
+                            serde_json::json!(
+                                options
+                                    .animate_duration
+                                    .or(previous_config.animate_duration)
+                            ),
+                        ),
+                        ("scale", serde_json::json!(previous_config.scale)),
                         (
                             "forceAppendix",
-                            serde_json::json!(source_config.force_appendix),
+                            serde_json::json!(previous_config.force_appendix),
                         ),
                     ]
                     .into_iter()
@@ -2876,16 +2934,19 @@ fn target_diagram_metadata(
                 );
                 previous
             };
-            if let Some(interval) = source_config.animate_interval {
+            if let Some(interval) = source_config.and_then(|config| config.animate_interval) {
                 fields.insert("animateInterval".to_owned(), interval.into());
             }
             if let Some(duration) = duration {
                 fields.insert("animateDuration".to_owned(), duration.into());
             }
-            if let Some(scale) = source_config.scale.and_then(serde_json::Number::from_f64) {
+            if let Some(scale) = source_config
+                .and_then(|config| config.scale)
+                .and_then(serde_json::Number::from_f64)
+            {
                 fields.insert("scale".to_owned(), scale.into());
             }
-            if let Some(force_appendix) = source_config.force_appendix {
+            if let Some(force_appendix) = source_config.and_then(|config| config.force_appendix) {
                 fields.insert("forceAppendix".to_owned(), force_appendix.into());
             }
             #[cfg(debug_assertions)]
