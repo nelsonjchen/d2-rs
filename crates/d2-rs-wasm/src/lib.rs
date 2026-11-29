@@ -2832,22 +2832,44 @@ fn target_diagram_metadata(
             // d2lib retains authored render config on the root target.
             // d2compiler replaces the transition duration with its compile override.
             let duration = options.animate_duration.or(source_config.animate_duration);
-            fields.extend(
-                [
-                    (
-                        "animateInterval",
-                        serde_json::json!(source_config.animate_interval),
-                    ),
-                    ("animateDuration", serde_json::json!(duration)),
-                    ("scale", serde_json::json!(source_config.scale)),
-                    (
-                        "forceAppendix",
-                        serde_json::json!(source_config.force_appendix),
-                    ),
-                ]
-                .into_iter()
-                .filter(|(_, value)| !value.is_null())
-                .map(|(key, value)| (key.to_owned(), value)),
+            #[cfg(debug_assertions)]
+            let previous = {
+                let mut previous = fields.clone();
+                previous.extend(
+                    [
+                        (
+                            "animateInterval",
+                            serde_json::json!(source_config.animate_interval),
+                        ),
+                        ("animateDuration", serde_json::json!(duration)),
+                        ("scale", serde_json::json!(source_config.scale)),
+                        (
+                            "forceAppendix",
+                            serde_json::json!(source_config.force_appendix),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(key, value)| (key.to_owned(), value)),
+                );
+                previous
+            };
+            if let Some(interval) = source_config.animate_interval {
+                fields.insert("animateInterval".to_owned(), interval.into());
+            }
+            if let Some(duration) = duration {
+                fields.insert("animateDuration".to_owned(), duration.into());
+            }
+            if let Some(scale) = source_config.scale.and_then(serde_json::Number::from_f64) {
+                fields.insert("scale".to_owned(), scale.into());
+            }
+            if let Some(force_appendix) = source_config.force_appendix {
+                fields.insert("forceAppendix".to_owned(), force_appendix.into());
+            }
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(
+                serde_json::to_vec(fields).unwrap(),
+                serde_json::to_vec(&previous).unwrap()
             );
         }
         Some(value)
@@ -3327,7 +3349,7 @@ struct TargetEdgeEntry<'a> {
     arrows: d2_rs_core::EdgeArrows,
     arrowheads: std::borrow::Cow<'a, d2_rs_core::EdgeArrowheads>,
     label: Option<&'a d2_rs_core::EdgeLabel>,
-    style: std::borrow::Cow<'a, d2_rs_core::EdgeStyle>,
+    style: TargetEdgeStyle<'a>,
     link: Option<&'a String>,
     tooltip: Option<&'a String>,
     icon: Option<&'a String>,
@@ -3338,6 +3360,24 @@ struct TargetEdgeEntry<'a> {
 
 struct TargetEdges<'a>(&'a Graph);
 
+struct TargetEdgeStyle<'a>(Option<&'a d2_rs_core::EdgeStyle>);
+
+impl serde::Serialize for TargetEdgeStyle<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(style) = self.0 {
+            style.serialize(serializer)
+        } else {
+            serialize_default_edge_style(serializer)
+        }
+    }
+}
+
+// Legacy graph records can have fewer style entries than edges.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn serialize_default_edge_style<S: serde::Serializer>(serializer: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&d2_rs_core::EdgeStyle::default(), serializer)
+}
+
 impl serde::Serialize for TargetEdges<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use std::borrow::Cow;
@@ -3347,7 +3387,7 @@ impl serde::Serialize for TargetEdges<'_> {
         }
         serializer.collect_seq(graph.edges.iter().enumerate().map(|(index, edge)| {
             let id = d2_rs_core::EdgeId(index as u32);
-            TargetEdgeEntry {
+            let entry = TargetEdgeEntry {
                 index,
                 source_index: graph.edge_index(id),
                 abs_id: d2_rs_core::edge_abs_id(graph, id),
@@ -3359,10 +3399,7 @@ impl serde::Serialize for TargetEdges<'_> {
                     .get(index)
                     .map_or_else(|| Cow::Owned(Default::default()), Cow::Borrowed),
                 label: present(&graph.edge_labels, index),
-                style: graph
-                    .edge_styles
-                    .get(index)
-                    .map_or_else(|| Cow::Owned(Default::default()), Cow::Borrowed),
+                style: TargetEdgeStyle(graph.edge_styles.get(index)),
                 link: present(&graph.edge_links, index),
                 tooltip: present(&graph.edge_tooltips, index),
                 icon: present(&graph.edge_icons, index),
@@ -3373,7 +3410,19 @@ impl serde::Serialize for TargetEdges<'_> {
                     .copied()
                     .unwrap_or_default(),
                 is_curve: graph.edge_is_curves.get(index).copied().unwrap_or(false),
+            };
+            #[cfg(debug_assertions)]
+            {
+                let previous = graph
+                    .edge_styles
+                    .get(index)
+                    .map_or_else(|| Cow::Owned(Default::default()), Cow::Borrowed);
+                debug_assert_eq!(
+                    serde_json::to_vec(previous.as_ref()).unwrap(),
+                    serde_json::to_vec(&entry.style).unwrap()
+                );
             }
+            entry
         }))
     }
 }
