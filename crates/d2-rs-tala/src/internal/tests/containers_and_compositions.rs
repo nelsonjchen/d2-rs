@@ -39,7 +39,7 @@
         });
         let mut low = Point::default();
         let mut high = Point { x: 177.0, y: 88.0 };
-        ArenaGraph::expand_for_child_labels(&mut low, &mut high, arena.nodes.iter());
+        ArenaGraph::expand_for_child_labels(&mut low, &mut high, None, arena.nodes.iter());
         assert_eq!(low, Point { x: -13.0, y: 0.0 });
         assert_eq!(high, Point { x: 177.0, y: 88.0 });
         // Touching either boundary permits expansion on both sides.
@@ -49,7 +49,7 @@
             .unwrap()
             .width = 500.0;
         low = Point::default();
-        ArenaGraph::expand_for_child_labels(&mut low, &mut high, arena.nodes.iter());
+        ArenaGraph::expand_for_child_labels(&mut low, &mut high, None, arena.nodes.iter());
         assert_eq!(low, Point { x: -245.0, y: 0.0 });
         assert_eq!(high, Point { x: 255.0, y: 88.0 });
     }

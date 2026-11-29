@@ -1975,6 +1975,31 @@ fn compile_source_target(
             Ok(())
         },
     )?;
+    if let Some(transitions) = board_transitions(animation.as_ref(), options, root.config.as_ref())
+    {
+        let root_parts = target_root_parts(target)?;
+        let graphs = std::iter::once((
+            root_parts.clone(),
+            d2_rs_render::transition_graph(&root.graph),
+        ))
+        .chain(boards.iter().map(|board| {
+            (
+                board.path_parts.clone(),
+                d2_rs_render::transition_graph(&board.graph.graph),
+            )
+        }))
+        .collect();
+        sample_metadata_transitions(
+            &root_parts,
+            &mut root.diagram,
+            boards
+                .iter_mut()
+                .map(|board| (board.path_parts.as_slice(), &mut board.graph.diagram))
+                .collect(),
+            graphs,
+            &transitions,
+        )?;
+    }
     // The formatter mutates nodes shared with the IR. Finish layout before
     // formatting, then encode children after formatting their shared names.
     let (ast, formatted_source) = source_ast_raw(&mut board_context, parsed_ast, target)?;
@@ -2073,8 +2098,8 @@ fn render_public_source_svg(
     raw_options_json: Option<&str>,
     fonts: Option<CustomFonts>,
 ) -> Result<Option<String>, SourceCompileError> {
-    let (context, _) =
-        compile_source_with_ast(source, options, Some(public_svg_animation(options)))?;
+    let animation = public_svg_animation(options);
+    let (context, _) = compile_source_with_ast(source, options, Some(animation))?;
     let initial_usage = context.0.variable_expansion_usage().1;
     let paths = target_board_paths(&context, options);
     let target = options.target.as_deref();
@@ -2103,8 +2128,20 @@ fn render_public_source_svg(
     if fonts.is_some() {
         root.custom_fonts.clear();
     }
+    let transitions = board_transitions(Some(&animation), options, layout.4.as_ref());
+    let root_parts = target_root_parts(target)?;
+    let mut graphs = Vec::new();
+    if transitions.is_some() {
+        graphs.push((
+            root_parts.clone(),
+            d2_rs_render::transition_graph(&layout.0),
+        ));
+    }
     drop(layout);
     let diagram = if paths.is_empty() {
+        if let Some(transitions) = &transitions {
+            sample_metadata_transitions(&root_parts, &mut root, Vec::new(), graphs, transitions)?;
+        }
         serde_json::to_string(&root)
     } else {
         let mut boards = Vec::with_capacity(paths.len());
@@ -2122,10 +2159,25 @@ fn render_public_source_svg(
                     .ok_or_else(|| "board path has no components".to_owned())?;
                 let diagram =
                     target_diagram_metadata(&layout, options, Some(&path), &context, mode)?;
+                if transitions.is_some() {
+                    graphs.push((parts.clone(), d2_rs_render::transition_graph(&layout.0)));
+                }
                 boards.push((parts, diagram));
                 Ok(())
             },
         )?;
+        if let Some(transitions) = &transitions {
+            sample_metadata_transitions(
+                &root_parts,
+                &mut root,
+                boards
+                    .iter_mut()
+                    .map(|(parts, diagram)| (parts.as_slice(), diagram))
+                    .collect(),
+                graphs,
+                transitions,
+            )?;
+        }
         serde_json::to_string(&render_diagram_tree(root, boards))
     }
     .map_err(|error| error.to_string())?;
@@ -2142,16 +2194,16 @@ fn render_public_source_svg(
         .map_err(SourceCompileError::from)
 }
 
-struct RenderDiagramTree {
-    board: TargetDiagramMetadata,
+struct RenderDiagramTree<B> {
+    board: B,
     children: BTreeMap<String, Vec<Self>>,
 }
 
-impl serde::Serialize for RenderDiagramTree {
+impl<B: std::borrow::Borrow<TargetDiagramMetadata>> serde::Serialize for RenderDiagramTree<B> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
         let mut map = serializer.serialize_map(None)?;
-        self.board.serialize_fields(&mut map)?;
+        self.board.borrow().serialize_fields(&mut map)?;
         for (kind, descendants) in &self.children {
             map.serialize_entry(kind, descendants)?;
         }
@@ -2159,13 +2211,10 @@ impl serde::Serialize for RenderDiagramTree {
     }
 }
 
-fn render_diagram_tree(
-    root: TargetDiagramMetadata,
-    boards: Vec<(Vec<String>, TargetDiagramMetadata)>,
-) -> RenderDiagramTree {
+fn render_diagram_tree<B>(root: B, boards: Vec<(Vec<String>, B)>) -> RenderDiagramTree<B> {
     // Board paths are in preorder. Assemble children before their parent and
     // restore source order in each of the layer, scenario and step arrays.
-    let mut children: HashMap<Vec<String>, BTreeMap<String, Vec<RenderDiagramTree>>> =
+    let mut children: HashMap<Vec<String>, BTreeMap<String, Vec<RenderDiagramTree<B>>>> =
         HashMap::new();
     let root = (Vec::new(), root);
     let mut diagrams = boards.into_iter().rev().chain(std::iter::once(root));
@@ -2425,7 +2474,18 @@ struct TargetDiagramMetadata {
     legend: Option<serde_json::Value>,
     diagram_config: Option<serde_json::Value>,
     /// d2lib.compileBoard's incoming step samples and their duration.
-    tween: Option<(i64, Vec<serde_json::Value>)>,
+    tween: Option<(i64, Vec<Box<serde_json::value::RawValue>>)>,
+    /// The post-layout transition fields that d2lib.sampleBoardTransitions
+    /// writes on the target diagram, never on its d2graph.Graph.
+    transitions: SampledTransitions,
+}
+
+#[derive(Default)]
+struct SampledTransitions {
+    is_folder_only: Option<bool>,
+    frame_ends_ms: Vec<i64>,
+    grid_motion: bool,
+    layout_continuity: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -2579,7 +2639,147 @@ fn target_diagram_metadata(
         legend,
         diagram_config,
         tween,
+        transitions: SampledTransitions::default(),
     })
+}
+
+/// d2lib.compileInput samples post-layout step transitions when the compiled
+/// animate-duration is positive and the request animates: AnimateTweens when
+/// set, otherwise a positive source interval (d2lib/d2.go:126-136).
+fn board_transitions(
+    animation: Option<&compiler::SourceAnimation>,
+    options: &SourceLayoutOptions,
+    config: Option<&compiler::DiagramConfig>,
+) -> Option<d2_rs_render::BoardTransitions> {
+    let duration_ms = options
+        .animate_duration
+        .or_else(|| config.and_then(|config| config.animate_duration))
+        .filter(|duration| *duration > 0)?;
+    let animated = animation
+        .and_then(|animation| animation.enabled)
+        .unwrap_or_else(|| {
+            config
+                .and_then(|config| config.animate_interval)
+                .is_some_and(|interval| interval > 0)
+        });
+    if !animated {
+        return None;
+    }
+    let engine = options
+        .engine
+        .as_deref()
+        .or_else(|| config.and_then(|config| config.layout_engine.as_deref()));
+    Some(d2_rs_render::BoardTransitions {
+        duration_ms,
+        sketch: options
+            .sketch
+            .or_else(|| config.and_then(|config| config.sketch))
+            .unwrap_or(false),
+        structural: engine.is_some_and(|engine| engine.eq_ignore_ascii_case("tala")),
+        // d2lib's ink planner measures struck words with a fresh default
+        // ruler (ink_transitions.go:42), not the request's custom fonts.
+        custom_fonts: CustomFonts::default(),
+    })
+}
+
+/// The board path of the selected render root; `*` and `.*` include children.
+fn target_root_parts(target: Option<&str>) -> Result<Vec<String>, String> {
+    match target {
+        None | Some("") | Some("*") => Ok(Vec::new()),
+        Some(target) => {
+            let target = target.strip_suffix(".*").unwrap_or(target);
+            d2_rs_language::parse_key(target.as_bytes())
+                .ok()
+                .and_then(|key| key.string_ida())
+                .ok_or_else(|| format!("invalid board path {target:?}"))
+        }
+    }
+}
+
+/// d2lib.sampleBoardTransitions over the exported board tree. Boards are in
+/// preorder with their full paths; the sampled transition fields are copied
+/// back to each board's diagram (d2lib/grid_steps.go:37), the shared
+/// `d2_rs_render::sampled_target_tree` sampler the CLI uses.
+fn sample_metadata_transitions(
+    root_parts: &[String],
+    root: &mut TargetDiagramMetadata,
+    boards: Vec<(&[String], &mut TargetDiagramMetadata)>,
+    graphs: Vec<(
+        Vec<String>,
+        d2_rs_render::target::transitions::TransitionGraph,
+    )>,
+    transitions: &d2_rs_render::BoardTransitions,
+) -> Result<(), String> {
+    // Each board's (wrapper, index) steps from the root, in the order
+    // render_diagram_tree assembles the target tree.
+    type Location = Vec<(String, usize)>;
+    let mut locations: HashMap<&[String], Location> = HashMap::from([(&[][..], Vec::new())]);
+    let mut sibling_counts: HashMap<(&[String], &str), usize> = HashMap::new();
+    let mut board_locations = Vec::with_capacity(boards.len());
+    for (parts, _) in &boards {
+        let [parent @ .., kind, _] = &parts[..] else {
+            return Err("board path has no components".to_owned());
+        };
+        let mut location = locations
+            .get(parent)
+            .cloned()
+            .ok_or_else(|| format!("board {parts:?} has no parent"))?;
+        let index = sibling_counts.entry((parent, kind)).or_default();
+        location.push((kind.clone(), *index));
+        *index += 1;
+        locations.insert(parts, location.clone());
+        board_locations.push(location);
+    }
+    let json = serde_json::to_vec(&render_diagram_tree(
+        &*root,
+        boards
+            .iter()
+            .map(|(parts, board)| (parts.to_vec(), &**board))
+            .collect(),
+    ))
+    .map_err(|error| error.to_string())?;
+    let mut diagram = d2_rs_render::target::TargetDiagram::decode_json(&json)
+        .map_err(|error| error.to_string())?
+        .ok_or("null animation target")?;
+    drop(json);
+    let graph = d2_rs_render::target::transitions::TransitionGraph::tree(root_parts, graphs)
+        .unwrap_or_default();
+    d2_rs_render::target::transitions::sample_board_transitions_with_fonts(
+        &mut diagram,
+        &graph,
+        transitions.duration_ms,
+        d2_rs_render::target::transitions::MAX_RENDER_TARGET_BOARDS,
+        transitions.sketch,
+        transitions.structural,
+        &transitions.custom_fonts,
+    )?;
+    let apply = |board: &mut TargetDiagramMetadata, location: &Location| {
+        let sampled = location
+            .iter()
+            .try_fold(&diagram, |node, (kind, index)| {
+                node.wrapper_boards(kind).get(*index)?.as_ref()
+            })
+            .ok_or("sampled board missing")?;
+        let (duration, ends, grid_motion, layout_continuity) = sampled.sampled_transition();
+        board.transitions = SampledTransitions {
+            is_folder_only: Some(sampled.is_folder_only()),
+            frame_ends_ms: ends.to_vec(),
+            grid_motion,
+            layout_continuity,
+        };
+        let frames = sampled
+            .tween_samples()
+            .map(serde_json::value::to_raw_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        board.tween = (!frames.is_empty()).then_some((duration, frames));
+        Ok::<(), String>(())
+    };
+    apply(root, &Vec::new())?;
+    for ((_, board), location) in boards.into_iter().zip(&board_locations) {
+        apply(board, location)?;
+    }
+    Ok(())
 }
 
 /// Lay out each incoming step sample the compiler recorded for this board,
@@ -2595,7 +2795,7 @@ fn board_tween_samples(
     sketch: bool,
     mode: SourceLayoutMode,
     board_name: &str,
-) -> Result<Option<(i64, Vec<serde_json::Value>)>, String> {
+) -> Result<Option<(i64, Vec<Box<serde_json::value::RawValue>>)>, String> {
     if !compiler.has_step_tweens() {
         return Ok(None);
     }
@@ -2638,7 +2838,7 @@ fn board_tween_samples(
             fields.remove("config");
             fields.remove("explicitDefaultStrokeWidths");
         }
-        frames.push(sample);
+        frames.push(serde_json::value::to_raw_value(&sample).map_err(|error| error.to_string())?);
     }
     compiler.restore_variable_expansion_used(used);
     Ok(Some((tween.duration_ms, frames)))
@@ -2879,7 +3079,13 @@ impl serde::Serialize for TargetDiagramMetadata {
 impl TargetDiagramMetadata {
     fn serialize_fields<M: serde::ser::SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
         map.serialize_entry("name", &self.board_name)?;
-        map.serialize_entry("isFolderOnly", &self.is_folder_only)?;
+        map.serialize_entry(
+            "isFolderOnly",
+            &self
+                .transitions
+                .is_folder_only
+                .unwrap_or(self.is_folder_only),
+        )?;
         map.serialize_entry("fontFamily", self.font_family)?;
         map.serialize_entry("monoFontFamily", "SourceCodePro")?;
         map.serialize_entry("root", &self.target_root)?;
@@ -2898,6 +3104,15 @@ impl TargetDiagramMetadata {
         if let Some((duration_ms, frames)) = &self.tween {
             map.serialize_entry("tweenFrames", frames)?;
             map.serialize_entry("tweenDurationMS", duration_ms)?;
+        }
+        if !self.transitions.frame_ends_ms.is_empty() {
+            map.serialize_entry("tweenFrameEndsMS", &self.transitions.frame_ends_ms)?;
+        }
+        if self.transitions.grid_motion {
+            map.serialize_entry("gridMotion", &true)?;
+        }
+        if self.transitions.layout_continuity {
+            map.serialize_entry("layoutContinuity", &true)?;
         }
         if let Some(config) = &self.diagram_config {
             map.serialize_entry("config", config)?;
@@ -5461,6 +5676,29 @@ mod public_compile_motion_tests {
                 "{widths:?}"
             );
         }
+    }
+
+    #[test]
+    fn public_compile_samples_grid_step_motion_after_layout() {
+        // d2lib.compileInput runs sampleBoardTransitions on the laid-out
+        // diagram (d2.go:126-136): a cell leaving a grid moves the survivors,
+        // so the step gains grid motion samples (grid_steps.go:51).
+        let response = compile(
+            "vars: {d2-config: {animate-interval: 1s; animate-duration: 400ms}}\n\
+             grid-columns: 1\na\nb\nsteps: {s: {a: null}}\n",
+        );
+        let mut boards = Vec::new();
+        collect(&response, &mut boards, &|fields| {
+            fields.get("gridMotion") == Some(&serde_json::json!(true))
+        });
+        assert_eq!(boards.len(), 1, "{response}");
+        let step = boards[0];
+        assert_eq!(step["name"], "s");
+        assert_eq!(step["tweenDurationMS"], 400);
+        assert!(!step["tweenFrames"].as_array().unwrap().is_empty());
+        // The sampler marks diagrams only; the source graph keeps its own
+        // folder flag and the root board has no incoming transition.
+        assert!(response["diagram"].get("gridMotion").is_none());
     }
 
     #[test]

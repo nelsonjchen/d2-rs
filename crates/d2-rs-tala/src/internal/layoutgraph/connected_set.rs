@@ -266,6 +266,10 @@ impl ArenaGraph {
             .is_some_and(|target| {
                 target == "all" || target == self.connected_node_id(start).to_string()
             });
+        // Membership marks for the source-order subset test and the merged
+        // order's de-duplication, by walk index and stamped per use, instead
+        // of two ordered sets per container per walk.
+        let child_marks = std::cell::RefCell::new((vec![0u32; self.nodes.len() * 2], 0u32));
         let child_views = |n| {
             let active = self
                 .container_node_order(Some(n))
@@ -273,39 +277,51 @@ impl ArenaGraph {
                 .map(|child| ConnectedNode::Active(view.owner(child)))
                 .collect::<Vec<_>>();
             let container = view.retained(n);
-            let active_children = active.iter().copied().collect::<BTreeSet<_>>();
-            let Some(connected_order) = self
+            let Some(source) = self
                 .connected_container_child_order
                 .get(&self.connected_node_id(container))
-                // Go's retained Graph.Containers slice can preserve a
-                // different child order from the reprojected active vector.
-                // Use that order when it accounts for every active child,
-                // including a retained extracted child. A partial stale
-                // source list must not reorder or omit the live children.
-                .filter(|source| {
-                    let source_children = source
-                        .iter()
-                        .filter_map(|child_id| node_by_tala_id().get(child_id))
-                        .map(|&child| ConnectedNode::Active(view.owner(child)))
-                        .collect::<BTreeSet<_>>();
-                    active_children.is_subset(&source_children)
-                })
             else {
                 return active;
             };
+            let mut marks = child_marks.borrow_mut();
+            let (marks, stamp) = &mut *marks;
+            // Go's retained Graph.Containers slice can preserve a
+            // different child order from the reprojected active vector.
+            // Use that order when it accounts for every active child,
+            // including a retained extracted child. A partial stale
+            // source list must not reorder or omit the live children.
+            *stamp += 1;
+            let in_source = *stamp;
+            for child_id in source {
+                if let Some(&child) = node_by_tala_id().get(child_id) {
+                    marks[ConnectedWalkView::index(ConnectedNode::Active(view.owner(child)))] =
+                        in_source;
+                }
+            }
+            if !active
+                .iter()
+                .all(|&child| marks[ConnectedWalkView::index(child)] == in_source)
+            {
+                return active;
+            }
+            *stamp += 1;
+            let seen = *stamp;
             let mut ordered = Vec::with_capacity(active.len());
-            let mut seen = BTreeSet::new();
-            for &child_tala_id in connected_order {
+            for &child_tala_id in source {
                 let Some(&child) = node_by_tala_id().get(&child_tala_id) else {
                     continue;
                 };
                 let child = ConnectedNode::Active(view.owner(child));
-                if seen.insert(child) {
+                let mark = &mut marks[ConnectedWalkView::index(child)];
+                if *mark != seen {
+                    *mark = seen;
                     ordered.push(child);
                 }
             }
             for child in active {
-                if seen.insert(child) {
+                let mark = &mut marks[ConnectedWalkView::index(child)];
+                if *mark != seen {
+                    *mark = seen;
                     ordered.push(child);
                 }
             }

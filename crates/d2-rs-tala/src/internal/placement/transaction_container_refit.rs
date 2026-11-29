@@ -30,12 +30,15 @@ impl ArenaGraph {
         let (mut low, mut high) = self
             .fixed_node_bounds(&children)
             .expect("runtime error: invalid memory address or nil pointer dereference");
+        let wide_automatic = self.nodes[container.0 as usize].needs_automatic_caption_room(
+            children.iter().map(|&child| &self.nodes[child.0 as usize]),
+        );
         for &child in &children {
             let node = &self.nodes[child.0 as usize];
             let position = self.position(child).expect("positioned child");
             if let Some(label) = node.label_size {
                 if (position.x == low.x || position.x + node.rect.size.width == high.x)
-                    && label.width > node.rect.size.width
+                    && node.needs_centered_label_width(wide_automatic)
                 {
                     low.x = low
                         .x

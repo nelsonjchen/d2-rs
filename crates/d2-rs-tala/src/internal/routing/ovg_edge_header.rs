@@ -103,13 +103,32 @@ impl<T: SlotValue> EdgeHeader<T> {
             )
             .expect("OVG edge pointer slice capacity");
             let mut slots = vec![None; capacity].into_boxed_slice();
-            // A retained copy's stored form is the slot itself; copy straight
-            // from one borrow of the old backing.
-            self.with_slots(|old| {
-                for (slot, value) in slots.iter_mut().zip(old) {
-                    slot.clone_from(value);
+            let len = self.len();
+            match self.backing.take().map(Arc::try_unwrap) {
+                // No other header aliases the old array, so nothing can
+                // observe it after growth: move its live slots instead of
+                // copying each handle and dropping the original.
+                Some(Ok(old)) => {
+                    let old = old
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (slot, value) in slots.iter_mut().zip(old.into_vec().into_iter().take(len))
+                    {
+                        *slot = value;
+                    }
                 }
-            });
+                // A retained copy's stored form is the slot itself; copy
+                // straight from one borrow of the shared old backing.
+                Some(Err(old)) => {
+                    let old = old
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (slot, value) in slots.iter_mut().zip(&old[..len]) {
+                        slot.clone_from(value);
+                    }
+                }
+                None => {}
+            }
             self.backing = Some(Arc::new(GoCell::new(slots)));
             self.capacity = u32::try_from(capacity).expect("OVG edge pointer slice capacity");
         }
@@ -187,5 +206,38 @@ mod tests {
         assert_eq!(old.iter_slots().next(), Some(Some(10)));
         assert_eq!(current.iter_slots().next(), Some(None));
         assert!(!captured.is_nil());
+    }
+
+    /// Growth of an unaliased backing moves its live slots; an aliased one
+    /// copies them. Both publish the same slots, length and Go capacity, and
+    /// a header captured before growth keeps the old contents.
+    #[test]
+    fn growth_preserves_slots_whether_or_not_the_backing_is_aliased() {
+        let mut unaliased = EdgeHeader::<usize>::default();
+        let mut aliased = EdgeHeader::<usize>::default();
+        let mut captures = Vec::new();
+        for value in 0..40 {
+            if aliased.len() == aliased.capacity() {
+                captures.push((aliased.clone(), aliased.len()));
+            }
+            unaliased.push(value);
+            aliased.push(value);
+            assert_eq!(unaliased.len(), aliased.len());
+            assert_eq!(unaliased.capacity(), aliased.capacity());
+            assert_eq!(
+                unaliased.iter_slots().collect::<Vec<_>>(),
+                (0..=value).map(Some).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                aliased.iter_slots().collect::<Vec<_>>(),
+                unaliased.iter_slots().collect::<Vec<_>>()
+            );
+        }
+        for (captured, len) in captures {
+            assert_eq!(
+                captured.iter_slots().collect::<Vec<_>>(),
+                (0..len).map(Some).collect::<Vec<_>>()
+            );
+        }
     }
 }

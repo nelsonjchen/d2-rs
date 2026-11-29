@@ -118,13 +118,15 @@ pub(super) fn external_label_position(label: ExternalLabel) -> LabelPosition {
 ///
 /// Multiple and 3D shapes extend to the right and above their ordinary shape
 /// box. Bounds, inside placement, and edge tracing all consume this node-level
-/// geometry carrier.
+/// geometry carrier. v0.10.0 node.go makes `threeDOffset` the untyped integer
+/// constant 15, so a 3D hexagon's `threeDOffset / 2` is the integer 7, the
+/// height the SVG renderer paints for the back face.
 pub(super) fn modifier_element_adjustments(node: &ArenaNode) -> (f64, f64) {
     if node.is_3d {
         (
             15.0,
             if node.shape == ShapeKind::Hexagon {
-                7.5
+                7.0
             } else {
                 15.0
             },
@@ -274,7 +276,21 @@ impl ArenaGraph {
             .iter()
             .map(|node| Some((node, node.position?)))
             .collect::<Option<Vec<_>>>()?;
-        Some(Self::positioned_node_bounds(&boxes, true, |_, _, _| 64.0))
+        // Node.OutsideIconReserve: a fixed exterior icon reserves its painted
+        // size when its owner is the only node of its container. These views
+        // hold one container's retained children, so count the siblings that
+        // share the node's captured parent.
+        Some(Self::positioned_node_bounds(
+            &boxes,
+            true,
+            |_, node, position| {
+                let siblings = nodes
+                    .iter()
+                    .filter(|other| other.scoring_container_parent == node.scoring_container_parent)
+                    .count();
+                node.icon_spacing_size(position, siblings == 1)
+            },
+        ))
     }
 
     /// NodeBoundingBox(node, nil): body corner rounding, then modifier and
@@ -1036,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn three_dimensional_hexagon_uses_half_of_the_floating_offset() {
+    fn three_dimensional_hexagon_uses_integer_half_of_the_offset() {
         let mut input = Graph::default();
         input.add_node(crate::Node::new(
             "hex",
@@ -1050,10 +1066,10 @@ mod tests {
         graph.nodes[0].shape = ShapeKind::Hexagon;
         graph.nodes[0].is_3d = true;
         graph.nodes[0].is_multiple = true;
-        assert_eq!(modifier_element_adjustments(&graph.nodes[0]), (15.0, 7.5));
+        assert_eq!(modifier_element_adjustments(&graph.nodes[0]), (15.0, 7.0));
         assert_eq!(
             graph.ordinary_node_bounds(&[NodeId(0)]),
-            Some((Point { x: 0.0, y: -7.5 }, Point { x: 115.0, y: 80.0 }))
+            Some((Point { x: 0.0, y: -7.0 }, Point { x: 115.0, y: 80.0 }))
         );
     }
 

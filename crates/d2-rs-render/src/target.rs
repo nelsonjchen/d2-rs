@@ -605,6 +605,27 @@ impl TargetDiagram {
     pub fn is_folder_only(&self) -> bool {
         self.is_folder_only
     }
+    /// The child boards of one wrapper (`layers`, `scenarios` or `steps`),
+    /// in order and including nil entries.
+    pub fn wrapper_boards(&self, wrapper: &str) -> &[Option<TargetDiagram>] {
+        match wrapper {
+            "layers" => self.layers.as_deref(),
+            "scenarios" => self.scenarios.as_deref(),
+            "steps" => self.steps.as_deref(),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+    /// The fields d2lib.sampleBoardTransitions writes on a board: its sample
+    /// duration, exclusive sample end offsets, grid motion and continuity.
+    pub fn sampled_transition(&self) -> (i64, &[i64], bool, bool) {
+        (
+            self.tween_duration_ms,
+            self.tween_frame_ends_ms.as_deref().unwrap_or_default(),
+            self.grid_motion,
+            self.layout_continuity,
+        )
+    }
 }
 
 fn position(s: &str) -> LabelPosition {

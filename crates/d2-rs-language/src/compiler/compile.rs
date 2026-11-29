@@ -416,6 +416,7 @@ impl Compiler {
         let null = value.null.is_some();
         self.set_primary_with_order(field, value, order.clone());
         if null && let Node::Field(f) = self.arena.node_mut(field) {
+            self.has_template_null = true;
             // A null inside vars remains a value so it can shadow a variable
             // from an outer scope.
             f.template_null = Some(order);
@@ -427,9 +428,14 @@ impl Compiler {
         value: ast::ScalarBox,
         order: FieldOrder,
     ) {
-        let scalar = self
-            .arena
-            .insert(Some(field), Node::Scalar(Scalar { value, order }));
+        let scalar = self.arena.insert(
+            Some(field),
+            Node::Scalar(Scalar {
+                value,
+                order,
+                ..Default::default()
+            }),
+        );
         match self.arena.node_mut(field) {
             Node::Field(f) => f.primary = Some(scalar),
             Node::Edge(e) => e.primary = Some(scalar),
@@ -452,15 +458,14 @@ impl Compiler {
             && let Some(map) = self.arena.parent_map(field)
             && !self.arena.is_var(map)
         {
+            self.record_spread_property_clear(map, field, &key);
+            if self.keep_child_after_glob_deletion(field, &context) {
+                return;
+            }
             if self.arena.parent_edge(map).is_some() {
-                self.record_spread_property_clear(map, field, &key);
                 self.clear_edge_property(map, field);
             } else {
-                let Node::Field(f) = self.arena.node(field) else {
-                    unreachable!()
-                };
-                let name = ast::ByteString::from(f.name.scalar_bytes());
-                self.arena.delete_field(map, &[name]);
+                self.arena.delete_field_node(map, field);
             }
             return;
         }

@@ -128,6 +128,7 @@ impl Arena {
     }
     /// Go Map.nestDeclarationOrder.
     pub fn nest_map_declaration_order(&mut self, map: NodeId, site: &FieldOrder) {
+        self.nest_edge_rules(map, site);
         let Node::Map(m) = self.node(map) else {
             panic!("expected IR map")
         };

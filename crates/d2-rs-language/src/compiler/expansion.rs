@@ -144,7 +144,13 @@ fn scalar_identity(value: &ast::ScalarBox) -> Option<usize> {
 pub(super) fn node_units(arena: &Arena, node: NodeId) -> u64 {
     1 + match arena.node(node) {
         Node::Map(m) => {
-            (m.fields.as_ref().map_or(0, Vec::len) + m.edges.as_ref().map_or(0, Vec::len)) as u64
+            // Go variableExpansionNodeUnits counts each edge-property rule.
+            let rules = m
+                .edge_property_rules
+                .as_ref()
+                .map_or(0, |r| r.iter().count());
+            (rules + m.fields.as_ref().map_or(0, Vec::len) + m.edges.as_ref().map_or(0, Vec::len))
+                as u64
         }
         Node::Array(a) => a.values.as_ref().map_or(0, Vec::len) as u64,
         Node::Scalar(s) => scalar_units(&s.value),

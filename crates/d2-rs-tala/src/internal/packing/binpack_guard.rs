@@ -1509,13 +1509,15 @@ mod tests {
     }
     #[test]
     fn packing_final_score_checks_restore_the_single_node_scope() {
-        // Pinned Go Pack on this input uses 33 units and 21 context polls.
-        // Units 30-33 and polls 16-19 belong to the post-loop visit/score;
-        // polls 20-21 finish the enclosing scope and atomic operation.
+        // Go v0.10.0 packAtomic on this input uses 31 units and 17 context
+        // polls (a counting context around packAtomic; the old pin used 33
+        // and 21 before packing extrema were measured once per bounds call).
+        // The last units and polls belong to the post-loop visit/score and
+        // the enclosing scope and atomic operation.
         // This catches an unchecked final scorer even when packing has no
         // candidate iterations and the geometry itself would still match.
         let input = br#"{"nodes":[{"id":1,"width":100,"height":80,"topLeft":{"x":17,"y":31},"shapeType":"Square"}],"edges":[],"containers":{"0":[1]},"clusters":{}}"#;
-        for limit in 29..=33 {
+        for limit in 27..=31 {
             let mut graph = decoded(input);
             let before = geometry(&graph);
             let context = PollContext {
@@ -1525,7 +1527,7 @@ mod tests {
             };
             let mut guard = limits::WorkGuard::new(Some(&context), "BinPack", limit).unwrap();
             let result = graph.bin_pack_atomic_with_guard(&mut guard, false);
-            if limit < 33 {
+            if limit < 31 {
                 assert_eq!(
                     result.unwrap_err().to_string(),
                     format!("TALA BinPack work exceeds limit {limit}")
@@ -1534,12 +1536,12 @@ mod tests {
                 assert_eq!(geometry(&graph), before);
             } else {
                 result.unwrap();
-                assert_eq!(guard.used(), 33);
-                assert_eq!(context.polls.get(), 21);
+                assert_eq!(guard.used(), 31);
+                assert_eq!(context.polls.get(), 17);
             }
         }
         for deadline in [false, true] {
-            for cancel_at in 16..=21 {
+            for cancel_at in 12..=17 {
                 let mut graph = decoded(input);
                 let before = geometry(&graph);
                 let context = PollContext {

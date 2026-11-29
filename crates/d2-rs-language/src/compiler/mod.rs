@@ -34,6 +34,9 @@ mod recursive_edge_selector;
 mod scheduler;
 mod source_graph;
 mod spread_deletions;
+mod spread_edge_rules;
+mod spread_null;
+mod spread_reset;
 mod style_colors;
 mod substitution_maps;
 pub use source_graph::{
@@ -160,6 +163,15 @@ pub struct Compiler {
     // Go replayingSpreadGlobs and the fieldOrder counter (d2ir/field_order.go).
     replaying_spread_globs: bool,
     field_order: u64,
+    // Go hasEdgePropertyGlob and spreadRuleCopies (d2ir/spread_edge_rules.go).
+    has_edge_property_glob: bool,
+    spread_rule_copies: HashMap<(NodeId, GlobId), GlobId>,
+    // Go hasTemplateNull and spreadNulls (d2ir/spread_null.go).
+    has_template_null: bool,
+    spread_nulls: Vec<spread_null::SpreadNull>,
+    // Go arrayAccess and fieldArrayAccess (d2ir/spread_reset.go).
+    array_access: Vec<spread_reset::ArrayAccess>,
+    field_array_access: HashMap<NodeId, Vec<spread_reset::ArrayAccess>>,
     pub lazy_glob_target: Option<NodeId>,
     // Go filterScopes, filterWrites, collectFilterVars, filterImports,
     // filterReads and filterOperands (d2ir/glob_filter_variables.go).

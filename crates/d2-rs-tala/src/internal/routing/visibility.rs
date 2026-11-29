@@ -2048,6 +2048,7 @@ impl VisibilityGraph {
         budget: &OvgBuildBudget,
         prepared_ports: Option<&mut super::ovg_ports::PortBuild>,
         hierarchies: Option<&[super::ovg_hierarchy::HierarchyOvg]>,
+        defer_tables: bool,
     ) -> Result<Self, String> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(VisibilityBuild);
@@ -2543,7 +2544,9 @@ impl VisibilityGraph {
         };
         // The caller reads the prepared build's ports back from the canonical
         // view, so hand the build over instead of keeping a second copy.
-        result.retain_canonical(intersections.take_as_clone());
+        // `defer_tables`: the caller only imports fixed routes (build reads)
+        // before its next refresh or `into_shared`, which publish the tables.
+        result.retain_canonical_with_tables(intersections.take_as_clone(), !defer_tables);
         Ok(result)
     }
 
@@ -3778,6 +3781,7 @@ impl VisibilityGraph {
             budget,
             None,
             None,
+            false,
         )
     }
 }

@@ -1819,6 +1819,11 @@ fn build_route_ovg_context_mut(
         ovg_budget,
         Some(&mut port_build),
         Some(&hierarchies),
+        // Fixed-route imports read only the build and identity numbering;
+        // their publication refresh (or into_shared) publishes the search
+        // tables once, as the last of two eager refreshes would. Diagnostic
+        // builds trace the base view's tables, so they publish eagerly.
+        cfg!(not(feature = "diagnostic-traces")) && fixed_routes.is_some(),
     )?;
     // Construction moved the prepared build into the canonical view.
     drop(port_build);

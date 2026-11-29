@@ -39,6 +39,15 @@ pub struct Scalar {
     pub value: ScalarBox,
     /// Occurrence that supplied this primary value.
     pub order: super::FieldOrder,
+    /// Go Scalar.markdown: shared read-only by IR copies.
+    pub markdown: Option<std::rc::Rc<MarkdownBinding>>,
+}
+/// Go markdownBinding (d2ir/markdown_binding.go): the authored Markdown and
+/// the substitutions completed in an imported module.
+#[derive(Debug)]
+pub struct MarkdownBinding {
+    pub source: ast::ByteString,
+    pub bound: std::collections::BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Field {
@@ -98,6 +107,8 @@ pub struct Map {
     pub structure_version: u64,
     pub first_edge_field: Option<NodeId>,
     pub globs: Option<ast::SharedSlice<Option<super::GlobId>>>,
+    /// Go Map.edgePropertyRules; copies share the list (Go fork).
+    pub edge_property_rules: Option<std::rc::Rc<super::SpreadEdgeRule>>,
 }
 #[derive(Clone, Debug)]
 pub enum Node {
@@ -118,14 +129,19 @@ impl Node {
         }
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Entry {
     parent: Option<NodeId>,
     node: Node,
 }
+/// Arena slots per shared storage chunk.
+const CHUNK: usize = 256;
 #[derive(Debug, Default)]
 pub struct Arena {
-    nodes: Vec<Entry>,
+    /// Copy-on-write chunks of CHUNK entries: a forked view shares every
+    /// chunk until either side first writes into it.
+    chunks: Vec<std::rc::Rc<Vec<Entry>>>,
+    len: usize,
     nil_scalar: Option<NodeId>,
     tween_origins: HashMap<NodeId, NodeId>,
     pub(super) globs: Vec<super::GlobContext>,
@@ -138,14 +154,8 @@ impl Arena {
     /// in this private view without changing lexical IR or reference scopes.
     pub fn fork_storage(&self) -> Self {
         Self {
-            nodes: self
-                .nodes
-                .iter()
-                .map(|entry| Entry {
-                    parent: entry.parent,
-                    node: entry.node.clone(),
-                })
-                .collect(),
+            chunks: self.chunks.clone(),
+            len: self.len,
             nil_scalar: self.nil_scalar,
             tween_origins: HashMap::new(),
             globs: self.globs.clone(),
@@ -168,20 +178,32 @@ impl Arena {
         self.nil_scalar == Some(id)
     }
     pub fn insert(&mut self, parent: Option<NodeId>, node: Node) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(Entry { parent, node });
+        let id = NodeId(self.len);
+        if self.len.is_multiple_of(CHUNK) {
+            self.chunks
+                .push(std::rc::Rc::new(Vec::with_capacity(CHUNK)));
+        }
+        std::rc::Rc::make_mut(self.chunks.last_mut().expect("arena chunk"))
+            .push(Entry { parent, node });
+        self.len += 1;
         id
     }
+    fn entry(&self, id: NodeId) -> &Entry {
+        &self.chunks[id.0 / CHUNK][id.0 % CHUNK]
+    }
+    fn entry_mut(&mut self, id: NodeId) -> &mut Entry {
+        &mut std::rc::Rc::make_mut(&mut self.chunks[id.0 / CHUNK])[id.0 % CHUNK]
+    }
     pub fn node(&self, id: NodeId) -> &Node {
-        &self.nodes[id.0].node
+        &self.entry(id).node
     }
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
         assert!(!self.is_nil_scalar(id), "nil scalar mutation");
-        &mut self.nodes[id.0].node
+        &mut self.entry_mut(id).node
     }
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         assert!(!self.is_nil_scalar(id), "nil scalar parent");
-        self.nodes[id.0].parent
+        self.entry(id).parent
     }
     /// Root maps have a synthetic parent field, whose first reference points
     /// back to the map. The field does not own the root as its composite.
@@ -205,7 +227,7 @@ impl Arena {
                 ..Default::default()
             }),
         );
-        self.nodes[map.0].parent = Some(field);
+        self.entry_mut(map).parent = Some(field);
     }
     /// Copy mutable IR descendants into this arena. Source references and field
     /// names remain shared; scalar ASTs and edge identifier storage are copied.
@@ -267,7 +289,7 @@ impl Arena {
             }
         }
         let root = new_parent.is_none() && matches!(node, Node::Map(_));
-        *self.node_mut(id) = node;
+        self.entry_mut(id).node = node;
         if let Node::Map(m) = self.node(id) {
             let fields = m.fields.clone().unwrap_or_default();
             for field in fields {
@@ -453,5 +475,41 @@ impl Arena {
                 .copied()
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forked_storage_writes_stay_private_to_each_arena() {
+        // Graph views fork the IR and merge attributes into their copy; the
+        // shared chunks must split on the first write from either side.
+        let mut arena = Arena::default();
+        let ids: Vec<NodeId> = (0..CHUNK + 3)
+            .map(|_| arena.insert(None, Node::Array(Array::default())))
+            .collect();
+        let mut view = arena.fork_storage();
+        let tagged = |values: usize| {
+            Node::Array(Array {
+                values: Some(vec![NodeId(values)]),
+            })
+        };
+        *view.node_mut(ids[1]) = tagged(7);
+        let added = view.insert(Some(ids[CHUNK]), tagged(9));
+        *arena.node_mut(ids[CHUNK + 1]) = tagged(8);
+        let values = |arena: &Arena, id: NodeId| match arena.node(id) {
+            Node::Array(array) => array.values.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(values(&view, ids[1]), Some(vec![NodeId(7)]));
+        assert_eq!(values(&arena, ids[1]), None);
+        assert_eq!(values(&arena, ids[CHUNK + 1]), Some(vec![NodeId(8)]));
+        assert_eq!(values(&view, ids[CHUNK + 1]), None);
+        assert_eq!(added, NodeId(CHUNK + 3));
+        assert_eq!(view.parent(added), Some(ids[CHUNK]));
+        assert_eq!(arena.insert(None, tagged(1)), NodeId(CHUNK + 3));
+        assert_eq!(values(&arena, NodeId(CHUNK + 3)), Some(vec![NodeId(1)]));
     }
 }

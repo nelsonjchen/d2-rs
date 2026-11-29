@@ -524,15 +524,19 @@ impl ArenaGraph {
     pub(super) fn expand_for_child_labels<'a>(
         top_left: &mut Point,
         bottom_right: &mut Point,
+        frame: Option<&ArenaNode>,
         children: impl IntoIterator<Item = &'a ArenaNode>,
     ) {
+        let children = children.into_iter().collect::<Vec<_>>();
+        let wide_automatic =
+            frame.is_some_and(|frame| frame.needs_automatic_caption_room(children.iter().copied()));
         for child in children {
             let (Some(position), Some(label)) = (child.position, child.label_size) else {
                 continue;
             };
             let right = position.x + child.rect.size.width;
             if (position.x == top_left.x || right == bottom_right.x)
-                && label.width > child.rect.size.width
+                && child.needs_centered_label_width(wide_automatic)
             {
                 let overhang = child.rect.size.width / 2.0 - label.width / 2.0;
                 top_left.x = top_left.x.min((position.x + overhang).floor());

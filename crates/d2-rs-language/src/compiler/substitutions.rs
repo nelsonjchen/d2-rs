@@ -70,6 +70,9 @@ struct SubstitutionFrame {
     next: usize,
     errors_before: usize,
     subbed: bool,
+    // Go `missing`: an imported module leaves unresolved references for its
+    // importer and keeps the boxes it did bind.
+    missing: bool,
     imported_step: bool,
 }
 
@@ -298,11 +301,26 @@ impl Compiler {
         if self.unreferenced_fields {
             self.remove_fields_without_references(map);
         }
+        let outer_nulls = std::mem::take(&mut self.spread_nulls);
+        let outer_checks = std::mem::take(&mut self.array_access);
+        let outer_fields = std::mem::take(&mut self.field_array_access);
         let mut state = SubstitutionState::default();
         self.run_substitution_frames(
             vec![Frame::Enter(map, VariableScopes::new(vars), None)],
             &mut state,
         );
+        self.finish_spread_nulls();
+        for check in std::mem::take(&mut self.array_access) {
+            let check = check.borrow();
+            if !check.reopened
+                && let Some(string) = check.reference.read().string.clone()
+            {
+                self.errors.push(error(&string, "cannot index into array"));
+            }
+        }
+        self.spread_nulls = outer_nulls;
+        self.array_access = outer_checks;
+        self.field_array_access = outer_fields;
     }
 
     /// Go resolveSubstitutions(varsStack, node) on one scalar holder, with
@@ -735,6 +753,7 @@ impl Compiler {
             next: 0,
             errors_before: self.errors.len(),
             subbed: false,
+            missing: false,
             imported_step,
         })
     }
@@ -763,6 +782,28 @@ impl Compiler {
         if self.stopped() {
             return;
         }
+        // Go newMarkdownReplay: Markdown can be evaluated in its source module
+        // and again in the importer. Keep the authored text and completed
+        // substitutions together so a value containing ${...} stays literal
+        // while unresolved references can bind later.
+        let in_import = self.import_state.stack.len() > 1;
+        let primary = self.arena.primary(node);
+        let binding = primary.and_then(|p| match self.arena.node(p) {
+            Node::Scalar(s) => s.markdown.clone(),
+            _ => None,
+        });
+        let replay_source = binding
+            .as_ref()
+            .map_or_else(|| block.read().value.clone(), |b| b.source.clone());
+        // An imported board can leave the scope that supplied a literal pattern.
+        for (name, text) in binding.iter().flat_map(|b| b.bound.iter()) {
+            if !variables.contains_key(name) {
+                if !self.reserve_variable(source.as_ref(), name.len() as u64 + 3) {
+                    return;
+                }
+                variables.insert(name.clone(), text.clone());
+            }
+        }
         // resolveMarkdown returns early only without names and without an
         // escaped `\${` (d2ir/markdown.go).
         if !variables.is_empty()
@@ -773,8 +814,9 @@ impl Compiler {
                 .windows(3)
                 .any(|window| window == b"\\${")
         {
-            let block_value = block.read().value.clone();
-            let original = block_value.as_bytes();
+            let current = block.read().value.clone();
+            let original = replay_source.as_bytes();
+            let mut updated: Option<BTreeMap<String, String>> = None;
             let remaining =
                 self.variable_expansion.limit.get() - self.variable_expansion.used.get();
             // Go resolveMarkdown's resolve callback (d2ir/markdown.go:62),
@@ -783,7 +825,23 @@ impl Compiler {
             // the collected spellings.
             let mut context = self.context.take();
             let result = {
+                let mut record = |key: &str, text: &str| {
+                    if in_import {
+                        updated
+                            .get_or_insert_with(|| {
+                                binding
+                                    .as_ref()
+                                    .map(|b| b.bound.clone())
+                                    .unwrap_or_default()
+                            })
+                            .insert(key.to_owned(), text.to_owned());
+                    }
+                };
                 let mut resolve = |key: &str| -> Option<String> {
+                    // Go markdownReplay.lookup: a completed substitution is final.
+                    if let Some(previous) = binding.as_ref().and_then(|b| b.bound.get(key)) {
+                        return Some(previous.clone());
+                    }
                     let token = format!("${{{key}}}");
                     let known = variables.get(key).cloned();
                     let sub = match crate::parse::parse_value(token.as_bytes()) {
@@ -798,6 +856,9 @@ impl Compiler {
                         _ => None,
                     };
                     let Some(sub) = sub else {
+                        if let Some(text) = &known {
+                            record(key, text);
+                        }
                         return known;
                     };
                     let Some(field) = self.find_variable_field(vars, node, &sub) else {
@@ -811,7 +872,9 @@ impl Compiler {
                     let Node::Scalar(scalar) = self.arena.node(primary) else {
                         unreachable!()
                     };
-                    Some(String::from_utf8_lossy(&scalar.value.scalar_bytes()).into_owned())
+                    let text = String::from_utf8_lossy(&scalar.value.scalar_bytes()).into_owned();
+                    record(key, &text);
+                    Some(text)
                 };
                 resolve_substitutions_bounded_with_context(
                     original,
@@ -837,7 +900,22 @@ impl Compiler {
             if !self.reserve_variable(source.as_ref(), used) {
                 return;
             }
-            if substituted.as_bytes() != original {
+            // Go markdownReplay.finish.
+            if let Some(primary) = primary {
+                let keep = in_import && substituted.contains("${");
+                let Node::Scalar(s) = self.arena.node_mut(primary) else {
+                    unreachable!()
+                };
+                if !keep {
+                    s.markdown = None;
+                } else if let Some(bound) = updated {
+                    s.markdown = Some(std::rc::Rc::new(MarkdownBinding {
+                        source: replay_source.clone(),
+                        bound,
+                    }));
+                }
+            }
+            if substituted.as_bytes() != current.as_bytes() {
                 block.write().value = substituted.into();
             }
         }
@@ -932,7 +1010,14 @@ impl Compiler {
                 return Err(VariableRead::Failed);
             }
             let i = frame.next;
-            let Some(sub) = slot.read().substitution.clone() else {
+            // Go: a box bound in an imported module keeps its String, so a
+            // partially resolved import keeps its module-local values.
+            let Some(sub) = slot
+                .read()
+                .substitution
+                .clone()
+                .filter(|_| slot.read().string.is_none())
+            else {
                 frame.next += 1;
                 continue;
             };
@@ -974,7 +1059,12 @@ impl Compiler {
             .into_owned();
             let Some((field, scope)) = resolved else {
                 self.substitution_error(node, format!("could not resolve variable \"{name}\""));
-                return Err(VariableRead::Failed);
+                if self.import_state.stack.len() <= 1 {
+                    return Err(VariableRead::Failed);
+                }
+                frame.missing = true;
+                frame.next += 1;
+                continue;
             };
             let Node::Field(f) = self.arena.node(field) else {
                 unreachable!()
@@ -1108,12 +1198,22 @@ impl Compiler {
                         let Node::Map(m) = self.arena.node(map) else {
                             unreachable!()
                         };
-                        let globs: Vec<_> = m
+                        let mut globs: Vec<_> = m
                             .globs
                             .iter()
                             .flat_map(ast::SharedSlice::iter)
                             .filter_map(|g| *g.read())
                             .collect();
+                        if removed
+                            && !self.lazy_glob_being_applied
+                            && self.has_edge_property_glob
+                            && self.should_replay_edge_properties(map, self.arena.map(field))
+                        {
+                            globs = self.edge_property_globs_for_spread(
+                                map,
+                                &ast::Child::Substitution(sub.clone()),
+                            );
+                        }
                         if removed && !globs.is_empty() && !self.lazy_glob_being_applied {
                             let original = self.glob_context_stack.clone();
                             self.glob_context_stack.push(globs.clone());
@@ -1153,8 +1253,14 @@ impl Compiler {
                 let Node::Scalar(s) = self.arena.node(resolved_primary) else {
                     unreachable!()
                 };
-                let replacement = s.value.clone();
+                let mut replacement = s.value.clone();
+                let markdown = s.markdown.clone();
                 if i == 0 && slots.len() == 1 {
+                    // Go: the two labels can resolve again in different import
+                    // scopes, so a block string is copied.
+                    if let Some(block) = replacement.block_string.clone() {
+                        replacement.block_string = Some(Shared::new(block.read().clone()));
+                    }
                     if !self.reserve_variable(
                         Some(&ast::Child::Substitution(sub.clone())),
                         replacement.scalar_bytes().len() as u64,
@@ -1166,6 +1272,7 @@ impl Compiler {
                         unreachable!()
                     };
                     s.value = replacement;
+                    s.markdown = markdown;
                     // node.Primary().globPattern = value.globPattern
                     match self.glob_patterns.get(&resolved_primary).cloned() {
                         Some(pattern) => self.glob_patterns.insert(primary, pattern),
@@ -1223,7 +1330,7 @@ impl Compiler {
                 }
             }
         }
-        if frame.subbed {
+        if frame.subbed && !frame.missing {
             let produced = slots
                 .iter()
                 .map(|slot| {

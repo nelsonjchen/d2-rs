@@ -3,7 +3,10 @@
 use super::Compiler;
 use d2_rs_core::{
     ast::{self, Shared},
-    ir::{EdgeId, Node, NodeId, SpreadDeletion, SpreadMember as Path, SpreadTarget as Member},
+    ir::{
+        EdgeId, FieldOrder, Node, NodeId, SpreadDeletion, SpreadMember as Path,
+        SpreadTarget as Member,
+    },
 };
 use std::{collections::HashMap, rc::Rc};
 
@@ -21,31 +24,20 @@ impl Compiler {
         &mut self,
         map: NodeId,
         id: &EdgeId,
-        property: &Shared<ast::KeyPath>,
+        property: Option<&Shared<ast::KeyPath>>,
         key: &Shared<ast::Key>,
     ) {
-        if self.spread_deletions.is_none() || self.lazy_glob_being_applied {
-            return;
-        }
-        let endpoint_glob = [&id.src_path, &id.dst_path]
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|part| {
-                if let Some(ast::Child::Unquoted(value)) = part {
-                    value.read().pattern.as_ref().is_some_and(|p| !p.is_empty())
-                } else {
-                    false
-                }
-            });
-        if endpoint_glob || property.read().has_glob() {
+        // Go recordSpreadEdgeDeletion: the deletion is recorded in the edge's
+        // owning scope, which underscores or a shared prefix can change.
+        if self.spread_deletions.is_none() {
             return;
         }
         let Ok(resolved) = id.resolve(&self.arena, map) else {
             return;
         };
         let mut child = None;
-        for part in property.read().ida().into_iter().flatten().rev() {
+        let parts = property.map(|p| p.read().ida()).unwrap_or_default();
+        for part in parts.into_iter().flatten().rev() {
             child = Some(Rc::new(Path {
                 member: Member::Field(field_name(part)),
                 child,
@@ -89,7 +81,7 @@ impl Compiler {
         field: NodeId,
         key: &Shared<ast::Key>,
     ) {
-        if self.spread_deletions.is_none() || self.lazy_glob_being_applied {
+        if self.spread_deletions.is_none() {
             return;
         }
         let Node::Field(field) = self.arena.node(field) else {
@@ -102,7 +94,44 @@ impl Compiler {
         self.record_spread_deletion(map, path, &ast::Child::Key(key.clone()));
     }
 
-    fn record_spread_deletion(&mut self, mut map: NodeId, mut path: Rc<Path>, source: &ast::Child) {
+    /// Go recordSpreadDeletion: a lazy glob's deletion applies only to
+    /// spreads declared before its rule.
+    /// Go recordSpreadDeletion for a deleted edge.
+    pub(super) fn record_spread_edge_removal(&mut self, edge: NodeId, key: &Shared<ast::Key>) {
+        if self.spread_deletions.is_none() {
+            return;
+        }
+        let Node::Edge(e) = self.arena.node(edge) else {
+            unreachable!()
+        };
+        let path = Rc::new(Path {
+            member: Member::Edge(e.id.as_ref().unwrap().read().clone()),
+            child: None,
+        });
+        let map = self.arena.parent_map(edge).expect("edge map");
+        self.record_spread_deletion(map, path, &ast::Child::Key(key.clone()));
+    }
+
+    fn record_spread_deletion(&mut self, map: NodeId, path: Rc<Path>, source: &ast::Child) {
+        let cutoff = self
+            .glob_ref_context_stack
+            .first()
+            .filter(|_| self.lazy_glob_being_applied)
+            .map(|rule| rule.read().order.clone());
+        self.record_spread_deletion_before(map, path, source, cutoff.as_ref());
+    }
+
+    /// Go recordSpreadDeletionBefore.
+    pub(super) fn record_spread_deletion_before(
+        &mut self,
+        mut map: NodeId,
+        mut path: Rc<Path>,
+        source: &ast::Child,
+        cutoff: Option<&FieldOrder>,
+    ) {
+        if self.spread_deletions.is_none() {
+            return;
+        }
         loop {
             let Node::Map(scope) = self.arena.node(map) else {
                 unreachable!()
@@ -129,6 +158,9 @@ impl Compiler {
                     let Node::Field(field) = self.arena.node_mut(id) else {
                         unreachable!()
                     };
+                    if cutoff.is_some_and(|c| !field.declaration.before(c)) {
+                        continue;
+                    }
                     // Go Field.spreadDeletions: prior copies keep their existing
                     // list, and later copies share the extended one.
                     field.spread_deletions = Some(Rc::new(SpreadDeletion {
@@ -157,6 +189,45 @@ impl Compiler {
             });
             map = parent;
         }
+    }
+
+    /// Go keepChildAfterGlobDeletion: a lazy rule targeting a child runs when
+    /// its containing shape first appears. During spread replay, that shape
+    /// already contains its later explicit writes.
+    pub(super) fn keep_child_after_glob_deletion(
+        &self,
+        field: NodeId,
+        context: &Shared<d2_rs_core::ir::RefContext>,
+    ) -> bool {
+        if !self.replaying_spread_globs {
+            return false;
+        }
+        let Some(rule) = self.glob_ref_context_stack.first() else {
+            return false;
+        };
+        if rule.ptr_eq(context)
+            && let Some(key) = context.read().key.as_ref().unwrap().read().key.clone()
+        {
+            let key = key.read();
+            let len = key.path.as_ref().map_or(0, ast::SharedSlice::len) as isize;
+            if key.first_glob() == len - 1 {
+                return false;
+            }
+        }
+        let rule = rule.read();
+        let Node::Field(f) = self.arena.node(field) else {
+            unreachable!()
+        };
+        let primary = f
+            .primary
+            .filter(|&p| !self.arena.is_nil_scalar(p))
+            .is_some_and(|p| {
+                let Node::Scalar(s) = self.arena.node(p) else {
+                    unreachable!()
+                };
+                rule.order.before(&s.order)
+            });
+        primary || (f.composite.is_some() && rule.order.before(&f.composite_order))
     }
 
     pub(super) fn apply_spread_deletions(
@@ -218,7 +289,12 @@ impl Compiler {
                 return true;
             };
             let Some(child) = &path.child else {
-                self.clear_edge_property(map, target);
+                match &path.member {
+                    Member::Field(_) => self.arena.delete_field_node(map, target),
+                    Member::Edge(id) => {
+                        self.arena.delete_edge(map, Some(id));
+                    }
+                }
                 return true;
             };
             let Some(child_map) = self.arena.map(target) else {

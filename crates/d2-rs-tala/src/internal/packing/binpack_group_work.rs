@@ -651,6 +651,15 @@ impl ArenaGraph {
         let (mut low, mut high) = self
             .packing_fixed_bounds_checked(&refs, guard)
             .map_err(|f| f.error)?;
+        guard.add(children.len() as i64)?;
+        let wide_automatic = match n {
+            Node::Node(node) => self.nodes[node.0 as usize].needs_automatic_caption_room(
+                (0..children.len())
+                    .filter_map(|i| children.get(i))
+                    .filter_map(|child| self.packing_bounds_geometry(child).2),
+            ),
+            _ => false,
+        };
         for i in 0..children.len() {
             let child = children.get(i);
             guard.step()?;
@@ -661,8 +670,11 @@ impl ArenaGraph {
                 return Err(invalid("BinPack container contains an unplaced child"));
             };
             let (_, size, meta) = self.packing_bounds_geometry(child);
-            if let Some(label) = meta.and_then(|m| m.label_size) {
-                if (p.x == low.x || p.x + size.width == high.x) && label.width > size.width {
+            if let Some(label) = meta
+                .filter(|m| m.needs_centered_label_width(wide_automatic))
+                .and_then(|m| m.label_size)
+            {
+                if p.x == low.x || p.x + size.width == high.x {
                     low.x = minimum(low.x, (p.x + (size.width / 2. - label.width / 2.)).floor());
                     high.x = maximum(
                         high.x,

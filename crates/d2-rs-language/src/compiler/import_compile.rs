@@ -137,6 +137,9 @@ impl Compiler {
                         return None;
                     }
                     let field = self.arena.clone_import_field(field);
+                    // Go: each cached use is its own occurrence.
+                    let order = self.next_field_order();
+                    self.arena.nest_field_declaration_order(field, &order);
                     nil_scope_map(&self.arena, field);
                     return Some(field);
                 }
@@ -147,6 +150,8 @@ impl Compiler {
                 return None;
             }
             let clone = self.arena.clone_import_map(source);
+            let order = self.next_field_order();
+            self.arena.nest_map_declaration_order(clone, &order);
             return self.select_import(clone, import);
         }
         let count = self.errors.len();
@@ -241,6 +246,13 @@ impl Compiler {
             return;
         };
         self.set_import_ast(imported, import.clone());
+        // Go: a field import supplies defaults. Existing fields are restored
+        // below; earlier variable spreads have not materialized theirs yet.
+        let fallback = FieldOrder::default();
+        match self.arena.node(imported) {
+            Node::Field(_) => self.arena.nest_field_declaration_order(imported, &fallback),
+            _ => self.arena.nest_map_declaration_order(imported, &fallback),
+        }
         let existing = self
             .arena
             .map(field)
@@ -271,6 +283,10 @@ impl Compiler {
                     let composite = self.arena.copy(composite, Some(field));
 
                     self.arena.set_composite(field, Some(composite));
+                    let Node::Field(target) = self.arena.node_mut(field) else {
+                        unreachable!()
+                    };
+                    target.composite_order = f.composite_order.clone();
                     let after = self.arena.map(field).map_or((0, 0), |m| {
                         (
                             self.arena.field_count_recursive(m),
@@ -289,6 +305,7 @@ impl Compiler {
                     unreachable!()
                 };
                 f.composite = Some(map);
+                f.composite_order = fallback.clone();
                 self.inherit_board(field);
                 let map = self.arena.map(field).unwrap();
                 self.arena.overlay_map(map, imported, true);

@@ -855,19 +855,21 @@ fn sequence_step_direction_penalty_reads_the_vessel_container() {
 fn tree_route_starts_at_a_centre_port_that_shares_the_node_centre() {
     // A 10x10 stored_data node's right-centre port is its centre point.
     // routeInSShape starts from the port node itself, so both isolated tree
-    // edges route as trees from that shared port.
+    // edges route as trees from that shared port. Expected geometry
+    // regenerated from the official D2 v0.10.0 release CLI (linux/arm64):
+    // trees/geometry.go reserves the person's exterior caption on its rank.
     let svg = render_tala(
         "n0: { shape: person; height: 52 }\nn1: { shape: stored_data; width: 10; height: 10 }\n\
          n2: { shape: oval; width: 20; height: 27 }\nn1 -> n0\nn1 -> n2\n",
         "1",
     );
     let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 349 381");
+    assert_eq!(actual.view_box, "0 0 349 394");
     assert_eq!(
         actual.routes,
         [
-            "M 7 95 L 111 95",
-            "M 7 95 L 50 95 S 60 95 60 85 L 60 24 S 60 14 70 14 L 114 14",
+            "M 7 18 L 111 18",
+            "M 7 18 L 50 18 S 60 18 60 28 L 60 132 S 60 142 70 142 L 114 142",
         ]
     );
 }
@@ -1226,6 +1228,10 @@ fn cluster_vessel_spacing_ignores_member_label_margins() {
     // n2 and n5 form a row cluster. The vessel is a fresh NewNode without a
     // label, so deltaToGuarded reads zero margins for it; n2's outside label
     // margin must not block the smart swap of the vessel with n6.
+    // Expected geometry regenerated from the official D2 v0.10.0 release CLI
+    // (linux/arm64), same arguments: trees/layout.go (a612c9933) no longer
+    // lets the table in another component block the n6 tree, and
+    // trees/geometry.go keeps n5's exterior caption clear of n2.
     let svg = render_tala_unbundled(
         "n0: { shape: sql_table; id: int {constraint: primary_key}; name: string }\n\
          n1: { label: \"auth queue log\" }\n\
@@ -1238,18 +1244,18 @@ fn cluster_vessel_spacing_ignores_member_label_margins() {
         "2",
     );
     let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 893 1125");
+    assert_eq!(actual.view_box, "0 0 912 1125");
     assert_rectangles(
         &actual.rectangles,
         &[
             ["57", "558", "188", "108"],
             ["57", "558", "188", "36"],
             ["76", "778", "151", "120"],
-            ["322", "425", "80", "87"],
+            ["322", "419", "80", "87"],
             ["0", "237", "302", "184"],
             ["0", "237", "302", "92"],
-            ["433", "425", "80", "87"],
-            ["398", "237", "40", "61"],
+            ["452", "432", "80", "61"],
+            ["407", "237", "40", "61"],
         ],
     );
 }

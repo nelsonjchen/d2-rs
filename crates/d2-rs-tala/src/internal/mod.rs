@@ -344,6 +344,8 @@ mod binpack_group_work;
 mod binpack_guard;
 #[path = "packing/binpack_routed_container.rs"]
 mod binpack_routed_container;
+#[path = "packing/binpack_score.rs"]
+mod binpack_score;
 #[path = "packing/binpack_segments.rs"]
 mod binpack_segments;
 #[path = "packing/binpack_staging.rs"]
@@ -352,6 +354,8 @@ mod binpack_staging;
 mod binpack_traversal;
 #[path = "graphbounds/bounds.rs"]
 mod bounds;
+#[path = "engine/centered_branches.rs"]
+mod centered_branches;
 #[path = "graphbounds/checked_bounds.rs"]
 mod checked_bounds;
 #[path = "grouping/clusters.rs"]

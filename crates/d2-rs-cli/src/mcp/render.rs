@@ -146,7 +146,13 @@ fn draw(
         seeds: cli::DEFAULT_SEEDS.to_vec(),
         ..Default::default()
     };
-    let result = layout_compiled_graph(&mut graph, &engine, &Default::default(), &layout_options)?;
+    let result = layout_compiled_graph(
+        &mut graph,
+        &engine,
+        &Default::default(),
+        &layout_options,
+        None,
+    )?;
     cli::layout_features::check(engine.as_str(), &graph)?;
     let target_json =
         d2_rs_render::target_diagram_json(&graph, &result, &labels, &styles, &options, sketch)?;

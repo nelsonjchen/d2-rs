@@ -2390,6 +2390,35 @@ type SourceLayout = (
     std::collections::BTreeMap<d2_rs_core::NodeId, compiler::SourceNodeStyle>,
 );
 
+/// A lowered board before layout: its graph, labels and styles.
+type LoweredBoard = (
+    d2_rs_core::Graph,
+    std::collections::BTreeMap<d2_rs_core::NodeId, String>,
+    std::collections::BTreeMap<d2_rs_core::NodeId, compiler::SourceNodeStyle>,
+);
+
+thread_local! {
+    /// d2lib supportsLayoutReuse compares CompileOptions.Layout with the
+    /// exact spellings `dagre` and `elk`; d2cli passes the flag, environment
+    /// or config value unchanged, so `ELK` lays out every board.
+    static LAYOUT_REUSE_SPELLING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Sets the layout-reuse spelling check for this thread's compile.
+struct LayoutReuseSpelling(bool);
+
+impl LayoutReuseSpelling {
+    fn enter(layout: &str) -> Self {
+        Self(LAYOUT_REUSE_SPELLING.with(|slot| slot.replace(matches!(layout, "dagre" | "elk"))))
+    }
+}
+
+impl Drop for LayoutReuseSpelling {
+    fn drop(&mut self) {
+        LAYOUT_REUSE_SPELLING.with(|slot| slot.set(self.0));
+    }
+}
+
 fn node_sequence_owner(graph: &Graph, node_id: NodeId) -> Option<NodeId> {
     let mut current = Some(node_id);
     while let Some(id) = current {
@@ -2484,6 +2513,13 @@ fn with_subtree_hash_plan<T>(
 struct BoardLayoutScope(Option<BoardLayouts>, Option<SubtreeHashPlans>);
 
 impl BoardLayoutScope {
+    /// Enters a scope unless this thread already retains board layouts.
+    fn enter_unless_active() -> Option<Self> {
+        BOARD_LAYOUTS
+            .with(|slot| slot.borrow().is_none())
+            .then(Self::enter)
+    }
+
     fn enter() -> Self {
         Self(
             BOARD_LAYOUTS.with(|slot| slot.borrow_mut().replace(BTreeMap::new())),
@@ -2545,6 +2581,26 @@ fn source_render_layout_with_theme(
         });
     }
     Ok(compiled)
+}
+
+/// The layout this traversal retains for these arguments, if any.
+fn retained_board_layout(
+    input: &[u8],
+    args: &[String],
+    requested_theme_id: Option<i64>,
+    requested_sketch: bool,
+) -> Option<SourceRenderLayout> {
+    BOARD_LAYOUTS.with(|slot| {
+        slot.borrow()
+            .as_ref()?
+            .get(&BoardLayoutKey {
+                input: (input.as_ptr() as usize, input.len()),
+                args: args.to_vec(),
+                theme: requested_theme_id,
+                sketch: requested_sketch,
+            })
+            .cloned()
+    })
 }
 
 fn source_render_layout_uncached(
@@ -2757,7 +2813,13 @@ fn source_render_layout_uncached(
         seeds,
         max_concurrency: 0,
     };
-    let layout_board = |board, seed_data| -> Result<SourceLayout, String> {
+    // d2lib LayoutReuse (d2.go:225-248, layout_reuse.go): Dagre and ELK
+    // replay the geometry of the board a scenario, step or step-tween sample
+    // follows when their layout inputs are equal.
+    let reuse_engine = (LAYOUT_REUSE_SPELLING.with(std::cell::Cell::get)
+        && matches!(engine, EngineKind::Dagre | EngineKind::Elk))
+    .then(|| engine.as_str());
+    let lower_board = |board, seed_data| -> Result<LoweredBoard, String> {
         let (mut graph, labels, styles) = match measurer.as_ref() {
             Some(measurer) => compiler::lower_render_graph_with_measurer(
                 compiler, board, measurer, caps_lock, theme_mono,
@@ -2773,19 +2835,31 @@ fn source_render_layout_uncached(
         .map_err(|error| error.to_string())?;
         graph.target_theme_id = effective_theme_id;
         graph.tala_seed_data = seed_data;
-        let result = layout_compiled_graph(&mut graph, &engine, &engine_options, &layout_options)?;
+        Ok((graph, labels, styles))
+    };
+    let signature = |graph: &Graph| {
+        reuse_engine
+            .and_then(|engine| d2_rs_layout::layout_reuse::LayoutSignature::of(graph, engine))
+    };
+    let finish_board = |(mut graph, labels, styles): LoweredBoard,
+                        reuse: Option<(&Graph, &d2_rs_tala::LayoutResult)>|
+     -> Result<SourceLayout, String> {
+        let replayed = reuse.and_then(|(source_graph, source)| {
+            let current = signature(&graph)?;
+            (signature(source_graph)? == current)
+                .then(|| d2_rs_layout::layout_reuse::replay(source_graph, source, &graph))
+                .flatten()
+        });
+        let result = layout_compiled_graph(
+            &mut graph,
+            &engine,
+            &engine_options,
+            &layout_options,
+            replayed,
+        )?;
         Ok((graph, result, labels, styles))
     };
-    // d2lib compileBoard (d2.go:196-276): TALA relates a step or scenario
-    // board to the already continued board it follows. A board with step
-    // tweens first chains through its samples, and the board itself follows
-    // the last sample; it keeps LayoutContinuity only if every hop did.
-    let previous = if engine == EngineKind::Tala
-        && graph_root != root
-        && let Some(previous_target) = board_continuity::predecessor_target(
-            &compiler::board_targets(compiler, root),
-            graph_root,
-        ) {
+    let predecessor_args = |previous_target: &str| {
         let mut previous_args = Vec::with_capacity(args.len() + 1);
         let mut skip_value = false;
         for argument in args {
@@ -2798,26 +2872,135 @@ fn source_render_layout_uncached(
             }
         }
         previous_args.push(format!("--target={previous_target}"));
-        Some(source_render_layout_with_theme(
-            input,
-            &previous_args,
-            requested_theme_id,
-            requested_sketch,
-        )?)
+        previous_args
+    };
+    // d2lib compileBoard (d2.go:196-276): TALA relates a step or scenario
+    // board to the already continued board it follows. A board with step
+    // tweens first chains through its samples, and the board itself follows
+    // the last sample; it keeps LayoutContinuity only if every hop did.
+    // Layout reuse follows the same chain.
+    let predecessor_target = if (engine == EngineKind::Tala || reuse_engine.is_some())
+        && graph_root != root
+    {
+        board_continuity::predecessor_target(&compiler::board_targets(compiler, root), graph_root)
     } else {
         None
     };
-    let step_tween = compiler.step_tween(graph_root);
-    let mut samples = match &step_tween {
-        Some(tween) if include_tweens || previous.is_some() => tween
-            .frames
-            .iter()
-            .map(|frame| layout_board(*frame, tala_seed_data.clone()))
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => Vec::new(),
+    let previous = match predecessor_target.as_deref() {
+        Some(previous_target) if engine == EngineKind::Tala => {
+            Some(source_render_layout_with_theme(
+                input,
+                &predecessor_args(previous_target),
+                requested_theme_id,
+                requested_sketch,
+            )?)
+        }
+        _ => None,
     };
-    let (mut graph, mut result, labels, mut styles) = layout_board(graph_root, tala_seed_data)?;
-    if let Some(previous) = &previous {
+    let previous = previous.as_ref();
+    // Layout reuse reads the predecessor only for a board that can replay,
+    // preferring the layout this traversal already retains for it. A failed
+    // predecessor only forgoes reuse here; that board reports its own error.
+    let reuse_cell = std::cell::OnceCell::new();
+    let reuse_predecessor = || {
+        reuse_cell
+            .get_or_init(|| {
+                let previous_target = predecessor_target.as_deref()?;
+                let retained = if previous_target.is_empty() {
+                    [String::new(), "*".to_owned()]
+                } else {
+                    [previous_target.to_owned(), format!("{previous_target}.*")]
+                }
+                .into_iter()
+                .find_map(|target| {
+                    // A traversal keys its boards by their own argument
+                    // order; swap only the target in place.
+                    let retained_args = args
+                        .iter()
+                        .map(|argument| {
+                            if argument.starts_with("--target=") {
+                                format!("--target={target}")
+                            } else {
+                                argument.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    retained_board_layout(
+                        input,
+                        &retained_args,
+                        requested_theme_id,
+                        requested_sketch,
+                    )
+                });
+                retained.or_else(|| {
+                    source_render_layout_with_theme(
+                        input,
+                        &predecessor_args(previous_target),
+                        requested_theme_id,
+                        requested_sketch,
+                    )
+                    .ok()
+                })
+            })
+            .as_ref()
+            .map(|previous| (&previous.layout.0, &previous.layout.1))
+    };
+    let step_tween = compiler.step_tween(graph_root);
+    let mut samples: Vec<SourceLayout> = Vec::new();
+    let samples_laid_out = step_tween.is_some() && (include_tweens || previous.is_some());
+    if samples_laid_out && let Some(tween) = &step_tween {
+        for frame in &tween.frames {
+            let lowered = lower_board(*frame, tala_seed_data.clone())?;
+            let reuse = match samples.last() {
+                Some(sample) => Some((&sample.0, &sample.1)),
+                None => signature(&lowered.0).and_then(|_| reuse_predecessor()),
+            };
+            let sample = finish_board(lowered, reuse)?;
+            samples.push(sample);
+        }
+    }
+    let board = lower_board(graph_root, tala_seed_data.clone())?;
+    // Without laid-out samples, the board still follows its last sample:
+    // that sample's geometry comes from the run of samples whose layout
+    // inputs equal the board's, laid out (or replayed) once at its start.
+    let mut run_layout = None;
+    if !samples_laid_out
+        && let Some(tween) = &step_tween
+        && !tween.frames.is_empty()
+        && let Some(board_signature) = signature(&board.0)
+    {
+        // These samples are lowered only for their signatures; keep the
+        // copy budget the board had.
+        let used = compiler.variable_expansion_usage().1;
+        let mut run_start = None;
+        for (index, frame) in tween.frames.iter().enumerate().rev() {
+            let Ok(lowered) = lower_board(*frame, tala_seed_data.clone()) else {
+                break;
+            };
+            if signature(&lowered.0).as_ref() != Some(&board_signature) {
+                break;
+            }
+            run_start = Some((index, lowered));
+        }
+        compiler.restore_variable_expansion_used(used);
+        if let Some((index, lowered)) = run_start {
+            let reuse = (index == 0).then(reuse_predecessor).flatten();
+            run_layout = Some(finish_board(lowered, reuse)?);
+        }
+    }
+    let board_reuse = if step_tween
+        .as_ref()
+        .is_some_and(|tween| !tween.frames.is_empty())
+    {
+        samples
+            .last()
+            .or(run_layout.as_ref())
+            .map(|sample| (&sample.0, &sample.1))
+    } else {
+        signature(&board.0).and_then(|_| reuse_predecessor())
+    };
+    let (mut graph, mut result, labels, mut styles) = finish_board(board, board_reuse)?;
+    if let Some(previous) = previous {
         let (previous_graph, previous_result, previous_labels, previous_styles) = &previous.layout;
         let mut previous_board = board_continuity::continuity_board(
             previous_graph,
@@ -2897,6 +3080,25 @@ fn source_render_layout_uncached(
         layout: (graph, result, labels, styles),
         target_metadata: source_target_hash_metadata_from_compiled(compiler, root, args),
     };
+    // A later step reads this board as its layout-reuse predecessor through
+    // the retained layouts; keep the one just computed.
+    if include_tweens && reuse_engine.is_some() {
+        let key = BOARD_LAYOUTS.with(|slot| {
+            slot.borrow().as_ref().map(|_| BoardLayoutKey {
+                input: (input.as_ptr() as usize, input.len()),
+                args: args.to_vec(),
+                theme: requested_theme_id,
+                sketch: requested_sketch,
+            })
+        });
+        if let Some(key) = key {
+            BOARD_LAYOUTS.with(|slot| {
+                if let Some(layouts) = slot.borrow_mut().as_mut() {
+                    layouts.entry(key).or_insert_with(|| authored.clone());
+                }
+            });
+        }
+    }
     Ok((authored, tween))
 }
 
@@ -2905,13 +3107,26 @@ fn layout_compiled_graph(
     engine: &EngineKind,
     engine_options: &d2_rs_core::LayoutEngineOptions,
     layout_options: &d2_rs_tala::LayoutOptions,
+    replayed: Option<d2_rs_tala::LayoutResult>,
 ) -> Result<d2_rs_tala::LayoutResult, String> {
     let resolver = layout_resolver::LayoutResolver::new(engine_options, layout_options);
     let resolved = resolver.resolve(engine.as_str())?;
     let active_cancellation = watch::active_cancellation_token();
-    let result = resolved
-        .layout_compiled(graph, active_cancellation.as_ref())
-        .map_err(|error| error.to_string())?;
+    // d2lib replays only while the context is live (d2.go:238-240), so a
+    // cancelled or expired compile still reaches the layout's error path.
+    let live = !active_cancellation
+        .as_ref()
+        .is_some_and(d2_rs_core::CancellationToken::is_cancelled);
+    let result = match replayed.filter(|_| live) {
+        // layoutGeometry.apply: the replayed board skips layout entirely.
+        Some(result) => {
+            resolved.bind_replayed(graph);
+            result
+        }
+        None => resolved
+            .layout_compiled(graph, active_cancellation.as_ref())
+            .map_err(|error| error.to_string())?,
+    };
     // Dagre marks ordinary bent routes as cubic. Sequence routes keep their
     // orthogonal polylines. TALA and ELK carry their own curve metadata.
     if *engine == EngineKind::Dagre {
@@ -4838,6 +5053,9 @@ fn run_multiboard_document(
         // HashID includes folder-only boards even when they do not produce an
         // animation frame; their serialized bytes carry nested descendants.
         targets.extend(hash_targets.iter().cloned());
+        // Each step reads the board before it (TALA continuity and layout
+        // reuse); retain the boards of this traversal.
+        let _board_layouts = BoardLayoutScope::enter_unless_active();
         for target in targets {
             let mut render_args = source_path_args(input_path);
             render_args.push(format!("--ascii-mode={ascii_mode}"));
@@ -6032,6 +6250,9 @@ fn run_document_with_stdout(
                 force_appendix = configured;
             }
         }
+        // CompileOptions.Layout keeps this spelling; the ASCII resolver
+        // substitution below does not change it.
+        let _layout_reuse_spelling = LayoutReuseSpelling::enter(&layout);
         // d2cli.compile's textLayout resolver substitutes ELK after resolving
         // flag, environment and source precedence.
         if output_format == ExportFormat::Ascii && layout.eq_ignore_ascii_case("dagre") {
@@ -7544,6 +7765,8 @@ fn main() {
 #[cfg(all(test, feature = "oracle-fixtures"))]
 mod braket_raster_contract;
 
+#[cfg(test)]
+mod layout_reuse_tests;
 #[cfg(test)]
 mod source_profile;
 

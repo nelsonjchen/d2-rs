@@ -10,6 +10,17 @@
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
 
+/// trees/geometry.go decorationOverhang (v0.10.0): measured from the body in
+/// the bottom-oriented coordinate system used during construction. Icons and
+/// text stay upright in the diagram.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DecorationOverhang {
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+}
+
 #[derive(Clone, Debug)]
 struct PlacementTree {
     node: NodeId,
@@ -391,15 +402,46 @@ impl ArenaGraph {
                     .filter(|sequence| sequence.container == *scope)
                     .filter_map(|sequence| sequence.members.first().copied()),
             );
-            if scope_nodes
-                .iter()
-                .any(|node| self.nodes[node.0 as usize].shape == ShapeKind::SqlTable)
-            {
-                surviving_children.insert(*scope, scope_nodes);
-                continue;
-            }
-
             let mut active = scope_nodes.iter().copied().collect::<BTreeSet<_>>();
+            // trees/layout.go (v0.10.0, a612c9933): column ports use the
+            // regular placement path. Every node reachable from a table
+            // through edges and same-container nears stays terminal; a table
+            // in another component of this container does not constrain a
+            // disconnected tree.
+            let mut table_terminals = BTreeSet::new();
+            for &table in &scope_nodes {
+                if self.nodes[table.0 as usize].shape != ShapeKind::SqlTable
+                    || table_terminals.contains(&table)
+                {
+                    continue;
+                }
+                let mut queue = VecDeque::from([table]);
+                let mut reached = BTreeSet::from([table]);
+                while let Some(current) = queue.pop_front() {
+                    table_terminals.insert(current);
+                    let mut adjacent = Vec::new();
+                    for edge_id in tree_incidents(self, current) {
+                        let edge = &self.edge_records[edge_id.0 as usize];
+                        let from = sequence_owner.get(&edge.from).copied().unwrap_or(edge.from);
+                        let to = sequence_owner.get(&edge.to).copied().unwrap_or(edge.to);
+                        adjacent.push(if from == current { to } else { from });
+                    }
+                    adjacent.extend(
+                        self.nodes[current.0 as usize]
+                            .nears
+                            .keys()
+                            .into_iter()
+                            .filter(|&near| {
+                                owner_container(self, near) == owner_container(self, table)
+                            }),
+                    );
+                    for next in adjacent {
+                        if active.contains(&next) && reached.insert(next) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
             let mut sentinels = scope_nodes
                 .iter()
                 .copied()
@@ -408,6 +450,7 @@ impl ArenaGraph {
                     node.is_container || !node.nears.is_empty() || node.fixed_top_left.is_some()
                 })
                 .collect::<BTreeSet<_>>();
+            sentinels.extend(table_terminals);
             sentinels.extend(
                 self.sequences
                     .iter()
@@ -1441,36 +1484,107 @@ impl ArenaGraph {
         self.translate_tree_subtree(tree, Point { x: delta, y: 0.0 });
     }
 
-    fn tree_level_lefts(&self, tree: &PlacementTree) -> Vec<f64> {
+    /// treeDecorationOverhang.
+    fn tree_decoration_overhang(&self, tree: &PlacementTree) -> DecorationOverhang {
+        let n = &self.nodes[tree.node.0 as usize];
+        let label = n
+            .label_size
+            .filter(|_| Self::label_position_is_outside(n.label_position));
+        let icon = n.icon_position.filter(|&position| {
+            n.has_icon && n.shape != ShapeKind::Image && Self::label_position_is_outside(position)
+        });
+        if label.is_none() && icon.is_none() {
+            return DecorationOverhang::default();
+        }
+        let horizontal = matches!(tree.orientation, Orientation::Left | Orientation::Right);
+        let mut size = n.rect.size;
+        if horizontal {
+            size = Size {
+                width: size.height,
+                height: size.width,
+            };
+        }
+        let body = Rect {
+            origin: Point::default(),
+            size,
+        };
+        let mut o = DecorationOverhang::default();
+        let mut include = |position: LabelPosition, width: f64, height: f64| {
+            let tl = labels::point_on_box(position, body, Size { width, height });
+            o.left = o.left.max(-tl.x);
+            o.right = o.right.max(tl.x + width - size.width);
+            o.top = o.top.max(-tl.y);
+            o.bottom = o.bottom.max(tl.y + height - size.height);
+        };
+        if let Some(label) = label {
+            include(n.label_position, label.width, label.height);
+        }
+        if let Some(position) = icon {
+            let side = labels::icon_size_for_box(n.rect.size, position).ceil();
+            include(position, side, side);
+        }
+        if horizontal {
+            o = DecorationOverhang {
+                left: o.top,
+                right: o.bottom,
+                top: o.left,
+                bottom: o.right,
+            };
+        }
+        if matches!(tree.orientation, Orientation::Top | Orientation::Left) {
+            o = DecorationOverhang {
+                left: o.right,
+                right: o.left,
+                top: o.bottom,
+                bottom: o.top,
+            };
+        }
+        o
+    }
+
+    /// levelLefts: the first node of each descendant level, less its
+    /// decoration overhang.
+    fn tree_level_lefts(
+        &self,
+        tree: &PlacementTree,
+        overhangs: &BTreeMap<NodeId, DecorationOverhang>,
+    ) -> Vec<f64> {
         Self::tree_levels(tree)
             .into_iter()
             .map(|level| {
-                level
-                    .into_iter()
-                    .map(|tree| self.position(tree.node).expect("positioned tree node").x)
-                    .fold(f64::INFINITY, f64::min)
+                let first = level[0];
+                self.position(first.node).expect("positioned tree node").x
+                    - overhangs.get(&first.node).map_or(0.0, |o| o.left)
             })
             .collect()
     }
 
-    fn tree_level_rights(&self, tree: &PlacementTree) -> Vec<f64> {
+    /// levelRights: the last node of each descendant level, plus its
+    /// decoration overhang.
+    fn tree_level_rights(
+        &self,
+        tree: &PlacementTree,
+        overhangs: &BTreeMap<NodeId, DecorationOverhang>,
+    ) -> Vec<f64> {
         Self::tree_levels(tree)
             .into_iter()
             .map(|level| {
-                level
-                    .into_iter()
-                    .map(|tree| {
-                        self.position(tree.node).expect("positioned tree node").x
-                            + self.nodes[tree.node.0 as usize].rect.size.width
-                    })
-                    .fold(f64::NEG_INFINITY, f64::max)
+                let last = level[level.len() - 1];
+                self.position(last.node).expect("positioned tree node").x
+                    + self.nodes[last.node.0 as usize].rect.size.width
+                    + overhangs.get(&last.node).map_or(0.0, |o| o.right)
             })
             .collect()
     }
 
-    fn spacing_before(&self, tree: &PlacementTree, child_index: usize) -> f64 {
-        let rights = self.tree_level_rights(&tree.children[child_index - 1]);
-        let lefts = self.tree_level_lefts(&tree.children[child_index]);
+    fn spacing_before(
+        &self,
+        tree: &PlacementTree,
+        child_index: usize,
+        overhangs: &BTreeMap<NodeId, DecorationOverhang>,
+    ) -> f64 {
+        let rights = self.tree_level_rights(&tree.children[child_index - 1], overhangs);
+        let lefts = self.tree_level_lefts(&tree.children[child_index], overhangs);
         rights
             .into_iter()
             .zip(lefts)
@@ -1491,18 +1605,25 @@ impl ArenaGraph {
             .sum()
     }
 
-    fn space_children_evenly(&mut self, tree: &PlacementTree) {
+    fn space_children_evenly(
+        &mut self,
+        tree: &PlacementTree,
+        overhangs: &BTreeMap<NodeId, DecorationOverhang>,
+    ) {
         if tree.children.len() < 2 {
             return;
         }
+        let overhang = |node: NodeId| overhangs.get(&node).copied().unwrap_or_default();
         let mut max_spacing: f64 = 50.0;
         let mut child_spacing = vec![0.0];
         for pair in tree.children.windows(2) {
             let first = pair[0].node;
             let second = pair[1].node;
-            let spacing = self.position(second).expect("positioned child").x
+            let spacing = (self.position(second).expect("positioned child").x
+                - overhang(second).left)
                 - (self.position(first).expect("positioned child").x
-                    + self.nodes[first.0 as usize].rect.size.width);
+                    + self.nodes[first.0 as usize].rect.size.width
+                    + overhang(first).right);
             max_spacing = max_spacing.max(spacing);
             child_spacing.push(spacing);
         }
@@ -1511,7 +1632,7 @@ impl ArenaGraph {
             if shift == 0.0 {
                 continue;
             }
-            if self.spacing_before(tree, index) + shift > 500.0 {
+            if self.spacing_before(tree, index, overhangs) + shift > 500.0 {
                 return;
             }
             if index + 1 < tree.children.len() {
@@ -1564,15 +1685,27 @@ impl ArenaGraph {
 
     fn layout_tree(&mut self, tree: &PlacementTree) {
         let levels = Self::tree_levels(tree);
-        let level_heights = levels
-            .iter()
-            .map(|level| {
-                level
-                    .iter()
-                    .map(|tree| self.nodes[tree.node.0 as usize].rect.size.height)
-                    .fold(0.0_f64, f64::max)
-            })
-            .collect::<Vec<_>>();
+        // geometry.go layoutTree (v0.10.0): center bodies on each rank while
+        // retaining any decoration that extends beyond the largest body on
+        // either side of that rank.
+        let mut overhangs = BTreeMap::<NodeId, DecorationOverhang>::new();
+        let mut ranks = Vec::with_capacity(levels.len());
+        for level in &levels {
+            let (mut height, mut above, mut below) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for member in level {
+                let o = self.tree_decoration_overhang(member);
+                if o != DecorationOverhang::default() {
+                    overhangs.insert(member.node, o);
+                }
+                let h = self.nodes[member.node.0 as usize].rect.size.height;
+                height = height.max(h);
+                above = above.max(h / 2.0 + o.top);
+                below = below.max(h / 2.0 + o.bottom);
+            }
+            ranks.push((height, above, below));
+        }
+        let level_heights = ranks.iter().map(|rank| rank.0).collect::<Vec<_>>();
+        let overhang = |node: NodeId| overhangs.get(&node).copied().unwrap_or_default();
         let mut level_spacings = vec![0.0_f64; levels.len()];
         for (level, nodes) in levels
             .iter()
@@ -1584,9 +1717,11 @@ impl ArenaGraph {
                     level_spacings[level + 1].max(self.spacing_to_children(subtree));
             }
         }
-        let mut level_bottom = 0.0;
+        let mut level_bottom = (ranks[0].2 - ranks[0].0 / 2.0).ceil();
         for level in 1..levels.len() {
-            let level_top = level_bottom + level_spacings[level];
+            let level_top = level_bottom
+                + level_spacings[level]
+                + (ranks[level].1 - ranks[level].0 / 2.0).ceil();
             for subtree in &levels[level] {
                 let node = subtree.node;
                 let center_offset =
@@ -1601,7 +1736,8 @@ impl ArenaGraph {
                     },
                 );
             }
-            level_bottom = level_top + level_heights[level];
+            level_bottom =
+                level_top + level_heights[level] + (ranks[level].2 - ranks[level].0 / 2.0).ceil();
         }
 
         for level in (1..levels.len()).rev() {
@@ -1609,6 +1745,7 @@ impl ArenaGraph {
             let mut first_subsequent_child = 0;
             for subtree in &levels[level] {
                 let node = subtree.node;
+                next_position += overhang(node).left;
                 if subtree.children.is_empty() {
                     let y = self.position(node).expect("positioned tree node").y;
                     self.move_tree_node_abs(
@@ -1623,7 +1760,7 @@ impl ArenaGraph {
                     first_subsequent_child += subtree.children.len();
                     let subsequent_children = &levels[level + 1][first_subsequent_child..];
                     let spacing_before = self.total_children_spacing(subtree);
-                    self.space_children_evenly(subtree);
+                    self.space_children_evenly(subtree, &overhangs);
                     let total_shift = self.total_children_spacing(subtree) - spacing_before;
                     if total_shift > 0.0 {
                         for later_tree in subsequent_children {
@@ -1650,6 +1787,7 @@ impl ArenaGraph {
                 }
                 next_position = self.position(node).expect("positioned").x
                     + self.nodes[node.0 as usize].rect.size.width
+                    + overhang(node).right
                     + 50.0;
             }
         }
@@ -2666,8 +2804,9 @@ mod geometry_crosswalk_tests {
                 .collect::<Vec<_>>(),
             vec![vec![root], vec![left, right]]
         );
-        assert_eq!(arena.tree_level_lefts(&tree), vec![100.0, 20.0]);
-        assert_eq!(arena.tree_level_rights(&tree), vec![150.0, 140.0]);
-        assert_eq!(arena.spacing_before(&tree, 1), 50.0);
+        let none = BTreeMap::new();
+        assert_eq!(arena.tree_level_lefts(&tree, &none), vec![100.0, 20.0]);
+        assert_eq!(arena.tree_level_rights(&tree, &none), vec![150.0, 140.0]);
+        assert_eq!(arena.spacing_before(&tree, 1, &none), 50.0);
     }
 }

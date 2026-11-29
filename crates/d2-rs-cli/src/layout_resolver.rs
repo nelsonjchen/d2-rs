@@ -54,6 +54,12 @@ pub(crate) struct ResolvedLayout {
 }
 
 impl ResolvedLayout {
+    /// d2lib layout reuse: a replayed board keeps the options its layout
+    /// would have bound, without running the layout.
+    pub(crate) fn bind_replayed(&self, graph: &mut Graph) {
+        graph.layout_engine_options = self.bound.settings.clone();
+    }
+
     pub(crate) fn layout_compiled(
         &self,
         graph: &mut Graph,

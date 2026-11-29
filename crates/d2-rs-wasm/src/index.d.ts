@@ -294,10 +294,17 @@ export interface Diagram {
   shapes: Shape[];
   connections: Connection[];
   root: Shape;
-  config?: RenderOptions;
+  config?: RenderOptions & Pick<CompileOptions, "animateDuration">;
   layers?: Array<Diagram | undefined>;
   scenarios?: Array<Diagram | undefined>;
   steps?: Array<Diagram | undefined>;
+  /** Samples of this board's incoming transition. */
+  tweenFrames?: Diagram[];
+  /** Exclusive millisecond end offsets for nonuniform samples. Omitted for uniform timing. */
+  tweenFrameEndsMS?: number[];
+  gridMotion?: boolean;
+  layoutContinuity?: boolean;
+  tweenDurationMS?: number;
   description?: string;
   legend?: Legend;
   customFonts?: Partial<Record<"regular" | "italic" | "bold" | "semibold", string>>;
@@ -313,7 +320,28 @@ export interface Point {
   y: number;
 }
 
+export interface MotionClip extends Point {
+  width: number;
+  height: number;
+}
+
+/** Sampled strikethrough progress of a Markdown label in a step transition. */
+export interface MarkdownStrike {
+  from: string;
+  progress: number;
+  plainRanges?: [number, number][];
+}
+
 export interface ShapeBase {
+  motionClip?: MotionClip;
+  motionLabelTopLeft?: Point;
+  /** Authored body bounds for an anchored label during a node entrance. */
+  motionLabelBox?: MotionClip;
+  /** Authored table height while appended rows drop into place. */
+  rowReveal?: { fullHeight: number };
+  /** Length fraction of a rectangular container outline in an incoming step sample. */
+  outlineProgress?: number;
+  motionScale?: number;
   id: string;
   type: string;
   pos: Point;
@@ -322,9 +350,12 @@ export interface ShapeBase {
   opacity: number;
   strokeDash: number;
   strokeWidth: number;
+  /** Add to strokeWidth for the visible width of a sampled frame. */
+  strokeWidthOffset?: number;
   borderRadius: number;
   fill: string;
   fillPattern?: string;
+  sketchFillTransition?: { from: string; to: string; progress: number };
   stroke: string;
   animated: boolean;
   shadow: boolean;
@@ -349,6 +380,8 @@ export interface ShapeBase {
   italic?: boolean;
   bold?: boolean;
   underline?: boolean;
+  underlineProgress?: number;
+  markdownStrike?: MarkdownStrike;
   contentAspectRatio?: number;
   primaryAccentColor?: string;
   secondaryAccentColor?: string;
@@ -387,6 +420,8 @@ export interface Text {
   italic: boolean;
   bold: boolean;
   underline: boolean;
+  underlineProgress?: number;
+  markdownStrike?: MarkdownStrike;
   labelWidth: number;
   labelHeight: number;
   labelFill?: string;
@@ -406,6 +441,9 @@ export interface Shape extends ShapeBase {
 }
 
 export interface Connection {
+  motionClip?: MotionClip;
+  motionLabel?: Point & { opacity: number };
+  motionDashOffset?: number;
   id: string;
   src: string;
   dst: string;
@@ -418,6 +456,8 @@ export interface Connection {
   opacity: number;
   strokeDash: number;
   strokeWidth: number;
+  /** Add to strokeWidth for the visible width of a sampled frame. */
+  strokeWidthOffset?: number;
   stroke: string;
   labelPosition: string;
   labelPercentage: number;
@@ -428,6 +468,8 @@ export interface Connection {
   tooltip: string;
   zIndex: number;
   isCurve: boolean;
+  underlineProgress?: number;
+  markdownStrike?: MarkdownStrike;
   srcLabel?: TextLabel;
   dstLabel?: TextLabel;
   prettyLink?: string;

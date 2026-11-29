@@ -69,6 +69,9 @@ impl Arena {
         site: Option<&FieldOrder>,
         at: usize,
     ) {
+        if let Some(rules) = self.edge_property_rules(overlay) {
+            self.merge_edge_rules(map, &rules, site);
+        }
         let Node::Map(m) = self.node(overlay) else {
             panic!("expected overlay map")
         };

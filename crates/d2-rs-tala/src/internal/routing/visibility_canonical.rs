@@ -57,6 +57,8 @@ struct CanonicalView {
     /// Static edges for route indices, built on first use after a refresh
     /// and shared by every flavor routing over this view.
     static_edges: std::sync::OnceLock<std::sync::Arc<super::static_edge_index::StaticEdges>>,
+    /// An identity refresh ran after the last table publication.
+    tables_pending: bool,
 }
 impl CanonicalView {
     /// Frozen occupied-point and port lookups already hold canonical indices;
@@ -71,6 +73,16 @@ impl CanonicalView {
 }
 impl VisibilityGraph {
     fn retain_canonical(&mut self, build: super::ovg_ports::PortBuild) {
+        self.retain_canonical_with_tables(build, true);
+    }
+    /// `publish_tables = false` leaves the search tables pending for the
+    /// caller's next refresh (a fixed-route publication) or `into_shared`.
+    /// Until then only the build and the identity numbering may be read.
+    fn retain_canonical_with_tables(
+        &mut self,
+        build: super::ovg_ports::PortBuild,
+        publish_tables: bool,
+    ) {
         let objects = build.members.clone();
         // A repeated member keeps its last position, as map collection does.
         let mut indices = SlotIndices::default();
@@ -87,13 +99,18 @@ impl VisibilityGraph {
             point_refs: Vec::new().into(),
             search_nodes: Vec::new(),
             static_edges: std::sync::OnceLock::new(),
+            tables_pending: false,
         }));
-        self.refresh_canonical();
+        self.refresh_canonical_identities();
+        if publish_tables {
+            self.publish_canonical_tables();
+        }
     }
     /// Freeze this OVG for routing. A shared graph is never mutated again,
     /// so no build import (and no refresh) can follow; release the tables
     /// only those mutation paths read.
     pub(super) fn into_shared(mut self) -> std::sync::Arc<Self> {
+        self.publish_pending_canonical_tables();
         if let Some(view) = &mut self.canonical {
             view.edge_indices = Default::default();
             view.build.release_mutation_tables();
@@ -140,6 +157,23 @@ impl VisibilityGraph {
             .get()
     }
     fn refresh_canonical(&mut self) {
+        self.refresh_canonical_identities();
+        self.publish_canonical_tables();
+    }
+    /// Publish tables that a deferred refresh left pending.
+    fn publish_pending_canonical_tables(&mut self) {
+        if self
+            .canonical
+            .as_ref()
+            .is_some_and(|view| view.tables_pending)
+        {
+            self.publish_canonical_tables();
+        }
+    }
+    /// Refresh's identity half: incident-object retention, edge identities
+    /// and canonical indices. Build imports read only these (through
+    /// `CanonicalView::indices`), never the published search tables.
+    fn refresh_canonical_identities(&mut self) {
         let Some(view) = &mut self.canonical else {
             return;
         };
@@ -183,6 +217,18 @@ impl VisibilityGraph {
                 std::sync::Arc::make_mut(&mut view.objects).push(node);
             }
         }
+        view.tables_pending = true;
+    }
+    /// The search tables of the canonical view: a pure function of the build
+    /// and the identity numbering at this point. Each publication rebuilds
+    /// every table from scratch, so deferring one past further identity-only
+    /// refreshes leaves exactly the tables an eager publication after the
+    /// last refresh would.
+    fn publish_canonical_tables(&mut self) {
+        let Some(view) = &mut self.canonical else {
+            return;
+        };
+        view.tables_pending = false;
         // Every table is laid out by canonical index (the objects order), so
         // search reads skip the objects indirection. One pass reads each
         // node's fields under a single shared borrow; refresh charges no work
@@ -235,14 +281,25 @@ impl VisibilityGraph {
                         .as_ref()
                         .expect("runtime error: invalid memory address or nil pointer dereference")
                         .with_record(|edge| {
-                            let adjacent = if std::sync::Arc::ptr_eq(&shared.0, &edge.from_object) {
-                                &edge.to_object
-                            } else {
-                                &edge.from_object
+                            let (adjacent, recorded_slot) =
+                                if std::sync::Arc::ptr_eq(&shared.0, &edge.from_object) {
+                                    (&edge.to_object, edge.to_slot())
+                                } else {
+                                    (&edge.from_object, edge.from_slot())
+                                };
+                            // Build nodes only grow, through fresh allocation
+                            // or deduplicating import, so each object holds
+                            // exactly one slot. The edge's recorded slot is
+                            // that slot whenever it holds this very object
+                            // (a foreign edge's slot belongs to its own build).
+                            let other = match view.build.nodes.get(recorded_slot) {
+                                Some(node) if std::sync::Arc::ptr_eq(&node.0, adjacent) => {
+                                    recorded_slot
+                                }
+                                _ => view
+                                    .build
+                                    .object_slot_by_key(std::sync::Arc::as_ptr(adjacent) as usize),
                             };
-                            let other = view
-                                .build
-                                .object_slot_by_key(std::sync::Arc::as_ptr(adjacent) as usize);
                             let b = view.build.nodes[other].point();
                             let axis = if a.y == b.y {
                                 Axis::Horizontal
@@ -406,6 +463,7 @@ impl VisibilityGraph {
         routes: Vec<(crate::EdgeId, super::ovg_import::ImportedRoute)>,
     ) -> Vec<Option<super::ovg_import::ExistingRoute>> {
         if routes.is_empty() {
+            self.publish_pending_canonical_tables();
             return Vec::new();
         }
         self.refresh_canonical();
@@ -700,6 +758,81 @@ mod canonical_tests {
             view.static_edge_index().edge_points(0),
             [point.get(), view.point(2)]
         );
+    }
+
+    /// Deferring the construction refresh's tables to the next refresh (a
+    /// fixed-route publication) or to `into_shared` publishes exactly what
+    /// eager publication after every refresh does: the same identities,
+    /// adjacency (with edge identities), search records, owners and centers.
+    #[test]
+    fn deferred_canonical_tables_match_eager_publication() {
+        let budget = super::super::route_search_guard::OvgBuildBudget::new();
+        let build = || {
+            let mut source = super::super::ovg_ports::PortBuild::default();
+            let from = source.add_point(Point { x: 1.0, y: 2.0 }, &budget).unwrap();
+            let foreign = source.allocate_node(Point { x: 11.0, y: 2.0 });
+            source.connect(from, foreign, &budget).unwrap();
+            let mut build = super::super::ovg_ports::PortBuild::default();
+            let a = build.add_point(Point { x: 101.0, y: 102.0 }, &budget).unwrap();
+            let b = build.add_point(Point { x: 111.0, y: 102.0 }, &budget).unwrap();
+            build.connect(a, b, &budget).unwrap();
+            let owner = NodeId(10);
+            build.add_tree_port_owner(a, owner, 4, PortSide::Top);
+            let local = build.import_object(source.nodes[from].clone());
+            build.add_existing_node(local, &budget).unwrap();
+            let end = build.add_point(Point { x: 1.0, y: 12.0 }, &budget).unwrap();
+            build.connect(local, end, &budget).unwrap();
+            build.nodes[local].write().set_node_center(true);
+            (source, build, a)
+        };
+        let mutate = |view: &mut VisibilityGraph, a: usize| {
+            let build = &mut view.canonical.as_mut().unwrap().build;
+            let imported = build.add_point(Point { x: 101.0, y: 132.0 }, &budget).unwrap();
+            build.connect(a, imported, &budget).unwrap();
+        };
+        let tables = |view: &VisibilityGraph| {
+            let canonical = view.canonical.as_ref().unwrap();
+            assert!(!canonical.tables_pending);
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                canonical.objects,
+                canonical.indices.0,
+                canonical.search_nodes,
+                view.edges,
+                view.port_owners,
+                view.near_port_owners,
+                view.centers,
+                canonical.point_refs.iter().map(|p| p.as_ref().map(|p| p.get())).collect::<Vec<_>>(),
+            )
+        };
+        // A construction refresh followed by a mutation and its refresh.
+        let (_eager_source, eager_build, eager_a) = build();
+        let mut eager = VisibilityGraph::default();
+        eager.retain_canonical(eager_build);
+        mutate(&mut eager, eager_a);
+        eager.refresh_canonical();
+        let (_deferred_source, deferred_build, deferred_a) = build();
+        let mut deferred = VisibilityGraph::default();
+        deferred.retain_canonical_with_tables(deferred_build, false);
+        assert!(deferred.canonical.as_ref().unwrap().tables_pending);
+        mutate(&mut deferred, deferred_a);
+        deferred.refresh_canonical();
+        assert_eq!(tables(&eager), tables(&deferred));
+        let (eager, deferred) = (eager.into_shared(), deferred.into_shared());
+        assert_eq!(tables(&eager), tables(&deferred));
+        // No mutation follows: freezing publishes the pending tables.
+        let (_eager_source, eager_build, _) = build();
+        let mut eager = VisibilityGraph::default();
+        eager.retain_canonical(eager_build);
+        let (_deferred_source, deferred_build, _) = build();
+        let mut deferred = VisibilityGraph::default();
+        deferred.retain_canonical_with_tables(deferred_build, false);
+        assert!(deferred.publish_existing_edge_routes(Vec::new()).is_empty());
+        assert_eq!(tables(&eager), tables(&deferred));
+        let (_deferred_source, deferred_build, _) = build();
+        let mut frozen = VisibilityGraph::default();
+        frozen.retain_canonical_with_tables(deferred_build, false);
+        assert_eq!(tables(&eager.into_shared()), tables(&frozen.into_shared()));
     }
 
     #[test]

@@ -37,6 +37,35 @@ fn layout_snapshot_with_spacing(
     stage: LayoutStage,
     compact_spacing: bool,
 ) -> LayoutSnapshot {
+    // engine.Layout (v0.10.0): container fitting, alignment, edge labels and
+    // packing can enlarge an automatically ranked split and rejoin beyond its
+    // discovery estimate. Retry the same seed with ordinary placement only on
+    // an actual extent failure; other errors keep their semantics.
+    let mut skip = false;
+    loop {
+        hierarchy_assignment::set_skip_directed_split_joins(skip);
+        let snapshot = layout_snapshot_attempt(input, seed, stage, compact_spacing);
+        let retry = !skip
+            && !compact_spacing
+            && matches!(
+                snapshot.layout_error,
+                Some(LayoutError::StageDimensions { .. })
+            )
+            && hierarchy_assignment::used_directed_split_join();
+        hierarchy_assignment::set_skip_directed_split_joins(false);
+        if !retry {
+            return snapshot;
+        }
+        skip = true;
+    }
+}
+
+fn layout_snapshot_attempt(
+    input: &Graph,
+    seed: i64,
+    stage: LayoutStage,
+    compact_spacing: bool,
+) -> LayoutSnapshot {
     let _transactions = limits::AutolayoutTransactionScope::enter();
     #[cfg(feature = "diagnostic-traces")]
     crate::internal::call_counts::count!(Layout);
@@ -1892,6 +1921,57 @@ fn has_compactable_ranks(graph: &ArenaGraph, cancellation: Option<&CancellationT
         .any(|&(edges, labeled)| edges == 1 && !labeled)
 }
 
+/// centered_branches.go considerCenteredBranches: the D2 graph's own gate.
+fn centered_branches_eligible(input: &Graph) -> bool {
+    if input
+        .root_object
+        .as_deref()
+        .is_some_and(|root| root.fixed_width || root.fixed_height || root.declared_size.is_some())
+        || input.root_grid_rows.is_some()
+        || input.root_grid_columns.is_some()
+        || input.nodes.len() > 64
+        || input.edges.len() < input.nodes.len()
+        || !routing::supports_route_refinements(input)
+    {
+        return false;
+    }
+    input.nodes.iter().all(|node| {
+        node.d2_near_key.is_none()
+            && node.near.is_none()
+            && node.locked_position.is_none()
+            && node.constrained_x.is_none()
+            && node.constrained_y.is_none()
+            && node.grid_rows.is_none()
+            && node.grid_columns.is_none()
+    })
+}
+
+/// The trial must add no overlap, obstruction, interior crossing or
+/// occluded text, and no crossing or route length.
+fn build_centered_branches(incumbent: &ArenaGraph) -> Result<Option<ArenaGraph>, LayoutError> {
+    let Some(trial) = centered_branches::centered_branch_candidate(incumbent) else {
+        return Ok(None);
+    };
+    let context = gap_guard::ActiveContext::new();
+    let inspect = |graph: &ArenaGraph| {
+        quality::inspect_owner(graph, OwnerGraphId(0), &context)
+            .map_err(|error| LayoutError::EngineValidation(error.to_string()))
+    };
+    let after = inspect(&trial)?;
+    if after.node_overlaps != 0
+        || after.route_obstructions != 0
+        || after.interior_crossings != 0
+        || after.text_occlusions != 0
+    {
+        return Ok(None);
+    }
+    let before = inspect(incumbent)?;
+    if after.crossings > before.crossings || after.route_length > before.route_length {
+        return Ok(None);
+    }
+    Ok(Some(trial))
+}
+
 fn build_compact_hierarchy_candidate(
     input: &std::sync::Arc<Graph>,
     incumbent: &SeedCandidate<SeedLayout>,
@@ -2042,7 +2122,30 @@ fn race_seed_layouts(
             bounds.origin = winner.value.graph.position(tile).expect("positioned tile");
         }
     }
-    if routes_refined || moved_tile.is_some() || !slot_nodes.is_empty() {
+    // layout.go considerCenteredBranches (v0.10.0): a refinement of the
+    // selected seed, accepted when it keeps the drawing readable.
+    let centered = centered_branches_eligible(&input)
+        && consider_optional_proposal(cancellation.as_ref(), || {
+            build_centered_branches(&winner.value.graph)
+        })?
+        .is_some_and(|trial| {
+            winner.value.graph = trial;
+            true
+        });
+    if centered {
+        for &node in &winner.value.graph.node_order {
+            let id = winner.value.graph.nodes[node.0 as usize].input_id;
+            if let Some(bounds) = winner.value.result.boxes.get_mut(&id) {
+                bounds.origin = winner.value.graph.position(node).expect("positioned node");
+            }
+        }
+        for edge in winner.value.graph.member_edges() {
+            if let Some(route) = winner.value.result.routes.get_mut(&edge.input_id) {
+                *route = edge.route.read().clone();
+            }
+        }
+    }
+    if routes_refined || moved_tile.is_some() || !slot_nodes.is_empty() || centered {
         winner.value.result.report.score = evaluation::evaluate_layout(
             &input,
             &winner.value.result.boxes,

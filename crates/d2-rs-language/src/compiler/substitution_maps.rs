@@ -19,7 +19,7 @@ impl SpreadSite {
     pub(super) fn new(order: FieldOrder, source: ast::Child) -> Self {
         Self { order, source }
     }
-    fn before(&self, order: &FieldOrder) -> bool {
+    pub(super) fn before(&self, order: &FieldOrder) -> bool {
         self.order.before(order)
     }
     /// Go spreadSite.allows.
@@ -27,7 +27,10 @@ impl SpreadSite {
         !self.before(order)
     }
     /// Go spreadSite.place.
-    fn place(&self, order: &FieldOrder) -> FieldOrder {
+    pub(super) fn order(&self) -> &FieldOrder {
+        &self.order
+    }
+    pub(super) fn place(&self, order: &FieldOrder) -> FieldOrder {
         order.within(&self.order)
     }
 }
@@ -57,6 +60,12 @@ impl Compiler {
         value: NodeId,
         site: &SpreadSite,
     ) -> bool {
+        if matches!(self.arena.node(value), Node::Array(_)) && self.apply_array_reset(field, site) {
+            return true;
+        }
+        if self.arena.map(value).is_some() {
+            self.note_map_opening(field, &site.order);
+        }
         let value_map = self.arena.map(value);
         let Node::Field(f) = self.arena.node(field) else {
             unreachable!()
@@ -132,7 +141,13 @@ impl Compiler {
             .position(|&f| f == placeholder)
             .unwrap_or(fields.len());
         let site = SpreadSite::new(self.field_declaration(placeholder).clone(), source);
-        self.spread_merge_map(map, resolved, &site, at)
+        if !self.spread_merge_map(map, resolved, &site, at) {
+            return false;
+        }
+        if self.has_template_null && !self.stopped() && !self.arena.is_var(map) {
+            self.collect_spread_nulls(map, resolved, &site);
+        }
+        true
     }
     /// Go mergeMap with a compiler-backed site.
     fn spread_merge_map(
@@ -142,6 +157,9 @@ impl Compiler {
         site: &SpreadSite,
         at: usize,
     ) -> bool {
+        if let Some(rules) = self.arena.edge_property_rules(overlay) {
+            self.arena.merge_edge_rules(map, &rules, Some(&site.order));
+        }
         let Node::Map(m) = self.arena.node(overlay) else {
             unreachable!()
         };
@@ -285,7 +303,13 @@ impl Compiler {
             };
             f.primary = Some(copy);
         }
-        if let Some(composite) = of_composite {
+        if self.arena.map(overlay).is_some() {
+            self.note_map_opening(base, &site.order);
+        }
+        let reset = |c: &mut Self, composite: NodeId| {
+            matches!(c.arena.node(composite), Node::Array(_)) && c.apply_array_reset(base, site)
+        };
+        if let Some(composite) = of_composite.filter(|&composite| !reset(self, composite)) {
             let Node::Field(bf) = self.arena.node(base) else {
                 unreachable!()
             };

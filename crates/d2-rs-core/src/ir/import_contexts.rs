@@ -139,13 +139,19 @@ impl Arena {
         for (source, target) in &pairs {
             match self.node(*source) {
                 Node::Field(f) => {
+                    // Go cloneNodeReferences keeps each copy's own occurrence.
+                    let orders = self.reference_orders(*target);
                     let refs = f
                         .references
                         .iter()
                         .flatten()
-                        .map(|r| {
+                        .enumerate()
+                        .map(|(i, r)| {
                             let mut r = r.read().clone();
                             r.context = clone_context(&r.context, &maps, &mut contexts);
+                            if let Some(order) = orders.get(i) {
+                                r.order = order.clone();
+                            }
                             Shared::new(r)
                         })
                         .collect();
@@ -155,13 +161,18 @@ impl Arena {
                     f.references = Some(refs);
                 }
                 Node::Edge(e) => {
+                    let orders = self.reference_orders(*target);
                     let refs = e
                         .references
                         .iter()
                         .flatten()
-                        .map(|r| {
+                        .enumerate()
+                        .map(|(i, r)| {
                             let mut r = r.read().clone();
                             r.context = clone_context(&r.context, &maps, &mut contexts);
+                            if let Some(order) = orders.get(i) {
+                                r.order = order.clone();
+                            }
                             Shared::new(r)
                         })
                         .collect();
@@ -180,6 +191,32 @@ impl Arena {
             let Node::Map(m) = self.node(source) else {
                 continue;
             };
+            // Go cloneGlobContexts: rules first, then the map's globs.
+            if let Some(rules) = m.edge_property_rules.clone() {
+                let entries: Vec<_> = rules.iter().map(|r| (r.glob, r.reaches_parent)).collect();
+                let copies: Vec<_> = entries
+                    .into_iter()
+                    .map(|(g, reaches)| {
+                        let g = self.clone_glob(Some(g), &maps, &mut contexts, &mut globs);
+                        (g.unwrap(), reaches)
+                    })
+                    .collect();
+                let mut head = None;
+                for (glob, reaches_parent) in copies.into_iter().rev() {
+                    head = Some(std::rc::Rc::new(super::SpreadEdgeRule {
+                        glob,
+                        next: head,
+                        reaches_parent,
+                    }));
+                }
+                let Node::Map(m) = self.node_mut(target) else {
+                    unreachable!()
+                };
+                m.edge_property_rules = head;
+            }
+            let Node::Map(m) = self.node(source) else {
+                unreachable!()
+            };
             let source_globs: Vec<_> = m
                 .globs
                 .iter()
@@ -196,6 +233,23 @@ impl Arena {
             m.globs = Some(copies.into());
         }
         copy
+    }
+    fn reference_orders(&self, node: NodeId) -> Vec<super::FieldOrder> {
+        match self.node(node) {
+            Node::Field(f) => f
+                .references
+                .iter()
+                .flatten()
+                .map(|r| r.read().order.clone())
+                .collect(),
+            Node::Edge(e) => e
+                .references
+                .iter()
+                .flatten()
+                .map(|r| r.read().order.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
     }
     fn collect_import_pairs(
         &self,

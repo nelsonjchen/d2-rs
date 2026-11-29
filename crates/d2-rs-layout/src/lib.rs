@@ -68,6 +68,7 @@ impl Drop for DiagnosticLayoutScope {
 }
 
 pub mod grid;
+pub mod layout_reuse;
 pub mod near;
 pub mod scope_checks;
 pub mod sequence;

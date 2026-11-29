@@ -588,12 +588,25 @@ impl PortBuild {
                         .as_ref()
                         .expect("runtime error: invalid memory address or nil pointer dereference")
                         .with_record(|edge| {
-                            let other = if Arc::ptr_eq(&node.0, &edge.from_object) {
-                                &edge.to_object
+                            let (other, recorded_slot) = if Arc::ptr_eq(&node.0, &edge.from_object)
+                            {
+                                (&edge.to_object, edge.to_slot())
                             } else {
-                                &edge.from_object
+                                (&edge.from_object, edge.from_slot())
                             };
-                            if !self.node_slots.contains_key(&(Arc::as_ptr(other) as usize)) {
+                            // Every object in `nodes` is keyed in node_slots
+                            // until release_mutation_tables, which no refresh
+                            // follows. An edge's recorded slot holding this
+                            // very object therefore proves it known without
+                            // the map probe (a foreign edge's slot belongs to
+                            // its own build and falls through).
+                            let recorded = self
+                                .nodes
+                                .get(recorded_slot)
+                                .is_some_and(|known| Arc::ptr_eq(&known.0, other));
+                            if !recorded
+                                && !self.node_slots.contains_key(&(Arc::as_ptr(other) as usize))
+                            {
                                 self.import_object(SharedPortNode(other.clone(), node.1.clone()));
                             }
                         });

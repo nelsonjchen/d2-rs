@@ -3891,6 +3891,36 @@ impl Pipeline {
         scope: Option<NodeId>,
         materialized_parent_scopes: &BTreeSet<Option<NodeId>>,
     ) -> Option<PlacementScope> {
+        self.build_placement_scope_graph_with_order(scope, materialized_parent_scopes, None)
+    }
+
+    /// The scope's `placeChildrenOrder` result alone, as the complete builder
+    /// publishes it in `PlacementScope::child_order`. Its inputs (the
+    /// preprocessed child slice and the edge-abduction pairs) are final
+    /// before the builder projects any node, edge or transaction carrier, and
+    /// the builder has no later early exit, so this walk stops there instead
+    /// of materializing the whole scope graph.
+    pub(super) fn placement_scope_child_order(
+        &self,
+        scope: Option<NodeId>,
+        materialized_parent_scopes: &BTreeSet<Option<NodeId>>,
+    ) -> Option<Vec<NodeId>> {
+        let mut order = None;
+        let full = self.build_placement_scope_graph_with_order(
+            scope,
+            materialized_parent_scopes,
+            Some(&mut order),
+        );
+        debug_assert!(full.is_none());
+        order
+    }
+
+    fn build_placement_scope_graph_with_order(
+        &self,
+        scope: Option<NodeId>,
+        materialized_parent_scopes: &BTreeSet<Option<NodeId>>,
+        order_only: Option<&mut Option<Vec<NodeId>>>,
+    ) -> Option<PlacementScope> {
         // Graph.Containers retains real vessel pointers. The numerical
         // workspace needs the group's input-member lineage to construct its
         // existing dense carrier; expand only here, never in the shared map
@@ -4528,6 +4558,14 @@ impl Pipeline {
                     .map(|node| self.graph.nodes[node.0 as usize].tala_id)
                     .collect::<Vec<_>>()
             );
+        }
+
+        if let Some(order) = order_only {
+            *order = Some(Self::place_children_order(
+                &preprocessed_children,
+                &edge_abductions,
+            ));
+            return None;
         }
 
         // SplitSubgraphs materializes each component in FIFO connectivity
@@ -7698,7 +7736,12 @@ impl Pipeline {
         };
         // Graph.syncNested calls positionContainerChildren(true), which
         // widens the child bounds by expandForLabels before InsidePlacement.
-        ArenaGraph::expand_for_child_labels(&mut top_left, &mut bottom_right, mirrored.iter());
+        ArenaGraph::expand_for_child_labels(
+            &mut top_left,
+            &mut bottom_right,
+            graph.nodes.get(container.0 as usize),
+            mirrored.iter(),
+        );
         let content = Size {
             width: bottom_right.x - top_left.x,
             height: bottom_right.y - top_left.y,

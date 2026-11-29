@@ -90,7 +90,13 @@ impl Compiler {
             };
             let clearing = primary.null.is_some() || value.null.is_some();
             let delete_edge = clearing && edge_key.is_none();
+            if clearing && id.glob && edge_key.is_some() {
+                // A pending spread can add matching parallel edges after this
+                // selector has already processed the ones currently in scope.
+                self.record_spread_edge_clear(scope, &id, edge_key.as_ref(), &key);
+            }
             if !id.glob && delete_edge {
+                self.record_spread_edge_clear(scope, &id, None, &key);
                 self.arena.delete_edge(scope, Some(&id));
                 continue;
             }
@@ -112,14 +118,10 @@ impl Compiler {
                 if self.stopped() {
                     return;
                 }
-                if clearing
-                    && (id.glob || edges.is_empty())
-                    && let Some(path) = &edge_key
-                {
-                    self.record_spread_edge_clear(scope, &id, path, &key);
-                }
                 if edges.is_empty() {
-                    if !id.glob && !clearing {
+                    if clearing && !id.glob {
+                        self.record_spread_edge_clear(scope, &id, edge_key.as_ref(), &key);
+                    } else if !id.glob {
                         self.errors.push(error(
                             &ast::Child::Edge(edge_ast.clone()),
                             "indexed edge does not exist",
@@ -132,6 +134,7 @@ impl Compiler {
                         return false;
                     }
                     if delete_edge {
+                        self.record_spread_edge_removal(edge, &key);
                         let Node::Edge(e) = self.arena.node(edge) else {
                             unreachable!()
                         };

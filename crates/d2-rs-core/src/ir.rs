@@ -3,6 +3,9 @@
 //! Tree ownership and edge identifiers.
 mod deletion;
 mod edge_resolution;
+mod edge_rules;
+mod spread_reset;
+pub use edge_rules::{SpreadEdgeRule, edge_rule_reaches_parent, replays_edge_properties};
 mod fold;
 mod go_case;
 

@@ -1989,6 +1989,7 @@ impl ArenaGraph {
         Self::expand_for_child_labels(
             &mut top_left,
             &mut bottom_right,
+            Some(&self.nodes[node.0 as usize]),
             children
                 .iter()
                 .filter(|child| !self.active_node_is_aggregate(**child))

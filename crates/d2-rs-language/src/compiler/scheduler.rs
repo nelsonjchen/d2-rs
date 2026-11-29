@@ -124,6 +124,16 @@ impl Compiler {
         let mut board_connection = None;
         let mut previous_steps = None;
         if has_glob {
+            // Go compileKey: replaying a property may first create its style
+            // map. Finish that write before evaluating the next deferred
+            // selector in source order.
+            if self.replaying_spread_globs
+                && let Some(top) = self.glob_ref_context_stack.last()
+                && replays_edge_properties(&top.read().key.as_ref().unwrap().read())
+                && replays_edge_properties(&context.read().key.as_ref().unwrap().read())
+            {
+                return;
+            }
             if self
                 .glob_ref_context_stack
                 .iter()
@@ -139,6 +149,11 @@ impl Compiler {
             let glob = self.ensure_glob_context(context.clone());
             if in_boards {
                 board_connection = Some((glob, declared));
+            } else if !self.lazy_glob_being_applied
+                && replays_edge_properties(&context.read().key.as_ref().unwrap().read())
+            {
+                self.arena.add_edge_rule(map, glob);
+                self.has_edge_property_glob = true;
             }
         }
         let old_version = self.version(map);

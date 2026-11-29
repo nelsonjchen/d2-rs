@@ -1700,6 +1700,8 @@ impl ArenaGraph {
         };
         // Node.expandForLabels expands only a boundary child whose label
         // is wider than its shape box.
+        let wide_automatic =
+            self.nodes[container.0 as usize].needs_automatic_caption_room(children.iter());
         for child in &children {
             let Some(label_size) = child.label_size else {
                 continue;
@@ -1710,7 +1712,7 @@ impl ArenaGraph {
             if position.x != top_left.x && position.x + child.rect.size.width != bottom_right.x {
                 continue;
             }
-            if label_size.width > child.rect.size.width {
+            if child.needs_centered_label_width(wide_automatic) {
                 let overhang = (label_size.width - child.rect.size.width) * 0.5;
                 top_left.x = top_left.x.min((position.x - overhang).floor());
                 bottom_right.x = bottom_right
@@ -2465,6 +2467,7 @@ impl ArenaGraph {
         else {
             return false;
         };
+        let wide_automatic = container.needs_automatic_caption_room(children.iter());
         for child in &children {
             let Some(label_size) = child.label_size else {
                 continue;
@@ -2475,7 +2478,7 @@ impl ArenaGraph {
             if position.x != top_left.x && position.x + child.rect.size.width != bottom_right.x {
                 continue;
             }
-            if label_size.width > child.rect.size.width {
+            if child.needs_centered_label_width(wide_automatic) {
                 let overhang = (label_size.width - child.rect.size.width) * 0.5;
                 top_left.x = top_left.x.min((position.x - overhang).floor());
                 bottom_right.x = bottom_right
@@ -6772,6 +6775,8 @@ impl ArenaGraph {
                     }
                     let (mut top_left, mut bottom_right) =
                         Self::fixed_external_node_bounds(children)?;
+                    let wide_automatic = self.nodes[container.0 as usize]
+                        .needs_automatic_caption_room(children.iter());
                     for child in children {
                         let Some(label_size) = child.label_size else {
                             continue;
@@ -6784,7 +6789,7 @@ impl ArenaGraph {
                         {
                             continue;
                         }
-                        if label_size.width > child.rect.size.width {
+                        if child.needs_centered_label_width(wide_automatic) {
                             let overhang = (label_size.width - child.rect.size.width) * 0.5;
                             top_left.x = top_left.x.min((position.x - overhang).floor());
                             bottom_right.x = bottom_right
@@ -6888,6 +6893,12 @@ impl ArenaGraph {
             // its box expands both horizontal bounds around the child's
             // center, even when the label's placement did not extend the
             // ordinary node bounding-box branch.
+            let wide_automatic = self.nodes[container.0 as usize].needs_automatic_caption_room(
+                children
+                    .iter()
+                    .filter(|&&child| !self.active_node_is_aggregate(child))
+                    .map(|&child| &self.nodes[child.0 as usize]),
+            );
             for child in children.iter().copied() {
                 if self.active_node_is_aggregate(child) {
                     continue;
@@ -6902,7 +6913,7 @@ impl ArenaGraph {
                 if position.x != top_left.x && position.x + node.rect.size.width != bottom_right.x {
                     continue;
                 }
-                if label_size.width > node.rect.size.width {
+                if node.needs_centered_label_width(wide_automatic) {
                     let overhang = (label_size.width - node.rect.size.width) * 0.5;
                     top_left.x = top_left.x.min((position.x - overhang).floor());
                     bottom_right.x = bottom_right
@@ -7396,6 +7407,8 @@ impl ArenaGraph {
                 .and_then(|children| {
                     let (mut top_left, mut bottom_right) =
                         Self::fixed_external_node_bounds(children)?;
+                    let wide_automatic = self.transaction_external_containers[index]
+                        .needs_automatic_caption_room(children.iter());
                     for child in children {
                         let Some(label_size) = child.label_size else {
                             continue;
@@ -7408,7 +7421,7 @@ impl ArenaGraph {
                         {
                             continue;
                         }
-                        if label_size.width > child.rect.size.width {
+                        if child.needs_centered_label_width(wide_automatic) {
                             let overhang = (label_size.width - child.rect.size.width) * 0.5;
                             top_left.x = top_left.x.min((position.x - overhang).floor());
                             bottom_right.x = bottom_right

@@ -9,6 +9,27 @@
 
 use super::hierarchy_network_simplex::{HierarchyDag, HierarchyRank, rank_hierarchy_dag};
 use super::*;
+use std::cell::Cell;
+
+/// hierarchy/discovery.go maxAutomaticWorkflowNodes and maxAutomaticWorkflowEdges.
+const MAX_AUTOMATIC_WORKFLOW_NODES: usize = 128;
+const MAX_AUTOMATIC_WORKFLOW_EDGES: usize = 256;
+
+thread_local! {
+    /// The pipeline's `hierarchy.Discovery`: (SkipDirectedSplitJoins,
+    /// UsedDirectedSplitJoin) for the layout attempt running on this thread.
+    static DIRECTED_SPLIT_JOINS: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+}
+
+/// engine.runLayout sets `SkipDirectedSplitJoins` from the attempt options.
+pub(super) fn set_skip_directed_split_joins(skip: bool) {
+    DIRECTED_SPLIT_JOINS.with(|state| state.set((skip, false)));
+}
+
+/// `Discovery.UsedDirectedSplitJoin` after the attempt's PreprocessHierarchies.
+pub(super) fn used_directed_split_join() -> bool {
+    DIRECTED_SPLIT_JOINS.with(|state| state.get().1)
+}
 
 impl ArenaGraph {
     /// Recover TALA's `hierarchicalNodes` predicate.  Assignment builds its
@@ -449,13 +470,17 @@ impl ArenaGraph {
         // The workflow exception is about parallel top-level blocks. Nested
         // descendants contribute to the aspect-ratio and size checks above,
         // but cannot turn a one-node-per-rank chain into a branched workflow.
-        let branched_workflow = component.len() > rank.level_count
+        let too_tall = aspect < 0.5;
+        let mut branched_workflow = component.len() > rank.level_count
             && source_count == 1
             && sink_count == 1
             && all_edges_forward
-            && nodes.len() <= 128
-            && edges.len() <= 256;
-        if aspect > 2.0 || (aspect < 0.5 && !branched_workflow) {
+            && nodes.len() <= MAX_AUTOMATIC_WORKFLOW_NODES
+            && edges.len() <= MAX_AUTOMATIC_WORKFLOW_EDGES;
+        if too_tall && branched_workflow && !self.minimum_workflow_extent_fits(component, rank) {
+            branched_workflow = false;
+        }
+        if aspect > 2.0 || (too_tall && !branched_workflow) {
             return false;
         }
         if !branched_workflow && (forward as f64) < 1.5 * back_or_neutral as f64 {
@@ -468,7 +493,64 @@ impl ArenaGraph {
         {
             return false;
         }
-        !self.hierarchy_is_1_n_1(component, edges, rank)
+        if !self.hierarchy_is_1_n_1(component, edges, rank) {
+            return true;
+        }
+        // hierarchy/discovery.go (v0.10.0): a cluster can rotate a split and
+        // rejoin onto a different axis. When the author specifies a direction
+        // in this scope, preserve the flow of its directed branches. Ordinary,
+        // unconstrained diamonds stay flexible.
+        let explicit_direction = !self.container_direction_is_unset(component[0]);
+        let (skip, _) = DIRECTED_SPLIT_JOINS.with(Cell::get);
+        if skip
+            || !explicit_direction
+            || !branched_workflow
+            || !self.minimum_workflow_extent_fits(component, rank)
+        {
+            return false;
+        }
+        DIRECTED_SPLIT_JOINS.with(|state| state.set((skip, true)));
+        true
+    }
+
+    /// minimumWorkflowExtentFits: screen the current rank dimensions with the
+    /// minimum placement gaps (hierarchy siblingSpacing 60, crossingSpacing 50
+    /// and MinPortClearance 20) against limits.MaxGraphSize.
+    fn minimum_workflow_extent_fits(&self, component: &[NodeId], rank: &HierarchyRank) -> bool {
+        const SIBLING_SPACING: f64 = 60.0;
+        const CROSSING_SPACING: f64 = 50.0;
+        const MIN_PORT_CLEARANCE: f64 = 20.0;
+        const MAX_GRAPH_SIZE: f64 = 30_000.0;
+        // hierarchy.IsHorizontal(g.Nodes).
+        let horizontal = component.first().is_some_and(|first| {
+            matches!(
+                self.directions.get(&self.nodes[first.0 as usize].container),
+                Some(crate::Direction::Left | crate::Direction::Right)
+            )
+        }) || component
+            .iter()
+            .any(|node| self.nodes[node.0 as usize].shape == ShapeKind::SqlTable);
+        let mut level_size = vec![0.0_f64; rank.level_count];
+        let mut level_breadth = vec![0.0_f64; rank.level_count];
+        for (&node, &level) in &rank.level {
+            let size = self.nodes[node.0 as usize].rect.size;
+            let (extent, breadth) = if horizontal {
+                (size.width, size.height)
+            } else {
+                (size.height, size.width)
+            };
+            level_size[level] = routing::channel_solver::maximum(level_size[level], extent);
+            level_breadth[level] += breadth.ceil() + SIBLING_SPACING;
+            if level_breadth[level] - SIBLING_SPACING > MAX_GRAPH_SIZE {
+                return false;
+            }
+        }
+        let mut extent =
+            (rank.level_count as f64 - 1.0) * (CROSSING_SPACING + 2.0 * MIN_PORT_CLEARANCE);
+        for size in level_size {
+            extent += size.ceil();
+        }
+        extent <= MAX_GRAPH_SIZE
     }
 
     fn hierarchy_is_1_n_1(
@@ -654,6 +736,8 @@ impl ArenaGraph {
     }
 
     pub(super) fn assign_automatic_hierarchies_traced(&mut self) -> Vec<HierarchyAssignmentTrace> {
+        // Discovery.Assign clears UsedDirectedSplitJoin before every run.
+        DIRECTED_SPLIT_JOINS.with(|state| state.set((state.get().0, false)));
         if self.nodes.iter().any(|node| node.fixed_top_left.is_some()) {
             return Vec::new();
         }
@@ -1151,6 +1235,7 @@ impl ArenaGraph {
             Self::expand_for_child_labels(
                 &mut top_left,
                 &mut bottom_right,
+                Some(&self.nodes[container.0 as usize]),
                 children.iter().map(|child| &self.nodes[child.0 as usize]),
             );
             let content = Size {

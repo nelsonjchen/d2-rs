@@ -1941,14 +1941,21 @@ impl ArenaGraph {
             .packing_fixed_bounds_checked(&refs, guard)
             .map_err(|failure| failure.error)?;
         let trace_wrap_detail = crate::internal::trace_env_enabled("TALA_TRACE_BINPACK_DETAIL");
+        guard.add(children.len() as i64)?;
+        let wide_automatic = self.nodes[container.0 as usize].needs_automatic_caption_room(
+            children
+                .iter()
+                .filter_map(|&child| self.packing_bounds_geometry(child).2),
+        );
         for child in children {
             guard.step()?;
             let (position, size, physical) = self.packing_bounds_geometry(child);
             let position = position.expect("positioned packed child");
-            if let Some(label) = physical.and_then(|node| node.label_size) {
-                if (position.x == top_left.x || position.x + size.width == bottom_right.x)
-                    && label.width > size.width
-                {
+            if let Some(label) = physical
+                .filter(|node| node.needs_centered_label_width(wide_automatic))
+                .and_then(|node| node.label_size)
+            {
+                if position.x == top_left.x || position.x + size.width == bottom_right.x {
                     let half_overhang = size.width / 2.0 - label.width / 2.0;
                     top_left.x = routing::channel_solver::minimum(
                         top_left.x,
@@ -2163,14 +2170,16 @@ impl ArenaGraph {
             .into_iter()
             .map(Some)
             .collect::<Vec<_>>();
+        // score.go: the frame is measured once, before any group moves.
+        let frame = self.new_packing_frame(scope, &score_nodes, guard)?;
         let original_score = self
-            .packing_score_checked(&score_nodes, scope, guard)
+            .packing_frame_score_checked(&frame, &score_nodes, guard)
             .map_err(|failure| failure.error)?;
 
         if crate::internal::trace_env_enabled("TALA_TRACE_BINPACK_GROUPS") {
             let bounds = self.bin_pack_bounding_box(&to_pack[0]);
             eprintln!(
-                "BINPACK_ROOT_RUST root={:?} root_tl={:?} root_size={:?} root_label={:?} original_score={} bounds={:?}",
+                "BINPACK_ROOT_RUST root={:?} root_tl={:?} root_size={:?} root_label={:?} original_score={:?} bounds={:?}",
                 scope.map(|node| self.nodes[node.0 as usize].tala_id),
                 root_top_left,
                 scope.map(|node| self.nodes[node.0 as usize].rect.size),
@@ -2297,6 +2306,8 @@ impl ArenaGraph {
                     .collect::<Vec<_>>(),
                 &current_selection,
                 &reference_groups(&packed_refs),
+                &frame,
+                scope,
                 &staging,
                 &mut candidates,
                 &mut candidate_seen,
@@ -2311,7 +2322,7 @@ impl ArenaGraph {
             {
                 eprintln!("BINPACK_CANDIDATE_LIST_RUST current=11 points={candidates:?}");
             }
-            let mut best: Option<(f64, Point)> = None;
+            let mut best: Option<(binpack_score::PackingScore, Point)> = None;
             {
                 // evaluate commits the translation to candidate and runs the
                 // checks that follow it; a valid candidate reports the
@@ -2319,7 +2330,7 @@ impl ArenaGraph {
                 let evaluate = |graph: &mut ArenaGraph,
                                 candidate: Point,
                                 guard: &mut limits::WorkGuard<'_>|
-                 -> Result<Option<f64>, limits::Error> {
+                 -> Result<Option<binpack_score::PackingScore>, limits::Error> {
                     let mut trial = trial_snapshot.trial(graph);
                     let commit_result = trial.apply_packing_commit_checked(
                         existing_overlaps,
@@ -2487,7 +2498,11 @@ impl ArenaGraph {
                         return Ok(None);
                     }
                     let score = trial
-                        .packing_score_checked(&prepared_trial.scoring_nodes, scope, guard)
+                        .packing_frame_score_checked(
+                            &prepared_trial.frame,
+                            &prepared_trial.scoring_nodes,
+                            guard,
+                        )
                         .map_err(|f| f.error)?;
                     if crate::internal::trace_env_enabled("TALA_TRACE_BINPACK_CANDIDATE_SCORES")
                         && scope.is_none()
@@ -2501,7 +2516,7 @@ impl ArenaGraph {
                             current_id,
                             candidate.x,
                             candidate.y,
-                            score.to_bits()
+                            score.footprint.to_bits()
                         );
                     }
                     if trace_binpack_candidates
@@ -2517,7 +2532,7 @@ impl ArenaGraph {
                             "BINPACK_CANDIDATE_RUST current=11 candidate=({:.17},{:.17}) score=0x{:016x} vessel_id={} vessel_cluster={:?} vessel_pending={:?} vessel_pos={:?} vessel_size={:?} current_tl={:?}",
                             candidate.x,
                             candidate.y,
-                            score.to_bits(),
+                            score.footprint.to_bits(),
                             trial.nodes[27].tala_id,
                             trial.active_cluster_index(NodeId(27)),
                             trial.pending_cluster_vessel_positions,
@@ -2578,15 +2593,19 @@ impl ArenaGraph {
                             continue;
                         }
                         let score = trial
-                            .packing_score_checked(&prepared_trial.scoring_nodes, scope, guard)
+                            .packing_frame_score_checked(
+                                &prepared_trial.frame,
+                                &prepared_trial.scoring_nodes,
+                                guard,
+                            )
                             .map_err(|f| f.error)?;
                         drop(trial);
-                        if score < f64::INFINITY {
+                        if score.usable() {
                             trials.push((index, score));
                         }
                     }
                     let mut order = (0..trials.len()).collect::<Vec<_>>();
-                    order.stable_sort_by(|&a, &b| trials[a].1.total_cmp(&trials[b].1));
+                    order.stable_sort_by(|&a, &b| trials[a].1.compare(&trials[b].1));
                     for k in order {
                         let (index, score) = trials[k];
                         let candidate = candidates[index];
@@ -2596,7 +2615,7 @@ impl ArenaGraph {
                         let Some(valid) = evaluate(self, candidate, guard)? else {
                             continue;
                         };
-                        if valid.to_bits() != score.to_bits() {
+                        if valid != score {
                             // Not expected: the score after the commit is the
                             // score of the same translated geometry. Choose as
                             // before.
@@ -2616,7 +2635,11 @@ impl ArenaGraph {
                         let Some(score) = evaluate(self, candidate, guard)? else {
                             continue;
                         };
-                        if score < best.map_or(f64::INFINITY, |(best_score, _)| best_score) {
+                        if score.usable()
+                            && score.compare(
+                                &best.map_or(binpack_score::PackingScore::WORST, |(best, _)| best),
+                            ) == std::cmp::Ordering::Less
+                        {
                             best = Some((score, candidate));
                         }
                     }
@@ -2637,7 +2660,7 @@ impl ArenaGraph {
                     std::slice::from_ref(&current),
                     0,
                     None,
-                    f64::INFINITY,
+                    binpack_score::PackingScore::WORST.footprint,
                 );
                 if trace_binpack_candidates {
                     eprintln!(
@@ -2656,7 +2679,7 @@ impl ArenaGraph {
                 std::slice::from_ref(&current),
                 0,
                 Some(candidate),
-                best_score,
+                best_score.footprint,
             );
             if trace_binpack_candidates {
                 eprintln!(
@@ -2715,30 +2738,50 @@ impl ArenaGraph {
         // rollback boundary, including when there were no candidate iterations.
         guard.step()?;
         let final_score = if failed {
-            f64::INFINITY
+            binpack_score::PackingScore::WORST
         } else {
             let score_nodes = self
                 .packing_direct_refs(scope)
                 .into_iter()
                 .map(Some)
                 .collect::<Vec<_>>();
-            self.packing_score_checked(&score_nodes, scope, guard)
+            self.packing_frame_score_checked(&frame, &score_nodes, guard)
                 .map_err(|failure| failure.error)?
         };
-        trace_binpack_event(self, "original-score", scope, &[], 0, None, original_score);
-        trace_binpack_event(self, "final-score", scope, &[], 0, None, final_score);
+        trace_binpack_event(
+            self,
+            "original-score",
+            scope,
+            &[],
+            0,
+            None,
+            original_score.footprint,
+        );
+        trace_binpack_event(
+            self,
+            "final-score",
+            scope,
+            &[],
+            0,
+            None,
+            final_score.footprint,
+        );
         if trace_binpack_candidates {
             eprintln!(
-                "BINPACK_SCORE_RUST root={:?} original={} final={}",
+                "BINPACK_SCORE_RUST root={:?} original={:?} final={:?}",
                 scope.map(|node| self.nodes[node.0 as usize].tala_id),
                 original_score,
                 final_score
             );
         }
-        if !failed && edges_placed && scope.is_some() && final_score <= original_score {
+        if !failed
+            && edges_placed
+            && scope.is_some()
+            && final_score.compare(&original_score) != std::cmp::Ordering::Greater
+        {
             failed = staging.blocks_fixed_routes(self, guard)?;
         }
-        if failed || final_score > original_score {
+        if failed || original_score.compare(&final_score) == std::cmp::Ordering::Less {
             staging.restore_positions_checked(self, guard)?;
             // The Go implementation marks this scope rejected after
             // restoring its original geometry.  The recursive caller uses
@@ -3038,7 +3081,7 @@ mod bounds_contract_tests {
         // tests that far edge and adds the 5px boundary padding.
         assert_eq!(
             graph.bin_pack_unanchored_bounds(&[NodeId(0)]),
-            Some((Point { x: 0.0, y: -7.5 }, Point { x: 150.0, y: 80.0 }))
+            Some((Point { x: 0.0, y: -7.0 }, Point { x: 150.0, y: 80.0 }))
         );
     }
 
@@ -3279,9 +3322,10 @@ mod bounds_contract_tests {
                 .into_iter()
                 .collect(),
         );
+        // node.go: a 3D hexagon's back face is the integer threeDOffset / 2 = 7.
         assert_eq!(
             graph.bin_pack_hierarchy_intrusion_bounds(id),
-            Some((Point { x: 7.0, y: 11.0 }, Point { x: 130.0, y: 103.0 }))
+            Some((Point { x: 7.0, y: 11.5 }, Point { x: 130.0, y: 103.0 }))
         );
         assert_ne!(
             graph.bin_pack_hierarchy_intrusion_bounds(id),

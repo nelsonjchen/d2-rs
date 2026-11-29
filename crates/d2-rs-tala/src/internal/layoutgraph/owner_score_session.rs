@@ -2450,11 +2450,13 @@ impl<'a> OwnerScoreSession<'a> {
         let (mut top_left, mut bottom_right) = top_left
             .zip(bottom_right)
             .expect("nonempty positioned live child header");
+        let wide_automatic =
+            self.owner.nodes[container.0 as usize].needs_automatic_caption_room(boxes.iter());
         for child in &boxes {
             if let Some(label) = child.label_size {
                 let point = child.position.expect("validated child position");
                 if (point.x == top_left.x || point.x + child.rect.size.width == bottom_right.x)
-                    && label.width > child.rect.size.width
+                    && child.needs_centered_label_width(wide_automatic)
                 {
                     let overhang = child.rect.size.width / 2.0 - label.width / 2.0;
                     top_left.x = top_left.x.min((point.x + overhang).floor());

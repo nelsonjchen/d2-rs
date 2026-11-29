@@ -827,8 +827,14 @@ impl Pipeline {
         seen: &mut BTreeSet<NodeId>,
         ordered: &mut Vec<NodeId>,
     ) {
-        // Only the scope's child order is read here; skip the owner-source
-        // graph snapshot that placement_scope_graph attaches for placement.
+        // Only the scope's child order is read here. Ordinary builds stop the
+        // scope builder once that order is known; diagnostic builds keep the
+        // complete preview, whose owner view the trace callbacks observe.
+        #[cfg(not(feature = "diagnostic-traces"))]
+        let Some(child_order) = self.placement_scope_child_order(scope, &BTreeSet::new()) else {
+            return;
+        };
+        #[cfg(feature = "diagnostic-traces")]
         let Some(mut placement) = self.build_placement_scope_graph_after(scope, &BTreeSet::new())
         else {
             return;
@@ -845,13 +851,8 @@ impl Pipeline {
             &placement.trace_owner_graph,
             &placement.trace_children_graph_node_order,
         );
+        #[cfg(feature = "diagnostic-traces")]
         let child_order = std::mem::take(&mut placement.child_order);
-        // Go's recursive child graphs share their entity maps. This preview
-        // only supplies ordering; retaining its copied projection at every
-        // ancestor keeps quadratic snapshot storage live during this walk.
-        // Diagnostic callbacks below still observe the preview's owner view.
-        #[cfg(not(feature = "diagnostic-traces"))]
-        drop(placement);
         for child in child_order {
             if self.graph.nodes[child.0 as usize].hierarchy.is_some() {
                 if self.graph.nodes[child.0 as usize].is_container {
@@ -2248,6 +2249,7 @@ impl Pipeline {
             ArenaGraph::expand_for_child_labels(
                 &mut top_left,
                 &mut bottom_right,
+                Some(&self.graph.nodes[container.0 as usize]),
                 fit_children.filter(|child| direct_child_tala_ids.contains(&child.tala_id)),
             );
             if crate::internal::trace_env_value("TALA_TRACE_FIT_CANDIDATES").is_some_and(|target| {

@@ -57,7 +57,13 @@ pub(crate) fn emit_compile_trace(
     lower: &mut LowerBoard<'_>,
 ) -> bool {
     let boards = board_tree(compiler, root);
-    compile_board(&boards, 0, None, false, engine, checks, lower).is_ok()
+    let samples = |board| {
+        compiler
+            .step_tween(board)
+            .map(|tween| tween.frames.clone())
+            .unwrap_or_default()
+    };
+    compile_board(&boards, 0, None, false, engine, checks, lower, &samples).is_ok()
 }
 
 fn board_tree(
@@ -107,8 +113,12 @@ fn board_tree(
     boards
 }
 
+/// The step-tween samples d2compiler recorded for a board.
+type BoardSamples<'a> = dyn Fn(d2_rs_core::ir::NodeId) -> Vec<d2_rs_core::ir::NodeId> + 'a;
+
 /// d2lib compileBoard (d2.go:184-264). Returns the board's captured layout
 /// geometry, represented by its layout-input signature.
+#[allow(clippy::too_many_arguments)]
 fn compile_board(
     boards: &[Board],
     index: usize,
@@ -117,8 +127,25 @@ fn compile_board(
     engine: &str,
     checks: &CoreChecks,
     lower: &mut LowerBoard<'_>,
+    samples: &BoardSamples<'_>,
 ) -> Result<Option<serde_json::Value>, ()> {
     let board = &boards[index];
+    // Each step-tween sample is compiled first (d2.go:196-208), capturing
+    // its geometry for the next sample and finally for the board.
+    let mut reuse = reuse.cloned();
+    for sample in samples(board.node) {
+        let graph = lower(sample).map_err(|_| ())?;
+        if graph.nodes.is_empty() {
+            reuse = None;
+            continue;
+        }
+        let signature = layout_input_signature(&graph, engine);
+        if signature.is_none() || signature != reuse {
+            Trace::new(&graph, checks).layout_board()?;
+        }
+        reuse = signature;
+    }
+    let reuse = reuse.as_ref();
     let graph = lower(board.node).map_err(|_| ())?;
     let has_scenarios_or_steps = board
         .children
@@ -143,7 +170,7 @@ fn compile_board(
     }
     for child in &board.children {
         if boards[*child].kind == BoardKind::Layer {
-            compile_board(boards, *child, None, false, engine, checks, lower)?;
+            compile_board(boards, *child, None, false, engine, checks, lower, samples)?;
         }
     }
     for child in &board.children {
@@ -156,6 +183,7 @@ fn compile_board(
                 engine,
                 checks,
                 lower,
+                samples,
             )?;
         }
     }
@@ -175,6 +203,7 @@ fn compile_board(
             engine,
             checks,
             lower,
+            samples,
         )?;
     }
     Ok(geometry)

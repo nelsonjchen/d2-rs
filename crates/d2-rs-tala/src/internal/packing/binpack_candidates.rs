@@ -263,16 +263,22 @@ impl ArenaGraph {
 pub(super) struct PackingPreparedTrial {
     pub(super) scoring_nodes: Vec<Option<PackingNodeRef>>,
     pub(super) packed_deltas: (f64, f64),
+    /// packingFrame.forCandidates for this current group.
+    pub(super) frame: super::binpack_score::PackingFrame,
 }
 
 impl ArenaGraph {
-    /// binpack.go:587-617: materialize packedWithCurr, append copies of the
-    /// original current positions, then measure the packed groups once.
+    /// binpack.go:603-635: materialize packedWithCurr, take the candidate
+    /// frame, append copies of the original current positions, then measure
+    /// the packed groups once.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn packing_prepare_trial_checked(
         &self,
         children: &[Option<PackingNodeRef>],
         current: &[Option<PackingNodeRef>],
         packed: &[Vec<Option<PackingNodeRef>>],
+        frame: &super::binpack_score::PackingFrame,
+        root: Option<NodeId>,
         originals: &super::binpack_staging::PackingStaging,
         candidates: &mut Vec<Point>,
         seen: &mut Vec<Point>,
@@ -287,6 +293,7 @@ impl ArenaGraph {
             guard.step()?;
             scoring_nodes.push(node);
         }
+        let frame = self.packing_frame_for_candidates(frame, children, current, root, guard)?;
         for &node in current {
             guard.step()?;
             // A missing entry in Go's map has the zero Point value. Copying
@@ -303,6 +310,7 @@ impl ArenaGraph {
         Ok(PackingPreparedTrial {
             scoring_nodes,
             packed_deltas,
+            frame,
         })
     }
 }

@@ -278,9 +278,10 @@ mod tests {
         );
         let mut graph = ArenaGraph::from_input(&input);
         trace_edges_to_shape_border(&mut graph);
+        // node.go: the 3D hexagon shifts by the integer threeDOffset / 2 = 7.
         assert_eq!(
             graph.edge_records[edge.0 as usize].route.point(0),
-            Point { x: 7.0, y: 20.0 }
+            Point { x: 8.0, y: 20.0 }
         );
         assert_eq!(graph.position(id), Some(Point::default()));
         assert_eq!(graph.nodes[id.0 as usize].rect.origin, Point::default());

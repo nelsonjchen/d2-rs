@@ -2894,6 +2894,64 @@ fn reserve_fixed_icon_spacing(
 }
 
 impl ArenaNode {
+    /// Node.HasWideCaptionWithFixedIcon (layoutgraph/node.go, v0.10.0): an
+    /// automatic caption wider than its body beside an anchored icon.
+    pub(super) fn has_wide_caption_with_fixed_icon(&self) -> bool {
+        self.has_icon
+            && self.shape != ShapeKind::Image
+            && self.icon_position_fixed
+            && !self.label_position_fixed
+            && self
+                .label_size
+                .is_some_and(|label| label.width > self.rect.size.width)
+    }
+
+    /// Node.NeedsAutomaticCaptionRoom for this frame: exactly one wide
+    /// automatic caption beside an anchored icon can use the spare band, so
+    /// the shared margin stays available until its final position is known.
+    pub(super) fn needs_automatic_caption_room<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a ArenaNode>,
+    ) -> bool {
+        if !matches!(
+            self.shape,
+            ShapeKind::Rectangle
+                | ShapeKind::Square
+                | ShapeKind::RealSquare
+                | ShapeKind::Image
+                | ShapeKind::Text
+                | ShapeKind::Code
+                | ShapeKind::Class
+                | ShapeKind::SqlTable
+        ) || self.fixed_top_left.is_some()
+            || self.desired_width.is_some()
+            || self.desired_height.is_some()
+        {
+            return false;
+        }
+        let mut found = false;
+        for node in nodes {
+            if node.has_wide_caption_with_fixed_icon() {
+                if found {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Node.NeedsCenteredLabelWidth: a label wider than its body reserves
+    /// room to be centered, except a fixed exterior caption, unless the frame
+    /// keeps room for a wide automatic caption.
+    pub(super) fn needs_centered_label_width(&self, wide_automatic: bool) -> bool {
+        self.label_size
+            .is_some_and(|label| label.width > self.rect.size.width)
+            && (wide_automatic
+                || !(self.label_position_fixed
+                    && ArenaGraph::label_position_is_outside(self.label_position)))
+    }
+
     pub(super) fn fixed_painted_icon_position(&self) -> Option<LabelPosition> {
         if self.icon_position_fixed && self.has_icon && self.shape != ShapeKind::Image {
             self.icon_position
@@ -3229,8 +3287,8 @@ mod identity_tests {
         for (shape, three_d, multiple, dx, dy) in [
             (ShapeKind::Rectangle, false, false, 0.0, 0.0),
             (ShapeKind::Rectangle, true, false, 15.0, 15.0),
-            (ShapeKind::Hexagon, true, false, 15.0, 7.5),
-            (ShapeKind::Hexagon, true, true, 15.0, 7.5),
+            (ShapeKind::Hexagon, true, false, 15.0, 7.0),
+            (ShapeKind::Hexagon, true, true, 15.0, 7.0),
             (ShapeKind::Hexagon, false, true, 10.0, 10.0),
         ] {
             for (label_position, icon_position, top, right) in [
