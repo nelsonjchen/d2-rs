@@ -289,6 +289,21 @@ impl SharedNodeSlice {
         nodes.expect("nil container child")
     }
 
+    /// `copied_nodes` filtered and mapped by `keep`, without the
+    /// intermediate copy. `keep` must be pure: it may run on earlier slots
+    /// before a later nil slot panics exactly as `copied_nodes` does.
+    pub(super) fn copied_nodes_filtered<T>(
+        &self,
+        mut keep: impl FnMut(NodeId) -> Option<T>,
+    ) -> Vec<T> {
+        let Some(backing) = &self.backing else {
+            return Vec::new();
+        };
+        (self.start..self.start + self.len)
+            .filter_map(|index| keep(backing.slots.load(index).expect("nil container child")))
+            .collect()
+    }
+
     /// None is out of bounds; Some(None) is an actual nil pointer slot.
     pub(super) fn get(&self, index: usize) -> Option<Option<NodeId>> {
         (index < self.len)
@@ -941,6 +956,16 @@ impl ContainerMap {
         self.field
             .read_header()
             .with_entry(key, |header| header.map(SharedNodeSlice::copied_nodes))
+    }
+    /// `get(key)` filtered and mapped by the pure `keep`, read in place.
+    pub(super) fn filtered_nodes<T>(
+        &self,
+        key: &Option<NodeId>,
+        keep: impl FnMut(NodeId) -> Option<T>,
+    ) -> Option<Vec<T>> {
+        self.field.read_header().with_entry(key, |header| {
+            header.map(|header| header.copied_nodes_filtered(keep))
+        })
     }
     pub(super) fn nodes(&self, key: &Option<NodeId>) -> Vec<NodeId> {
         self.get(key).expect("missing container entry")

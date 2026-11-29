@@ -82,6 +82,19 @@ pub(super) fn apply_and_validate(
     // compileMap assignment order, including root attributes and classes.
     inputs: &[(Option<NodeId>, ScalarBox)],
 ) -> Vec<ast::Error> {
+    // Most boards set no near key. Keep the resolver out of line so they
+    // never compile it.
+    if inputs.is_empty() {
+        return Vec::new();
+    }
+    apply_and_validate_inputs(graph, inputs)
+}
+
+#[inline(never)]
+fn apply_and_validate_inputs(
+    graph: &mut Graph,
+    inputs: &[(Option<NodeId>, ScalarBox)],
+) -> Vec<ast::Error> {
     let names = graph
         .nodes
         .iter()

@@ -106,6 +106,7 @@ impl LayerParents {
 /// Apply Dagro's recursive compound sweeps to the initialized leaf layers.
 /// `dummy_meta` contains ordinary `dummy="edge"` nodes only; Dagro's
 /// `sortSubgraph` excludes `edge-label` nodes from reversed-edge pairing.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn order_compounds(
     graph: &Graph,

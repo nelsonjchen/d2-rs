@@ -121,16 +121,17 @@ fn pair(graph: &ArenaGraph, a: PackingNodeRef, b: PackingNodeRef) -> (NodeId, No
 }
 fn finite(graph: &ArenaGraph, n: PackingNodeRef) -> bool {
     let (p, s, _) = graph.packing_bounds_geometry(n);
-    p.is_some_and(|p| {
-        p.x.is_finite()
-            && p.y.is_finite()
-            && s.width.is_finite()
-            && s.height.is_finite()
-            && s.width >= 0.
-            && s.height >= 0.
-            && (p.x + s.width).is_finite()
-            && (p.y + s.height).is_finite()
-    })
+    p.is_some_and(|p| finite_bounds(p, s))
+}
+fn finite_bounds(p: Point, s: Size) -> bool {
+    p.x.is_finite()
+        && p.y.is_finite()
+        && s.width.is_finite()
+        && s.height.is_finite()
+        && s.width >= 0.
+        && s.height >= 0.
+        && (p.x + s.width).is_finite()
+        && (p.y + s.height).is_finite()
 }
 fn candidates(
     graph: &ArenaGraph,
@@ -170,14 +171,15 @@ fn candidates(
     let mut invalid = vec![false; nodes.len()];
     let mut sweep = Vec::new();
     let mut dirty_count = 0;
-    for (i, &n) in nodes.iter().enumerate() {
+    for (i, &bounds) in geometry.iter().enumerate() {
         guard.step()?;
         guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
         dirty_count += usize::from(dirty_only && dirty[i]);
-        if graph.packing_bounds_geometry(n).0.is_none() {
+        // The finiteness test of the bounds read above.
+        let (Some(p), s) = bounds else {
             continue;
-        }
-        if !finite(graph, n) {
+        };
+        if !finite_bounds(p, s) {
             invalid[i] = true
         } else {
             sweep.push(i)
@@ -230,10 +232,12 @@ fn candidates(
             }
         });
         let mut active = Vec::<usize>::new();
+        // The pruned active list is rebuilt into a reused buffer.
+        let mut kept = Vec::<usize>::new();
         for i in sweep {
             guard.step()?;
-            let mut kept = Vec::new();
-            for j in active {
+            kept.clear();
+            for j in active.drain(..) {
                 guard.step()?;
                 let (p, s) = geometry[j];
                 if p.expect(NIL).x + s.width + 500. < geometry[i].0.expect(NIL).x {
@@ -246,7 +250,7 @@ fn candidates(
                 add(j, i)?
             }
             kept.push(i);
-            active = kept;
+            std::mem::swap(&mut active, &mut kept);
         }
         if invalid.iter().any(|&v| v) {
             for i in 0..nodes.len() {

@@ -282,12 +282,11 @@ impl ArenaGraph {
                 // intermediate copy.
                 return self
                     .containers
-                    .get(&scope)
-                    .into_iter()
-                    .flatten()
-                    .filter(|candidate| self.nodes[candidate.0 as usize].container == scope)
-                    .map(|node| self.numerical_aggregate_node(node))
-                    .collect();
+                    .filtered_nodes(&scope, |candidate| {
+                        (self.nodes[candidate.0 as usize].container == scope)
+                            .then(|| self.numerical_aggregate_node(candidate))
+                    })
+                    .unwrap_or_default();
             }
             let ordered = self
                 .containers
@@ -487,11 +486,10 @@ impl ArenaGraph {
                 }
                 return self
                     .containers
-                    .get(&scope)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|candidate| self.nodes[candidate.0 as usize].container == scope)
-                    .collect();
+                    .filtered_nodes(&scope, |candidate| {
+                        (self.nodes[candidate.0 as usize].container == scope).then_some(candidate)
+                    })
+                    .unwrap_or_default();
             }
             return self.container_node_order(scope);
         };

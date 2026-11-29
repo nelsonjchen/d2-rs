@@ -3460,6 +3460,14 @@ fn normalize_compound_self_edge_flow(graph: &Graph, boxes: &mut BTreeMap<NodeId,
     {
         return;
     }
+
+    normalize_compound_self_edge_flow_with(graph, boxes)
+}
+
+/// The compound case of `normalize_compound_self_edge_flow`, kept out of line so flat graphs never compile it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn normalize_compound_self_edge_flow_with(graph: &Graph, boxes: &mut BTreeMap<NodeId, Rect>) {
     let horizontal = horizontal_for(graph.direction);
     let mut minimum = boxes
         .values()
@@ -4492,6 +4500,7 @@ fn has_descendant_external_edges_without_direct_container_edge(graph: &Graph) ->
 /// used by Brandes–Köpf. Dagro removes each border pair after translation and
 /// derives the compound box from the extreme side/top/bottom records; keeping
 /// that operation in the adapter avoids fitting compounds from leaf extents.
+#[inline(never)]
 fn brandes_koepf_source_container_coordinates(
     layout: &BkLayout,
     flow_centers: &BTreeMap<usize, f64>,
@@ -4621,6 +4630,7 @@ struct BkLayout {
 /// equivalent rank bounds are taken from the synthetic top/bottom records
 /// already built by `BkModel::from_graph`.  A missing owner is represented by
 /// removing the entry, matching Dagro's root parent.
+#[inline(never)]
 fn assign_parent_dummy_chain_owners(
     graph: &Graph,
     chains: &BTreeMap<EdgeId, Vec<NodeId>>,
@@ -4930,82 +4940,29 @@ impl BkModel {
         let mut border_tops = BTreeMap::<NodeId, NodeId>::new();
         let mut border_bottoms = BTreeMap::<NodeId, NodeId>::new();
         if source_compound {
-            let compound_bounds = &compound_rank_model
-                .as_ref()
-                .expect("source compound ranks")
-                .1;
-            let mut containers = graph
-                .nodes()
-                .filter_map(|(id, _)| has_rankable_children(graph, id).then_some(id))
-                .collect::<Vec<_>>();
-            containers.sort_by_cached_key(|id| (parent_depth(graph, *id), *id));
-            for container in containers {
-                let Some(&(top_rank, bottom_rank)) = compound_bounds.get(&container) else {
-                    continue;
-                };
-                let top = NodeId(next_dummy);
-                next_dummy = next_dummy.saturating_sub(1);
-                let bottom = NodeId(next_dummy);
-                next_dummy = next_dummy.saturating_sub(1);
-                border_tops.insert(container, top);
-                border_bottoms.insert(container, bottom);
-                source_owner.insert(top, container);
-                source_owner.insert(bottom, container);
-                source_border_vertical.insert(top, true);
-                source_border_vertical.insert(bottom, false);
-                source_border_nodes.insert(top);
-                source_border_nodes.insert(bottom);
-                border_nodes.insert(top);
-                border_nodes.insert(bottom);
-                for (id, rank) in [(top, top_rank), (bottom, bottom_rank)] {
-                    dummies.insert(id);
-                    generated_nodes.push(id);
-                    spans.insert(id, 0.0);
-                    flow_spans.insert(id, 0.0);
-                    model_ranks.insert(id, rank);
-                    if layers.len() <= rank {
-                        layers.resize(rank + 1, Vec::new());
-                    }
-                    layers[rank].push(id);
-                }
-                let mut previous_left = None;
-                let mut previous_right = None;
-                let sides = source_border_sides.entry(container).or_default();
-                for rank in top_rank..=bottom_rank {
-                    let left = NodeId(next_dummy);
-                    next_dummy = next_dummy.saturating_sub(1);
-                    let right = NodeId(next_dummy);
-                    next_dummy = next_dummy.saturating_sub(1);
-                    sides.extend([left, right]);
-                    source_owner.insert(left, container);
-                    source_owner.insert(right, container);
-                    source_border_side.insert(left, true);
-                    source_border_side.insert(right, false);
-                    source_border_nodes.insert(left);
-                    source_border_nodes.insert(right);
-                    for id in [left, right] {
-                        dummies.insert(id);
-                        generated_nodes.push(id);
-                        spans.insert(id, 0.0);
-                        flow_spans.insert(id, 0.0);
-                        model_ranks.insert(id, rank);
-                        if layers.len() <= rank {
-                            layers.resize(rank + 1, Vec::new());
-                        }
-                        layers[rank].push(id);
-                        border_nodes.insert(id);
-                    }
-                    if let Some(previous_left) = previous_left {
-                        edges.push((previous_left, left));
-                    }
-                    if let Some(previous_right) = previous_right {
-                        edges.push((previous_right, right));
-                    }
-                    previous_left = Some(left);
-                    previous_right = Some(right);
-                }
-                let _ = (top, bottom);
-            }
+            add_compound_border_records(
+                graph,
+                &compound_rank_model
+                    .as_ref()
+                    .expect("source compound ranks")
+                    .1,
+                &mut next_dummy,
+                &mut layers,
+                &mut edges,
+                &mut dummies,
+                &mut generated_nodes,
+                &mut spans,
+                &mut flow_spans,
+                &mut model_ranks,
+                &mut border_nodes,
+                &mut source_owner,
+                &mut source_border_side,
+                &mut source_border_vertical,
+                &mut source_border_nodes,
+                &mut source_border_sides,
+                &mut border_tops,
+                &mut border_bottoms,
+            );
 
             // cleanupNestingGraph removes its weighted containment edges
             // before normalization, ordering, and BK placement. Only the
@@ -5041,59 +4998,16 @@ impl BkModel {
             .filter(|id| !is_sequence_descendant(graph, *id))
             .collect::<Vec<_>>();
         if source_compound {
-            // nestingDFS/addBorderSegments use Graph.Children in node
-            // registration order. Build the same child lists once.
-            let mut children = BTreeMap::<NodeId, Vec<NodeId>>::new();
-            for &id in &registration {
-                if let Some(parent) = graph.node(id).and_then(|node| node.parent) {
-                    children.entry(parent).or_default().push(id);
-                }
-            }
-            fn visit_compounds(
-                graph: &Graph,
-                id: NodeId,
-                children: &BTreeMap<NodeId, Vec<NodeId>>,
-                preorder: &mut Vec<NodeId>,
-                postorder: &mut Vec<NodeId>,
-            ) {
-                if !has_rankable_children(graph, id) {
-                    return;
-                }
-                preorder.push(id);
-                for &child_id in children.get(&id).into_iter().flatten() {
-                    visit_compounds(graph, child_id, children, preorder, postorder);
-                }
-                postorder.push(id);
-            }
-            let mut preorder = Vec::new();
-            let mut postorder = Vec::new();
-            for &id in &registration {
-                if graph.node(id).is_some_and(|node| node.parent.is_none()) {
-                    visit_compounds(graph, id, &children, &mut preorder, &mut postorder);
-                }
-            }
-            // nestingDFS creates top/bottom records before normalize creates
-            // edge dummies; addBorderSegments creates side records postorder.
-            // Their integer storage IDs do not define Graphlib enumeration.
-            for container in preorder {
-                all_nodes.extend(border_tops.get(&container).copied());
-                all_nodes.extend(border_bottoms.get(&container).copied());
-            }
-            all_nodes.extend(
-                generated_nodes
-                    .iter()
-                    .copied()
-                    .filter(|id| !source_border_nodes.contains(id)),
+            extend_compound_node_order(
+                graph,
+                &registration,
+                &mut all_nodes,
+                &generated_nodes,
+                &source_border_nodes,
+                &source_border_sides,
+                &border_tops,
+                &border_bottoms,
             );
-            for container in postorder {
-                all_nodes.extend(
-                    source_border_sides
-                        .get(&container)
-                        .into_iter()
-                        .flatten()
-                        .copied(),
-                );
-            }
         } else {
             all_nodes.extend(generated_nodes.iter().copied());
         }
@@ -5104,27 +5018,7 @@ impl BkModel {
             }
         }
         if source_compound {
-            for layer in &mut entry_layers {
-                let mut left = Vec::new();
-                let mut middle = Vec::new();
-                let mut right = Vec::new();
-                for id in layer.drain(..) {
-                    if border_nodes.contains(&id) {
-                        if id.0 % 2 == 0 {
-                            left.push(id);
-                        } else {
-                            right.push(id);
-                        }
-                    } else {
-                        middle.push(id);
-                    }
-                }
-                left.reverse();
-                right.reverse();
-                layer.extend(left);
-                layer.extend(middle);
-                layer.extend(right);
-            }
+            order_border_entries(&mut entry_layers, &border_nodes);
         }
 
         // `sortSubgraph` has a special case for a feedback edge whose
@@ -5340,6 +5234,199 @@ impl BkModel {
             #[cfg(feature = "diagnostic-traces")]
             all_nodes,
         })
+    }
+}
+
+/// Dagro addBorderSegments for a compound source graph: each container's
+/// top/bottom records and per-rank left/right chains. Flat graphs never
+/// call it, so it stays out of their code footprint.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn add_compound_border_records(
+    graph: &Graph,
+    compound_bounds: &BTreeMap<NodeId, (usize, usize)>,
+    next_dummy: &mut u32,
+    layers: &mut Vec<Vec<NodeId>>,
+    edges: &mut Vec<(NodeId, NodeId)>,
+    dummies: &mut BTreeSet<NodeId>,
+    generated_nodes: &mut Vec<NodeId>,
+    spans: &mut BTreeMap<NodeId, f64>,
+    flow_spans: &mut BTreeMap<NodeId, f64>,
+    model_ranks: &mut BTreeMap<NodeId, usize>,
+    border_nodes: &mut BTreeSet<NodeId>,
+    source_owner: &mut BTreeMap<NodeId, NodeId>,
+    source_border_side: &mut BTreeMap<NodeId, bool>,
+    source_border_vertical: &mut BTreeMap<NodeId, bool>,
+    source_border_nodes: &mut BTreeSet<NodeId>,
+    source_border_sides: &mut BTreeMap<NodeId, Vec<NodeId>>,
+    border_tops: &mut BTreeMap<NodeId, NodeId>,
+    border_bottoms: &mut BTreeMap<NodeId, NodeId>,
+) {
+    let mut containers = graph
+        .nodes()
+        .filter_map(|(id, _)| has_rankable_children(graph, id).then_some(id))
+        .collect::<Vec<_>>();
+    containers.sort_by_cached_key(|id| (parent_depth(graph, *id), *id));
+    for container in containers {
+        let Some(&(top_rank, bottom_rank)) = compound_bounds.get(&container) else {
+            continue;
+        };
+        let top = NodeId(*next_dummy);
+        *next_dummy = next_dummy.saturating_sub(1);
+        let bottom = NodeId(*next_dummy);
+        *next_dummy = next_dummy.saturating_sub(1);
+        border_tops.insert(container, top);
+        border_bottoms.insert(container, bottom);
+        source_owner.insert(top, container);
+        source_owner.insert(bottom, container);
+        source_border_vertical.insert(top, true);
+        source_border_vertical.insert(bottom, false);
+        source_border_nodes.insert(top);
+        source_border_nodes.insert(bottom);
+        border_nodes.insert(top);
+        border_nodes.insert(bottom);
+        for (id, rank) in [(top, top_rank), (bottom, bottom_rank)] {
+            dummies.insert(id);
+            generated_nodes.push(id);
+            spans.insert(id, 0.0);
+            flow_spans.insert(id, 0.0);
+            model_ranks.insert(id, rank);
+            if layers.len() <= rank {
+                layers.resize(rank + 1, Vec::new());
+            }
+            layers[rank].push(id);
+        }
+        let mut previous_left = None;
+        let mut previous_right = None;
+        let sides = source_border_sides.entry(container).or_default();
+        for rank in top_rank..=bottom_rank {
+            let left = NodeId(*next_dummy);
+            *next_dummy = next_dummy.saturating_sub(1);
+            let right = NodeId(*next_dummy);
+            *next_dummy = next_dummy.saturating_sub(1);
+            sides.extend([left, right]);
+            source_owner.insert(left, container);
+            source_owner.insert(right, container);
+            source_border_side.insert(left, true);
+            source_border_side.insert(right, false);
+            source_border_nodes.insert(left);
+            source_border_nodes.insert(right);
+            for id in [left, right] {
+                dummies.insert(id);
+                generated_nodes.push(id);
+                spans.insert(id, 0.0);
+                flow_spans.insert(id, 0.0);
+                model_ranks.insert(id, rank);
+                if layers.len() <= rank {
+                    layers.resize(rank + 1, Vec::new());
+                }
+                layers[rank].push(id);
+                border_nodes.insert(id);
+            }
+            if let Some(previous_left) = previous_left {
+                edges.push((previous_left, left));
+            }
+            if let Some(previous_right) = previous_right {
+                edges.push((previous_right, right));
+            }
+            previous_left = Some(left);
+            previous_right = Some(right);
+        }
+        let _ = (top, bottom);
+    }
+}
+
+/// Graphlib enumeration of a compound source graph's layer-graph vertices
+/// after the registered nodes: nestingDFS top/bottom records, edge dummies,
+/// then addBorderSegments side records in postorder.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn extend_compound_node_order(
+    graph: &Graph,
+    registration: &[NodeId],
+    all_nodes: &mut Vec<NodeId>,
+    generated_nodes: &[NodeId],
+    source_border_nodes: &BTreeSet<NodeId>,
+    source_border_sides: &BTreeMap<NodeId, Vec<NodeId>>,
+    border_tops: &BTreeMap<NodeId, NodeId>,
+    border_bottoms: &BTreeMap<NodeId, NodeId>,
+) {
+    let mut children = BTreeMap::<NodeId, Vec<NodeId>>::new();
+    for &id in registration {
+        if let Some(parent) = graph.node(id).and_then(|node| node.parent) {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    fn visit_compounds(
+        graph: &Graph,
+        id: NodeId,
+        children: &BTreeMap<NodeId, Vec<NodeId>>,
+        preorder: &mut Vec<NodeId>,
+        postorder: &mut Vec<NodeId>,
+    ) {
+        if !has_rankable_children(graph, id) {
+            return;
+        }
+        preorder.push(id);
+        for &child_id in children.get(&id).into_iter().flatten() {
+            visit_compounds(graph, child_id, children, preorder, postorder);
+        }
+        postorder.push(id);
+    }
+    let mut preorder = Vec::new();
+    let mut postorder = Vec::new();
+    for &id in registration {
+        if graph.node(id).is_some_and(|node| node.parent.is_none()) {
+            visit_compounds(graph, id, &children, &mut preorder, &mut postorder);
+        }
+    }
+    // nestingDFS creates top/bottom records before normalize creates
+    // edge dummies; addBorderSegments creates side records postorder.
+    // Their integer storage IDs do not define Graphlib enumeration.
+    for container in preorder {
+        all_nodes.extend(border_tops.get(&container).copied());
+        all_nodes.extend(border_bottoms.get(&container).copied());
+    }
+    all_nodes.extend(
+        generated_nodes
+            .iter()
+            .copied()
+            .filter(|id| !source_border_nodes.contains(id)),
+    );
+    for container in postorder {
+        all_nodes.extend(
+            source_border_sides
+                .get(&container)
+                .into_iter()
+                .flatten()
+                .copied(),
+        );
+    }
+}
+
+/// Places each layer's compound border records around its other entries.
+#[inline(never)]
+fn order_border_entries(entry_layers: &mut [Vec<NodeId>], border_nodes: &BTreeSet<NodeId>) {
+    for layer in entry_layers.iter_mut() {
+        let mut left = Vec::new();
+        let mut middle = Vec::new();
+        let mut right = Vec::new();
+        for id in layer.drain(..) {
+            if border_nodes.contains(&id) {
+                if id.0 % 2 == 0 {
+                    left.push(id);
+                } else {
+                    right.push(id);
+                }
+            } else {
+                middle.push(id);
+            }
+        }
+        left.reverse();
+        right.reverse();
+        layer.extend(left);
+        layer.extend(middle);
+        layer.extend(right);
     }
 }
 
@@ -5607,6 +5694,7 @@ fn bk_type1_conflicts(
 /// with that border segment.  These conflicts are what keep the left and
 /// right vessel lanes from collapsing through an edge corridor during BK
 /// compaction.
+#[inline(never)]
 fn bk_type2_conflicts(
     layers: &[Vec<NodeId>],
     _ranks: &BTreeMap<NodeId, usize>,
@@ -6530,6 +6618,19 @@ fn place_single_nested_external_lanes(graph: &Graph, boxes: &mut BTreeMap<NodeId
     let Some(root) = root else {
         return;
     };
+
+    place_single_nested_external_lanes_with(graph, boxes, preserve_nested_leaf_coordinates, root)
+}
+
+/// The compound case of `place_single_nested_external_lanes`, kept out of line so flat graphs never compile it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn place_single_nested_external_lanes_with(
+    graph: &Graph,
+    boxes: &mut BTreeMap<NodeId, Rect>,
+    preserve_nested_leaf_coordinates: bool,
+    root: NodeId,
+) {
     let rank_data = dagre_rank_data(graph, false);
     let ranks = &rank_data.model.0;
     let deepest = graph
@@ -6616,6 +6717,19 @@ fn align_compound_cross_lanes(
     if containers.is_empty() {
         return;
     }
+
+    align_compound_cross_lanes_with(graph, boxes, options, containers)
+}
+
+/// The compound case of `align_compound_cross_lanes`, kept out of line so flat graphs never compile it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn align_compound_cross_lanes_with(
+    graph: &Graph,
+    boxes: &mut BTreeMap<NodeId, Rect>,
+    options: DagreOptions,
+    containers: Vec<NodeId>,
+) {
     if trace_enabled() {
         let identities = containers
             .iter()
@@ -6874,6 +6988,18 @@ fn align_vertical_external_chain_lanes(graph: &Graph, boxes: &mut BTreeMap<NodeI
         return;
     }
     let container = containers[0];
+
+    align_vertical_external_chain_lanes_with(graph, boxes, container)
+}
+
+/// The compound case of `align_vertical_external_chain_lanes`, kept out of line so flat graphs never compile it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn align_vertical_external_chain_lanes_with(
+    graph: &Graph,
+    boxes: &mut BTreeMap<NodeId, Rect>,
+    container: NodeId,
+) {
     let leaves = graph
         .nodes()
         .filter_map(|(id, node)| {
@@ -6991,6 +7117,18 @@ fn adjust_parallel_external_lanes(graph: &Graph, boxes: &mut BTreeMap<NodeId, Re
         return;
     }
     let container = containers[0];
+
+    adjust_parallel_external_lanes_with(graph, boxes, container)
+}
+
+/// The compound case of `adjust_parallel_external_lanes`, kept out of line so flat graphs never compile it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn adjust_parallel_external_lanes_with(
+    graph: &Graph,
+    boxes: &mut BTreeMap<NodeId, Rect>,
+    container: NodeId,
+) {
     let mut pair_counts = BTreeMap::<(NodeId, NodeId), usize>::new();
     for (_, edge) in graph.edges() {
         if is_descendant(graph, edge.source, container)
@@ -7036,6 +7174,18 @@ fn adjust_long_compound_external_lanes(graph: &Graph, boxes: &mut BTreeMap<NodeI
         return;
     }
     let container = containers[0];
+
+    adjust_long_compound_external_lanes_with(graph, boxes, container)
+}
+
+/// The compound case of `adjust_long_compound_external_lanes`, kept out of line so flat graphs never compile it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn adjust_long_compound_external_lanes_with(
+    graph: &Graph,
+    boxes: &mut BTreeMap<NodeId, Rect>,
+    container: NodeId,
+) {
     let direct_leaves = graph
         .nodes()
         .filter(|(id, node)| node.parent == Some(container) && !has_rankable_children(graph, *id))
@@ -8884,6 +9034,19 @@ fn override_vertical_wide_external_routes(
         return;
     }
     let container = containers[0];
+
+    override_vertical_wide_external_routes_with(graph, boxes, routes, container)
+}
+
+/// The compound case of `override_vertical_wide_external_routes`, kept out of line so flat graphs never compile it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn override_vertical_wide_external_routes_with(
+    graph: &Graph,
+    boxes: &BTreeMap<NodeId, Rect>,
+    routes: &mut BTreeMap<EdgeId, Vec<Point>>,
+    container: NodeId,
+) {
     let leaves = graph
         .nodes()
         .filter_map(|(id, node)| {
@@ -10385,6 +10548,33 @@ impl DagreRouteModel {
         {
             return None;
         }
+
+        self.source_compound_external_points_with(
+            graph,
+            edge_id,
+            edge,
+            boxes,
+            source_container,
+            target_container,
+            source_external_leaf,
+            target_descendant_leaf,
+        )
+    }
+
+    /// The compound case of `source_compound_external_points`, kept out of line so flat graphs never compile it.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn source_compound_external_points_with(
+        &self,
+        graph: &Graph,
+        edge_id: EdgeId,
+        edge: &Edge,
+        boxes: &BTreeMap<NodeId, Rect>,
+        source_container: bool,
+        target_container: bool,
+        source_external_leaf: bool,
+        target_descendant_leaf: bool,
+    ) -> Option<Vec<Point>> {
         let mut chain = self.layout.model.chains.get(&edge_id)?.clone();
         let (resolved_source, resolved_target) = resolve_edge_endpoints(graph, edge_id);
         if chain.first().copied() != Some(resolved_source) {

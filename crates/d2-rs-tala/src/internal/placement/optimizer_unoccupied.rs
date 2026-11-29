@@ -14,6 +14,28 @@
 // a path it does not model) the offsets it inserted are removed and the
 // stepped walk runs from the identical state.
 
+/// Go math.Round (round half away from zero) on the bits. It returns the
+/// bits of `f64::round` for every input, including -0, NaN and infinities,
+/// without the libm call that x86-64 baseline code makes for `round`.
+#[inline]
+pub(super) fn round_half_away(x: f64) -> f64 {
+    let mut bits = x.to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    if exponent < 1023 {
+        // |x| < 1, including denormals: +-0, or +-1 from one half up.
+        bits &= 1 << 63;
+        if exponent == 1022 {
+            bits |= 0x3ff0_0000_0000_0000;
+        }
+    } else if exponent < 1023 + 52 {
+        // |x| >= 1 with a fractional part.
+        let exponent = exponent - 1023;
+        bits += (1_u64 << 51) >> exponent;
+        bits &= !(0x000f_ffff_ffff_ffff >> exponent);
+    }
+    f64::from_bits(bits)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScanKind {
     Placed,
@@ -42,9 +64,93 @@ struct ScanEntry {
 #[derive(Debug, Default)]
 pub(super) struct UnoccupiedScratch {
     entries: Vec<ScanEntry>,
-    // Rounded proposal -> (occupied, units of its stepped check).
+    // Rounded proposal -> (occupied, units of its stepped check), for the
+    // proposals outside the dense window.
     memo: std::collections::HashMap<(u64, u64), (bool, u64), CellKeyBuild>,
+    grid: PointGrid,
+    // The rounded Y of each offset row of one ring point.
+    rows: Vec<LatticeValue>,
     inserted: Vec<(u64, u64)>,
+}
+
+/// optimizer_unoccupied.go optimizerLatticeValue: a rounded coordinate
+/// value = lattice*cell with lattice = round(v/cell); lattice is NaN when the
+/// product may be inexact.
+#[derive(Clone, Copy, Debug)]
+struct LatticeValue {
+    value: f64,
+    lattice: f64,
+}
+
+const GRID_RINGS: i64 = 8;
+const GRID_MAX_CELLS: i64 = 1 << 16;
+// Lattice coordinates and rounded values below these bounds are exact
+// integers and exact products.
+const LATTICE_LIMIT: f64 = (1u64 << 40) as f64;
+const VALUE_LIMIT: f64 = (1u64 << 52) as f64;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PointCell {
+    units: u32,
+    generation: u32,
+    occupied: bool,
+}
+
+/// optimizer_unoccupied.go optimizerPointGrid: a dense memo over a window of
+/// lattice cells. The rounded point (rx*cell, ry*cell) lives in cell (rx, ry)
+/// when that cell is inside the window, every other point in the hash memo.
+/// A point's place depends only on the point, so the two are one memo.
+#[derive(Debug, Default)]
+struct PointGrid {
+    base_x: i64,
+    base_y: i64,
+    width: i64,
+    height: i64,
+    cells: Vec<PointCell>,
+    generation: u32,
+}
+
+impl PointGrid {
+    /// Empty the memo and set its window (width or height 0: no window).
+    fn reset(&mut self, base_x: i64, base_y: i64, width: i64, height: i64) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.cells.fill(PointCell::default());
+            self.generation = 1;
+        }
+        if width <= 0
+            || height <= 0
+            || width > GRID_MAX_CELLS
+            || height > GRID_MAX_CELLS
+            || width * height > GRID_MAX_CELLS
+        {
+            self.width = 0;
+            self.height = 0;
+            return;
+        }
+        (self.base_x, self.base_y, self.width, self.height) = (base_x, base_y, width, height);
+        let need = (width * height) as usize;
+        if self.cells.len() < need {
+            self.cells.resize(need, PointCell::default());
+        }
+    }
+
+    /// The cell of lattice coordinates (rx, ry), if inside the window.
+    #[inline]
+    fn index(&self, rx: f64, ry: f64) -> Option<usize> {
+        if self.width == 0
+            || !(-LATTICE_LIMIT..=LATTICE_LIMIT).contains(&rx)
+            || !(-LATTICE_LIMIT..=LATTICE_LIMIT).contains(&ry)
+        {
+            return None;
+        }
+        let dx = rx as i64 - self.base_x;
+        let dy = ry as i64 - self.base_y;
+        if dx as u64 >= self.width as u64 || dy as u64 >= self.height as u64 {
+            return None;
+        }
+        Some((dy * self.width + dx) as usize)
+    }
 }
 
 struct CountedWalk<'a> {
@@ -65,7 +171,51 @@ struct CountedWalk<'a> {
 
 impl CountedWalk<'_> {
     fn round(&self, v: f64) -> f64 {
-        (v / self.cell).round() * self.cell
+        round_half_away(v / self.cell) * self.cell
+    }
+
+    /// roundToNearestCellSize with its lattice coordinate.
+    #[inline]
+    fn round_lattice(&self, v: f64) -> LatticeValue {
+        let lattice = round_half_away(v / self.cell);
+        let value = lattice * self.cell;
+        if value.abs() < VALUE_LIMIT {
+            LatticeValue { value, lattice }
+        } else {
+            // The product may be inexact: keep the value, use the hash memo.
+            LatticeValue {
+                value,
+                lattice: f64::NAN,
+            }
+        }
+    }
+
+    /// centerGrid: the dense window around the median, rings up to
+    /// GRID_RINGS with the node's offsets.
+    fn center_grid(&mut self) {
+        let cell = self.cell;
+        let center_x = (self.p.x / cell).round();
+        let center_y = (self.p.y / cell).round();
+        let span_x = (self.size.width / cell).ceil();
+        let span_y = (self.size.height / cell).ceil();
+        let max = GRID_MAX_CELLS as f64;
+        if !(center_x.abs() < LATTICE_LIMIT
+            && center_y.abs() < LATTICE_LIMIT
+            && span_x >= 0.
+            && span_y >= 0.
+            && span_x < max
+            && span_y < max)
+        {
+            self.scratch.grid.reset(0, 0, 0, 0);
+            return;
+        }
+        let (span_x, span_y) = (span_x as i64, span_y as i64);
+        self.scratch.grid.reset(
+            center_x as i64 - GRID_RINGS - span_x - 2,
+            center_y as i64 - GRID_RINGS - span_y - 2,
+            2 * GRID_RINGS + span_x + 5,
+            2 * GRID_RINGS + span_y + 5,
+        );
     }
 
     /// check_offset without the error: Some(skip), or None at the limit.
@@ -133,12 +283,30 @@ impl CountedWalk<'_> {
         (false, units)
     }
 
-    /// point_occupied for the offset (x, y). None where the stepped check
-    /// takes a path this walk does not model.
-    fn occupied(&mut self, x: f64, y: f64) -> Option<bool> {
+    /// The answer for a finite rounded proposal: from the occupancy table,
+    /// or the full scan. None where the stepped check takes a path this walk
+    /// does not model.
+    fn evaluate(&mut self, proposed: Point) -> Option<(bool, u64)> {
+        let index = self.index;
+        let occupant = index
+            .occupied
+            .get(&key(proposed))
+            .filter(|e| e.generation == index.generation)
+            .map(|e| e.graph_index < self.node_count);
+        match occupant {
+            Some(true) => Some((true, 1)),
+            // is_occupied would fail on a stale occupancy entry.
+            Some(false) => None,
+            None => Some(self.scan(proposed)),
+        }
+    }
+
+    /// point_occupied for the rounded proposal (x, y): the dense window when
+    /// its lattice cell is inside it, the hash memo otherwise.
+    fn occupied(&mut self, x: LatticeValue, y: LatticeValue) -> Option<bool> {
         let proposed = Point {
-            x: self.round(self.p.x + x),
-            y: self.round(self.p.y + y),
+            x: x.value,
+            y: y.value,
         };
         if self
             .origin
@@ -149,24 +317,32 @@ impl CountedWalk<'_> {
         if !proposed.x.is_finite() || !proposed.y.is_finite() {
             return None;
         }
-        let point_key = key(proposed);
-        if let Some(&(occupied, units)) = self.scratch.memo.get(&point_key) {
-            self.units += units;
-            return Some(occupied);
-        }
-        let index = self.index;
-        let occupant = index
-            .occupied
-            .get(&point_key)
-            .filter(|e| e.generation == index.generation)
-            .map(|e| e.graph_index < self.node_count);
-        let answer = match occupant {
-            Some(true) => (true, 1),
-            // is_occupied would fail on a stale occupancy entry.
-            Some(false) => return None,
-            None => self.scan(proposed),
+        let answer = if let Some(cell) = self.scratch.grid.index(x.lattice, y.lattice) {
+            let generation = self.scratch.grid.generation;
+            let known = self.scratch.grid.cells[cell];
+            if known.generation == generation {
+                (known.occupied, u64::from(known.units))
+            } else {
+                let answer = self.evaluate(proposed)?;
+                if let Ok(units) = u32::try_from(answer.1) {
+                    self.scratch.grid.cells[cell] = PointCell {
+                        units,
+                        generation,
+                        occupied: answer.0,
+                    };
+                }
+                answer
+            }
+        } else {
+            let point_key = key(proposed);
+            if let Some(&answer) = self.scratch.memo.get(&point_key) {
+                answer
+            } else {
+                let answer = self.evaluate(proposed)?;
+                self.scratch.memo.insert(point_key, answer);
+                answer
+            }
         };
-        self.scratch.memo.insert(point_key, answer);
         self.units += answer.1;
         Some(answer.0)
     }
@@ -175,17 +351,50 @@ impl CountedWalk<'_> {
     fn find(&mut self, x: f64, y: f64) -> Option<bool> {
         self.units += 1;
         let skip = self.offset(x, y)?;
-        if !skip && !self.occupied(x, y)? {
+        if !skip
+            && !self.occupied(
+                self.round_lattice(self.p.x + x),
+                self.round_lattice(self.p.y + y),
+            )?
+        {
             return Some(true);
         }
         if !self.minimize {
             return Some(false);
         }
         let (width, height, cell) = (self.size.width, self.size.height, self.cell);
+        // The offset rows (j) are the same for every column (i): round them
+        // once, with the same float loop.
+        let mut rows = std::mem::take(&mut self.scratch.rows);
+        rows.clear();
+        let mut j = y - height;
+        while j <= y {
+            rows.push(self.round_lattice(self.p.y + j));
+            j += cell;
+        }
+        let found = self.find_box(&rows, x, y, width, height, cell);
+        self.scratch.rows = rows;
+        found
+    }
+
+    /// The box of offsets of `find`, with its rows rounded.
+    fn find_box(
+        &mut self,
+        rows: &[LatticeValue],
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        cell: f64,
+    ) -> Option<bool> {
         let mut i = x - width;
         while i <= x {
+            let point_x = self.round_lattice(self.p.x + i);
+            let mut row = 0;
             let mut j = y - height;
             while j <= y {
+                let point_y = rows[row];
+                row += 1;
                 self.units += 1;
                 if i == x && j == y {
                     j += cell;
@@ -195,7 +404,7 @@ impl CountedWalk<'_> {
                     j += cell;
                     continue;
                 }
-                if !self.occupied(i, j)? {
+                if !self.occupied(point_x, point_y)? {
                     return Some(true);
                 }
                 j += cell;
@@ -340,6 +549,7 @@ impl OptimizerSpatialIndex {
                 minimize,
                 units: 0,
             };
+            walk.center_grid();
             walk.run().map(|found| (found, walk.units))
         } else {
             None
@@ -433,6 +643,32 @@ mod unoccupied_tests {
             );
         }
         owner
+    }
+
+    /// round_half_away is f64::round bit for bit.
+    #[test]
+    fn round_half_away_matches_round() {
+        let mut values = vec![
+            0., -0., 0.5, -0.5, 0.49999999999999994, -0.49999999999999994, 1.5, -1.5, 2.5,
+            -2.5, 4503599627370495.5, 4503599627370496., 9007199254740993., 1e300, -1e300,
+            f64::MIN_POSITIVE, -f64::MIN_POSITIVE, 5e-324, f64::INFINITY, f64::NEG_INFINITY,
+            f64::NAN, f64::MAX, f64::MIN, 0.9999999999999999, 1.0000000000000002,
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..200_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            values.push(f64::from_bits(state));
+            values.push((state % 2_000_001) as f64 / 8. - 125_000.);
+        }
+        for v in values {
+            if v.is_nan() {
+                assert!(round_half_away(v).is_nan());
+            } else {
+                assert_eq!(round_half_away(v).to_bits(), v.round().to_bits(), "{v:e}");
+            }
+        }
     }
 
     /// The counted walk returns the stepped walk's result, charges its
