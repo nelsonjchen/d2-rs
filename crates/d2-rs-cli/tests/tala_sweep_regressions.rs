@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! TALA parity regressions from the wide differential sweep. Every expected
-//! value is taken from the pinned Go D2 (6a7b4837) CLI on arm64.
+//! TALA parity regressions from the wide differential sweep. Expected values
+//! come from the pinned Go D2 (6a7b4837) CLI on arm64 where that output still
+//! equals the D2 v0.10.0 release, and from the release otherwise.
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -521,61 +522,6 @@ fn container_holding_a_step_sequence_is_not_a_hierarchy_member() {
 }
 
 #[test]
-fn swap_stage_direct_skips_mirroring_while_a_sequence_has_abducted_edges() {
-    // placement/direct.go returns before computing transforms when any node
-    // in Graph.Nodes is a sequence vessel with edge abductions; the vessel
-    // itself is a Graph.Nodes member. SwapStuff's direct(true) must not
-    // mirror these boards.
-    let svg = render_tala(
-        "l0: {\n  a: {shape: step}\n  b: {shape: step}\n  a -> b\n}\n\
-         x -> l0\ny -> l0\nsrc -> l0.a\n",
-        "3",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 648 625");
-    assert_rectangles(
-        &actual.rectangles,
-        &[
-            ["0", "142", "271", "221"],
-            ["71", "0", "54", "66"],
-            ["145", "0", "54", "66"],
-            ["379", "220", "67", "66"],
-        ],
-    );
-    assert_eq!(
-        actual.routes,
-        [
-            "M 98 68 L 98 94 S 98 104 108 104 L 125 104 S 135 104 135 114 L 135 138",
-            "M 172 68 L 172 94 S 172 104 162 104 L 145 104 S 135 104 135 114 L 135 138",
-            "M 412 288 L 412 413 S 412 423 402 423 L 99 423 S 89 423 89 413 L 89 307",
-        ]
-    );
-    let svg = render_tala(
-        "c: {\ndirection: left\nn0: {shape: step}\nn1: {shape: step}\nn0 -> n1\n}\n\
-         outside -> c.n0\nc.n1 -> done\ndone -> c\n",
-        "1",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 813 553");
-    assert_rectangles(
-        &actual.rectangles,
-        &[
-            ["153", "70", "289", "221"],
-            ["513", "148", "98", "66"],
-            ["0", "147", "81", "66"],
-        ],
-    );
-    assert_eq!(
-        actual.routes,
-        [
-            "M 562 216 L 562 341 S 562 351 552 351 L 256 351 S 246 351 246 341 L 246 235",
-            "M 297 128 L 297 10 S 297 0 287 0 L 50 0 S 40 0 40 10 L 40 143",
-            "M 83 180 L 149 180",
-        ]
-    );
-}
-
-#[test]
 fn root_mirror_flips_trees_restored_inside_a_nested_container() {
     // hub -> l1, l2 is a tree placed inside l0 (direction left), then the
     // root direct() mirrors x. placement/direct.go mirrorNode flips the
@@ -608,27 +554,6 @@ fn root_mirror_flips_trees_restored_inside_a_nested_container() {
             "M 228 68 L 228 190",
             "M 70 285 L 140 285",
         ]
-    );
-}
-
-#[test]
-fn nan_edge_label_on_a_zero_length_route_fails_result_validation() {
-    // The retry edge between two overlapping steps routes with zero length,
-    // so its outside label's top-left is NaN. placement/stages.go Normalize
-    // folds it into the origin with math.Min, which propagates NaN to every
-    // node; result_validate.go validateCompletedGraph then rejects the seed.
-    let (success, stderr) = run_tala_without_bundling(
-        "c: {\ndirection: left\nn0: {shape: step; width: 30}\nn1: {shape: step}\nn0 -> n1\n\
-         n1 -> n0: retry\n}\noutside -> c.n0\nc.n1 -> done\n",
-        "1,2",
-    );
-    assert!(!success);
-    assert_eq!(
-        stderr,
-        "err: failed to compile -: all TALA seed attempts failed: seed 1: validate TALA seed \
-         result: node 3859557458: node x is outside the finite supported range: NaN\n\
-         err: seed 2: validate TALA seed result: node 3859557458: node x is outside the finite \
-         supported range: NaN\n"
     );
 }
 
@@ -803,42 +728,6 @@ fn obstruction_filter_follows_a_cluster_member_to_its_vessel() {
 }
 
 #[test]
-fn sequence_step_direction_penalty_reads_the_vessel_container() {
-    // A step's Container is nil while its sequence is active, so
-    // edge_length.go's outerNode stays the step and ContainerDirection
-    // reaches l0's `direction: down` through the vessel.
-    let svg = render_tala(
-        "l0: {\ndirection: down\ns0_0: {shape: step; label: \"processing step 0\"}\n\
-         s0_1: {shape: step; label: \"s 1\"}\ns0_0 -> s0_1\nl1: {\nhub1 -> leaf1_0\n\
-         hub1 -> leaf1_1\nhub1 -> leaf1_2\nhub1 -> leaf1_3\n}\n}\nsrc <-> l0.s0_0\n\
-         sink -> l0.l1.hub1\nsrc -- l0.l1.s1_0\n",
-        "1",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 1181 994");
-    assert_eq!(
-        actual.rectangles[0..4]
-            .iter()
-            .map(|rect| rect.each_ref().map(String::as_str))
-            .collect::<Vec<_>>(),
-        [
-            ["0", "216", "979", "576"],
-            ["130", "0", "67", "66"],
-            ["599", "18", "75", "66"],
-            ["355", "276", "564", "456"],
-        ]
-    );
-    assert_eq!(
-        actual.routes[4..],
-        [
-            "M 163 70 L 163 272",
-            "M 636 86 L 636 332",
-            "M 199 33 L 443 33 S 453 33 453 43 L 453 334",
-        ]
-    );
-}
-
-#[test]
 fn tree_route_starts_at_a_centre_port_that_shares_the_node_centre() {
     // A 10x10 stored_data node's right-centre port is its centre point.
     // routeInSShape starts from the port node itself, so both isolated tree
@@ -891,112 +780,6 @@ fn node_placement_mirror_leaves_sequence_steps_reflected_until_a_sync() {
             "M 295 632 L 193 632 S 183 632 183 622 L 183 512",
             "M 131 267 L 63 267 S 53 267 53 277 L 53 595",
         ]
-    );
-}
-
-#[test]
-fn trees_hung_on_a_sequence_vessel_return_to_the_owner_graph() {
-    // n2, n3 and peer are tree nodes whose root sentinel is the sequence
-    // vessel. node_placement.go:183-191 restores them (and their edges) into
-    // the owner graph via g.Trees[vessel]; the tree route then starts at the
-    // reconnected step n1 (Tree.sentinelNode). Previously every seed failed
-    // the BinPack edge-inventory invariant.
-    let svg = render_tala(
-        "c: {\nn0: {shape: step; label: \"processing step 0\"}\nn1: {shape: step; label: \"s 1\"}\n\
-         n0 -> n1: next\nn1 -> n2\nn2 -> n3\nn2 -> peer\n}\n",
-        "1",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 597 755");
-    assert_eq!(
-        actual.routes,
-        [
-            "M 265 163 L 265 201 S 265 211 255 211 L 208 211 S 198 211 198 221 L 198 257",
-            "M 198 329 L 198 367 S 198 377 188 377 L 148 377 S 138 377 138 387 L 138 423",
-            "M 198 329 L 198 367 S 198 377 208 377 L 248 377 S 258 377 258 387 L 258 423",
-        ]
-    );
-}
-
-#[test]
-fn sequence_vessel_edges_keep_graph_edge_order_before_restored_tree_edges() {
-    // addSequence reconnects member edges while walking Graph.Edges and
-    // putBackNonBranchingTrees appends the restored peer edge, so
-    // InitializeNodes' BFS reaches n3 and n4 before peer.
-    let svg = render_tala(
-        "direction: right\nc: {\ndirection: left\n\
-         n0: {shape: rectangle; label: \"processing step 0\"; width: 50}\n\
-         n1: {shape: step; label: \"processing step 1\"}\nn2: {shape: step; label: \"stage 2\"}\n\
-         n3: {shape: rectangle; label: \"stage 3\"}\nn4: {shape: step; label: \"processing step 4\"}\n\
-         n0 -> n1\nn1 -> n2: next\nn2 -> n3\nn3 -> n4: next\nn4 -> n1: retry\npeer\nn2 -> peer\n}\n\
-         outside -> c.n0\nc.n4 -> done\noutside -> c.n2\ndone -> c\n",
-        "1",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 1122 683");
-    assert_rectangles(
-        &actual.rectangles,
-        &[
-            ["189", "0", "731", "441"],
-            ["0", "1", "98", "66"],
-            ["9", "374", "81", "66"],
-            ["774", "80", "50", "61"],
-            ["590", "298", "95", "66"],
-            ["249", "77", "77", "66"],
-        ],
-    );
-}
-
-#[test]
-fn split_component_direct_sees_an_abducting_sequence_vessel() {
-    // The l0 component [hub0, leaf cluster, step vessel] is an induced graph
-    // without sequence records. Go's subgraph shares Graph.Sequences, and the
-    // vessel's ext <-> s0_0 abduction stops direct() (direct.go:279-284).
-    let svg = render_tala(
-        "l0: {\ndirection: down\ns0_0: {shape: step}\ns0_1: {shape: step}\ns0_2: {shape: step}\n\
-         s0_0 -> s0_1\ns0_1 -> s0_2\nhub0\nhub0 -> leaf0_0\nhub0 -> leaf0_1\nhub0 -> leaf0_2\n\
-         l1: {\ndirection: right\ns1_0: {shape: rectangle}\ns1_1: {shape: step}\ns1_0 -> s1_1\n}\n}\n\
-         ext <-> l0.s0_0\next <-> l0.hub0\nsrc <-> l0\n",
-        "1",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 963 1047");
-    assert_rectangles(
-        &actual.rectangles,
-        &[
-            ["0", "0", "599", "647"],
-            ["693", "185", "68", "66"],
-            ["266", "779", "67", "66"],
-            ["258", "146", "80", "66"],
-            ["60", "60", "96", "66"],
-            ["60", "146", "96", "66"],
-            ["60", "232", "96", "66"],
-            ["60", "366", "464", "221"],
-            ["120", "444", "77", "66"],
-        ],
-    );
-}
-
-#[test]
-fn equidistance_moves_a_step_vessel_hung_with_a_tree() {
-    // Equidistance and AlignAxes see the vessel with its restored tree; the
-    // vessel settles at Go y=163 (it moved to 159 when the tree root was not
-    // recognised as a sentinel of the vessel).
-    let svg = render_tala(
-        "c: {\nn0: {shape: step; label: \"processing step 0\"}\nn1: {shape: step; label: \"s 1\"}\nn0 -> n1: next\nn1 -> n2\nn2 -> n3\nn2 -> peer\n}\noutside -> c.n0\n",
-        "1",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 597 854");
-    assert_rectangles(
-        &actual.rectangles,
-        &[
-            ["0", "99", "395", "553"],
-            ["114", "0", "98", "66"],
-            ["167", "360", "62", "66"],
-            ["107", "526", "62", "66"],
-            ["219", "526", "77", "66"],
-        ],
     );
 }
 
@@ -1059,79 +842,6 @@ fn align_axes_refits_a_container_whose_child_escaped_after_placement() {
 }
 
 #[test]
-fn gap_normalization_visits_a_sequence_vessel_once_per_pass() {
-    // A container descendant walk returned both the step vessel and its owning
-    // step; processing both moved the vessel twice (everything 36px higher).
-    let svg = render_tala(
-        "direction: down\nw: {\ndirection: down\nc: {\ndirection: right\nn0: {shape: step}\nn1: {shape: rectangle}\nn2: {shape: step; width: 150}\nn3: {shape: step}\nn0 -> n1\nn1 -> n2\nn2 -> n3\nn3 -> n2: retry\n}\n}\noutside -> w.c.n0\nw.c.n3 -> done\noutside -> w.c.n2\ndone -> w.c\n",
-        "1",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 1057 928");
-    assert_rectangles(
-        &actual.rectangles,
-        &[
-            ["0", "164", "855", "368"],
-            ["146", "0", "98", "66"],
-            ["259", "660", "81", "66"],
-            ["60", "224", "735", "248"],
-            ["467", "315", "62", "66"],
-        ],
-    );
-}
-
-#[test]
-fn mirrored_container_children_keep_label_overhang() {
-    // Graph.syncNested positions children with expandForLabels: s0 keeps the
-    // 46px overhang of its wide label after the root mirror (x 106, not 60).
-    let svg = render_tala(
-        "l0: {\ndirection: right\ns0: {shape: rectangle; label: \"processing step 0\"; width: 30}\ns1: {shape: step; label: \"processing step 1\"}\ns2: {shape: step; label: \"s 2\"}\ns3: {shape: step; label: \"s 3\"}\ns0 -> s1\ns1 -> s2: next\ns2 -> s3\n}\nx0 -> l0\nx1 <- l0\nx2 -> l0\nl0.s3 -> dst\n",
-        "2",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 899 589");
-    assert_rectangles(
-        &actual.rectangles,
-        &[
-            ["0", "0", "600", "221"],
-            ["228", "321", "62", "66"],
-            ["465", "321", "62", "66"],
-            ["310", "321", "62", "66"],
-            ["629", "78", "68", "66"],
-            ["106", "80", "30", "61"],
-        ],
-    );
-}
-
-#[test]
-fn swap_local_score_counts_restored_tree_obstacles() {
-    // Swap NodeEdgeLength sees the restored hub leaves between src and s1_0, like
-    // the global score; without them the s1_0 <-> l2 swap was not taken.
-    let svg = render_tala(
-        "direction: right\nl0: {\ndirection: left\ns0_0: {shape: step}\ns0_1: {shape: step}\ns0_0 -> s0_1\nl1: {\nhub1\nhub1 -> leaf1_0\nhub1 -> leaf1_1\nhub1 -> leaf1_2\nhub1 -> leaf1_3\nl2: {\ndirection: left\ns2_0: {shape: step; label: \"processing step 0\"}\ns2_1: {shape: step; label: \"stage 1\"}\ns2_2: {shape: step; label: \"processing step 2\"}\ns2_0 -> s2_1\ns2_1 -> s2_2: next\n}\n}\n}\nsrc -> l0.l1.s1_0\nsink -> l0.l1\n",
-        "1",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 1533 1218");
-    assert_rectangles(
-        &actual.rectangles,
-        &[
-            ["198", "0", "1133", "1016"],
-            ["0", "830", "67", "66"],
-            ["0", "535", "75", "66"],
-            ["258", "181", "1013", "775"],
-            ["318", "415", "80", "66"],
-            ["498", "241", "96", "66"],
-            ["498", "357", "96", "66"],
-            ["498", "473", "96", "66"],
-            ["498", "589", "96", "66"],
-            ["614", "434", "597", "221"],
-            ["318", "830", "77", "66"],
-        ],
-    );
-}
-
-#[test]
 fn common_uncle_siblings_include_a_sequence_vessel() {
     // src connects to hub0 and (through the step vessel) to s0_0, so both are
     // common-uncle siblings; the vessel edges are exposed through the owner step.
@@ -1182,32 +892,6 @@ fn render_tala_unbundled(source: &str, seed: &str) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-#[test]
-fn align_axes_moves_a_step_vessel_whose_tree_is_not_isolated() {
-    // The tree n2 -> n3 -> {n4, peer} hangs on the step vessel, which also
-    // carries the abducted `outside -> c.n0` edge. isIsolatedTree reads the
-    // vessel's Node.Edges, so the vessel -> n2 sentinel edge is not a tree
-    // edge and AlignAxes moves the vessel together with `outside`.
-    let svg = render_tala(
-        "direction: right\nc: {\nn0: {shape: step; label: \"s 0\"}\nn1: {shape: step; label: \"s 1\"}\n\
-         n0 -> n1: next\nn1 -> n2\nn2 -> n3: next\nn3 -> n4\nn3 -> peer\n}\noutside -> c.n0\n",
-        "1",
-    );
-    let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 739 899");
-    assert_rectangles(
-        &actual.rectangles,
-        &[
-            ["198", "0", "339", "697"],
-            ["0", "77", "98", "66"],
-            ["348", "239", "62", "66"],
-            ["348", "405", "62", "66"],
-            ["287", "571", "63", "66"],
-            ["400", "571", "77", "66"],
-        ],
-    );
 }
 
 #[test]
@@ -1379,4 +1063,292 @@ fn container_orientation_skips_an_interior_with_a_step_vessel() {
             ["159", "258", "80", "66"],
         ],
     );
+}
+
+#[test]
+fn step_rows_left_unfused_by_v010_match_the_release() {
+    // These sweep witnesses pinned D2 6a7b4837 sequence-vessel behavior
+    // (fused runs with labeled, retry or non-rightward transitions). v0.10.0
+    // step_paths.go leaves every one of these runs unfused, so the vessel
+    // states they exercised are unreachable; they remain as whole-geometry
+    // regressions. Expected geometry: the D2 v0.10.0 release CLI (arm64),
+    // same input and seeds.
+    #[allow(clippy::type_complexity)]
+    let cases: &[(&str, &str, &str, &[[&str; 4]], &[&str])] = &[
+        // align_axes_moves_a_step_vessel_whose_tree_is_not_isolated (0)
+        (
+            "direction: right\nc: {\nn0: {shape: step; label: \"s 0\"}\nn1: {shape: step; label: \"s 1\"}\nn0 -> n1: next\nn1 -> n2\nn2 -> n3: next\nn3 -> n4\nn3 -> peer\n}\noutside -> c.n0\n",
+            "1",
+            "0 0 670 1100",
+            &[
+                ["158", "0", "310", "898"],
+                ["0", "77", "98", "66"],
+                ["279", "440", "62", "66"],
+                ["279", "606", "62", "66"],
+                ["218", "772", "63", "66"],
+                ["331", "772", "77", "66"],
+            ],
+            &[
+                "M 292 163 L 292 235",
+                "M 292 342 L 292 436",
+                "M 310 508 L 310 602",
+                "M 310 674 L 310 712 S 310 722 300 722 L 260 722 S 250 722 250 732 L 250 768",
+                "M 310 674 L 310 712 S 310 722 320 722 L 360 722 S 370 722 370 732 L 370 768",
+                "M 100 110 L 288 110",
+            ],
+        ),
+        // equidistance_moves_a_step_vessel_hung_with_a_tree (0)
+        (
+            "c: {\nn0: {shape: step; label: \"processing step 0\"}\nn1: {shape: step; label: \"s 1\"}\nn0 -> n1: next\nn1 -> n2\nn2 -> n3\nn2 -> peer\n}\noutside -> c.n0\n",
+            "1",
+            "0 0 528 1055",
+            &[
+                ["0", "99", "326", "754"],
+                ["114", "0", "98", "66"],
+                ["132", "561", "62", "66"],
+                ["192", "727", "62", "66"],
+                ["65", "727", "77", "66"],
+            ],
+            &[
+                "M 145 262 L 145 356",
+                "M 145 463 L 145 557",
+                "M 163 629 L 163 667 S 163 677 173 677 L 213 677 S 223 677 223 687 L 223 723",
+                "M 163 629 L 163 667 S 163 677 153 677 L 114 677 S 104 677 104 687 L 104 723",
+                "M 163 68 L 163 155",
+            ],
+        ),
+        // gap_normalization_visits_a_sequence_vessel_once_per_pass (0)
+        (
+            "direction: down\nw: {\ndirection: down\nc: {\ndirection: right\nn0: {shape: step}\nn1: {shape: rectangle}\nn2: {shape: step; width: 150}\nn3: {shape: step}\nn0 -> n1\nn1 -> n2\nn2 -> n3\nn3 -> n2: retry\n}\n}\noutside -> w.c.n0\nw.c.n3 -> done\noutside -> w.c.n2\ndone -> w.c\n",
+            "1",
+            "0 0 1395 721",
+            &[
+                ["0", "151", "1084", "368"],
+                ["122", "0", "98", "66"],
+                ["1112", "302", "81", "66"],
+                ["60", "211", "964", "248"],
+                ["362", "302", "62", "66"],
+            ],
+            &[
+                "M 224 335 L 358 335",
+                "M 426 335 L 595 335",
+                "M 704 319 L 858 319",
+                "M 860 351 L 706 351",
+                "M 171 68 L 171 280",
+                "M 966 335 L 1108 335",
+                "M 222 33 L 629 33 S 639 33 639 43 L 639 283",
+                "M 1152 300 L 1152 266 S 1152 256 1142 256 L 1028 256",
+            ],
+        ),
+        // mirrored_container_children_keep_label_overhang (0)
+        (
+            "l0: {\ndirection: right\ns0: {shape: rectangle; label: \"processing step 0\"; width: 30}\ns1: {shape: step; label: \"processing step 1\"}\ns2: {shape: step; label: \"s 2\"}\ns3: {shape: step; label: \"s 3\"}\ns0 -> s1\ns1 -> s2: next\ns2 -> s3\n}\nx0 -> l0\nx1 <- l0\nx2 -> l0\nl0.s3 -> dst\n",
+            "2",
+            "0 0 1012 735",
+            &[
+                ["0", "157", "810", "221"],
+                ["96", "0", "62", "66"],
+                ["96", "467", "62", "66"],
+                ["652", "0", "62", "66"],
+                ["651", "467", "68", "66"],
+                ["106", "237", "30", "61"],
+            ],
+            &[
+                "M 138 267 L 233 267",
+                "M 410 267 L 506 267",
+                "M 581 267 L 676 267",
+                "M 127 68 L 127 101 S 127 111 137 111 L 302 111 S 312 111 312 121 L 312 153",
+                "M 127 463 L 127 380",
+                "M 683 68 L 683 101 S 683 111 673 111 L 507 111 S 497 111 497 121 L 497 153",
+                "M 685 320 L 685 463",
+            ],
+        ),
+        // nan_edge_label_on_a_zero_length_route_fails_result_validation (0)
+        (
+            "c: {\ndirection: left\nn0: {shape: step; width: 30}\nn1: {shape: step}\nn0 -> n1\nn1 -> n0: retry\n}\noutside -> c.n0\nc.n1 -> done\n",
+            "1,2",
+            "0 0 540 765",
+            &[
+                ["0", "117", "338", "248"],
+                ["19", "0", "98", "66"],
+                ["173", "497", "81", "66"],
+            ],
+            &[
+                "M 87 225 L 172 225",
+                "M 174 257 L 89 257",
+                "M 75 68 L 75 189",
+                "M 213 307 L 213 493",
+            ],
+        ),
+        // sequence_step_direction_penalty_reads_the_vessel_container (0)
+        (
+            "l0: {\ndirection: down\ns0_0: {shape: step; label: \"processing step 0\"}\ns0_1: {shape: step; label: \"s 1\"}\ns0_0 -> s0_1\nl1: {\nhub1 -> leaf1_0\nhub1 -> leaf1_1\nhub1 -> leaf1_2\nhub1 -> leaf1_3\n}\n}\nsrc <-> l0.s0_0\nsink -> l0.l1.hub1\nsrc -- l0.l1.s1_0\n",
+            "1",
+            "0 0 1212 1128",
+            &[
+                ["174", "204", "836", "722"],
+                ["372", "0", "67", "66"],
+                ["0", "497", "75", "66"],
+                ["386", "410", "564", "456"],
+                ["476", "470", "120", "120"],
+                ["446", "740", "96", "66"],
+                ["562", "740", "96", "66"],
+                ["678", "740", "96", "66"],
+                ["794", "740", "96", "66"],
+                ["746", "470", "77", "66"],
+            ],
+            &[
+                "M 286 367 L 286 558",
+                "M 545 592 L 545 655 S 545 665 535 665 L 504 665 S 494 665 494 675 L 494 736",
+                "M 545 592 L 545 655 S 545 665 555 665 L 600 665 S 610 665 610 675 L 610 736",
+                "M 545 592 L 545 655 S 545 665 555 665 L 716 665 S 726 665 726 675 L 726 736",
+                "M 545 592 L 545 655 S 545 665 555 665 L 832 665 S 842 665 842 675 L 842 736",
+                "M 405 70 L 405 260",
+                "M 77 529 L 472 529",
+                "M 441 33 L 774 33 S 784 33 784 43 L 784 468",
+            ],
+        ),
+        // sequence_vessel_edges_keep_graph_edge_order_before_restored_tree_edges (0)
+        (
+            "direction: right\nc: {\ndirection: left\nn0: {shape: rectangle; label: \"processing step 0\"; width: 50}\nn1: {shape: step; label: \"processing step 1\"}\nn2: {shape: step; label: \"stage 2\"}\nn3: {shape: rectangle; label: \"stage 3\"}\nn4: {shape: step; label: \"processing step 4\"}\nn0 -> n1\nn1 -> n2: next\nn2 -> n3\nn3 -> n4: next\nn4 -> n1: retry\npeer\nn2 -> peer\n}\noutside -> c.n0\nc.n4 -> done\noutside -> c.n2\ndone -> c\n",
+            "1",
+            "0 0 1229 976",
+            &[
+                ["184", "178", "843", "596"],
+                ["801", "0", "98", "66"],
+                ["0", "310", "81", "66"],
+                ["881", "258", "50", "61"],
+                ["300", "460", "95", "66"],
+                ["812", "648", "77", "66"],
+            ],
+            &[
+                "M 879 288 L 824 288",
+                "M 699 341 L 699 458 S 699 468 709 468 L 796 468",
+                "M 815 493 L 399 493",
+                "M 347 458 L 347 398",
+                "M 434 316 L 627 316",
+                "M 850 546 L 850 644",
+                "M 875 68 L 875 112 S 875 122 885 122 L 896 122 S 906 122 906 132 L 906 254",
+                "M 270 354 L 85 354",
+                "M 851 68 L 851 439",
+                "M 83 332 L 180 332",
+            ],
+        ),
+        // split_component_direct_sees_an_abducting_sequence_vessel (0)
+        (
+            "l0: {\ndirection: down\ns0_0: {shape: step}\ns0_1: {shape: step}\ns0_2: {shape: step}\ns0_0 -> s0_1\ns0_1 -> s0_2\nhub0\nhub0 -> leaf0_0\nhub0 -> leaf0_1\nhub0 -> leaf0_2\nl1: {\ndirection: right\ns1_0: {shape: rectangle}\ns1_1: {shape: step}\ns1_0 -> s1_1\n}\n}\next <-> l0.s0_0\next <-> l0.hub0\nsrc <-> l0\n",
+            "1",
+            "0 0 1160 1180",
+            &[
+                ["198", "0", "584", "978"],
+                ["0", "60", "68", "66"],
+                ["891", "456", "67", "66"],
+                ["295", "60", "80", "66"],
+                ["477", "60", "96", "66"],
+                ["477", "146", "96", "66"],
+                ["477", "232", "96", "66"],
+                ["258", "697", "464", "221"],
+                ["318", "775", "77", "66"],
+            ],
+            &[
+                "M 316 283 L 316 374",
+                "M 316 481 L 316 572",
+                "M 377 93 L 473 93",
+                "M 377 93 L 416 93 S 426 93 426 103 L 426 169 S 426 179 436 179 L 473 179",
+                "M 377 93 L 416 93 S 426 93 426 103 L 426 255 S 426 265 436 265 L 473 265",
+                "M 397 808 L 576 808",
+                "M 34 130 L 34 220 S 34 230 44 230 L 288 230",
+                "M 72 93 L 291 93",
+                "M 887 489 L 786 489",
+            ],
+        ),
+        // swap_local_score_counts_restored_tree_obstacles (0)
+        (
+            "direction: right\nl0: {\ndirection: left\ns0_0: {shape: step}\ns0_1: {shape: step}\ns0_0 -> s0_1\nl1: {\nhub1\nhub1 -> leaf1_0\nhub1 -> leaf1_1\nhub1 -> leaf1_2\nhub1 -> leaf1_3\nl2: {\ndirection: left\ns2_0: {shape: step; label: \"processing step 0\"}\ns2_1: {shape: step; label: \"stage 1\"}\ns2_2: {shape: step; label: \"processing step 2\"}\ns2_0 -> s2_1\ns2_1 -> s2_2: next\n}\n}\n}\nsrc -> l0.l1.s1_0\nsink -> l0.l1\n",
+            "1",
+            "0 0 1959 1218",
+            &[
+                ["198", "0", "1559", "1016"],
+                ["0", "830", "67", "66"],
+                ["0", "535", "75", "66"],
+                ["258", "181", "1439", "775"],
+                ["318", "415", "80", "66"],
+                ["498", "241", "96", "66"],
+                ["498", "357", "96", "66"],
+                ["498", "473", "96", "66"],
+                ["498", "589", "96", "66"],
+                ["670", "434", "967", "221"],
+                ["318", "830", "77", "66"],
+            ],
+            &[
+                "M 524 110 L 378 110",
+                "M 400 448 L 438 448 S 448 448 448 438 L 448 284 S 448 274 458 274 L 494 274",
+                "M 400 448 L 438 448 S 448 448 448 438 L 448 400 S 448 390 458 390 L 494 390",
+                "M 400 448 L 438 448 S 448 448 448 458 L 448 496 S 448 506 458 506 L 494 506",
+                "M 400 448 L 438 448 S 448 448 448 458 L 448 612 S 448 622 458 622 L 494 622",
+                "M 1403 544 L 1224 544",
+                "M 1118 544 L 939 544",
+                "M 69 863 L 314 863",
+                "M 77 568 L 254 568",
+            ],
+        ),
+        // swap_stage_direct_skips_mirroring_while_a_sequence_has_abducted_edges (0)
+        (
+            "l0: {\n  a: {shape: step}\n  b: {shape: step}\n  a -> b\n}\nx -> l0\ny -> l0\nsrc -> l0.a\n",
+            "3",
+            "0 0 648 625",
+            &[
+                ["0", "142", "271", "221"],
+                ["71", "0", "54", "66"],
+                ["145", "0", "54", "66"],
+                ["379", "220", "67", "66"],
+            ],
+            &[
+                "M 98 68 L 98 94 S 98 104 108 104 L 125 104 S 135 104 135 114 L 135 138",
+                "M 172 68 L 172 94 S 172 104 162 104 L 145 104 S 135 104 135 114 L 135 138",
+                "M 412 288 L 412 413 S 412 423 402 423 L 99 423 S 89 423 89 413 L 89 307",
+            ],
+        ),
+        // swap_stage_direct_skips_mirroring_while_a_sequence_has_abducted_edges (1)
+        (
+            "c: {\ndirection: left\nn0: {shape: step}\nn1: {shape: step}\nn0 -> n1\n}\noutside -> c.n0\nc.n1 -> done\ndone -> c\n",
+            "1",
+            "0 0 628 717",
+            &[
+                ["0", "152", "426", "221"],
+                ["62", "0", "98", "66"],
+                ["275", "449", "81", "66"],
+            ],
+            &[
+                "M 163 262 L 294 262",
+                "M 111 68 L 111 208",
+                "M 315 315 L 315 445",
+                "M 273 482 L 147 482 S 137 482 137 472 L 137 377",
+            ],
+        ),
+        // trees_hung_on_a_sequence_vessel_return_to_the_owner_graph (0)
+        (
+            "c: {\nn0: {shape: step; label: \"processing step 0\"}\nn1: {shape: step; label: \"s 1\"}\nn0 -> n1: next\nn1 -> n2\nn2 -> n3\nn2 -> peer\n}\n",
+            "1",
+            "0 0 528 956",
+            &[
+                ["0", "0", "326", "754"],
+                ["132", "462", "62", "66"],
+                ["72", "628", "62", "66"],
+                ["184", "628", "77", "66"],
+            ],
+            &[
+                "M 145 163 L 145 257",
+                "M 145 364 L 145 458",
+                "M 163 530 L 163 568 S 163 578 153 578 L 113 578 S 103 578 103 588 L 103 624",
+                "M 163 530 L 163 568 S 163 578 173 578 L 213 578 S 223 578 223 588 L 223 624",
+            ],
+        ),
+    ];
+    for (source, seed, view_box, rectangles, routes) in cases {
+        let actual = geometry(&render_tala(source, seed));
+        assert_eq!(actual.view_box, *view_box, "{source}");
+        assert_rectangles(&actual.rectangles, rectangles);
+        assert_eq!(actual.routes, *routes, "{source}");
+    }
 }

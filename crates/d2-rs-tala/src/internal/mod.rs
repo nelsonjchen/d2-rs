@@ -533,6 +533,10 @@ mod sized;
 mod sizeless;
 #[path = "engine/snapshot.rs"]
 mod snapshot;
+#[path = "engine/step_connectors.rs"]
+mod step_connectors;
+#[path = "grouping/step_paths.rs"]
+mod step_paths;
 #[cfg(feature = "diagnostic-traces")]
 pub use gap_stage_probe::diagnostic_gap_stage_probe;
 #[cfg(feature = "diagnostic-traces")]

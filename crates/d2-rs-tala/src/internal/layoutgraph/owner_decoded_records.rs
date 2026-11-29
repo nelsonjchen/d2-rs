@@ -294,6 +294,7 @@ impl ArenaGraph {
                         || !active.contains(&node)
                         || self.topology_node_owner(node) != Some(OwnerGraphId(0))
                         || record.shape != ShapeKind::Step
+                        || record.is_invisible
                         || record.fixed_top_left.is_some()
                         || self
                             .owner_node_group_id(node, OwnerGroupKind::Sequence)
@@ -312,7 +313,19 @@ impl ArenaGraph {
                     }
                     previous = Some(position);
                 }
-                true
+                // Cleanup restores the members contiguously in flow order and
+                // leaves the defining edges consumed. A new internal connector
+                // must be rediscovered from its current semantics.
+                let members = fields.nodes.iter_slots().flatten().collect::<Vec<_>>();
+                if members.iter().any(|&node| {
+                    self.nodes[node.0 as usize].edges.read().iter().any(|edge| {
+                        let record = &self.edge_records[edge.0 as usize];
+                        record.from == node && seen.contains(&record.to)
+                    })
+                }) {
+                    return false;
+                }
+                self.rightward_step_row(members[0]) && self.compatible_step_geometry(&members)
             })();
             for (&reference, &bound) in self.shared_topology.group_bindings.iter() {
                 if bound == group

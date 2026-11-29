@@ -825,6 +825,17 @@ pub struct D2TalaObjectAttributes {
     pub icon_style: bool,
     /// `Style.Opacity != nil` (handoffs.go).
     pub opacity: bool,
+    /// adapter.go `StepPaint.Opaque`: the least opaque fill stop, scaled by
+    /// the parsed opacity, is within three channel levels of opaque.
+    pub opaque_face: bool,
+    /// adapter.go `unpaintedBody`: no painted fill, an invisible outline and
+    /// no fill pattern.
+    pub unpainted_body: bool,
+    /// step_connectors.go plainStepConnections: a style field other than the
+    /// font size, fill and opacity is declared.
+    pub style_beyond_paint: bool,
+    /// `ContentAspectRatio != nil`.
+    pub content_aspect_ratio: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

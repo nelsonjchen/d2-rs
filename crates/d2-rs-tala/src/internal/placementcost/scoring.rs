@@ -16,6 +16,12 @@ mod owner_sizeless_topology;
 
 type ProjectedEndpoints = ((Point, Size, i64), (Point, Size, i64));
 
+/// geo.PrecisionCompare(value, bound, geo.PRECISION) == 1, as
+/// `sized_precision_compare` decides it (NaN compares above).
+fn sized_exit_compares_above(value: f64, bound: f64) -> bool {
+    !((value - bound).abs() < 0.0001) && value.total_cmp(&bound) == std::cmp::Ordering::Greater
+}
+
 fn owner_score_error(error: impl std::fmt::Display) -> limits::Error {
     limits::Error::Invalid(format!("TALA owner scoring: {error}"))
 }
@@ -1400,6 +1406,10 @@ pub(super) struct SizedEdgeLengthScorer {
     stable_owner_topology: bool,
     incident_edges: Option<Vec<EdgeId>>,
     prepared: Option<SizedScoringPrepared>,
+    /// edge_length_scorer.go ScoreUnlessAbove: (offset, bound) for the next
+    /// score, and whether that score stopped early.
+    exit: Option<(f64, f64)>,
+    exited: bool,
 }
 impl SizedEdgeLengthScorer {
     pub(super) fn new(node: NodeId, direction_penalty: bool) -> Self {
@@ -1410,6 +1420,8 @@ impl SizedEdgeLengthScorer {
             stable_owner_topology: false,
             incident_edges: None,
             prepared: None,
+            exit: None,
+            exited: false,
         }
     }
     pub(super) fn close(&mut self) {
@@ -1419,6 +1431,23 @@ impl SizedEdgeLengthScorer {
         self.direction_penalty = false;
         self.owner_carrier_positions = false;
         self.stable_owner_topology = false;
+        self.exit = None;
+        self.exited = false;
+    }
+    /// edge_length_scorer.go ScoreUnlessAbove: the next score is for a caller
+    /// that discards the candidate when `score - offset` compares above
+    /// `bound` (bound finite). It may then stop as soon as the running sum
+    /// compares above and return that partial sum; otherwise its value is the
+    /// full score. The stop is taken only when every later contribution is
+    /// non-negative (see `sized_exit_rest_non_negative`).
+    pub(super) fn arm_exit(&mut self, offset: f64, bound: f64) {
+        self.exit = Some((offset, bound));
+        self.exited = false;
+    }
+    /// Disarms the exit and reports whether the last score stopped early.
+    pub(super) fn disarm_exit(&mut self) -> bool {
+        self.exit = None;
+        std::mem::take(&mut self.exited)
     }
     /// Complete ordinary owner projections may score before carrier positions
     /// are published. Other adapters retain their existing geometry contract.
@@ -3218,6 +3247,59 @@ impl ArenaGraph {
         } else {
             dx + dy
         }
+    }
+
+    /// edge_length_scorer.go nonNegativeRest for the costs this scorer can
+    /// read: the receiver's (owner-frame scores) and the workspace's (flow
+    /// continuity and plain scores). A cost that is still uninitialized must
+    /// not be skipped, since a skipped read could be the one that initializes
+    /// it; the common-uncle term can be negative.
+    fn sized_exit_rest_non_negative(
+        &self,
+        node: NodeId,
+        frame: Option<&OwnerScoreFrame<'_>>,
+        edges: &[EdgeId],
+        cached: &mut Option<bool>,
+    ) -> Result<bool, limits::Error> {
+        if let Some(value) = *cached {
+            return Ok(value);
+        }
+        let (mut crossing_zero, mut usable) = {
+            let (crossing, turn, _) = self.raw_routing_costs();
+            (
+                crossing == 0.0,
+                self.cell_size >= 0.0
+                    && turn > 0.0
+                    && crossing >= 0.0
+                    && self.common_uncle_siblings.get(&node).is_none(),
+            )
+        };
+        if usable && let Some(frame) = frame {
+            let receiver = frame.receiver_for_local(node).map_err(owner_score_error)?;
+            let canonical = frame.canonical_node(node).map_err(owner_score_error)?;
+            let (crossing, turn, _) = frame
+                .owner()
+                .owner_graph_cost_cache(receiver)
+                .map_err(owner_score_error)?
+                .raw();
+            crossing_zero |= crossing == 0.0;
+            usable = frame.receiver_cell_size(node).map_err(owner_score_error)? >= 0.0
+                && turn > 0.0
+                && crossing >= 0.0
+                && frame
+                    .owner()
+                    .owner_common_uncle_values(receiver, canonical)
+                    .map_err(owner_score_error)?
+                    .is_none();
+        }
+        if usable && crossing_zero {
+            // Only table-column edges read the crossing cost.
+            usable = !edges
+                .iter()
+                .any(|edge| self.edge_records[edge.0 as usize].is_between_table_columns());
+        }
+        *cached = Some(usable);
+        Ok(usable)
     }
 
     fn scoring_turn_cost_with_owner_frame_checked(
@@ -7327,13 +7409,19 @@ impl ArenaGraph {
             && sweep
                 .as_ref()
                 .is_some_and(|scorer| scorer.stable_owner_topology);
-        let (slot, cached_edges) = match sweep {
+        let exit = sweep.as_ref().and_then(|scorer| scorer.exit);
+        let mut local_exited = false;
+        let (slot, cached_edges, exited) = match sweep {
             Some(scorer) => (
                 &mut scorer.prepared,
                 cache_owner_topology.then_some(&mut scorer.incident_edges),
+                &mut scorer.exited,
             ),
-            None => (&mut local_prepared, None),
+            None => (&mut local_prepared, None, &mut local_exited),
         };
+        // nonNegativeRest, evaluated at most once per score and only when
+        // the running sum first compares above the bound.
+        let mut rest_non_negative = None;
         // Go reuses Node.Edges across the sweep. Keep the Rust projection in
         // that same order without copying its incident slice for every trial.
         let live_edges;
@@ -8039,6 +8127,21 @@ impl ArenaGraph {
                     &self.nodes[adjacent.0 as usize],
                 )
             };
+            if let Some((offset, bound)) = exit
+                && sized_exit_compares_above(total + distance - offset, bound)
+                && self.sized_exit_rest_non_negative(
+                    node,
+                    receiver_frame,
+                    active_edges,
+                    &mut rest_non_negative,
+                )?
+            {
+                // edge_length.go:691: everything this edge still adds to
+                // distance is non-negative, and so is every later
+                // contribution; its obstacle scan and penalties need not run.
+                *exited = true;
+                return Ok(total + distance);
+            }
             let edge_is_directed = self.edge_is_directed(edge_id);
             let mut alignment_penalty = 0.0;
             let align_carriers = if let Some(frame) = owner_frame {
@@ -8610,6 +8713,20 @@ impl ArenaGraph {
                 );
             }
             total += distance;
+            if let Some((offset, bound)) = exit
+                && sized_exit_compares_above(total - offset, bound)
+                && self.sized_exit_rest_non_negative(
+                    node,
+                    receiver_frame,
+                    active_edges,
+                    &mut rest_non_negative,
+                )?
+            {
+                // edge_length.go:1529: everything still to be added is
+                // non-negative, so the full sum compares the same.
+                *exited = true;
+                return Ok(total);
+            }
             if crate::internal::trace_env_enabled("TALA_TRACE_EDGE_DIRECTION_DETAIL")
                 && self.nodes[node.0 as usize].external_id == "table9"
             {

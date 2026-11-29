@@ -429,6 +429,20 @@ impl ArenaGraph {
                     min_width += extent;
                     min_height += extent;
                 }
+                if let Some(width) = super::step_paths::adapter_step_min_width(
+                    &nodes[edge.source.0 as usize],
+                    input
+                        .node_labels
+                        .get(&edge.source)
+                        .map_or("", String::as_str),
+                    &nodes[edge.target.0 as usize],
+                    input
+                        .node_labels
+                        .get(&edge.target)
+                        .map_or("", String::as_str),
+                ) {
+                    min_width = min_width.max(width);
+                }
                 if opacity_zero {
                     min_width = 0.0;
                     min_height = 0.0;
@@ -630,6 +644,7 @@ impl ArenaGraph {
             incident_edge_order: BTreeMap::new(),
             external_edge_counts: input.external_edge_counts.clone(),
             placement_scope_owned: flat_root_scope,
+            step_inputs: Arc::new(super::step_paths::StepGroupingInputs::from_input(input)),
             root_hierarchy: input.root_hierarchy,
             containers,
             directions,
@@ -2475,6 +2490,7 @@ impl ArenaGraph {
             incident_edge_order: BTreeMap::new(),
             external_edge_counts: vec![0; members.len()],
             placement_scope_owned: true,
+            step_inputs: self.step_inputs.clone(),
             root_hierarchy: self.root_hierarchy,
             containers: ContainerMap::from([(None, induced_root_children)]),
             directions: BTreeMap::from([(None, direction)]),

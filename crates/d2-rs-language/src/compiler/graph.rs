@@ -1129,6 +1129,8 @@ fn property_is_true_inherited(compiler: &Compiler, node: IrNodeId, path: &[&str]
         .is_some_and(|value| d2_rs_core::parse_d2_bool(&value) == Some(true))
 }
 
+/// TALA adapter.go: a zero opacity, or an unlabeled object without an icon
+/// whose body paints nothing (unpaintedBody).
 fn source_node_is_invisible(compiler: &Compiler, field: IrNodeId, has_icon: bool) -> bool {
     if property_text_inherited(compiler, field, &["style", "opacity"])
         .and_then(|value| d2_rs_core::parse_d2_float(&value))
@@ -1136,15 +1138,108 @@ fn source_node_is_invisible(compiler: &Compiler, field: IrNodeId, has_icon: bool
     {
         return true;
     }
-    let no_fill = property_text_inherited(compiler, field, &["style", "fill"])
-        .is_some_and(|value| value.eq_ignore_ascii_case("transparent"));
-    let no_stroke_width = property_number_inherited(compiler, field, &["style", "stroke-width"])
-        .is_some_and(|value| value == 0.0);
-    let transparent_stroke = property_text_inherited(compiler, field, &["style", "stroke"])
-        .is_some_and(|value| value.eq_ignore_ascii_case("transparent"));
     let no_label =
         property_text_inherited(compiler, field, &["label"]).is_none_or(|value| value.is_empty());
-    no_fill && (no_stroke_width || transparent_stroke) && no_label && !has_icon
+    no_label && !has_icon && source_step_paint(compiler, field).1
+}
+
+/// adapter.go paintAlphaRange: unspecified and theme paints take their opaque
+/// defaults. A gradient with clear stops throughout paints no body; the least
+/// opaque stop limits how much of the face can cover a neighbor.
+fn source_paint_alpha_range(paint: Option<&str>) -> (u8, u8) {
+    let Some(paint) = paint else {
+        return (255, 255);
+    };
+    let alpha = |value: &str| d2_rs_math::svg_color::parse_rgba(value).map_or(255, |rgba| rgba[3]);
+    let gradient = ["linear-gradient(", "radial-gradient("]
+        .iter()
+        .any(|prefix| {
+            paint
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|inner| !inner.is_empty() && !inner.contains('\n'))
+        });
+    if gradient {
+        let Some((_, _, stops)) = super::style_colors::gradient_parts(paint) else {
+            return (0, 255);
+        };
+        let (mut low, mut high) = (255_u8, 0_u8);
+        for stop in stops {
+            let Some((color, _)) = super::style_colors::split_gradient_stop(stop)
+                .filter(|(color, _)| !color.is_empty())
+            else {
+                return (0, 255);
+            };
+            let a = alpha(color);
+            low = low.min(a);
+            high = high.max(a);
+        }
+        return (low, high);
+    }
+    let a = alpha(paint);
+    (a, a)
+}
+
+/// adapter.go StepPaint.Opaque and unpaintedBody for one object.
+fn source_step_paint(compiler: &Compiler, field: IrNodeId) -> (bool, bool) {
+    let raw = |key: &str| {
+        property_scalar_inherited(compiler, field, &["style", key])
+            .map(|value| scalar_text(&value).to_string())
+    };
+    let (low, high) = source_paint_alpha_range(raw("fill").as_deref());
+    let opacity = raw("opacity").map_or(1.0, |value| {
+        d2_rs_core::parse_d2_float(&value).unwrap_or(0.0)
+    });
+    // Even black and white underneath this fill can differ by at most three
+    // sRGB channel levels, including a 99% opaque face.
+    #[cfg(target_arch = "aarch64")]
+    let uncovered = (-f64::from(low)).mul_add(opacity, 255.0);
+    #[cfg(not(target_arch = "aarch64"))]
+    let uncovered = 255.0 - f64::from(low) * opacity;
+    let opaque = uncovered <= 3.0;
+    // invisibleOutline: strconv.Atoi(width) plus its tween offset, or a
+    // clear stroke.
+    let zero_width = property_scalar_inherited(compiler, field, &["style", "stroke-width"])
+        .is_some_and(|value| {
+            scalar_text(&value).parse::<i64>().is_ok_and(|width| {
+                width as f64 + compiler.tween_offset(&value).unwrap_or(0.0) <= 0.0
+            })
+        });
+    let invisible_outline = zero_width || source_paint_alpha_range(raw("stroke").as_deref()).1 == 0;
+    // hasFillPattern; theme paper and dot patterns are not lowered here.
+    let fill_pattern = raw("fill-pattern")
+        .is_some_and(|pattern| !pattern.is_empty() && !pattern.eq_ignore_ascii_case("none"));
+    (opaque, high == 0 && invisible_outline && !fill_pattern)
+}
+
+/// step_connectors.go plainStepConnections: `obj.Style != (d2graph.Style{
+/// FontSize, Fill, Opacity})`.
+fn source_style_beyond_paint(
+    compiler: &Compiler,
+    field: IrNodeId,
+    style: &SourceNodeStyle,
+) -> bool {
+    [
+        &style.stroke,
+        &style.fill_pattern,
+        &style.stroke_width,
+        &style.stroke_dash,
+        &style.border_radius,
+        &style.shadow,
+        &style.three_dee,
+        &style.multiple,
+        &style.font,
+        &style.font_color,
+        &style.animated,
+        &style.filled,
+        &style.double_border,
+        &style.text_transform,
+    ]
+    .iter()
+    .any(|value| value.is_some())
+        || ["bold", "italic", "underline"]
+            .iter()
+            .any(|key| property_scalar_inherited(compiler, field, &["style", key]).is_some())
 }
 
 fn default_shape(language: Option<&str>, sequence_ancestor: bool) -> ShapeKind {
@@ -5328,6 +5423,7 @@ fn lower_graph_in_class_context(
                 },
             );
             let style = &styles[&graph_id];
+            let (opaque_face, unpainted_body) = source_step_paint(compiler, field);
             graph.nodes[graph_id.0 as usize].d2_tala_attributes =
                 Some(d2_rs_core::D2TalaObjectAttributes {
                     link: style.link.is_some(),
@@ -5339,6 +5435,10 @@ fn lower_graph_in_class_context(
                     style_beyond_font_size: source_style_beyond_font_size(compiler, field, style),
                     icon_style: source_icon_style(compiler, field),
                     opacity: style.opacity.is_some(),
+                    opaque_face,
+                    unpainted_body,
+                    style_beyond_paint: source_style_beyond_paint(compiler, field, style),
+                    content_aspect_ratio: style.content_aspect_ratio_bits.is_some(),
                 });
         }
         nodes.insert(path.clone(), graph_id);

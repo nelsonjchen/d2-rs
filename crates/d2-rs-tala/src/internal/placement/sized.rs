@@ -1426,6 +1426,10 @@ impl<'a> SizedOptimizer<'a> {
         if reuse_frame_validation {
             scorer.use_stable_owner_topology();
         }
+        // edge_length_scorer.go ScoreUnlessAbove: contexts without a Done
+        // channel observe every polling point, so they score fully.
+        let exit_context = reuse_frame_validation
+            && scoring_context.is_some_and(|context| context.done().is_some());
         // Go sized_optimizer.go:959–976 scores and prunes on the live owner
         // before asking for symmetry. Ordinary edge scores need no
         // numerical transport; publish only candidates that reach the still
@@ -1808,7 +1812,23 @@ impl<'a> SizedOptimizer<'a> {
                     known = self.memo.lookup(node, x, y, costs);
                 }
             }
-            let edge_length = self.candidate_edge_length(
+            // optimizer_move.go:220-251. A candidate is discarded below when
+            // edgeLength-symmetryCost compares above a finite least, so a
+            // lower bound that already compares above stands for the score,
+            // and the scorer may stop once its running sum compares above.
+            // (Rust keeps no optimizerCurrentScore record, so needFull is
+            // always false.)
+            let discardable = least.is_finite();
+            let lower_bound_hit = known.level == score_memo::LOWER_BOUND
+                && discardable
+                && sized_precision_compare(known.score - symmetry_cost, least)
+                    == std::cmp::Ordering::Greater;
+            let known_score =
+                (known.level >= score_memo::EDGE_LENGTH || lower_bound_hit).then_some(known.score);
+            if known_score.is_none() && discardable && exit_context {
+                scorer.arm_exit(symmetry_cost, least);
+            }
+            let scored = self.candidate_edge_length(
                 node,
                 obstruction_cache.as_deref(),
                 &mut movement.as_mut().map(|m| m.session()),
@@ -1817,12 +1837,26 @@ impl<'a> SizedOptimizer<'a> {
                 Some(&mut scorer),
                 score_context,
                 reuse_frame_validation.then_some(&mut frame_validated),
-                (known.level >= score_memo::EDGE_LENGTH).then_some(known.score),
-            )?;
+                known_score,
+            );
+            let exited = scorer.disarm_exit();
+            let edge_length = scored?;
             #[cfg(feature = "diagnostic-traces")]
-            if known.level != score_memo::EMPTY {
-                self.quiet.count("memo-hit");
-                if quiet::verify() {
+            {
+                if exited {
+                    self.quiet.count("score-exit");
+                }
+                let partial = exited || lower_bound_hit;
+                if known_score.is_some() {
+                    self.quiet.count(if lower_bound_hit {
+                        "memo-hit-lower-bound"
+                    } else {
+                        "memo-hit"
+                    });
+                } else if memo_costs.is_some() {
+                    self.quiet.count("memo-miss");
+                }
+                if quiet::verify() && (partial || known_score.is_some()) {
                     let fresh = self.candidate_edge_length(
                         node,
                         obstruction_cache.as_deref(),
@@ -1834,28 +1868,44 @@ impl<'a> SizedOptimizer<'a> {
                         None,
                         None,
                     )?;
-                    assert_eq!(
-                        edge_length.to_bits(),
-                        fresh.to_bits(),
-                        "sized score memo hit differs from a fresh edge score"
-                    );
+                    if partial {
+                        // A partial sum is a lower bound of the full score
+                        // and is discarded below exactly as the full one.
+                        assert!(
+                            edge_length <= fresh || fresh.is_nan(),
+                            "sized partial score {edge_length} exceeds the full score {fresh}"
+                        );
+                        assert_eq!(
+                            sized_precision_compare(fresh - symmetry_cost, least),
+                            std::cmp::Ordering::Greater,
+                            "sized early exit discards a candidate the full score keeps"
+                        );
+                    } else {
+                        assert_eq!(
+                            edge_length.to_bits(),
+                            fresh.to_bits(),
+                            "sized score memo hit differs from a fresh edge score"
+                        );
+                    }
                 }
-            } else if memo_costs.is_some() {
-                self.quiet.count("memo-miss");
             }
+            #[cfg(not(feature = "diagnostic-traces"))]
+            let _ = exited;
             if let (Some(costs), Some((x, y))) = (memo_costs, key)
-                && known.level < score_memo::EDGE_LENGTH
+                && known_score.is_none()
             {
-                self.memo.store(
-                    node,
-                    x,
-                    y,
-                    costs,
-                    score_memo::EDGE_LENGTH,
-                    edge_length,
-                    0.0,
-                    0.0,
-                );
+                // optimizer_move.go:240-246: possibly a partial sum, so only
+                // a lower bound.
+                let level = if discardable
+                    && sized_precision_compare(edge_length - symmetry_cost, least)
+                        == std::cmp::Ordering::Greater
+                {
+                    score_memo::LOWER_BOUND
+                } else {
+                    score_memo::EDGE_LENGTH
+                };
+                self.memo
+                    .store(node, x, y, costs, level, edge_length, 0.0, 0.0);
             }
             #[cfg(feature = "diagnostic-traces")]
             {

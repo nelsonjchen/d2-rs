@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! TALA sequence-step parity regressions from the wide differential sweep
 //! (seed 12, case 279, and the step-shape cases found while fixing it).
-//! Every expected value is taken from the pinned Go D2
-//! (6a7b4837) CLI output for the same input and `--tala-seeds 1`.
+//! Every expected value is taken from the D2 v0.10.0 release CLI output for
+//! the same input and `--tala-seeds 1` (the older 6a7b4837 values predate
+//! v0.10.0's step-run identification).
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -95,10 +96,10 @@ fn edge_labels(document: &roxmltree::Document) -> Vec<(String, String, String)> 
 }
 
 #[test]
-fn nested_step_vessel_uses_its_container_direction_when_aligning() {
-    // grouping/sequences.go addSequence keeps the vessel in c. Its unset
-    // direction uses edge_length.go's inferred flow, even with a root flow.
-    // Charging the root's explicit direction rejects AlignAxes' ingress move.
+fn labeled_step_transitions_stay_explicit_in_a_container() {
+    // step_paths.go implicitStepTransition: a labeled transition is not an
+    // ordinary wedge, so the four steps stay separate nodes with explicit
+    // edges. Expected values: v0.10.0 release.
     let svg = render_tala(
         "direction: left\nc: {\n\
          n0: {shape: step; label: \"stage 0\"}\n\
@@ -109,23 +110,29 @@ fn nested_step_vessel_uses_its_container_direction_when_aligning() {
          outside -> c.n0\nc.n3 -> done\n",
     );
     let document = roxmltree::Document::parse(&svg).unwrap();
-    assert_eq!(view_box(&document), "0 0 757 707");
+    assert_eq!(view_box(&document), "0 0 1267 707");
     assert_eq!(
         shape_rectangles(&document),
-        [["0", "142"], ["78", "0"], ["387", "439"]]
+        [["0", "142"], ["79", "0"], ["897", "439"]]
     );
     assert_eq!(
         shape_paths(&document),
         [
             "M 60 202 L 160 202 L 195 253 L 160 303 L 60 303 L 95 253 Z",
-            "M 160 202 L 260 202 L 295 253 L 260 303 L 160 303 L 195 253 Z",
-            "M 260 202 L 360 202 L 395 253 L 360 303 L 260 303 L 295 253 Z",
-            "M 360 202 L 460 202 L 495 253 L 460 303 L 360 303 L 395 253 Z",
+            "M 330 202 L 430 202 L 465 253 L 430 303 L 330 303 L 365 253 Z",
+            "M 600 202 L 700 202 L 735 253 L 700 303 L 600 303 L 635 253 Z",
+            "M 870 202 L 970 202 L 1005 253 L 970 303 L 870 303 L 905 253 Z",
         ]
     );
     assert_eq!(
         routes(&document),
-        ["M 119 68 L 119 198", "M 431 305 L 431 435"]
+        [
+            "M 196 252 L 360 252",
+            "M 466 252 L 630 252",
+            "M 736 252 L 900 252",
+            "M 128 68 L 128 198",
+            "M 937 305 L 937 435",
+        ]
     );
 }
 
@@ -191,66 +198,76 @@ fn balance_symmetry_leaves_a_sequence_vessel_in_place() {
 }
 
 #[test]
-fn sequence_step_label_near_stays_a_label_obstacle() {
-    // labeling.Initialize runs over graph.Nodes after AddSequences removed
-    // the steps, so n3's explicit center label is never fixed: PlaceLabels
-    // keeps it as an obstacle and "search" goes to the other side.
+fn labeled_and_double_headed_step_edges_stay_explicit() {
+    // Parallel, labeled and double-headed transitions never fuse
+    // (step_paths.go paths and implicitStepTransition); the three edges
+    // and their labels are routed between the two steps. Expected values:
+    // v0.10.0 release.
     let svg = render_tala(
         "n3: { shape: step; label: \"queue worker billing\"; label.near: center-center }\n\
          n4: { shape: step; label: \"Title one two\" }\n\
          n4 <- n3: admin\nn3 -- n4: search\nn4 <-> n3: billing\n",
     );
     let document = roxmltree::Document::parse(&svg).unwrap();
-    assert_eq!(view_box(&document), "0 0 577 362");
+    assert_eq!(view_box(&document), "0 0 762 362");
+    assert_eq!(
+        routes(&document),
+        [
+            "M 395 40 L 217 40",
+            "M 234 80 L 415 80",
+            "M 396 120 L 218 120"
+        ]
+    );
     assert_eq!(
         edge_labels(&document),
         [
-            ("search".to_owned(), "197.5".to_owned(), "42".to_owned()),
-            ("billing".to_owned(), "231.5".to_owned(), "128".to_owned()),
+            ("admin".to_owned(), "307".to_owned(), "29".to_owned()),
+            ("search".to_owned(), "324.5".to_owned(), "69".to_owned()),
+            ("billing".to_owned(), "307.5".to_owned(), "142".to_owned()),
         ]
     );
 }
 
 #[test]
-fn step_edges_inside_a_container_project_onto_the_vessel() {
-    // Node.isDescendantOf continues from a step through Sequence.Vessel,
-    // whose container is `c`, so the second n3 -> n4 edge collapses onto
-    // `c` at the root scope instead of failing the seed.
+fn parallel_step_edges_stay_explicit_in_a_container() {
+    // step_paths.go: two edges between the same steps are parallel, and a
+    // parallel edge inside one row rejects the run, so both stay routed.
+    // Expected values: v0.10.0 release.
     let svg = render_tala("c: {\n  n3.shape: step\n  n4.shape: step\n  n3 -> n4\n  n3 -> n4\n}\n");
     let document = roxmltree::Document::parse(&svg).unwrap();
-    assert_eq!(view_box(&document), "0 0 544 511");
+    assert_eq!(view_box(&document), "0 0 451 709");
     assert_eq!(
         shape_paths(&document),
         [
-            "M 60 120 L 153 120 L 188 185 L 153 249 L 60 249 L 95 185 Z",
-            "M 153 120 L 247 120 L 282 185 L 247 249 L 153 249 L 188 185 Z",
+            "M 60 60 L 153 60 L 188 124 L 153 188 L 60 188 L 95 124 Z",
+            "M 60 318 L 154 318 L 189 383 L 154 447 L 60 447 L 95 383 Z",
         ]
     );
     assert_eq!(
         routes(&document),
-        ["M 106 118 L 106 10 S 106 0 116 0 L 225 0 S 235 0 235 10 L 235 116"]
+        ["M 102 190 L 102 314", "M 144 190 L 144 314"]
     );
 }
 
 #[test]
-fn edge_crossings_count_the_edge_between_two_steps() {
-    // GraphEdgeCrossings keeps the remaining n3 -- n4 edge on the step
-    // pointers, so AlignAxes rejects the last 1px shift of n2 and n1.
+fn labeled_step_edges_keep_their_routes_in_a_down_flow() {
+    // The labeled n3/n4 transitions stay explicit, so both steps take part
+    // in ordinary placement and routing. Expected values: v0.10.0 release.
     let svg = render_tala(
         "direction: down\nn2: auth\nn3: { shape: step; label: \"queue worker billing\" }\n\
          n4: { shape: step }\nn2 -> n4\nn4 <- n3: admin\nn3 -- n4: search\n\
          n1 -- n2\nn2 -- n3\nn1 <- n4\n",
     );
     let document = roxmltree::Document::parse(&svg).unwrap();
-    assert_eq!(view_box(&document), "0 0 588 733");
+    assert_eq!(view_box(&document), "0 0 525 640");
     assert_eq!(
         shape_rectangles(&document),
         [
-            ["223".to_owned(), "0".to_owned()],
-            ["231".to_owned(), "465".to_owned()],
+            ["0".to_owned(), "213".to_owned()],
+            ["220".to_owned(), "372".to_owned()],
         ]
     );
-    assert_eq!(routes(&document)[0], "M 266 68 L 266 182");
+    assert_eq!(routes(&document)[0], "M 80 246 L 217 246");
 }
 
 #[test]

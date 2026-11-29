@@ -10,7 +10,6 @@
 use super::*;
 
 const STEP_OVERLAP: f64 = 35.0;
-const MIN_STEP_WIDTH: f64 = 70.0;
 
 /// sequence.go::SequenceAdvance follows the Step shape's narrow-width wedge.
 fn sequence_advance(width: f64) -> f64 {
@@ -106,8 +105,7 @@ impl ArenaGraph {
     /// Restores TALA's `IdentifySequences`/`BuildSequence` preprocessing.
     ///
     /// Each scope is visited in reverse DFS order followed by the root scope.
-    /// Within a scope, consecutive movable step nodes form a sequence only
-    /// while each adjacent pair has a graph connection. The stable arena keeps
+    /// Within a scope, step_paths.go identifySequences selects the runs. The stable arena keeps
     /// the original member IDs, while placement scopes project them through
     /// the temporary vessel that TALA inserts into `Graph.Nodes`.
     pub(super) fn assign_sequences(&mut self, misc_rng: &mut go_rng::GoRng) {
@@ -188,7 +186,7 @@ impl ArenaGraph {
                 .iter()
                 .copied()
                 .filter(|&node| {
-                    if !active_nodes.contains(&node) {
+                    if !active_nodes.contains(&node) || self.nodes[node.0 as usize].is_invisible {
                         return false;
                     }
                     self.owner_node_group_vessel(
@@ -201,24 +199,12 @@ impl ArenaGraph {
                     })
                 })
                 .collect::<Vec<_>>();
-            let mut identified = Vec::new();
-            if let Some((&first, rest)) = identified_steps.split_first() {
-                let mut members = vec![first];
-                for &current in rest {
-                    let previous = *members.last().expect("sequence has a first step");
-                    if self.nodes_connected(previous, current) {
-                        members.push(current);
-                    } else {
-                        if members.len() > 1 {
-                            identified.push(std::mem::take(&mut members));
-                        }
-                        members = vec![current];
-                    }
-                }
-                if members.len() > 1 {
-                    identified.push(members);
-                }
-            }
+            // step_paths.go identifySequences: one ordered path of ordinary
+            // transitions per connected run, checked by compatibleStepGeometry.
+            let mut identified = self.identify_step_sequences(
+                &identified_steps,
+                &mut |graph: &Self, steps: &[NodeId]| graph.compatible_step_geometry(steps),
+            );
 
             // Go AddSequences validates and appends remembered groups after
             // freshly identified sequences. Their members are ordinary live
@@ -278,18 +264,6 @@ impl ArenaGraph {
         self.rebuild_sequence_node_order();
     }
 
-    fn nodes_connected(&self, first: NodeId, second: NodeId) -> bool {
-        self.nodes[first.0 as usize]
-            .edges
-            .read()
-            .iter()
-            .any(|edge_id| {
-                let edge = &self.edge_records[edge_id.0 as usize];
-                (edge.from == first && edge.to == second)
-                    || (edge.from == second && edge.to == first)
-            })
-    }
-
     fn commit_sequence(
         &mut self,
         container: Option<NodeId>,
@@ -305,12 +279,12 @@ impl ArenaGraph {
             .iter()
             .map(|member| self.nodes[member.0 as usize].rect.size.height)
             .fold(0.0_f64, f64::max);
+        // buildSequence: an automatically sized narrow step gets the full
+        // wedge; an explicitly sized step keeps its measured width.
         for member in members {
-            let size = &mut self.nodes[member.0 as usize].rect.size;
-            if size.width <= STEP_OVERLAP {
-                size.width = MIN_STEP_WIDTH;
-            }
-            size.height = maximum_height;
+            let node = &mut self.nodes[member.0 as usize];
+            node.rect.size.width = super::step_paths::sequence_step_width(node);
+            node.rect.size.height = maximum_height;
         }
 
         // BuildSequence disconnects the defining connection between every

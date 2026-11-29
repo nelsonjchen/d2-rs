@@ -3275,6 +3275,8 @@ pub(super) struct ArenaGraph {
     // placement_scope_owned distinguishes that adapter state from both a flat
     // input graph and the temporary child Graphs built by Graph.placeNodes.
     pub(super) placement_scope_owned: bool,
+    /// Adapter step paints, captions and explicit edges (step_paths.go).
+    pub(super) step_inputs: std::sync::Arc<super::step_paths::StepGroupingInputs>,
     pub(super) root_hierarchy: bool,
     pub(super) containers: ContainerMap,
     pub directions: BTreeMap<Option<NodeId>, Direction>,

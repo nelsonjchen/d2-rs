@@ -2202,6 +2202,8 @@ fn race_seed_layouts(
     // then RefineCrowdedTreeFace and clearPackedTreeTile.
     let captions_moved = whole_layout
         && decoration_clearance::clear_crowded_captions(&input, &mut winner.value.graph);
+    let step_connectors = whole_layout
+        && step_connectors::clear_step_connector_decorations(&input, &mut winner.value.graph);
     let tree_captions = whole_layout
         && routing::supports_route_refinements(&input)
         && packed_tree_tile::has_competing_tree_captions(&winner.value.graph)
@@ -2210,7 +2212,8 @@ fn race_seed_layouts(
     let tree_tile = tree_captions
         .then(|| packed_tree_tile::clear_packed_tree_tile(&input, &mut winner.value.graph))
         .flatten();
-    let post_passes_changed = pinned_frame || captions_moved || tree_face || tree_tile.is_some();
+    let post_passes_changed =
+        pinned_frame || captions_moved || step_connectors || tree_face || tree_tile.is_some();
     if post_passes_changed {
         let graph = &winner.value.graph;
         let result = &mut winner.value.result;

@@ -45,7 +45,7 @@ fn is_border(position: LabelPosition) -> bool {
 }
 
 /// d2target.GetIconSize, in its integer arithmetic.
-fn icon_size(bounds: Rect, position: LabelPosition) -> f64 {
+pub(super) fn icon_size(bounds: Rect, position: LabelPosition) -> f64 {
     let min_dimension = bounds.size.width.min(bounds.size.height) as i64;
     if min_dimension <= 0 {
         return 0.0;

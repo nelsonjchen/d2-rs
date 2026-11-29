@@ -25,8 +25,9 @@
 //!   fails, and anything between optimize calls unless the image recorded at
 //!   the end of the last one is unchanged at the start of the next.
 //!
-//! Rust's scorer never returns a partial sum, so Go's lower-bound level has
-//! no counterpart. Work charges are made for every candidate as before; a
+//! A score stopped early by ScoreUnlessAbove is stored at Go's lower-bound
+//! level: it stands for the score only while it still compares above the
+//! candidate's bound. Work charges are made for every candidate as before; a
 //! hit skips only the scoring and its cancellation polls, which is why the
 //! memo is used only with contexts whose polls cannot be observed.
 
@@ -34,6 +35,7 @@ use super::super::{ArenaGraph, NodeId, Orientation};
 use super::quiet::QuietImage;
 
 pub(super) const EMPTY: u8 = 0;
+pub(super) const LOWER_BOUND: u8 = 1;
 pub(super) const EDGE_LENGTH: u8 = 2;
 pub(super) const ALL: u8 = 3;
 

@@ -64,6 +64,7 @@ impl Clone for ArenaGraph {
             incident_edge_order: self.incident_edge_order.clone(),
             external_edge_counts: self.external_edge_counts.clone(),
             placement_scope_owned: self.placement_scope_owned,
+            step_inputs: self.step_inputs.clone(),
             root_hierarchy: self.root_hierarchy,
             containers: ContainerMap::from_shared(maps[0].clone()),
             directions: self.directions.clone(),
