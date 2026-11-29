@@ -71,6 +71,58 @@ pub(super) struct UnoccupiedScratch {
     // The rounded Y of each offset row of one ring point.
     rows: Vec<LatticeValue>,
     inserted: Vec<(u64, u64)>,
+    // The node, receiver and spatial-index generation the scan table
+    // describes (optimizer_unoccupied.go preparedFor), and move-to-best's
+    // can_move answers for it: point -> (occupied, units with no exceptions).
+    prepared: Option<(NodeId, OwnerGraphId, u64)>,
+    can_move: std::collections::HashMap<(u64, u64), (bool, u64), CellKeyBuild>,
+}
+
+/// does_overlap's full scan with no exceptions for `node` placed at `p`,
+/// after is_occupied's step: the answer and the units the stepped check
+/// charges (optimizer_unoccupied.go scan, `units`).
+fn scan_without_exceptions(
+    entries: &mut [ScanEntry],
+    owner: &ArenaGraph,
+    node: NodeId,
+    size: crate::Size,
+    edge_units: u64,
+    p: Point,
+) -> (bool, u64) {
+    let right = p.x + size.width;
+    let bottom = p.y + size.height;
+    let mut units = 1u64;
+    for entry in entries {
+        units += 1;
+        if entry.kind != ScanKind::Placed {
+            continue;
+        }
+        if p.x > entry.reach_right
+            || right + 500. < entry.position.x
+            || p.y > entry.reach_bottom
+            || bottom + 500. < entry.position.y
+        {
+            continue;
+        }
+        units += edge_units;
+        let orientation =
+            owner.sized_box_orientation((p, size), (entry.position, entry.size)) as usize;
+        let bit = 1u16 << orientation;
+        if entry.known & bit == 0 {
+            entry.delta[orientation] =
+                owner_spacing_delta_at(owner, node, entry.node, p, Some(entry.position));
+            entry.known |= bit;
+        }
+        let delta = entry.delta[orientation];
+        if p.x < entry.right + delta
+            && right + delta > entry.position.x
+            && p.y < entry.bottom + delta
+            && bottom + delta > entry.position.y
+        {
+            return (true, units);
+        }
+    }
+    (false, units)
 }
 
 /// optimizer_unoccupied.go optimizerLatticeValue: a rounded coordinate
@@ -464,6 +516,8 @@ impl UnoccupiedScratch {
         self.entries.clear();
         self.memo.clear();
         self.inserted.clear();
+        self.prepared = None;
+        self.can_move.clear();
         let Ok(header) = owner.owner_graph_members_read(receiver) else {
             return false;
         };
@@ -561,6 +615,9 @@ impl OptimizerSpatialIndex {
                 }
             }
         };
+        if outcome.is_some() {
+            scratch.prepared = Some((node, receiver, self.generation));
+        }
         let Some((found, units)) = outcome else {
             rollback(&mut scratch, checked);
             self.unoccupied = scratch;
@@ -589,6 +646,85 @@ impl OptimizerSpatialIndex {
             Some(ring) => Ok(f64::from(ring)),
             None => Err(closest_distance_not_found(owner, node, point)),
         })
+    }
+}
+
+impl OptimizerSpatialIndex {
+    /// optimizer_unoccupied.go canMove: can_move for a leaf from the scan
+    /// table the closest-unoccupied search left for it (or prepared now),
+    /// with the units the stepped check charges. None where the stepped
+    /// check must run (a path the table does not model).
+    pub(super) fn counted_can_move(
+        &mut self,
+        owner: &ArenaGraph,
+        receiver: OwnerGraphId,
+        node: NodeId,
+        point: Point,
+        stable: bool,
+    ) -> Option<(bool, u64)> {
+        if !stable
+            || owner.topology_node_owner(node).is_none()
+            || self.graph != owner.topology_arena_id().map(|arena| (arena, receiver))
+            || !self.occupancy_usable
+            || self.spatial_usable
+            || !point.x.is_finite()
+            || !point.y.is_finite()
+        {
+            return None;
+        }
+        if owner.position(node) == Some(point) {
+            return Some((true, 0));
+        }
+        // can_move's live scan for nodes that move descendants.
+        if owner.nodes[node.0 as usize].is_container
+            || owner.owner_is_cluster_vessel(node)
+            || !owner
+                .owner_graph_group_entry(
+                    receiver,
+                    super::owner_groups::OwnerGroupKind::Sequence,
+                    Some(node),
+                )
+                .is_ok_and(|entry| entry.flatten().is_none())
+        {
+            return None;
+        }
+        let mut scratch = std::mem::take(&mut self.unoccupied);
+        if scratch.prepared != Some((node, receiver, self.generation)) {
+            if !scratch.build(owner, receiver, node, self.node_count) {
+                self.unoccupied = scratch;
+                return None;
+            }
+            scratch.prepared = Some((node, receiver, self.generation));
+        }
+        let point_key = key(point);
+        let answer = if let Some(&answer) = scratch.can_move.get(&point_key) {
+            Some(answer)
+        } else {
+            let occupant = self
+                .occupied
+                .get(&point_key)
+                .filter(|e| e.generation == self.generation)
+                .map(|e| e.graph_index < self.node_count);
+            let answer = match occupant {
+                Some(true) => Some((true, 1)),
+                // is_occupied would fail on a stale occupancy entry.
+                Some(false) => None,
+                None => Some(scan_without_exceptions(
+                    &mut scratch.entries,
+                    owner,
+                    node,
+                    owner.nodes[node.0 as usize].rect.size,
+                    owner.owner_node_incident_count(node) as u64,
+                    point,
+                )),
+            };
+            if let Some(answer) = answer {
+                scratch.can_move.insert(point_key, answer);
+            }
+            answer
+        };
+        self.unoccupied = scratch;
+        answer.map(|(occupied, units)| (!occupied, units))
     }
 }
 

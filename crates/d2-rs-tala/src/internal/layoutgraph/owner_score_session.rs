@@ -567,6 +567,15 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
         self.descendant_work
     }
 
+    /// Go's positionsExact: every captured node is back on its captured
+    /// position bits.
+    pub(super) fn positions_exact(&self) -> bool {
+        let bits = |point: Option<Point>| point.map(|point| (point.x.to_bits(), point.y.to_bits()));
+        self.positions
+            .iter()
+            .all(|&(node, before, _)| bits(self.session.owner.position(node)) == bits(before))
+    }
+
     pub(super) fn session(&mut self) -> &mut OwnerScoreSession<'owner> {
         self.session
     }
@@ -2009,6 +2018,29 @@ impl<'a> OwnerScoreSession<'a> {
     /// different contract from the general graph walk: nil slots reject and
     /// nodes are deduplicated when pushed, so an already-pending sibling is
     /// not emitted early through a cross-link. Root.Graph supplies every map.
+    /// The single-root leaf shortcut `optimizer_candidate_movement` takes:
+    /// moving the node moves no other node.
+    pub(super) fn optimizer_candidate_is_leaf(&self, local: NodeId) -> bool {
+        let Ok(root) = self.canonical_node(local) else {
+            return false;
+        };
+        let Some(receiver) = self.owner.topology_node_owner(root) else {
+            return false;
+        };
+        self.owner
+            .topology_node(root)
+            .is_some_and(|live| !live.is_container)
+            && !self.owner.owner_is_cluster_vessel(root)
+            && self
+                .owner
+                .owner_graph_group_entry(
+                    receiver,
+                    super::owner_groups::OwnerGroupKind::Sequence,
+                    Some(root),
+                )
+                .is_ok_and(|entry| entry.flatten().is_none())
+    }
+
     pub(super) fn optimizer_candidate_movement<'session>(
         &'session mut self,
         local: NodeId,

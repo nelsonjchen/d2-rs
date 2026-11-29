@@ -26,6 +26,8 @@ mod point_shuffle;
 mod quiet;
 #[path = "sized_rollback.rs"]
 mod rollback;
+#[path = "sized_score_memo.rs"]
+mod score_memo;
 use super::optimizer_scoring_work as scoring_work;
 #[path = "sized_setup.rs"]
 mod setup;
@@ -40,6 +42,54 @@ fn scoring_error(error: super::limits::Error) -> OptimizationError {
 }
 
 const PRECISION: f64 = 0.0001;
+
+thread_local! {
+    static TRANSPOSE_TRANSACTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts transposes that passed their rejection checks and open their
+/// transaction (sized_optimizer.go transposeTracked: only those can leave a
+/// state to confirm against the image).
+pub(super) fn note_transpose_transaction() {
+    TRANSPOSE_TRANSACTIONS.with(|count| count.set(count.get().wrapping_add(1)));
+}
+
+fn transpose_transactions() -> u64 {
+    TRANSPOSE_TRANSACTIONS.with(std::cell::Cell::get)
+}
+
+type PositionBits = Option<(u64, u64)>;
+
+fn position_bits(point: Option<Point>) -> PositionBits {
+    point.map(|point| (point.x.to_bits(), point.y.to_bits()))
+}
+
+/// Every workspace box position a move can write: graph nodes and the
+/// external container projections.
+fn workspace_positions(graph: &ArenaGraph, into: &mut Vec<PositionBits>) {
+    into.clear();
+    into.extend(
+        (0..graph.nodes.len()).map(|index| position_bits(graph.position(NodeId(index as u32)))),
+    );
+    into.extend(
+        graph
+            .transaction_external_containers
+            .iter()
+            .chain(
+                graph
+                    .transaction_external_container_children
+                    .values()
+                    .flatten(),
+            )
+            .chain(
+                graph
+                    .transaction_external_aggregate_children
+                    .values()
+                    .flatten(),
+            )
+            .map(|node| position_bits(node.position)),
+    );
+}
 
 pub(super) fn trace_sized_graph_scope(graph: &ArenaGraph) -> bool {
     let Some(ids) = crate::internal::trace_env_value("TALA_TRACE_SIZED_STATE_IDS") else {
@@ -280,6 +330,12 @@ pub(super) struct SizedOptimizer<'a> {
     spatial_index: super::optimizer_spatial_index::OptimizerSpatialIndex,
     placement_scratch: generation::PlacementScratch,
     quiet: quiet::SizedQuiet,
+    /// optimizer_score_memo.go: scores of leaves at positions across passes.
+    memo: score_memo::ScoreMemo,
+    /// Set by a move-to-best that left every node it may move on its exact
+    /// starting bits (Go's moveExact, with "not moved").
+    move_exact: bool,
+    position_scratch: Vec<PositionBits>,
 }
 
 impl<'a> SizedOptimizer<'a> {
@@ -403,6 +459,9 @@ impl<'a> SizedOptimizer<'a> {
             spatial_index: Default::default(),
             placement_scratch: Default::default(),
             quiet: Default::default(),
+            memo: Default::default(),
+            move_exact: false,
+            position_scratch: Vec::new(),
         }
     }
 
@@ -1173,9 +1232,10 @@ impl<'a> SizedOptimizer<'a> {
         scorer: Option<&mut super::scoring::SizedEdgeLengthScorer>,
         context: super::scoring_context::ScoreContext<'_>,
         frame_validated: Option<&mut bool>,
+        known: Option<f64>,
     ) -> Result<f64, OptimizationError> {
         #[cfg(feature = "diagnostic-traces")]
-        if scorer.is_some() {
+        if scorer.is_some() && known.is_none() {
             crate::internal::call_counts::count!(SizedCandidateScore);
         }
         if let Some(session) = session.as_deref_mut() {
@@ -1198,6 +1258,11 @@ impl<'a> SizedOptimizer<'a> {
                     true,
                     guard,
                 )?;
+            }
+            // A score from the memo: the publication and the work charge
+            // above are made exactly as for an evaluated one.
+            if let Some(known) = known {
+                return Ok(known);
             }
             #[cfg(feature = "diagnostic-traces")]
             if crate::internal::trace_env_value("D2RS_TRACE_CANDIDATE_OWNER_NODE")
@@ -1247,9 +1312,48 @@ impl<'a> SizedOptimizer<'a> {
             }
             .map_err(|error| OptimizationError::Invalid(error.to_string()))?
             .map_err(scoring_error)
+        } else if let Some(known) = known {
+            Ok(known)
         } else {
             Ok(self.graph.sized_edge_length_with_cache(node, true, cache))
         }
+    }
+
+    /// optimizer_score_memo.go uses the memo only for leaves: a node whose
+    /// move moves nothing else is fixed by its own position.
+    fn memo_leaf(&self, node: NodeId, session: &OwnerScoreSession) -> bool {
+        self.graph.active_descendants(node).is_empty()
+            && !self.graph.active_node_is_aggregate(node)
+            && self.graph.active_cluster_index(node).is_none()
+            && self.graph.active_sequence_index(node).is_none()
+            && !self
+                .graph
+                .transaction_external_container_children
+                .contains_key(&self.graph.nodes[node.0 as usize].tala_id)
+            && session.optimizer_candidate_is_leaf(node)
+    }
+
+    /// The raw routing costs owner-route scores of node read: its receiver
+    /// graph's (OwnerScoreFrame::receiver_turn_cost), when that receiver is
+    /// the session's current view.
+    fn memo_receiver_costs(session: &OwnerScoreSession, node: NodeId) -> Option<(f64, f64, f64)> {
+        let canonical = session.canonical_node(node).ok()?;
+        let receiver = session.current_view();
+        (session.owner().topology_node_owner(canonical) == Some(receiver))
+            .then(|| {
+                session
+                    .owner()
+                    .owner_graph_cost_cache(receiver)
+                    .ok()
+                    .map(|cache| cache.raw())
+            })
+            .flatten()
+    }
+
+    /// The memo key: the owner position bits of node.
+    fn memo_key(session: &OwnerScoreSession, node: NodeId) -> Option<(u64, u64)> {
+        let canonical = session.canonical_node(node).ok()?;
+        position_bits(session.owner().position(canonical))
     }
 
     fn move_to_best_with_owner_nears(
@@ -1413,32 +1517,134 @@ impl<'a> SizedOptimizer<'a> {
             }
             cache
         });
-        let mut score = |optimizer: &Self| -> Result<f64, OptimizationError> {
+        self.move_exact = false;
+        let mut start_positions = std::mem::take(&mut self.position_scratch);
+        workspace_positions(self.graph, &mut start_positions);
+        // optimizer_score_memo.go: owner-scored leaves under a context whose
+        // polls cannot mutate or observe the graph reuse earlier scores.
+        let mut memo_costs = match owner_session.as_deref() {
+            Some(session) if reuse_frame_validation && self.memo_leaf(node, session) => {
+                Self::memo_receiver_costs(session, node)
+                    .and_then(|costs| self.memo.usable(self.graph, node, costs))
+            }
+            _ => None,
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        self.quiet.count(
+            match (
+                reuse_frame_validation,
+                owner_session
+                    .as_deref()
+                    .map(|session| self.memo_leaf(node, session)),
+                memo_costs.is_some(),
+            ) {
+                (false, _, _) => "memo-off-context",
+                (_, None, _) => "memo-off-no-owner",
+                (_, Some(false), _) => "memo-off-not-leaf",
+                (_, _, false) => "memo-off-unusable",
+                _ => "memo-on",
+            },
+        );
+        let mut score = |optimizer: &mut Self| -> Result<f64, OptimizationError> {
             // Keep the baseline operation order used by Go's mustImprove
             // path: score the edge, add column crossings, then subtract the
             // symmetry credit.  Writing this as one expression permits a
             // different reassociation/rounding on a few non-integral scores.
-            let graph = &optimizer.graph;
-            let mut baseline = optimizer.candidate_edge_length(
+            let mut known = score_memo::Slot::default();
+            let mut key = None;
+            let mut owner_authoritative = false;
+            if let Some(costs) = memo_costs
+                && let Some(session) = owner_session.as_deref_mut()
+            {
+                // The publication candidate_edge_length makes first, so the
+                // key is the position the score sees.
+                session
+                    .update_current_member_positions(optimizer.graph)
+                    .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
+                owner_authoritative = true;
+                key = Self::memo_key(session, node);
+                if let Some((x, y)) = key {
+                    known = optimizer.memo.lookup(node, x, y, costs);
+                }
+            }
+            let edge_length = optimizer.candidate_edge_length(
                 node,
                 obstruction_cache.as_deref(),
                 &mut owner_session,
                 owner_guard.as_deref_mut(),
-                false,
+                owner_authoritative,
                 Some(&mut scorer),
                 score_context,
                 reuse_frame_validation.then_some(&mut frame_validated),
+                (known.level >= score_memo::EDGE_LENGTH).then_some(known.score),
             )?;
-            baseline += graph
-                .column_to_column_crossing_cost_checked(node, false, score_context)
-                .map_err(scoring_error)?;
+            let graph = &optimizer.graph;
+            let (column, symmetry) = if known.level == score_memo::ALL {
+                (known.column, known.symmetry)
+            } else {
+                (
+                    graph
+                        .column_to_column_crossing_cost_checked(node, false, score_context)
+                        .map_err(scoring_error)?,
+                    graph
+                        .sized_symmetry_checked(node, true, score_context)
+                        .map_err(scoring_error)?,
+                )
+            };
+            #[cfg(feature = "diagnostic-traces")]
+            if known.level != score_memo::EMPTY {
+                optimizer.quiet.count("memo-hit");
+                if quiet::verify() {
+                    let fresh = optimizer.candidate_edge_length(
+                        node,
+                        obstruction_cache.as_deref(),
+                        &mut owner_session,
+                        None,
+                        true,
+                        Some(&mut scorer),
+                        score_context,
+                        None,
+                        None,
+                    )?;
+                    let graph = &optimizer.graph;
+                    let fresh_column = graph
+                        .column_to_column_crossing_cost_checked(node, false, score_context)
+                        .map_err(scoring_error)?;
+                    let fresh_symmetry = graph
+                        .sized_symmetry_checked(node, true, score_context)
+                        .map_err(scoring_error)?;
+                    assert_eq!(
+                        (edge_length.to_bits(), column.to_bits(), symmetry.to_bits()),
+                        (
+                            fresh.to_bits(),
+                            fresh_column.to_bits(),
+                            fresh_symmetry.to_bits()
+                        ),
+                        "sized score memo baseline hit differs from a fresh score"
+                    );
+                }
+            } else if memo_costs.is_some() {
+                optimizer.quiet.count("memo-miss");
+            }
+            if let (Some(costs), Some((x, y))) = (memo_costs, key)
+                && known.level != score_memo::ALL
+            {
+                optimizer.memo.store(
+                    node,
+                    x,
+                    y,
+                    costs,
+                    score_memo::ALL,
+                    edge_length,
+                    column,
+                    symmetry,
+                );
+            }
+            let mut baseline = edge_length + column;
             // Go 1.27's arm64 compiler lowers this subtraction to FMSUBD;
             // use the explicit fused form so the baseline keeps the same ULP
             // as the candidate totals.
-            baseline = (-graph
-                .sized_symmetry_checked(node, true, score_context)
-                .map_err(scoring_error)?)
-            .mul_add(symmetry_cost, baseline);
+            baseline = (-symmetry).mul_add(symmetry_cost, baseline);
             Ok(baseline)
         };
         let mut least = if must_improve {
@@ -1468,6 +1674,12 @@ impl<'a> SizedOptimizer<'a> {
         } else {
             None
         };
+        if movement
+            .as_ref()
+            .is_none_or(|movement| movement.captured_nodes().len() != 1)
+        {
+            memo_costs = None;
+        }
         for point_index in 0..points.len() {
             Self::step_owner_work(
                 movement.as_mut().map(|m| m.session()),
@@ -1487,15 +1699,69 @@ impl<'a> SizedOptimizer<'a> {
                     .canonical_node(node)
                     .map_err(|e| OptimizationError::Invalid(e.to_string()))?;
                 let receiver = session.current_view();
-                self.spatial_index.can_move(
-                    session.owner_mut(),
+                let guard = owner_guard
+                    .as_deref_mut()
+                    .expect("owner candidate movement guard");
+                // optimizer_move.go: a leaf's check is answered from the
+                // closest-unoccupied search's table and memo, its units
+                // charged with one add; a rejected add leaves the guard
+                // unchanged and the stepped check runs from that state.
+                let counted = self.spatial_index.counted_can_move(
+                    session.owner(),
                     receiver,
-                    Some(canonical),
-                    Some(&point),
-                    owner_guard
-                        .as_deref_mut()
-                        .expect("owner candidate movement guard"),
-                )?
+                    canonical,
+                    point,
+                    guard.context().stable_sized_owner(),
+                );
+                #[allow(unused_mut)]
+                let mut verified = None;
+                #[cfg(feature = "diagnostic-traces")]
+                if quiet::verify()
+                    && let Some((movable, units)) = counted
+                {
+                    let before = guard.used();
+                    let stepped = self.spatial_index.can_move(
+                        session.owner_mut(),
+                        receiver,
+                        Some(canonical),
+                        Some(&point),
+                        guard,
+                    )?;
+                    assert_eq!(
+                        (stepped, guard.used() - before),
+                        (movable, units),
+                        "counted sized can_move differs from the stepped check"
+                    );
+                    verified = Some(stepped);
+                }
+                let charged = match counted.filter(|_| verified.is_none()) {
+                    Some((movable, units)) => {
+                        #[cfg(feature = "diagnostic-traces")]
+                        let added = if units == 0 {
+                            Ok(())
+                        } else {
+                            guard.add_with_owner(units, session.owner_mut())
+                        };
+                        #[cfg(not(feature = "diagnostic-traces"))]
+                        let added = if units == 0 { Ok(()) } else { guard.add(units) };
+                        match added {
+                            Ok(()) => Some(movable),
+                            Err(OptimizationError::ResourceLimit { .. }) => None,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    None => None,
+                };
+                match charged.or(verified) {
+                    Some(movable) => movable,
+                    None => self.spatial_index.can_move(
+                        session.owner_mut(),
+                        receiver,
+                        Some(canonical),
+                        Some(&point),
+                        guard,
+                    )?,
+                }
             } else {
                 self.can_move_to(node, point)
             };
@@ -1530,6 +1796,18 @@ impl<'a> SizedOptimizer<'a> {
                 self.graph.move_active_node_abs_with_children(node, point);
             }
             let owner_authoritative = movement.is_some();
+            // The memo key is the position the node actually has after the
+            // move (a translation by addition).
+            let mut known = score_memo::Slot::default();
+            let mut key = None;
+            if let Some(costs) = memo_costs
+                && let Some(movement) = movement.as_mut()
+            {
+                key = Self::memo_key(movement.session(), node);
+                if let Some((x, y)) = key {
+                    known = self.memo.lookup(node, x, y, costs);
+                }
+            }
             let edge_length = self.candidate_edge_length(
                 node,
                 obstruction_cache.as_deref(),
@@ -1539,7 +1817,46 @@ impl<'a> SizedOptimizer<'a> {
                 Some(&mut scorer),
                 score_context,
                 reuse_frame_validation.then_some(&mut frame_validated),
+                (known.level >= score_memo::EDGE_LENGTH).then_some(known.score),
             )?;
+            #[cfg(feature = "diagnostic-traces")]
+            if known.level != score_memo::EMPTY {
+                self.quiet.count("memo-hit");
+                if quiet::verify() {
+                    let fresh = self.candidate_edge_length(
+                        node,
+                        obstruction_cache.as_deref(),
+                        &mut movement.as_mut().map(|m| m.session()),
+                        None,
+                        owner_authoritative,
+                        Some(&mut scorer),
+                        score_context,
+                        None,
+                        None,
+                    )?;
+                    assert_eq!(
+                        edge_length.to_bits(),
+                        fresh.to_bits(),
+                        "sized score memo hit differs from a fresh edge score"
+                    );
+                }
+            } else if memo_costs.is_some() {
+                self.quiet.count("memo-miss");
+            }
+            if let (Some(costs), Some((x, y))) = (memo_costs, key)
+                && known.level < score_memo::EDGE_LENGTH
+            {
+                self.memo.store(
+                    node,
+                    x,
+                    y,
+                    costs,
+                    score_memo::EDGE_LENGTH,
+                    edge_length,
+                    0.0,
+                    0.0,
+                );
+            }
             #[cfg(feature = "diagnostic-traces")]
             {
                 let scored_position = if let Some(movement) = movement.as_mut() {
@@ -1606,14 +1923,48 @@ impl<'a> SizedOptimizer<'a> {
                         .session(),
                 );
             }
-            let column_crossing = self
-                .graph
-                .column_to_column_crossing_cost_checked(node, false, score_context)
-                .map_err(scoring_error)?;
-            let symmetry = self
-                .graph
-                .sized_symmetry_checked(node, true, score_context)
-                .map_err(scoring_error)?;
+            let (column_crossing, symmetry) = if known.level == score_memo::ALL {
+                (known.column, known.symmetry)
+            } else {
+                let column_crossing = self
+                    .graph
+                    .column_to_column_crossing_cost_checked(node, false, score_context)
+                    .map_err(scoring_error)?;
+                let symmetry = self
+                    .graph
+                    .sized_symmetry_checked(node, true, score_context)
+                    .map_err(scoring_error)?;
+                if let (Some(costs), Some((x, y))) = (memo_costs, key) {
+                    self.memo.store(
+                        node,
+                        x,
+                        y,
+                        costs,
+                        score_memo::ALL,
+                        edge_length,
+                        column_crossing,
+                        symmetry,
+                    );
+                }
+                (column_crossing, symmetry)
+            };
+            #[cfg(feature = "diagnostic-traces")]
+            if known.level == score_memo::ALL && quiet::verify() {
+                assert_eq!(
+                    (column_crossing.to_bits(), symmetry.to_bits()),
+                    (
+                        self.graph
+                            .column_to_column_crossing_cost_checked(node, false, score_context)
+                            .map_err(scoring_error)?
+                            .to_bits(),
+                        self.graph
+                            .sized_symmetry_checked(node, true, score_context)
+                            .map_err(scoring_error)?
+                            .to_bits(),
+                    ),
+                    "sized score memo hit differs from fresh column and symmetry scores"
+                );
+            }
             let mut distance = edge_length + column_crossing;
             // Match Go's ARM64 FMSUBD lowering for `edgeLength -= symmetry * symmetryCost`:
             // one fused multiply-subtract rounding step.
@@ -1799,6 +2150,15 @@ impl<'a> SizedOptimizer<'a> {
         } else {
             best != current
         };
+        // Go's moveExact: every node the move may have written is back on its
+        // starting bits.
+        let owner_exact = movement
+            .as_ref()
+            .is_none_or(|movement| movement.positions_exact());
+        let mut end_positions = Vec::with_capacity(start_positions.len());
+        workspace_positions(self.graph, &mut end_positions);
+        self.move_exact = !changed && owner_exact && end_positions == start_positions;
+        self.position_scratch = start_positions;
         if let Some(movement) = movement {
             movement.commit();
         }
@@ -1819,6 +2179,7 @@ impl<'a> SizedOptimizer<'a> {
             false,
             None,
             super::scoring_context::ScoreContext::none(),
+            None,
             None,
         )?;
         let crossing = self.graph.column_to_column_crossing_cost(node, false);
@@ -1880,10 +2241,17 @@ impl<'a> SizedOptimizer<'a> {
         })
     }
 
-    /// The version naming the optimizer's current state (sized_quiet.rs).
-    fn quiet_stamp(&mut self, owner_session: &Option<&mut OwnerScoreSession>) -> u64 {
-        let owner = owner_session.as_deref().map(OwnerScoreSession::owner);
-        self.quiet.stamp(self.graph, owner)
+    /// optimizer_quiet.go stateStamp: the score memo's epoch and move clock
+    /// with the routing costs (diagnostic: checked to name one state).
+    fn quiet_stamp(
+        &mut self,
+        owner_session: &Option<&mut OwnerScoreSession>,
+    ) -> Option<score_memo::Stamp> {
+        self.memo.verify_state(
+            self.graph,
+            owner_session.as_deref().map(OwnerScoreSession::owner),
+        );
+        self.memo.stamp(self.graph)
     }
 
     /// optimizer_quiet.go skipSwapSearch: a swap search known to find
@@ -2579,6 +2947,60 @@ impl<'a> SizedOptimizer<'a> {
         })
     }
 
+    /// syncHerdFencesGuarded: herd fences synced to other values start a new
+    /// score epoch.
+    fn sync_herd_fences_tracked(
+        &mut self,
+        session: Option<&mut OwnerScoreSession<'_>>,
+    ) -> Result<(), OptimizationError> {
+        let herds = score_memo::herd_values(self.graph);
+        self.sync_herd_fences_with_owner(session)?;
+        if score_memo::herd_values(self.graph) != herds {
+            self.memo.invalidate();
+        }
+        Ok(())
+    }
+
+    /// sized_optimizer.go transposeTracked: a transpose that succeeded or
+    /// erred starts a new epoch; one that opened its transaction and failed
+    /// keeps it only if the state image taken before it is unchanged.
+    fn transpose_tracked(
+        &mut self,
+        node: NodeId,
+        edge_abduction_mode: bool,
+        owner_session: &mut Option<&mut OwnerScoreSession<'_>>,
+    ) -> Result<bool, OptimizationError> {
+        // Only a node with one or two edges, unfixed and outside a hierarchy,
+        // reaches the transaction (transpose_node_with_mode).
+        let receiver = self.graph.active_aggregate_owner(node);
+        let may_open = matches!(self.graph.active_edge_ids(receiver).len(), 1 | 2)
+            && self.graph.nodes[receiver.0 as usize]
+                .fixed_top_left
+                .is_none()
+            && self.graph.nodes[receiver.0 as usize].hierarchy.is_none();
+        if may_open {
+            self.memo.capture_image(
+                self.graph,
+                owner_session.as_deref().map(OwnerScoreSession::owner),
+            );
+        }
+        let before = transpose_transactions();
+        let result = self.graph.transpose_node_with_owner_routes(
+            node,
+            edge_abduction_mode,
+            owner_session.as_deref_mut(),
+        );
+        match result {
+            Ok(false) if transpose_transactions() == before => {}
+            Ok(false) if may_open => self.memo.confirm_image(
+                self.graph,
+                owner_session.as_deref().map(OwnerScoreSession::owner),
+            ),
+            _ => self.memo.invalidate(),
+        }
+        result
+    }
+
     pub(super) fn optimize_one(&mut self, temperature: f64) -> bool {
         self.optimize_limit(temperature, 1, None, None)
             .expect("unbound sized optimization has no owner input errors")
@@ -2672,6 +3094,7 @@ impl<'a> SizedOptimizer<'a> {
                     .restore(session.owner_mut())
                     .expect("captured sized optimizer owner binding");
                 workspace.restore(self.graph);
+                self.memo.invalidate();
             }
             trial
         })();
@@ -2851,6 +3274,38 @@ impl<'a> SizedOptimizer<'a> {
     }
 
     fn optimize_limit(
+        &mut self,
+        temperature: f64,
+        limit: usize,
+        mut owner_session: Option<&mut OwnerScoreSession<'_>>,
+        owner_guard: Option<&mut OptimizationWorkGuard<'_>>,
+    ) -> Result<bool, OptimizationError> {
+        // sized_optimizer.go endExternalChanges: the scores survive the stages
+        // the owner ran since the last optimize call only if they left the
+        // state bit-identical to the image recorded when it ended.
+        self.memo.confirm_image(
+            self.graph,
+            owner_session.as_deref().map(OwnerScoreSession::owner),
+        );
+        let result = self.optimize_limit_inner(
+            temperature,
+            limit,
+            owner_session.as_deref_mut(),
+            owner_guard,
+        );
+        if result.is_ok() {
+            // beginExternalChanges.
+            self.memo.capture_image(
+                self.graph,
+                owner_session.as_deref().map(OwnerScoreSession::owner),
+            );
+        } else {
+            self.memo.invalidate();
+        }
+        result
+    }
+
+    fn optimize_limit_inner(
         &mut self,
         temperature: f64,
         limit: usize,
@@ -3045,7 +3500,15 @@ impl<'a> SizedOptimizer<'a> {
                 break;
             }
             processed += 1;
+            let generations = self.graph.projection_generations();
             self.graph.reconcile_projected_offsets_after_rollback();
+            if self.graph.projection_generations() != generations {
+                self.memo.invalidate();
+            }
+            self.memo.verify_state(
+                self.graph,
+                owner_session.as_deref().map(OwnerScoreSession::owner),
+            );
             let trace_start = self.graph.position(node);
             let (median, minimizing_self) = if let Some(session) = owner_session.as_deref_mut() {
                 let (point, child_count) = self.owner_candidate_median(
@@ -3370,6 +3833,10 @@ impl<'a> SizedOptimizer<'a> {
                         owner_session.as_deref_mut(),
                         owner_guard.as_deref_mut(),
                     )?;
+                    // sized_optimizer.go recordMove.
+                    if !this.move_exact {
+                        this.memo.moved(node);
+                    }
                     Ok((start_position, moved, points.len()))
                 },
             )?;
@@ -3434,7 +3901,7 @@ impl<'a> SizedOptimizer<'a> {
                 );
             }
             if moved {
-                self.sync_herd_fences_with_owner(owner_session.as_deref_mut())?;
+                self.sync_herd_fences_tracked(owner_session.as_deref_mut())?;
                 changed = true;
             } else {
                 // optimizer_quiet.go swapCandidateUnlessQuiet: a search known
@@ -3453,8 +3920,8 @@ impl<'a> SizedOptimizer<'a> {
                         candidate.is_none() && self.quiet_stamp(&owner_session) == swap_stamp;
                     if skip_swap {
                         assert!(unchanged, "skipped sized swap search finds a candidate");
-                    } else if unchanged {
-                        self.quiet.record_no_swap(node, swap_stamp);
+                    } else if unchanged && let Some(stamp) = swap_stamp {
+                        self.quiet.record_no_swap(node, stamp);
                     }
                     candidate
                 };
@@ -3558,6 +4025,8 @@ impl<'a> SizedOptimizer<'a> {
                             self.graph.nodes[candidate.0 as usize].tala_id
                         );
                     }
+                    // commitSwap: two nodes move, which starts a new epoch.
+                    self.memo.invalidate();
                     let node_position = self.graph.position(node).unwrap();
                     let candidate_position = self.graph.position(candidate).unwrap();
                     self.graph
@@ -3572,7 +4041,7 @@ impl<'a> SizedOptimizer<'a> {
                             .update_current_member_positions(self.graph)
                             .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
                     }
-                    self.sync_herd_fences_with_owner(owner_session.as_deref_mut())?;
+                    self.sync_herd_fences_tracked(owner_session.as_deref_mut())?;
                     changed = true;
                 } else {
                     if crate::internal::trace_env_value("TALA_TRACE_SIZED_MOVE_NODE").is_some_and(
@@ -3612,17 +4081,17 @@ impl<'a> SizedOptimizer<'a> {
                         if skip_transpose && !quiet::verify() {
                             false
                         } else {
-                            let transposed = self.graph.transpose_node_with_owner_routes(
+                            let transposed = self.transpose_tracked(
                                 node,
                                 edge_abduction_mode,
-                                owner_session.as_deref_mut(),
+                                &mut owner_session,
                             )?;
                             let unchanged =
                                 !transposed && self.quiet_stamp(&owner_session) == transpose_stamp;
                             if skip_transpose {
                                 assert!(unchanged, "skipped sized transpose changes the state");
-                            } else if unchanged {
-                                self.quiet.record_no_transpose(node, transpose_stamp);
+                            } else if unchanged && let Some(stamp) = transpose_stamp {
+                                self.quiet.record_no_transpose(node, stamp);
                             }
                             transposed
                         }
@@ -3687,14 +4156,23 @@ impl<'a> SizedOptimizer<'a> {
                                     .collect::<Vec<_>>()
                             );
                         }
-                        self.retry_without_hub_spokes(
+                        // reSearchHub scores with other edges: the memo is
+                        // suspended, and a move of the hub is recorded after.
+                        self.memo.suspended = true;
+                        self.move_exact = true;
+                        let retried = self.retry_without_hub_spokes(
                             node,
                             &spokes,
                             temperature,
                             &mut checked_positions,
                             owner_session.as_deref_mut(),
                             owner_guard.as_deref_mut(),
-                        )?;
+                        );
+                        self.memo.suspended = false;
+                        retried?;
+                        if !self.move_exact {
+                            self.memo.moved(node);
+                        }
                         if trace_fallback {
                             eprintln!(
                                 "SIZED_FALLBACK_RUST node={} hub-after={:?}",

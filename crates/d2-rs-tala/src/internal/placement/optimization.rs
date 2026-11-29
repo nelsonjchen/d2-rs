@@ -3184,6 +3184,7 @@ impl ArenaGraph {
         {
             return Ok(false);
         }
+        super::sized::note_transpose_transaction();
         // Original transpose.calcLength scores the live Graph and each adjacent
         // node with the same EdgeAbductions as primary placement. Carry the
         // owner route frame through every baseline and rotation score.
