@@ -8,6 +8,11 @@
 //! comparison boundaries because equal candidates are resolved by visit order.
 
 use super::scoring_context::{ScoreContext, score_interval, score_poll};
+#[cfg(feature = "diagnostic-traces")]
+use super::swap_session_verify::{
+    SymmetryRead, record_route_obstruction, record_route_scan, record_symmetry_box,
+    record_symmetry_scan, record_unresolved_length_read,
+};
 use super::*;
 use crate::internal::limits;
 
@@ -1290,7 +1295,7 @@ impl Drop for SymmetryNodeScratch {
 /// original ancestry and segment predicates. Non-finite or very large trial
 /// boxes retain the original path, as do touching and overlapping boxes.
 #[derive(Clone, Copy, Default)]
-struct SymmetryObstructionBounds {
+pub(super) struct SymmetryObstructionBounds {
     left: f64,
     top: f64,
     right: f64,
@@ -1327,7 +1332,7 @@ impl SymmetryObstructionBounds {
         }
     }
 
-    fn excludes(self, position: Option<Point>, size: Size) -> bool {
+    pub(super) fn excludes(self, position: Option<Point>, size: Size) -> bool {
         if !self.usable {
             return false;
         }
@@ -4764,6 +4769,14 @@ impl ArenaGraph {
         ]
         .into_iter()
         .all(|value| value >= -bound_limit && value <= bound_limit);
+        #[cfg(feature = "diagnostic-traces")]
+        let scan_bounds = SymmetryObstructionBounds {
+            left: bounds_left,
+            top: bounds_top,
+            right: bounds_right,
+            bottom: bounds_bottom,
+            usable: bounds_usable,
+        };
         let obstruction_excluded = |obstruction_position: Point, obstruction_size: Size| {
             if !bounds_usable {
                 return false;
@@ -5464,6 +5477,8 @@ impl ArenaGraph {
             && projected_obstructions.is_none()
             && full_obstruction_inventory.is_none()
         {
+            #[cfg(feature = "diagnostic-traces")]
+            record_route_scan(scan_bounds);
             let live_sets = if cached_obstructions.is_some() {
                 Vec::new()
             } else {
@@ -5484,6 +5499,11 @@ impl ArenaGraph {
                         Some(node),
                         obstruction_index
                     )?;
+                    // Include boxes rejected by the current bounds: a swap
+                    // can bring one into the route. The scan's unread suffix
+                    // stays irrelevant until a visited box changes the exit.
+                    #[cfg(feature = "diagnostic-traces")]
+                    record_route_obstruction(obstruction);
                     // Both predicates inspect the same live box after this item's
                     // poll. Keep its geometry through the ancestry checks.
                     let geometry = || {
@@ -5562,6 +5582,13 @@ impl ArenaGraph {
                     }
                 }
             }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if owner_operands.is_some()
+            || projected_obstructions.is_some()
+            || full_obstruction_inventory.is_some()
+        {
+            record_unresolved_length_read();
         }
         if let Some(inventory) = full_obstruction_inventory {
             #[cfg(feature = "diagnostic-traces")]
@@ -7725,6 +7752,17 @@ impl ArenaGraph {
         }
         let prepared = slot.as_mut().expect("successful sized scorer preparation");
         let restored_endpoints = &prepared.restored_endpoints;
+        // Retained originals can read external positions through multiple
+        // projection chains. Keep those terms dirty until each read can be
+        // mapped to a live slot.
+        #[cfg(feature = "diagnostic-traces")]
+        if restored_endpoints.as_ref().is_some_and(|endpoints| {
+            endpoints
+                .iter()
+                .any(|endpoint| endpoint.node.is_some() || endpoint.adjacent.is_some())
+        }) {
+            record_unresolved_length_read();
+        }
         let route_restored_endpoints = &prepared.route_restored_endpoints;
         let desired = prepared.desired;
         let factor = prepared.factor;
@@ -9693,6 +9731,8 @@ impl ArenaGraph {
         // scan: walk each once, on first use, rather than once per sibling.
         let endpoint_chains = std::cell::OnceCell::new();
         for scope in sibling_scopes {
+            #[cfg(feature = "diagnostic-traces")]
+            record_symmetry_scan(scope, bounds, false);
             let fresh_order;
             let order: &[NodeId] = if reuse_orders {
                 match container_orders
@@ -9744,6 +9784,13 @@ impl ArenaGraph {
                 {
                     continue;
                 }
+                #[cfg(feature = "diagnostic-traces")]
+                record_symmetry_box(
+                    SymmetryRead::Obstruction,
+                    self.active_node_tala_id(sibling),
+                    self.active_node_position(sibling),
+                    self.active_node_size(sibling),
+                );
                 if self.symmetry_segment_intersects_node(center_point, a_point, sibling)
                     || self.symmetry_segment_intersects_node(center_point, b_point, sibling)
                 {
@@ -9849,6 +9896,8 @@ impl ArenaGraph {
                     .transaction_external_container_children
                     .get(&scope_tala_id)
             {
+                #[cfg(feature = "diagnostic-traces")]
+                record_symmetry_scan(None, bounds, true);
                 for (sibling_index, sibling) in children.iter().enumerate() {
                     score_interval!(
                         context,
@@ -9903,6 +9952,13 @@ impl ArenaGraph {
                     {
                         continue;
                     }
+                    #[cfg(feature = "diagnostic-traces")]
+                    record_symmetry_box(
+                        SymmetryRead::Obstruction,
+                        sibling.tala_id,
+                        Some(position),
+                        sibling_size,
+                    );
                     let hit_a =
                         Self::segment_intersects_box(center_point, a_point, position, sibling_size);
                     let hit_b =
@@ -9936,6 +9992,8 @@ impl ArenaGraph {
                     .position(|node| node.tala_id == scope_tala_id)
                     .map(|index| NodeId(index as u32))
             });
+            #[cfg(feature = "diagnostic-traces")]
+            record_symmetry_scan(scope_node, bounds, false);
             if let Some(scope_node) = scope_node {
                 for (sibling_index, sibling) in self
                     .container_node_order(Some(scope_node))
@@ -9978,6 +10036,13 @@ impl ArenaGraph {
                     ) {
                         continue;
                     }
+                    #[cfg(feature = "diagnostic-traces")]
+                    record_symmetry_box(
+                        SymmetryRead::Obstruction,
+                        sibling_identity,
+                        self.position(sibling),
+                        self.active_node_size(sibling),
+                    );
                     if Self::segment_intersects_box(
                         center_point,
                         a_point,
@@ -10039,6 +10104,13 @@ impl ArenaGraph {
                     ) {
                         continue;
                     }
+                    #[cfg(feature = "diagnostic-traces")]
+                    record_symmetry_box(
+                        SymmetryRead::Obstruction,
+                        self.nodes[sibling.0 as usize].tala_id,
+                        self.position(sibling),
+                        self.active_node_size(sibling),
+                    );
                     if Self::segment_intersects_box(
                         center_point,
                         a_point,
@@ -10610,6 +10682,15 @@ impl ArenaGraph {
         neighbors: &mut Vec<SymmetryNeighbor>,
         context: ScoreContext<'_>,
     ) -> Result<(), limits::Error> {
+        #[cfg(feature = "diagnostic-traces")]
+        if !neighbors.is_empty() {
+            record_symmetry_box(
+                SymmetryRead::Neighbor((!center.projected).then_some(center.owner)),
+                center.identity,
+                center.position,
+                center.size,
+            );
+        }
         // nodeSymmetry removes distant neighbors in place and rechecks the
         // same index after removal. Its actual index drives the 64 stride.
         let mut index = 0;
@@ -10622,6 +10703,13 @@ impl ArenaGraph {
                 index
             )?;
             let candidate = neighbors[index];
+            #[cfg(feature = "diagnostic-traces")]
+            record_symmetry_box(
+                SymmetryRead::Neighbor((!candidate.projected).then_some(candidate.owner)),
+                candidate.identity,
+                candidate.position,
+                candidate.size,
+            );
             if Self::sized_box_border_distance(
                 (center.positioned(), center.size),
                 (candidate.positioned(), candidate.size),

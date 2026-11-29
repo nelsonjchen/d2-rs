@@ -8687,46 +8687,70 @@ impl ArenaGraph {
     pub(super) fn global_sized_edge_length_terms_for_verify(
         &self,
         direction_penalty: bool,
-    ) -> (Vec<NodeId>, Vec<f64>, f64) {
+    ) -> (Vec<NodeId>, Vec<super::swap_session_verify::Term>, f64) {
+        use super::swap_session_verify::{Term, capture_route_reads, capture_symmetry_reads};
+
         let nodes = self.graph_node_order_cow().into_owned();
         let materialized_containers = self.materialized_ordinary_container_scoring();
         let terms = nodes
             .iter()
             .map(|&node| {
-                let sized = self
-                    .sized_edge_length_with_cache_mode_materialized_checked(
-                        node,
-                        direction_penalty,
-                        None,
-                        false,
-                        false,
-                        true,
-                        materialized_containers,
-                        ScoreContext::none(),
-                    )
-                    .expect("an unchecked edge-length term cannot be cancelled");
-                let crossing = self
-                    .column_to_column_crossing_cost_checked(node, false, ScoreContext::none())
-                    .expect("an unchecked crossing cost cannot be cancelled");
-                let symmetry = self
-                    .sized_symmetry_checked(node, true, ScoreContext::none())
-                    .expect("an unchecked symmetry cannot be cancelled");
-                let active_edges = self.scoring_edge_count(node);
-                #[cfg(target_arch = "aarch64")]
-                let value =
-                    (-(symmetry * self.cell_size)).mul_add(active_edges as f64, sized + crossing);
-                #[cfg(not(target_arch = "aarch64"))]
-                let value = (sized + crossing) - (symmetry * self.cell_size) * active_edges as f64;
-                value
+                let (length, routes) = capture_route_reads(|| {
+                    self.swap_session_node_length(node, direction_penalty, materialized_containers)
+                });
+                let (symmetry, reads) = capture_symmetry_reads(|| self.sized_symmetry(node, true));
+                Term {
+                    length,
+                    symmetry,
+                    reads,
+                    routes,
+                    value: self.swap_session_term_value(node, length, symmetry),
+                }
             })
             .collect::<Vec<_>>();
-        let edge_length = terms.iter().fold(0.0, |total, term| total + term);
-        let total = go_127_crossing_penalty_total(
+        let edge_length = terms.iter().fold(0.0, |total, term| total + term.value);
+        (nodes, terms, self.swap_session_add_crossings(edge_length))
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) fn swap_session_node_length(
+        &self,
+        node: NodeId,
+        direction_penalty: bool,
+        materialized_containers: bool,
+    ) -> f64 {
+        let sized = self
+            .sized_edge_length_with_cache_mode_materialized_checked(
+                node,
+                direction_penalty,
+                None,
+                false,
+                false,
+                true,
+                materialized_containers,
+                ScoreContext::none(),
+            )
+            .expect("an unchecked edge-length term cannot be cancelled");
+        sized + self.column_to_column_crossing_cost(node, false)
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) fn swap_session_term_value(&self, node: NodeId, length: f64, symmetry: f64) -> f64 {
+        let active_edges = self.scoring_edge_count(node) as f64;
+        #[cfg(target_arch = "aarch64")]
+        let value = (-(symmetry * self.cell_size)).mul_add(active_edges, length);
+        #[cfg(not(target_arch = "aarch64"))]
+        let value = length - (symmetry * self.cell_size) * active_edges;
+        value
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) fn swap_session_add_crossings(&self, edge_length: f64) -> f64 {
+        go_127_crossing_penalty_total(
             edge_length,
             self.global_edge_crossings(),
             self.crossing_cost_value(),
-        );
-        (nodes, terms, total)
+        )
     }
 
     /// Borrow the current node order when the membership cache is valid. The

@@ -538,6 +538,9 @@ mod step_connectors;
 #[path = "grouping/step_paths.rs"]
 mod step_paths;
 #[cfg(feature = "diagnostic-traces")]
+#[path = "placement/swap_session_verify.rs"]
+mod swap_session_verify;
+#[cfg(feature = "diagnostic-traces")]
 pub use gap_stage_probe::diagnostic_gap_stage_probe;
 #[cfg(feature = "diagnostic-traces")]
 pub use loop_offsets_probe::diagnostic_loop_offsets_probe;

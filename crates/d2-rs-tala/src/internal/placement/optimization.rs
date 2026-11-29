@@ -2150,6 +2150,14 @@ impl ArenaGraph {
         if trace {
             eprintln!("SWAP_GLOBAL_RUST begin");
         }
+        #[cfg(feature = "diagnostic-traces")]
+        let verify = verify_base.filter(|_| swap_session_verify::enabled());
+        #[cfg(feature = "diagnostic-traces")]
+        let plan = if verify == Some(false) {
+            swap_session_verify::plan_trial(self)
+        } else {
+            None
+        };
         // Source Swap runs after Place has restored tree children into the
         // owning Graph.Containers slices. Score that live child surface, as
         // later AlignAxes does: both calls share the graph-owned cache and
@@ -2160,13 +2168,11 @@ impl ArenaGraph {
             eprintln!("SWAP_GLOBAL_RUST end value={score}");
         }
         #[cfg(feature = "diagnostic-traces")]
-        if let Some(is_base) = verify_base
-            && swap_session_verify::enabled()
-        {
+        if let Some(is_base) = verify {
             if is_base {
                 swap_session_verify::base(self, score);
             } else {
-                swap_session_verify::trial(self, score);
+                swap_session_verify::trial(self, score, plan);
             }
         }
         #[cfg(not(feature = "diagnostic-traces"))]
@@ -3811,10 +3817,6 @@ type TransposeRollbackMaps = (
     Tracked<BTreeMap<(NodeId, EdgeId), SharedProjections>>,
     Tracked<BTreeMap<(NodeId, EdgeId), OrderedObstructionInventory>>,
 );
-
-#[cfg(feature = "diagnostic-traces")]
-#[path = "swap_session_verify.rs"]
-mod swap_session_verify;
 
 thread_local! {
     /// Rollback copies of the projected obstruction maps, retained between
