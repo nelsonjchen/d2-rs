@@ -40,6 +40,7 @@ use d2_rs_text::measure::{
     bundled_source_sans_pro_regular, bundled_source_sans_pro_semibold,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::OnceLock;
 use wasm_bindgen::prelude::*;
@@ -1933,21 +1934,20 @@ fn compile_source_target(
         SourceLayoutMode::Native
     };
     let target = options.target.as_deref();
-    let mut reuse = LayoutReuse::new(&board_context, options, boards.as_deref());
-    let board_paths = output_board_paths(boards);
-    let root_layout =
-        layout_source_board_chain(&board_context, options, target, mode, true, &mut reuse)?;
+    let (root_layout, mut reuse) =
+        layout_initial_board_chain(&board_context, options, target, mode, boards.as_deref())?;
+    let board_targets = boards.as_deref().unwrap_or_default();
     let mut continuities =
-        BoardContinuities::new(&board_context, options, &root_layout.0, &board_paths);
+        BoardContinuities::new(&board_context, options, &root_layout.0, board_targets);
     continuities.record("", &root_layout.0);
     let mut root = target_metadata(root_layout, options, target, &board_context)?;
 
-    let mut boards = if board_paths.is_empty() {
+    let mut boards = if board_targets.is_empty() {
         Vec::new()
     } else {
         compile_child_boards(
             &board_context,
-            board_paths,
+            board_targets,
             options,
             raw_options_json,
             mode,
@@ -1987,18 +1987,18 @@ fn compile_source_target(
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn compile_child_boards(
     context: &SourceContext,
-    board_paths: Vec<String>,
+    board_targets: &[BoardTarget],
     options: &SourceLayoutOptions,
     raw_options_json: Option<&str>,
     mode: SourceLayoutMode,
     initial_usage: u64,
     reuse: &mut LayoutReuse,
-    continuities: &mut BoardContinuities,
+    continuities: &mut BoardContinuities<'_>,
 ) -> Result<Vec<TargetBoard>, SourceCompileError> {
-    let mut boards = Vec::with_capacity(board_paths.len());
+    let mut boards = Vec::with_capacity(board_targets.len());
     layout_child_boards(
         context,
-        board_paths,
+        board_targets,
         options,
         raw_options_json,
         mode,
@@ -2027,11 +2027,11 @@ fn compile_child_boards(
                 &path_boxes[..path_boxes.len() - 2],
             ))
             .map_err(|e| e.to_string())?;
-            let graph = target_metadata(layout, options, Some(&path), context)?;
+            let graph = target_metadata(layout, options, Some(path), context)?;
             boards.push(TargetBoard {
                 path_parts,
                 parent_path,
-                path,
+                path: path.to_owned(),
                 graph,
             });
             Ok(())
@@ -2059,29 +2059,21 @@ fn output_board_targets(
     Some(compiler::board_targets(compiler, *root))
 }
 
-fn output_board_paths(targets: Option<Vec<BoardTarget>>) -> Vec<String> {
-    targets
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect()
-}
-
 fn layout_child_boards(
     context: &SourceContext,
-    paths: Vec<String>,
+    targets: &[BoardTarget],
     options: &SourceLayoutOptions,
     raw_options_json: Option<&str>,
     mode: SourceLayoutMode,
     initial_usage: u64,
     reuse: &mut LayoutReuse,
-    continuities: &mut BoardContinuities,
-    mut visit: impl FnMut(String, (SourceLayout, Option<TweenLayouts>)) -> Result<(), String>,
+    continuities: &mut BoardContinuities<'_>,
+    mut visit: impl FnMut(&str, LaidOutBoard) -> Result<(), String>,
 ) -> Result<(), SourceCompileError> {
     // The raw binding accepts tuple-style options for a single board. Preserve
     // its multiboard object validation, including values in unrecognized fields.
     if let Some(options_json) =
-        raw_options_json.filter(|json| !paths.is_empty() && !json.trim().is_empty())
+        raw_options_json.filter(|json| !targets.is_empty() && !json.trim().is_empty())
     {
         let value: serde_json::Value = serde_json::from_str(options_json)
             .map_err(|error| format!("invalid source options JSON: {error}"))?;
@@ -2089,16 +2081,16 @@ fn layout_child_boards(
             return Err("source options must be a JSON object".to_owned().into());
         }
     }
-    for (index, path) in paths.into_iter().enumerate() {
+    for (index, (path, _)) in targets.iter().enumerate() {
         // Keep the copy budget each child would have had compiling on its own.
         context.0.restore_variable_expansion_used(initial_usage);
         // These paths come from board_targets, and each child layout starts
         // from the same IR and copy budget. The first root check covers all
         // subsequent children.
         let mut layout =
-            layout_source_board_chain(context, options, Some(&path), mode, index == 0, reuse)?;
+            layout_source_board_chain(context, options, Some(path), mode, index == 0, reuse)?;
         let (board, tween) = &mut layout;
-        continuities.continue_board(&path, board, tween.as_mut());
+        continuities.continue_board(path, board, tween.as_mut());
         visit(path, layout)?;
     }
     Ok(())
@@ -2110,46 +2102,31 @@ fn layout_child_boards(
 /// (`board_continuity::source::predecessor_target`), and
 /// `d2talalayout.ContinueBoard` may move it into the predecessor's frame and
 /// sets `Diagram.LayoutContinuity`.
-struct BoardContinuities {
-    targets: Vec<(String, d2_rs_core::ir::NodeId)>,
+struct BoardContinuities<'a> {
+    targets: &'a [BoardTarget],
     boards: HashMap<
         String,
         (
             d2_rs_tala::board_continuity::ContinuityBoard,
-            d2_rs_tala::LayoutResult,
+            Rc<d2_rs_tala::LayoutResult>,
         ),
     >,
 }
 
-impl BoardContinuities {
+impl<'a> BoardContinuities<'a> {
     fn new(
         (compiler, root): &SourceContext,
         options: &SourceLayoutOptions,
         root_layout: &SourceLayout,
-        paths: &[String],
+        targets: &'a [BoardTarget],
     ) -> Self {
-        // compileOpts.Layout, as layout_board_node resolves the engine name:
-        // the API option, else root vars.d2-config.layout-engine.
-        let requested_engine = options.engine.as_deref();
-        let configured_engine = if options.ascii && matches!(requested_engine, None | Some("dagre"))
-        {
-            Some("elk")
-        } else {
-            requested_engine.or_else(|| {
-                root_layout
-                    .4
-                    .as_ref()
-                    .and_then(|config| config.layout_engine.as_deref())
-            })
-        };
-        let enabled = !paths.is_empty()
-            && configured_engine.is_some_and(|engine| engine.eq_ignore_ascii_case("tala"));
+        let enabled = configured_layout_engine(options, root_layout.4.as_ref())
+            .is_some_and(|engine| engine.eq_ignore_ascii_case("tala"));
+        debug_assert!(
+            !enabled || targets.is_empty() || *targets == compiler::board_targets(compiler, *root)
+        );
         Self {
-            targets: if enabled {
-                compiler::board_targets(compiler, *root)
-            } else {
-                Vec::new()
-            },
+            targets: if enabled { targets } else { &[] },
             boards: HashMap::new(),
         }
     }
@@ -2162,7 +2139,7 @@ impl BoardContinuities {
             &layout.0, &layout.1, &layout.2, &layout.3,
         );
         self.boards
-            .insert(path.to_owned(), (board, layout.1.clone()));
+            .insert(path.to_owned(), (board, Rc::clone(&layout.1)));
     }
 
     /// d2lib.compileBoard (d2.go:196-276) continues each incoming tween
@@ -2185,7 +2162,7 @@ impl BoardContinuities {
             .iter()
             .find(|(target, _)| target == path)
             .and_then(|(_, node)| {
-                d2_rs_tala::board_continuity::source::predecessor_target(&self.targets, *node)
+                d2_rs_tala::board_continuity::source::predecessor_target(self.targets, *node)
             })
             .and_then(|previous| self.boards.get(&previous));
         if let Some((previous_board, previous_result)) = previous {
@@ -2202,9 +2179,9 @@ impl BoardContinuities {
                         previous_result,
                         &sample_board,
                         &sample.0,
-                        &mut sample.1,
+                        Rc::make_mut(&mut sample.1),
                     );
-                sample.0.target_layout_continuity = continuity;
+                Rc::make_mut(&mut sample.0).target_layout_continuity = continuity;
                 transition_continuous &= continuity;
                 previous_board = std::borrow::Cow::Owned(sample_board);
                 previous_result = &sample.1;
@@ -2215,12 +2192,13 @@ impl BoardContinuities {
                     previous_result,
                     &board,
                     &layout.0,
-                    &mut layout.1,
+                    Rc::make_mut(&mut layout.1),
                 );
-            layout.0.target_layout_continuity = continuity && transition_continuous;
+            Rc::make_mut(&mut layout.0).target_layout_continuity =
+                continuity && transition_continuous;
         }
         self.boards
-            .insert(path.to_owned(), (board, layout.1.clone()));
+            .insert(path.to_owned(), (board, Rc::clone(&layout.1)));
     }
 }
 
@@ -2253,11 +2231,10 @@ fn render_public_source_svg(
     let boards = output_board_targets(&context, options);
     let target = options.target.as_deref();
     let mode = SourceLayoutMode::PublicSvg;
-    let mut reuse = LayoutReuse::new(&context, options, boards.as_deref());
-    let paths = output_board_paths(boards);
-    let (layout, tween) =
-        layout_source_board_chain(&context, options, target, mode, true, &mut reuse)?;
-    let mut continuities = BoardContinuities::new(&context, options, &layout, &paths);
+    let ((layout, tween), mut reuse) =
+        layout_initial_board_chain(&context, options, target, mode, boards.as_deref())?;
+    let board_targets = boards.as_deref().unwrap_or_default();
+    let mut continuities = BoardContinuities::new(&context, options, &layout, board_targets);
     continuities.record("", &layout);
     // The SDK's previous compile-to-render path projected authored padding
     // through JavaScript numbers in both the diagram and the render options.
@@ -2293,16 +2270,16 @@ fn render_public_source_svg(
         ));
     }
     drop(layout);
-    let diagram = if paths.is_empty() {
+    let diagram = if board_targets.is_empty() {
         if let Some(transitions) = &transitions {
             sample_metadata_transitions(&root_parts, &mut root, Vec::new(), graphs, transitions)?;
         }
         serde_json::to_string(&root)
     } else {
-        let mut boards = Vec::with_capacity(paths.len());
+        let mut boards = Vec::with_capacity(board_targets.len());
         layout_child_boards(
             &context,
-            paths,
+            board_targets,
             options,
             raw_options_json,
             mode,
@@ -2318,7 +2295,7 @@ fn render_public_source_svg(
                     &layout,
                     tween.as_ref(),
                     options,
-                    Some(&path),
+                    Some(path),
                     &context,
                 )?;
                 if transitions.is_some() {
@@ -2608,8 +2585,8 @@ fn source_board_metadata_in(
 /// `serde_json::json!` projection (serde_json `preserve_order`), and every
 /// borrowed field serializes to the bytes its `serde_json::Value` did.
 struct TargetMetadata {
-    graph: Graph,
-    layout: d2_rs_tala::LayoutResult,
+    graph: Rc<Graph>,
+    layout: Rc<d2_rs_tala::LayoutResult>,
     labels: BTreeMap<d2_rs_core::NodeId, String>,
     styles: BTreeMap<d2_rs_core::NodeId, compiler::SourceNodeStyle>,
     config: Option<compiler::DiagramConfig>,
@@ -2624,9 +2601,9 @@ struct TargetMetadata {
 
 struct TargetDiagramMetadata {
     is_folder_only: bool,
-    /// `target_shape` of each node, by node index; `diagram.shapes` lists the
-    /// same records in `object_order`.
-    node_shapes: Vec<serde_json::Value>,
+    /// Encoded once by node index for both `nodes[].target_shape` and
+    /// `diagram.shapes`. The latter lists the records in `object_order`.
+    node_shapes: Vec<Box<serde_json::value::RawValue>>,
     object_order: Vec<d2_rs_core::NodeId>,
     board_name: String,
     font_family: &'static str,
@@ -2686,9 +2663,16 @@ fn target_diagram_metadata(
     let node_shapes = (0..graph.nodes.len())
         .map(|index| {
             let id = d2_rs_core::NodeId(index as u32);
-            d2_rs_render::target_shape_metadata(graph, layout, labels, styles, id)
+            let shape = d2_rs_render::target_shape_metadata(graph, layout, labels, styles, id)
                 .map_err(|error| format!("could not encode target shape: {error}"))?
-                .ok_or_else(|| "missing target shape".to_owned())
+                .ok_or_else(|| "missing target shape".to_owned())?;
+            let encoded = serde_json::value::to_raw_value(&shape)
+                .map_err(|error| format!("could not encode target shape: {error}"))?;
+            debug_assert_eq!(
+                serde_json::to_string(&[&*encoded]).unwrap(),
+                serde_json::to_string(&[&shape]).unwrap()
+            );
+            Ok(encoded)
         })
         .collect::<Result<Vec<_>, String>>()?;
     let (board_name, root_label, is_root) =
@@ -3089,7 +3073,7 @@ impl TargetMetadata {
         map.serialize_entry("source_graph_name", &self.diagram.board_name)?;
         map.serialize_entry("source_graph_theme", &self.source_graph_theme)?;
         map.serialize_entry("source_graph_data", &self.source_graph_data)?;
-        map.serialize_entry("layout", &self.layout)?;
+        map.serialize_entry("layout", self.layout.as_ref())?;
         map.serialize_entry("config", &self.config)?;
         map.serialize_entry("direction", &graph.direction)?;
         map.serialize_entry("root_sequence_diagram", &graph.root_sequence_diagram)?;
@@ -3143,7 +3127,7 @@ where
 
 #[derive(serde::Serialize)]
 struct TargetNodeEntry<'a> {
-    target_shape: &'a serde_json::Value,
+    target_shape: &'a serde_json::value::RawValue,
     index: usize,
     id: &'a str,
     parent: Option<u32>,
@@ -3391,7 +3375,7 @@ fn format_d2_source_impl(source: &str, options_json: &str) -> Result<String, Str
 
 fn layout_d2_source_impl(source: &str, options_json: &str) -> Result<String, String> {
     let (_, result, _, _, _) = source_layout_impl(source, options_json)?;
-    serde_json::to_string(&result)
+    serde_json::to_string(result.as_ref())
         .map_err(|error| format!("could not encode source layout result: {error}"))
 }
 
@@ -3402,13 +3386,13 @@ fn layout_d2_source_with_cancellation_impl(
 ) -> Result<String, String> {
     let (_, result, _, _, _) =
         source_layout_impl_with_cancellation(source, options_json, Some(token))?;
-    serde_json::to_string(&result)
+    serde_json::to_string(result.as_ref())
         .map_err(|error| format!("could not encode source layout result: {error}"))
 }
 
 type SourceLayout = (
-    Graph,
-    d2_rs_tala::LayoutResult,
+    Rc<Graph>,
+    Rc<d2_rs_tala::LayoutResult>,
     BTreeMap<d2_rs_core::NodeId, String>,
     BTreeMap<d2_rs_core::NodeId, compiler::SourceNodeStyle>,
     Option<compiler::DiagramConfig>,
@@ -3496,12 +3480,13 @@ fn resolve_source_board(
 
 /// A board's laid-out step-tween samples and their duration.
 type TweenLayouts = (i64, Vec<SourceLayout>);
+type LaidOutBoard = (SourceLayout, Option<TweenLayouts>);
 
-/// A laid-out board kept for the boards that follow it, with its layout
-/// signature.
+/// A laid-out board kept for the boards that follow it. The graph and layout
+/// are shared with the request's export path.
 type BoardGeometry = (
-    Graph,
-    d2_rs_tala::LayoutResult,
+    Rc<Graph>,
+    Rc<d2_rs_tala::LayoutResult>,
     d2_rs_layout::layout_reuse::LayoutSignature,
 );
 
@@ -3525,7 +3510,6 @@ type ReuseSource<'a> = (
 /// samples follows its last sample.
 struct LayoutReuse {
     engine: Option<&'static str>,
-    config: Option<compiler::DiagramConfig>,
     /// The board each scenario and step follows.
     predecessors: HashMap<d2_rs_core::ir::NodeId, d2_rs_core::ir::NodeId>,
     /// The boards some board follows.
@@ -3537,23 +3521,25 @@ struct LayoutReuse {
 impl LayoutReuse {
     fn new(
         (compiler, root): &SourceContext,
+        config: Option<&compiler::DiagramConfig>,
         options: &SourceLayoutOptions,
         output_targets: Option<&[BoardTarget]>,
     ) -> Self {
-        let config = compiler
-            .errors
-            .is_empty()
-            .then(|| compiler::extract_config_checked(compiler, *root).ok())
-            .flatten()
-            .flatten();
+        debug_assert_eq!(
+            config,
+            compiler::extract_config_checked(compiler, *root)
+                .ok()
+                .flatten()
+                .as_ref()
+        );
         // supportsLayoutReuse compares CompileOptions.Layout, which
         // applyDefaults sets to "dagre" when nothing names an engine.
-        let engine = match configured_layout_engine(options, config.as_ref()).unwrap_or("dagre") {
+        let engine = match configured_layout_engine(options, config).unwrap_or("dagre") {
             "dagre" => Some("dagre"),
             "elk" => Some("elk"),
             _ => None,
         };
-        let predecessors = if engine.is_some() && compiler.errors.is_empty() {
+        let predecessors = if engine.is_some() {
             match output_targets {
                 Some(targets) => {
                     debug_assert_eq!(targets, compiler::board_targets(compiler, *root));
@@ -3569,7 +3555,6 @@ impl LayoutReuse {
         let followed = predecessors.values().copied().collect();
         Self {
             engine,
-            config,
             predecessors,
             followed,
             retained: HashMap::new(),
@@ -3582,6 +3567,7 @@ impl LayoutReuse {
     fn predecessor(
         &mut self,
         context: &SourceContext,
+        config: &Option<compiler::DiagramConfig>,
         options: &SourceLayoutOptions,
         mode: SourceLayoutMode,
         board: d2_rs_core::ir::NodeId,
@@ -3591,8 +3577,8 @@ impl LayoutReuse {
         if !self.retained.contains_key(&previous) {
             let compiler = &context.0;
             let used = compiler.variable_expansion_usage().1;
-            let config = self.config.clone();
-            let _ = layout_board_chain(context, config, previous, options, None, mode, self);
+            let _ =
+                layout_board_chain(context, config.clone(), previous, options, None, mode, self);
             compiler.restore_variable_expansion_used(used);
             self.retained.entry(previous).or_insert(None);
         }
@@ -3613,10 +3599,24 @@ impl LayoutReuse {
         if self.followed.contains(&board) && !self.retained.contains_key(&board) {
             let geometry = signature
                 .or_else(|| d2_rs_layout::layout_reuse::LayoutSignature::of(&layout.0, engine))
-                .map(|signature| (layout.0.clone(), layout.1.clone(), signature));
+                .map(|signature| (Rc::clone(&layout.0), Rc::clone(&layout.1), signature));
             self.retained.insert(board, geometry);
         }
     }
+}
+
+/// Go resolves the document config before compiling any board (d2lib/d2.go:104-125).
+fn layout_initial_board_chain(
+    context: &SourceContext,
+    options: &SourceLayoutOptions,
+    target: Option<&str>,
+    mode: SourceLayoutMode,
+    output_targets: Option<&[BoardTarget]>,
+) -> Result<(LaidOutBoard, LayoutReuse), SourceCompileError> {
+    let (config, graph_root) = resolve_source_board(context, target, true)?;
+    let mut reuse = LayoutReuse::new(context, config.as_ref(), options, output_targets);
+    let layout = layout_board_chain(context, config, graph_root, options, None, mode, &mut reuse)?;
+    Ok((layout, reuse))
 }
 
 /// The board each scenario and step follows under d2lib's traversal
@@ -3700,7 +3700,7 @@ fn layout_source_board_chain(
     mode: SourceLayoutMode,
     validate_root_for_target: bool,
     reuse: &mut LayoutReuse,
-) -> Result<(SourceLayout, Option<TweenLayouts>), SourceCompileError> {
+) -> Result<LaidOutBoard, SourceCompileError> {
     let (config, graph_root) = resolve_source_board(context, target, validate_root_for_target)?;
     layout_board_chain(context, config, graph_root, options, None, mode, reuse)
 }
@@ -3713,7 +3713,7 @@ fn layout_board_chain(
     cancellation: Option<&CancellationToken>,
     mode: SourceLayoutMode,
     reuse: &mut LayoutReuse,
-) -> Result<(SourceLayout, Option<TweenLayouts>), SourceCompileError> {
+) -> Result<LaidOutBoard, SourceCompileError> {
     let compiler = &context.0;
     let engine = reuse.engine;
     let board = lower_board_node(compiler, config.as_ref(), graph_root, options, mode)?;
@@ -3731,10 +3731,10 @@ fn layout_board_chain(
         (None, None)
     };
     let source = match tween.as_ref().and_then(|(_, frames)| frames.last()) {
-        Some(last) => Some((&last.0, &last.1, last_signature.as_ref())),
+        Some(last) => Some((last.0.as_ref(), last.1.as_ref(), last_signature.as_ref())),
         None => reuse
-            .predecessor(context, options, mode, graph_root)
-            .map(|(graph, result, signature)| (graph, result, Some(signature))),
+            .predecessor(context, &config, options, mode, graph_root)
+            .map(|(graph, result, signature)| (graph.as_ref(), result.as_ref(), Some(signature))),
     };
     let (layout, signature) =
         finish_board_node(board, config, options, cancellation, engine.zip(source))?;
@@ -3771,10 +3771,16 @@ fn layout_tween_samples(
         compiler.restore_variable_expansion_used(used);
         let lowered = lower_board_node(compiler, config.as_ref(), *frame, options, mode)?;
         let source = match frames.last() {
-            Some(previous) => Some((&previous.0, &previous.1, last_signature.as_ref())),
+            Some(previous) => Some((
+                previous.0.as_ref(),
+                previous.1.as_ref(),
+                last_signature.as_ref(),
+            )),
             None => reuse
-                .predecessor(context, options, mode, graph_root)
-                .map(|(graph, result, signature)| (graph, result, Some(signature))),
+                .predecessor(context, config, options, mode, graph_root)
+                .map(|(graph, result, signature)| {
+                    (graph.as_ref(), result.as_ref(), Some(signature))
+                }),
         };
         let (sample, signature) =
             finish_board_node(lowered, config.clone(), options, None, engine.zip(source))?;
@@ -3928,7 +3934,18 @@ fn finish_board_node(
                 None => LayoutSignature::of(source_graph, reuse_engine).as_ref() == Some(current),
             };
             equal
-                .then(|| replay(source_graph, source, &graph))
+                .then(|| {
+                    let result = replay(source_graph, source, &graph);
+                    #[cfg(debug_assertions)]
+                    {
+                        let cloned = replay(&source_graph.clone(), &source.clone(), &graph);
+                        debug_assert_eq!(
+                            serde_json::to_vec(&result).unwrap(),
+                            serde_json::to_vec(&cloned).unwrap()
+                        );
+                    }
+                    result
+                })
                 .flatten()
         },
     );
@@ -3952,7 +3969,10 @@ fn finish_board_node(
                 .map_err(|error| error.to_string())?
         }
     };
-    Ok(((graph, result, labels, styles, config), signature))
+    Ok((
+        (Rc::new(graph), Rc::new(result), labels, styles, config),
+        signature,
+    ))
 }
 
 fn render_d2_source_impl(source: &str, options_json: &str) -> Result<String, String> {

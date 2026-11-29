@@ -267,7 +267,7 @@ function astPath(path) {
   return (path || []).map(astString).filter(Boolean).join(".");
 }
 
-function astReferenceIndex(ast) {
+function astReferenceIndex(ast, includeFields) {
   const fields = new Map();
   const edges = new Map();
   const add = (table, key, value) => {
@@ -291,10 +291,12 @@ function astReferenceIndex(ast) {
           });
         }
       };
-      if (fieldPath) addPath(key.key, -1);
+      if (includeFields && fieldPath) addPath(key.key, -1);
       for (const [edgeIndex, edge] of (key.edges || []).entries()) {
-        addPath(edge.src, edgeIndex);
-        addPath(edge.dst, edgeIndex);
+        if (includeFields) {
+          addPath(edge.src, edgeIndex);
+          addPath(edge.dst, edgeIndex);
+        }
         const src = [...prefix, astPath(edge.src?.path)].join(".");
         const dst = [...prefix, astPath(edge.dst?.path)].join(".");
         add(edges, `${src}\u0000${dst}`, { map_key_edge_index: edgeIndex });
@@ -316,7 +318,11 @@ function makeCompiledGraph(target, layout, inputPath) {
   const boxes = layout?.boxes || {};
   const labelStates = layout?.node_labels || {};
   const byIndex = new Map(metadataNodes.map((node) => [node.index, node]));
-  const references = astReferenceIndex(target?.ast);
+  // Source graph objects already carry their references. Only native
+  // compatibility edges need the AST index in that case.
+  const includeFields = !target?.source_graph;
+  const ast = includeFields || target?.edges?.length ? target?.ast : undefined;
+  const references = astReferenceIndex(ast, includeFields);
   const objectFor = (metadata) => {
     const node = metadata.node || {};
     const style = metadata.style || {};
