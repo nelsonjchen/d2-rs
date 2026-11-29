@@ -30,6 +30,17 @@ fn size_bits(size: Size) -> (u64, u64) {
 /// How many recent fixpoints each projection memo keeps.
 const PROJECTION_MEMO_ENTRIES: usize = 32;
 
+/// Whether a skipped external reconcile is checked against the full pass.
+#[cfg(feature = "diagnostic-traces")]
+fn verify_external_reconcile() -> bool {
+    crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_QUIET")
+}
+
+#[cfg(not(feature = "diagnostic-traces"))]
+const fn verify_external_reconcile() -> bool {
+    false
+}
+
 /// The size the last of `updates` assigns to `tala_id`, if any.
 #[inline]
 fn last_size_update(updates: &[(i64, Size)], tala_id: i64) -> Option<Size> {
@@ -624,6 +635,56 @@ impl ArenaGraph {
         {
             return;
         }
+        // Go's induced graphs share `*Node` pointers, so its projections see
+        // every move for free. The flattened carrier copies offsets, and a
+        // rerun over bit-equal owner and child positions with caches of the
+        // generation the last run left is a no-op. Compare against that last
+        // run in carrier order, without building the position map.
+        let trace_reconcile = crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE");
+        if !trace_reconcile && self.external_reconcile_unchanged() {
+            if verify_external_reconcile() {
+                let generations = self.projection_generations();
+                let positions = self.external_child_positions();
+                self.reconcile_projected_offsets_from_positions(&positions);
+                assert_eq!(
+                    self.projection_generations(),
+                    generations,
+                    "skipped external reconcile changed a projection"
+                );
+            }
+            return;
+        }
+        let positions = self.external_child_positions();
+        if crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE")
+            && let Some(owner) = self.nodes.iter().find(|node| node.tala_id == 3_447_521_236)
+        {
+            let direct = self
+                .transaction_external_container_children
+                .values()
+                .flatten()
+                .find(|child| child.tala_id == 5_577_006_791_947_779_410)
+                .and_then(|child| child.position);
+            let aggregate = self
+                .transaction_external_aggregate_children
+                .get(&5_577_006_791_947_779_410)
+                .map(|children| {
+                    children
+                        .iter()
+                        .map(|child| (child.tala_id, child.position))
+                        .collect::<Vec<_>>()
+                });
+            eprintln!(
+                "PROJECTED_RECONCILE_STATE_RUST owner={:?} direct={:?} aggregate={:?}",
+                owner.position, direct, aggregate
+            );
+        }
+        self.reconcile_projected_offsets_from_positions(&positions);
+        self.record_external_reconcile();
+    }
+
+    /// Child positions of the external carriers: direct container children,
+    /// then cluster members, which override a direct entry of the same ID.
+    fn external_child_positions(&self) -> IdHashMap<i64, Option<Point>> {
         let mut positions = IdHashMap::<i64, Option<Point>>::default();
         positions.reserve(
             self.transaction_external_container_children
@@ -650,30 +711,49 @@ impl ArenaGraph {
                 positions.insert(member.tala_id, member.position);
             }
         }
-        if crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE")
-            && let Some(owner) = self.nodes.iter().find(|node| node.tala_id == 3_447_521_236)
-        {
-            let direct = self
-                .transaction_external_container_children
-                .values()
-                .flatten()
-                .find(|child| child.tala_id == 5_577_006_791_947_779_410)
-                .and_then(|child| child.position);
-            let aggregate = self
-                .transaction_external_aggregate_children
-                .get(&5_577_006_791_947_779_410)
-                .map(|children| {
-                    children
-                        .iter()
-                        .map(|child| (child.tala_id, child.position))
-                        .collect::<Vec<_>>()
-                });
-            eprintln!(
-                "PROJECTED_RECONCILE_STATE_RUST owner={:?} direct={:?} aggregate={:?}",
-                owner.position, direct, aggregate
-            );
-        }
-        self.reconcile_projected_offsets_from_positions(&positions);
+        positions
+    }
+
+    /// The external carriers' children in carrier order, as position bits.
+    fn external_child_bits(&self) -> impl Iterator<Item = (i64, Option<(u64, u64)>)> + '_ {
+        self.transaction_external_container_children
+            .values()
+            .chain(self.transaction_external_aggregate_children.values())
+            .flatten()
+            .map(|child| (child.tala_id, child.position.map(point_bits)))
+    }
+
+    /// Whether the owner positions, carrier child positions and projection
+    /// generations equal those the last external reconcile left.
+    fn external_reconcile_unchanged(&self) -> bool {
+        let Some(last) = &self.projection_memo.last_external else {
+            return false;
+        };
+        last.generations == self.projection_generations()
+            && last.owners.len() == self.nodes.len()
+            && last
+                .owners
+                .iter()
+                .zip(&self.nodes)
+                .all(|(bits, node)| *bits == node.position.map(point_bits))
+            && last.children.iter().copied().eq(self.external_child_bits())
+    }
+
+    fn record_external_reconcile(&mut self) {
+        let generations = self.projection_generations();
+        let mut state = self
+            .projection_memo
+            .last_external
+            .take()
+            .unwrap_or_default();
+        state.generations = generations;
+        state.owners.clear();
+        state
+            .owners
+            .extend(self.nodes.iter().map(|node| node.position.map(point_bits)));
+        state.children.clear();
+        state.children.extend(self.external_child_bits());
+        self.projection_memo.last_external = Some(state);
     }
 
     /// `Graph.syncClusters` rearranges the original cluster-member pointers
@@ -736,15 +816,17 @@ impl ArenaGraph {
                         .is_some_and(|position| position.map(point_bits) == *bits)
                 })
         };
-        if !trace_reconcile
+        let memo_hit = !trace_reconcile
             && self.projection_memo.reconciled.iter().any(
                 |(recorded_generations, recorded_owners, recorded_positions)| {
                     *recorded_generations == generations
                         && *recorded_owners == owner_bits
                         && same_positions(recorded_positions)
                 },
-            )
-        {
+            );
+        // In verify mode a memo hit still runs the full pass, which must then
+        // change nothing; a skipped external reconcile relies on that pass.
+        if memo_hit && !verify_external_reconcile() {
             return;
         }
         // Only the trace below names owners.
@@ -757,20 +839,19 @@ impl ArenaGraph {
             Vec::new()
         };
         let changed = std::cell::Cell::new(false);
+        let offset_for_owner = |owner: NodeId, child: Point| {
+            let owner = owner_positions.get(owner.0 as usize).copied().flatten()?;
+            Some(Point {
+                x: child.x - owner.x,
+                y: child.y - owner.y,
+            })
+        };
         let reconcile = |projected: &mut ProjectedAdjacent| {
             let Some(child_position) = positions.get(&projected.tala_id).copied().flatten() else {
                 return;
             };
-            let Some(owner_position) = owner_positions
-                .get(projected.owner.0 as usize)
-                .copied()
-                .flatten()
-            else {
+            let Some(offset) = offset_for_owner(projected.owner, child_position) else {
                 return;
-            };
-            let offset = Point {
-                x: child_position.x - owner_position.x,
-                y: child_position.y - owner_position.y,
             };
             if point_bits(offset) != point_bits(projected.offset) {
                 changed.set(true);
@@ -783,6 +864,7 @@ impl ArenaGraph {
                         .and_then(|target| target.parse::<i64>().ok())
                         == Some(projected.tala_id))
             {
+                let owner_position = owner_positions[projected.owner.0 as usize].unwrap();
                 eprintln!(
                     "PROJECTED_RECONCILE_RUST child={} owner={} child_pos={},{} owner_pos={},{} offset={},{}",
                     projected.tala_id,
@@ -806,20 +888,18 @@ impl ArenaGraph {
             let Some(position) = positions.get(&original.tala_id) else {
                 return;
             };
-            let offset = position.and_then(|child| {
-                let owner = owner_positions
-                    .get(original.owner?.0 as usize)
-                    .copied()
-                    .flatten()?;
-                Some(Point {
-                    x: child.x - owner.x,
-                    y: child.y - owner.y,
-                })
-            });
+            let offset = position.and_then(|child| offset_for_owner(original.owner?, child));
             if offset.map(point_bits) != original.offset.map(point_bits) {
                 changed.set(true);
             }
             original.offset = offset;
+        };
+        let reconcile_inventory = |inventory: &mut OrderedObstructionInventory| {
+            if trace_reconcile {
+                inventory.update_projections(reconcile);
+            } else if inventory.reconcile_offsets_for_positions(positions, &offset_for_owner) {
+                changed.set(true);
+            }
         };
         for abduction in &mut self.sized_edge_abductions {
             if let Some(original) = &mut abduction.originally_from {
@@ -840,30 +920,18 @@ impl ArenaGraph {
             for projected in &mut abduction.obstructions_to_from {
                 reconcile(projected);
             }
-            for inventory in [
-                &mut abduction.obstruction_sets_from_to,
-                &mut abduction.obstruction_sets_to_from,
-            ] {
-                if trace_reconcile {
-                    inventory.update_projections(reconcile);
-                } else {
-                    inventory.update_projections_for_positions(positions, reconcile);
-                }
-            }
+            reconcile_inventory(&mut abduction.obstruction_sets_from_to);
+            reconcile_inventory(&mut abduction.obstruction_sets_to_from);
         }
         for projections in self.sized_projected_obstructions.values_mut() {
             if trace_reconcile {
                 projections.update_projections(reconcile);
-            } else {
-                projections.update_projections_for_positions(positions, reconcile);
+            } else if projections.reconcile_offsets_for_positions(positions, &offset_for_owner) {
+                changed.set(true);
             }
         }
         for inventory in self.sized_projected_obstruction_sets.values_mut() {
-            if trace_reconcile {
-                inventory.update_projections(reconcile);
-            } else {
-                inventory.update_projections_for_positions(positions, reconcile);
-            }
+            reconcile_inventory(inventory);
         }
         for projected in self
             .sized_collapsed_symmetry_neighbors
@@ -876,6 +944,12 @@ impl ArenaGraph {
             for projected in &mut geometry.external_connected {
                 reconcile(projected);
             }
+        }
+        if verify_external_reconcile() {
+            assert!(
+                !(memo_hit && changed.get()),
+                "a projection reconcile memo hit changed a projection"
+            );
         }
         if !changed.get() {
             self.restore_unchanged_projection_generations(generations);

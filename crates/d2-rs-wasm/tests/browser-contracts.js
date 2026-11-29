@@ -149,7 +149,18 @@ export async function runContracts() {
     captures.renderOptions = [];
     captures.nullableRenderRoundtrips = [];
     for (const row of renderOptions) {
-      const result = await d2.compile({ fs: row.request.fs, inputPath: row.request.inputPath }, row.request.options);
+      let result, error;
+      try {
+        result = await d2.compile({ fs: row.request.fs, inputPath: row.request.inputPath }, row.request.options);
+      } catch (thrown) {
+        error = message(thrown);
+      }
+      if (row.error) {
+        equal(error, row.error.message, `${row.name}: compile error`);
+        captures.renderOptions.push({ name: row.name, error });
+        continue;
+      }
+      check(error === undefined, `${row.name}: unexpected compile error: ${error}`);
       equal(result.renderOptions, row.renderOptions, `${row.name}: complete renderOptions`);
       equal(result.diagram, row.diagram, `${row.name}: complete Diagram`);
       captures.renderOptions.push({ name: row.name, renderOptions: result.renderOptions, diagram: result.diagram });
@@ -160,7 +171,7 @@ export async function runContracts() {
       }
     }
     check(captures.renderOptions.length === 147 && captures.nullableRenderRoundtrips.length === 9, "complete nullable render inventory");
-    checks.push("147 complete source renderOptions/Diagrams and nine nullable worker render roundtrips");
+    checks.push("147 source compile outcomes and nine nullable worker render roundtrips");
     check(d2.worker instanceof Worker, "real browser module worker");
     checks.push("real browser module worker");
     captures.edge_identity = await checkCompiledEdgeIdentity(d2, await fixture("compiled-edge-identity-v090"));

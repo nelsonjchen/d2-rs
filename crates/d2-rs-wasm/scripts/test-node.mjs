@@ -438,7 +438,12 @@ if (checkedGraphBoards !== 99 || checkedReferences !== 6) throw new Error("incom
 const renderOptionCases = readOracleFixture("public-render-options-source-v090").cases;
 if (renderOptionCases.length !== 147) throw new Error("incomplete source renderOptions cohort");
 for (const row of renderOptionCases) {
-  const actual = await d2.compile({fs: row.request.fs, inputPath: row.request.inputPath}, row.request.options);
+  const compiled = d2.compile({fs: row.request.fs, inputPath: row.request.inputPath}, row.request.options);
+  if (row.error) {
+    await rejects(compiled, { message: row.error.message }, row.name);
+    continue;
+  }
+  const actual = await compiled;
   deepStrictEqual(actual.renderOptions, row.renderOptions, `${row.name}.renderOptions`);
   deepStrictEqual(actual.diagram, row.diagram, `${row.name}.diagram`);
 }

@@ -378,6 +378,15 @@ impl ArenaGraph {
         self.validate_owner_group_map(map)?;
         Ok(map.map.entries().into_iter().map(|(key, _)| key).collect())
     }
+    pub(super) fn append_owner_group_map_keys(
+        &self,
+        map: &OwnerGroupMap,
+        keys: &mut Vec<Option<NodeId>>,
+    ) -> Result<(), OwnerTopologyError> {
+        self.validate_owner_group_map(map)?;
+        map.map.append_keys(keys);
+        Ok(())
+    }
     pub(super) fn owner_group_map_values(
         &self,
         map: &OwnerGroupMap,

@@ -1352,3 +1352,30 @@ fn step_rows_left_unfused_by_v010_match_the_release() {
         assert_eq!(actual.routes, *routes, "{source}");
     }
 }
+
+#[test]
+fn lone_cluster_node_reserves_max_icon_size_while_joining() {
+    // grouping.JoinDistancedClusters takes each cluster's Nodes.BoundingBox.
+    // Node.OutsideIconReserve counts the owner's whole container, so A, alone
+    // in its distance cluster but one of four root nodes, reserves
+    // MaxIconSize (64) for its outside icon, not its 30 px painted size.
+    // Expected values are the D2 v0.10.0 release CLI output at seed 1.
+    let icon = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiI+PC9zdmc+";
+    let source = format!(
+        "A: \"A\" {{shape: step; width: 30; icon: \"{icon}\"; icon.near: outside-right-top; style.opacity: 0.99}}\n\
+         B: \"A\" {{shape: step; width: 120; height: 180; icon: \"{icon}\"; icon.near: outside-right-center}}\n\
+         C: \"Review\\nrequest\" {{shape: step; width: 36; height: 180}}\n\
+         D: \"D\" {{shape: step; label.near: top-center}}\n\
+         A -> B\nB -> C\nC -> D\n"
+    );
+    let actual = geometry(&render_tala(&source, "1"));
+    assert_eq!(actual.view_box, "0 0 772 423");
+    assert_eq!(
+        actual.routes,
+        [
+            "M 32 90 L 158 90",
+            "M 232 134 L 358 134",
+            "M 382 89 L 506 89",
+        ]
+    );
+}

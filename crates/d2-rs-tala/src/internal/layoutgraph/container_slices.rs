@@ -281,12 +281,11 @@ impl SharedNodeSlice {
         let Some(backing) = &self.backing else {
             return Vec::new();
         };
-        let nodes = (self.start..self.start + self.len)
-            .map(|index| backing.slots.load(index))
-            .collect::<Option<Vec<NodeId>>>();
-        // A nil pointer panics with no guard held, preserving the backing's
-        // usability when an outer source-shaped recovery runs.
-        nodes.expect("nil container child")
+        // Every slot must be non-nil. Keep the iterator's exact size hint
+        // so the numerical snapshot needs only one allocation.
+        (self.start..self.start + self.len)
+            .map(|index| backing.slots.load(index).expect("nil container child"))
+            .collect()
     }
 
     /// Visit `copied_nodes()` in order without the intermediate Vec. A nil

@@ -1452,28 +1452,59 @@ impl AbductionCurrentNodeRef {
 /// Immutable projection locations, shared independently of geometry snapshots.
 type ProjectionIndex<T> = Arc<std::sync::OnceLock<IdHashMap<i64, Vec<T>>>>;
 
-/// The slot lists of the projections whose node has an entry in `positions`.
-/// Each projection is updated from its own node's entry alone, so the order
-/// in which the slot lists are visited does not matter; walk the smaller of
-/// the two maps. An inventory usually indexes a few projections, while
-/// `positions` holds every external child of the scope.
+/// The slot lists of the projections whose child has a live position. Walk
+/// the smaller map and carry the position into the slot loop so that every
+/// projection of the same child shares a single position lookup.
 fn projection_slots_for_positions<'index, T>(
     index: &'index IdHashMap<i64, Vec<T>>,
     positions: &'index IdHashMap<i64, Option<Point>>,
-) -> impl Iterator<Item = &'index Vec<T>> {
+) -> impl Iterator<Item = (Point, &'index [T])> {
     let by_index = index.len() <= positions.len();
     let from_index = by_index.then(|| {
-        index
-            .iter()
-            .filter(|(tala_id, _)| positions.contains_key(*tala_id))
-            .map(|(_, slots)| slots)
+        index.iter().filter_map(|(tala_id, slots)| {
+            let position = positions.get(tala_id).copied().flatten()?;
+            Some((position, slots.as_slice()))
+        })
     });
-    let from_positions =
-        (!by_index).then(|| positions.keys().filter_map(|tala_id| index.get(tala_id)));
+    let from_positions = (!by_index).then(|| {
+        positions
+            .iter()
+            .filter_map(|(tala_id, position)| Some(((*position)?, index.get(tala_id)?.as_slice())))
+    });
     from_index
         .into_iter()
         .flatten()
         .chain(from_positions.into_iter().flatten())
+}
+
+fn changed_projection_offset(
+    projection: &ProjectedAdjacent,
+    child: Point,
+    offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
+) -> Option<Point> {
+    let offset = offset_for_owner(projection.owner, child)?;
+    (offset.x.to_bits() != projection.offset.x.to_bits()
+        || offset.y.to_bits() != projection.offset.y.to_bits())
+    .then_some(offset)
+}
+
+/// Compare the indexed update with the full scan's per-slot lookup.
+#[cfg(feature = "diagnostic-traces")]
+fn verify_reconciled_projection(
+    mut original: ProjectedAdjacent,
+    updated: ProjectedAdjacent,
+    positions: &IdHashMap<i64, Option<Point>>,
+    offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
+) {
+    if let Some(child) = positions.get(&original.tala_id).copied().flatten()
+        && let Some(offset) = offset_for_owner(original.owner, child)
+    {
+        original.offset = offset;
+    }
+    assert!(
+        updated.same_bits(original),
+        "indexed projection reconcile differs from full scan"
+    );
 }
 
 /// Numerical views of Go's shared obstruction pointers. A rollback snapshot
@@ -1510,11 +1541,14 @@ impl SharedProjections {
     /// Go updates retained Node pointers directly. Reconcile only projections
     /// of the supplied nodes; the immutable identity index survives geometry
     /// changes and is shared with rollback snapshots.
-    pub(super) fn update_projections_for_positions(
+    pub(super) fn reconcile_offsets_for_positions(
         &mut self,
         positions: &IdHashMap<i64, Option<Point>>,
-        mut update: impl FnMut(&mut ProjectedAdjacent),
-    ) {
+        offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
+    ) -> bool {
+        #[cfg(feature = "diagnostic-traces")]
+        let before = crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_QUIET")
+            .then(|| Arc::clone(&self.0));
         let index = self.1.get_or_init(|| {
             let mut index = IdHashMap::<i64, Vec<usize>>::default();
             for (slot, projection) in self.0.iter().enumerate() {
@@ -1522,21 +1556,24 @@ impl SharedProjections {
             }
             index
         });
-        let mut identity_changed = false;
-        for slots in projection_slots_for_positions(index, positions) {
+        let mut changed = false;
+        for (position, slots) in projection_slots_for_positions(index, positions) {
             for &slot in slots {
-                let original = self.0[slot];
-                let mut projection = original;
-                update(&mut projection);
-                identity_changed |= original.tala_id != projection.tala_id;
-                if !projection.same_bits(original) {
-                    Arc::make_mut(&mut self.0)[slot] = projection;
+                if let Some(offset) =
+                    changed_projection_offset(&self.0[slot], position, offset_for_owner)
+                {
+                    Arc::make_mut(&mut self.0)[slot].offset = offset;
+                    changed = true;
                 }
             }
         }
-        if identity_changed {
-            self.1 = Default::default();
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(before) = before {
+            for (&original, &updated) in before.iter().zip(self.0.iter()) {
+                verify_reconciled_projection(original, updated, positions, offset_for_owner);
+            }
         }
+        changed
     }
 }
 
@@ -1737,11 +1774,14 @@ impl OrderedObstructionInventory {
         }
     }
 
-    pub(super) fn update_projections_for_positions(
+    pub(super) fn reconcile_offsets_for_positions(
         &mut self,
         positions: &IdHashMap<i64, Option<Point>>,
-        mut update: impl FnMut(&mut ProjectedAdjacent),
-    ) {
+        offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
+    ) -> bool {
+        #[cfg(feature = "diagnostic-traces")]
+        let before = crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_QUIET")
+            .then(|| Arc::clone(&self.sets));
         let index = self.projection_index.get_or_init(|| {
             let mut index = IdHashMap::<i64, Vec<(usize, usize)>>::default();
             for (set_slot, set) in self.sets.iter().enumerate() {
@@ -1756,29 +1796,47 @@ impl OrderedObstructionInventory {
             }
             index
         });
-        let mut identity_changed = false;
-        for slots in projection_slots_for_positions(index, positions) {
+        let mut changed = false;
+        for (position, slots) in projection_slots_for_positions(index, positions) {
             for &(set_slot, item_slot) in slots {
-                let Some(original) =
-                    self.sets[set_slot].items.as_ref().unwrap()[item_slot].projection
-                else {
-                    continue;
-                };
-                let mut projection = original;
-                update(&mut projection);
-                identity_changed |= original.tala_id != projection.tala_id;
-                if !projection.same_bits(original) {
+                let item = &self.sets[set_slot].items.as_ref().unwrap()[item_slot];
+                if let Some(projection) = &item.projection
+                    && let Some(offset) =
+                        changed_projection_offset(projection, position, offset_for_owner)
+                {
                     Arc::make_mut(&mut self.sets)[set_slot]
                         .items
                         .as_mut()
                         .unwrap()[item_slot]
-                        .projection = Some(projection);
+                        .projection
+                        .as_mut()
+                        .unwrap()
+                        .offset = offset;
+                    changed = true;
                 }
             }
         }
-        if identity_changed {
-            self.projection_index = Default::default();
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(before) = before {
+            for (original, updated) in before.iter().zip(self.sets.iter()) {
+                for (original, updated) in original
+                    .items
+                    .iter()
+                    .flatten()
+                    .zip(updated.items.iter().flatten())
+                {
+                    if let Some(projection) = original.projection {
+                        verify_reconciled_projection(
+                            projection,
+                            updated.projection.unwrap(),
+                            positions,
+                            offset_for_owner,
+                        );
+                    }
+                }
+            }
         }
+        changed
     }
 }
 
@@ -3178,6 +3236,18 @@ pub(super) struct ProjectionMemo {
     )>,
     /// Recent `set_projected_cache_sizes` fixpoints: generations and updates.
     pub(super) sized: Vec<(ProjectionGenerations, Vec<(i64, (u64, u64))>)>,
+    /// The inputs and resulting generations of the last external-children
+    /// reconcile, with child positions in carrier order.
+    pub(super) last_external: Option<ExternalReconcileState>,
+}
+
+/// One external-children reconcile fixpoint, recorded in carrier order so
+/// the next call can compare it without building a position map.
+#[derive(Debug, Default)]
+pub(super) struct ExternalReconcileState {
+    pub(super) generations: ProjectionGenerations,
+    pub(super) owners: Vec<Option<(u64, u64)>>,
+    pub(super) children: Vec<(i64, Option<(u64, u64)>)>,
 }
 
 #[derive(Debug)]

@@ -460,13 +460,39 @@ pub(super) struct PreparedRequest {
 impl PreparedRequest {
     pub(super) fn into_source_options(
         self,
-    ) -> Result<(super::SourceLayoutOptions, Map<String, Value>, CustomFonts), String> {
-        let mut source: super::SourceLayoutOptions =
+    ) -> (super::SourceLayoutOptions, Map<String, Value>, CustomFonts) {
+        // Request decoding already checked these types. Like d2wasm.Compile,
+        // pass the decoded values to compilation without decoding them again.
+        let text = |key| {
+            self.options
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let integer = |key| self.options.get(key).and_then(Value::as_i64);
+        let mut source = super::SourceLayoutOptions {
+            utf16_positions: true,
+            engine: text("layout"),
+            theme_id: integer("themeID"),
+            dark_theme_id: integer("darkThemeID"),
+            sketch: self.options.get("sketch").and_then(Value::as_bool),
+            animate_duration: integer("animateDuration"),
+            font_regular: text("fontRegular"),
+            font_italic: text("fontItalic"),
+            font_bold: text("fontBold"),
+            font_semibold: text("fontSemibold"),
+            public_render_options: Some(render_option_fields(&self.options)),
+            ..Default::default()
+        };
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            source,
             serde_json::from_value(Value::Object(compile_source_options(&self.options)))
-                .map_err(|error| format!("invalid options JSON: {error}"))?;
+                .expect("decoded public compile options")
+        );
         source.path = Some(self.path);
         source.files = self.files.into_iter().collect();
-        Ok((source, self.options, self.fonts))
+        (source, self.options, self.fonts)
     }
 }
 
@@ -544,18 +570,20 @@ fn compile_source_options(options: &Map<String, Value>) -> Map<String, Value> {
     }
     source_options.insert(
         "public_render_options".into(),
-        Value::Object(
-            super::public_render_options::FIELDS
-                .into_iter()
-                .filter_map(|key| {
-                    options
-                        .get(key)
-                        .map(|value| (key.to_owned(), value.clone()))
-                })
-                .collect(),
-        ),
+        Value::Object(render_option_fields(options)),
     );
     source_options
+}
+
+fn render_option_fields(options: &Map<String, Value>) -> Map<String, Value> {
+    super::public_render_options::FIELDS
+        .into_iter()
+        .filter_map(|key| {
+            options
+                .get(key)
+                .map(|value| (key.to_owned(), value.clone()))
+        })
+        .collect()
 }
 
 pub(super) fn validate_interval(value: Option<&Value>) -> Result<(), String> {

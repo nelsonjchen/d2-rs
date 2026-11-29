@@ -1498,6 +1498,8 @@ const MAX_SCORING_SCRATCH_BUFFERS: usize = 4;
 thread_local! {
     static USED_SCORING_SCRATCH: std::cell::RefCell<Vec<Vec<bool>>> = const { std::cell::RefCell::new(Vec::new()) };
     static ENDPOINT_SCORING_SCRATCH: std::cell::RefCell<Vec<Vec<SizedRestoredEndpoints>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CLUSTER_ORDER_SCRATCH: std::cell::RefCell<Vec<Vec<Option<NodeId>>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CLUSTER_ABDUCTION_SCRATCH: std::cell::RefCell<Vec<Vec<Option<OwnerAbductionId>>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 trait ScoringScratchElement: Copy + Default + 'static {
     fn pool() -> &'static std::thread::LocalKey<std::cell::RefCell<Vec<Vec<Self>>>>;
@@ -1510,6 +1512,16 @@ impl ScoringScratchElement for bool {
 impl ScoringScratchElement for SizedRestoredEndpoints {
     fn pool() -> &'static std::thread::LocalKey<std::cell::RefCell<Vec<Vec<Self>>>> {
         &ENDPOINT_SCORING_SCRATCH
+    }
+}
+impl ScoringScratchElement for Option<NodeId> {
+    fn pool() -> &'static std::thread::LocalKey<std::cell::RefCell<Vec<Vec<Self>>>> {
+        &CLUSTER_ORDER_SCRATCH
+    }
+}
+impl ScoringScratchElement for Option<OwnerAbductionId> {
+    fn pool() -> &'static std::thread::LocalKey<std::cell::RefCell<Vec<Vec<Self>>>> {
+        &CLUSTER_ABDUCTION_SCRATCH
     }
 }
 #[derive(Debug)]
@@ -5039,7 +5051,7 @@ impl ArenaGraph {
             }};
         }
         macro_rules! inspect_obstruction {
-            ($obstruction:expr) => {{
+            ($obstruction:expr, $geometry:expr) => {{
                 let obstruction = $obstruction;
                 let obstruction_identity = self.route_obstruction_identity(obstruction);
                 if cached_obstructions.is_none()
@@ -5050,11 +5062,8 @@ impl ArenaGraph {
                 {
                     (false, false, false, false, false)
                 } else {
-                    if let Some(obstruction_position) = self.active_node_position(obstruction) {
-                        inspect_obstruction_box!(
-                            obstruction_position,
-                            self.active_node_size(obstruction)
-                        )
+                    if let Some((obstruction_position, obstruction_size)) = $geometry {
+                        inspect_obstruction_box!(obstruction_position, obstruction_size)
                     } else {
                         (false, false, false, false, false)
                     }
@@ -5475,16 +5484,24 @@ impl ArenaGraph {
                         Some(node),
                         obstruction_index
                     )?;
-                    if self
-                        .active_node_position(obstruction)
-                        .is_some_and(|position| {
-                            obstruction_excluded(position, self.active_node_size(obstruction))
-                        })
+                    // Both predicates inspect the same live box after this item's
+                    // poll. Keep its geometry through the ancestry checks.
+                    let geometry = || {
+                        self.active_node_position(obstruction)
+                            .map(|position| (position, self.active_node_size(obstruction)))
+                    };
+                    let obstruction_box = geometry();
+                    if obstruction_box
+                        .is_some_and(|(position, size)| obstruction_excluded(position, size))
                     {
                         continue;
                     }
-                    let (corner_a, corner_b, direct, alternate_a, alternate_b) =
-                        inspect_obstruction!(obstruction);
+                    let hits = inspect_obstruction!(obstruction, obstruction_box);
+                    #[cfg(feature = "diagnostic-traces")]
+                    if crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_EVALUATOR") {
+                        assert_eq!(hits, inspect_obstruction!(obstruction, geometry()));
+                    }
+                    let (corner_a, corner_b, direct, alternate_a, alternate_b) = hits;
                     if super::sized::trace_sized_graph_scope(self)
                         && (crate::internal::trace_env_value("TALA_TRACE_SIZED_PASS").is_none()
                             || crate::internal::trace_env_enabled("TALA_TRACE_SIZED_PASS_ACTIVE"))
@@ -6135,14 +6152,27 @@ impl ArenaGraph {
             let map = self
                 .owner_graph_group_map(receiver, kind)
                 .map_err(owner_score_error)?;
-            let mut vessels = self.owner_group_map_keys(&map).map_err(owner_score_error)?;
-            super::go_sort::sort_by(&mut vessels, |a, b| {
+            let mut vessels = ScoringScratchVec::<Option<NodeId>>::take();
+            self.append_owner_group_map_keys(&map, &mut vessels.0)
+                .map_err(owner_score_error)?;
+            let by_tala_id = |a: &Option<NodeId>, b: &Option<NodeId>| {
                 self.nodes[a.expect("nil cluster vessel").0 as usize].tala_id
                     < self.nodes[b.expect("nil cluster vessel").0 as usize].tala_id
-            });
+            };
+            super::go_sort::sort_by(&mut vessels, by_tala_id);
+            #[cfg(feature = "diagnostic-traces")]
+            let verify = crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_EVALUATOR");
+            #[cfg(feature = "diagnostic-traces")]
+            if verify {
+                let mut prior = self.owner_group_map_keys(&map).map_err(owner_score_error)?;
+                super::go_sort::sort_by(&mut prior, by_tala_id);
+                assert_eq!(&*vessels, prior);
+            }
             if !vessels.is_empty() {
-                let mut records = Vec::new();
-                for (index, vessel) in vessels.into_iter().enumerate() {
+                let mut records = ScoringScratchVec::<Option<OwnerAbductionId>>::take();
+                #[cfg(feature = "diagnostic-traces")]
+                let mut prior = Vec::new();
+                for (index, vessel) in vessels.iter().copied().enumerate() {
                     score_interval!(
                         context,
                         self,
@@ -6162,8 +6192,16 @@ impl ArenaGraph {
                     {
                         // Read each live slot through the borrowed header;
                         // nothing between those reads can call back.
-                        records.extend(header.borrowed_slots());
+                        records.0.extend(header.borrowed_slots());
+                        #[cfg(feature = "diagnostic-traces")]
+                        if verify {
+                            prior.extend(header.borrowed_slots());
+                        }
                     }
+                }
+                #[cfg(feature = "diagnostic-traces")]
+                if verify {
+                    assert_eq!(&*records, prior);
                 }
                 cluster_records = Some(records);
             }
@@ -6172,7 +6210,7 @@ impl ArenaGraph {
         matched.resize(
             cluster_records
                 .as_ref()
-                .map_or(self.sized_edge_abductions.len(), Vec::len),
+                .map_or(self.sized_edge_abductions.len(), |records| records.len()),
             false,
         );
         // These are the three real scratch-slice boundaries in upstream

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Compiled source graph metadata, distinct from the rendered target root.
 use d2_rs_core::{Graph, LayoutResult};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// Formatting Graph.AST populates source-spelling caches on Go's shared AST
 /// nodes. The Rust graph projection was serialized earlier, so copy those
 /// caches back only to references to the same source range and value.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(super) fn apply_formatted_reference_spellings(parts: &mut GraphParts, ast: &Value) {
     fn collect(
         value: &Value,
@@ -64,6 +65,9 @@ pub(super) fn apply_formatted_reference_spellings(parts: &mut GraphParts, ast: &
     }
     let mut spellings = std::collections::BTreeMap::new();
     collect(ast, &mut spellings);
+    if spellings.is_empty() {
+        return;
+    }
     if let Some(objects) = parts.objects.as_array_mut() {
         for object in objects {
             if let Some(references) = object.get_mut("references") {
@@ -76,7 +80,7 @@ pub(super) fn apply_formatted_reference_spellings(parts: &mut GraphParts, ast: &
 pub(super) fn root(graph: &Graph, layout: &LayoutResult) -> Value {
     let mut root = graph.source_root.clone().unwrap_or(Value::Null);
     if let Some(rows_first) = graph.root_grid_row_directed {
-        root["attributes"]["gridRowsFirst"] = json!(rows_first);
+        root["attributes"]["gridRowsFirst"] = Value::from(rows_first);
     }
     if !graph.nodes.is_empty() {
         // LayoutNested initializes a zero box with a nil TopLeft before the
@@ -85,10 +89,10 @@ pub(super) fn root(graph: &Graph, layout: &LayoutResult) -> Value {
         root["box"] =
             json!({"TopLeft":state.top_left,"Width":state.size.width,"Height":state.size.height});
         if let Some(position) = state.label_position {
-            root["labelPosition"] = json!(position.d2_name());
+            root["labelPosition"] = Value::from(position.d2_name());
         }
         if let Some(position) = state.icon_position {
-            root["iconPosition"] = json!(position.d2_name());
+            root["iconPosition"] = Value::from(position.d2_name());
         }
     }
     root
@@ -99,26 +103,79 @@ pub(super) fn theme(id: i64) -> Option<Value> {
     let p = d2_rs_core::theme::palette(id)?;
     let n = p.neutrals;
     let s = p.special_rules;
-    Some(json!({"id":id,"name":theme.name,"colors":{"neutrals":{
-        "n1":n.n1,"n2":n.n2,"n3":n.n3,"n4":n.n4,"n5":n.n5,"n6":n.n6,"n7":n.n7},
-        "b1":p.b1,"b2":p.b2,"b3":p.b3,"b4":p.b4,"b5":p.b5,"b6":p.b6,
-        "aa2":p.aa2,"aa4":p.aa4,"aa5":p.aa5,"ab4":p.ab4,"ab5":p.ab5},
-        "specialRules":{"mono":s.mono,"noCornerRadius":s.no_corner_radius,
-        "outerContainerDoubleBorder":s.outer_container_double_border,"containerDots":s.container_dots,
-        "capsLock":s.caps_lock,"c4":s.c4,"allPaper":s.all_paper}}))
+    let mut neutrals = Map::new();
+    insert_fields(
+        &mut neutrals,
+        &[
+            ("n1", n.n1),
+            ("n2", n.n2),
+            ("n3", n.n3),
+            ("n4", n.n4),
+            ("n5", n.n5),
+            ("n6", n.n6),
+            ("n7", n.n7),
+        ],
+    );
+    let mut colors = Map::new();
+    colors.insert("neutrals".to_owned(), Value::Object(neutrals));
+    insert_fields(
+        &mut colors,
+        &[
+            ("b1", p.b1),
+            ("b2", p.b2),
+            ("b3", p.b3),
+            ("b4", p.b4),
+            ("b5", p.b5),
+            ("b6", p.b6),
+            ("aa2", p.aa2),
+            ("aa4", p.aa4),
+            ("aa5", p.aa5),
+            ("ab4", p.ab4),
+            ("ab5", p.ab5),
+        ],
+    );
+    let mut special_rules = Map::new();
+    insert_fields(
+        &mut special_rules,
+        &[
+            ("mono", s.mono),
+            ("noCornerRadius", s.no_corner_radius),
+            (
+                "outerContainerDoubleBorder",
+                s.outer_container_double_border,
+            ),
+            ("containerDots", s.container_dots),
+            ("capsLock", s.caps_lock),
+            ("c4", s.c4),
+            ("allPaper", s.all_paper),
+        ],
+    );
+    let mut value = Map::new();
+    value.insert("id".to_owned(), Value::from(id));
+    value.insert("name".to_owned(), Value::from(theme.name));
+    value.insert("colors".to_owned(), Value::Object(colors));
+    value.insert("specialRules".to_owned(), Value::Object(special_rules));
+    Some(Value::Object(value))
+}
+
+fn insert_fields<T: Copy + Into<Value>>(map: &mut Map<String, Value>, fields: &[(&str, T)]) {
+    for &(name, value) in fields {
+        map.insert(name.to_owned(), value.into());
+    }
 }
 
 pub(super) fn objects(
     graph: &Graph,
     layout: &LayoutResult,
     labels: &std::collections::BTreeMap<d2_rs_core::NodeId, String>,
+    object_order: &[d2_rs_core::NodeId],
     document_root: bool,
 ) -> Result<Value, String> {
     use d2_rs_core::{LabelPosition, ShapeKind};
-    let mut rows = Vec::new();
-    for id in d2_rs_render::source_graph_object_order(graph) {
+    let mut rows = Vec::with_capacity(object_order.len());
+    for &id in object_order {
         let node = graph.node(id).ok_or("missing compiled object")?;
-        let mut value = graph
+        let source = graph
             .source_metadata
             .as_ref()
             .and_then(|m| m.objects.get(&id))
@@ -127,23 +184,30 @@ pub(super) fn objects(
                     "compiled object has no source metadata: {}",
                     node.external_id
                 )
-            })?
-            .to_json();
+            })?;
+        // The compiler has already projected every field except references.
+        // Append those in the same slot as SourceObject's flatten serializer.
+        let mut value = source.value.clone();
+        if !source.references.is_empty() {
+            value["references"] =
+                serde_json::to_value(&source.references).expect("source references are JSON");
+        }
+        debug_assert_eq!(value, source.to_json());
         if let Some(rows_first) = graph
             .grid_row_directed
             .get(id.0 as usize)
             .copied()
             .flatten()
         {
-            value["attributes"]["gridRowsFirst"] = json!(rows_first);
+            value["attributes"]["gridRowsFirst"] = Value::from(rows_first);
         }
         if let Some(label) = labels.get(&id) {
-            value["attributes"]["label"]["value"] = json!(label);
+            value["attributes"]["label"]["value"] = Value::String(label.clone());
         }
         // d2layouts.FitToGraph replaces the compiler's cloud ratio with the
         // nested grid root's ratio (d2layouts.go:848), as the exporter does.
         if let Some(ratio) = layout.content_aspect_ratios.get(&id) {
-            value["contentAspectRatio"] = json!(ratio);
+            value["contentAspectRatio"] = Value::from(*ratio);
         }
         let rect = layout.boxes.get(&id);
         let size = rect.map(|r| r.size).unwrap_or(node.size);
@@ -193,7 +257,7 @@ pub(super) fn objects(
             || (span_scalars && node.label_position != LabelPosition::Unset))
             && position != LabelPosition::Unset
         {
-            value["labelPosition"] = json!(position.d2_name());
+            value["labelPosition"] = Value::from(position.d2_name());
         }
         let icon_position = state
             .and_then(|s| s.icon_position)
@@ -201,14 +265,14 @@ pub(super) fn objects(
             .filter(|p| *p != LabelPosition::Unset);
         if value["attributes"].get("icon").is_some() {
             if let Some(position) = icon_position {
-                value["iconPosition"] = json!(position.d2_name());
+                value["iconPosition"] = Value::from(position.d2_name());
             } else if node.shape == ShapeKind::Image && state.is_some_and(|s| s.font_size_committed)
             {
                 // TALA's object patch commits even an unset image icon position.
-                value["iconPosition"] = json!("");
+                value["iconPosition"] = Value::from("");
             }
         }
-        value["zIndex"] = json!(d2_rs_render::source_graph_object_z_index(graph, id));
+        value["zIndex"] = Value::from(d2_rs_render::source_graph_object_z_index(graph, id));
         rows.push(value);
     }
     Ok(
@@ -221,7 +285,7 @@ pub(super) fn objects(
         {
             Value::Null
         } else {
-            json!(rows)
+            Value::Array(rows)
         },
     )
 }
@@ -250,9 +314,9 @@ pub(super) fn edges(graph: &Graph, layout: &LayoutResult) -> Result<Value, Strin
             .get(id.0 as usize)
             .copied()
             .unwrap_or_default();
-        value["src_arrow"] = json!(arrows.source);
-        value["dst_arrow"] = json!(arrows.target);
-        value["isCurve"] = json!(layout.route_is_curve(graph, id));
+        value["src_arrow"] = Value::from(arrows.source);
+        value["dst_arrow"] = Value::from(arrows.target);
+        value["isCurve"] = Value::from(layout.route_is_curve(graph, id));
         if let Some(route) = layout.routes.get(&id).filter(|r| !r.is_empty()) {
             value["route"] = json!(route);
         }
@@ -260,10 +324,10 @@ pub(super) fn edges(graph: &Graph, layout: &LayoutResult) -> Result<Value, Strin
         // SetDimensions mutates Label.Value (ApplyTextTransform). The compiler
         // projection retains the original scalar for its pre-measurement API.
         if let Some(label) = label {
-            value["attributes"]["label"]["value"] = json!(label.text);
+            value["attributes"]["label"]["value"] = Value::String(label.text.clone());
         }
         if let Some(label) = label.filter(|l| l.position != LabelPosition::Unset) {
-            value["labelPosition"] = json!(label.position.d2_name());
+            value["labelPosition"] = Value::from(label.position.d2_name());
         }
         let authored = graph
             .d2_edge_validation
@@ -276,7 +340,7 @@ pub(super) fn edges(graph: &Graph, layout: &LayoutResult) -> Result<Value, Strin
             authored
         };
         if let Some(percentage) = percentage {
-            value["labelPercentage"] = json!(percentage);
+            value["labelPercentage"] = Value::from(percentage);
         }
         let columns = graph
             .edge_table_columns
@@ -284,44 +348,49 @@ pub(super) fn edges(graph: &Graph, layout: &LayoutResult) -> Result<Value, Strin
             .copied()
             .unwrap_or_default();
         if let Some(column) = columns.source {
-            value["srcTableColumnIndex"] = json!(column);
+            value["srcTableColumnIndex"] = Value::from(column);
         }
         if let Some(column) = columns.target {
-            value["dstTableColumnIndex"] = json!(column);
+            value["dstTableColumnIndex"] = Value::from(column);
         }
-        value["zIndex"] = json!(d2_rs_render::source_graph_edge_z_index(graph, edge));
+        value["zIndex"] = Value::from(d2_rs_render::source_graph_edge_z_index(graph, edge));
         rows.push(value);
     }
     for line in &layout.sequence_lifelines {
-        let actor = graph
-            .source_metadata
-            .as_ref()
-            .and_then(|m| m.objects.get(&line.actor))
-            .ok_or("lifeline has no source actor")?;
-        let mut style = json!({"strokeWidth":{"value":"2"},"strokeDash":{"value":"6"}});
-        for name in ["stroke", "strokeDash"] {
-            if let Some(value) = actor.value["attributes"]["style"].get(name) {
-                style[name] = value.clone();
-            }
-        }
-        rows.push(json!({"index":0,"isCurve":false,"route":line.route,"src_arrow":false,"dst_arrow":false,
-            "attributes":{"label":{"value":""},"labelDimensions":{"width":0,"height":0},"style":style,
-            "iconStyle":{},"near_key":null,"shape":{"value":""},"direction":{"value":""},"constraint":null},"zIndex":1}));
+        rows.push(sequence_lifeline(graph, line)?);
     }
     Ok(
         if rows.is_empty() && layout.source_edge_storage != d2_rs_core::SourceEdgeStorage::Allocated
         {
             Value::Null
         } else {
-            json!(rows)
+            Value::Array(rows)
         },
     )
 }
 
-fn legend(graph: &Graph) -> Result<Option<Value>, String> {
-    let Some(legend) = &graph.legend else {
-        return Ok(None);
-    };
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn sequence_lifeline(graph: &Graph, line: &d2_rs_core::SequenceLifeline) -> Result<Value, String> {
+    let actor = graph
+        .source_metadata
+        .as_ref()
+        .and_then(|m| m.objects.get(&line.actor))
+        .ok_or("lifeline has no source actor")?;
+    let mut style = json!({"strokeWidth":{"value":"2"},"strokeDash":{"value":"6"}});
+    for name in ["stroke", "strokeDash"] {
+        if let Some(value) = actor.value["attributes"]["style"].get(name) {
+            style[name] = value.clone();
+        }
+    }
+    Ok(
+        json!({"index":0,"isCurve":false,"route":line.route,"src_arrow":false,"dst_arrow":false,
+        "attributes":{"label":{"value":""},"labelDimensions":{"width":0,"height":0},"style":style,
+        "iconStyle":{},"near_key":null,"shape":{"value":""},"direction":{"value":""},"constraint":null},"zIndex":1}),
+    )
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn legend(legend: &d2_rs_core::Legend) -> Result<Value, String> {
     let Some(source) = &legend.source_graph else {
         return Err("compiled legend has no source graph".into());
     };
@@ -372,41 +441,37 @@ fn legend(graph: &Graph) -> Result<Option<Value>, String> {
     let visible: std::collections::BTreeSet<_> =
         legend.shapes.iter().filter_map(|s| s.source_node).collect();
     let ids = d2_rs_render::source_graph_object_order(&source.graph);
-    let all_objects = objects(&source.graph, &layout, &source.labels, false)?;
+    let all_objects = match objects(&source.graph, &layout, &source.labels, &ids, false)? {
+        Value::Array(objects) => objects,
+        _ => Vec::new(),
+    };
     let objects: Vec<_> = all_objects
-        .as_array()
         .into_iter()
-        .flatten()
         .zip(ids)
         .filter(|(_, id)| visible.contains(id))
-        .map(|(v, _)| {
-            let mut v = v.clone();
-            v["zIndex"] = json!(0);
+        .map(|(mut v, _)| {
+            v["zIndex"] = Value::from(0);
             v
         })
         .collect();
-    let all_edges = edges(&source.graph, &layout)?;
-    let edges: Vec<_> = all_edges
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|v| {
-            let mut v = v.clone();
-            v["zIndex"] = json!(0);
-            v
-        })
-        .collect();
+    let mut edges = match edges(&source.graph, &layout)? {
+        Value::Array(edges) => edges,
+        _ => Vec::new(),
+    };
+    for edge in &mut edges {
+        edge["zIndex"] = Value::from(0);
+    }
     let mut value = json!({});
     if !legend.label.is_empty() {
         value["label"] = json!(legend.label);
     }
     if !objects.is_empty() {
-        value["objects"] = json!(objects);
+        value["objects"] = Value::Array(objects);
     }
     if !edges.is_empty() {
-        value["edges"] = json!(edges);
+        value["edges"] = Value::Array(edges);
     }
-    Ok(Some(value))
+    Ok(value)
 }
 
 /// The computed parts of `Graph`'s source projection. The caller serializes
@@ -421,12 +486,13 @@ pub(super) fn graph(
     graph: &Graph,
     layout: &LayoutResult,
     labels: &std::collections::BTreeMap<d2_rs_core::NodeId, String>,
+    object_order: &[d2_rs_core::NodeId],
     document_root: bool,
 ) -> Result<GraphParts, String> {
     Ok(GraphParts {
-        objects: objects(graph, layout, labels, document_root)?,
+        objects: objects(graph, layout, labels, object_order, document_root)?,
         edges: edges(graph, layout)?,
-        legend: legend(graph)?,
+        legend: graph.legend.as_ref().map(legend).transpose()?,
     })
 }
 

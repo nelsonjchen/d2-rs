@@ -718,9 +718,11 @@ impl Preflight<'_, '_> {
         children: &mut Vec<NodeId>,
     ) -> Result<(), Error> {
         if node.is_none() || node.is_some_and(|id| self.graph.nodes[id.0 as usize].is_container) {
-            if let Some(header) = self.graph.containers.get_header(&node) {
-                children.extend(header.require_nodes());
-            }
+            self.graph.containers.with_header_entry(&node, |header| {
+                if let Some(header) = header {
+                    header.for_each_node(|child| children.push(child));
+                }
+            });
         }
         if let Some(node) = node {
             if self.graph.owner_is_cluster_vessel(node) {
@@ -730,26 +732,22 @@ impl Preflight<'_, '_> {
                         self.graph.nodes[node.0 as usize].tala_id
                     )));
                 };
-                children.extend(
-                    self.graph
-                        .owner_group(group)
-                        .expect("owning cluster")
-                        .read_fields()
-                        .nodes
-                        .copied_nodes(),
-                );
+                self.graph
+                    .owner_group(group)
+                    .expect("owning cluster")
+                    .read_fields()
+                    .nodes
+                    .for_each_node(|child| children.push(child));
             }
         }
         if let Some(group) = self.view().sequences.get(node) {
             let group = group.ok_or_else(|| nil("sequence record"))?;
-            children.extend(
-                self.graph
-                    .owner_group(group)
-                    .expect("owning sequence")
-                    .read_fields()
-                    .nodes
-                    .copied_nodes(),
-            );
+            self.graph
+                .owner_group(group)
+                .expect("owning sequence")
+                .read_fields()
+                .nodes
+                .for_each_node(|child| children.push(child));
         }
         Ok(())
     }
@@ -769,12 +767,7 @@ impl Preflight<'_, '_> {
                 None => (Some(root), u32::MAX),
                 Some(node) => (this.node_slot(node), node.0),
             };
-            let root_start = self
-                .graph
-                .containers
-                .get_header(&None)
-                .is_some()
-                .then_some(None);
+            let root_start = self.graph.containers.contains_key(&None).then_some(None);
             for start in root_start
                 .into_iter()
                 .chain(starts.iter().map(|&node| Some(node)))

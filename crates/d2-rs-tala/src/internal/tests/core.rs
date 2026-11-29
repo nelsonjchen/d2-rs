@@ -3072,6 +3072,75 @@ fn place_trees_appends_nodes_in_reconnect_preorder_not_arena_order() {
 }
 
 #[test]
+fn branching_tree_trials_reject_movement_past_the_fixed_origin() {
+    // Measured node sizes from Go v0.10.0 for C {height: 250},
+    // A -> B, A -> C, C -> E with A fixed at (500, 500).
+    // trees/layout.go placeAtOrientationGuarded rejects the Top trial:
+    // its leaf E reaches y = -16. The Right trial wins instead.
+    let mut input = Graph::default();
+    let c = input.add_node(node("C", 49.0, 250.0));
+    let mut a = node("A", 56.0, 66.0);
+    let anchor = Point { x: 500.0, y: 500.0 };
+    a.locked_position = Some(anchor);
+    let a = input.add_node(a);
+    let b = input.add_node(node("B", 54.0, 66.0));
+    let e = input.add_node(node("E", 52.0, 66.0));
+    for (source, target) in [(a, b), (a, c), (c, e)] {
+        let edge = input.add_edge(Edge { source, target });
+        input.set_edge_arrows(
+            edge,
+            EdgeArrows {
+                source: false,
+                target: true,
+            },
+        );
+    }
+
+    let mut arena = ArenaGraph::from_input(&input);
+    arena.preprocess_trees();
+    arena.set_position(a, anchor);
+    arena.place_trees(&[a]);
+
+    assert_eq!(arena.tree_routing_nodes[&e].orientation, Orientation::Right);
+    assert_eq!(arena.position(e), Some(Point { x: 810.0, y: 604.0 }));
+}
+
+#[test]
+fn branching_tree_trials_reserve_outside_icons_with_reconnected_siblings() {
+    // Measured node sizes from Go v0.10.0 for C -> E and C -> F
+    // with an automatic icon on E and an outside-right-top icon on F.
+    // reconnectTreeGuarded restores both siblings before the trial bounds,
+    // so F reserves 64 px and the Top trial wins the aspect-ratio tie.
+    let mut input = Graph::default();
+    let mut e = node("E", 73.0, 30.0);
+    e.has_icon = true;
+    let e = input.add_node(e);
+    let mut f = node("F", 78.0, 92.0);
+    f.has_icon = true;
+    f.icon_position = Some(LabelPosition::OutsideRightTop);
+    let f = input.add_node(f);
+    let c = input.add_node(node("C", 54.0, 66.0));
+    for target in [e, f] {
+        let edge = input.add_edge(Edge { source: c, target });
+        input.set_edge_arrows(
+            edge,
+            EdgeArrows {
+                source: false,
+                target: true,
+            },
+        );
+    }
+
+    let mut arena = ArenaGraph::from_input(&input);
+    arena.preprocess_trees();
+    arena.set_position(c, Point::default());
+    arena.place_trees(&[c]);
+
+    assert_eq!(arena.tree_routing_nodes[&f].orientation, Orientation::Top);
+    assert_eq!(arena.position(f), Some(Point { x: -97.0, y: -192.0 }));
+}
+
+#[test]
 fn placement_scope_replays_restored_tree_edges_after_retained_endpoint_edges() {
     let mut input = Graph::default();
     let container = input.add_node(node("container", 200.0, 200.0));
@@ -3808,26 +3877,25 @@ fn branching_tree_copyback_positions_labels_and_publishes_owner_order() {
 
     let mut placed = owner.clone();
     placed.place_trees(&[sentinel]);
-    for (edge_id, child) in [(left_edge, left), (right_edge, right)] {
+    // Go v0.10.0 trees/layout.go placeTree tries all four orientations.
+    // Every trial crosses the fixed origin here, so the aspect-ratio tie
+    // break selects Left. trees/geometry.go positionEdgeLabels then measures
+    // in Bottom coordinates and mirrors the horizontal label positions.
+    assert_eq!(placed.tree_routing_nodes[&root].orientation, Orientation::Left);
+    assert_eq!(
+        placed.position(root),
+        Some(Point { x: -200.0, y: 0.0 })
+    );
+    for (edge_id, position) in [
+        (left_edge, LabelPosition::UnlockedTop),
+        (right_edge, LabelPosition::UnlockedBottom),
+    ] {
         let label = placed.edge_records[edge_id.0 as usize]
             .label
             .as_ref()
             .unwrap();
-        let child_position = placed.position(child).unwrap();
-        let root_position = placed.position(root).unwrap();
-        let dx = child_position.x + 50.0 - (root_position.x + 50.0);
-        let dy = child_position.y - (root_position.y + 60.0);
-        let total_length = dx.abs() + dy;
-        let expected_percentage = (total_length - (dy - 50.0) * 0.5) / total_length;
-        assert_eq!(label.percentage, expected_percentage);
-        assert_eq!(
-            label.position,
-            if dx < 0.0 {
-                LabelPosition::UnlockedBottom
-            } else {
-                LabelPosition::UnlockedTop
-            }
-        );
+        assert_eq!(label.percentage, 145.0 / 185.0);
+        assert_eq!(label.position, position);
     }
 
     // The temporary graph reconnects edges root-first, while Graph.placeNodes

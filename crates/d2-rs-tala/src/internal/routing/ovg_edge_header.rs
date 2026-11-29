@@ -27,9 +27,58 @@ impl SlotValue for usize {
         *self
     }
 }
+
+const FIRST_EDGE_CAPACITY: usize = 4;
+const EDGE_LISTS_PER_SLAB: usize = 256;
+type InitialList<S> = GoCell<[Option<S>; FIRST_EDGE_CAPACITY]>;
+type EdgeListSlab<S> = [InitialList<S>; EDGE_LISTS_PER_SLAB];
+type GrownList<S> = GoCell<Box<[Option<S>]>>;
+
+/// ovg.go newEdgeList. Each list has its own cell so borrowing a list
+/// leaves every other list in the chunk available for independent access.
+#[derive(Debug)]
+pub(super) struct EdgeListSlabCursor<S> {
+    slab: Option<Arc<EdgeListSlab<S>>>,
+    next: u16,
+}
+impl<S> Default for EdgeListSlabCursor<S> {
+    fn default() -> Self {
+        Self {
+            slab: None,
+            next: 0,
+        }
+    }
+}
+impl<S> Clone for EdgeListSlabCursor<S> {
+    fn clone(&self) -> Self {
+        // A cloned build shares existing headers and carves fresh lists.
+        Self::default()
+    }
+}
+impl<S> EdgeListSlabCursor<S> {
+    fn carve(&mut self) -> EdgeBacking<S> {
+        if self.slab.is_none() || usize::from(self.next) == EDGE_LISTS_PER_SLAB {
+            self.slab = Some(Arc::new(std::array::from_fn(|_| {
+                GoCell::new(std::array::from_fn(|_| None))
+            })));
+            self.next = 0;
+        }
+        let slab = self.slab.clone().expect("current OVG edge-list chunk");
+        let index = self.next;
+        self.next += 1;
+        EdgeBacking::Slab(slab, index)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum EdgeBacking<S> {
+    Slab(Arc<EdgeListSlab<S>>, u16),
+    Grown(Arc<GrownList<S>>),
+}
+
 #[derive(Debug)]
 pub(super) struct EdgeHeader<T: SlotValue = usize> {
-    backing: Option<Arc<GoCell<Box<[Option<T::Stored>]>>>>,
+    backing: Option<EdgeBacking<T::Stored>>,
     owner: Weak<ObjectRoot>,
     retained_owner: Option<Arc<ObjectRoot>>,
     // Header counts are OVG edge-slot counts; u32 keeps the header (and so
@@ -82,33 +131,48 @@ impl<T: SlotValue> EdgeHeader<T> {
     }
     pub(super) fn get(&self, index: usize) -> Option<T> {
         assert!(index < self.len(), "OVG edge slice index out of range");
-        self.backing
-            .as_ref()
-            .unwrap()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[index]
-            .as_ref()
-            .map(|value| {
+        self.with_slots(|slots| {
+            slots[index].as_ref().map(|value| {
                 T::retained(
                     value,
                     self.retained_owner.clone().or_else(|| self.owner.upgrade()),
                 )
             })
+        })
     }
-    pub(super) fn push(&mut self, edge: T) {
+
+    pub(super) fn push(&mut self, edge: T, cursor: &mut EdgeListSlabCursor<T::Stored>) {
         if self.len == self.capacity {
-            let capacity = crate::internal::container_slices::go127_pointer_growth_capacity(
-                self.capacity(),
-                self.len() + 1,
-            )
-            .expect("OVG edge pointer slice capacity");
-            let mut slots = vec![None; capacity].into_boxed_slice();
-            let len = self.len();
-            match self.backing.take().map(Arc::try_unwrap) {
-                // No other header aliases the old array, so nothing can
-                // observe it after growth: move its live slots instead of
-                // copying each handle and dropping the original.
-                Some(Ok(old)) => {
+            if self.backing.is_none() {
+                self.backing = Some(cursor.carve());
+                self.capacity = FIRST_EDGE_CAPACITY as u32;
+            } else {
+                self.grow();
+            }
+        }
+        self.write_slot(self.len(), Some(edge.into_stored()));
+        self.len += 1;
+    }
+
+    fn grow(&mut self) {
+        let len = self.len();
+        let capacity = crate::internal::container_slices::go127_pointer_growth_capacity(
+            self.capacity(),
+            len + 1,
+        )
+        .expect("OVG edge pointer slice capacity");
+        let mut slots = vec![None; capacity].into_boxed_slice();
+        match self.backing.take().expect("full OVG edge list") {
+            // Other headers can still refer to this list in the slab.
+            EdgeBacking::Slab(slab, index) => {
+                let old = slab[usize::from(index)]
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                slots[..len].clone_from_slice(&old[..len]);
+            }
+            EdgeBacking::Grown(backing) => match Arc::try_unwrap(backing) {
+                // A unique backing can move its slots without copying handles.
+                Ok(old) => {
                     let old = old
                         .into_inner()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -117,34 +181,43 @@ impl<T: SlotValue> EdgeHeader<T> {
                         *slot = value;
                     }
                 }
-                // A retained copy's stored form is the slot itself; copy
-                // straight from one borrow of the shared old backing.
-                Some(Err(old)) => {
+                Err(old) => {
                     let old = old
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for (slot, value) in slots.iter_mut().zip(&old[..len]) {
-                        slot.clone_from(value);
-                    }
+                    slots[..len].clone_from_slice(&old[..len]);
                 }
-                None => {}
-            }
-            self.backing = Some(Arc::new(GoCell::new(slots)));
-            self.capacity = u32::try_from(capacity).expect("OVG edge pointer slice capacity");
+            },
         }
-        self.backing
-            .as_ref()
-            .unwrap()
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[self.len()] =
-            Some(edge.into_stored());
-        self.len += 1;
+        self.backing = Some(EdgeBacking::Grown(Arc::new(GoCell::new(slots))));
+        self.capacity = u32::try_from(capacity).expect("OVG edge pointer slice capacity");
+    }
+
+    fn write_slot(&self, index: usize, value: Option<T::Stored>) {
+        match self.backing.as_ref().expect("allocated OVG edge list") {
+            EdgeBacking::Slab(slab, offset) => {
+                slab[usize::from(*offset)]
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)[index] = value;
+            }
+            EdgeBacking::Grown(backing) => {
+                backing
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)[index] = value;
+            }
+        }
     }
     /// Borrow slots for a walk that neither mutates the backing nor invokes
     /// caller callbacks. The caller keeps the owning OVG node/root alive.
     pub(super) fn with_slots<R>(&self, read: impl FnOnce(&[Option<T::Stored>]) -> R) -> R {
         match &self.backing {
-            Some(backing) => {
+            Some(EdgeBacking::Slab(slab, index)) => {
+                let slots = slab[usize::from(*index)]
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                read(&slots[..self.len()])
+            }
+            Some(EdgeBacking::Grown(backing)) => {
                 let slots = backing
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -160,11 +233,7 @@ impl<T: SlotValue> EdgeHeader<T> {
     #[cfg(test)]
     pub(super) fn set(&self, index: usize, edge: Option<T>) {
         assert!(index < self.len());
-        self.backing
-            .as_ref()
-            .unwrap()
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[index] = edge.map(|v| v.stored());
+        self.write_slot(index, edge.map(T::into_stored));
     }
 }
 impl<T: SlotValue + serde::Serialize> serde::Serialize for EdgeHeader<T> {
@@ -187,21 +256,22 @@ mod tests {
     use super::*;
     #[test]
     fn captured_range_reads_live_slots_and_keeps_its_length_after_append() {
+        let mut cursor = EdgeListSlabCursor::default();
         let mut current = EdgeHeader::default();
-        current.push(10);
-        current.push(20);
-        current.push(30);
+        current.push(10, &mut cursor);
+        current.push(20, &mut cursor);
+        current.push(30, &mut cursor);
         let captured = current.clone();
         assert_eq!(captured.iter_slots().next(), Some(Some(10)));
         current.set(1, Some(99));
         assert_eq!(captured.iter_slots().nth(1), Some(Some(99)));
-        current.push(40);
+        current.push(40, &mut cursor);
         assert_eq!(captured.len(), 3);
         assert_eq!(current.len(), 4);
         // Growth replaces the current backing, while the captured header keeps
         // the earlier allocation and remains independently writable.
         let old = current.clone();
-        current.push(50);
+        current.push(50, &mut cursor);
         current.set(0, None);
         assert_eq!(old.iter_slots().next(), Some(Some(10)));
         assert_eq!(current.iter_slots().next(), Some(None));
@@ -213,6 +283,7 @@ mod tests {
     /// a header captured before growth keeps the old contents.
     #[test]
     fn growth_preserves_slots_whether_or_not_the_backing_is_aliased() {
+        let mut cursor = EdgeListSlabCursor::default();
         let mut unaliased = EdgeHeader::<usize>::default();
         let mut aliased = EdgeHeader::<usize>::default();
         let mut captures = Vec::new();
@@ -220,8 +291,8 @@ mod tests {
             if aliased.len() == aliased.capacity() {
                 captures.push((aliased.clone(), aliased.len()));
             }
-            unaliased.push(value);
-            aliased.push(value);
+            unaliased.push(value, &mut cursor);
+            aliased.push(value, &mut cursor);
             assert_eq!(unaliased.len(), aliased.len());
             assert_eq!(unaliased.capacity(), aliased.capacity());
             assert_eq!(
@@ -239,5 +310,28 @@ mod tests {
                 (0..len).map(Some).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn initial_lists_are_independent_and_survive_cursor_rollover() {
+        let mut cursor = EdgeListSlabCursor::default();
+        let mut first = EdgeHeader::<usize>::default();
+        first.push(10, &mut cursor);
+        assert_eq!(first.capacity(), FIRST_EDGE_CAPACITY);
+
+        let mut neighbor = EdgeHeader::<usize>::default();
+        neighbor.push(20, &mut cursor);
+        first.with_slots(|slots| {
+            neighbor.set(0, Some(21));
+            assert_eq!(slots, &[Some(10)]);
+        });
+
+        for _ in 2..=EDGE_LISTS_PER_SLAB {
+            let mut list = EdgeHeader::<usize>::default();
+            list.push(30, &mut cursor);
+        }
+        drop(cursor);
+        assert_eq!(first.get(0), Some(10));
+        assert_eq!(neighbor.get(0), Some(21));
     }
 }

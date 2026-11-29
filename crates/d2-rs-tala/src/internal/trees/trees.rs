@@ -1934,15 +1934,27 @@ impl ArenaGraph {
         }
     }
 
-    fn reconnect_tree_edge_order(&mut self, tree: &PlacementTree) {
-        if let Some(edge) = tree.sentinel_edge
-            && !self.edge_order.contains(&edge)
-        {
-            self.reconnect_edge_adjacency_order(edge);
-            self.edge_order.push(edge);
+    fn reconnect_placement_tree(&mut self, tree: &PlacementTree, component: &BTreeSet<NodeId>) {
+        if let Some(edge) = tree.sentinel_edge {
+            // Go reconnects the children to Containers before measuring the
+            // trial bounds. A fixed outside icon reserves the painted size
+            // only when that live container has one node.
+            if !component.contains(&tree.node)
+                && !self.containers.with_header_entry(&None, |siblings| {
+                    siblings.is_some_and(|siblings| {
+                        siblings.iter_slots().any(|node| node == Some(tree.node))
+                    })
+                })
+            {
+                self.containers.append_node(None, tree.node);
+            }
+            if !self.edge_order.contains(&edge) {
+                self.reconnect_edge_adjacency_order(edge);
+                self.edge_order.push(edge);
+            }
         }
         for child in &tree.children {
-            self.reconnect_tree_edge_order(child);
+            self.reconnect_placement_tree(child, component);
         }
     }
 
@@ -2280,18 +2292,20 @@ impl ArenaGraph {
         let mut current_best_distance = (border_position - root_position).abs();
         self.move_placement_tree(tree, orientation, 0.0, border_position);
 
-        if let Some(origin) =
-            self.container_fixed_origin(self.nodes[tree.node.0 as usize].container)
-        {
-            if std::iter::once(tree.node)
-                .chain(descendants.iter().copied())
-                .any(|node| {
-                    self.position(node)
-                        .is_some_and(|position| position.x < origin.x || position.y < origin.y)
-                })
-            {
-                current_best_distance = f64::INFINITY;
-            }
+        let fixed_origin = self.container_fixed_origin(self.nodes[tree.node.0 as usize].container);
+        let tree_crosses_fixed_origin = |graph: &Self| {
+            fixed_origin.is_some_and(|origin| {
+                std::iter::once(tree.node)
+                    .chain(descendants.iter().copied())
+                    .any(|node| {
+                        graph
+                            .position(node)
+                            .is_some_and(|position| position.x < origin.x || position.y < origin.y)
+                    })
+            })
+        };
+        if tree_crosses_fixed_origin(self) {
+            current_best_distance = f64::INFINITY;
         }
 
         let mut obstacles = active_nodes
@@ -2314,6 +2328,11 @@ impl ArenaGraph {
             let existing_exact = self.exact_overlap_pairs();
             let mut trial = self.clone();
             trial.move_placement_tree(tree, orientation, current_best_position, obstacle);
+            // Go rejects a trial still outside the fixed origin even when
+            // the attempted movement brought the tree closer to its root.
+            if tree_crosses_fixed_origin(&trial) {
+                continue;
+            }
             if crate::internal::trace_env_enabled("TALA_TRACE_TREE_CANDIDATES")
                 && self.nodes[tree.node.0 as usize].tala_id == 3463334650
             {
@@ -2652,10 +2671,7 @@ impl ArenaGraph {
         let mut active_nodes = component_set.clone();
         let mut placed = BTreeMap::<NodeId, Vec<Orientation>>::new();
         for tree in &mut trees {
-            // Recovered `reconnectTree` appends the root edge and then walks
-            // child trees recursively before `placeTree` evaluates any
-            // orientation.
-            self.reconnect_tree_edge_order(tree);
+            self.reconnect_placement_tree(tree, &component_set);
             let existing = placed.entry(tree.node).or_default().clone();
             let orientation = self.place_one_tree(tree, &existing, &mut active_nodes);
             placed.entry(tree.node).or_default().push(orientation);
@@ -2685,14 +2701,6 @@ impl ArenaGraph {
             }
             if !self.node_order.contains(&node) {
                 self.node_order.push(node);
-            }
-            if !self
-                .containers
-                .get(&None)
-                .unwrap_or_default()
-                .contains(&node)
-            {
-                self.containers.append_node(None, node);
             }
         }
         // reconnectTree changes component membership before CombineSubgraphs;

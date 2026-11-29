@@ -627,15 +627,21 @@ fn refit_descendant_children(
     }
     if let PackingNodeRef::Node(node) = node {
         if graph.nodes[node.0 as usize].is_container {
-            children.extend(
-                graph
-                    .containers
-                    .get(&Some(node))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .rev()
-                    .map(|n| graph.packing_effective_node(n)),
-            );
+            // Snapshot the whole header before resolving the effective
+            // nodes, as before. Reuse the walk's child buffer for its slots.
+            let start = children.len();
+            graph.containers.with_header_entry(&Some(node), |header| {
+                if let Some(header) = header {
+                    header.for_each_node(|child| children.push(PackingNodeRef::Node(child)));
+                }
+            });
+            children[start..].reverse();
+            for child in &mut children[start..] {
+                let PackingNodeRef::Node(id) = *child else {
+                    unreachable!("unprojected container child")
+                };
+                *child = graph.packing_effective_node(id);
+            }
         }
     }
 }

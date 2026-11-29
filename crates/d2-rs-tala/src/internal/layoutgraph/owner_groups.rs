@@ -282,6 +282,11 @@ impl SharedOwnerGroupMap {
                 .collect()
         })
     }
+    pub(super) fn append_keys(&self, keys: &mut Vec<Option<NodeId>>) {
+        if let Some(entries) = &self.entries {
+            keys.extend(entries.read().expect("group map").keys().copied());
+        }
+    }
     /// Retain the selected map, loading each live value before the caller's
     /// Step. Deleted unvisited entries are skipped. This does not qualify Go's
     /// unspecified multi-key traversal order or insertion visibility.

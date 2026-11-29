@@ -120,10 +120,10 @@ fn shape(value: crate::HashShape) -> TargetShape {
                 .collect::<Vec<_>>()
                 .into()
         }),
-        content_aspect_ratio: value
-            .content_aspect_ratio
-            .filter(|v| v.0.is_finite())
-            .map(float),
+        // d2exporter copies obj.ContentAspectRatio as is; a NaN or infinite
+        // ratio reaches d2target render validation, which rejects it.
+        // Unlike float above, keep a nonfinite ratio for validation to report.
+        content_aspect_ratio: value.content_aspect_ratio.map(|ratio| GoFloat(ratio.0)),
         label: value.label,
         font_size: value.font_size,
         font_family: value.font_family,
@@ -292,15 +292,21 @@ mod tests {
         value.stroke_dash = crate::GoFloat(-0.0);
         value.content_aspect_ratio = Some(crate::GoFloat(f64::INFINITY));
         value.fields = Some(Vec::new());
-        let target = shape(value);
+        let mut target = shape(value);
         assert_eq!(target.opacity.0.to_bits(), 0.0_f64.to_bits());
         assert_eq!(target.stroke_dash.0.to_bits(), (-0.0_f64).to_bits());
-        assert!(target.content_aspect_ratio.is_none());
+        assert!(
+            target
+                .content_aspect_ratio
+                .is_some_and(|ratio| ratio.0 == f64::INFINITY)
+        );
+        // As with json.Marshal, a nonfinite ratio cannot be encoded.
+        assert!(serde_json::to_value(&target).is_err());
+        target.content_aspect_ratio = None;
         // Omitted classes stay nil; explicitly allocated empty members stay [].
         let json = serde_json::to_value(target).unwrap();
         assert!(json.get("classes").is_none());
         assert_eq!(json["fields"], serde_json::json!([]));
-        assert!(json.get("contentAspectRatio").is_none());
     }
 }
 

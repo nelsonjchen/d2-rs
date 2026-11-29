@@ -126,10 +126,22 @@ impl ArenaGraph {
                     projected.is_multiple = false;
                     projected.loop_offsets = None;
                 }
-                Some(projected)
+                Some((node, projected))
             })
             .collect::<Vec<_>>();
-        Self::external_node_bounds(&projected)
+        let boxes = projected
+            .iter()
+            .map(|(_, node)| Some((node, node.position?)))
+            .collect::<Option<Vec<_>>>()?;
+        // Nodes.BoundingBox passes the cluster as allNodes, but
+        // Node.OutsideIconReserve counts the owner's whole container in
+        // n.Graph.Containers, not the cluster: a lone node of a cluster in a
+        // shared container still reserves MaxIconSize.
+        Some(Self::positioned_node_bounds(
+            &boxes,
+            true,
+            |index, node, position| self.outside_icon_reserve(projected[index].0, node, position),
+        ))
     }
 
     pub(super) fn node_set_center(&self, nodes: &[NodeId]) -> Point {

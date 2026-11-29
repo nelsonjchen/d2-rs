@@ -1386,6 +1386,7 @@ struct SourceOptions {
 }
 
 #[derive(Default, serde::Deserialize)]
+#[cfg_attr(debug_assertions, derive(Debug, PartialEq))]
 struct SourceLayoutOptions {
     /// Normalized public response options; never passed to source layout/render.
     #[serde(default)]
@@ -1890,7 +1891,7 @@ fn compile_d2_target_json_with_policy(
 
 fn compile_d2_public_request_json_impl(request_json: &str) -> Result<String, SourceCompileError> {
     let (options, public_options, _) =
-        public_compile_request::prepare_request(request_json, false)?.into_source_options()?;
+        public_compile_request::prepare_request(request_json, false)?.into_source_options();
     let path = options.path.as_deref().expect("prepared input path");
     let target = compile_source_target(&options.files[path], &options, None, true)?;
     let files: BTreeMap<_, _> = options.files.iter().collect();
@@ -1916,15 +1917,15 @@ fn compile_source_target(
     let animation = public.then(|| public_compile_animation(options));
     let (mut board_context, parsed_ast) = compile_source_with_ast(source, options, animation)?;
     let initial_usage = board_context.0.variable_expansion_usage().1;
-    let board_paths = target_board_paths(&board_context, options);
+    let boards = output_board_targets(&board_context, options);
     // Go's compileBoard copies the document IR before constructing child
     // Graph.ASTs. The copy shares field names with the parsed AST but clones
     // scalar values, so config extraction and root formatting only update
     // shared names in the child ASTs.
-    let child_ast_root = if board_paths.is_empty() {
-        board_context.1
-    } else {
+    let child_ast_root = if boards.as_ref().is_some_and(|boards| !boards.is_empty()) {
         board_context.0.arena.copy(board_context.1, None)
+    } else {
+        board_context.1
     };
     let mode = if public {
         SourceLayoutMode::PublicCompile
@@ -1932,7 +1933,8 @@ fn compile_source_target(
         SourceLayoutMode::Native
     };
     let target = options.target.as_deref();
-    let mut reuse = LayoutReuse::new(&board_context, options);
+    let mut reuse = LayoutReuse::new(&board_context, options, boards.as_deref());
+    let board_paths = output_board_paths(boards);
     let root_layout =
         layout_source_board_chain(&board_context, options, target, mode, true, &mut reuse)?;
     let mut continuities =
@@ -1940,72 +1942,23 @@ fn compile_source_target(
     continuities.record("", &root_layout.0);
     let mut root = target_metadata(root_layout, options, target, &board_context)?;
 
-    let mut boards = Vec::with_capacity(board_paths.len());
-    layout_child_boards(
-        &board_context,
-        board_paths,
-        options,
-        raw_options_json,
-        mode,
-        initial_usage,
-        &mut reuse,
-        &mut continuities,
-        |path, layout| {
-            let key = d2_rs_language::parse_key(path.as_bytes()).map_err(|e| e.to_string())?;
-            let path_parts = key
-                .string_ida()
-                .ok_or_else(|| "board path has no components".to_owned())?;
-            let path_boxes: Vec<_> = key
-                .path
-                .as_ref()
-                .expect("parsed board path")
-                .iter()
-                .map(|slot| {
-                    slot.read()
-                        .as_ref()
-                        .expect("board component")
-                        .read()
-                        .clone()
-                })
-                .collect();
-            let parent_path = String::from_utf8(d2_rs_language::format::format_key_path(
-                &path_boxes[..path_boxes.len() - 2],
-            ))
-            .map_err(|e| e.to_string())?;
-            let graph = target_metadata(layout, options, Some(&path), &board_context)?;
-            boards.push(TargetBoard {
-                path_parts,
-                parent_path,
-                path,
-                graph,
-            });
-            Ok(())
-        },
-    )?;
+    let mut boards = if board_paths.is_empty() {
+        Vec::new()
+    } else {
+        compile_child_boards(
+            &board_context,
+            board_paths,
+            options,
+            raw_options_json,
+            mode,
+            initial_usage,
+            &mut reuse,
+            &mut continuities,
+        )?
+    };
     if let Some(transitions) = board_transitions(animation.as_ref(), options, root.config.as_ref())
     {
-        let root_parts = target_root_parts(target)?;
-        let graphs = std::iter::once((
-            root_parts.clone(),
-            d2_rs_render::transition_graph(&root.graph),
-        ))
-        .chain(boards.iter().map(|board| {
-            (
-                board.path_parts.clone(),
-                d2_rs_render::transition_graph(&board.graph.graph),
-            )
-        }))
-        .collect();
-        sample_metadata_transitions(
-            &root_parts,
-            &mut root.diagram,
-            boards
-                .iter_mut()
-                .map(|board| (board.path_parts.as_slice(), &mut board.graph.diagram))
-                .collect(),
-            graphs,
-            &transitions,
-        )?;
+        sample_compile_transitions(target, &mut root, &mut boards, &transitions)?;
     }
     // The formatter mutates nodes shared with the IR. Finish layout before
     // formatting, then encode children after formatting their shared names.
@@ -2030,10 +1983,69 @@ fn compile_source_target(
     })
 }
 
-fn target_board_paths(
+// Keep child paths and their projections off the first single-board WASM compile.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn compile_child_boards(
+    context: &SourceContext,
+    board_paths: Vec<String>,
+    options: &SourceLayoutOptions,
+    raw_options_json: Option<&str>,
+    mode: SourceLayoutMode,
+    initial_usage: u64,
+    reuse: &mut LayoutReuse,
+    continuities: &mut BoardContinuities,
+) -> Result<Vec<TargetBoard>, SourceCompileError> {
+    let mut boards = Vec::with_capacity(board_paths.len());
+    layout_child_boards(
+        context,
+        board_paths,
+        options,
+        raw_options_json,
+        mode,
+        initial_usage,
+        reuse,
+        continuities,
+        |path, layout| {
+            let key = d2_rs_language::parse_key(path.as_bytes()).map_err(|e| e.to_string())?;
+            let path_parts = key
+                .string_ida()
+                .ok_or_else(|| "board path has no components".to_owned())?;
+            let path_boxes: Vec<_> = key
+                .path
+                .as_ref()
+                .expect("parsed board path")
+                .iter()
+                .map(|slot| {
+                    slot.read()
+                        .as_ref()
+                        .expect("board component")
+                        .read()
+                        .clone()
+                })
+                .collect();
+            let parent_path = String::from_utf8(d2_rs_language::format::format_key_path(
+                &path_boxes[..path_boxes.len() - 2],
+            ))
+            .map_err(|e| e.to_string())?;
+            let graph = target_metadata(layout, options, Some(&path), context)?;
+            boards.push(TargetBoard {
+                path_parts,
+                parent_path,
+                path,
+                graph,
+            });
+            Ok(())
+        },
+    )?;
+    Ok(boards)
+}
+
+type BoardTarget = (String, d2_rs_core::ir::NodeId);
+
+fn output_board_targets(
     (compiler, root): &SourceContext,
     options: &SourceLayoutOptions,
-) -> Vec<String> {
+) -> Option<Vec<BoardTarget>> {
     // Public requests compile the complete tree for validation before selecting
     // a render target. Native compile callers can also request a single board.
     if !compiler.errors.is_empty()
@@ -2042,9 +2054,14 @@ fn target_board_paths(
             .as_deref()
             .is_some_and(|target| !target.is_empty() && target != "*")
     {
-        return Vec::new();
+        return None;
     }
-    compiler::board_targets(compiler, *root)
+    Some(compiler::board_targets(compiler, *root))
+}
+
+fn output_board_paths(targets: Option<Vec<BoardTarget>>) -> Vec<String> {
+    targets
+        .unwrap_or_default()
         .into_iter()
         .map(|(path, _)| path)
         .collect()
@@ -2219,7 +2236,7 @@ fn render_d2_public_request_svg_impl(
     request_json: &str,
 ) -> Result<Option<String>, SourceCompileError> {
     let (options, _, fonts) =
-        public_compile_request::prepare_request(request_json, true)?.into_source_options()?;
+        public_compile_request::prepare_request(request_json, true)?.into_source_options();
     let path = options.path.as_deref().expect("prepared input path");
     render_public_source_svg(&options.files[path], &options, None, Some(fonts))
 }
@@ -2233,10 +2250,11 @@ fn render_public_source_svg(
     let animation = public_svg_animation(options);
     let (context, _) = compile_source_with_ast(source, options, Some(animation))?;
     let initial_usage = context.0.variable_expansion_usage().1;
-    let paths = target_board_paths(&context, options);
+    let boards = output_board_targets(&context, options);
     let target = options.target.as_deref();
     let mode = SourceLayoutMode::PublicSvg;
-    let mut reuse = LayoutReuse::new(&context, options);
+    let mut reuse = LayoutReuse::new(&context, options, boards.as_deref());
+    let paths = output_board_paths(boards);
     let (layout, tween) =
         layout_source_board_chain(&context, options, target, mode, true, &mut reuse)?;
     let mut continuities = BoardContinuities::new(&context, options, &layout, &paths);
@@ -2713,16 +2731,8 @@ fn target_diagram_metadata(
     };
     // The D2.js wire format carries the original faces once, on the root.
     // These bytes are outside the diagram hash.
-    let custom_fonts = if is_root {
-        [
-            ("regular", &options.font_regular),
-            ("italic", &options.font_italic),
-            ("bold", &options.font_bold),
-            ("semibold", &options.font_semibold),
-        ]
-        .into_iter()
-        .filter_map(|(style, data)| data.as_ref().map(|data| (style, data.clone())))
-        .collect()
+    let custom_fonts = if is_root && custom_family {
+        target_custom_fonts(options)
     } else {
         BTreeMap::new()
     };
@@ -2835,6 +2845,37 @@ fn target_root_parts(target: Option<&str>) -> Result<Vec<String>, String> {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn sample_compile_transitions(
+    target: Option<&str>,
+    root: &mut TargetMetadata,
+    boards: &mut [TargetBoard],
+    transitions: &d2_rs_render::BoardTransitions,
+) -> Result<(), String> {
+    let root_parts = target_root_parts(target)?;
+    let graphs = std::iter::once((
+        root_parts.clone(),
+        d2_rs_render::transition_graph(&root.graph),
+    ))
+    .chain(boards.iter().map(|board| {
+        (
+            board.path_parts.clone(),
+            d2_rs_render::transition_graph(&board.graph.graph),
+        )
+    }))
+    .collect();
+    sample_metadata_transitions(
+        &root_parts,
+        &mut root.diagram,
+        boards
+            .iter_mut()
+            .map(|board| (board.path_parts.as_slice(), &mut board.graph.diagram))
+            .collect(),
+        graphs,
+        transitions,
+    )
+}
+
 /// d2lib.sampleBoardTransitions over the exported board tree. Boards are in
 /// preorder with their full paths; the sampled transition fields are copied
 /// back to each board's diagram (d2lib/grid_steps.go:37), the shared
@@ -2922,6 +2963,7 @@ fn sample_metadata_transitions(
 }
 
 /// Encode a board's laid-out step-tween samples as d2target diagrams.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn tween_sample_json(
     (duration_ms, frames): &TweenLayouts,
     render_options: &RenderOptions,
@@ -2958,6 +3000,19 @@ fn tween_sample_json(
     Ok((*duration_ms, samples))
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn target_custom_fonts(options: &SourceLayoutOptions) -> BTreeMap<&'static str, String> {
+    [
+        ("bold", &options.font_bold),
+        ("italic", &options.font_italic),
+        ("regular", &options.font_regular),
+        ("semibold", &options.font_semibold),
+    ]
+    .into_iter()
+    .filter_map(|(style, data)| data.as_ref().map(|data| (style, data.clone())))
+    .collect()
+}
+
 fn target_metadata(
     (layout, tween): (SourceLayout, Option<TweenLayouts>),
     options: &SourceLayoutOptions,
@@ -2976,8 +3031,13 @@ fn target_metadata(
     let source_graph_theme = source_graph_metadata::theme(theme_id);
     let source_graph_data =
         source_config.map_or_else(BTreeMap::new, compiler::DiagramConfig::graph_data);
-    let source_graph =
-        source_graph_metadata::graph(&graph, &layout, &labels, diagram.diagram_config.is_some())?;
+    let source_graph = source_graph_metadata::graph(
+        &graph,
+        &layout,
+        &labels,
+        &diagram.object_order,
+        diagram.diagram_config.is_some(),
+    )?;
     let source_render_options = options
         .public_render_options
         .as_ref()
@@ -3475,7 +3535,11 @@ struct LayoutReuse {
 }
 
 impl LayoutReuse {
-    fn new((compiler, root): &SourceContext, options: &SourceLayoutOptions) -> Self {
+    fn new(
+        (compiler, root): &SourceContext,
+        options: &SourceLayoutOptions,
+        output_targets: Option<&[BoardTarget]>,
+    ) -> Self {
         let config = compiler
             .errors
             .is_empty()
@@ -3490,7 +3554,15 @@ impl LayoutReuse {
             _ => None,
         };
         let predecessors = if engine.is_some() && compiler.errors.is_empty() {
-            board_predecessors(&compiler::board_targets(compiler, *root), *root)
+            match output_targets {
+                Some(targets) => {
+                    debug_assert_eq!(targets, compiler::board_targets(compiler, *root));
+                    board_predecessors(targets, *root)
+                }
+                // Single-target compilation still needs the complete tree to
+                // find the board's predecessors.
+                None => board_predecessors(&compiler::board_targets(compiler, *root), *root),
+            }
         } else {
             HashMap::new()
         };
@@ -3553,7 +3625,18 @@ impl LayoutReuse {
 /// nothing. `targets` is `board_targets`' preorder, where each step comes
 /// after the steps before it.
 fn board_predecessors(
-    targets: &[(String, d2_rs_core::ir::NodeId)],
+    targets: &[BoardTarget],
+    root: d2_rs_core::ir::NodeId,
+) -> HashMap<d2_rs_core::ir::NodeId, d2_rs_core::ir::NodeId> {
+    if targets.is_empty() {
+        return HashMap::new();
+    }
+    collect_board_predecessors(targets, root)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn collect_board_predecessors(
+    targets: &[BoardTarget],
     root: d2_rs_core::ir::NodeId,
 ) -> HashMap<d2_rs_core::ir::NodeId, d2_rs_core::ir::NodeId> {
     let boards: HashMap<&str, d2_rs_core::ir::NodeId> = targets
@@ -3637,35 +3720,16 @@ fn layout_board_chain(
     // Lay out each incoming step sample the compiler recorded for this
     // board before the board itself, as d2lib.compileBoard does
     // (d2lib/d2.go:199-210).
-    let mut tween = None;
-    // The signature of the last laid-out sample, once computed.
-    let mut last_signature = None;
-    if compiler.has_step_tweens()
+    let (tween, last_signature) = if compiler.has_step_tweens()
         && let Some(step_tween) = compiler.step_tween(graph_root)
     {
-        // Go expands each sample once while compiling the IR. Lowering a
-        // sample here re-reads shared substitutions, so give each sample the
-        // budget its endpoint board had, as layout_child_boards does for
-        // every board.
-        let used = compiler.variable_expansion_usage().1;
-        let mut frames: Vec<SourceLayout> = Vec::with_capacity(step_tween.frames.len());
-        for frame in &step_tween.frames {
-            compiler.restore_variable_expansion_used(used);
-            let lowered = lower_board_node(compiler, config.as_ref(), *frame, options, mode)?;
-            let source = match frames.last() {
-                Some(previous) => Some((&previous.0, &previous.1, last_signature.as_ref())),
-                None => reuse
-                    .predecessor(context, options, mode, graph_root)
-                    .map(|(graph, result, signature)| (graph, result, Some(signature))),
-            };
-            let (sample, signature) =
-                finish_board_node(lowered, config.clone(), options, None, engine.zip(source))?;
-            frames.push(sample);
-            last_signature = signature;
-        }
-        compiler.restore_variable_expansion_used(used);
-        tween = Some((step_tween.duration_ms, frames));
-    }
+        let (frames, last_signature) = layout_tween_samples(
+            context, &config, graph_root, options, mode, reuse, step_tween,
+        )?;
+        (Some((step_tween.duration_ms, frames)), last_signature)
+    } else {
+        (None, None)
+    };
     let source = match tween.as_ref().and_then(|(_, frames)| frames.last()) {
         Some(last) => Some((&last.0, &last.1, last_signature.as_ref())),
         None => reuse
@@ -3676,6 +3740,49 @@ fn layout_board_chain(
         finish_board_node(board, config, options, cancellation, engine.zip(source))?;
     reuse.retain(graph_root, &layout, signature);
     Ok((layout, tween))
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn layout_tween_samples(
+    context: &SourceContext,
+    config: &Option<compiler::DiagramConfig>,
+    graph_root: d2_rs_core::ir::NodeId,
+    options: &SourceLayoutOptions,
+    mode: SourceLayoutMode,
+    reuse: &mut LayoutReuse,
+    step_tween: &compiler::StepTween,
+) -> Result<
+    (
+        Vec<SourceLayout>,
+        Option<d2_rs_layout::layout_reuse::LayoutSignature>,
+    ),
+    SourceCompileError,
+> {
+    let compiler = &context.0;
+    let engine = reuse.engine;
+    let mut last_signature = None;
+    // Go expands each sample once while compiling the IR. Lowering a
+    // sample here re-reads shared substitutions, so give each sample the
+    // budget its endpoint board had, as layout_child_boards does for
+    // every board.
+    let used = compiler.variable_expansion_usage().1;
+    let mut frames: Vec<SourceLayout> = Vec::with_capacity(step_tween.frames.len());
+    for frame in &step_tween.frames {
+        compiler.restore_variable_expansion_used(used);
+        let lowered = lower_board_node(compiler, config.as_ref(), *frame, options, mode)?;
+        let source = match frames.last() {
+            Some(previous) => Some((&previous.0, &previous.1, last_signature.as_ref())),
+            None => reuse
+                .predecessor(context, options, mode, graph_root)
+                .map(|(graph, result, signature)| (graph, result, Some(signature))),
+        };
+        let (sample, signature) =
+            finish_board_node(lowered, config.clone(), options, None, engine.zip(source))?;
+        frames.push(sample);
+        last_signature = signature;
+    }
+    compiler.restore_variable_expansion_used(used);
+    Ok((frames, last_signature))
 }
 
 /// The layout engine a request names: an explicit API option, then root
@@ -6238,7 +6345,6 @@ mod public_compile_motion_tests {
             public_compile_request::prepare_request(&request.to_string(), true)
                 .unwrap()
                 .into_source_options()
-                .unwrap()
                 .0
         };
         let enabled = |extra: serde_json::Value| public_svg_animation(&options(extra)).enabled;

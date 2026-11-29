@@ -63,3 +63,40 @@ fn elk_grows_icon_shapes_for_a_whitespace_label() {
     assert_eq!(view_box(source, "elk"), "0 0 252 257");
     assert_eq!(view_box(source, "dagre"), "0 0 252 252");
 }
+
+#[test]
+fn a_fixed_width_whitespace_cloud_fails_render_validation_on_its_nan_ratio() {
+    // SizeToContent leaves a 0x0 inner box, so d2graph stores
+    // ContentAspectRatio 0/0 and d2target.ValidateRenderDiagram rejects it.
+    // Exit code and stderr are the D2 v0.10.0 release CLI output.
+    for (source, index) in [
+        ("A -> B\nB: \" \" {shape: cloud; width: 60}\n", 1),
+        ("B: \"  \" {shape: cloud; width: 60}\n", 0),
+    ] {
+        for engine in ["dagre", "elk", "tala"] {
+            let mut process = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+                .args(["--layout", engine, "--tala-seeds", "1", "-", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            process
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(source.as_bytes())
+                .unwrap();
+            let output = process.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{engine}: {source}");
+            assert!(output.stdout.is_empty(), "{engine}: {source}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                format!(
+                    "err: failed to compile -: render target root.shapes[{index}].contentAspectRatio has invalid value NaN: must be finite and greater than zero\n"
+                ),
+                "{engine}: {source}"
+            );
+        }
+    }
+}
