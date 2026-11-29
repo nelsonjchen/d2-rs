@@ -331,7 +331,7 @@ impl ArenaGraph {
 
     /// Nodes.boundingBox, shared by rounded/unrounded arena and projected views.
     /// Every requested node must be positioned before an envelope exists.
-    fn positioned_node_bounds(
+    pub(super) fn positioned_node_bounds(
         boxes: &[(&ArenaNode, Point)],
         round_dimensions: bool,
         icon_reserve: impl Fn(usize, &ArenaNode, LabelPosition) -> f64,

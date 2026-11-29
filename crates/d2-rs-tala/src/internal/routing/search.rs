@@ -2202,6 +2202,47 @@ fn prepare_route_flavor_owned(
         }
     }
 
+    // routeAdditionalEdges (v0.10.0) seeds each requested loop with its own
+    // attachments through loops.RouteSelected; a search from a node back to
+    // itself can return a single point.
+    if let Some(frozen) = fixed_routes {
+        let mut planned = BTreeMap::<NodeId, BTreeMap<usize, (Vec<Point>, Vec<Port>)>>::new();
+        for edge_index in ordered_edges.iter().copied() {
+            let edge = &graph.edge_records[edge_index];
+            if edge.from != edge.to {
+                continue;
+            }
+            let node = edge.from;
+            let loops = planned.entry(node).or_insert_with(|| {
+                crate::internal::routing::self_loop_routes_selected(
+                    graph,
+                    node,
+                    boxes[&node],
+                    |candidate| ordered_edges.contains(&candidate),
+                    |candidate| frozen.get(candidate).cloned().unwrap_or_default(),
+                )
+                .into_iter()
+                .map(|(index, route, consumed)| (index, (route, consumed)))
+                .collect()
+            });
+            let Some((route, consumed)) = loops.remove(&edge_index) else {
+                continue;
+            };
+            if let [source, target] = consumed.as_slice() {
+                selected_ports[edge_index] = Some((*source, *target));
+            }
+            let Some(center_index) = visibility.center_index(node) else {
+                continue;
+            };
+            let mut node_ids = Vec::with_capacity(route.len() + 2);
+            node_ids.push(center_index);
+            node_ids.extend((0..route.len()).map(|index| usize::MAX - index));
+            node_ids.push(center_index);
+            preexisting_route_node_ids.insert(edge_index, node_ids);
+            routes[edge_index] = route;
+            preexisting_route_order.push(edge_index);
+        }
+    }
     let preexisting_edges = preexisting_route_order
         .iter()
         .copied()
@@ -3267,32 +3308,19 @@ fn generate_route_flavor(
     let failure = if budget.has_failed() {
         Some(super::finalize::failure(budget, trace_flavor).into_layout_error())
     } else if fixed_routes.is_some() {
-        let failed = ordered_edges.iter().copied().find(|edge_index| {
-            let edge = &graph.edge_records[*edge_index];
-            edge.from == edge.to || routes[*edge_index].is_empty()
-        });
+        let failed = ordered_edges
+            .iter()
+            .copied()
+            .find(|edge_index| routes[*edge_index].is_empty());
         unrouted = ordered_edges
             .iter()
-            .filter(|edge_index| {
-                let edge = &graph.edge_records[**edge_index];
-                edge.from == edge.to || routes[**edge_index].is_empty()
-            })
+            .filter(|edge_index| routes[**edge_index].is_empty())
             .count();
         failed.map(|edge_index| {
-            // routeAdditionalEdges does not run the ordinary loop prepass.
-            // With identical source and target centers the generic router's
-            // OVG route contains only that one node, which generateRoutes
-            // rejects before addRoute.
-            let route_size =
-                if graph.edge_records[edge_index].from == graph.edge_records[edge_index].to {
-                    1
-                } else {
-                    routes[edge_index].len()
-                };
             crate::LayoutError::InvariantViolation(format!(
                 "Route '{}' has size {}",
                 route_edge_debug_id(graph, edge_index),
-                route_size
+                routes[edge_index].len()
             ))
         })
     } else {
@@ -4354,6 +4382,15 @@ fn route_additional_edges_from_live_graph(
         .map(|edge| edge.0 as usize)
         .collect::<Vec<_>>();
     let requested_set = requested.iter().copied().collect::<BTreeSet<_>>();
+    // loops.RouteSelected moves each requested loop's label above its corner.
+    for &index in &requested {
+        let edge = &mut graph.edge_records[index];
+        if edge.from == edge.to
+            && let Some(label) = edge.label.as_mut()
+        {
+            label.position = crate::LabelPosition::OutsideTopCenter;
+        }
+    }
     let fixed_routes = graph
         .member_edge_entries()
         .map(|(index, edge)| {

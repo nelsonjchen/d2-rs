@@ -440,13 +440,40 @@ impl ArenaGraph {
         ancestor_obstacles: &[Rect],
         near_source: Option<&OwnerScoreSession<'_>>,
     ) -> Result<Vec<NodeId>, limits::Error> {
+        self.combine_known_placement_components_in_frame(
+            components,
+            sort_by_area,
+            root_only,
+            recovered_node_bounds,
+            ancestor_obstacles,
+            near_source,
+            None,
+        )
+    }
+
+    /// `compact_frame` is combine.go's frame test (Go 290daf501): `Some`
+    /// when the master graph's single top-level frame holds exactly these
+    /// graphs, with that frame's child count and its
+    /// `NeedsAutomaticCaptionRoom` result (compactCorners).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn combine_known_placement_components_in_frame(
+        &mut self,
+        components: Vec<Vec<NodeId>>,
+        sort_by_area: bool,
+        root_only: bool,
+        recovered_node_bounds: bool,
+        ancestor_obstacles: &[Rect],
+        near_source: Option<&OwnerScoreSession<'_>>,
+        compact_frame: Option<(usize, bool)>,
+    ) -> Result<Vec<NodeId>, limits::Error> {
         let context = CombineContext;
         let mut guard = limits::WorkGuard::new(
             Some(&context),
             "CombineSubgraphs",
             limits::MAX_ENGINE_WORK_UNITS,
         )?;
-        self.combine_known_placement_components_with_guard(
+        let original = CombineGeometry::capture(self);
+        let result = self.combine_placement_components_inner(
             components,
             sort_by_area,
             root_only,
@@ -455,7 +482,12 @@ impl ArenaGraph {
             near_source,
             &context,
             &mut guard,
-        )
+            compact_frame,
+        );
+        if result.is_err() {
+            original.restore(self);
+        }
+        result
     }
 
     /// The guard belongs to one actual packing call. Geometry is only
@@ -482,6 +514,7 @@ impl ArenaGraph {
             near_source,
             snapshot_context,
             guard,
+            None,
         );
         if result.is_err() {
             original.restore(self);
@@ -512,6 +545,7 @@ impl ArenaGraph {
         near_source: Option<&OwnerScoreSession<'_>>,
         snapshot_context: &dyn limits::Context,
         guard: &mut limits::WorkGuard<'_>,
+        compact_frame: Option<(usize, bool)>,
     ) -> Result<Vec<NodeId>, limits::Error> {
         // combine.go153–202: charge each graph's actual node/edge slice,
         // and capture each distinct edge's route once across shared views.
@@ -948,10 +982,55 @@ impl ArenaGraph {
             }
         }
         guard.finish()?;
+        // combine.go charges the frame's children before evaluating
+        // NeedsAutomaticCaptionRoom.
+        let compact_corners = match compact_frame {
+            Some((children, needs_room)) => {
+                guard.add(children as i64)?;
+                needs_room
+            }
+            None => false,
+        };
         let mut near_candidates = Vec::new();
         for component in components {
             guard.step()?;
-            let (top_left, bottom_right) = bounds(self, &component);
+            let (mut top_left, mut bottom_right) = bounds(self, &component);
+            if compact_corners && let [id] = component[..] {
+                // combine.go compactCorners: propose corners along a fixed
+                // exterior caption's face; the perpendicular overhang stays
+                // in the bounds used for fit and collision scoring.
+                let n = &self.nodes[id.0 as usize];
+                if self.score_caption_tile(
+                    crate::internal::binpack_traversal::PackingNodeRef::Node(id),
+                ) && n.fixed_top_left.is_none()
+                    && Self::score_fixed_outside_label(n)
+                    && let Some(position) = self.position(id)
+                {
+                    let mut body = n.clone();
+                    body.label_size = None;
+                    body.external_label = None;
+                    let (body_top_left, body_bottom_right) = Self::positioned_node_bounds(
+                        &[(&body, position)],
+                        true,
+                        |_, node, side| self.outside_icon_reserve(id, node, side),
+                    );
+                    if matches!(
+                        n.label_position,
+                        LabelPosition::OutsideTopLeft
+                            | LabelPosition::OutsideTopCenter
+                            | LabelPosition::OutsideTopRight
+                            | LabelPosition::OutsideBottomLeft
+                            | LabelPosition::OutsideBottomCenter
+                            | LabelPosition::OutsideBottomRight
+                    ) {
+                        top_left.x = body_top_left.x.round();
+                        bottom_right.x = body_bottom_right.x.round();
+                    } else {
+                        top_left.y = body_top_left.y.round();
+                        bottom_right.y = body_bottom_right.y.round();
+                    }
+                }
+            }
             let width = bottom_right.x - top_left.x;
             let height = bottom_right.y - top_left.y;
             near_candidates.clear();

@@ -190,6 +190,8 @@ impl super::ArenaGraph {
             target_table_column_count: None,
             min_width: 0.0,
             min_height: 0.0,
+            reversed_for_layout: false,
+            d2: false,
         });
         self.owner_graph_view(owner)
             .expect("Graph.Connect receiver")

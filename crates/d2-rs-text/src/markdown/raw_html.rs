@@ -5,7 +5,9 @@
 use super::{
     arena::NodeId,
     block_reader::BlockReader,
+    bytes::Bytes,
     context::{Context, NodeKind},
+    reader::Reader,
     reader_api::ReaderCursor,
     text::Segment,
 };
@@ -74,203 +76,317 @@ impl Context {
     }
 }
 
-/// Prefix language of Goldmark's openTagRegexp/closeTagRegexp. This accepts
-/// byte slices like regexp.FindIndex; reader-specific EOF/lookahead semantics
-/// belong to the separate Markdown reader adapter.
-pub fn match_tag_prefix(source: &[u8], closing: bool) -> Option<usize> {
-    let prefix: &[u8] = if closing { b"</" } else { b"<" };
-    if !source.starts_with(prefix) {
-        return None;
-    }
-    let mut i = prefix.len();
-    if !source.get(i).is_some_and(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    i += 1;
-    while source
-        .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
-    {
-        i += 1;
-    }
-    loop {
-        let mut end = i;
-        while end < source.len() {
-            match source[end] {
-                b' ' | b'\t' | b'\n' => end += 1,
-                b'\r' if source.get(end + 1) == Some(&b'\n') => end += 2,
-                _ => break,
+/// The reader operations html_scan.go's tag scanners use (Goldmark v2
+/// text.Reader: Peek, PeekLine, Advance, Position and SetPosition).
+pub trait TagReader {
+    fn tag_peek(&mut self) -> u8;
+    fn tag_peek_line(&mut self) -> Option<Bytes>;
+    fn tag_advance(&mut self, n: isize);
+    fn tag_position(&mut self) -> (isize, Segment);
+    fn tag_set_position(&mut self, line: isize, pos: Segment);
+}
+
+macro_rules! implement_tag_reader {
+    ($type:ty) => {
+        impl TagReader for $type {
+            fn tag_peek(&mut self) -> u8 {
+                <$type>::peek(self)
+            }
+            fn tag_peek_line(&mut self) -> Option<Bytes> {
+                ReaderCursor::peek_line(self).0
+            }
+            fn tag_advance(&mut self, n: isize) {
+                ReaderCursor::advance(self, n)
+            }
+            fn tag_position(&mut self) -> (isize, Segment) {
+                ReaderCursor::position(self)
+            }
+            fn tag_set_position(&mut self, line: isize, pos: Segment) {
+                ReaderCursor::set_position(self, line, pos)
             }
         }
-        if !closing && source.get(end) == Some(&b'/') {
-            end += 1;
-        }
-        if source.get(end) == Some(&b'>') {
-            return Some(end + 1);
-        }
-        if closing {
-            return None;
-        }
-        let before = i;
-        while source
-            .get(i)
-            .is_some_and(|b| matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
-        {
+    };
+}
+implement_tag_reader!(Reader);
+implement_tag_reader!(BlockReader<'_>);
+
+fn is_alpha(c: u8) -> bool {
+    c.is_ascii_alphabetic()
+}
+
+fn is_attr_separator(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn is_attr_name_start_byte(c: u8) -> bool {
+    is_alpha(c) || c == b'_' || c == b':'
+}
+
+fn is_attr_name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b':' | b'.' | b'_' | b'-')
+}
+
+fn is_unquoted_attr_value_byte(c: u8) -> bool {
+    c > 0x20 && c < 0xff && !matches!(c, b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
+}
+
+/// html_scan.go scanTagNameBytes.
+pub fn scan_tag_name_bytes(line: &[u8], pos: usize) -> (usize, bool) {
+    if pos >= line.len() || !is_alpha(line[pos]) {
+        return (pos, false);
+    }
+    let mut end = pos + 1;
+    while end < line.len() && (line[end].is_ascii_alphanumeric() || line[end] == b'-') {
+        end += 1;
+    }
+    (end, true)
+}
+
+/// html_scan.go scanHTMLAttributesBytes.
+pub fn scan_html_attributes_bytes(line: &[u8], mut pos: usize) -> (usize, bool) {
+    let mut has_attr = false;
+    loop {
+        let mut i = pos;
+        while i < line.len() && is_attr_separator(line[i]) {
             i += 1;
         }
-        if i == before
-            || !source
-                .get(i)
-                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b':'))
-        {
-            return None;
+        if i == pos || i >= line.len() || !is_attr_name_start_byte(line[i]) {
+            return (pos, has_attr);
         }
         i += 1;
-        while source
-            .get(i)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
-        {
+        while i < line.len() && is_attr_name_byte(line[i]) {
             i += 1;
         }
-        let after_name = i;
-        while source
-            .get(i)
-            .is_some_and(|b| matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
-        {
-            i += 1;
+        let mut j = i;
+        while j < line.len() && is_attr_separator(line[j]) {
+            j += 1;
         }
-        if source.get(i) != Some(&b'=') {
-            i = after_name;
+        if j >= line.len() || line[j] != b'=' {
+            (pos, has_attr) = (i, true);
             continue;
         }
-        i += 1;
-        while source
-            .get(i)
-            .is_some_and(|b| matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
-        {
-            i += 1;
+        j += 1;
+        while j < line.len() && is_attr_separator(line[j]) {
+            j += 1;
         }
-        let first = *source.get(i)?;
-        if matches!(first, b'\'' | b'"') {
-            i += 1;
-            while source.get(i).is_some_and(|&b| b != first) {
-                i += 1;
+        if j >= line.len() {
+            // No value follows '=': back off to the attribute name only.
+            return (i, true);
+        }
+        let q = line[j];
+        if q == b'\'' || q == b'"' {
+            let mut k = j + 1;
+            while k < line.len() && line[k] != q {
+                k += 1;
             }
-            if source.get(i) != Some(&first) {
-                return None;
+            if k >= line.len() {
+                return (i, true);
             }
-            i += 1;
+            (pos, has_attr) = (k + 1, true);
+        } else if is_unquoted_attr_value_byte(q) {
+            let mut k = j + 1;
+            while k < line.len() && is_unquoted_attr_value_byte(line[k]) {
+                k += 1;
+            }
+            (pos, has_attr) = (k, true);
         } else {
-            let start = i;
-            while source
-                .get(i)
-                .is_some_and(|&b| b > 32 && !matches!(b, b'"' | b'\'' | b'=' | b'<' | b'>' | 96))
-            {
-                i += 1;
-            }
-            if i == start {
-                return None;
-            }
+            return (i, true);
         }
     }
 }
 
-fn attr_separator(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+fn count_prefix(line: &Option<Bytes>, predicate: impl Fn(u8) -> bool) -> (usize, usize) {
+    line.as_ref().map_or((0, 0), |line| {
+        let bytes = line.bytes();
+        (
+            bytes.iter().take_while(|&&b| predicate(b)).count(),
+            bytes.len(),
+        )
+    })
 }
 
-fn unquoted_attr_byte(byte: u8) -> bool {
-    byte > b' ' && byte < 0xff && !matches!(byte, b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
-}
-
-fn advance_while(block: &mut BlockReader<'_>, predicate: impl Fn(u8) -> bool) -> usize {
-    let length = block.peek_line().0.map_or(0, |line| {
-        line.bytes().iter().take_while(|&&b| predicate(b)).count()
-    });
-    if length != 0 {
-        block.advance(length as isize);
+fn skip_attr_name_bytes_reader(r: &mut impl TagReader) {
+    let line = r.tag_peek_line();
+    let (i, _) = count_prefix(&line, is_attr_name_byte);
+    if i > 0 {
+        r.tag_advance(i as isize);
     }
-    length
 }
 
-fn skip_attr_separators(block: &mut BlockReader<'_>) -> bool {
+fn skip_unquoted_attr_value_bytes_reader(r: &mut impl TagReader) {
+    let line = r.tag_peek_line();
+    let (i, _) = count_prefix(&line, is_unquoted_attr_value_byte);
+    if i > 0 {
+        r.tag_advance(i as isize);
+    }
+}
+
+fn skip_attr_separator_bytes_reader(r: &mut impl TagReader) -> bool {
     let mut consumed = false;
-    while advance_while(block, attr_separator) != 0 {
-        consumed = true;
+    loop {
+        let line = r.tag_peek_line();
+        if line.is_none() {
+            return consumed;
+        }
+        let (i, len) = count_prefix(&line, is_attr_separator);
+        if i > 0 {
+            r.tag_advance(i as isize);
+            consumed = true;
+        }
+        if i < len {
+            return consumed;
+        }
     }
-    consumed
 }
 
-fn scan_attr_value(block: &mut BlockReader<'_>) -> bool {
-    skip_attr_separators(block);
-    let first = block.peek();
-    if matches!(first, b'\'' | b'"') {
-        block.advance(1);
-        while let (Some(line), _) = block.peek_line() {
-            if let Some(offset) = line.bytes().iter().position(|&byte| byte == first) {
-                block.advance((offset + 1) as isize);
-                return true;
-            }
-            block.advance_line();
+fn skip_to_closing_quote_bytes_reader(r: &mut impl TagReader, q: u8) -> bool {
+    loop {
+        let Some(line) = r.tag_peek_line() else {
+            return false;
+        };
+        let bytes = line.bytes();
+        if let Some(i) = bytes.iter().position(|&b| b == q) {
+            r.tag_advance(i as isize);
+            return true;
         }
+        r.tag_advance(bytes.len() as isize);
+    }
+}
+
+fn scan_tag_name_reader(r: &mut impl TagReader) -> bool {
+    let line = r.tag_peek_line();
+    let (end, ok) = match &line {
+        Some(line) => scan_tag_name_bytes(&line.bytes(), 0),
+        None => (0, false),
+    };
+    if !ok {
         return false;
     }
-    advance_while(block, unquoted_attr_byte) != 0
+    r.tag_advance(end as isize);
+    true
 }
 
-fn scan_open_tag_attrs(block: &mut BlockReader<'_>) {
-    while skip_attr_separators(block)
-        && (block.peek().is_ascii_alphabetic() || matches!(block.peek(), b'_' | b':'))
-    {
-        advance_while(block, |b| {
-            b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-')
-        });
-        let name_end = block.position();
-        skip_attr_separators(block);
-        if block.peek() == b'=' {
-            block.advance(1);
-            if scan_attr_value(block) {
+fn skip_attr_separators_reader(r: &mut impl TagReader) {
+    loop {
+        let line = r.tag_peek_line();
+        if line.is_none() {
+            return;
+        }
+        let (i, len) = count_prefix(&line, |c| matches!(c, b' ' | b'\t' | b'\n'));
+        if i > 0 {
+            r.tag_advance(i as isize);
+        }
+        if i >= len {
+            continue;
+        }
+        if line.as_ref().expect("checked line").bytes()[i] != b'\r' {
+            return;
+        }
+        let (saved_line, saved_pos) = r.tag_position();
+        r.tag_advance(1);
+        if r.tag_peek() != b'\n' {
+            r.tag_set_position(saved_line, saved_pos);
+            return;
+        }
+        r.tag_advance(1);
+    }
+}
+
+fn scan_html_attributes_reader(r: &mut impl TagReader) {
+    loop {
+        let has_sep = skip_attr_separator_bytes_reader(r);
+        if !has_sep || !is_attr_name_start_byte(r.tag_peek()) {
+            return;
+        }
+        r.tag_advance(1);
+        skip_attr_name_bytes_reader(r);
+        let (name_end_line, name_end_pos) = r.tag_position();
+        skip_attr_separator_bytes_reader(r);
+        if r.tag_peek() != b'=' {
+            r.tag_set_position(name_end_line, name_end_pos);
+            continue;
+        }
+        r.tag_advance(1);
+        skip_attr_separator_bytes_reader(r);
+        let q = r.tag_peek();
+        if q == b'\'' || q == b'"' {
+            r.tag_advance(1);
+            if !skip_to_closing_quote_bytes_reader(r, q) {
+                r.tag_set_position(name_end_line, name_end_pos);
                 continue;
             }
+            r.tag_advance(1);
+        } else if is_unquoted_attr_value_byte(q) {
+            r.tag_advance(1);
+            skip_unquoted_attr_value_bytes_reader(r);
+        } else {
+            r.tag_set_position(name_end_line, name_end_pos);
         }
-        block.set_position(name_end.0, name_end.1);
     }
 }
 
-fn scan_tag(block: &mut BlockReader<'_>, closing: bool) -> bool {
-    block.advance(if closing { 2 } else { 1 });
-    if !block.peek().is_ascii_alphabetic() {
+/// raw_html.go scanOpenTag.
+pub fn scan_open_tag(r: &mut impl TagReader) -> bool {
+    let (line, pos) = r.tag_position();
+    if r.tag_peek() != b'<' {
         return false;
     }
-    advance_while(block, |b| b.is_ascii_alphanumeric() || b == b'-');
-    if !closing {
-        scan_open_tag_attrs(block);
-    }
-    // Tag ends accept CR only as part of CRLF. Open-tag attributes consume
-    // separators with their own rules before reaching this check.
-    loop {
-        match block.peek() {
-            b' ' | b'\t' | b'\n' => {
-                advance_while(block, |b| matches!(b, b' ' | b'\t' | b'\n'));
-            }
-            b'\r' => {
-                block.advance(1);
-                if block.peek() != b'\n' {
-                    return false;
-                }
-                block.advance(1);
-            }
-            _ => break,
-        }
-    }
-    if !closing && block.peek() == b'/' {
-        block.advance(1);
-    }
-    if block.peek() != b'>' {
+    r.tag_advance(1);
+    if !scan_tag_name_reader(r) {
+        r.tag_set_position(line, pos);
         return false;
     }
-    block.advance(1);
+    scan_html_attributes_reader(r);
+    skip_attr_separators_reader(r);
+    if r.tag_peek() == b'/' {
+        r.tag_advance(1);
+    }
+    if r.tag_peek() != b'>' {
+        r.tag_set_position(line, pos);
+        return false;
+    }
+    r.tag_advance(1);
     true
+}
+
+/// raw_html.go scanCloseTag.
+pub fn scan_close_tag(r: &mut impl TagReader) -> bool {
+    let (line, pos) = r.tag_position();
+    if r.tag_peek() != b'<' {
+        return false;
+    }
+    r.tag_advance(1);
+    if r.tag_peek() != b'/' {
+        r.tag_set_position(line, pos);
+        return false;
+    }
+    r.tag_advance(1);
+    if !scan_tag_name_reader(r) {
+        r.tag_set_position(line, pos);
+        return false;
+    }
+    skip_attr_separators_reader(r);
+    if r.tag_peek() != b'>' {
+        r.tag_set_position(line, pos);
+        return false;
+    }
+    r.tag_advance(1);
+    true
+}
+
+fn scan_tag(r: &mut impl TagReader, closing: bool) -> bool {
+    if closing {
+        scan_close_tag(r)
+    } else {
+        scan_open_tag(r)
+    }
+}
+
+/// The reader position after scanOpenTag/scanCloseTag over the complete
+/// source (`text.NewReader`), or `None` when the scan fails.
+pub fn scan_tag_prefix(source: &[u8], closing: bool) -> Option<usize> {
+    let mut r = Reader::new(source);
+    scan_tag(&mut r, closing).then(|| r.tag_position().1.start as usize)
 }
 
 impl Context {

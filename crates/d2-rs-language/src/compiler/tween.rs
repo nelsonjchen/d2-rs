@@ -67,6 +67,30 @@ impl Compiler {
         }
     }
 
+    /// Sets `scalar`'s residual to a substituted value's, as d2ir copies
+    /// `TweenOffset` (including zero) onto the substituting primary.
+    pub(super) fn inherit_tween_offset(&mut self, scalar: &ScalarBox, offset: Option<f64>) {
+        let Some(identity) = numeric_identity(scalar) else {
+            return;
+        };
+        match offset {
+            Some(offset) => {
+                std::rc::Rc::make_mut(self.tween_offsets.get_or_insert_with(Default::default))
+                    .insert(identity, offset);
+            }
+            None => {
+                if self
+                    .tween_offsets
+                    .as_ref()
+                    .is_some_and(|offsets| offsets.contains_key(&identity))
+                {
+                    std::rc::Rc::make_mut(self.tween_offsets.as_mut().expect("offsets"))
+                        .remove(&identity);
+                }
+            }
+        }
+    }
+
     pub(super) fn begin_tween_bindings(&mut self, options: SourceAnimation) {
         if options.enabled != Some(false) && options.duration_ms != Some(0) {
             self.tweens.bindings = Some(HashMap::new());
@@ -894,7 +918,11 @@ impl Change {
 }
 
 fn numeric_identity(scalar: &ScalarBox) -> Option<usize> {
-    let value = scalar.unquoted_string.as_ref()?;
+    if let Some(value) = &scalar.unquoted_string {
+        return Some(&*value.read() as *const _ as usize);
+    }
+    // A quoted whole substitution inherits its value's residual.
+    let value = scalar.double_quoted_string.as_ref()?;
     Some(&*value.read() as *const _ as usize)
 }
 

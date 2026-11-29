@@ -488,6 +488,8 @@ impl ArenaGraph {
                     target_table_column_count: input.table_column_count(edge.target),
                     min_width,
                     min_height,
+                    reversed_for_layout: input.tala_edge_reversed(id),
+                    d2: true,
                 }
             })
             .collect();

@@ -504,6 +504,11 @@ fn layout_document_with_cancellation(
                     .as_object_mut()
                     .expect("D2 style is an object");
                 style.insert("fontSize".into(), json!({ "value": font_size.to_string() }));
+                // patch.go:137 marks every font the layout commit wrote.
+                object.insert(
+                    json_records::LAYOUT_FONT_SIZE.into(),
+                    Value::String(font_size.to_string()),
+                );
             }
         }
         if object.get("labelPosition").is_none() {
@@ -1250,6 +1255,20 @@ fn decode_graph(document: &Value, lock_existing: bool) -> Result<DecodedGraph, D
         if explicit_font_size.is_some() {
             explicit_font_sizes.insert(id);
         }
+        // v0.10.0 adapter.go:230: an authored font leaves Node.FontSize nil,
+        // so it does not take part in TALA's density scaling. A font that
+        // layout assigned (serde.go:61, json_records keeps `layoutFontSize`
+        // only when it still names the fontSize scalar) stays automatic.
+        let authored_font = attributes
+            .and_then(|attributes| attributes.get("style"))
+            .and_then(Value::as_object)
+            .and_then(|style| scalar(style.get("fontSize")))
+            .is_some();
+        if authored_font && object.get(json_records::LAYOUT_FONT_SIZE).is_none() {
+            graph
+                .node_font_size_declarations
+                .insert(id, explicit_font_size.or(font_size));
+        }
         if shape == Some("sequence_diagram") {
             sequence_diagram_nodes.insert(id);
             graph.set_sequence_diagram(id, true);
@@ -1618,20 +1637,23 @@ fn decode_graph(document: &Value, lock_existing: bool) -> Result<DecodedGraph, D
                 }
             }
         } else {
-            let source_has_arrow = if source_arrowhead_record {
-                arrowheads.source.as_deref() != Some("none")
-            } else {
-                raw_arrows.source
-            };
-            let target_has_arrow = if target_arrowhead_record {
-                arrowheads.target.as_deref() != Some("none")
-            } else {
-                raw_arrows.target
-            };
+            // v0.10.0 adapter.go translateArrowhead: the src_arrow/dst_arrow
+            // flag enables an end; only then does its record choose the
+            // shape. A record on a disabled end is NoArrowhead.
+            let source_has_arrow = raw_arrows.source
+                && (!source_arrowhead_record || arrowheads.source.as_deref() != Some("none"));
+            let target_has_arrow = raw_arrows.target
+                && (!target_arrowhead_record || arrowheads.target.as_deref() != Some("none"));
             arrows = EdgeArrows {
                 source: source_has_arrow,
                 target: target_has_arrow,
             };
+            if !raw_arrows.source {
+                arrowheads.source = Some("none".to_owned());
+            }
+            if !raw_arrows.target {
+                arrowheads.target = Some("none".to_owned());
+            }
             // Go's adapter materializes NoArrowhead/Triangle for absent
             // records.  Keeping those explicit here makes clustering and
             // arrowhead-set comparisons observe the same values.
@@ -2416,8 +2438,28 @@ fn near_key_parts(value: &Value) -> Option<DecodedNearKey> {
         let formatted = d2_rs_language::format::format_key_path(std::slice::from_ref(&raw));
         // The JSON boundary supplies valid Unicode, and key formatting only
         // adds ASCII escaping. Preserve all scalar bytes without lossy repair.
-        key.path
-            .push(String::from_utf8(formatted).expect("UTF-8 JSON key formatting"));
+        let mut id = String::from_utf8(formatted).expect("UTF-8 JSON key formatting");
+        let quoted = kind != "unquoted_string";
+        // d2graph.objectID keeps the spelling of a quoted name that
+        // formatting folds to a reserved word.
+        if quoted
+            && d2_rs_core::ast::keywords::is_reserved_keyword(&id)
+            && text != id
+            && d2_rs_core::ir::go_lowercase(text.as_bytes()) == id.as_bytes()
+        {
+            id = text.to_owned();
+        }
+        // v0.10.0 d2graph.Key (graphKey with quoteKeywords): a quoted
+        // reserved word stays quoted, so it never names a keyword-named child.
+        if quoted
+            && id == text
+            && d2_rs_core::ast::keywords::is_reserved_keyword(&d2_rs_core::ir::go_lowercase_text(
+                &id,
+            ))
+        {
+            id = d2_rs_core::quote_go_bytes(id.as_bytes());
+        }
+        key.path.push(id);
     }
     Some(key)
 }
@@ -3162,6 +3204,10 @@ mod tests {
     #[test]
     fn graph_preserves_arrowhead_label_metadata() {
         let mut document: Value = serde_json::from_slice(SIMPLE).unwrap();
+        // v0.10.0 translateArrowhead: the flag enables an end and its
+        // record then chooses the shape.
+        document["edges"][0]["src_arrow"] = json!(true);
+        document["edges"][0]["dst_arrow"] = json!(true);
         document["edges"][0]["srcArrowhead"]["shape"] = json!({"value": "cf-one-required"});
         document["edges"][0]["srcArrowhead"]["style"] = json!({"filled": {"value": "false"}});
         document["edges"][0]["srcArrowhead"]["label"] = json!({"value": "eth1"});
@@ -3203,6 +3249,10 @@ mod tests {
     #[test]
     fn arrowhead_shapes_resolve_filled_style_like_d2target() {
         let mut document: Value = serde_json::from_slice(SIMPLE).unwrap();
+        // v0.10.0 translateArrowhead: the flag enables an end and its
+        // record then chooses the shape.
+        document["edges"][0]["src_arrow"] = json!(true);
+        document["edges"][0]["dst_arrow"] = json!(true);
         document["edges"][0]["srcArrowhead"]["shape"] = json!({"value": "diamond"});
         document["edges"][0]["srcArrowhead"]["style"] = json!({"filled": {"value": "true"}});
         document["edges"][0]["dstArrowhead"]["shape"] = json!({"value": "triangle"});
@@ -3232,6 +3282,10 @@ mod tests {
         // supplied shapes before TALA validates their exact catalog spelling.
         for shape in ["rectangle", "square", "ſquare", "CIRCLE", "cİrcle"] {
             let mut document: Value = serde_json::from_slice(SIMPLE).unwrap();
+            // v0.10.0 translateArrowhead: the flag enables an end and its
+            // record then chooses the shape.
+            document["edges"][0]["src_arrow"] = json!(true);
+            document["edges"][0]["dst_arrow"] = json!(true);
             document["edges"][0]["srcArrowhead"]["shape"] = json!({"value": shape});
             document["edges"][0]["dstArrowhead"]["shape"] = json!({"value": "triangle"});
 
@@ -3257,13 +3311,19 @@ mod tests {
 
     #[test]
     fn serialized_arrowhead_declarations_distinguish_absent_and_empty_records() {
-        for (record, declaration, resolved) in [
-            (Value::Null, None, "none"),
-            (json!({}), Some(""), "triangle"),
-            (json!({"shape": {"value": ""}}), Some(""), "triangle"),
+        // v0.10.0 translateArrowhead: a disabled end is NoArrowhead even with
+        // a record; an enabled end without a shape is the default triangle.
+        for (record, declaration, enabled, resolved) in [
+            (Value::Null, None, false, "none"),
+            (json!({}), Some(""), false, "none"),
+            (json!({"shape": {"value": ""}}), Some(""), false, "none"),
+            (Value::Null, None, true, "triangle"),
+            (json!({}), Some(""), true, "triangle"),
+            (json!({"shape": {"value": ""}}), Some(""), true, "triangle"),
         ] {
             let mut document: Value = serde_json::from_slice(SIMPLE).unwrap();
             document["edges"][0]["srcArrowhead"] = record;
+            document["edges"][0]["src_arrow"] = json!(enabled);
             document["edges"][0]["dst_arrow"] = json!(true);
             let (graph, _, _) = decode_graph(&document, false).unwrap();
             assert_eq!(
@@ -3336,6 +3396,10 @@ mod tests {
             ("True", "False"),
         ] {
             let mut document: Value = serde_json::from_slice(SIMPLE).unwrap();
+            // v0.10.0 translateArrowhead: the flag enables an end and its
+            // record then chooses the shape.
+            document["edges"][0]["src_arrow"] = json!(true);
+            document["edges"][0]["dst_arrow"] = json!(true);
             document["edges"][0]["srcArrowhead"]["shape"] = json!({"value": "diamond"});
             document["edges"][0]["srcArrowhead"]["style"] = json!({"filled": {"value": truthy}});
             document["edges"][0]["dstArrowhead"]["shape"] = json!({"value": "triangle"});
@@ -3353,6 +3417,10 @@ mod tests {
         // The Go adapter ignores ParseBool's error for serialized metadata:
         // a present invalid filled value has the parser's false result.
         let mut document: Value = serde_json::from_slice(SIMPLE).unwrap();
+        // v0.10.0 translateArrowhead: the flag enables an end and its
+        // record then chooses the shape.
+        document["edges"][0]["src_arrow"] = json!(true);
+        document["edges"][0]["dst_arrow"] = json!(true);
         document["edges"][0]["dstArrowhead"]["shape"] = json!({"value": "triangle"});
         document["edges"][0]["dstArrowhead"]["style"] = json!({"filled": {"value": "tRuE"}});
         let (graph, _, _) = decode_graph(&document, false).unwrap();
@@ -3476,8 +3544,9 @@ mod tests {
     #[cfg(feature = "oracle-fixtures")]
     fn assert_raw_labeled_opposing_source_failure(explicit_dimensions: bool) {
         // This public boundary accepts premeasured serialized graphs. The
-        // inherited fixture supplied label strings without label geometry;
-        // original Go recovers the resulting per-seed invariant failures.
+        // inherited fixture supplies label strings without label geometry.
+        // v0.9.0 Go rejected every seed; v0.10.0 Go lays the graph out, so
+        // each row's error and graph are compared as the source reports them.
         let source: Vec<Value> = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
             "tests/fixtures/raw-labeled-opposing-source-v090.json"
         ))
@@ -3511,13 +3580,22 @@ mod tests {
                     .collect(),
                 max_concurrency: row["concurrency"].as_u64().unwrap() as usize,
             };
-            let error = layout_json(&serde_json::to_vec(&document).unwrap(), &options)
-                .expect_err("Source rejects labels without measured geometry");
-            assert_eq!(error.to_string(), row["error"].as_str().unwrap());
-            assert!(matches!(
-                error,
-                D2Error::Layout(d2_rs_tala::LayoutError::AllSeedAttemptsFailed { .. })
-            ));
+            let result = layout_json(&serde_json::to_vec(&document).unwrap(), &options);
+            let error = result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            assert_eq!(error, row["error"].as_str().unwrap());
+            if let Ok(output) = result {
+                let actual: Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(
+                    crate::public_records_tests::difference(&row["graph"], &actual, "$"),
+                    None,
+                    "{}",
+                    row["input"]
+                );
+            }
         }
     }
     #[cfg(feature = "oracle-fixtures")]
@@ -4043,7 +4121,7 @@ func main() {
     }
 
     #[test]
-    fn routeedges_propagates_selected_loop_bad_state() {
+    fn routeedges_seeds_a_selected_loop_with_its_own_corner() {
         let mut full = json!({
             "root": {"ChildrenArray": ["c"]},
             "objects": [{
@@ -4063,12 +4141,15 @@ func main() {
         });
         source_record_fixture(&mut full, false);
 
-        let error =
-            route_edges_json(&routeedges_envelope(&full, &[0]), &D2Options::default()).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "layout invariant violated: Route 'c -- c: loop label' has size 1"
-        );
+        // routeAdditionalEdges (v0.10.0) plans requested loops with
+        // loops.RouteSelected, which also lifts the label above the corner.
+        // The v0.10.0 Go oracle returns this five-point loop.
+        let output =
+            route_edges_json(&routeedges_envelope(&full, &[0]), &D2Options::default()).unwrap();
+        let graph: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let edge = &graph["edges"][0];
+        assert_eq!(edge["route"].as_array().map(Vec::len), Some(5), "{edge}");
+        assert_eq!(edge["labelPosition"], "OUTSIDE_TOP_CENTER");
     }
 
     #[test]

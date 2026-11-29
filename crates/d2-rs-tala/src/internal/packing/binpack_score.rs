@@ -160,7 +160,7 @@ impl ArenaGraph {
     /// captionTile: a fixed caption moves with its tile, including when the
     /// tile carries an icon or moves alongside a near peer in the same rigid
     /// component. Vessels are never caption tiles.
-    fn score_caption_tile(&self, node: PackingNodeRef) -> bool {
+    pub(super) fn score_caption_tile(&self, node: PackingNodeRef) -> bool {
         let PackingNodeRef::Node(id) = node else {
             return false;
         };
@@ -198,7 +198,7 @@ impl ArenaGraph {
             .map(|size| (node.label_position, node.label_position_fixed, size))
     }
 
-    fn score_fixed_outside_label(node: &ArenaNode) -> bool {
+    pub(super) fn score_fixed_outside_label(node: &ArenaNode) -> bool {
         Self::score_label(node)
             .is_some_and(|(position, fixed, _)| fixed && Self::score_label_outside(position))
     }

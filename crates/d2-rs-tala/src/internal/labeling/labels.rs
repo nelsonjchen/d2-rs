@@ -888,18 +888,14 @@ pub(super) fn score_existing_label_placements_checked(
             && node.shape != ShapeKind::Image
             && let Some(rect) = positioned_icon_label_rect(graph, node.input_id)
         {
-            placed_fake_nodes.push(rect);
-            // quality/labels.go scoreExistingLabelPlacements counts the icon
-            // box against placedBoxes after appending it and subtracts one
-            // for itself. A box with zero width or height does not overlap
-            // itself, so the label term is -1 there; with no other overlap
-            // the total reaches -1 and 1 / (1 + total) is +Inf, which
-            // evaluateSeedResult rejects as a non-finite score.
-            let label_overlaps = overlap_count(rect, &placed_fake_nodes, 0.0) as i64 - 1;
+            // quality/labels.go (v0.10.0) counts the icon box against the
+            // boxes placed before it, then appends it.
+            let label_overlaps = overlap_count(rect, &placed_fake_nodes, 0.0) as i64;
             let score = overlap_count(rect, &graph_node_rects_only, 0.0) as i64
                 + edge_overlap_count(rect, graph.member_edge_indices(), graph, 0.0) as i64
                 + 2 * label_overlaps;
             total_score += score as f64;
+            placed_fake_nodes.push(rect);
         }
 
         let Some(rect) = positioned_node_label_rect(graph, node.input_id) else {
@@ -937,8 +933,9 @@ pub(super) fn score_existing_label_placements_checked(
             {
                 return Err(crate::LayoutError::SeedInvariant);
             }
-            // With no overlap operands the source reaches 0 / label area.
-            total_score += 2.0 * (0.0 / (label.size.width * label.size.height));
+            // ScoreEdgeLabelOverlaps charges node overlap area only for a
+            // label with positive area; there is no overlap operand here.
+            let _ = label;
             missing_placed_label = true;
             continue;
         };
@@ -1003,8 +1000,15 @@ pub(super) fn score_existing_label_placements_checked(
             graph,
             5.0,
         );
+        // labeling.ScoreEdgeLabelOverlaps: an unmeasured label has no area
+        // and contributes no node-overlap term.
         let label_area = label_rect.size.width * label_rect.size.height;
-        total_score += 2.0 * (node_overlap_area / label_area)
+        let area_score = if label_area > 0.0 {
+            node_overlap_area / label_area * 2.0
+        } else {
+            0.0
+        };
+        total_score += area_score
             + 10.0 * exact_label_overlaps as f64
             + almost_label_overlaps as f64
             + 2.0 * edge_overlap_count as f64
@@ -2750,6 +2754,8 @@ mod tests {
     #[test]
     fn recovered_route_label_geometry_matches_d2_dependency() {
         let edge = ArenaEdge {
+            reversed_for_layout: false,
+            d2: true,
             invisible: false,
             label_position_fixed: false,
             source_label_positions: Default::default(),
@@ -2803,6 +2809,8 @@ mod tests {
             color: None,
         };
         let edge = ArenaEdge {
+            reversed_for_layout: false,
+            d2: true,
             invisible: false,
             label_position_fixed: false,
             source_label_positions: Default::default(),
@@ -3039,10 +3047,11 @@ mod tests {
         let label = graph.edge_records[0].label.as_mut().unwrap();
         label.position = LabelPosition::Unset;
         label.size.width = 0.0;
-        assert!(
-            score_existing_label_placements_checked(&graph)
-                .unwrap()
-                .is_nan()
+        // ScoreEdgeLabelOverlaps (v0.10.0) skips the area term of a label
+        // without area.
+        assert_eq!(
+            score_existing_label_placements_checked(&graph).unwrap(),
+            1.0
         );
         graph.edge_records[0].label.as_mut().unwrap().size.width = 50.0;
         assert_eq!(

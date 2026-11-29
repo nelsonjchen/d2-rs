@@ -436,30 +436,17 @@ fn run_tala_without_bundling(source: &str, seeds: &str) -> (bool, String) {
 }
 
 #[test]
-fn zero_sized_text_icon_makes_every_seed_score_non_finite() {
+fn zero_sized_text_icon_lays_out() {
     // A one-letter `shape: text` node is too small for an inside icon, so
-    // Node.IconSize is 0. quality/labels.go scores the icon box against the
-    // placed boxes including itself and subtracts one; a zero-sized box does
-    // not overlap itself, the label total is -1 and 1 / (1 + total) is +Inf.
-    // result.go evaluateSeedResult rejects each seed's non-finite score.
+    // Node.IconSize is 0. quality/labels.go (v0.10.0) counts the icon box
+    // against the boxes placed before it, so the zero-sized box adds nothing
+    // and the v0.10.0 release lays out every seed. A wider text label leaves
+    // room for a nonzero icon; an outside icon is not clipped to the inner
+    // box.
     for source in [
         "a: {shape: text; icon: https://example.com/icon.svg}\n",
         "a: {shape: text; icon: https://example.com/icon.svg}\nb -> a\n",
         "a: {shape: text; icon: https://example.com/icon.svg; icon.near: top-left}\n",
-    ] {
-        let (success, stderr) = run_tala_without_bundling(source, "1,2");
-        assert!(!success, "{source}");
-        assert_eq!(
-            stderr,
-            "err: failed to compile -: all TALA seed attempts failed: \
-             seed 1: TALA seed result has a non-finite score\n\
-             err: seed 2: TALA seed result has a non-finite score\n",
-            "{source}"
-        );
-    }
-    // A wider text label leaves room for a nonzero icon; an outside icon is
-    // not clipped to the inner box. Both lay out normally in Go.
-    for source in [
         "a: hello world {shape: text; icon: https://example.com/icon.svg}\n",
         "a: {shape: text; icon: https://example.com/icon.svg; icon.near: outside-top-left}\n",
     ] {

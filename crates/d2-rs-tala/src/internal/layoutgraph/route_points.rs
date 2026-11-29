@@ -464,6 +464,8 @@ impl super::ArenaEdge {
             target_table_column_count,
             min_width,
             min_height,
+            reversed_for_layout,
+            d2,
         } = self;
         *input_id = saved.input_id;
         *tala_id = saved.tala_id;
@@ -487,6 +489,8 @@ impl super::ArenaEdge {
         *target_table_column_count = saved.target_table_column_count;
         *min_width = saved.min_width;
         *min_height = saved.min_height;
+        *reversed_for_layout = saved.reversed_for_layout;
+        *d2 = saved.d2;
     }
 }
 

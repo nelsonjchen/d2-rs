@@ -310,6 +310,40 @@ fn range(input: &str, output: &mut Range) -> Result<(), D2Error> {
     result.map_err(fail)
 }
 
+/// `SerializedObject["layoutFontSize"]`: the font that layout assigned
+/// (`Object.HasLayoutFontSize`, d2graph/serde.go:61 and :149).
+pub(super) const LAYOUT_FONT_SIZE: &str = "layoutFontSize";
+
+/// The object's `Style.FontSize.Value`, when the scalar is present.
+fn style_font_size(object: &Value) -> Option<&str> {
+    object
+        .get("attributes")?
+        .get("style")?
+        .get("fontSize")?
+        .get("value")?
+        .as_str()
+}
+
+/// DeserializeGraph marks the layout font only when the raw map's
+/// `layoutFontSize` string equals the decoded font scalar; SerializeGraph
+/// writes it back only while that still holds.
+fn keep_layout_font_size(source: &Value, output: &mut Value) {
+    let marked = source
+        .get(LAYOUT_FONT_SIZE)
+        .and_then(Value::as_str)
+        .filter(|size| style_font_size(output) == Some(size))
+        .map(str::to_owned);
+    let output = output.as_object_mut().unwrap();
+    match marked {
+        Some(size) => {
+            output.insert(LAYOUT_FONT_SIZE.into(), Value::String(size));
+        }
+        None => {
+            output.remove(LAYOUT_FONT_SIZE);
+        }
+    }
+}
+
 fn record(value: &Value, kind: &str) -> (Value, Option<D2Error>) {
     let mut state = zero(kind);
     let mut error = None;
@@ -336,6 +370,9 @@ fn record(value: &Value, kind: &str) -> (Value, Option<D2Error>) {
                 .unwrap()
                 .insert(key.into(), v.clone());
         }
+    }
+    if kind == "d2graph.Object" {
+        keep_layout_font_size(value, &mut output);
     }
     (output, error)
 }
@@ -410,6 +447,9 @@ fn project_record(value: &mut Value, kind: &str, keys: &[&str]) {
                 .unwrap()
                 .insert(key.into(), v.clone());
         }
+    }
+    if kind == "d2graph.Object" {
+        keep_layout_font_size(value, &mut projected);
     }
     *value = projected;
 }

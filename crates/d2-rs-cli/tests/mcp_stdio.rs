@@ -511,3 +511,35 @@ fn mcp_render_returns_the_requested_media_and_correct_board() {
         "board \"missing\" not found. Boards: layers.api"
     );
 }
+
+#[test]
+fn mcp_render_replays_the_predecessor_step_layout() {
+    // d2cli/mcp_render.go compileForRender sets LayoutReuse: a step whose
+    // layout inputs equal its predecessor's keeps that geometry, although
+    // ELK alone would move this self-loop label clear of the rounder bend.
+    let source = "a -> a: a fairly long loop label text\nb\nsteps: {\n  s1: {(a -> a)[0].style.border-radius: 0}\n  s2: {(a -> a)[0].style.border-radius: 20}\n}\n";
+    let replies = transcript(
+        d2(),
+        initialize().into_iter().chain([
+            call(
+                2,
+                "render",
+                json!({"source":source,"format":"svg","layout":"elk"}),
+            ),
+            call(
+                3,
+                "render",
+                json!({"source":source,"format":"svg","layout":"elk","target":"steps.s2"}),
+            ),
+        ]),
+    );
+    let label = |id: i64| {
+        let svg = replies[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let end = svg.find(">a fairly long loop label text<").unwrap();
+        let start = svg[..end].rfind("<text").unwrap();
+        svg[start..end].split(" class=").next().unwrap().to_owned()
+    };
+    assert_eq!(label(3), label(2));
+}

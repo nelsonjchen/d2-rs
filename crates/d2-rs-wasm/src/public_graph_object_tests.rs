@@ -25,10 +25,21 @@ fn compiled_graph_board_records_match_original_go() {
     let storage_cases = storage_fixture["cases"].as_array().unwrap();
     assert_eq!(storage_cases.len(), 18);
     for case in cases.iter().chain(storage_cases) {
-        let prepared: serde_json::Value = serde_json::from_str(
-            &public_compile_request::prepare(&case["request"].to_string()).unwrap(),
-        )
-        .unwrap();
+        let prepared = public_compile_request::prepare(&case["request"].to_string());
+        // v0.10.0 d2wasm rejects some requests before compiling
+        // (functions.go:269 validateAnimateInterval); the capture records
+        // the thrown error and no graph.
+        if let Some(message) = case.get("error").and_then(|error| error.get("message")) {
+            assert!(case["graph"].is_null(), "{}", case["name"]);
+            assert_eq!(
+                prepared.as_ref().err(),
+                message.as_str().map(str::to_owned).as_ref(),
+                "{}",
+                case["name"]
+            );
+            continue;
+        }
+        let prepared: serde_json::Value = serde_json::from_str(&prepared.unwrap()).unwrap();
         let actual: serde_json::Value = serde_json::from_str(
             &compile_d2_target_json_with_policy(
                 case["request"]["fs"]["index.d2"].as_str().unwrap(),

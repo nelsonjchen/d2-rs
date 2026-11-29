@@ -17,6 +17,7 @@
 
 mod groups;
 mod leaf;
+pub mod source;
 
 use crate::{EdgeId, Graph, LabelPosition, LayoutResult, NodeId, Point, Rect};
 

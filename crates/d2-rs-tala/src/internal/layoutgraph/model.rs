@@ -1175,6 +1175,10 @@ pub(super) struct ArenaEdge {
     pub is_curve: bool,
     pub source_arrow: bool,
     pub target_arrow: bool,
+    /// Edge.ReversedForLayout: the adapter normalized a source-only arrow.
+    pub reversed_for_layout: bool,
+    /// Edge.D2ID != nil: translated from an input edge, not synthesized.
+    pub d2: bool,
 }
 
 // Debug keeps the declaration order this struct had before its fields were
@@ -1908,6 +1912,9 @@ pub(super) struct PlacementScope {
     pub(super) trace_children_graph_node_order: Vec<i64>,
     /// Number of direct children represented by this placement scope.
     pub(super) owner_node_count: usize,
+    /// combine.go compactCorners: the child count of the master graph's
+    /// single top-level frame, and whether it needs automatic caption room.
+    pub(super) compact_corner_children: Option<(usize, bool)>,
     /// Node count of the complete graph passed to `Graph.placeNodes`.
     pub(super) owning_graph_node_count: usize,
     /// Stable debug identity of the scope root used by the upstream

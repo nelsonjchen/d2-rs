@@ -821,6 +821,10 @@ pub struct D2TalaObjectAttributes {
     /// `Style != (Style{FontSize: Style.FontSize})`: a style field other
     /// than the font size is declared (pinned_near.go).
     pub style_beyond_font_size: bool,
+    /// `IconStyle != (Style{})` (frame_clearance.go).
+    pub icon_style: bool,
+    /// `Style.Opacity != nil` (handoffs.go).
+    pub opacity: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1579,6 +1583,15 @@ pub struct Graph {
     /// Source-facing compiler records; layout clones share immutable contents.
     #[serde(skip)]
     pub source_metadata: Option<std::sync::Arc<SourceGraphMetadata>>,
+    /// TALA `Edge.ReversedForLayout` by edge index: the adapter normalized an
+    /// authored source-only arrow. Missing entries are false.
+    #[serde(skip)]
+    pub tala_edge_reversed: Vec<bool>,
+    /// d2graph `IsPartialLayout || RootLevel != 0`: a nested graph, or one
+    /// whose surrounding objects were extracted. TALA's post-selection
+    /// passes run only for a whole layout.
+    #[serde(skip)]
+    pub tala_partial_layout: bool,
     /// Compiled d2graph root attributes/structured members, outside the
     /// physical node arena and independent of target/render projections.
     #[serde(skip)]
@@ -2381,6 +2394,26 @@ impl Graph {
 
     /// Retains serialized minimum edge dimensions when an upstream graph has
     /// already measured its labels and arrowheads.
+    /// TALA `Edge.ReversedForLayout` for `id`.
+    pub fn tala_edge_reversed(&self, id: EdgeId) -> bool {
+        self.tala_edge_reversed
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Records TALA `Edge.ReversedForLayout` for `id`.
+    pub fn set_tala_edge_reversed(&mut self, id: EdgeId, reversed: bool) {
+        let index = id.0 as usize;
+        if self.tala_edge_reversed.len() <= index {
+            if !reversed {
+                return;
+            }
+            self.tala_edge_reversed.resize(index + 1, false);
+        }
+        self.tala_edge_reversed[index] = reversed;
+    }
+
     pub fn set_edge_min_dimensions(&mut self, id: EdgeId, width: Option<f64>, height: Option<f64>) {
         if self.edge_min_widths.len() <= id.0 as usize {
             self.edge_min_widths.resize(self.edges.len(), None);

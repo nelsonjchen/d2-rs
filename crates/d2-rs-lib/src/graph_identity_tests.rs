@@ -80,5 +80,5 @@ fn complete_public_graph_identity_source_contract() {
         differences.len(),
         differences.join("\n")
     );
-    assert_eq!(successes, 747);
+    assert_eq!(successes, rows.iter().filter(|r| r["error"] == "").count());
 }

@@ -446,6 +446,10 @@ mod trial_geometry;
 use loop_offsets::*;
 #[path = "engine/compound_routes.rs"]
 mod compound_routes;
+#[path = "engine/frame_clearance.rs"]
+mod frame_clearance;
+#[path = "engine/handoffs.rs"]
+mod handoffs;
 #[path = "engine/pinned_near.rs"]
 mod pinned_near;
 

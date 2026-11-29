@@ -5257,6 +5257,10 @@ impl Pipeline {
                 Some(self.graph.edge_records[edge_id.0 as usize].invisible);
             graph.tala_edge_label_fixed[projected_edge.0 as usize] =
                 self.graph.edge_records[edge_id.0 as usize].label_position_fixed;
+            graph.set_tala_edge_reversed(
+                projected_edge,
+                self.graph.edge_records[edge_id.0 as usize].reversed_for_layout,
+            );
             projected_edge_old_to_new.insert(edge_id, projected_edge);
             graph.set_edge_arrows(projected_edge, self.input.edge_arrows(input_edge_id));
             graph.set_edge_arrowheads(projected_edge, self.input.edge_arrowheads(input_edge_id));
@@ -6132,6 +6136,10 @@ impl Pipeline {
                 Some(self.graph.edge_records[state.sentinel_edge.0 as usize].invisible);
             graph.tala_edge_label_fixed[projected_edge.0 as usize] =
                 self.graph.edge_records[state.sentinel_edge.0 as usize].label_position_fixed;
+            graph.set_tala_edge_reversed(
+                projected_edge,
+                self.graph.edge_records[state.sentinel_edge.0 as usize].reversed_for_layout,
+            );
             tree_edge_old_to_new.insert(state.sentinel_edge, projected_edge);
             let input_edge_id = self.graph.edge_records[state.sentinel_edge.0 as usize].input_id;
             graph.set_edge_arrows(projected_edge, self.input.edge_arrows(input_edge_id));
@@ -7656,6 +7664,7 @@ impl Pipeline {
             // direct child while the owning graph still follows the normal
             // optimizer path.
             owner_node_count: scope_children.len(),
+            compact_corner_children: self.compact_corner_children(),
             // Go's singleton fast path uses the owning Graph.Nodes slice,
             // which still contains tree-restored direct children even when
             // the temporary childrenGraph has one visible carrier. The
@@ -7706,6 +7715,32 @@ impl Pipeline {
                 .collect(),
             projected_transaction_nodes,
         })
+    }
+
+    /// combine.go compactCorners frame test over the master graph: the
+    /// single top-level frame's child count and NeedsAutomaticCaptionRoom.
+    fn compact_corner_children(&self) -> Option<(usize, bool)> {
+        let roots = self
+            .graph
+            .containers
+            .get(&None)?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let [frame] = roots[..] else {
+            return None;
+        };
+        let children = self
+            .graph
+            .containers
+            .get(&Some(frame))?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let needs_room = self.graph.nodes[frame.0 as usize].needs_automatic_caption_room(
+            children
+                .iter()
+                .map(|child| &self.graph.nodes[child.0 as usize]),
+        );
+        Some((children.len(), needs_room))
     }
 
     pub(super) fn mirrored_external_container_children(
@@ -13133,15 +13168,19 @@ impl Pipeline {
         );
         drop(detached_nears);
         let combined_root_order = if !singleton_root {
+            let compact_frame = placement.compact_corner_children.filter(|&(children, _)| {
+                combined_subgraphs.len() > 1 && children == combined_subgraphs.len()
+            });
             scope
                 .graph
-                .combine_known_placement_components_with_obstacles(
+                .combine_known_placement_components_in_frame(
                     combined_subgraphs,
                     true,
                     false,
                     recovered_component_bounds,
                     &placement.sized_obstacles,
                     owner_session.as_deref(),
+                    compact_frame,
                 )
                 .map_err(|error| {
                     container_orientation::layout_error_for_work(

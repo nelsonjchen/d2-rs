@@ -204,7 +204,8 @@ fn evaluate(q: &Request) -> Value {
             current = c.arena.node(id).next;
         }
         let escaped=c.escaped_pipe_cells.as_ref().map(|entries|entries.iter().map(|e|json!({"cell":ids.iter().position(|&id|id==e.cell).unwrap(),"positions":e.positions,"transformed":e.transformed})).collect::<Vec<_>>());
-        return json!({"cells":cells,"alignments":q.alignments,"pos":c.node_position(row),"count":c.arena.node(row).child_count,"escaped":escaped,"source":hex(&source.bytes())});
+        // The v2 hook (oracle_table.go OracleTable) reports no alignments.
+        return json!({"cells":cells,"pos":c.node_position(row),"count":c.arena.node(row).child_count,"escaped":escaped,"source":hex(&source.bytes())});
     }
     if q.kind == "refparagraph" || q.kind == "refparagraphmutate" {
         return reference_paragraph_support::evaluate(
@@ -217,27 +218,70 @@ fn evaluate(q: &Request) -> Value {
         return inline_support::evaluate(&source, &q.segments, &q.kind);
     }
     if q.kind == "tagreadopen" || q.kind == "tagreadclose" {
-        use d2_rs_text::markdown::tag_matcher::match_tag_reader;
-        let mut r = BlockReader::new(&source, Some(&q.segments));
-        let saved = r.position();
-        let mut events = Vec::new();
-        let end = match_tag_reader(q.kind == "tagreadclose", || {
-            let value = r.read_rune();
-            let (line, pos) = r.position();
-            events.push(json!({"rune":value.map_or(0,|(c,_)|c as u32),"size":value.map_or(0,|(_,n)|n),"eof":value.is_none(),"line":line,"position":pos}));
-            value
-        });
-        let before = r.position();
-        r.set_position(saved.0, saved.1);
-        if let Some(end) = end {
-            r.advance(end as isize);
+        // Hook OracleTagMatch: scanOpenTag/scanCloseTag over a block reader
+        // that records each Advance and SetPosition.
+        use d2_rs_text::markdown::{
+            bytes::Bytes,
+            raw_html::{TagReader, scan_close_tag, scan_open_tag},
+            text::Segment,
+        };
+        struct Observed<'a> {
+            reader: BlockReader<'a>,
+            events: Vec<Value>,
         }
-        let (line, pos) = r.position();
-        return json!({"end":end,"events":events,"before_line":before.0,"before_position":before.1,"line":line,"position":pos,"source":hex(&r.source().bytes()),"plain_equal":true});
+        impl TagReader for Observed<'_> {
+            fn tag_peek(&mut self) -> u8 {
+                self.reader.tag_peek()
+            }
+            fn tag_peek_line(&mut self) -> Option<Bytes> {
+                self.reader.tag_peek_line()
+            }
+            fn tag_advance(&mut self, n: isize) {
+                self.reader.tag_advance(n);
+                let (line, pos) = self.reader.tag_position();
+                self.events
+                    .push(json!({"advance": n, "line": line, "position": pos}));
+            }
+            fn tag_position(&mut self) -> (isize, Segment) {
+                self.reader.tag_position()
+            }
+            fn tag_set_position(&mut self, line: isize, pos: Segment) {
+                self.reader.tag_set_position(line, pos);
+                self.events
+                    .push(json!({"restore": true, "line": line, "position": pos}));
+            }
+        }
+        let closing = q.kind == "tagreadclose";
+        let mut observed = Observed {
+            reader: BlockReader::new(&source, Some(&q.segments)),
+            events: Vec::new(),
+        };
+        let ok = if closing {
+            scan_close_tag(&mut observed)
+        } else {
+            scan_open_tag(&mut observed)
+        };
+        let (line, position) = observed.tag_position();
+        let mut plain = BlockReader::new(&source, Some(&q.segments));
+        let plain_ok = if closing {
+            scan_close_tag(&mut plain)
+        } else {
+            scan_open_tag(&mut plain)
+        };
+        let (plain_line, plain_position) = plain.tag_position();
+        return json!({
+            "ok": ok,
+            "events": observed.events,
+            "line": line,
+            "position": position,
+            "source": hex(&source),
+            "plain_equal": plain_ok == ok && plain_line == line && plain_position == position,
+        });
     }
     if q.kind == "tagopen" || q.kind == "tagclose" {
+        // Hook OracleTagPrefix: the scan over text.NewReader(source).
         return json!(
-            d2_rs_text::markdown::raw_html::match_tag_prefix(&source, q.kind == "tagclose")
+            d2_rs_text::markdown::raw_html::scan_tag_prefix(&source, q.kind == "tagclose")
                 .map_or(-1, |n| n as isize)
         );
     }
@@ -591,14 +635,24 @@ fn evaluate(q: &Request) -> Value {
         } else {
             c.parse_raw_html_delimited(&mut r)
         };
+        // v2 RawHTML holds a multiline Value over source indices with the
+        // identity decoder; the hook reports it through OracleValue.
         let value = node.map(|id| {
             let NodeKind::RawHtml { segments } = &c.arena.node(id).data else {
                 unreachable!()
             };
-            segments.clone()
+            let indices = segments
+                .iter()
+                .map(|segment| d2_rs_text::markdown::text::Index::new(segment.start, segment.stop))
+                .collect::<Vec<_>>();
+            let raw = indices
+                .iter()
+                .flat_map(|index| index.bytes(&source).to_vec())
+                .collect::<Vec<_>>();
+            json!({"indices": indices, "raw_hex": hex(&raw), "decoded_hex": hex(&raw), "owned": false})
         });
         let (line, pos) = r.position();
-        return json!({"segments":value,"line":line,"position":pos,"source":hex(&r.source().bytes())});
+        return json!({"value":value,"line":line,"position":pos,"source":hex(&r.source().bytes())});
     }
     if q.kind == "extract" {
         return reference_paragraph_support::extract(&source, &q.segments);
@@ -664,6 +718,8 @@ fn compare_link_requests(select_kind: impl Fn(&str) -> bool) {
     // Report every failing case, counted by kind, before the first mismatch.
     let mut failures = std::collections::BTreeMap::<&str, usize>::new();
     let mut first = None;
+    // The first failure of each kind, written to D2_RS_TEST_LINK_FAILURES.
+    let mut samples = Vec::new();
     for (i, (q, expected)) in f.requests.iter().zip(&f.results).enumerate() {
         if !select_kind(&q.kind) {
             continue;
@@ -671,10 +727,17 @@ fn compare_link_requests(select_kind: impl Fn(&str) -> bool) {
         let actual =
             std::panic::catch_unwind(|| evaluate(q)).unwrap_or_else(|_| json!({"panic":true}));
         if &actual != expected {
-            *failures.entry(q.kind.as_str()).or_default() += 1;
+            let count = failures.entry(q.kind.as_str()).or_default();
+            if *count == 0 {
+                samples.push(json!({"kind": q.kind, "case": i, "source": q.source, "segments": q.segments, "actual": actual, "expected": expected}));
+            }
+            *count += 1;
             first.get_or_insert((i, actual, expected));
         }
         checked += 1;
+    }
+    if let Some(path) = std::env::var_os("D2_RS_TEST_LINK_FAILURES") {
+        std::fs::write(path, serde_json::to_vec_pretty(&samples).unwrap()).unwrap();
     }
     assert!(checked > 0);
     if let Some((i, actual, expected)) = first {

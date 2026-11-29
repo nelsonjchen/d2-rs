@@ -1946,6 +1946,59 @@ fn centered_branches_eligible(input: &Graph) -> bool {
     })
 }
 
+/// handoffs.go considerHandoffs: the two panels composed into parallel rows.
+fn build_handoffs(
+    input: &Graph,
+    incumbent: &SeedCandidate<SeedLayout>,
+) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
+    let mut graph = incumbent.value.graph.clone();
+    if !handoffs::place_handoffs(&mut graph) {
+        return Ok(None);
+    }
+    let context = gap_guard::ActiveContext::new();
+    let inspect = |graph: &ArenaGraph| {
+        quality::inspect_owner(graph, OwnerGraphId(0), &context)
+            .map_err(|error| LayoutError::EngineValidation(error.to_string()))
+    };
+    let before = inspect(&incumbent.value.graph)?;
+    let after = inspect(&graph)?;
+    if after.interior_crossings > before.interior_crossings
+        || after.crossings > before.crossings
+        || after.node_overlaps > before.node_overlaps
+        || after.text_occlusions > before.text_occlusions
+        || after.route_obstructions > before.route_obstructions
+        || after.route_length >= before.route_length
+    {
+        return Ok(None);
+    }
+    let mut result = incumbent.value.result.clone();
+    let score = refresh_seed_layout_result(input, incumbent.seed, &graph, &mut result)?;
+    if !score.penalty.is_finite() {
+        return Err(LayoutError::SeedInvariant);
+    }
+    Ok(Some(SeedCandidate {
+        index: incumbent.index,
+        seed: incumbent.seed,
+        score,
+        value: SeedLayout { result, graph },
+    }))
+}
+
+/// d2graph `Graph.IsWholeLayout`: neither a nested graph nor a root with
+/// extracted grid, sequence or constant-near objects.
+fn is_whole_layout(input: &Graph) -> bool {
+    !input.tala_partial_layout
+        && !input.root_sequence_diagram
+        && input.root_grid_rows.is_none()
+        && input.root_grid_columns.is_none()
+        && input.nodes().all(|(id, node)| {
+            node.grid_rows.is_none()
+                && node.grid_columns.is_none()
+                && node.canvas_position.is_none()
+                && !input.is_sequence_diagram(id)
+        })
+}
+
 /// The trial must add no overlap, obstruction, interior crossing or
 /// occluded text, and no crossing or route length.
 fn build_centered_branches(incumbent: &ArenaGraph) -> Result<Option<ArenaGraph>, LayoutError> {
@@ -2115,16 +2168,33 @@ fn race_seed_layouts(
             }
         }
     }
-    let moved_tile = pinned_near::tighten_pinned_near(&input, &mut winner.value.graph);
-    if let Some(tile) = moved_tile {
+    // layout.go runs the post-selection passes only for graph.IsWholeLayout().
+    let whole_layout = is_whole_layout(&input);
+    let moved_tile = whole_layout
+        .then(|| pinned_near::tighten_pinned_near(&input, &mut winner.value.graph))
+        .flatten();
+    let framed = whole_layout
+        .then(|| frame_clearance::clear_isolated_frame_decoration(&input, &mut winner.value.graph))
+        .flatten();
+    for tile in moved_tile.into_iter().chain(framed) {
         let node = &winner.value.graph.nodes[tile.0 as usize];
         if let Some(bounds) = winner.value.result.boxes.get_mut(&node.input_id) {
             bounds.origin = winner.value.graph.position(tile).expect("positioned tile");
         }
     }
+    // layout.go considerHandoffs (v0.10.0): accepted when it shortens the
+    // routes without adding a crossing, overlap, occlusion or obstruction.
+    let handed_off = whole_layout
+        && handoffs::supports_handoffs(&input)
+        && consider_optional_proposal(cancellation.as_ref(), || build_handoffs(&input, &winner))?
+            .is_some_and(|candidate| {
+                winner = candidate;
+                true
+            });
     // layout.go considerCenteredBranches (v0.10.0): a refinement of the
     // selected seed, accepted when it keeps the drawing readable.
-    let centered = centered_branches_eligible(&input)
+    let centered = whole_layout
+        && centered_branches_eligible(&input)
         && consider_optional_proposal(cancellation.as_ref(), || {
             build_centered_branches(&winner.value.graph)
         })?
@@ -2145,7 +2215,13 @@ fn race_seed_layouts(
             }
         }
     }
-    if routes_refined || moved_tile.is_some() || !slot_nodes.is_empty() || centered {
+    if routes_refined
+        || moved_tile.is_some()
+        || framed.is_some()
+        || handed_off
+        || !slot_nodes.is_empty()
+        || centered
+    {
         winner.value.result.report.score = evaluation::evaluate_layout(
             &input,
             &winner.value.result.boxes,
@@ -2451,6 +2527,7 @@ fn canonical_tala_input(input: &Graph) -> Cow<'_, Graph> {
             source: edge.target,
             target: edge.source,
         };
+        canonical.set_tala_edge_reversed(id, true);
         let arrowheads = input.edge_arrowheads(id);
         let target = arrowheads.source.unwrap_or_else(|| "triangle".to_owned());
         canonical.set_edge_arrows(

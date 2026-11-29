@@ -1933,6 +1933,9 @@ fn compile_source_target(
     };
     let target = options.target.as_deref();
     let root_layout = layout_source_board(&board_context, options, target, None, mode, true)?;
+    let mut continuities =
+        BoardContinuities::new(&board_context, options, &root_layout, &board_paths);
+    continuities.record("", &root_layout);
     let mut root = target_metadata(root_layout, options, target, &board_context, mode)?;
 
     let mut boards = Vec::with_capacity(board_paths.len());
@@ -1943,6 +1946,7 @@ fn compile_source_target(
         raw_options_json,
         mode,
         initial_usage,
+        &mut continuities,
         |path, layout| {
             let key = d2_rs_language::parse_key(path.as_bytes()).map_err(|e| e.to_string())?;
             let path_parts = key
@@ -2050,6 +2054,7 @@ fn layout_child_boards(
     raw_options_json: Option<&str>,
     mode: SourceLayoutMode,
     initial_usage: u64,
+    continuities: &mut BoardContinuities,
     mut visit: impl FnMut(String, SourceLayout) -> Result<(), String>,
 ) -> Result<(), SourceCompileError> {
     // The raw binding accepts tuple-style options for a single board. Preserve
@@ -2069,10 +2074,104 @@ fn layout_child_boards(
         // These paths come from board_targets, and each child layout starts
         // from the same IR and copy budget. The first root check covers all
         // subsequent children.
-        let layout = layout_source_board(context, options, Some(&path), None, mode, index == 0)?;
+        let mut layout =
+            layout_source_board(context, options, Some(&path), None, mode, index == 0)?;
+        continuities.continue_board(&path, &mut layout);
         visit(path, layout)?;
     }
     Ok(())
+}
+
+/// d2lib `compileBoard` board continuations (d2lib/d2.go:256-263), which
+/// d2wasm enables for TALA (d2js/d2wasm/functions.go:296): a scenario or step
+/// board follows its already continued predecessor
+/// (`board_continuity::source::predecessor_target`), and
+/// `d2talalayout.ContinueBoard` may move it into the predecessor's frame and
+/// sets `Diagram.LayoutContinuity`.
+struct BoardContinuities {
+    targets: Vec<(String, d2_rs_core::ir::NodeId)>,
+    boards: HashMap<
+        String,
+        (
+            d2_rs_tala::board_continuity::ContinuityBoard,
+            d2_rs_tala::LayoutResult,
+        ),
+    >,
+}
+
+impl BoardContinuities {
+    fn new(
+        (compiler, root): &SourceContext,
+        options: &SourceLayoutOptions,
+        root_layout: &SourceLayout,
+        paths: &[String],
+    ) -> Self {
+        // compileOpts.Layout, as layout_board_node resolves the engine name:
+        // the API option, else root vars.d2-config.layout-engine.
+        let requested_engine = options.engine.as_deref();
+        let configured_engine = if options.ascii && matches!(requested_engine, None | Some("dagre"))
+        {
+            Some("elk")
+        } else {
+            requested_engine.or_else(|| {
+                root_layout
+                    .4
+                    .as_ref()
+                    .and_then(|config| config.layout_engine.as_deref())
+            })
+        };
+        let enabled = !paths.is_empty()
+            && configured_engine.is_some_and(|engine| engine.eq_ignore_ascii_case("tala"));
+        Self {
+            targets: if enabled {
+                compiler::board_targets(compiler, *root)
+            } else {
+                Vec::new()
+            },
+            boards: HashMap::new(),
+        }
+    }
+
+    fn record(&mut self, path: &str, layout: &SourceLayout) {
+        if self.targets.is_empty() {
+            return;
+        }
+        let board = d2_rs_tala::board_continuity::source::continuity_board(
+            &layout.0, &layout.1, &layout.2, &layout.3,
+        );
+        self.boards
+            .insert(path.to_owned(), (board, layout.1.clone()));
+    }
+
+    fn continue_board(&mut self, path: &str, layout: &mut SourceLayout) {
+        if self.targets.is_empty() {
+            return;
+        }
+        let board = d2_rs_tala::board_continuity::source::continuity_board(
+            &layout.0, &layout.1, &layout.2, &layout.3,
+        );
+        // The continuation runs only for a board with objects (d2.go:230).
+        let previous = self
+            .targets
+            .iter()
+            .find(|(target, _)| target == path)
+            .and_then(|(_, node)| {
+                d2_rs_tala::board_continuity::source::predecessor_target(&self.targets, *node)
+            })
+            .filter(|_| !layout.0.nodes.is_empty())
+            .and_then(|previous| self.boards.get(&previous));
+        if let Some((previous_board, previous_result)) = previous {
+            layout.0.target_layout_continuity = d2_rs_tala::board_continuity::continue_board(
+                previous_board,
+                previous_result,
+                &board,
+                &layout.0,
+                &mut layout.1,
+            );
+        }
+        self.boards
+            .insert(path.to_owned(), (board, layout.1.clone()));
+    }
 }
 
 fn render_d2_public_source_svg_impl(
@@ -2105,6 +2204,8 @@ fn render_public_source_svg(
     let target = options.target.as_deref();
     let mode = SourceLayoutMode::PublicSvg;
     let layout = layout_source_board(&context, options, target, None, mode, true)?;
+    let mut continuities = BoardContinuities::new(&context, options, &layout, &paths);
+    continuities.record("", &layout);
     // The SDK's previous compile-to-render path projected authored padding
     // through JavaScript numbers in both the diagram and the render options.
     const MAX_SAFE_JS_INTEGER: u64 = (1 << 53) - 1;
@@ -2152,6 +2253,7 @@ fn render_public_source_svg(
             raw_options_json,
             mode,
             initial_usage,
+            &mut continuities,
             |path, layout| {
                 let parts = d2_rs_language::parse_key(path.as_bytes())
                     .map_err(|error| error.to_string())?
@@ -2478,6 +2580,8 @@ struct TargetDiagramMetadata {
     /// The post-layout transition fields that d2lib.sampleBoardTransitions
     /// writes on the target diagram, never on its d2graph.Graph.
     transitions: SampledTransitions,
+    /// `Diagram.LayoutContinuity` from the TALA board continuation.
+    layout_continuity: bool,
 }
 
 #[derive(Default)]
@@ -2640,6 +2744,7 @@ fn target_diagram_metadata(
         diagram_config,
         tween,
         transitions: SampledTransitions::default(),
+        layout_continuity: graph.target_layout_continuity,
     })
 }
 
@@ -3111,7 +3216,9 @@ impl TargetDiagramMetadata {
         if self.transitions.grid_motion {
             map.serialize_entry("gridMotion", &true)?;
         }
-        if self.transitions.layout_continuity {
+        // Set by TALA's board continuation (compileBoard) or by the
+        // transition sampler, which reads the same graph flag.
+        if self.layout_continuity || self.transitions.layout_continuity {
             map.serialize_entry("layoutContinuity", &true)?;
         }
         if let Some(config) = &self.diagram_config {

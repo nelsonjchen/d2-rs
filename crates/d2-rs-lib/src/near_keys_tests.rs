@@ -48,5 +48,5 @@ fn complete_public_near_keys_source_contract() {
         differences.len(),
         differences.join("\n")
     );
-    assert_eq!(successes, 489);
+    assert_eq!(successes, rows.iter().filter(|r| r["error"] == "").count());
 }

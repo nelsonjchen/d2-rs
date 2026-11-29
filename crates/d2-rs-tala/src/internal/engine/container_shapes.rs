@@ -902,6 +902,16 @@ impl ArenaGraph {
         if let Some(desired_height) = node.desired_height {
             fitted.height = fitted.height.max(desired_height);
         }
+        // layoutgraph/node.go fittedDimensions (Go a612c9933): an
+        // aspect-ratio-1 shape takes the larger side after the authored
+        // minimums are applied.
+        if matches!(node.shape, ShapeKind::Circle | ShapeKind::RealSquare) {
+            let side = fitted.width.max(fitted.height);
+            fitted = Size {
+                width: side,
+                height: side,
+            };
+        }
         fitted
     }
 
@@ -1159,8 +1169,13 @@ impl ArenaGraph {
     pub(super) fn shape_inner_box(&self, container: NodeId) -> Option<Rect> {
         let node = &self.nodes[container.0 as usize];
         let origin = self.position(container)?;
-        let size = node.rect.size;
-        let (offset, inner_size) = match node.shape {
+        Some(Self::shape_inner_rect(node.shape, origin, node.rect.size))
+    }
+
+    /// `Shape.GetInnerBox` of a box at `origin`, rounded as
+    /// [`Self::shape_inner_box`].
+    pub(super) fn shape_inner_rect(shape: ShapeKind, origin: Point, size: Size) -> Rect {
+        let (offset, inner_size) = match shape {
             ShapeKind::Circle => {
                 let radius = size.width * 0.5;
                 let half = radius * std::f64::consts::SQRT_2 * 0.5;
@@ -1379,7 +1394,7 @@ impl ArenaGraph {
             }
             _ => (Point::default(), size),
         };
-        Some(Rect {
+        Rect {
             origin: Point {
                 x: (origin.x + offset.x).round(),
                 y: (origin.y + offset.y).round(),
@@ -1388,7 +1403,7 @@ impl ArenaGraph {
                 width: inner_size.width.round(),
                 height: inner_size.height.round(),
             },
-        })
+        }
     }
 }
 

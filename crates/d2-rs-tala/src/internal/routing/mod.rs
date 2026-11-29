@@ -300,7 +300,7 @@ mod tree_edges;
 mod tunnels;
 mod visibility;
 
-pub(crate) use crate::internal::loops::self_loop_routes;
+pub(crate) use crate::internal::loops::{self_loop_routes, self_loop_routes_selected};
 pub(super) use balance::{balance_edge_segments, balance_edge_segments_with_budget};
 pub(super) use cluster_branching::{
     fix_cluster_edge_branching, fix_cluster_edge_branching_with_budget,

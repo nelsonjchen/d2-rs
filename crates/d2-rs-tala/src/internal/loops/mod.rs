@@ -283,6 +283,81 @@ pub(crate) fn self_loop_routes(
     result
 }
 
+/// loops.go RouteSelected (v0.10.0): plan only the `selected` loops on
+/// `node` and keep every other loop's route fixed. Frozen routes reserve the
+/// corner space they actually occupy (reserveFrozenCorners).
+pub(crate) fn self_loop_routes_selected(
+    graph: &ArenaGraph,
+    node: NodeId,
+    rect: Rect,
+    selected: impl Fn(usize) -> bool,
+    frozen_route: impl Fn(usize) -> Vec<Point>,
+) -> Vec<(usize, Vec<Point>, Vec<Port>)> {
+    let ordered = ordered_self_loop_edges(graph, node);
+    let mut slots = make_loop_slots(
+        rect,
+        graph.nodes[node.0 as usize].shape,
+        graph.nodes[node.0 as usize].table_column_count,
+    );
+    for &edge_index in &ordered {
+        if selected(edge_index) {
+            continue;
+        }
+        let points = frozen_route(edge_index);
+        if points.len() < 2 {
+            continue;
+        }
+        let (mut low, mut high) = (points[0], points[0]);
+        for point in &points {
+            low.x = low.x.min(point.x);
+            low.y = low.y.min(point.y);
+            high.x = high.x.max(point.x);
+            high.y = high.y.max(point.y);
+        }
+        for slot in &mut slots {
+            let (mut h_port, mut v_port) = (slot.source.point, slot.target.point);
+            let (mut h_side, mut v_side) = (slot.source_side, slot.target_side);
+            if matches!(h_side, PortSide::Top | PortSide::Bottom) {
+                std::mem::swap(&mut h_port, &mut v_port);
+                std::mem::swap(&mut h_side, &mut v_side);
+            }
+            let h = if h_side == PortSide::Right {
+                high.x - h_port.x
+            } else {
+                h_port.x - low.x
+            };
+            let v = if v_side == PortSide::Bottom {
+                high.y - v_port.y
+            } else {
+                v_port.y - low.y
+            };
+            if h > 0.0 && v > 0.0 {
+                slot.horizontal_offset = slot.horizontal_offset.max(h);
+                slot.vertical_offset = slot.vertical_offset.max(v);
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for edge_index in ordered {
+        if !selected(edge_index) {
+            continue;
+        }
+        let edge = &graph.edge_records[edge_index];
+        let slot = choose_slot(&mut slots, edge);
+        let route = route_slot(slot);
+        let (vertical, horizontal) = compute_edge_offset(edge, &route);
+        slot.vertical_offset = vertical;
+        slot.horizontal_offset = horizontal;
+        slot.used = true;
+        slot.source_enabled = has_source_arrow(edge);
+        slot.target_enabled = has_target_arrow(edge);
+        slot.source_arrowhead = edge_kind(edge, true);
+        slot.target_arrowhead = edge_kind(edge, false);
+        result.push((edge_index, route, vec![slot.source, slot.target]));
+    }
+    result
+}
+
 /// Backwards-compatible single-edge helper used by routing tests and callers
 /// that already have the loop ordinal.  The ordinal follows TALA's slot order.
 pub(super) fn self_loop_route(

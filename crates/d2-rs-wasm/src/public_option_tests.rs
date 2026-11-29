@@ -147,7 +147,14 @@ fn complete_public_render_options_and_targets_follow_original_go() {
     let cases = fixture["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 147);
     for case in cases {
-        let actual = public_request(case["requestWire"].as_str().unwrap()).unwrap();
+        let result = public_request(case["requestWire"].as_str().unwrap());
+        // v0.10.0 d2wasm validates animateInterval before compiling
+        // (functions.go:269); the capture records the thrown error.
+        if let Some(message) = case["error"]["message"].as_str() {
+            assert_eq!(result.unwrap_err(), message, "{}", case["name"]);
+            continue;
+        }
+        let actual = result.unwrap();
         sequence_target_export_tests::assert_target(
             &case["renderOptions"],
             &actual["source_render_options"],

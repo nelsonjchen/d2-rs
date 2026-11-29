@@ -125,37 +125,106 @@ fn draw(
     let caps_lock = rules.is_some_and(|rules| rules.caps_lock);
     let mono = rules.is_some_and(|rules| rules.mono);
     let measurer = cli::load_graph_measurer_with_mode(&cli::FontPaths::default(), sketch)?;
-    let (mut graph, labels, styles) = match measurer.as_ref() {
-        Some(measurer) => {
-            compiler::lower_render_graph_with_measurer(compiled, board, measurer, caps_lock, mono)
+    let lower = |board| -> Result<_, String> {
+        let (mut graph, labels, styles) = match measurer.as_ref() {
+            Some(measurer) => compiler::lower_render_graph_with_measurer(
+                compiled, board, measurer, caps_lock, mono,
+            ),
+            None => compiler::lower_render_graph_with_measurer(
+                compiled,
+                board,
+                &cli::FallbackGraphMeasurer,
+                caps_lock,
+                mono,
+            ),
         }
-        None => compiler::lower_render_graph_with_measurer(
-            compiled,
-            board,
-            &cli::FallbackGraphMeasurer,
-            caps_lock,
-            mono,
-        ),
-    }
-    .map_err(|error| error.to_string())?;
-    graph.target_theme_id = options.theme_id;
-    if engine == EngineKind::Tala {
-        graph.tala_seed_data = config.tala_seeds().transpose();
-    }
+        .map_err(|error| error.to_string())?;
+        graph.target_theme_id = options.theme_id;
+        if engine == EngineKind::Tala {
+            graph.tala_seed_data = config.tala_seeds().transpose();
+        }
+        Ok((graph, labels, styles))
+    };
+    let (mut graph, labels, styles) = lower(board)?;
     let layout_options = d2_rs_tala::LayoutOptions {
         seeds: cli::DEFAULT_SEEDS.to_vec(),
         ..Default::default()
+    };
+    // mcp_render.go compileForRender sets LayoutReuse, so d2lib compileBoard
+    // (d2.go:225-248) replays the geometry of the board a scenario or step
+    // follows when their layout inputs are equal. supportsLayoutReuse reads
+    // CompileOptions.Layout, the unchanged argument or config spelling.
+    let replayed = match matches!(layout, "dagre" | "elk")
+        .then(|| d2_rs_layout::layout_reuse::LayoutSignature::of(&graph, layout))
+        .flatten()
+    {
+        Some(signature) => {
+            // Replay is transitive along equal signatures: the board takes
+            // the fresh layout of the earliest board in that run.
+            let targets = compiler::board_targets(compiled, root);
+            let checkpoint = compiled.variable_expansion_usage().1;
+            let mut source = None;
+            let mut current = board;
+            while let Some(previous) = cli::board_continuity::predecessor_target(&targets, current)
+                .and_then(|target| compiler::resolve_board_target(compiled, root, &target).ok())
+            {
+                let Ok(lowered) = lower(previous) else {
+                    break;
+                };
+                if d2_rs_layout::layout_reuse::LayoutSignature::of(&lowered.0, layout).as_ref()
+                    != Some(&signature)
+                {
+                    break;
+                }
+                source = Some(lowered.0);
+                current = previous;
+            }
+            compiled.restore_variable_expansion_used(checkpoint);
+            match source {
+                Some(mut source_graph) => {
+                    let source = layout_compiled_graph(
+                        &mut source_graph,
+                        &engine,
+                        &Default::default(),
+                        &layout_options,
+                        None,
+                    )?;
+                    d2_rs_layout::layout_reuse::replay(&source_graph, &source, &graph)
+                }
+                None => None,
+            }
+        }
+        None => None,
     };
     let result = layout_compiled_graph(
         &mut graph,
         &engine,
         &Default::default(),
         &layout_options,
-        None,
+        replayed,
     )?;
     cli::layout_features::check(engine.as_str(), &graph)?;
-    let target_json =
-        d2_rs_render::target_diagram_json(&graph, &result, &labels, &styles, &options, sketch)?;
+    // compileInput feeds the compiled d2-config back into the root
+    // diagram's Config, which enters its hash.
+    let source_config = if include_config_in_hash {
+        d2_rs_render::SourceRenderConfig {
+            animate_interval: config.animate_interval,
+            animate_duration: config.animate_duration,
+            scale: config.scale,
+            force_appendix: config.force_appendix,
+        }
+    } else {
+        Default::default()
+    };
+    let target_json = d2_rs_render::target_diagram_json_with_source_config(
+        &graph,
+        &result,
+        &labels,
+        &styles,
+        &options,
+        sketch,
+        source_config,
+    )?;
     let diagram: Diagram =
         serde_json::from_slice(&target_json).map_err(|error| error.to_string())?;
 
@@ -177,10 +246,25 @@ fn draw(
     let source_args = [format!("--path={}", source.path)];
     let _files = cli::LocalFilesScope::with_policy(server.files.clone());
     let svg = |appendix| -> Result<Vec<u8>, String> {
-        let svg = d2_rs_render::render_d2svg(&graph, &result, &labels, &styles, &options, sketch)?;
+        let svg = d2_rs_render::render_d2svg_with_source_config(
+            &graph,
+            &result,
+            &labels,
+            &styles,
+            &options,
+            sketch,
+            source_config,
+        )?;
         let svg = if appendix {
-            d2_rs_render::d2svg_append_appendix(
-                &graph, &result, &labels, &styles, &options, sketch, &svg,
+            d2_rs_render::d2svg_append_appendix_with_source_config(
+                &graph,
+                &result,
+                &labels,
+                &styles,
+                &options,
+                sketch,
+                source_config,
+                &svg,
             )?
         } else {
             svg

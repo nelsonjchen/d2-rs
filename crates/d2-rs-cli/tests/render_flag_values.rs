@@ -398,6 +398,23 @@ fn sampled_stroke_width_retains_fractional_precision() {
 }
 
 #[test]
+fn quoted_variable_stroke_width_keeps_its_sample_residual() {
+    // d2ir compile.go: a quoted string that is exactly one substitution
+    // copies the variable's TweenOffset (d2lib TestCompileFractionalStrokeWidths).
+    let result = run_animation(
+        &[],
+        "-",
+        "-",
+        Some(
+            "vars: {n: 0; d2-config: {animate-duration: 80ms}}\nclasses: {route: {style.stroke-width: \"${n}\"}}\na: {class: route}\nsteps: {grow: {vars: {n: 1}}}",
+        ),
+    );
+    assert!(result.status.success(), "{result:?}");
+    let svg = String::from_utf8(result.stdout).unwrap();
+    assert!(svg.contains("stroke-width:0.5;"));
+}
+
+#[test]
 fn selected_import_keeps_module_bindings_in_plain_and_markdown_samples() {
     // Pinned d2ir/tween_test.go TestTweenSelectedImportKeepsLexicalBindings.
     let root = std::env::temp_dir().join(format!("d2-animation-import-{}", std::process::id()));

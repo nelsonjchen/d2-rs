@@ -1135,6 +1135,12 @@ impl Compiler {
                     unreachable!()
                 };
                 slot.write().string = Some(Shared::new(s.value.scalar_bytes().into()));
+                // d2ir compile.go: a quoted string that is exactly one
+                // substitution keeps its sample's TweenOffset.
+                if slots.len() == 1 {
+                    let offset = self.tween_offset(&s.value);
+                    self.inherit_tween_offset(&frame.value, offset);
+                }
                 frame.subbed = true;
                 continue;
             }

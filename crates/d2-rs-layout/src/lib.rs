@@ -3757,6 +3757,7 @@ fn project_graph_in_edge_order(
         .map(|(index, id)| (*id, NodeId(index as u32)))
         .collect::<BTreeMap<_, _>>();
     let mut projected = source.clone();
+    projected.tala_partial_layout = true;
     projected.nodes = node_ids
         .iter()
         .filter_map(|id| source.node(*id).cloned())

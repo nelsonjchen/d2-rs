@@ -378,6 +378,7 @@ fn project_for_engine_with_cache(
     }
 
     let mut projected = graph.clone();
+    projected.tala_partial_layout = true;
     for root in roots.iter().copied() {
         if let Some(local_root) = locals
             .get(&root)

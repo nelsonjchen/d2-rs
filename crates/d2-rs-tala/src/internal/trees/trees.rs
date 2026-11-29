@@ -767,6 +767,19 @@ impl ArenaGraph {
             if roots.len() <= 1 || has_live_edge || self.nodes[sentinel.0 as usize].is_container {
                 continue;
             }
+            // trees/layout.go handleTreeSubgraph (Go 115dfe3d3, 187fa6d7d):
+            // a fixed junction, or the movable end of a near relationship
+            // whose peer is fixed, stays in the placement graph.
+            let sentinel_node = &self.nodes[sentinel.0 as usize];
+            if sentinel_node.fixed_top_left.is_some()
+                || sentinel_node
+                    .nears
+                    .keys()
+                    .into_iter()
+                    .any(|near| self.nodes[near.0 as usize].fixed_top_left.is_some())
+            {
+                continue;
+            }
             let isolated = tree_incidents(self, sentinel).iter().all(|edge_id| {
                 let edge = &self.edge_records[edge_id.0 as usize];
                 let from = sequence_owner.get(&edge.from).copied().unwrap_or(edge.from);
@@ -1658,29 +1671,130 @@ impl ArenaGraph {
             / tree.children.len() as f64
     }
 
-    fn spacing_to_children(&self, tree: &PlacementTree) -> f64 {
-        let max_label_size = tree
-            .children
-            .iter()
-            .filter_map(|child| child.sentinel_edge)
-            .map(|edge| {
-                let edge = &self.edge_records[edge.0 as usize];
-                if matches!(tree.orientation, Orientation::Left | Orientation::Right) {
-                    edge.min_width
+    /// trees/geometry.go spacingToChildren (v0.10.0): the rank spacing and,
+    /// for a compact row of uniform endpoint captions, their caption pitch.
+    fn spacing_to_children(&self, tree: &PlacementTree, child_rank_height: f64) -> (f64, f64) {
+        let vertical = matches!(tree.orientation, Orientation::Top | Orientation::Bottom);
+        let horizontal = matches!(tree.orientation, Orientation::Left | Orientation::Right);
+        let many = tree.children.len() > 1;
+        let mut annotated = 0_usize;
+        let mut first: Option<(bool, &Option<String>, f64)> = None;
+        let (mut widest, mut max_body_width) = (0.0_f64, 0.0_f64);
+        let mut narrowest = f64::INFINITY;
+        let mut uniform = true;
+        let (mut max_label_size, mut max_upright) = (0.0_f64, 0.0_f64);
+        for child in &tree.children {
+            let Some(edge_id) = child.sentinel_edge else {
+                continue;
+            };
+            let edge = &self.edge_records[edge_id.0 as usize];
+            let body = self.nodes[child.node.0 as usize].rect.size;
+            let mut label_size = edge.min_height;
+            max_label_size = max_label_size.max(label_size);
+            if vertical && many {
+                let target = edge.to == child.node;
+                let (caption, other, head) = if target {
+                    (
+                        edge.target_arrowhead_label.as_ref(),
+                        edge.source_arrowhead_label.as_ref(),
+                        &edge.target_arrowhead,
+                    )
                 } else {
-                    edge.min_height
+                    (
+                        edge.source_arrowhead_label.as_ref(),
+                        edge.target_arrowhead_label.as_ref(),
+                        &edge.source_arrowhead,
+                    )
+                };
+                if let Some(caption) = caption {
+                    let authored_target = target != edge.reversed_for_layout;
+                    let (first_target, first_head, first_height) =
+                        *first.get_or_insert((authored_target, head, caption.size.height));
+                    uniform = uniform
+                        && authored_target == first_target
+                        && head == first_head
+                        && first_height == caption.size.height
+                        && body.height == child_rank_height
+                        && child.children.is_empty()
+                        && other.is_none()
+                        && edge.label.is_none()
+                        && edge.d2
+                        && edge.style.stroke_width.is_none();
+                    narrowest = narrowest.min(caption.size.width);
+                    widest = widest.max(caption.size.width);
+                    max_body_width = max_body_width.max(body.width);
+                    annotated += 1;
                 }
-            })
-            .fold(0.0_f64, f64::max);
+            }
+            if horizontal {
+                label_size = edge.min_width;
+            } else if many
+                && body.height == child_rank_height
+                && edge.d2
+                && (edge.source_arrowhead_label.is_some() || edge.target_arrowhead_label.is_some())
+            {
+                // On a shorter child, a wide endpoint caption can cross the
+                // body of a taller sibling centered on the same rank. Keep
+                // a minimum supplied independently of the D2 label size.
+                let height = edge
+                    .label
+                    .as_ref()
+                    .map_or(0, |label| label.size.height as i64);
+                let (automatic, upright) = Self::edge_label_min_heights(edge, height);
+                if edge.min_height as i64 == automatic {
+                    label_size = upright as f64;
+                }
+            }
+            max_upright = max_upright.max(label_size);
+        }
+        // A compact row keeps every upright caption on the same side of its
+        // terminal port.
+        let pitch = if annotated > 1
+            && annotated == tree.children.len()
+            && uniform
+            && widest - narrowest <= 5.0
+            && narrowest > max_body_width + 50.0
+        {
+            widest + 10.0
+        } else {
+            0.0
+        };
+        // Horizontal flow also evaluates provisional vertical placements; its
+        // chosen orientation relies on their upright height.
+        let horizontal_flow = matches!(
+            self.tree_placement_direction(tree.node),
+            Orientation::Left | Orientation::Right
+        );
+        if annotated <= 1 || pitch > 0.0 || horizontal_flow {
+            max_label_size = max_upright;
+        }
         if max_label_size == 0.0 {
-            return 100.0;
+            return (100.0, pitch);
         }
         let with_arrowheads = max_label_size + 40.0;
         if tree.children.len() == 1 {
-            100.0_f64.max(with_arrowheads)
+            (100.0_f64.max(with_arrowheads), pitch)
         } else {
-            50.0_f64.max(with_arrowheads) + 50.0
+            (50.0_f64.max(with_arrowheads) + 50.0, pitch)
         }
+    }
+
+    /// layoutgraph/edge.go LabelMinDimensions heights: the free-turning
+    /// automatic minimum and the upright branch height.
+    fn edge_label_min_heights(edge: &ArenaEdge, height: i64) -> (i64, i64) {
+        let mut automatic = height + 10;
+        let mut upright = automatic;
+        for annotation in [
+            edge.source_arrowhead_label.as_ref(),
+            edge.target_arrowhead_label.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            automatic += (annotation.size.width.max(annotation.size.height) + 5.0) as i64;
+            upright += (annotation.size.height + 5.0) as i64;
+        }
+        (automatic, upright)
     }
 
     fn layout_tree(&mut self, tree: &PlacementTree) {
@@ -1707,14 +1821,18 @@ impl ArenaGraph {
         let level_heights = ranks.iter().map(|rank| rank.0).collect::<Vec<_>>();
         let overhang = |node: NodeId| overhangs.get(&node).copied().unwrap_or_default();
         let mut level_spacings = vec![0.0_f64; levels.len()];
+        let mut caption_pitches = BTreeMap::<NodeId, f64>::new();
         for (level, nodes) in levels
             .iter()
             .enumerate()
             .take(levels.len().saturating_sub(1))
         {
             for subtree in nodes {
-                level_spacings[level + 1] =
-                    level_spacings[level + 1].max(self.spacing_to_children(subtree));
+                let (spacing, pitch) = self.spacing_to_children(subtree, ranks[level + 1].0);
+                if pitch > 0.0 {
+                    caption_pitches.insert(subtree.node, pitch);
+                }
+                level_spacings[level + 1] = level_spacings[level + 1].max(spacing);
             }
         }
         let mut level_bottom = (ranks[0].2 - ranks[0].0 / 2.0).ceil();
@@ -1743,8 +1861,31 @@ impl ArenaGraph {
         for level in (1..levels.len()).rev() {
             let mut next_position = 0.0;
             let mut first_subsequent_child = 0;
-            for subtree in &levels[level] {
+            // Each parent's children are contiguous in the next level.
+            let parents = if caption_pitches.is_empty() {
+                Vec::new()
+            } else {
+                levels[level - 1]
+                    .iter()
+                    .flat_map(|parent| parent.children.iter().map(|_| parent.node))
+                    .collect::<Vec<_>>()
+            };
+            for (index, subtree) in levels[level].iter().enumerate() {
                 let node = subtree.node;
+                if index > 0
+                    && let (Some(&parent), Some(&prior_parent)) =
+                        (parents.get(index), parents.get(index - 1))
+                    && parent == prior_parent
+                {
+                    let pitch = caption_pitches.get(&parent).copied().unwrap_or(0.0);
+                    let prior = levels[level][index - 1].node;
+                    next_position += (pitch
+                        - (self.nodes[prior.0 as usize].rect.size.width
+                            + self.nodes[node.0 as usize].rect.size.width)
+                            / 2.0
+                        - 50.0)
+                        .max(0.0);
+                }
                 next_position += overhang(node).left;
                 if subtree.children.is_empty() {
                     let y = self.position(node).expect("positioned tree node").y;

@@ -107,5 +107,14 @@ fn complete_inherited_graphs_and_targets_match_original_go() {
             );
         }
     }
-    assert_eq!(errors, 6);
+    // Every captured error row was checked above.
+    assert_eq!(
+        errors,
+        cases
+            .iter()
+            .chain(additional)
+            .chain(contexts)
+            .filter(|case| case["error"]["message"].is_string())
+            .count()
+    );
 }

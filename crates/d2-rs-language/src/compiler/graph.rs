@@ -954,6 +954,43 @@ fn source_icon_border_radius(compiler: &Compiler, node: IrNodeId) -> Option<Stri
     radius
 }
 
+/// frame_clearance.go `obj.IconStyle != (d2graph.Style{})`. compileReserved
+/// compiles icon style only alongside that map's scalar icon.
+fn source_icon_style(compiler: &Compiler, node: IrNodeId) -> bool {
+    const STYLE_KEYWORDS: [&str; 20] = [
+        "opacity",
+        "stroke",
+        "fill",
+        "fill-pattern",
+        "stroke-width",
+        "stroke-dash",
+        "border-radius",
+        "font",
+        "font-size",
+        "font-color",
+        "bold",
+        "italic",
+        "underline",
+        "text-transform",
+        "shadow",
+        "multiple",
+        "double-border",
+        "3d",
+        "animated",
+        "filled",
+    ];
+    class_maps(compiler, node)
+        .iter()
+        .copied()
+        .chain(compiler.arena.map(node))
+        .any(|map| {
+            property_scalar_in_map(compiler, map, &["icon"]).is_some()
+                && STYLE_KEYWORDS.iter().any(|key| {
+                    property_scalar_in_map(compiler, map, &["icon", "style", key]).is_some()
+                })
+        })
+}
+
 /// pinned_near.go `obj.Style != (d2graph.Style{FontSize: obj.Style.FontSize})`.
 /// The source style keeps every raw field except bold, italic and underline,
 /// which it resolves to booleans.
@@ -2164,6 +2201,10 @@ fn content_field_names(compiler: &Compiler, field: IrNodeId) -> Vec<String> {
     let Some(map) = compiler.arena.map(field) else {
         return Vec::new();
     };
+    map_content_field_names(compiler, map)
+}
+
+fn map_content_field_names(compiler: &Compiler, map: IrNodeId) -> Vec<String> {
     let IrNode::Map(map_node) = compiler.arena.node(map) else {
         return Vec::new();
     };
@@ -2807,13 +2848,24 @@ fn resolve_structured_endpoint(
 ) -> Option<(GraphNodeId, Option<usize>)> {
     // The graph root is also an Object in Go. A structured root truncates
     // every member path before descending; all such endpoints are the same
-    // root (so SQL self-connections have no column indices).
-    if graph
+    // root. v0.10.0 d2graph.addSQLTableColumnIndices no longer skips
+    // src == dst: a root table endpoint takes the column named by the last
+    // ID component (len(objAbsID)+len(srcID) > len(srcAbsID) = 0).
+    if let Some(root) = graph
         .root_object
         .as_ref()
-        .is_some_and(|node| matches!(node.shape, ShapeKind::Class | ShapeKind::SqlTable))
+        .filter(|node| matches!(node.shape, ShapeKind::Class | ShapeKind::SqlTable))
     {
-        return Some((GraphNodeId::ROOT, None));
+        let column = (root.shape == ShapeKind::SqlTable)
+            .then(|| {
+                let member = endpoint_last_member(endpoint)?;
+                table_columns
+                    .get("")?
+                    .iter()
+                    .position(|name| *name == member)
+            })
+            .flatten();
+        return Some((GraphNodeId::ROOT, column));
     }
     // Go's compileEdge walks the IR key's components; the endpoint here is
     // their formatted text. A dotted path of plain identifiers formats and
@@ -2858,6 +2910,18 @@ fn plain_endpoint_components(endpoint: &str) -> Option<Vec<&str>> {
                 && !ast::keywords::is_reserved_keyword(&part.to_ascii_lowercase())
         })
         .then_some(parts)
+}
+
+/// The last component of an endpoint path as a scalar string, which is the
+/// `srcID[len(srcID)-1].ScalarString()` that addSQLTableColumnIndices
+/// compares with column names.
+fn endpoint_last_member(endpoint: &str) -> Option<String> {
+    if let Some(parts) = plain_endpoint_components(endpoint) {
+        return parts.last().map(|part| (*part).to_owned());
+    }
+    let parsed = crate::parse::parse_key(endpoint.as_bytes()).ok()?;
+    let parts = parsed.path.as_ref()?;
+    Some(parts.iter().last()?.read().as_ref()?.read().scalar_string())
 }
 
 fn resolve_parsed_structured_endpoint(
@@ -4735,6 +4799,11 @@ fn lower_graph_in_class_context(
                 })
             });
         graph.root_object = Some(Box::new(object));
+        if shape == ShapeKind::SqlTable {
+            // Root rows are the board's own member fields; edges between
+            // them resolve to the root and its column indices.
+            table_columns.insert(String::new(), map_content_field_names(compiler, root));
+        }
         // The source's member-child validation has already run in the IR;
         // these fields are rows, not independently measured objects.
         if retain_source_metadata {
@@ -5268,6 +5337,8 @@ fn lower_graph_in_class_context(
                     tooltip_position: style.tooltip_position.is_some(),
                     border_radius: style.border_radius.is_some(),
                     style_beyond_font_size: source_style_beyond_font_size(compiler, field, style),
+                    icon_style: source_icon_style(compiler, field),
+                    opacity: style.opacity.is_some(),
                 });
         }
         nodes.insert(path.clone(), graph_id);
