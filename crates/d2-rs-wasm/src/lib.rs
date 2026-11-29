@@ -2732,6 +2732,11 @@ struct PublicTargetResponse<'a> {
     target: TargetResponse,
 }
 
+#[cold]
+fn target_shape_encoding_error(error: serde_json::Error) -> String {
+    format!("could not encode target shape: {error}")
+}
+
 fn target_diagram_metadata(
     (graph, layout, labels, styles, config): &SourceLayout,
     tween: Option<&TweenLayouts>,
@@ -2741,25 +2746,42 @@ fn target_diagram_metadata(
     public: bool,
 ) -> Result<TargetDiagramMetadata, String> {
     let mut nonfinite_shape_ratio = false;
-    let node_shapes = (0..graph.nodes.len())
-        .map(|index| {
-            let id = d2_rs_core::NodeId(index as u32);
-            let mut shape = d2_rs_render::target_shape_metadata(graph, layout, labels, styles, id)
-                .map_err(|error| format!("could not encode target shape: {error}"))?
-                .ok_or_else(|| "missing target shape".to_owned())?;
-            if public && graph.nodes[index].shape == d2_rs_core::ShapeKind::Cloud {
-                nonfinite_shape_ratio |=
-                    source_target_ratios::retain(&mut shape, layout, styles, id);
-            }
-            let encoded = serde_json::value::to_raw_value(&shape)
-                .map_err(|error| format!("could not encode target shape: {error}"))?;
-            debug_assert_eq!(
-                serde_json::to_string(&[&*encoded]).unwrap(),
-                serde_json::to_string(&[&shape]).unwrap()
-            );
-            Ok(encoded)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let mut encode_shape = |(index, node): (usize, &d2_rs_core::Node)| {
+        let id = d2_rs_core::NodeId(index as u32);
+        let mut shape = d2_rs_render::target_shape_metadata(graph, layout, labels, styles, id)
+            .map_err(target_shape_encoding_error)?
+            .ok_or_else(|| "missing target shape".to_owned())?;
+        if public && node.shape == d2_rs_core::ShapeKind::Cloud {
+            nonfinite_shape_ratio |= source_target_ratios::retain(&mut shape, layout, styles, id);
+        }
+        let encoded =
+            serde_json::value::to_raw_value(&shape).map_err(target_shape_encoding_error)?;
+        debug_assert_eq!(
+            serde_json::to_string(&[&*encoded]).unwrap(),
+            serde_json::to_string(&[&shape]).unwrap()
+        );
+        Ok::<_, String>(encoded)
+    };
+    // Reserve the full shape array as d2exporter.Export does.
+    let mut node_shapes = Vec::with_capacity(graph.nodes.len());
+    for node in graph.nodes.iter().enumerate() {
+        node_shapes.push(encode_shape(node)?);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let previous = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(encode_shape)
+            .collect::<Result<Vec<_>, _>>()?;
+        debug_assert!(
+            node_shapes
+                .iter()
+                .map(|shape| shape.get())
+                .eq(previous.iter().map(|shape| shape.get()))
+        );
+    }
     let (board_name, root_label, is_root) =
         source_board_metadata_in(board_compiler, *board_root, target)?;
     let empty = compiler::DiagramConfig::default();
@@ -3308,14 +3330,33 @@ struct TargetNodeEntry<'a> {
     parent: Option<u32>,
     label: Option<&'a String>,
     node: &'a d2_rs_core::Node,
-    style: &'a compiler::SourceNodeStyle,
+    style: TargetNodeStyle<'a>,
 }
 
 struct TargetNodes<'a>(&'a TargetMetadata);
 
+struct TargetNodeStyle<'a>(Option<&'a compiler::SourceNodeStyle>);
+
+impl serde::Serialize for TargetNodeStyle<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(style) = self.0 {
+            style.serialize(serializer)
+        } else {
+            serialize_default_node_style(serializer)
+        }
+    }
+}
+
+// A graph without a retained style still has the default style on the wire.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn serialize_default_node_style<S: serde::Serializer>(serializer: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&compiler::SourceNodeStyle::default(), serializer)
+}
+
 impl serde::Serialize for TargetNodes<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let metadata = self.0;
+        #[cfg(debug_assertions)]
         let default_style = compiler::SourceNodeStyle::default();
         serializer.collect_seq(
             metadata
@@ -3325,6 +3366,12 @@ impl serde::Serialize for TargetNodes<'_> {
                 .enumerate()
                 .map(|(index, node)| {
                     let id = d2_rs_core::NodeId(index as u32);
+                    let style = TargetNodeStyle(metadata.styles.get(&id));
+                    #[cfg(debug_assertions)]
+                    debug_assert_eq!(
+                        serde_json::to_vec(style.0.unwrap_or(&default_style)).unwrap(),
+                        serde_json::to_vec(&style).unwrap(),
+                    );
                     TargetNodeEntry {
                         target_shape: &metadata.diagram.node_shapes[index],
                         index,
@@ -3332,7 +3379,7 @@ impl serde::Serialize for TargetNodes<'_> {
                         parent: node.parent.map(|parent| parent.0),
                         label: metadata.labels.get(&id),
                         node,
-                        style: metadata.styles.get(&id).unwrap_or(&default_style),
+                        style,
                     }
                 }),
         )
