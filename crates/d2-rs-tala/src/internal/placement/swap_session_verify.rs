@@ -50,6 +50,8 @@ struct Base {
     materialized_containers: bool,
     length_always_dirty: Vec<bool>,
     length_by_slot: Vec<Vec<usize>>,
+    retained_terms: Vec<usize>,
+    abductions_generation: u64,
     routes: RouteIndex,
     symmetry_scopes: BTreeMap<Option<NodeId>, Vec<NodeId>>,
 }
@@ -69,6 +71,9 @@ struct Stats {
     route_prefixes: usize,
     route_memberships: usize,
     route_reached: usize,
+    retained_terms: usize,
+    retained_indexed: usize,
+    retained_reused: u64,
     trials: u64,
     cost_fallback: u64,
     topology_changed: u64,
@@ -131,6 +136,8 @@ pub(super) enum SymmetryRead {
 #[derive(Default)]
 pub(super) struct RouteReads {
     scans: Vec<RouteScan>,
+    length_slots: Vec<NodeId>,
+    retained: bool,
     unresolved: bool,
 }
 
@@ -204,6 +211,29 @@ pub(super) fn record_unresolved_length_read() {
     ROUTE_READS.with(|reads| {
         if let Some(reads) = reads.borrow_mut().as_mut() {
             reads.unresolved = true;
+        }
+    });
+}
+
+/// Record the slots of a resolved retained endpoint for the current term.
+/// The resolver is called only during a base dependency capture.
+pub(super) fn record_retained_length_read(resolve: impl FnOnce() -> Option<[NodeId; 2]>) {
+    ROUTE_READS.with(|reads| {
+        if let Some(reads) = reads.borrow_mut().as_mut() {
+            reads.retained = true;
+            match resolve() {
+                Some(slots) => reads.length_slots.extend(slots),
+                None => reads.unresolved = true,
+            }
+        }
+    });
+}
+
+/// Cluster arrangement inspects the other connections to the same vessel.
+pub(super) fn record_length_slot(slot: NodeId) {
+    ROUTE_READS.with(|reads| {
+        if let Some(reads) = reads.borrow_mut().as_mut() {
+            reads.length_slots.push(slot);
         }
     });
 }
@@ -422,6 +452,8 @@ pub(super) fn base(graph: &ArenaGraph, score: f64) {
         let reusable = base.as_ref().is_some_and(|base| {
             base.matches_scoring_state(graph)
                 && base.score == score.to_bits()
+                && (base.retained_terms.is_empty()
+                    || base.abductions_generation == graph.sized_edge_abductions.generation())
                 && base.slots.iter().enumerate().all(|(index, &before)| {
                     before.same_bits(SlotGeometry::capture(graph, NodeId(index as u32)))
                 })
@@ -442,16 +474,25 @@ pub(super) fn base(graph: &ArenaGraph, score: f64) {
     let near_boxes = nodes.iter().map(|&node| near_boxes(graph, node)).collect();
     let mut length_always_dirty = vec![false; nodes.len()];
     let mut length_by_slot = vec![Vec::new(); graph.nodes.len()];
+    let mut retained_terms = Vec::new();
     let mut scans_by_scope: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (index, (&node, term)) in nodes.iter().zip(&terms).enumerate() {
         if term.routes.unresolved {
             length_always_dirty[index] = true;
             continue;
         }
-        let Some(direct) = length_dependencies(graph, node) else {
+        let Some(mut direct) = length_dependencies(graph, node) else {
             length_always_dirty[index] = true;
             continue;
         };
+        if term.routes.retained {
+            retained_terms.push(index);
+        }
+        if !term.routes.length_slots.is_empty() {
+            direct.extend(&term.routes.length_slots);
+            direct.sort_unstable();
+            direct.dedup();
+        }
         for slot in direct {
             length_by_slot[slot.0 as usize].push(index);
         }
@@ -488,6 +529,8 @@ pub(super) fn base(graph: &ArenaGraph, score: f64) {
             .flatten()
             .map(|scan| scan.reached)
             .sum::<usize>();
+        state.1.retained_terms += terms.iter().filter(|term| term.routes.retained).count();
+        state.1.retained_indexed += retained_terms.len();
         state.0 = Some(Base {
             nodes,
             terms,
@@ -500,6 +543,8 @@ pub(super) fn base(graph: &ArenaGraph, score: f64) {
             materialized_containers: graph.materialized_ordinary_container_scoring(),
             length_always_dirty,
             length_by_slot,
+            retained_terms,
+            abductions_generation: graph.sized_edge_abductions.generation(),
             routes,
             symmetry_scopes,
         });
@@ -636,6 +681,11 @@ pub(super) fn plan_trial(graph: &ArenaGraph) -> Option<TrialPlan> {
             .collect::<Vec<_>>();
         let mut moved_flag = vec![false; current.len()];
         let mut dirty_lengths = base.length_always_dirty.clone();
+        if base.abductions_generation != graph.sized_edge_abductions.generation() {
+            for &term in &base.retained_terms {
+                dirty_lengths[term] = true;
+            }
+        }
         for &slot in &moved {
             moved_flag[slot] = true;
             for &term in &base.length_by_slot[slot] {
@@ -932,6 +982,7 @@ fn verify_prediction(
     {
         stats.predicted_terms += 1;
         stats.length_reused += u64::from(!dirty.length);
+        stats.retained_reused += u64::from(!dirty.length && base.terms[index].routes.retained);
         stats.symmetry_reused += u64::from(!dirty.symmetry);
         stats.terms_reused += u64::from(!dirty.length && !dirty.symmetry);
         let length_missed = length.to_bits() != full.length.to_bits();
@@ -983,6 +1034,10 @@ pub(super) fn report() {
             stats.route_prefixes,
             stats.route_memberships,
             stats.route_reached,
+        );
+        eprintln!(
+            "SWAP_SESSION_RETAINED terms={} indexed={} reused={}",
+            stats.retained_terms, stats.retained_indexed, stats.retained_reused,
         );
         eprintln!(
             "SWAP_SESSION_PREDICT trials={} terms={} length_reused={} symmetry_reused={} terms_reused={} length_missed={} symmetry_missed={} total_missed={}",

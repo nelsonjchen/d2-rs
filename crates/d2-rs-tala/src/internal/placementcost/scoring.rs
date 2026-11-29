@@ -10,8 +10,9 @@
 use super::scoring_context::{ScoreContext, score_interval, score_poll};
 #[cfg(feature = "diagnostic-traces")]
 use super::swap_session_verify::{
-    SymmetryRead, limit_route_scan, record_route_scan, record_route_scope, record_symmetry_box,
-    record_symmetry_scan, record_unresolved_length_read,
+    SymmetryRead, limit_route_scan, record_length_slot, record_retained_length_read,
+    record_route_scan, record_route_scope, record_symmetry_box, record_symmetry_scan,
+    record_unresolved_length_read,
 };
 use super::*;
 use crate::internal::limits;
@@ -2133,6 +2134,77 @@ impl ArenaGraph {
         })
     }
 
+    #[cfg(feature = "diagnostic-traces")]
+    fn swap_retained_length_slots(&self, original: AbductedNodeRef) -> Option<[NodeId; 2]> {
+        let owner = original.owner?;
+        let source = original.source_node?;
+        if original.offset.is_some()
+            || self.nodes.get(source.0 as usize)?.tala_id != original.tala_id
+        {
+            return None;
+        }
+        // Bind the same original and carrier that abducted_node_projection
+        // uses to reconstruct the offset from the owner arena.
+        let cluster = self.active_cluster_index(owner);
+        let vessel =
+            cluster.and_then(|index| self.topology_vessel_node(TopologyVessel::Cluster(index)));
+        if original.source_owner != Some(owner)
+            && !(vessel.is_some() && original.source_owner == vessel)
+        {
+            return None;
+        }
+        self.position(owner)?;
+        self.position(source)?;
+        if original.cluster_member {
+            // Match the cluster box resolver's first active cluster and
+            // flow continuity's first member, which can be inactive.
+            let cluster = &self.clusters[cluster?];
+            let member = |cluster: &ClusterState| {
+                cluster
+                    .members
+                    .iter()
+                    .copied()
+                    .find(|node| self.nodes[node.0 as usize].tala_id == original.tala_id)
+            };
+            if self.clusters.iter().find_map(member) != Some(source)
+                || self
+                    .clusters
+                    .iter()
+                    .filter(|cluster| self.cluster_is_active(cluster))
+                    .find(|candidate| member(candidate).is_some())
+                    .filter(|&candidate| std::ptr::eq(candidate, cluster))
+                    .and_then(member)
+                    != Some(source)
+                || self
+                    .transaction_external_aggregate_children
+                    .get(&cluster.vessel_tala_id)
+                    .is_some_and(|members| {
+                        members
+                            .iter()
+                            .any(|member| member.tala_id == original.tala_id)
+                    })
+                || !self.sized_cluster_distance_boxes.is_empty()
+            {
+                return None;
+            }
+        } else if owner != source
+            || self.sequences.iter().enumerate().any(|(index, _)| {
+                self.topology_vessel_node(TopologyVessel::Sequence(index)) == Some(owner)
+            })
+            || self
+                .transaction_external_container_children
+                .values()
+                .chain(self.transaction_external_aggregate_children.values())
+                .flatten()
+                .any(|child| child.tala_id == original.tala_id)
+        {
+            // The original may be the other endpoint's unchanged carrier.
+            // Leave foreign or retained sequence geometry to the full path.
+            return None;
+        }
+        Some([owner, source])
+    }
+
     pub(super) fn projected_absolute_position(
         &self,
         projected: ProjectedAdjacent,
@@ -4223,6 +4295,8 @@ impl ArenaGraph {
                     }
                     let external = if from_in { edge.to } else { edge.from };
                     let external = self.active_aggregate_owner(external);
+                    #[cfg(feature = "diagnostic-traces")]
+                    record_length_slot(external);
                     if let Some(position) = self.position(external) {
                         external_nodes
                             .entry(self.nodes[external.0 as usize].tala_id)
@@ -7893,16 +7967,14 @@ impl ArenaGraph {
         }
         let prepared = slot.as_mut().expect("successful sized scorer preparation");
         let restored_endpoints = &prepared.restored_endpoints;
-        // Retained originals can read external positions through multiple
-        // projection chains. Keep those terms dirty until each read can be
-        // mapped to a live slot.
         #[cfg(feature = "diagnostic-traces")]
-        if restored_endpoints.as_ref().is_some_and(|endpoints| {
-            endpoints
-                .iter()
-                .any(|endpoint| endpoint.node.is_some() || endpoint.adjacent.is_some())
-        }) {
-            record_unresolved_length_read();
+        for endpoint in restored_endpoints
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .flat_map(|endpoints| [endpoints.node, endpoints.adjacent].into_iter().flatten())
+        {
+            record_retained_length_read(|| self.swap_retained_length_slots(endpoint));
         }
         let route_restored_endpoints = &prepared.route_restored_endpoints;
         let desired = prepared.desired;
