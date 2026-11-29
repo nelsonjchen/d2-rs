@@ -1314,9 +1314,7 @@ fn refinement_preserves_authored_positions(input: &Graph, graph: &ArenaGraph) ->
 /// The authored-position part of `validateLayoutResultMetadata`
 /// (result_validate.go:202-210), which `evaluateSeedResult` (result.go:88)
 /// runs on every completed seed. It walks the result's Graph.Nodes and
-/// checks a node's label before its icon. A sequence step's explicit
-/// position is never fixed (labeling.Initialize skips it), so label placement
-/// can move it and Go rejects that seed.
+/// checks a node's label before its icon.
 /// result_validate.go validateCompletedGraph (:421-475): per-node
 /// (validateResultNode :477-508) and per-edge (validateResultEdge :510-556)
 /// geometry checks over Graph.Nodes and Graph.Edges in order. The nil,

@@ -469,6 +469,8 @@ pub(super) struct PortBuild {
     pub(super) port_order: Vec<NodeId>,
     pub(super) edges: Vec<super::ovg_objects::SharedPortEdge>,
     pub(super) edges_allocated: bool,
+    // ovg.go OVG.edgeSlab: the chunk Connect carves the next edge from.
+    edge_slab: super::ovg_objects::EdgeSlabCursor,
     pub(super) horizontal_edges: super::static_edge_index::Axes,
     pub(super) vertical_edges: super::static_edge_index::Axes,
 }
@@ -509,8 +511,13 @@ impl PortBuild {
         }
         budget.reserve_edges(1)?;
         let index = self.edges.len();
-        let edge =
-            super::ovg_objects::SharedPortEdge::new(&self.nodes[from], &self.nodes[to], from, to);
+        let edge = super::ovg_objects::SharedPortEdge::new(
+            &mut self.edge_slab,
+            &self.nodes[from],
+            &self.nodes[to],
+            from,
+            to,
+        );
         let incident = edge.incident(index);
         push_pointer(&mut self.edges, edge);
         // Go publishes the edge and both incidences before dereferencing Point.
@@ -670,6 +677,8 @@ impl PortBuild {
         self.members = Vec::new();
         self.edges = Vec::new();
         self.root = Default::default();
+        // The current edge chunk retains its edges' endpoint objects.
+        self.edge_slab = Default::default();
         self.horizontal_edges = Default::default();
         self.vertical_edges = Default::default();
         ports

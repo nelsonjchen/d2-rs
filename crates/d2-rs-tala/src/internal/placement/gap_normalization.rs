@@ -1705,9 +1705,7 @@ impl ArenaGraph {
             )?;
             drop(candidate_checkpoint);
             let operation_unchanged = !work.request_pending()
-                && begin
-                    .as_ref()
-                    .is_some_and(|begin| begin.same(&self.geometry_fingerprint()));
+                && begin.as_ref().is_some_and(|begin| begin.matches_live(self));
             if operation_unchanged && work.noops.replayable() {
                 work.guard.add(work.noops.units)?;
                 changed = true;
@@ -1744,9 +1742,7 @@ impl ArenaGraph {
             let fixed_point = operation_unchanged
                 && accepted
                 && !work.request_pending()
-                && begin
-                    .as_ref()
-                    .is_some_and(|begin| begin.same(&self.geometry_fingerprint()));
+                && begin.as_ref().is_some_and(|begin| begin.matches_live(self));
             work.noops
                 .finish(fixed_point, work.guard.used() - used_before);
             #[cfg(feature = "diagnostic-traces")]

@@ -6,142 +6,237 @@ use super::ovg_ports::{PortEdge, PortNode, SharedPortNode};
 use crate::internal::go_cell::GoCell;
 use std::sync::{Arc, Mutex, Weak};
 
+/// ovg.go `ovgSlabSize`: Connect carves edges from chunks of this many.
+const OVG_SLAB_SIZE: usize = 256;
+type EdgeSlot = std::sync::OnceLock<GoCell<PortEdge>>;
+
+/// ovg.go `edgeSlab`: one chunk of edge objects. Each slot is written once,
+/// when Connect carves it. A handle to an edge is the chunk plus its slot
+/// number, so creating an edge allocates nothing and its handles share the
+/// chunk the way Go's `*OVGEdge` pointers into `g.edgeSlab` keep the chunk
+/// alive. The chunk lives while any object domain or handle retains it.
+#[repr(transparent)]
+#[derive(Debug)]
+pub(super) struct EdgeSlab([EdgeSlot; OVG_SLAB_SIZE]);
+impl EdgeSlab {
+    fn slot(&self, index: u16) -> &GoCell<PortEdge> {
+        self.0[usize::from(index)]
+            .get()
+            .expect("carved OVG edge slot")
+    }
+    fn slot_key(slab: *const Self, index: u16) -> usize {
+        // repr(transparent): slot `index` sits at that array offset.
+        slab as usize + usize::from(index) * std::mem::size_of::<EdgeSlot>()
+    }
+}
+
+/// The OVG's current edge chunk (`OVG.edgeSlab`). A copied build starts a
+/// fresh chunk: two builds must never carve the same slot.
+#[derive(Debug, Default)]
+pub(super) struct EdgeSlabCursor {
+    slab: Option<Arc<EdgeSlab>>,
+    next: u16,
+}
+impl Clone for EdgeSlabCursor {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl EdgeSlabCursor {
+    /// ovg.go newSlabEdge.
+    fn carve(&mut self, edge: PortEdge) -> (Arc<EdgeSlab>, u16) {
+        if self.slab.is_none() || usize::from(self.next) == OVG_SLAB_SIZE {
+            self.slab = Some(Arc::new(EdgeSlab(std::array::from_fn(|_| {
+                std::sync::OnceLock::new()
+            }))));
+            self.next = 0;
+        }
+        let slab = self.slab.clone().expect("current OVG edge chunk");
+        let index = self.next;
+        self.next += 1;
+        if slab.0[usize::from(index)].set(GoCell::new(edge)).is_err() {
+            unreachable!("OVG edge slot carved twice");
+        }
+        (slab, index)
+    }
+}
+
 #[derive(Default, Debug)]
 struct Objects {
     parent: Option<Arc<ObjectRoot>>,
     rank: usize,
     nodes: Vec<Arc<GoCell<PortNode>>>,
-    edges: Vec<Arc<GoCell<PortEdge>>>,
+    // Chunks holding at least one of this domain's edges. A chunk is pushed
+    // once per run of edges, so retaining an edge costs no per-edge push.
+    edges: Vec<Arc<EdgeSlab>>,
+}
+impl Objects {
+    fn retain_slab(&mut self, slab: &Arc<EdgeSlab>) {
+        if !self
+            .edges
+            .last()
+            .is_some_and(|last| Arc::ptr_eq(last, slab))
+        {
+            self.edges.push(slab.clone());
+        }
+    }
 }
 #[derive(Default, Debug)]
 pub(super) struct ObjectRoot(Mutex<Objects>);
-// Union and insertion share one short lock; no caller callbacks run under it.
-static OBJECT_UNION: Mutex<()> = Mutex::new(());
+// Union-find over object domains with no global lock. A domain is a
+// representative while its `parent` is None, and a union sets the donor's
+// parent while holding the donor's lock. So a domain locked and seen without
+// a parent is the representative for as long as the lock is held. Two
+// representatives are always locked in address order, and an operation that
+// finds a locked domain already joined retries from the new representative.
+// No caller callbacks run under these locks.
 impl ObjectRoot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Objects> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     fn representative(root: &Arc<Self>) -> Arc<Self> {
         let mut current = root.clone();
         loop {
-            let parent = current
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .parent
-                .clone();
+            let parent = current.lock().parent.clone();
             match parent {
                 Some(parent) => current = parent,
                 None => return current,
             }
         }
     }
-    pub(super) fn add_node(root: &Arc<Self>, node: Arc<GoCell<PortNode>>) {
-        let _union = OBJECT_UNION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = Self::representative(root);
-        node.write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .edges
-            .set_owner(Arc::downgrade(&root));
-        root.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .nodes
-            .push(node);
+    /// Run `update` on the representative of `root`'s domain while it is
+    /// locked and still the representative.
+    fn with_representative<R>(
+        root: &Arc<Self>,
+        update: impl FnOnce(&Arc<Self>, &mut Objects) -> R,
+    ) -> R {
+        let mut current = root.clone();
+        loop {
+            let mut objects = current.lock();
+            match objects.parent.clone() {
+                None => return update(&current, &mut objects),
+                Some(parent) => {
+                    drop(objects);
+                    current = parent;
+                }
+            }
+        }
     }
-    fn join_locked(a: &Arc<Self>, b: &Arc<Self>) -> Arc<Self> {
-        let same_root = Arc::ptr_eq(a, b);
-        let mut a = Self::representative(a);
-        // One root has one representative; skip the second walk.
-        let mut b = if same_root {
-            a.clone()
-        } else {
-            Self::representative(b)
-        };
-        if !Arc::ptr_eq(&a, &b) {
-            let rank_a =
-                a.0.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .rank;
-            let rank_b =
-                b.0.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .rank;
-            if rank_a < rank_b {
-                std::mem::swap(&mut a, &mut b);
+    /// Union of the two domains (by rank; on a tie the first argument's
+    /// representative owns), then `update` on the owner while it is locked.
+    fn join<R>(
+        a: &Arc<Self>,
+        b: &Arc<Self>,
+        update: impl FnOnce(&Arc<Self>, &mut Objects) -> R,
+    ) -> R {
+        if Arc::ptr_eq(a, b) {
+            return Self::with_representative(a, update);
+        }
+        loop {
+            let ra = Self::representative(a);
+            let rb = Self::representative(b);
+            if Arc::ptr_eq(&ra, &rb) {
+                let mut objects = ra.lock();
+                if objects.parent.is_none() {
+                    return update(&ra, &mut objects);
+                }
+                continue;
             }
-            let mut donor =
-                b.0.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut owner =
-                a.0.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if rank_a == rank_b {
-                owner.rank += 1;
+            let a_first = Arc::as_ptr(&ra) < Arc::as_ptr(&rb);
+            let (first, second) = if a_first { (&ra, &rb) } else { (&rb, &ra) };
+            let first_guard = first.lock();
+            let second_guard = second.lock();
+            if first_guard.parent.is_some() || second_guard.parent.is_some() {
+                continue;
             }
-            for node in &donor.nodes {
+            let (mut objects_a, objects_b) = if a_first {
+                (first_guard, second_guard)
+            } else {
+                (second_guard, first_guard)
+            };
+            let (owner, mut owner_objects, mut donor_objects) = if objects_a.rank < objects_b.rank {
+                (&rb, objects_b, objects_a)
+            } else {
+                if objects_a.rank == objects_b.rank {
+                    objects_a.rank += 1;
+                }
+                (&ra, objects_a, objects_b)
+            };
+            for node in &donor_objects.nodes {
                 node.write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .edges
-                    .set_owner(Arc::downgrade(&a));
+                    .set_owner(Arc::downgrade(owner));
             }
-            owner.nodes.append(&mut donor.nodes);
-            owner.edges.append(&mut donor.edges);
-            donor.parent = Some(a.clone());
+            owner_objects.nodes.append(&mut donor_objects.nodes);
+            owner_objects.edges.append(&mut donor_objects.edges);
+            donor_objects.parent = Some(owner.clone());
+            drop(donor_objects);
+            return update(owner, &mut owner_objects);
         }
-        a
+    }
+    pub(super) fn add_node(root: &Arc<Self>, node: Arc<GoCell<PortNode>>) {
+        Self::with_representative(root, |root, objects| {
+            node.write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .edges
+                .set_owner(Arc::downgrade(root));
+            objects.nodes.push(node);
+        });
     }
     fn adopt(root: &Arc<Self>, other: &Arc<Self>) {
-        let _union = OBJECT_UNION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::join_locked(root, other);
+        Self::join(root, other, |_, _| ());
     }
-    pub(super) fn add_edge(a: &Arc<Self>, b: &Arc<Self>, edge: Arc<GoCell<PortEdge>>) -> Arc<Self> {
-        let _union = OBJECT_UNION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let a = Self::join_locked(a, b);
-        a.0.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .edges
-            .push(edge);
-        a
+    /// Join the endpoints' domains and retain the edge's chunk in the result.
+    fn add_edge(a: &Arc<Self>, b: &Arc<Self>, slab: &Arc<EdgeSlab>) -> Arc<Self> {
+        Self::join(a, b, |owner, objects| {
+            objects.retain_slab(slab);
+            owner.clone()
+        })
     }
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct SharedPortEdge {
-    pub(super) record: Arc<GoCell<PortEdge>>,
+    slab: Arc<EdgeSlab>,
+    index: u16,
     pub(super) root: Arc<ObjectRoot>,
 }
 impl SharedPortEdge {
+    /// ovg.go Connect's `g.newSlabEdge(nodeA, nodeB)`.
     pub(super) fn new(
+        cursor: &mut EdgeSlabCursor,
         from: &SharedPortNode,
         to: &SharedPortNode,
         from_slot: usize,
         to_slot: usize,
     ) -> Self {
-        let record = Arc::new(GoCell::new(PortEdge {
+        let (slab, index) = cursor.carve(PortEdge {
             from: u32::try_from(from_slot).expect("OVG node slot"),
             to: u32::try_from(to_slot).expect("OVG node slot"),
             from_object: from.0.clone(),
             to_object: to.0.clone(),
             distance: 0.0,
-        }));
-        let root = ObjectRoot::add_edge(&from.1, &to.1, record.clone());
-        Self { record, root }
+        });
+        let root = ObjectRoot::add_edge(&from.1, &to.1, &slab);
+        Self { slab, index, root }
+    }
+    fn cell(&self) -> &GoCell<PortEdge> {
+        self.slab.slot(self.index)
     }
     pub(super) fn allocation_key(&self) -> usize {
-        Arc::as_ptr(&self.record) as usize
+        EdgeSlab::slot_key(Arc::as_ptr(&self.slab), self.index)
     }
     pub(super) fn read(&self) -> crate::internal::go_cell::GoCellRef<'_, PortEdge> {
-        self.record
+        self.cell()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     pub(super) fn write(&self) -> EdgeWrite<'_> {
         let guard = self
-            .record
+            .cell()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = (
@@ -158,11 +253,16 @@ impl SharedPortEdge {
         #[cfg(not(any(test, feature = "diagnostic-traces")))]
         let _ = local_index;
         IncidentEdge {
-            record: Arc::downgrade(&self.record),
+            slab: Arc::downgrade(&self.slab),
+            index: self.index,
             #[cfg(any(test, feature = "diagnostic-traces"))]
             local_index,
             retained_owner: None,
         }
+    }
+    #[cfg(test)]
+    pub(super) fn downgrade(&self) -> Weak<EdgeSlab> {
+        Arc::downgrade(&self.slab)
     }
 }
 // Endpoint pointer mutation changes reachability, not cached distance or any
@@ -210,7 +310,8 @@ impl Drop for EdgeWrite<'_> {
 
 #[derive(Clone, Debug)]
 pub(super) struct IncidentEdge {
-    record: Weak<GoCell<PortEdge>>,
+    slab: Weak<EdgeSlab>,
+    index: u16,
     // Source adjacency slots hold only an edge pointer. Local numbers are
     // diagnostic labels, not identity: a hierarchy import keeps the original
     // pointer even when the receiver has different edge indices.
@@ -221,11 +322,12 @@ pub(super) struct IncidentEdge {
 impl IncidentEdge {
     #[cfg(test)]
     pub(super) fn allocation_key(&self) -> usize {
-        self.record.as_ptr() as usize
+        EdgeSlab::slot_key(self.slab.as_ptr(), self.index)
     }
     pub(super) fn record(&self) -> SharedPortEdge {
         SharedPortEdge {
-            record: self.record.upgrade().expect("retained OVG edge object"),
+            slab: self.slab.upgrade().expect("retained OVG edge object"),
+            index: self.index,
             root: self
                 .retained_owner
                 .as_ref()
@@ -248,19 +350,21 @@ impl IncidentEdge {
 /// carried an owner root; the reading header supplies it.
 #[derive(Clone, Debug)]
 pub(super) struct StoredIncident {
-    record: Weak<GoCell<PortEdge>>,
+    slab: Weak<EdgeSlab>,
+    index: u16,
     #[cfg(any(test, feature = "diagnostic-traces"))]
     local_index: usize,
 }
 impl StoredIncident {
     pub(super) fn allocation_key(&self) -> usize {
-        self.record.as_ptr() as usize
+        EdgeSlab::slot_key(self.slab.as_ptr(), self.index)
     }
     /// Read an incident while its containing OVG node keeps the root alive.
     /// No retained edge or endpoint handle escapes this callback-free walk.
     pub(super) fn with_record<R>(&self, read: impl FnOnce(&PortEdge) -> R) -> R {
-        let record = self.record.upgrade().expect("retained OVG edge object");
-        let edge = record
+        let slab = self.slab.upgrade().expect("retained OVG edge object");
+        let edge = slab
+            .slot(self.index)
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         read(&edge)
@@ -270,7 +374,8 @@ impl super::ovg_edge_header::SlotValue for IncidentEdge {
     type Stored = StoredIncident;
     fn retained(stored: &StoredIncident, owner: Option<Arc<ObjectRoot>>) -> Self {
         Self {
-            record: stored.record.clone(),
+            slab: stored.slab.clone(),
+            index: stored.index,
             #[cfg(any(test, feature = "diagnostic-traces"))]
             local_index: stored.local_index,
             retained_owner: owner,
@@ -278,14 +383,16 @@ impl super::ovg_edge_header::SlotValue for IncidentEdge {
     }
     fn stored(&self) -> StoredIncident {
         StoredIncident {
-            record: self.record.clone(),
+            slab: self.slab.clone(),
+            index: self.index,
             #[cfg(any(test, feature = "diagnostic-traces"))]
             local_index: self.local_index,
         }
     }
     fn into_stored(self) -> StoredIncident {
         StoredIncident {
-            record: self.record,
+            slab: self.slab,
+            index: self.index,
             #[cfg(any(test, feature = "diagnostic-traces"))]
             local_index: self.local_index,
         }
@@ -358,10 +465,7 @@ mod tests {
                 Arc::downgrade(&foreign.nodes[c].0),
                 Arc::downgrade(&foreign.nodes[d].0),
             ];
-            let edges = [
-                Arc::downgrade(&edge.record),
-                Arc::downgrade(&foreign.edges[0].record),
-            ];
+            let edges = [edge.downgrade(), foreign.edges[0].downgrade()];
             let roots = [
                 Arc::downgrade(&original.nodes[a].1),
                 Arc::downgrade(&foreign.nodes[c].1),
@@ -406,7 +510,7 @@ mod tests {
         let source_root = Arc::downgrade(&node.1);
         let from = Arc::downgrade(&node.0);
         let foreign = Arc::downgrade(&source.nodes[b].0);
-        let old_edge = Arc::downgrade(&retained_edge.record);
+        let old_edge = retained_edge.downgrade();
         let mut receiver = PortBuild::default();
         let local = receiver.import_object(node.clone());
         let c = receiver
@@ -433,7 +537,7 @@ mod tests {
                 &super::super::route_search_guard::OvgBuildBudget::new(),
             )
             .unwrap();
-        let late_edge = Arc::downgrade(&source.edges[1].record);
+        let late_edge = source.edges[1].downgrade();
         drop(source);
         drop(receiver);
         assert_eq!(node.read().edges.len(), 3);

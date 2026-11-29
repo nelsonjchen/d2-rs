@@ -289,6 +289,17 @@ impl SharedNodeSlice {
         nodes.expect("nil container child")
     }
 
+    /// Visit `copied_nodes()` in order without the intermediate Vec. A nil
+    /// slot panics as `copied_nodes` does, after the earlier slots' visits.
+    pub(super) fn for_each_node(&self, mut visit: impl FnMut(NodeId)) {
+        let Some(backing) = &self.backing else {
+            return;
+        };
+        for index in self.start..self.start + self.len {
+            visit(backing.slots.load(index).expect("nil container child"));
+        }
+    }
+
     /// `copied_nodes` filtered and mapped by `keep`, without the
     /// intermediate copy. `keep` must be pure: it may run on earlier slots
     /// before a later nil slot panics exactly as `copied_nodes` does.
@@ -681,6 +692,16 @@ impl<K: Ord + Clone> SharedSliceMap<K> {
         }
     }
 
+    /// Visit every entry in map order, in place. Like map_entries, the
+    /// callback must not mutate this map or call owner callbacks.
+    pub(super) fn for_each_entry(&self, mut read: impl FnMut(&K, &SharedNodeSlice)) {
+        if let Some(entries) = &self.entries {
+            for (key, value) in entries.read().expect("container map lock poisoned").iter() {
+                read(key, value);
+            }
+        }
+    }
+
     /// Go clear(map) preserves the actual map allocation and retained slices.
     pub(super) fn clear(&self) {
         if let Some(entries) = &self.entries {
@@ -980,6 +1001,12 @@ impl ContainerMap {
     }
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// Range over the map's entries in place (Go `for k, v := range`),
+    /// without copying each value as iter() does. The callback must not
+    /// mutate this map.
+    pub(super) fn for_each_entry(&self, read: impl FnMut(&Option<NodeId>, &SharedNodeSlice)) {
+        self.field.read_header().for_each_entry(read);
     }
     pub(super) fn iter(&self) -> std::vec::IntoIter<(Option<NodeId>, Vec<NodeId>)> {
         self.field

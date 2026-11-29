@@ -2080,7 +2080,8 @@ fn layout_child_boards(
         // subsequent children.
         let mut layout =
             layout_source_board_chain(context, options, Some(&path), mode, index == 0, reuse)?;
-        continuities.continue_board(&path, &mut layout.0);
+        let (board, tween) = &mut layout;
+        continuities.continue_board(&path, board, tween.as_mut());
         visit(path, layout)?;
     }
     Ok(())
@@ -2147,14 +2148,21 @@ impl BoardContinuities {
             .insert(path.to_owned(), (board, layout.1.clone()));
     }
 
-    fn continue_board(&mut self, path: &str, layout: &mut SourceLayout) {
+    /// d2lib.compileBoard (d2.go:196-276) continues each incoming tween
+    /// sample from the board or sample before it. The endpoint keeps
+    /// `LayoutContinuity` only if every sampled hop, including the final hop
+    /// to the endpoint, kept that frame.
+    fn continue_board(
+        &mut self,
+        path: &str,
+        layout: &mut SourceLayout,
+        tween: Option<&mut TweenLayouts>,
+    ) {
+        use d2_rs_tala::board_continuity::{continue_board, source::continuity_board};
         if self.targets.is_empty() {
             return;
         }
-        let board = d2_rs_tala::board_continuity::source::continuity_board(
-            &layout.0, &layout.1, &layout.2, &layout.3,
-        );
-        // The continuation runs only for a board with objects (d2.go:230).
+        let board = continuity_board(&layout.0, &layout.1, &layout.2, &layout.3);
         let previous = self
             .targets
             .iter()
@@ -2162,16 +2170,37 @@ impl BoardContinuities {
             .and_then(|(_, node)| {
                 d2_rs_tala::board_continuity::source::predecessor_target(&self.targets, *node)
             })
-            .filter(|_| !layout.0.nodes.is_empty())
             .and_then(|previous| self.boards.get(&previous));
         if let Some((previous_board, previous_result)) = previous {
-            layout.0.target_layout_continuity = d2_rs_tala::board_continuity::continue_board(
-                previous_board,
-                previous_result,
-                &board,
-                &layout.0,
-                &mut layout.1,
-            );
+            let mut previous_board = std::borrow::Cow::Borrowed(previous_board);
+            let mut previous_result = previous_result;
+            let mut transition_continuous = true;
+            let frames = tween.map_or(&mut [][..], |(_, frames)| &mut frames[..]);
+            for sample in frames.iter_mut() {
+                let sample_board = continuity_board(&sample.0, &sample.1, &sample.2, &sample.3);
+                // The continuation runs only for a board with objects (d2.go:230).
+                let continuity = !sample.0.nodes.is_empty()
+                    && continue_board(
+                        &previous_board,
+                        previous_result,
+                        &sample_board,
+                        &sample.0,
+                        &mut sample.1,
+                    );
+                sample.0.target_layout_continuity = continuity;
+                transition_continuous &= continuity;
+                previous_board = std::borrow::Cow::Owned(sample_board);
+                previous_result = &sample.1;
+            }
+            let continuity = !layout.0.nodes.is_empty()
+                && continue_board(
+                    &previous_board,
+                    previous_result,
+                    &board,
+                    &layout.0,
+                    &mut layout.1,
+                );
+            layout.0.target_layout_continuity = continuity && transition_continuous;
         }
         self.boards
             .insert(path.to_owned(), (board, layout.1.clone()));
@@ -2918,6 +2947,11 @@ fn tween_sample_json(
             fields.insert("name".to_owned(), serde_json::json!(board_name));
             fields.remove("config");
             fields.remove("explicitDefaultStrokeWidths");
+            // Diagram.LayoutContinuity of the continued sample (d2.go:276),
+            // after the sample's last field.
+            if graph.target_layout_continuity {
+                fields.insert("layoutContinuity".to_owned(), serde_json::json!(true));
+            }
         }
         samples.push(serde_json::value::to_raw_value(&sample).map_err(|error| error.to_string())?);
     }

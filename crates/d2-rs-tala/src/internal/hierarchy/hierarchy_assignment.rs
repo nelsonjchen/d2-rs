@@ -78,50 +78,52 @@ impl ArenaGraph {
         )
     }
 
-    /// Recovered recursive `isHierarchicalContainer` gate. A container is
-    /// eligible only when its contents are internally disconnected: an edge
-    /// from any direct child to any descendant of the container rejects it.
-    /// TALA can then descend into that container and consider its children as
-    /// a separate prospective hierarchy scope.
+    /// hierarchy/eligibility.go `isEligibleContainer` (v0.10.0). A container
+    /// is eligible only when no descendant, at any depth, is fixed, part of a
+    /// tree, sequence or cluster, or connected to another descendant of the
+    /// container (or the container itself). Assignment then descends into an
+    /// ineligible container and considers its children as a separate
+    /// prospective hierarchy scope.
     pub(super) fn is_hierarchical_container(&self, node: NodeId) -> bool {
         if !self.nodes[node.0 as usize].is_container || !self.has_hierarchy_container_shape(node) {
             return false;
         }
-        // hierarchy/eligibility.go: Candidates skips NodeToTree members and
-        // tree sentinels before considering a container, and
-        // isEligibleContainer rejects any such direct child. A container whose
-        // child retains a branching tree (for example `c: {a -> b; a -> d}`)
-        // therefore stays out of the parent hierarchy, so the ordinary
-        // placeNodes recursion reaches trees.Place for that child.
+        // Candidates skips NodeToTree members and tree sentinels before
+        // considering a container. A container whose descendant retains a
+        // branching tree (for example `c: {a -> b; a -> d}`) therefore stays
+        // out of the parent hierarchy, so the ordinary placeNodes recursion
+        // reaches trees.Place for that child.
         if self.tree_routing_nodes.contains_key(&node) || self.is_tree_sentinel(node) {
             return false;
         }
         let descendants = self.descendants(node).into_iter().collect::<BTreeSet<_>>();
-        let children = self.containers.get(&Some(node)).unwrap_or_default();
-        for child in children {
-            if !(self.is_hierarchy_simple_node(child) || self.is_hierarchical_container(child)) {
+        for &child in &descendants {
+            let value = &self.nodes[child.0 as usize];
+            if value.fixed_top_left.is_some()
+                || self.tree_routing_nodes.contains_key(&child)
+                || self.is_tree_sentinel(child)
+                || value.sequence.is_some()
+            {
                 return false;
             }
-            if self.nodes[child.0 as usize]
-                .edges
-                .read()
-                .iter()
-                .any(|edge_id| {
-                    let edge = &self.edge_records[edge_id.0 as usize];
-                    // hierarchy/eligibility.go ignores self-loops: they
-                    // reserve routing space but do not connect hierarchy ranks.
-                    if edge.from == edge.to {
-                        return false;
-                    }
-                    let adjacent = if edge.from == child {
-                        edge.to
-                    } else {
-                        edge.from
-                    };
-                    // Node.IsDescendantOf includes the container itself.
-                    adjacent == node || descendants.contains(&adjacent)
-                })
-            {
+            if !value.is_container && !self.is_hierarchy_simple_node(child) {
+                return false;
+            }
+            if value.edges.read().iter().any(|edge_id| {
+                let edge = &self.edge_records[edge_id.0 as usize];
+                // isHierarchyStructuralEdge ignores self-loops: they reserve
+                // routing space but do not connect hierarchy ranks.
+                if edge.from == edge.to {
+                    return false;
+                }
+                let adjacent = if edge.from == child {
+                    edge.to
+                } else {
+                    edge.from
+                };
+                // Node.IsDescendantOf includes the container itself.
+                adjacent == node || descendants.contains(&adjacent)
+            }) {
                 return false;
             }
         }

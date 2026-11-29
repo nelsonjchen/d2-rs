@@ -52,15 +52,65 @@ fn herd_images(graph: &ArenaGraph) -> Vec<HerdImage> {
         .collect()
 }
 
+fn same_live_herds(herds: &[HerdImage], graph: &ArenaGraph) -> bool {
+    herds.len() == graph.nodes.len()
+        && herds.iter().zip(&graph.nodes).all(|(saved, node)| {
+            match (saved, node.herd_assignment.as_ref()) {
+                (Some((orientation, value, same, opposite)), Some(herd)) => {
+                    *orientation == herd.orientation
+                        && *value == herd.value.to_bits()
+                        && *same == herd.same_side_paired
+                        && *opposite == herd.opposite_side_paired
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        })
+}
+
+/// Node ids each fingerprint of a quiet image covers.
+struct QuietIds {
+    graph: Vec<NodeId>,
+    owner: Option<Vec<NodeId>>,
+}
+impl QuietIds {
+    fn of(graph: &ArenaGraph, owner: Option<&ArenaGraph>) -> Self {
+        Self {
+            graph: graph.geometry_fingerprint_ids(),
+            owner: owner.map(ArenaGraph::geometry_fingerprint_ids),
+        }
+    }
+}
+
 impl QuietImage {
+    #[cfg(feature = "diagnostic-traces")]
     fn capture(graph: &ArenaGraph, owner: Option<&ArenaGraph>) -> Self {
+        Self::capture_of(graph, owner, QuietIds::of(graph, owner))
+    }
+
+    fn capture_of(graph: &ArenaGraph, owner: Option<&ArenaGraph>, ids: QuietIds) -> Self {
         let costs = graph.raw_routing_costs();
         Self {
-            graph: graph.geometry_fingerprint(),
-            owner: owner.map(ArenaGraph::geometry_fingerprint),
+            graph: graph.geometry_fingerprint_of(ids.graph),
+            owner: owner
+                .zip(ids.owner)
+                .map(|(owner, ids)| owner.geometry_fingerprint_of(ids)),
             costs: [costs.0.to_bits(), costs.1.to_bits(), costs.2.to_bits()],
             herds: herd_images(graph),
         }
+    }
+
+    /// `self.same(&QuietImage::capture(graph, owner))` without capturing.
+    fn matches_live(&self, graph: &ArenaGraph, owner: Option<&ArenaGraph>, ids: &QuietIds) -> bool {
+        let costs = graph.raw_routing_costs();
+        self.costs == [costs.0.to_bits(), costs.1.to_bits(), costs.2.to_bits()]
+            && same_live_herds(&self.herds, graph)
+            && self.graph.matches_live_with(graph, &ids.graph)
+            && match (&self.owner, owner, &ids.owner) {
+                (Some(a), Some(owner), Some(ids)) => a.matches_live_with(owner, ids),
+                (None, None, _) => true,
+                _ => false,
+            }
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -121,9 +171,9 @@ impl SizedQuiet {
 impl SizedQuiet {
     /// The version naming the current state.
     pub(super) fn stamp(&mut self, graph: &ArenaGraph, owner: Option<&ArenaGraph>) -> u64 {
-        let image = QuietImage::capture(graph, owner);
         #[cfg(feature = "diagnostic-traces")]
         if stats_enabled() {
+            let image = QuietImage::capture(graph, owner);
             let reason = match &self.last {
                 None => "first",
                 Some(last) if last.costs != image.costs => "costs",
@@ -144,10 +194,22 @@ impl SizedQuiet {
                 ),
             };
             *self.stats.entry(reason).or_default() += 1;
+            if !self.last.as_ref().is_some_and(|last| last.same(&image)) {
+                self.version += 1;
+                self.last = Some(image);
+            }
+            return self.version;
         }
-        if !self.last.as_ref().is_some_and(|last| last.same(&image)) {
+        // Compare the last image with the live state in place; capture a new
+        // image (into a new version) only when the state differs.
+        let ids = QuietIds::of(graph, owner);
+        if !self
+            .last
+            .as_ref()
+            .is_some_and(|last| last.matches_live(graph, owner, &ids))
+        {
             self.version += 1;
-            self.last = Some(image);
+            self.last = Some(QuietImage::capture_of(graph, owner, ids));
         }
         self.version
     }

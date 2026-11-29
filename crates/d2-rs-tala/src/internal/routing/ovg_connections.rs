@@ -627,10 +627,7 @@ mod tests {
                     .edges
                     .iter()
                     .map(|edge| {
-                        let edge = edge
-                            .record
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let edge = edge.read();
                         (edge.from_slot(), edge.to_slot())
                     })
                     .collect::<Vec<_>>();

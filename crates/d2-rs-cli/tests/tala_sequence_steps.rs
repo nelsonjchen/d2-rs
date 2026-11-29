@@ -254,18 +254,38 @@ fn edge_crossings_count_the_edge_between_two_steps() {
 }
 
 #[test]
-fn moved_step_label_position_fails_seed_metadata_validation() {
-    // labeling.Initialize never fixes a step's explicit label position, so
-    // label placement moves it and evaluateSeedResult rejects the seed.
-    let output =
-        run_tala("n3: { shape: step; label.near: outside-top-center }\nn4.shape: step\nn3 -> n4\n");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(
-            "all TALA seed attempts failed: seed 1: validate TALA seed result metadata: \
-             node 104193830 fixed label position changed"
-        ),
-        "{stderr}"
+fn fused_step_keeps_explicit_label_position() {
+    // labeling.Initialize also fixes the authored positions of a collapsed
+    // run's members (v0.10.0 labeling/model.go:84-95), so the final label
+    // pass keeps n3's caption above it. Expected values: v0.10.0 release.
+    let svg = render_tala(
+        "n3: { shape: step; label.near: outside-top-center }\nn4.shape: step\nn3 -> n4\n",
+    );
+    let document = roxmltree::Document::parse(&svg).unwrap();
+    assert_eq!(view_box(&document), "0 0 372 328");
+    assert_eq!(
+        shape_paths(&document),
+        [
+            "M 0 0 L 67 0 L 102 51 L 67 101 L 0 101 L 35 51 Z",
+            "M 67 0 L 135 0 L 170 51 L 135 101 L 67 101 L 102 51 Z",
+        ]
+    );
+    let labels = document
+        .descendants()
+        .filter(|node| node.has_tag_name("text"))
+        .map(|node| {
+            (
+                node.text().unwrap_or_default().to_owned(),
+                node.attribute("x").unwrap().to_owned(),
+                node.attribute("y").unwrap().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        [
+            ("n3".to_owned(), "51".to_owned(), "-10".to_owned()),
+            ("n4".to_owned(), "118.5".to_owned(), "56".to_owned()),
+        ]
     );
 }

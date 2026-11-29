@@ -731,12 +731,15 @@ impl HierarchyPlacement {
         best_length: f64,
         improve_if_equal_crossings: bool,
     ) -> bool {
-        if improve_if_equal_crossings {
-            crossings <= best_crossings
-        } else {
-            crossings < best_crossings
-                || (crossings == best_crossings && length < best_length - 0.0001)
+        // sifting.go improved (v0.10.0): equal crossings compare lengths,
+        // exactly when escaping a local minimum, else beyond geo.PRECISION.
+        if crossings != best_crossings {
+            return crossings < best_crossings;
         }
+        if improve_if_equal_crossings {
+            return length <= best_length;
+        }
+        (length - best_length).abs() >= 0.0001 && length < best_length
     }
 
     fn crossings_and_length(&self, nodes: &[usize]) -> (usize, f64) {
