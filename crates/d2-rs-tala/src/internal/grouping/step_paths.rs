@@ -654,6 +654,7 @@ impl StepGroupingInputs {
         };
         let mut inputs = Self::default();
         let mut unpainted = BTreeSet::new();
+        let patterns = crate::theme_rules::ThemeFillPatterns::of(input);
         let is_step = |id: NodeId| {
             input
                 .node(id)
@@ -675,7 +676,7 @@ impl StepGroupingInputs {
                         opaque: attrs.opaque_face,
                     },
                 );
-                if attrs.unpainted_body {
+                if crate::theme_rules::unpainted_body(&attrs, patterns.as_ref(), id) {
                     unpainted.insert(id);
                 }
             }

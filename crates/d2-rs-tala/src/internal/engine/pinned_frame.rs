@@ -61,6 +61,7 @@ pub(super) fn clear_pinned_frame_neighbor(input: &Graph, graph: &mut ArenaGraph)
         || edges.len() != 1
         || roots.len() != 2
         || graph.root_hierarchy
+        || crate::theme_rules::special_rules(input).outer_container_double_border
     {
         return false;
     }

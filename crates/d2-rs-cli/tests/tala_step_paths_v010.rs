@@ -135,3 +135,26 @@ A -> B -> C
 ";
     assert_eq!(routes(source), ["M 121 32 L 270 32", "M 342 14 L 491 14"]);
 }
+
+#[test]
+fn a_35_wide_step_splits_its_width_between_the_chevron_ports() {
+    // nodeshape.stepSnapPoints uses shape.StepWedgeWidth, which halves a
+    // width of at most 35. The bottom ports of `a` sit under its face.
+    let source = "a: {shape: step; width: 35; height: 120}
+b -> a
+c -> a
+d -> a
+a -> e
+a -> f
+";
+    assert_eq!(
+        routes(source),
+        [
+            "M 27 68 L 27 106 S 27 116 37 116 L 111 116 S 121 116 121 126 L 121 162",
+            "M 121 68 L 121 162",
+            "M 233 68 L 233 106 S 233 116 223 116 L 131 116 S 121 116 121 126 L 121 162",
+            "M 121 288 L 121 326 S 121 336 131 336 L 171 336 S 181 336 181 346 L 181 382",
+            "M 121 288 L 121 326 S 121 336 111 336 L 89 336 S 79 336 79 346 L 79 382",
+        ]
+    );
+}

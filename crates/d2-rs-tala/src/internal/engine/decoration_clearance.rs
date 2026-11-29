@@ -250,6 +250,7 @@ pub(super) fn clear_crowded_captions(input: &Graph, graph: &mut ArenaGraph) -> b
         || nodes.len() > MAX_OBJECTS
         || input.nodes.len() > MAX_OBJECTS
         || graph.root_hierarchy
+        || crate::theme_rules::special_rules(input).outer_container_double_border
     {
         return false;
     }

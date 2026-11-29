@@ -57,6 +57,37 @@ pub(super) fn mirror(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>
     mirror_with_descendants(workspace, session);
 }
 
+/// `mirror` for the publications of one candidate loop. With `complete`,
+/// the loop's context cannot mutate the graph, so between publications only
+/// the owner positions of moved nodes change, by translation: positioned
+/// boxes stay positioned and the topology is fixed. A projection found
+/// complete then stays complete, and `complete` remembers it instead of
+/// checking every box again.
+pub(super) fn mirror_known(
+    workspace: &mut ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+    complete: Option<&mut bool>,
+) {
+    let Some(complete) = complete else {
+        mirror(workspace, session);
+        return;
+    };
+    // With D2RS_VERIFY_SIZED_QUIET, a remembered completeness is checked.
+    if *complete && super::quiet::verify() {
+        assert!(
+            complete_position_projection(workspace, session, true),
+            "mirror: a complete position projection became incomplete within a candidate loop"
+        );
+    }
+    if *complete || complete_position_projection(workspace, session, true) {
+        *complete = true;
+        publish_positions(workspace, session);
+        publish_external_positions(workspace, session);
+        return;
+    }
+    mirror_with_descendants(workspace, session);
+}
+
 fn complete_position_projection(
     workspace: &ArenaGraph,
     session: &OwnerScoreSession<'_>,

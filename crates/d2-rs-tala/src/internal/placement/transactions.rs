@@ -8605,6 +8605,56 @@ impl ArenaGraph {
         Ok(total)
     }
 
+    /// Diagnostic only: the node terms of
+    /// `global_sized_edge_length_after_tree_restoration(direction_penalty)`
+    /// in graph node order, computed serially, and the total they give with
+    /// the crossing penalty (the cache is neither read nor written).
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) fn global_sized_edge_length_terms_for_verify(
+        &self,
+        direction_penalty: bool,
+    ) -> (Vec<NodeId>, Vec<f64>, f64) {
+        let nodes = self.graph_node_order_cow().into_owned();
+        let materialized_containers = self.materialized_ordinary_container_scoring();
+        let terms = nodes
+            .iter()
+            .map(|&node| {
+                let sized = self
+                    .sized_edge_length_with_cache_mode_materialized_checked(
+                        node,
+                        direction_penalty,
+                        None,
+                        false,
+                        false,
+                        true,
+                        materialized_containers,
+                        ScoreContext::none(),
+                    )
+                    .expect("an unchecked edge-length term cannot be cancelled");
+                let crossing = self
+                    .column_to_column_crossing_cost_checked(node, false, ScoreContext::none())
+                    .expect("an unchecked crossing cost cannot be cancelled");
+                let symmetry = self
+                    .sized_symmetry_checked(node, true, ScoreContext::none())
+                    .expect("an unchecked symmetry cannot be cancelled");
+                let active_edges = self.scoring_edge_count(node);
+                #[cfg(target_arch = "aarch64")]
+                let value =
+                    (-(symmetry * self.cell_size)).mul_add(active_edges as f64, sized + crossing);
+                #[cfg(not(target_arch = "aarch64"))]
+                let value = (sized + crossing) - (symmetry * self.cell_size) * active_edges as f64;
+                value
+            })
+            .collect::<Vec<_>>();
+        let edge_length = terms.iter().fold(0.0, |total, term| total + term);
+        let total = go_127_crossing_penalty_total(
+            edge_length,
+            self.global_edge_crossings(),
+            self.crossing_cost_value(),
+        );
+        (nodes, terms, total)
+    }
+
     /// Borrow the current node order when the membership cache is valid. The
     /// global scoring loop runs once per optimizer candidate, so cloning this
     /// unchanged vector on every score is measurable on ordinary graphs. The

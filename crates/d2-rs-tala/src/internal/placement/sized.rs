@@ -1426,6 +1426,10 @@ impl<'a> SizedOptimizer<'a> {
         if reuse_frame_validation {
             scorer.use_stable_owner_topology();
         }
+        // Under the same contexts only candidate translations change the
+        // owner between this loop's publications, so a complete position
+        // projection stays complete (movement_adapter::mirror_known).
+        let mut mirror_complete = false;
         // edge_length_scorer.go ScoreUnlessAbove: contexts without a Done
         // channel observe every polling point, so they score fully.
         let exit_context = reuse_frame_validation
@@ -1794,7 +1798,11 @@ impl<'a> SizedOptimizer<'a> {
                         .expect("owner trial movement guard"),
                 )?;
                 if !defer_candidate_publication {
-                    movement_adapter::mirror(self.graph, movement.session());
+                    movement_adapter::mirror_known(
+                        self.graph,
+                        movement.session(),
+                        reuse_frame_validation.then_some(&mut mirror_complete),
+                    );
                 }
             } else {
                 self.graph.move_active_node_abs_with_children(node, point);
@@ -1965,12 +1973,13 @@ impl<'a> SizedOptimizer<'a> {
                 continue;
             }
             if defer_candidate_publication {
-                movement_adapter::mirror(
+                movement_adapter::mirror_known(
                     self.graph,
                     movement
                         .as_mut()
                         .expect("owner candidate movement")
                         .session(),
+                    reuse_frame_validation.then_some(&mut mirror_complete),
                 );
             }
             let (column_crossing, symmetry) = if known.level == score_memo::ALL {
@@ -2142,7 +2151,11 @@ impl<'a> SizedOptimizer<'a> {
         }
         if let Some(movement) = movement.as_mut() {
             movement.move_abs(best, owner_guard.expect("owner final movement guard"))?;
-            movement_adapter::mirror(self.graph, movement.session());
+            movement_adapter::mirror_known(
+                self.graph,
+                movement.session(),
+                reuse_frame_validation.then_some(&mut mirror_complete),
+            );
         } else {
             self.graph.move_active_node_abs_with_children(node, best);
         }
@@ -2205,9 +2218,12 @@ impl<'a> SizedOptimizer<'a> {
         let owner_exact = movement
             .as_ref()
             .is_none_or(|movement| movement.positions_exact());
-        let mut end_positions = Vec::with_capacity(start_positions.len());
-        workspace_positions(self.graph, &mut end_positions);
-        self.move_exact = !changed && owner_exact && end_positions == start_positions;
+        // Only an unchanged, exact move needs the end image.
+        self.move_exact = !changed && owner_exact && {
+            let mut end_positions = Vec::with_capacity(start_positions.len());
+            workspace_positions(self.graph, &mut end_positions);
+            end_positions == start_positions
+        };
         self.position_scratch = start_positions;
         if let Some(movement) = movement {
             movement.commit();

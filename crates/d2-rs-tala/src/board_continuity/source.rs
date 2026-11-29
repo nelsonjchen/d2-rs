@@ -117,9 +117,12 @@ fn hidden(opacity: Option<&String>) -> bool {
     })
 }
 
-/// `unpaintedBody`. Theme fill patterns (`ContainerDots`, `AllPaper`) are not
-/// consulted.
-fn unpainted_body(style: &SourceNodeStyle) -> bool {
+/// `unpaintedBody`. `themed` is the theme branch of `hasFillPattern`, which
+/// applies only without an authored `style.fill-pattern`.
+fn unpainted_body(style: &SourceNodeStyle, themed: bool) -> bool {
+    if themed && style.fill_pattern.is_none() {
+        return false;
+    }
     let invisible_outline = style
         .stroke_width
         .as_deref()
@@ -266,6 +269,7 @@ pub fn continuity_board(
         .enumerate()
         .map(|(index, (id, _))| (id, index))
         .collect::<BTreeMap<_, _>>();
+    let fill_patterns = crate::theme_rules::ThemeFillPatterns::of(graph);
     let objects = graph
         .nodes()
         .map(|(id, node)| {
@@ -274,7 +278,11 @@ pub fn continuity_board(
             let plain_text = node.shape == ShapeKind::Text && style.language.is_none();
             let visible = !hidden(style.opacity.as_ref())
                 && (node.has_icon
-                    || !plain_text && !unpainted_body(style)
+                    || !plain_text
+                        && !unpainted_body(
+                            style,
+                            fill_patterns.as_ref().is_some_and(|p| p.patterns(id)),
+                        )
                     || paint_visible(style.font_color.as_ref()) && !label.trim().is_empty());
             let state = result.node_labels.get(&id);
             let label_size = state

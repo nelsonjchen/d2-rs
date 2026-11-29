@@ -446,7 +446,9 @@ pub(in crate::internal) fn snap_points_with_table_column_count(
         }
         ShapeKind::Step => {
             let width = rect.size.width;
-            let wedge = if width < 35.0 { width / 2.0 } else { 35.0 };
+            // shape.StepWedgeWidth: a step at most 35 wide splits its width
+            // between the two chevrons.
+            let wedge = if width <= 35.0 { width / 2.0 } else { 35.0 };
             let face = (width - wedge) / width;
             let wedge_ratio = wedge / width;
             let top = [(0.25 * face, 0.0), (0.5 * face, 0.0), (0.75 * face, 0.0)];

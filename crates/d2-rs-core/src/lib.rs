@@ -829,8 +829,14 @@ pub struct D2TalaObjectAttributes {
     /// the parsed opacity, is within three channel levels of opaque.
     pub opaque_face: bool,
     /// adapter.go `unpaintedBody`: no painted fill, an invisible outline and
-    /// no fill pattern.
+    /// no authored fill pattern. The theme's fill patterns are applied by the
+    /// engine, which knows the render theme.
     pub unpainted_body: bool,
+    /// `Style.FillPattern != nil`: the authored value replaces the theme's
+    /// `hasFillPattern` rule.
+    pub fill_pattern: bool,
+    /// adapter.go: `Style.Opacity` parses as zero.
+    pub zero_opacity: bool,
     /// step_connectors.go plainStepConnections: a style field other than the
     /// font size, fill and opacity is declared.
     pub style_beyond_paint: bool,

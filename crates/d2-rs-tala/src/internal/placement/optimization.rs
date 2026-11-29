@@ -2133,6 +2133,12 @@ impl ArenaGraph {
     }
 
     fn global_swap_edge_length(&mut self) -> f64 {
+        self.global_swap_edge_length_with(None)
+    }
+
+    /// `verify_base` names the swap pass's base score (`Some(true)`) or a
+    /// trial's score (`Some(false)`) for the diagnostic session verifier.
+    fn global_swap_edge_length_with(&mut self, verify_base: Option<bool>) -> f64 {
         let previous = self.swap_scoring_vessel_boxes;
         // The Go transpose pass scores a temporary vessel through the same
         // member-backed NodeEdgeLength path as the local measurement. The
@@ -2153,6 +2159,18 @@ impl ArenaGraph {
         if trace {
             eprintln!("SWAP_GLOBAL_RUST end value={score}");
         }
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(is_base) = verify_base
+            && swap_session_verify::enabled()
+        {
+            if is_base {
+                swap_session_verify::base(self, score);
+            } else {
+                swap_session_verify::trial(self, score);
+            }
+        }
+        #[cfg(not(feature = "diagnostic-traces"))]
+        let _ = verify_base;
         self.swap_scoring_vessel_boxes = previous;
         score
     }
@@ -2302,7 +2320,7 @@ impl ArenaGraph {
             if needs_global_score(local) {
                 (
                     local,
-                    self.global_swap_edge_length(),
+                    self.global_swap_edge_length_with(Some(false)),
                     self.global_edge_crossings(),
                 )
             } else {
@@ -2498,7 +2516,7 @@ impl ArenaGraph {
             {
                 continue;
             }
-            let current_global = self.global_swap_edge_length();
+            let current_global = self.global_swap_edge_length_with(Some(true));
             let current_local = self.swap_local_edge_length(node);
             let current_crossings = self.global_edge_crossings();
             if crate::internal::trace_env_value("TALA_TRACE_SWAP_SCORE").is_some_and(|target| {
@@ -2635,6 +2653,10 @@ impl ArenaGraph {
                 self.reconcile_projected_offsets_after_rollback();
                 swap_made = true;
             }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if swap_session_verify::enabled() {
+            swap_session_verify::report();
         }
         swap_made
     }
@@ -3789,6 +3811,10 @@ type TransposeRollbackMaps = (
     Tracked<BTreeMap<(NodeId, EdgeId), SharedProjections>>,
     Tracked<BTreeMap<(NodeId, EdgeId), OrderedObstructionInventory>>,
 );
+
+#[cfg(feature = "diagnostic-traces")]
+#[path = "swap_session_verify.rs"]
+mod swap_session_verify;
 
 thread_local! {
     /// Rollback copies of the projected obstruction maps, retained between

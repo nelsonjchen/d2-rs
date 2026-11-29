@@ -3523,9 +3523,16 @@ fn prepare_layered_graph_with_stats(
                     node.shape,
                     ShapeKind::Text | ShapeKind::Class | ShapeKind::SqlTable | ShapeKind::Code
                 )
-                && node
-                    .label_size
-                    .is_some_and(|size| size.width > 0.0 || size.height > 0.0)
+                // Object.HasLabel: a nonempty scalar, including one the ruler
+                // measures as 0x0 because it is only whitespace. A graph built
+                // without label text keeps the measured-size test.
+                && graph.node_labels.get(&id).map_or_else(
+                    || {
+                        node.label_size
+                            .is_some_and(|size| size.width > 0.0 || size.height > 0.0)
+                    },
+                    |label| !label.is_empty(),
+                )
             {
                 let label_height = node.label_size.map_or(0.0, |size| size.height);
                 node.size.height += label_height + 5.0;
@@ -3537,13 +3544,12 @@ fn prepare_layered_graph_with_stats(
             ) && graph
                 .node_labels
                 .get(&id)
-                .is_some_and(|label| !label.is_empty())
-                && node
-                    .label_size
-                    .is_some_and(|size| size.width > 0.0 || size.height > 0.0);
+                .is_some_and(|label| !label.is_empty());
             if has_label {
-                let label_width = node.label_size.map_or(0.0, |size| size.width) + 5.0;
-                let label_height = node.label_size.map_or(0.0, |size| size.height) + 5.0;
+                // SpacingOpt pads only a measured, nonzero label extent.
+                let padded = |extent: f64| if extent > 0.0 { extent + 5.0 } else { 0.0 };
+                let label_width = padded(node.label_size.map_or(0.0, |size| size.width));
+                let label_height = padded(node.label_size.map_or(0.0, |size| size.height));
                 match node.label_position {
                     LabelPosition::OutsideTopLeft
                     | LabelPosition::OutsideTopCenter

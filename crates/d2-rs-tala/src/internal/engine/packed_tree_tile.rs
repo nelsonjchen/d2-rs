@@ -45,6 +45,10 @@ fn plain_style(style: Option<&d2_rs_core::D2ValidationAttributes>) -> bool {
 /// the final integer shape boxes and rendered routes. Badges, custom paint
 /// and animation may change the visible extent of either.
 pub(super) fn supports_tree_caption_comparison(input: &Graph, graph: &ArenaGraph) -> bool {
+    let rules = crate::theme_rules::special_rules(input);
+    if rules.outer_container_double_border || rules.c4 {
+        return false;
+    }
     if !plain_source_styles(input) {
         return false;
     }

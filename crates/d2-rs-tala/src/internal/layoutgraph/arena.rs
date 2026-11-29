@@ -38,6 +38,7 @@ impl ArenaGraph {
             .explicit_direction
             .map(|direction| BTreeMap::from([(None, direction)]))
             .unwrap_or_default();
+        let fill_patterns = crate::theme_rules::ThemeFillPatterns::of(input);
         let mut nodes: Vec<_> = input
             .nodes()
             .map(|(id, node)| {
@@ -200,7 +201,11 @@ impl ArenaGraph {
                     },
                     label_position_fixed,
                     shape: node.shape,
-                    is_invisible: input.node_is_invisible(id),
+                    is_invisible: crate::theme_rules::node_is_invisible(
+                        input,
+                        fill_patterns.as_ref(),
+                        id,
+                    ),
                     is_container: input
                         .container_flags
                         .get(id.0 as usize)

@@ -176,6 +176,10 @@ fn center_line_text(text: &str) -> bool {
 
 /// step_connectors.go plainStepConnections.
 fn plain_step_connections(input: &Graph) -> bool {
+    let rules = crate::theme_rules::special_rules(input);
+    if rules.outer_container_double_border || rules.c4 {
+        return false;
+    }
     // A graph that was not lowered from D2 objects carries no source styles.
     if !input
         .nodes()

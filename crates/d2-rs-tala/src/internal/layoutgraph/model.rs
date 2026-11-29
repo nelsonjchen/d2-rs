@@ -1452,6 +1452,30 @@ impl AbductionCurrentNodeRef {
 /// Immutable projection locations, shared independently of geometry snapshots.
 type ProjectionIndex<T> = Arc<std::sync::OnceLock<IdHashMap<i64, Vec<T>>>>;
 
+/// The slot lists of the projections whose node has an entry in `positions`.
+/// Each projection is updated from its own node's entry alone, so the order
+/// in which the slot lists are visited does not matter; walk the smaller of
+/// the two maps. An inventory usually indexes a few projections, while
+/// `positions` holds every external child of the scope.
+fn projection_slots_for_positions<'index, T>(
+    index: &'index IdHashMap<i64, Vec<T>>,
+    positions: &'index IdHashMap<i64, Option<Point>>,
+) -> impl Iterator<Item = &'index Vec<T>> {
+    let by_index = index.len() <= positions.len();
+    let from_index = by_index.then(|| {
+        index
+            .iter()
+            .filter(|(tala_id, _)| positions.contains_key(*tala_id))
+            .map(|(_, slots)| slots)
+    });
+    let from_positions =
+        (!by_index).then(|| positions.keys().filter_map(|tala_id| index.get(tala_id)));
+    from_index
+        .into_iter()
+        .flatten()
+        .chain(from_positions.into_iter().flatten())
+}
+
 /// Numerical views of Go's shared obstruction pointers. A rollback snapshot
 /// retains the same values until a candidate actually changes a projection.
 #[derive(Clone, Debug, Default)]
@@ -1499,10 +1523,7 @@ impl SharedProjections {
             index
         });
         let mut identity_changed = false;
-        for tala_id in positions.keys() {
-            let Some(slots) = index.get(tala_id) else {
-                continue;
-            };
+        for slots in projection_slots_for_positions(index, positions) {
             for &slot in slots {
                 let original = self.0[slot];
                 let mut projection = original;
@@ -1736,10 +1757,7 @@ impl OrderedObstructionInventory {
             index
         });
         let mut identity_changed = false;
-        for tala_id in positions.keys() {
-            let Some(slots) = index.get(tala_id) else {
-                continue;
-            };
+        for slots in projection_slots_for_positions(index, positions) {
             for &(set_slot, item_slot) in slots {
                 let Some(original) =
                     self.sets[set_slot].items.as_ref().unwrap()[item_slot].projection

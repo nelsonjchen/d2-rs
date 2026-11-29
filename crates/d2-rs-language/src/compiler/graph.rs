@@ -1131,11 +1131,15 @@ fn property_is_true_inherited(compiler: &Compiler, node: IrNodeId, path: &[&str]
 
 /// TALA adapter.go: a zero opacity, or an unlabeled object without an icon
 /// whose body paints nothing (unpaintedBody).
-fn source_node_is_invisible(compiler: &Compiler, field: IrNodeId, has_icon: bool) -> bool {
-    if property_text_inherited(compiler, field, &["style", "opacity"])
+/// adapter.go: `strconv.ParseFloat(obj.Style.Opacity.Value)` is zero.
+fn source_zero_opacity(compiler: &Compiler, field: IrNodeId) -> bool {
+    property_text_inherited(compiler, field, &["style", "opacity"])
         .and_then(|value| d2_rs_core::parse_d2_float(&value))
         .is_some_and(|value| value == 0.0)
-    {
+}
+
+fn source_node_is_invisible(compiler: &Compiler, field: IrNodeId, has_icon: bool) -> bool {
+    if source_zero_opacity(compiler, field) {
         return true;
     }
     let no_label =
@@ -1206,7 +1210,8 @@ fn source_step_paint(compiler: &Compiler, field: IrNodeId) -> (bool, bool) {
             })
         });
     let invisible_outline = zero_width || source_paint_alpha_range(raw("stroke").as_deref()).1 == 0;
-    // hasFillPattern; theme paper and dot patterns are not lowered here.
+    // hasFillPattern with an authored pattern; the engine applies the
+    // theme's paper and dot patterns (D2TalaObjectAttributes::fill_pattern).
     let fill_pattern = raw("fill-pattern")
         .is_some_and(|pattern| !pattern.is_empty() && !pattern.eq_ignore_ascii_case("none"));
     (opaque, high == 0 && invisible_outline && !fill_pattern)
@@ -5129,10 +5134,35 @@ fn lower_graph_in_class_context(
         } else {
             measurer.measure_styled_label_at_size(&label, effective_font_size, bold, italic)
         };
-        let size = if whitespace_only_label {
+        // The ruler measures a whitespace-only label as 0x0 (GetLabelSize);
+        // SetDimensions keeps that as Object.LabelDimensions.
+        let raw_label_size = if whitespace_only_label && measurer.supports_shape_fitting() {
+            Size::default()
+        } else {
+            raw_label_size
+        };
+        let size = if whitespace_only_label && measurer.supports_shape_fitting() {
+            // A whitespace-only scalar is not empty, so SetDimensions does
+            // not take the 100 px shortcut. The ruler measures it as 0x0;
+            // GetDefaultSize adds INNER_LABEL_PADDING and SizeToContent
+            // fits the shape around that 5x5 content box
+            // (d2graph.go SetDimensions, GetDefaultSize, SizeToContent).
+            fit_source_shape(ShapeFitOptions {
+                shape: shape_kind,
+                raw_label: raw_label_size,
+                font_size: effective_font_size,
+                include_inner_label_padding: !desired_width
+                    && !desired_height
+                    && shape_kind != ShapeKind::Text,
+                desired_width,
+                desired_height,
+                has_icon,
+                has_link_tooltip,
+            })
+        } else if whitespace_only_label {
             Size {
-                // D2 collapses whitespace-only labels to an unlabeled
-                // 45-by-45 placeholder while retaining the source scalar.
+                // The fixed measurer has no shape fitting; it keeps the
+                // rectangle's 45x45 fit of the 5x5 content box.
                 width: 45.0,
                 height: 45.0,
             }
@@ -5258,7 +5288,10 @@ fn lower_graph_in_class_context(
             let pretty_link = pretty_link_bytes
                 .as_ref()
                 .map(|value| value.to_text().into_owned());
-            let content_aspect_ratio_bits = if shape_kind == ShapeKind::Cloud && !empty_plain_label
+            // A whitespace-only label is a nonempty scalar, so SizeToContent
+            // runs and sets ContentAspectRatio.
+            let content_aspect_ratio_bits = if shape_kind == ShapeKind::Cloud
+                && (!empty_plain_label || whitespace_only_label)
             {
                 // SizeToContent constructs its temporary cloud from GetDefaultSize,
                 // not from the fitted/layout box. GetInnerBoxForContent scales that
@@ -5437,6 +5470,8 @@ fn lower_graph_in_class_context(
                     opacity: style.opacity.is_some(),
                     opaque_face,
                     unpainted_body,
+                    fill_pattern: style.fill_pattern.is_some(),
+                    zero_opacity: source_zero_opacity(compiler, field),
                     style_beyond_paint: source_style_beyond_paint(compiler, field, style),
                     content_aspect_ratio: style.content_aspect_ratio_bits.is_some(),
                 });
