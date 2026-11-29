@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Compiled source graph metadata, distinct from the rendered target root.
-use d2_rs_core::{Graph, LayoutResult};
+use d2_rs_core::{Graph, LayoutResult, Node, NodeId};
 use serde_json::{Map, Value, json};
 
 /// Formatting Graph.AST populates source-spelling caches on Go's shared AST
@@ -164,12 +164,13 @@ fn insert_fields<T: Copy + Into<Value>>(map: &mut Map<String, Value>, fields: &[
     }
 }
 
-pub(super) fn objects(
+fn objects(
     graph: &Graph,
     layout: &LayoutResult,
     labels: &std::collections::BTreeMap<d2_rs_core::NodeId, String>,
     object_order: &[d2_rs_core::NodeId],
     document_root: bool,
+    has_sequence: bool,
 ) -> Result<Value, String> {
     use d2_rs_core::{LabelPosition, ShapeKind};
     let mut rows = Vec::with_capacity(object_order.len());
@@ -214,18 +215,21 @@ pub(super) fn objects(
         value["box"] =
             json!({"TopLeft":rect.map(|r|r.origin),"Width":size.width,"Height":size.height});
         let state = layout.node_labels.get(&id);
-        let span_scalars = d2_rs_render::source_graph_object_has_sequence_span_scalars(graph, id);
-        if span_scalars {
-            // sequence_diagram.go replaces the whole scalar records, leaving
-            // the already measured label dimensions intact.
-            value["attributes"]["label"] = json!({"value":""});
-            value["attributes"]["shape"] = json!({"value":"Square"});
-        } else if d2_rs_render::source_graph_object_has_sequence_note_shape(graph, id) {
-            value["attributes"]["shape"] = json!({"value":"Page"});
-        }
-        let sequence_actor = node.parent.map_or(graph.root_sequence_diagram, |parent| {
-            graph.is_sequence_diagram(parent)
-        });
+        let (span_scalars, sequence_actor, z_index) = if has_sequence {
+            apply_sequence_object(graph, id, node, &mut value)
+        } else {
+            // d2layouts invokes d2sequence only for a sequence scope. The
+            // ordinary object keeps its compiler scalars and zero draw order.
+            debug_assert!(!d2_rs_render::source_graph_object_has_sequence_span_scalars(graph, id));
+            debug_assert!(!d2_rs_render::source_graph_object_has_sequence_note_shape(
+                graph, id
+            ));
+            debug_assert_eq!(d2_rs_render::source_graph_object_z_index(graph, id), 0);
+            debug_assert!(!node.parent.map_or(graph.root_sequence_diagram, |parent| {
+                graph.is_sequence_diagram(parent)
+            }));
+            (false, false, 0)
+        };
         let position = state
             .map(|s| s.position)
             .filter(|p| *p != LabelPosition::Unset)
@@ -272,7 +276,7 @@ pub(super) fn objects(
                 value["iconPosition"] = Value::from("");
             }
         }
-        value["zIndex"] = Value::from(d2_rs_render::source_graph_object_z_index(graph, id));
+        value["zIndex"] = Value::from(z_index);
         rows.push(value);
     }
     Ok(
@@ -290,7 +294,33 @@ pub(super) fn objects(
     )
 }
 
-pub(super) fn edges(graph: &Graph, layout: &LayoutResult) -> Result<Value, String> {
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn apply_sequence_object(
+    graph: &Graph,
+    id: NodeId,
+    node: &Node,
+    value: &mut Value,
+) -> (bool, bool, i32) {
+    let span_scalars = d2_rs_render::source_graph_object_has_sequence_span_scalars(graph, id);
+    if span_scalars {
+        // sequence_diagram.go replaces the whole scalar records, leaving
+        // the already measured label dimensions intact.
+        value["attributes"]["label"] = json!({"value":""});
+        value["attributes"]["shape"] = json!({"value":"Square"});
+    } else if d2_rs_render::source_graph_object_has_sequence_note_shape(graph, id) {
+        value["attributes"]["shape"] = json!({"value":"Page"});
+    }
+    let sequence_actor = node.parent.map_or(graph.root_sequence_diagram, |parent| {
+        graph.is_sequence_diagram(parent)
+    });
+    (
+        span_scalars,
+        sequence_actor,
+        d2_rs_render::source_graph_object_z_index(graph, id),
+    )
+}
+
+fn edges(graph: &Graph, layout: &LayoutResult, has_sequence: bool) -> Result<Value, String> {
     use d2_rs_core::LabelPosition;
     let mut rows = Vec::new();
     for (id, edge) in graph.edges() {
@@ -353,7 +383,13 @@ pub(super) fn edges(graph: &Graph, layout: &LayoutResult) -> Result<Value, Strin
         if let Some(column) = columns.target {
             value["dstTableColumnIndex"] = Value::from(column);
         }
-        value["zIndex"] = Value::from(d2_rs_render::source_graph_edge_z_index(graph, edge));
+        let z_index = if has_sequence {
+            d2_rs_render::source_graph_edge_z_index(graph, edge)
+        } else {
+            debug_assert_eq!(d2_rs_render::source_graph_edge_z_index(graph, edge), 0);
+            0
+        };
+        value["zIndex"] = Value::from(z_index);
         rows.push(value);
     }
     for line in &layout.sequence_lifelines {
@@ -441,7 +477,15 @@ fn legend(legend: &d2_rs_core::Legend) -> Result<Value, String> {
     let visible: std::collections::BTreeSet<_> =
         legend.shapes.iter().filter_map(|s| s.source_node).collect();
     let ids = d2_rs_render::source_graph_object_order(&source.graph);
-    let all_objects = match objects(&source.graph, &layout, &source.labels, &ids, false)? {
+    let has_sequence = has_sequence_scopes(&source.graph);
+    let all_objects = match objects(
+        &source.graph,
+        &layout,
+        &source.labels,
+        &ids,
+        false,
+        has_sequence,
+    )? {
         Value::Array(objects) => objects,
         _ => Vec::new(),
     };
@@ -454,7 +498,7 @@ fn legend(legend: &d2_rs_core::Legend) -> Result<Value, String> {
             v
         })
         .collect();
-    let mut edges = match edges(&source.graph, &layout)? {
+    let mut edges = match edges(&source.graph, &layout, has_sequence)? {
         Value::Array(edges) => edges,
         _ => Vec::new(),
     };
@@ -489,11 +533,23 @@ pub(super) fn graph(
     object_order: &[d2_rs_core::NodeId],
     document_root: bool,
 ) -> Result<GraphParts, String> {
+    let has_sequence = has_sequence_scopes(graph);
     Ok(GraphParts {
-        objects: objects(graph, layout, labels, object_order, document_root)?,
-        edges: edges(graph, layout)?,
+        objects: objects(
+            graph,
+            layout,
+            labels,
+            object_order,
+            document_root,
+            has_sequence,
+        )?,
+        edges: edges(graph, layout, has_sequence)?,
         legend: graph.legend.as_ref().map(legend).transpose()?,
     })
+}
+
+fn has_sequence_scopes(graph: &Graph) -> bool {
+    graph.root_sequence_diagram || graph.sequence_diagram_nodes.contains(&true)
 }
 
 #[cfg(test)]
