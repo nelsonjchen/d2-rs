@@ -458,6 +458,11 @@ impl ArenaGraph {
                 y: target_axis - container_position.y,
             }
         };
+        // equidistance.go (490abe0e8): a node already centered between its
+        // neighbors is not moved, scored or reported as moved.
+        if delta.x == 0.0 && delta.y == 0.0 {
+            return false;
+        }
         // Equidistance runs after PlaceTrees has restored live tree children
         // into the owning Graph.Nodes.  Go's subsequent edgeLength scan sees
         // those restored siblings in its obstruction inventory, so use the

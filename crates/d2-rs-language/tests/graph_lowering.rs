@@ -798,9 +798,11 @@ b: |md flat ${x} |
         .nodes()
         .find_map(|(id, node)| (node.external_id == "b").then_some(id))
         .expect("flat markdown node");
-    // Master collectVariables recursively exposes both nested.x and x
-    // (d2ir/compile.go:798–835); the original pinned Go witness agrees.
-    assert_eq!(labels[&flat_id], "flat nested");
+    // v0.10.0 collectMarkdownNames collects full path spellings only: a leaf
+    // inside nested is named nested.x and does not declare x in its enclosing
+    // scope (d2ir/markdown.go:127-128). The v0.10.0 release renders this
+    // input with b unresolved.
+    assert_eq!(labels[&flat_id], "flat ${x}");
 }
 
 #[test]

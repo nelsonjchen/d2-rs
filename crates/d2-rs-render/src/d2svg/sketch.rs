@@ -15,7 +15,7 @@ use super::element::ThemableElement;
 use super::geo::{self, Point};
 use super::label::Position;
 use super::svgpath;
-use super::svgtext::escape_text;
+use super::svgtext::{escape_text, format_float};
 use crate::target::{TargetConnection, TargetShape};
 
 mod pencil;
@@ -533,7 +533,7 @@ pub(crate) fn table(s: &TargetShape) -> Result<String, String> {
 
     let b = geo::Box::new(Point::new(x, y), s.width as f64, s.height as f64);
     let columns = s.columns.as_deref().unwrap_or(&[]);
-    let row_height = b.height / (1 + columns.len()) as f64;
+    let row_height = s.sql_row_height();
     let header = geo::Box::new(b.top_left, b.width, row_height);
 
     let d = g.rectangle(
@@ -577,7 +577,31 @@ pub(crate) fn table(s: &TargetShape) -> Result<String, String> {
     let font_size = s.font_size as f64;
     let mut row = geo::Box::new(b.top_left, b.width, row_height);
     row.top_left.y += header.height;
-    for column in columns {
+    // Shape.SQLRowVisibleHeight and SQLRowDivider: while a slot opens, its
+    // contents travel with the bottom of the table.
+    let revealing = s.row_reveal.is_some();
+    let bottom = s.pos.y as f64 + s.height as f64;
+    for (index, column) in columns.iter().enumerate() {
+        let visible = if revealing {
+            0f64.max(row_height.min(bottom - row.top_left.y))
+        } else {
+            row_height
+        };
+        if revealing && visible <= 0.0 {
+            break;
+        }
+        if visible < row_height {
+            let x = format_float(row.top_left.x);
+            let y = format_float(row.top_left.y);
+            let width = format_float(row.width);
+            let height = format_float(visible);
+            let source_y = format_float(row.top_left.y + (row_height - visible));
+            write!(
+                output,
+                r#"<svg x="{x}" y="{y}" width="{width}" height="{height}" viewBox="{x} {source_y} {width} {height}" overflow="hidden">"#,
+            )
+            .unwrap();
+        }
         let name_tl =
             Position::InsideMiddleLeft.get_point_on_box(&row, NAME_PADDING, row.width, font_size);
         let constraint_tr =
@@ -608,8 +632,16 @@ pub(crate) fn table(s: &TargetShape) -> Result<String, String> {
         );
         text.set_text(&super::classtable::constraint_abbr(column));
         output += &text.render();
+        if visible < row_height {
+            output.push_str("</svg>");
+        }
 
+        let mut last = index + 1 == columns.len();
         row.top_left.y += row_height;
+        if revealing && row.top_left.y >= bottom {
+            row.top_left.y = bottom;
+            last = true;
+        }
 
         let d = g.line(
             row.top_left.x,
@@ -623,6 +655,9 @@ pub(crate) fn table(s: &TargetShape) -> Result<String, String> {
         line_el.fill.clone_from(&s.fill);
         line_el.fill_pattern = s.fill_pattern_str().to_owned();
         render_paths(&mut line_el, &paths, &mut output);
+        if last {
+            break;
+        }
     }
 
     let mut overlay = ThemableElement::new("rect", None);

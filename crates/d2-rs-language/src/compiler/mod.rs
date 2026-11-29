@@ -157,6 +157,9 @@ pub struct Compiler {
     pending_step_copies: Vec<NodeId>,
     glob_steps: Option<HashSet<NodeId>>,
     pub lazy_glob_being_applied: bool,
+    // Go replayingSpreadGlobs and the fieldOrder counter (d2ir/field_order.go).
+    replaying_spread_globs: bool,
+    field_order: u64,
     pub lazy_glob_target: Option<NodeId>,
     // Go filterScopes, filterWrites, collectFilterVars, filterImports,
     // filterReads and filterOperands (d2ir/glob_filter_variables.go).

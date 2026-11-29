@@ -5,7 +5,7 @@ use super::{Compiler, expansion};
 use d2_rs_core::{
     ast::{self, ScalarBox},
     go_fmadd,
-    ir::{Arena, Node, NodeId, Scalar},
+    ir::{Arena, FieldOrder, Node, NodeId, Scalar},
 };
 use std::{collections::HashMap, rc::Rc};
 
@@ -293,7 +293,10 @@ impl Compiler {
                         None
                     };
                     if let Some(value) = value {
-                        *self.arena.node_mut(sample) = Node::Scalar(Scalar { value });
+                        *self.arena.node_mut(sample) = Node::Scalar(Scalar {
+                            value,
+                            ..Default::default()
+                        });
                     }
                 } else {
                     if let Some(holds) = changes.dimensions.get(&original) {
@@ -334,7 +337,8 @@ impl Compiler {
                             self.arena.append_field(map, target);
                             target
                         });
-                    self.set_primary(target, value);
+                    // Go tween_style.go: an unordered &Scalar{parent: target}.
+                    self.set_primary_with_order(target, value, FieldOrder::default());
                 }
             }
             self.compile_substitutions(frame, outer_scopes.clone());

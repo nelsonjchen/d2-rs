@@ -59,7 +59,13 @@ fn scalar(arena: &mut Arena, parent: NodeId, text: &str, input: Option<&[u8]>) -
         || string(text, false).unbox(),
         |input| Some(d2_rs_language::parse_value(input).unwrap()),
     ));
-    let id = arena.insert(Some(parent), Node::Scalar(Scalar { value }));
+    let id = arena.insert(
+        Some(parent),
+        Node::Scalar(Scalar {
+            value,
+            ..Default::default()
+        }),
+    );
     match arena.node_mut(parent) {
         Node::Field(f) => f.primary = Some(id),
         Node::Edge(e) => e.primary = Some(id),

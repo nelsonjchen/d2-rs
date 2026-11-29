@@ -81,6 +81,9 @@ impl limits::Context for RuntimeRouteContext {
     fn reads_cancellation_scope(&self) -> bool {
         true
     }
+    fn polls_runtime_cancellation(&self) -> bool {
+        true
+    }
     fn done(&self) -> Option<bool> {
         crate::internal::cancellation_done()
     }

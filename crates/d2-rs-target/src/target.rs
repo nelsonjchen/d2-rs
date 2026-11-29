@@ -180,12 +180,67 @@ pub struct Text {
     pub italic: bool,
     pub bold: bool,
     pub underline: bool,
+    /// UnderlineProgress: the visible fraction of the underline on a sampled frame.
+    #[serde(rename = "underlineProgress", skip_serializing_if = "Option::is_none")]
+    pub underline_progress: Option<f64>,
+    #[serde(rename = "markdownStrike", skip_serializing_if = "Option::is_none")]
+    pub markdown_strike: Option<MarkdownStrikeTransition>,
     #[serde(rename = "labelWidth")]
     pub label_width: i64,
     #[serde(rename = "labelHeight")]
     pub label_height: i64,
     #[serde(rename = "labelFill", skip_serializing_if = "String::is_empty")]
     pub label_fill: String,
+}
+
+/// MarkdownStrikeTransition: the previous markup kept while only strikethrough
+/// spans change. On a plain destination `plain_ranges` are the struck ranges of
+/// its shaped line, in fractions of the total advance.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct MarkdownStrikeTransition {
+    pub from: String,
+    pub progress: f64,
+    #[serde(rename = "plainRanges", skip_serializing_if = "Vec::is_empty")]
+    pub plain_ranges: Vec<[f64; 2]>,
+}
+
+impl MarkdownStrikeTransition {
+    /// MarkdownStrikeTransition.PlainRules (d2target.go:988): the retracting
+    /// rules over a plain label, as (x, y, width, height).
+    pub fn plain_rules(
+        strike: Option<&Self>,
+        left: f64,
+        baseline: f64,
+        width: f64,
+        font_size: f64,
+    ) -> Vec<[f64; 4]> {
+        let Some(t) = strike.filter(|t| t.progress < 1.0) else {
+            return Vec::new();
+        };
+        // ARM64: the baseline offset is FMSUBD and each left edge FMADDD.
+        let y = d2_rs_core::go_fmsub(0.3, font_size, baseline);
+        t.plain_ranges
+            .iter()
+            .map(|span| {
+                [
+                    d2_rs_core::go_fmadd(span[0], width, left),
+                    y,
+                    (span[1] - span[0]) * width * (1.0 - t.progress),
+                    (font_size / 16.0).max(1.0),
+                ]
+            })
+            .collect()
+    }
+}
+
+/// SketchFillTransition: the pencil shading on one sampled frame.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct SketchFillTransition {
+    pub from: String,
+    pub to: String,
+    pub progress: f64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -255,6 +310,11 @@ pub struct Shape {
     pub fill: String,
     #[serde(rename = "fillPattern", skip_serializing_if = "String::is_empty")]
     pub fill_pattern: String,
+    #[serde(
+        rename = "sketchFillTransition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sketch_fill_transition: Option<SketchFillTransition>,
     pub stroke: String,
     pub animated: bool,
     pub shadow: bool,
@@ -696,6 +756,30 @@ impl Url {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_strike_rules_retract_from_their_left_edge() {
+        let strike = super::MarkdownStrikeTransition {
+            from: "a ~~b~~".into(),
+            progress: 0.5,
+            plain_ranges: vec![[0.5, 1.0]],
+        };
+        let rules =
+            super::MarkdownStrikeTransition::plain_rules(Some(&strike), 10.0, 36.0, 40.0, 16.0);
+        assert_eq!(
+            rules,
+            vec![[30.0, d2_rs_core::go_fmsub(0.3, 16.0, 36.0), 10.0, 1.0]]
+        );
+        let done = super::MarkdownStrikeTransition {
+            progress: 1.0,
+            ..strike
+        };
+        assert!(
+            super::MarkdownStrikeTransition::plain_rules(Some(&done), 10.0, 36.0, 40.0, 16.0)
+                .is_empty()
+        );
+        assert!(super::MarkdownStrikeTransition::plain_rules(None, 0.0, 0.0, 1.0, 16.0).is_empty());
+    }
+
     use super::*;
 
     #[test]

@@ -117,6 +117,10 @@ impl Compiler {
         {
             return;
         }
+        if context.read().order.sequence == 0 {
+            let order = self.assignment_order();
+            context.write().order = order;
+        }
         let mut board_connection = None;
         let mut previous_steps = None;
         if has_glob {

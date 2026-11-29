@@ -513,7 +513,10 @@ impl<'d> Preflight<'d> {
                     origin_y + glyph_bounds.3 as f64 / 64.0,
                 ));
             }
-            if (text.underline || text.strike) && advance > 0.0 {
+            if (d2_rs_scene::underline_fraction(text.underline, text.underline_progress) > 0.0
+                || text.strike)
+                && advance > 0.0
+            {
                 let left = text.origin.x + anchor_offset;
                 bounds = bounds.union(d2_rs_scene::Bounds::new(
                     left,

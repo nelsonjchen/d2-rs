@@ -7,7 +7,7 @@ use d2_rs_scene::{
     Bounds, Box as SceneBox, Ellipse, Font, Mask, MaskType, Matrix, Node, Nrgba, Paint, Point,
     Primitive, Rect, TextAnchor, TextRun,
 };
-use d2_rs_target::{Connection, Shape};
+use d2_rs_target::{Connection, MarkdownStrikeTransition, Shape, Text};
 
 use crate::golib::geo::{self, go_fmadd};
 use crate::golib::label::Position;
@@ -153,6 +153,7 @@ impl Builder<'_> {
                     &c.text.label,
                     &c.text.color,
                     Some(top_left),
+                    1.0,
                 )?;
                 nodes.push(latex);
             } else if c.text.language == "markdown" {
@@ -193,9 +194,12 @@ impl Builder<'_> {
                     .map_err(|e| Error(format!("scene: connection {} label: {e}", q(&c.id))))?;
                 let mut font_color = connection_font_color(c);
                 let mut underline = c.text.underline;
+                let mut progress = c.text.underline_progress;
                 if !c.link.is_empty() {
+                    // Linked connection labels are underlined and use unvisited-link blue.
                     font_color = "blue".into();
                     underline = true;
+                    progress = None;
                 }
                 let fill =
                     self.paint(&font_color, &format!("connection {} label color", q(&c.id)))?;
@@ -207,9 +211,11 @@ impl Builder<'_> {
                     c.text.label_height,
                     c.text.font_size,
                     &font,
-                    fill,
+                    fill.clone(),
                     underline,
+                    progress,
                 ));
+                append_plain_strikes(&mut nodes, &c.text, top_left, fill);
             }
             if let Some(p) = &c.motion_label {
                 let mut caption = node("", None);
@@ -253,6 +259,7 @@ impl Builder<'_> {
                 &font,
                 fill,
                 false,
+                None,
             ));
         }
         Ok(nodes)
@@ -357,6 +364,34 @@ pub(crate) fn shape_label_placement(s: &Shape) -> (geo::Box, geo::Point) {
 }
 
 /// centeredTextRuns.
+/// appendPlainStrikes: the retracting rules of a plain label whose Markdown
+/// strikes were removed.
+pub(crate) fn append_plain_strikes(
+    nodes: &mut Vec<Node>,
+    label: &Text,
+    top_left: geo::Point,
+    fill: Option<Paint>,
+) {
+    for [x, y, width, height] in MarkdownStrikeTransition::plain_rules(
+        label.markdown_strike.as_ref(),
+        top_left.x,
+        top_left.y + label.font_size as f64,
+        label.label_width as f64,
+        label.font_size as f64,
+    ) {
+        nodes.push(Node::new(Some(Primitive::Rect(Rect {
+            r#box: SceneBox {
+                x,
+                y,
+                width,
+                height,
+            },
+            fill: fill.clone(),
+            ..Default::default()
+        }))));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn centered_text_runs(
     id_prefix: &str,
@@ -368,6 +403,7 @@ pub(crate) fn centered_text_runs(
     font: &Font,
     fill: Option<Paint>,
     underline: bool,
+    progress: Option<f64>,
 ) -> Vec<Node> {
     let lines: Vec<&str> = text.split('\n').collect();
     let line_advance = height as f64 / lines.len() as f64;
@@ -385,6 +421,7 @@ pub(crate) fn centered_text_runs(
             font: font.clone(),
             fill: fill.clone(),
             underline,
+            underline_progress: progress,
             ink: Bounds::new(
                 top_left.x,
                 line_top,

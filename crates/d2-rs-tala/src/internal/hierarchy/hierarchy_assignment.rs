@@ -493,51 +493,34 @@ impl ArenaGraph {
             return false;
         }
 
-        // hierarchy/discovery.go:is1N1 compares the original endpoints of
-        // AbductEdges before treating the outer source and sink as single
-        // nodes. Distinct descendants of either container are distinct
-        // endpoints, even when their projected rank edges are identical.
-        // Retain both optional fields: an unchanged endpoint is nil in Go,
-        // including when the opposite endpoint was abducted.
+        // hierarchy/discovery.go:is1N1: a terminal represents a single real
+        // endpoint on every branch. An abducted edge contributes its original
+        // descendant endpoint; an edge attached directly to the container
+        // contributes the container itself and counts alongside redirected ones.
         let scope = self.nodes[component[0].0 as usize].container;
-        let mut source_abduction = None;
-        let mut sink_abduction = None;
-        for edge in self.member_edges() {
-            let Some(from) = self.direct_child_in_hierarchy_scope(edge.from, scope) else {
-                continue;
-            };
-            let Some(to) = self.direct_child_in_hierarchy_scope(edge.to, scope) else {
-                continue;
-            };
-            if from == to || (from == edge.from && to == edge.to) {
-                continue;
-            }
-            let original = (
-                (from != edge.from).then_some(edge.from),
-                (to != edge.to).then_some(edge.to),
-            );
-            for (endpoint, prior) in [
-                (levels[0][0], &mut source_abduction),
-                (levels[2][0], &mut sink_abduction),
-            ] {
-                if from == endpoint {
-                    if let Some((original_from, _)) = *prior {
-                        if original.0 != original_from {
-                            return false;
-                        }
-                    } else {
-                        *prior = Some(original);
-                    }
+        for terminal in [levels[0][0], levels[2][0]] {
+            let mut first = None;
+            for edge in self.member_edges() {
+                let Some(from) = self.direct_child_in_hierarchy_scope(edge.from, scope) else {
+                    continue;
+                };
+                let Some(to) = self.direct_child_in_hierarchy_scope(edge.to, scope) else {
+                    continue;
+                };
+                if from == to {
+                    continue;
                 }
-                if to == endpoint {
-                    if let Some((_, original_to)) = *prior {
-                        if original.1 != original_to {
-                            return false;
-                        }
-                    } else {
-                        *prior = Some(original);
-                    }
+                let endpoint = if from == terminal {
+                    edge.from
+                } else if to == terminal {
+                    edge.to
+                } else {
+                    continue;
+                };
+                if first.is_some_and(|first| first != endpoint) {
+                    return false;
                 }
+                first = Some(endpoint);
             }
         }
         let source = levels[0][0];

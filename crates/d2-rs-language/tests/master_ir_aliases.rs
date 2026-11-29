@@ -25,10 +25,17 @@ fn aliases_with_budget(distinct_scalar_nodes: bool, limit: i64) -> (Compiler, No
         None,
         Node::Scalar(Scalar {
             value: value.clone(),
+            ..Default::default()
         }),
     );
     let other = if distinct_scalar_nodes {
-        c.arena.insert(None, Node::Scalar(Scalar { value }))
+        c.arena.insert(
+            None,
+            Node::Scalar(Scalar {
+                value,
+                ..Default::default()
+            }),
+        )
     } else {
         scalar
     };

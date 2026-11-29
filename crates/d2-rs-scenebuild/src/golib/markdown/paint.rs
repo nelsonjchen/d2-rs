@@ -16,16 +16,17 @@ use super::ruler::{self, FontSpec, Ruler};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ColorRole {
+    // Go sorts strike boundaries by the string value of their paint role.
     None,
-    Foreground,
-    ForegroundStroke,
-    Muted,
-    MutedStroke,
     Accent,
     Border,
     BorderMuted,
     Canvas,
     CanvasSubtle,
+    Foreground,
+    ForegroundStroke,
+    Muted,
+    MutedStroke,
     NeutralMuted,
 }
 
@@ -143,6 +144,37 @@ pub(crate) struct MarkdownLayout {
     pub height: i64,
     pub primitives: Vec<Primitive>,
     pub corpus: String,
+}
+
+/// textmeasure.tweenMarkdownStrike. Keep the shared ink while old and new
+/// strike ranges move independently.
+pub(crate) fn tween_strike(
+    previous: Option<MarkdownLayout>,
+    current: Option<MarkdownLayout>,
+    progress: f64,
+) -> MarkdownLayout {
+    fn spans(layout: Option<&MarkdownLayout>) -> impl Iterator<Item = (f64, f64, f64, ColorRole)> {
+        layout
+            .into_iter()
+            .flat_map(|layout| &layout.primitives)
+            .filter(|p| p.kind == PrimitiveKind::Rect && p.line_through && p.width > 0.0)
+            .map(|p| (p.x, p.y, p.width, p.fill_role))
+    }
+    let strikes = d2_rs_text::markdown_strike::tween_strike_rectangles(
+        spans(previous.as_ref()),
+        spans(current.as_ref()),
+        progress,
+    );
+    let mut frame = current.or(previous).expect("a strike needs a label");
+    frame
+        .primitives
+        .retain(|p| p.kind != PrimitiveKind::Rect || !p.line_through);
+    frame.primitives.extend(strikes.map(|(x, y, width, paint)| {
+        let mut strike = Primitive::rect(x, y, width, 1.0, paint);
+        strike.line_through = true;
+        strike
+    }));
+    frame
 }
 
 /// markdownPaintContext.
@@ -588,6 +620,7 @@ impl Painter<'_> {
                             )
                         });
                     span.width = cursor_x + token.width - span.x;
+                    span.line_through = true;
                     decoration_spans.insert(token.decoration_group, span);
                 }
                 cursor_x += token.width;

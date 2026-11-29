@@ -157,6 +157,7 @@ impl Compiler {
                         context: Some(context.clone()),
                         due_to_glob: !self.glob_ref_context_stack.is_empty(),
                         due_to_lazy_glob: self.lazy_glob_being_applied,
+                        order: context.read().order.clone(),
                     });
                     let Node::Edge(e) = self.arena.node_mut(edge) else {
                         unreachable!()
@@ -254,6 +255,7 @@ impl Compiler {
             context: Some(context.clone()),
             due_to_glob: !self.glob_ref_context_stack.is_empty(),
             due_to_lazy_glob: self.lazy_glob_being_applied,
+            order: context.read().order.clone(),
         });
         let Node::Field(f) = self.arena.node_mut(field) else {
             unreachable!()

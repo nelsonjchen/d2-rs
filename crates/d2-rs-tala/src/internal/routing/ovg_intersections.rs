@@ -405,53 +405,205 @@ impl PortBuild {
             .iter()
             .map(|&y| (values(&index.x_by_y, y), values(&index.owners_by_y, y)))
             .collect::<Vec<_>>();
-        let mut near = Vec::new();
-        for &x in x_order {
-            let column_ys = values(&index.y_by_x, x);
-            let column_owners = values(&index.owners_by_x, x);
+        let column = |x: f64, near: &mut Vec<Rect>| {
             near.clear();
             near.extend(values(proximity, x).iter().map(|&id| rect(graph, id)));
-            for (&y, &(row_xs, row_owners)) in y_order.iter().zip(&rows) {
-                // portIndex.tooClose
-                let (mut close, mut units) = coordinate_within_counted(row_xs, x);
-                if !close {
-                    let more;
-                    (close, more) = coordinate_within_counted(column_ys, y);
-                    units += more;
-                }
-                if close {
-                    budget.step_n(units)?;
-                    continue;
-                }
-                // The candidate inspection step, then the proximity scan.
-                units += 2;
-                let mut near_node = false;
-                for r in &near {
-                    units += 1;
-                    if r.origin.x - 20.0 <= x
-                        && x <= r.right() + 20.0
-                        && r.origin.y - 20.0 <= y
-                        && y <= r.bottom() + 20.0
-                    {
-                        near_node = true;
-                        break;
+            (values(&index.y_by_x, x), values(&index.owners_by_x, x))
+        };
+        // Workers keep their own sequence caches; the view's tables are shared.
+        let mut sequences = std::mem::take(&mut view.sequences);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(results) = evaluate_candidates_parallel(
+            graph,
+            x_order,
+            y_order,
+            &rows,
+            &view.parts(),
+            sequences.len(),
+            &column,
+        ) {
+            for (i, &x) in x_order.iter().enumerate() {
+                for (j, &y) in y_order.iter().enumerate() {
+                    let result = results[i * y_order.len() + j];
+                    budget.step_n(result >> 1)?;
+                    if result & 1 != 0 {
+                        self.add_point(Point { x, y }, budget)?;
                     }
                 }
-                if near_node {
-                    budget.step_n(units)?;
-                    continue;
-                }
-                let point = Point { x, y };
-                let (unobstructed, more) =
-                    view.unobstructed_counted(graph, point, column_owners, row_owners, 2);
-                budget.step_n(units + more)?;
-                if unobstructed {
-                    self.add_point(point, budget)?;
+            }
+            return check(budget);
+        }
+        let mut near = Vec::new();
+        for &x in x_order {
+            let (column_ys, column_owners) = column(x, &mut near);
+            for (&y, &row) in y_order.iter().zip(&rows) {
+                let (add, units) = evaluate_candidate(
+                    graph,
+                    x,
+                    y,
+                    column_ys,
+                    column_owners,
+                    row,
+                    &near,
+                    &view.parts(),
+                    &mut sequences,
+                );
+                budget.step_n(units)?;
+                if add {
+                    self.add_point(Point { x, y }, budget)?;
                 }
             }
         }
         check(budget)
     }
+}
+
+/// Go's ovgParallelCandidateThreshold: the number of intersection candidates
+/// from which their evaluation is spread over workers.
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_CANDIDATE_THRESHOLD: usize = 20_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests lower the threshold (Go tests lower ovgParallelCandidateThreshold)
+    /// and count the sweeps that took the parallel path.
+    static TEST_PARALLEL: std::cell::Cell<(Option<usize>, usize)> =
+        const { std::cell::Cell::new((None, 0)) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_candidate_threshold() -> usize {
+    #[cfg(test)]
+    if let (Some(threshold), _) = TEST_PARALLEL.with(std::cell::Cell::get) {
+        return threshold;
+    }
+    PARALLEL_CANDIDATE_THRESHOLD
+}
+
+/// evaluateIntersectionCandidatesParallel: every candidate evaluated into a
+/// table indexed column-major (`units << 1 | added`), with workers claiming
+/// columns. The evaluations only read the port index, the port view and the
+/// graph, none of which the candidate loop changes; the caller then charges
+/// and adds in candidate order exactly as the sequential loop does. None when
+/// the sweep is below the threshold or an evaluation panicked, in which case
+/// the sequential loop runs (and panics where the stepped loop would).
+#[cfg(not(target_arch = "wasm32"))]
+fn evaluate_candidates_parallel<'a, C>(
+    graph: &ArenaGraph,
+    x_order: &[f64],
+    y_order: &[f64],
+    rows: &[(&[f64], &[usize])],
+    parts: &PortViewParts<'_>,
+    node_count: usize,
+    column: &C,
+) -> Option<Vec<u64>>
+where
+    C: Fn(f64, &mut Vec<Rect>) -> (&'a [f64], &'a [usize]) + Sync,
+{
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    let workers = rayon::current_num_threads().min(8).min(x_order.len());
+    if workers <= 1 || x_order.len().saturating_mul(y_order.len()) < parallel_candidate_threshold()
+    {
+        return None;
+    }
+    let results = (0..x_order.len() * y_order.len())
+        .map(|_| AtomicU64::new(0))
+        .collect::<Vec<_>>();
+    let next = AtomicUsize::new(0);
+    let panicked = AtomicBool::new(false);
+    let work = || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut sequences = vec![None; node_count];
+            let mut near = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= x_order.len() || panicked.load(Ordering::Relaxed) {
+                    return;
+                }
+                let x = x_order[i];
+                let (column_ys, column_owners) = column(x, &mut near);
+                let out = &results[i * y_order.len()..(i + 1) * y_order.len()];
+                for ((slot, &y), &row) in out.iter().zip(y_order).zip(rows) {
+                    let (add, units) = evaluate_candidate(
+                        graph,
+                        x,
+                        y,
+                        column_ys,
+                        column_owners,
+                        row,
+                        &near,
+                        parts,
+                        &mut sequences,
+                    );
+                    slot.store(units << 1 | u64::from(add), Ordering::Relaxed);
+                }
+            }
+        }));
+        if outcome.is_err() {
+            panicked.store(true, Ordering::Relaxed);
+        }
+    };
+    rayon::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|_| work());
+        }
+    });
+    if panicked.load(Ordering::Relaxed) {
+        return None;
+    }
+    #[cfg(test)]
+    TEST_PARALLEL.with(|cell| cell.set((cell.get().0, cell.get().1 + 1)));
+    Some(results.into_iter().map(AtomicU64::into_inner).collect())
+}
+
+/// evaluateIntersectionCandidate: tooClose, pointNear and
+/// hasUnobstructedLineToPorts for the candidate (x, y) in the stepped order
+/// with the same early exits, without the guard. Returns whether the
+/// candidate is added and the steps the stepped loop charges before adding
+/// it.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_candidate(
+    graph: &ArenaGraph,
+    x: f64,
+    y: f64,
+    column_ys: &[f64],
+    column_owners: &[usize],
+    (row_xs, row_owners): (&[f64], &[usize]),
+    near: &[Rect],
+    view: &PortViewParts<'_>,
+    sequences: &mut [Option<Option<super::ovg_groups::Group>>],
+) -> (bool, u64) {
+    // portIndex.tooClose
+    let (mut close, mut units) = coordinate_within_counted(row_xs, x);
+    if !close {
+        let more;
+        (close, more) = coordinate_within_counted(column_ys, y);
+        units += more;
+    }
+    if close {
+        return (false, units);
+    }
+    // The candidate inspection step, then the proximity scan.
+    units += 2;
+    for r in near {
+        units += 1;
+        if r.origin.x - 20.0 <= x
+            && x <= r.right() + 20.0
+            && r.origin.y - 20.0 <= y
+            && y <= r.bottom() + 20.0
+        {
+            return (false, units);
+        }
+    }
+    let (unobstructed, more) = view.unobstructed_counted(
+        graph,
+        sequences,
+        Point { x, y },
+        column_owners,
+        row_owners,
+        2,
+    );
+    (unobstructed, units + more)
 }
 
 /// PortIndex::too_close's search without the guard: the same lower-bound
@@ -592,6 +744,16 @@ impl PortView {
         }
     }
 
+    /// The view without its sequence cache, shareable between workers that
+    /// each keep their own cache.
+    pub(super) fn parts(&self) -> PortViewParts<'_> {
+        PortViewParts {
+            owners: &self.owners,
+            ports: &self.ports,
+            blockers: &self.blockers,
+        }
+    }
+
     /// PortIndex::unobstructed for `point` with aligned owner lists `by_x`
     /// and `by_y`, without the guard: the same owner merge, port order,
     /// filters, blocker order and early exits, plus the number of steps the
@@ -599,6 +761,33 @@ impl PortView {
     pub(super) fn unobstructed_counted(
         &mut self,
         graph: &ArenaGraph,
+        point: Point,
+        by_x: &[usize],
+        by_y: &[usize],
+        required: usize,
+    ) -> (bool, u64) {
+        let parts = PortViewParts {
+            owners: &self.owners,
+            ports: &self.ports,
+            blockers: &self.blockers,
+        };
+        parts.unobstructed_counted(graph, &mut self.sequences, point, by_x, by_y, required)
+    }
+}
+
+/// PortView's read-only tables.
+pub(super) struct PortViewParts<'a> {
+    owners: &'a [ViewOwner],
+    ports: &'a [ViewPort],
+    blockers: &'a [Vec<ViewBlocker>],
+}
+
+impl PortViewParts<'_> {
+    /// PortView::unobstructed_counted with a caller-owned sequence cache.
+    fn unobstructed_counted(
+        &self,
+        graph: &ArenaGraph,
+        sequences: &mut [Option<Option<super::ovg_groups::Group>>],
         point: Point,
         mut by_x: &[usize],
         mut by_y: &[usize],
@@ -608,7 +797,6 @@ impl PortView {
             owners,
             ports,
             blockers,
-            sequences,
         } = self;
         let mut sequence = |id: NodeId| {
             *sequences[id.0 as usize].get_or_insert_with(|| group(graph, id, Sequence))
@@ -1117,8 +1305,23 @@ mod tests {
                 stepped, counted,
                 "work {work}, aggregate {aggregate_used}/{aggregate_limit}"
             );
+            // The same sweep with its candidates evaluated on workers.
+            TEST_PARALLEL.with(|cell| cell.set((Some(0), cell.get().1)));
+            let parallel = run(true, work, aggregate_used, aggregate_limit);
+            TEST_PARALLEL.with(|cell| cell.set((None, cell.get().1)));
+            assert_eq!(
+                stepped, parallel,
+                "parallel: work {work}, aggregate {aggregate_used}/{aggregate_limit}"
+            );
         }
         assert_eq!(failures, 9, "every limit case fails part-way");
+        #[cfg(not(target_arch = "wasm32"))]
+        if rayon::current_num_threads() > 1 {
+            assert!(
+                TEST_PARALLEL.with(std::cell::Cell::get).1 > 0,
+                "a parallel sweep ran"
+            );
+        }
     }
     #[test]
     fn float_axis_maps_keep_nan_entries_unfindable_and_last_zero_sign() {

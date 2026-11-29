@@ -26,6 +26,9 @@ impl limits::Context for PackingContext {
     fn stable_packing_topology(&self) -> bool {
         true
     }
+    fn polls_runtime_cancellation(&self) -> bool {
+        true
+    }
     fn done(&self) -> Option<bool> {
         cancellation_done()
     }

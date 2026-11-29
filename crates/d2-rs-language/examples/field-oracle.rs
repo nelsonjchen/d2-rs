@@ -129,6 +129,7 @@ pub fn evaluate(ops: Vec<Operation>) -> Value {
                     value: ast::ScalarBox::from_child(Some(
                         parse_value(op.value.as_bytes()).unwrap(),
                     )),
+                    ..Default::default()
                 })
             };
             let value = c.arena.insert(Some(field), node);

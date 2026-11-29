@@ -296,6 +296,7 @@ impl Compiler {
             context: Some(context.clone()),
             due_to_glob: !self.glob_ref_context_stack.is_empty(),
             due_to_lazy_glob: self.lazy_glob_being_applied,
+            order: context.read().order.clone(),
         }));
     }
     fn parent_shape(&self, mut node: NodeId) -> Vec<u8> {
@@ -622,6 +623,11 @@ impl Compiler {
         if !self.glob_ref_context_stack.is_empty() && !self.reserve_glob_field(source.as_ref()) {
             return Ok(());
         }
+        let declaration = self.next_field_order();
+        let Node::Field(f) = self.arena.node_mut(field) else {
+            unreachable!()
+        };
+        f.declaration = declaration;
         self.arena.append_field(map, field);
         result.created.push(field);
         if i + 1 == path_len {

@@ -375,17 +375,61 @@ impl Compiler {
         }
     }
     pub(super) fn ignore_lazy_glob(&self, node: NodeId) -> bool {
-        self.lazy_glob_being_applied
-            && self.arena.primary(node).is_some()
-            && self
-                .arena
-                .last_primary_ref(node)
-                .is_some_and(|r| !r.due_to_lazy_glob())
+        let Some(primary) = self
+            .arena
+            .primary(node)
+            .filter(|_| self.lazy_glob_being_applied)
+        else {
+            return false;
+        };
+        // A match that only became visible when a spread was expanded would
+        // have been evaluated in source order in an inline map.
+        if self.replaying_spread_globs
+            && let Some(rule) = self.glob_ref_context_stack.first()
+        {
+            let Node::Scalar(s) = self.arena.node(primary) else {
+                unreachable!()
+            };
+            return !s.order.before(&rule.read().order);
+        }
+        self.arena
+            .last_primary_ref(node)
+            .is_some_and(|r| !r.due_to_lazy_glob())
     }
+    /// Go nextFieldOrder.
+    pub(super) fn next_field_order(&mut self) -> FieldOrder {
+        self.field_order += 1;
+        FieldOrder::new(self.field_order)
+    }
+    /// Go assignmentOrder: a lazy glob's assignment occurs at its rule.
+    pub(super) fn assignment_order(&mut self) -> FieldOrder {
+        let order = self.next_field_order();
+        match self.glob_ref_context_stack.first() {
+            Some(rule) => order.within(&rule.read().order),
+            None => order,
+        }
+    }
+    /// Go setFieldPrimary (d2ir/spread_null.go) and the ordered edge primaries
+    /// of compileEdges.
     pub(super) fn set_primary(&mut self, field: NodeId, value: ast::ScalarBox) {
+        let order = self.assignment_order();
+        let null = value.null.is_some();
+        self.set_primary_with_order(field, value, order.clone());
+        if null && let Node::Field(f) = self.arena.node_mut(field) {
+            // A null inside vars remains a value so it can shadow a variable
+            // from an outer scope.
+            f.template_null = Some(order);
+        }
+    }
+    pub(super) fn set_primary_with_order(
+        &mut self,
+        field: NodeId,
+        value: ast::ScalarBox,
+        order: FieldOrder,
+    ) {
         let scalar = self
             .arena
-            .insert(Some(field), Node::Scalar(Scalar { value }));
+            .insert(Some(field), Node::Scalar(Scalar { value, order }));
         match self.arena.node_mut(field) {
             Node::Field(f) => f.primary = Some(scalar),
             Node::Edge(e) => e.primary = Some(scalar),
@@ -442,11 +486,19 @@ impl Compiler {
                 .arena
                 .insert(Some(field), Node::Array(Array::default()));
             self.compile_array(id, array, context.read().scope_ast.clone().unwrap());
+            let order = self.assignment_order();
             let Node::Field(f) = self.arena.node_mut(field) else {
                 unreachable!()
             };
             f.composite = Some(id);
+            f.composite_order = order.clone();
+            f.map_reset = order;
         } else if let Some(map) = value.map {
+            let order = self.assignment_order();
+            let Node::Field(f) = self.arena.node_mut(field) else {
+                unreachable!()
+            };
+            f.composite_order = order;
             let mut scope = map.clone();
             if self.arena.map(field).is_none() {
                 self.ensure_map(field);
@@ -566,6 +618,7 @@ impl Compiler {
                     Some(dst),
                     Node::Scalar(Scalar {
                         value: ast::ScalarBox::from_child(Some(value)),
+                        ..Default::default()
                     }),
                 ),
             };

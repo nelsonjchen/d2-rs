@@ -375,7 +375,8 @@ impl<'d> Preflight<'d> {
         }
         let mut decorations = Vec::new();
 
-        if (text.underline || text.strike) && advance > 0.0 {
+        let underline = d2_rs_scene::underline_fraction(text.underline, text.underline_progress);
+        if (underline > 0.0 || text.strike) && advance > 0.0 {
             let metrics = primary.outline.metrics(ppem, Hinting::None);
             let mut min_thickness = 1.0;
             let scale = transform.max_scale();
@@ -384,11 +385,11 @@ impl<'d> Preflight<'d> {
             }
             let thickness = go_max(size / 16.0, min_thickness);
             let left = text.origin.x + anchor_offset;
-            if text.underline {
+            if underline > 0.0 {
                 let descent = metrics.descent as f64 / 64.0;
                 let top = text.origin.y + go_max(size / 12.0, descent * 0.25);
                 let decoration = self
-                    .decoration_subpath(left, top, advance, thickness)
+                    .decoration_subpath(left, top, advance * underline, thickness)
                     .map_err(|e| format!("d2raster: node {node_id:?} underline: {e}"))?;
                 if has_color_glyph {
                     all_paths.push(decoration.clone());

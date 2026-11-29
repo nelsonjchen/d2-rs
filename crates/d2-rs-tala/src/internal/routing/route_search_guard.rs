@@ -307,6 +307,11 @@ impl<'a> OvgBuildBudget<'a> {
     pub(super) fn with_context(context: &'a dyn crate::internal::limits::Context) -> Self {
         let mut budget = Self::new();
         budget.context = Some(context);
+        // A context that polls the runtime scope has that scope's Done
+        // presence, which Go's ovgBuildGuard caches at construction.
+        if context.polls_runtime_cancellation() {
+            budget.current_scope_has_done = Some(context.done().is_some());
+        }
         budget
     }
     fn done(&self) -> Option<bool> {
@@ -435,14 +440,16 @@ impl<'a> OvgBuildBudget<'a> {
     }
 
     /// Whether OVG scans may evaluate their pure predicates before charging
-    /// them (ovg_fastpath.go): without a caller context, a poll only reads
-    /// the installed cancellation token and has no other effect.
+    /// them (ovg_fastpath.go): without a caller context, or with one that
+    /// polls the runtime scope, a poll only reads the installed cancellation
+    /// token and has no other effect.
     pub(super) fn counted_scans(&self) -> bool {
         #[cfg(test)]
         if self.force_stepped.get() {
             return false;
         }
-        self.context.is_none()
+        self.context
+            .is_none_or(|context| context.polls_runtime_cancellation())
     }
 
     #[cfg(test)]
@@ -874,6 +881,26 @@ impl<'a> LocalRouteSearchWork<'a> {
         self.step_slow()
     }
 
+    /// `units` consecutive `step` calls. When every one of them would take
+    /// step's counting fast path, the count is added at once.
+    #[inline]
+    pub(super) fn step_n(&self, units: u64) -> Result<(), ()> {
+        let used = self.used.get();
+        if self.scope_has_done.get()
+            && (self.defer_aggregate || self.aggregate.is_none())
+            && used
+                .checked_add(units)
+                .is_some_and(|end| end <= self.limit && end <= self.next_context_check.get())
+        {
+            self.used.set(used + units);
+            return Ok(());
+        }
+        for _ in 0..units {
+            self.step()?;
+        }
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn step_slow(&self) -> Result<(), ()> {
@@ -1001,6 +1028,51 @@ mod tests {
         MAX_OVG_WORK_UNITS, OvgBuildBudget, RouteStageWork,
     };
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn step_n_matches_consecutive_steps() {
+        let make = |limit: u64, used: u64, next: u64, has_done: bool| {
+            let guard = LocalRouteSearchWork::new(limit);
+            guard.used.set(used);
+            guard.next_context_check.set(next);
+            guard.scope_has_done.set(has_done);
+            guard
+        };
+        let mut bulk_count = 0;
+        for limit in [0u64, 5, 1023, 1024, 1500, 5000] {
+            for used in [0u64, 3, 1020, 1023, 1024, 1499] {
+                for next in [0u64, 1, 1024, 1030, 2048] {
+                    for has_done in [false, true] {
+                        for units in [0u64, 1, 2, 4, 7, 100, 1025, 3000] {
+                            let bulk = make(limit, used, next, has_done);
+                            let single = make(limit, used, next, has_done);
+                            let bulk_result = bulk.step_n(units);
+                            let mut single_result = Ok(());
+                            for _ in 0..units {
+                                single_result = single.step();
+                                if single_result.is_err() {
+                                    break;
+                                }
+                            }
+                            let case = (limit, used, next, has_done, units);
+                            assert_eq!(bulk_result, single_result, "{case:?}");
+                            assert_eq!(bulk.used.get(), single.used.get(), "{case:?}");
+                            assert_eq!(bulk.exhausted.get(), single.exhausted.get(), "{case:?}");
+                            assert_eq!(
+                                bulk.next_context_check.get(),
+                                single.next_context_check.get(),
+                                "{case:?}"
+                            );
+                            if has_done && units > 0 && used + units <= limit.min(next) {
+                                bulk_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bulk_count > 20, "{bulk_count}");
+    }
 
     #[test]
     fn worker_handoff_preserves_accepted_work_and_aggregate_charge() {
@@ -1656,5 +1728,38 @@ mod scoped_ovg_done_tests {
             assert_eq!(budget.current_scope_has_done, None);
             assert!(budget.reserve_work(0).is_err());
         });
+    }
+
+    #[test]
+    fn runtime_scope_contexts_cache_done_presence_and_count_scans() {
+        let runtime = super::super::route_stage_guard::RuntimeRouteContext;
+        let token = crate::CancellationToken::new();
+        crate::internal::with_cancellation(Some(&token), || {
+            let budget = OvgBuildBudget::with_context(&runtime);
+            assert_eq!(budget.current_scope_has_done, Some(true));
+            assert!(budget.counted_scans());
+            budget.reserve_work(1).unwrap();
+            token.cancel();
+            assert!(budget.reserve_work(1023).is_err());
+            assert!(budget.take_context_error().is_some());
+            assert!(!budget.exhausted());
+        });
+        crate::internal::with_cancellation(None, || {
+            let budget = OvgBuildBudget::with_context(&runtime);
+            assert_eq!(budget.current_scope_has_done, Some(false));
+            assert!(budget.counted_scans());
+        });
+        struct Caller;
+        impl crate::internal::limits::Context for Caller {
+            fn done(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn error(&self) -> Option<crate::internal::limits::ContextError> {
+                None
+            }
+        }
+        let budget = OvgBuildBudget::with_context(&Caller);
+        assert_eq!(budget.current_scope_has_done, None);
+        assert!(!budget.counted_scans());
     }
 }

@@ -93,6 +93,8 @@ impl Builder<'_> {
             "",
             false,
             false,
+            None,
+            None,
             geo::Point::new(x + PADDING, y + PADDING),
         )?;
         root.children = Some(vec![background, tail, content]);

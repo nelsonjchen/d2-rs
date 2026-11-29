@@ -1198,6 +1198,7 @@ impl<'a> Builder<'a> {
                 &s.text.label,
                 &s.font_color(),
                 top_left,
+                s.motion_scale,
             )?;
             return Ok(vec![node]);
         }
@@ -1247,6 +1248,7 @@ impl<'a> Builder<'a> {
                 font: font.clone(),
                 fill: fill.clone(),
                 underline: s.text.underline,
+                underline_progress: s.text.underline_progress,
                 // ARM64 build.go:1021: both row edges are FMADDD.
                 ink: d2_rs_scene::Bounds::new(
                     top_left.x,
@@ -1261,6 +1263,7 @@ impl<'a> Builder<'a> {
                 Some(Primitive::TextRun(run)),
             ));
         }
+        labels::append_plain_strikes(&mut nodes, &s.text, top_left, fill);
         Ok(nodes)
     }
 

@@ -80,7 +80,7 @@ fn edge_key(eid: &EdgeId) -> String {
     format!("{}:{a}{}:{b}", a.len(), b.len())
 }
 impl Arena {
-    fn map_fields(&self, map: NodeId) -> &[NodeId] {
+    pub(super) fn map_fields(&self, map: NodeId) -> &[NodeId] {
         let Node::Map(m) = self.node(map) else {
             panic!("expected IR map")
         };

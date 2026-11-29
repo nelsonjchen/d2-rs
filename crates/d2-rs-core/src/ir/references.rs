@@ -161,6 +161,15 @@ impl EdgeReference {
 }
 impl Field {
     pub fn append_reference(&mut self, reference: Shared<FieldReference>) {
+        // Go appendReference: ref.order = ref.Context_.order.
+        let order = reference
+            .read()
+            .context
+            .as_ref()
+            .map(|c| c.read().order.clone());
+        if let Some(order) = order {
+            reference.write().order = order;
+        }
         let new = reference.read();
         if new.due_to_lazy_glob
             && self.references.iter().flatten().any(|old| {
@@ -206,6 +215,15 @@ impl Field {
 }
 impl Edge {
     pub fn append_reference(&mut self, reference: Shared<EdgeReference>) {
+        // Go appendReference: ref.order = ref.Context_.order.
+        let order = reference
+            .read()
+            .context
+            .as_ref()
+            .map(|c| c.read().order.clone());
+        if let Some(order) = order {
+            reference.write().order = order;
+        }
         let new = reference.read();
         if new.due_to_lazy_glob
             && self.references.iter().flatten().any(|old| {

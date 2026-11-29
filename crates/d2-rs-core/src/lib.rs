@@ -802,7 +802,8 @@ impl Node {
 }
 
 /// D2 `Object` attributes read by TALA's `supportsRefinementStyles`
-/// (selected_routes.go) and `orderEquivalentBranchSlots` (sibling_order.go).
+/// (selected_routes.go), `orderEquivalentBranchSlots` (sibling_order.go)
+/// and `tightenPinnedNear` (pinned_near.go).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct D2TalaObjectAttributes {
     /// `Link != nil`.
@@ -817,6 +818,9 @@ pub struct D2TalaObjectAttributes {
     pub tooltip_position: bool,
     /// `Style.BorderRadius != nil`.
     pub border_radius: bool,
+    /// `Style != (Style{FontSize: Style.FontSize})`: a style field other
+    /// than the font size is declared (pinned_near.go).
+    pub style_beyond_font_size: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

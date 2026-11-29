@@ -191,6 +191,7 @@ pub fn evaluate(arena: &mut Arena, nodes: &[NodeId], root: NodeId, config: &str)
             scope: Some(scope.clone()),
             scope_ast: Some(scope_ast.clone()),
             scope_map,
+            ..Default::default()
         })
     })
     .collect();

@@ -5,9 +5,11 @@
 //! Conversion lives here because the scene model depends on the SVG renderer,
 //! which already depends on rough-go's generator; reversing that edge cycles.
 
+use d2_rs_render::sketch_fill::{PencilFill, SketchFillTransition};
 use d2_rs_scene::{
-    BlendMode, Box as SceneBox, Ellipse, FillRule, LineCap, LineJoin, Matrix, Node, Nrgba, Paint,
-    PaintUnits, Path, PathCommand, PathCommandKind, PatternPaint, Point, Primitive, Rect, Stroke,
+    BlendMode, Box as SceneBox, Clip, Ellipse, FillRule, LineCap, LineJoin, Matrix, Node, Nrgba,
+    Paint, PaintUnits, Path, PathCommand, PathCommandKind, PatternPaint, Point, Primitive, Rect,
+    Stroke,
 };
 use d2_rs_sketch::{Drawable, Generator, OpSetType, OpType, Options};
 use d2_rs_target::Shape;
@@ -18,6 +20,44 @@ use crate::patterns;
 use crate::target_ext::*;
 use crate::util::*;
 use crate::{Builder, target_geometry};
+
+/// The shared d2sketch view of a sampled frame's pencil shading.
+fn sketch_fill_transition(s: &Shape) -> Option<SketchFillTransition<'_>> {
+    s.sketch_fill_transition
+        .as_ref()
+        .map(|t| SketchFillTransition {
+            from: &t.from,
+            to: &t.to,
+            progress: t.progress,
+        })
+}
+
+/// d2sketch.SamplePencilFill.
+fn sample_pencil_fill(s: &Shape) -> Option<PencilFill<'_>> {
+    sketch_fill_transition(s)?.sample(s.width as f64, s.height as f64)
+}
+
+/// d2sketch.TexturePaint: the streak material follows the sampled endpoints.
+pub(crate) fn texture_paint(s: &Shape, rendered_fill: &str) -> String {
+    sketch_fill_transition(s).map_or_else(
+        || rendered_fill.to_owned(),
+        |t| t.texture_paint().into_owned(),
+    )
+}
+
+/// d2sketch.MarkdownBackground: keep the viewport behind the glyphs clear
+/// while pencil strokes are visible inside the shape.
+pub(crate) fn markdown_background(s: &Shape, sketch: bool) -> String {
+    let Some(t) = s.sketch_fill_transition.as_ref().filter(|_| sketch) else {
+        return s.fill.clone();
+    };
+    let position = Position::from_string(&s.label_position);
+    let p = t.progress;
+    if p > 0.0 && p < 1.0 && !position.is_outside() && !position.is_border() {
+        return String::new();
+    }
+    texture_paint(s, &s.fill)
+}
 
 struct ScenePath {
     path: Path,
@@ -303,33 +343,109 @@ impl Builder<'_> {
         if let Some(stroke) = &mut stroke {
             stroke.miter_limit = 0.0;
         }
-        self.paint_sketch_paths(s, prefix, paths, transform, fill, stroke)
+        self.paint_sketch_paths(s, object, prefix, paths, transform, fill, stroke)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn paint_sketch_paths(
         &mut self,
         s: &Shape,
+        object: &str,
         prefix: &str,
         paths: Vec<ScenePath>,
         transform: Matrix,
         fill: Option<Paint>,
         stroke: Option<Stroke>,
     ) -> Result<Vec<Node>> {
+        let pencil = sample_pencil_fill(s);
         let mut nodes = Vec::new();
         for (index, source) in paths.into_iter().enumerate() {
             let mut path = source.path;
             path.fill = fill.clone();
             path.stroke = stroke.clone();
-            if path.fill.is_none() && path.stroke.is_none() {
+            if path.fill.is_none() && path.stroke.is_none() && pencil.is_none() {
                 continue;
             }
-            let mut n = node(format!("{prefix}:set:{index}"), Some(Primitive::Path(path)));
+            let mut n = node(
+                format!("{prefix}:set:{index}"),
+                Some(Primitive::Path(path.clone())),
+            );
             n.transform = transform;
+            if let Some(pencil) = &pencil {
+                self.add_pencil_fill(&mut n, path, s, pencil, object)?;
+            }
             self.mask_sketch_shape(&mut n, s);
             nodes.push(n);
         }
         Ok(nodes)
+    }
+
+    /// pencil_fill.go addPencilFill: the pencil passes between the path's fill
+    /// and outline, clipped by the actual rough-go silhouette.
+    fn add_pencil_fill(
+        &mut self,
+        n: &mut Node,
+        mut path: Path,
+        s: &Shape,
+        pencil: &PencilFill<'_>,
+        object: &str,
+    ) -> Result<()> {
+        let paper = self.paint(pencil.paper, &format!("{object} pencil paper"))?;
+        let ink = self.paint(pencil.ink, &format!("{object} pencil fill"))?;
+        path.fill = paper;
+        if pencil.bands.is_empty() {
+            n.primitive = Some(Primitive::Path(path));
+            return Ok(());
+        }
+        let commands = pencil.bands.len() * 5;
+        // The bands and their silhouette clip.
+        let mut extra_commands = commands + path.commands.len();
+        if pencil.graphite_opacity > 0.0 {
+            extra_commands += commands;
+        }
+        if path.stroke.is_some() {
+            extra_commands += path.commands.len();
+        }
+        self.charge_sketch_commands(&format!("{object} pencil shading"), extra_commands)?;
+        let x = s.pos.x as f64 - n.transform.e;
+        let y = s.pos.y as f64 - n.transform.f;
+        let mut bands = Path {
+            commands: Vec::with_capacity(commands),
+            fill: ink,
+            ..Default::default()
+        };
+        for band in &pencil.bands {
+            bands
+                .commands
+                .push(PathCommand::move_to(x + band[0].0, y + band[0].1));
+            for p in &band[1..] {
+                bands.commands.push(PathCommand::line_to(x + p.0, y + p.1));
+            }
+            bands.commands.push(PathCommand::close());
+        }
+        let stroke = path.stroke.take();
+        n.primitive = Some(Primitive::Path(path.clone()));
+        path.fill = None;
+        let mut layer = node(format!("{}:pencil", n.id), None);
+        layer.clip = Some(Clip {
+            path: path.clone(),
+            transform: Matrix::identity(),
+        });
+        let mut layer_children = vec![Node::new(Some(Primitive::Path(bands.clone())))];
+        if pencil.graphite_opacity > 0.0 {
+            bands.fill = self.paint("N1", &format!("{object} pencil graphite"))?;
+            let mut graphite = Node::new(Some(Primitive::Path(bands)));
+            graphite.opacity = pencil.graphite_opacity;
+            layer_children.push(graphite);
+        }
+        layer.children = Some(layer_children);
+        let children = n.children.get_or_insert_with(Vec::new);
+        children.push(layer);
+        if let Some(stroke) = stroke {
+            path.stroke = Some(stroke);
+            children.push(Node::new(Some(Primitive::Path(path))));
+        }
+        Ok(())
     }
 
     // sketch_shapes.go:592–733. Keep the precise row/text construction and
@@ -355,7 +471,9 @@ impl Builder<'_> {
                 s.text.label_height as f64 + 2.0 * crate::golib::label::PADDING,
             )
         } else {
-            b.height / (1 + s.columns.as_ref().map_or(0, Vec::len)) as f64
+            // Shape.SQLRowHeight: a revealing table keeps its authored rows.
+            s.row_reveal.map_or(b.height, |r| r.full_height as f64)
+                / (1 + s.columns.as_ref().map_or(0, Vec::len)) as f64
         };
         let header_box = SceneBox {
             height: header_height,
@@ -499,7 +617,7 @@ impl Builder<'_> {
                 join: LineJoin::ROUND,
                 ..Default::default()
             });
-        self.paint_sketch_paths(s, prefix, paths, transform, fill, stroke)
+        self.paint_sketch_paths(s, object, prefix, paths, transform, fill, stroke)
     }
 
     fn build_sketch_outline(
@@ -680,8 +798,9 @@ impl Builder<'_> {
     ) -> Result<Vec<Node>> {
         let object = format!("shape {}", q(&s.id));
         let mut nodes = Vec::new();
-        if !overlays.is_empty() && !fill.is_empty() && !fill.eq_ignore_ascii_case("none") {
-            let (pattern, blend, category) = self.sketch_streak_pattern(fill, &object)?;
+        let fill = texture_paint(s, fill);
+        if !overlays.is_empty() && !fill.eq_ignore_ascii_case("none") && !fill.is_empty() {
+            let (pattern, blend, category) = self.sketch_streak_pattern(&fill, &object)?;
             for (index, primitive) in overlays.iter_mut().enumerate() {
                 let paint = Some(Paint::PatternPaint(pattern.clone()));
                 match primitive {
@@ -802,6 +921,7 @@ impl Builder<'_> {
         inner.width -= 2 * INNER_BORDER_OFFSET;
         inner.height -= 2 * INNER_BORDER_OFFSET;
         inner.fill = "transparent".into();
+        inner.sketch_fill_transition = None;
         let (outline, _) =
             self.build_sketch_outline(&inner, &format!("{}:double-border:inner:sketch", s.id))?;
         nodes.extend(outline);

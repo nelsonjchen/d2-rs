@@ -106,6 +106,7 @@ fn node_cost(request: &Value) -> Value {
     } else {
         ir::Node::Scalar(ir::Scalar {
             value: scalar(&node["value"]),
+            ..Default::default()
         })
     };
     let id = c.arena.insert(None, node);

@@ -641,15 +641,198 @@ fn place_edges(
         work,
     )?;
     work.check()?;
-    for (id, _) in sorted {
+    let edges = sorted.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    let fixed = placed.len();
+    let mut hints = Vec::with_capacity(edges.len());
+    let mut collisions = Vec::new();
+    for (index, &id) in edges.iter().enumerate() {
         work.step()?;
-        let (rect, position, percentage) = best_position(graph, id, &placed, &shared, work)?;
-        placed.push(rect);
-        let label = graph.edge_records[id].label.as_mut().unwrap();
-        label.position = position;
-        label.percentage = percentage;
+        hints.push(label_location(graph, id));
+        let best = best_position(graph, id, &placed, &[], &shared, None, work)?;
+        placed.push(best.rect);
+        set_label_location(graph, id, best.location);
+        if best.conflicts != 0 {
+            collisions.push(index);
+        }
     }
+    if collisions.is_empty() {
+        return work.check();
+    }
+    // Greedy placement is complete. Spend at most 1% of the normal work
+    // budget resolving visible collisions, always inside the caller's limit.
+    let used = work.used.get();
+    let repair_work = Work {
+        context: work.context,
+        used: Cell::new(used),
+        limit: used + (work.limit - used).min(MAX_WORK / 100),
+        location: work.location,
+        recover_invariants: work.recover_invariants,
+    };
+    let mut repair = EdgeLabelRepair {
+        edges: &edges,
+        hints: &hints,
+        placed,
+        shared: &shared,
+        fixed,
+        work: &repair_work,
+    };
+    for index in collisions {
+        match repair.resolve(graph, index) {
+            // The repair budget is exhausted; keep the greedy result.
+            Err(Error::Limit { .. }) => break,
+            Err(error) => return Err(error),
+            Ok(()) => {}
+        }
+    }
+    work.used.set(repair_work.used.get());
+    work.observe();
     work.check()
+}
+
+/// edge_placement.go `edgeLabelLocation`: a label position and percentage.
+type LabelLocation = (LabelPosition, f64);
+
+fn label_location(graph: &ArenaGraph, id: usize) -> LabelLocation {
+    let label = graph.edge_records[id].label.as_ref().unwrap();
+    (label.position, label.percentage)
+}
+
+fn set_label_location(graph: &mut ArenaGraph, id: usize, location: LabelLocation) {
+    let label = graph.edge_records[id].label.as_mut().unwrap();
+    label.position = location.0;
+    label.percentage = location.1;
+}
+
+/// edge_placement.go `edgeLabelPlacement`. `blocker` is the slot of the
+/// last placed label box that the candidate exactly overlaps.
+#[derive(Clone, Copy)]
+struct EdgeLabelPlacement {
+    location: LabelLocation,
+    rect: Option<Rect>,
+    score: f64,
+    conflicts: usize,
+    blocker: Option<usize>,
+}
+
+/// edge_placement.go `edgeLabelAlternatives`: positions clear of every
+/// shape whose label conflicts number exactly `conflicts`.
+struct EdgeLabelAlternatives {
+    conflicts: usize,
+    choices: Vec<EdgeLabelPlacement>,
+}
+
+/// edge_placement.go `edgeLabelRepair`. `placed[fixed + i]` is the box of
+/// `edges[i]`, in placement order.
+struct EdgeLabelRepair<'a, 'w> {
+    edges: &'a [usize],
+    hints: &'a [LabelLocation],
+    placed: Vec<Option<Rect>>,
+    shared: &'a [Rect],
+    fixed: usize,
+    work: &'a Work<'w>,
+}
+
+impl EdgeLabelRepair<'_, '_> {
+    /// Enumerates with the moving labels removed and all other final
+    /// obstacles in place. An automatically chosen percentage must not pin
+    /// the repair search, so the search starts from the original hint.
+    fn choices(
+        &self,
+        graph: &mut ArenaGraph,
+        index: usize,
+        conflicts: usize,
+        partner: Option<usize>,
+    ) -> Result<(EdgeLabelPlacement, Vec<EdgeLabelPlacement>), Error> {
+        let id = self.edges[index];
+        let current = label_location(graph, id);
+        set_label_location(graph, id, self.hints[index]);
+        let own = self.fixed + index;
+        let skip = [own, partner.unwrap_or(own)];
+        let result = (|| {
+            for _ in &self.placed {
+                self.work.step()?;
+            }
+            let mut alternatives = EdgeLabelAlternatives {
+                conflicts,
+                choices: Vec::new(),
+            };
+            let best = best_position(
+                graph,
+                id,
+                &self.placed,
+                &skip,
+                self.shared,
+                Some(&mut alternatives),
+                self.work,
+            )?;
+            Ok((best, alternatives.choices))
+        })();
+        set_label_location(graph, id, current);
+        result
+    }
+
+    fn resolve(&mut self, graph: &mut ArenaGraph, index: usize) -> Result<(), Error> {
+        let (best, choices) = self.choices(graph, index, 1, None)?;
+        if best.conflicts == 0 {
+            set_label_location(graph, self.edges[index], best.location);
+            self.placed[self.fixed + index] = best.rect;
+            return Ok(());
+        }
+        if choices.is_empty() {
+            return Ok(());
+        }
+        let mut blocked = BTreeMap::<usize, Vec<EdgeLabelPlacement>>::new();
+        for choice in choices {
+            if let Some(blocker) = choice.blocker {
+                blocked.entry(blocker).or_default().push(choice);
+            }
+        }
+        // Reconsider the most recently placed blocker first. Fixed labels
+        // never enter this loop. Commit both locations only when both are clear.
+        for other_index in (0..self.edges.len()).rev() {
+            self.work.step()?;
+            let Some(options) = blocked.get(&(self.fixed + other_index)) else {
+                continue;
+            };
+            let (_, other) = self.choices(graph, other_index, 0, Some(self.fixed + index))?;
+            if let Some((moved, partner)) = best_clear_label_pair(options, &other, self.work)? {
+                set_label_location(graph, self.edges[index], moved.location);
+                set_label_location(graph, self.edges[other_index], partner.location);
+                self.placed[self.fixed + index] = moved.rect;
+                self.placed[self.fixed + other_index] = partner.rect;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// edge_placement.go `bestClearLabelPair`.
+fn best_clear_label_pair(
+    choices: &[EdgeLabelPlacement],
+    other: &[EdgeLabelPlacement],
+    work: &Work<'_>,
+) -> Result<Option<(EdgeLabelPlacement, EdgeLabelPlacement)>, Error> {
+    let mut best_score = f64::INFINITY;
+    let mut best = None;
+    for previous in other {
+        for next in choices {
+            work.step()?;
+            let (left, right) = (work.required(previous.rect)?, work.required(next.rect)?);
+            if overlaps(left, right, 0.0) {
+                continue;
+            }
+            let mut score = previous.score + next.score;
+            if overlaps(left, right, 5.0) {
+                score += 1.0;
+            }
+            if score < best_score {
+                best_score = score;
+                best = Some((*next, *previous));
+            }
+        }
+    }
+    Ok(best)
 }
 fn descendant(
     graph: &ArenaGraph,
@@ -764,9 +947,10 @@ fn score(
     ancestors: &[NodeId],
     others: &[NodeId],
     placed: &[Option<Rect>],
+    skip: &[usize],
     shared: &[Rect],
     work: &Work<'_>,
-) -> Result<((usize, f64), Rect), Error> {
+) -> Result<Scored, Error> {
     work.step()?;
     let rect = work.required(label_box(graph, id, position, work)?)?;
     let edge = &graph.edge_records[id];
@@ -794,13 +978,19 @@ fn score(
     let ep = edge_count(graph, rect, &edges, 5.0, work)?;
     let ee = edge_count(graph, rect, &edges, 0.0, work)?;
     let ec = ep + (ee as f64 * 0.5).ceil() as usize;
-    let (mut label_overlaps, mut exact_labels) = (0, 0);
-    for &other in placed {
+    let (mut label_overlaps, mut exact_labels, mut blocker) = (0, 0, None);
+    for (slot, &other) in placed.iter().enumerate() {
+        if skip.contains(&slot) {
+            continue;
+        }
         work.step()?;
         let other = work.required(other)?;
         if overlaps(rect, other, 5.0) {
             label_overlaps += 1;
-            exact_labels += usize::from(overlaps(rect, other, 0.0));
+            if overlaps(rect, other, 0.0) {
+                exact_labels += 1;
+                blocker = Some(slot);
+            }
         }
     }
     let almost = label_overlaps + (exact_labels as f64 * 0.5).ceil() as usize;
@@ -817,7 +1007,21 @@ fn score(
         ancestor_overlaps + node_overlaps,
         sc,
     );
-    Ok(((conflicts, penalty), rect))
+    Ok(Scored {
+        key: (conflicts, penalty),
+        rect,
+        exact_shapes: exact_ancestors + exact_nodes,
+        exact_labels,
+        blocker,
+    })
+}
+
+struct Scored {
+    key: (usize, f64),
+    rect: Rect,
+    exact_shapes: usize,
+    exact_labels: usize,
+    blocker: Option<usize>,
 }
 fn range(graph: &ArenaGraph, id: usize, length: f64) -> (f64, f64) {
     let edge = &graph.edge_records[id];
@@ -848,9 +1052,11 @@ fn best_position(
     graph: &mut ArenaGraph,
     id: usize,
     placed: &[Option<Rect>],
+    skip: &[usize],
     shared: &[Rect],
+    mut alternatives: Option<&mut EdgeLabelAlternatives>,
     work: &Work<'_>,
-) -> Result<(Option<Rect>, LabelPosition, f64), Error> {
+) -> Result<EdgeLabelPlacement, Error> {
     let mut other_edges = Vec::new();
     for other in graph.member_edge_indices() {
         work.step()?;
@@ -872,12 +1078,60 @@ fn best_position(
             others.push(node);
         }
     }
-    let mut best = None;
-    let mut best_score = (usize::MAX, f64::INFINITY);
+    let mut best = EdgeLabelPlacement {
+        location: (LabelPosition::Unset, 0.0),
+        rect: None,
+        score: f64::INFINITY,
+        conflicts: usize::MAX,
+        blocker: None,
+    };
+    let search = alternatives.is_some();
+    let mut check = |graph: &mut ArenaGraph,
+                     position: LabelPosition,
+                     best: &mut EdgeLabelPlacement|
+     -> Result<(), Error> {
+        let scored = score(
+            graph,
+            id,
+            position,
+            &other_edges,
+            &ancestors,
+            &others,
+            placed,
+            skip,
+            shared,
+            work,
+        )?;
+        let candidate = EdgeLabelPlacement {
+            location: (
+                position,
+                graph.edge_records[id].label.as_ref().unwrap().percentage,
+            ),
+            rect: Some(scored.rect),
+            score: scored.key.1,
+            conflicts: scored.key.0,
+            blocker: None,
+        };
+        // Shape and text intersections obscure content. Use the ordinary
+        // routing and clearance penalties between equally clear positions.
+        if scored.key < (best.conflicts, best.score) {
+            *best = candidate;
+        }
+        if let Some(alternatives) = alternatives.as_deref_mut()
+            && scored.exact_shapes == 0
+            && scored.exact_labels == alternatives.conflicts
+        {
+            alternatives.choices.push(EdgeLabelPlacement {
+                blocker: scored.blocker,
+                ..candidate
+            });
+        }
+        Ok(())
+    };
     let mut route_length = None;
     for position in positions {
         work.step()?;
-        if best_score == (0, 0.0) {
+        if !search && best.score == 0.0 && best.conflicts == 0 {
             break;
         }
         if is_unlocked(position) && graph.edge_records[id].label.as_ref().unwrap().percentage == 0.0
@@ -894,52 +1148,21 @@ fn best_position(
             while value < end {
                 work.step()?;
                 graph.edge_records[id].label.as_mut().unwrap().percentage = value;
-                let (score, rect) = score(
-                    graph,
-                    id,
-                    position,
-                    &other_edges,
-                    &ancestors,
-                    &others,
-                    placed,
-                    shared,
-                    work,
-                )?;
-                if score < best_score {
-                    best_score = score;
-                    best = Some((Some(rect), position, value));
-                }
-                if best_score == (0, 0.0) {
+                check(graph, position, &mut best)?;
+                if !search && best.score == 0.0 && best.conflicts == 0 {
                     break;
                 }
                 value += 0.025;
             }
             graph.edge_records[id].label.as_mut().unwrap().percentage = 0.0;
         } else {
-            let (score, rect) = score(
-                graph,
-                id,
-                position,
-                &other_edges,
-                &ancestors,
-                &others,
-                placed,
-                shared,
-                work,
-            )?;
-            if score < best_score {
-                best_score = score;
-                best = Some((
-                    Some(rect),
-                    position,
-                    graph.edge_records[id].label.as_ref().unwrap().percentage,
-                ));
-            }
+            check(graph, position, &mut best)?;
         }
     }
     work.check()?;
-    Ok(best.unwrap_or((None, LabelPosition::Unset, 0.0)))
+    Ok(best)
 }
+
 fn cluster(
     graph: &ArenaGraph,
     node: NodeId,

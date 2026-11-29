@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Scope lookup and IR substitution from pinned d2ir/compile.go.
 use super::{
-    Compiler,
-    edge_creation::error,
-    substitution_maps::{SubstitutionOrders, SubstitutionSite},
-    tween::step_scope_count,
+    Compiler, edge_creation::error, substitution_maps::SpreadSite, tween::step_scope_count,
 };
 use d2_rs_core::{
     ast::{self, Shared},
     ir::*,
 };
 use d2_rs_text::markdown::substitute::{
-    SubstitutionError, replace_substitutions_bounded_with_context,
+    SubstitutionError, resolve_substitutions_bounded_with_context,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -62,7 +59,6 @@ struct SubstitutionState {
     visited: HashSet<NodeId>,
     scalars: HashMap<NodeId, ScalarResolution>,
     maps_without_spreads: HashMap<NodeId, u64>,
-    orders: SubstitutionOrders,
 }
 
 struct SubstitutionFrame {
@@ -233,12 +229,20 @@ impl Compiler {
             None,
             Node::Scalar(Scalar {
                 value: substitution_value(substitution),
+                ..Default::default()
             }),
         );
+        let order = self.assignment_order();
+        let Node::Scalar(s) = self.arena.node_mut(primary) else {
+            unreachable!()
+        };
+        s.order = order.clone();
         let Node::Field(f) = self.arena.node_mut(field) else {
             unreachable!()
         };
         f.primary = Some(primary);
+        f.references.as_ref().unwrap()[0].write().order = order.clone();
+        f.declaration = order;
         self.arena.append_field(dst, field);
     }
     pub(super) fn substitution_array_value(
@@ -250,6 +254,7 @@ impl Compiler {
             Some(dst),
             Node::Scalar(Scalar {
                 value: substitution_value(substitution),
+                ..Default::default()
             }),
         )
     }
@@ -772,12 +777,52 @@ impl Compiler {
             let original = block_value.as_bytes();
             let remaining =
                 self.variable_expansion.limit.get() - self.variable_expansion.used.get();
-            let (substituted, used) = match replace_substitutions_bounded_with_context(
-                original,
-                &variables,
-                remaining as i64,
-                &mut || self.context.as_mut().and_then(|check| check()),
-            ) {
+            // Go resolveMarkdown's resolve callback (d2ir/markdown.go:62),
+            // without the import replay: a parseable reference reads its
+            // variable lexically, so case-folded names and local maps shadow
+            // the collected spellings.
+            let mut context = self.context.take();
+            let result = {
+                let mut resolve = |key: &str| -> Option<String> {
+                    let token = format!("${{{key}}}");
+                    let known = variables.get(key).cloned();
+                    let sub = match crate::parse::parse_value(token.as_bytes()) {
+                        Ok(ast::Child::Unquoted(text)) => {
+                            let text = text.read();
+                            let slots = text.value.as_ref();
+                            slots
+                                .filter(|slots| slots.iter().count() == 1)
+                                .and_then(|slots| slots.iter().next())
+                                .and_then(|slot| slot.read().substitution.clone())
+                        }
+                        _ => None,
+                    };
+                    let Some(sub) = sub else {
+                        return known;
+                    };
+                    let Some(field) = self.find_variable_field(vars, node, &sub) else {
+                        // A literal pattern can spell an unavailable path.
+                        return known.map(|_| token);
+                    };
+                    let Some(primary) = self.arena.primary(field) else {
+                        // A local map or empty declaration shadows an outer scalar.
+                        return Some(token);
+                    };
+                    let Node::Scalar(scalar) = self.arena.node(primary) else {
+                        unreachable!()
+                    };
+                    Some(String::from_utf8_lossy(&scalar.value.scalar_bytes()).into_owned())
+                };
+                resolve_substitutions_bounded_with_context(
+                    original,
+                    &variables,
+                    remaining as i64,
+                    Some(&mut resolve),
+                    &mut || context.as_mut().and_then(|check| check()),
+                )
+            };
+            self.context = context;
+            let (substituted, used) = match result {
                 Ok(result) => result,
                 Err(SubstitutionError::Context(error)) => {
                     self.context_error = Some(error);
@@ -1050,15 +1095,7 @@ impl Compiler {
                             };
                             // Go expandSubstitution: mergeMap at the placeholder's
                             // declaration, so a later explicit assignment wins.
-                            let owner = self.arena.parent(map).unwrap();
-                            let site = SubstitutionSite::new(frame.primary, source);
-                            if !self.merge_spread_map(
-                                owner,
-                                map,
-                                resolved_map,
-                                &site,
-                                &mut state.orders,
-                            ) {
+                            if !self.expand_spread(map, resolved_map, node, source) {
                                 return Err(VariableRead::Failed);
                             }
                         }
@@ -1082,10 +1119,13 @@ impl Compiler {
                             self.glob_context_stack.push(globs.clone());
                             for g in globs {
                                 let old = self.lazy_glob_being_applied;
+                                let prior_replay = self.replaying_spread_globs;
                                 self.lazy_glob_being_applied = true;
+                                self.replaying_spread_globs = true;
                                 let context = self.arena.glob(g).context.clone().unwrap();
                                 self.compile_key(context);
                                 self.lazy_glob_being_applied = old;
+                                self.replaying_spread_globs = prior_replay;
                             }
                             self.glob_context_stack = original;
                         }
@@ -1093,6 +1133,16 @@ impl Compiler {
                     _ => {}
                 }
             }
+            // Go useOrder: the occurrence of this substitution's primary.
+            let use_order = self
+                .arena
+                .primary(node)
+                .map_or_else(FieldOrder::default, |p| {
+                    let Node::Scalar(s) = self.arena.node(p) else {
+                        unreachable!()
+                    };
+                    s.order.clone()
+                });
             // Spread replay can modify the resolved field before value assignment.
             let Node::Field(f) = self.arena.node(field) else {
                 unreachable!()
@@ -1149,23 +1199,12 @@ impl Compiler {
                 }
             }
             if let Some(composite) = composite.filter(|_| !spread) {
-                let site = SubstitutionSite::new(frame.primary, ast::Child::Substitution(sub));
+                let site = SpreadSite::new(use_order, ast::Child::Substitution(sub));
                 match self.arena.node(node) {
                     Node::Field(_) => {
-                        if let Some(base) = self.arena.map(node)
-                            && let Some(template) = self.arena.map(composite)
-                        {
-                            if !self.merge_substitution_map(
-                                node,
-                                base,
-                                template,
-                                &site,
-                                &mut state.orders,
-                            ) {
-                                return Err(VariableRead::Failed);
-                            }
-                        } else {
-                            self.arena.set_composite(node, Some(composite));
+                        // Go applyCompositeSubstitution.
+                        if !self.apply_composite_substitution(node, composite, &site) {
+                            return Err(VariableRead::Failed);
                         }
                     }
                     Node::Edge(_) => {
@@ -1176,25 +1215,8 @@ impl Compiler {
                             );
                             return Err(VariableRead::Failed);
                         };
-                        if let Some(base) = self.arena.map(node) {
-                            if !self.merge_substitution_map(
-                                node,
-                                base,
-                                map,
-                                &site,
-                                &mut state.orders,
-                            ) {
-                                return Err(VariableRead::Failed);
-                            }
-                        } else {
-                            if !self.reserve_variable_copy(&site.source, map) {
-                                return Err(VariableRead::Failed);
-                            }
-                            let copy = state.orders.copy(&mut self.arena, &site, map, node);
-                            let Node::Edge(e) = self.arena.node_mut(node) else {
-                                unreachable!()
-                            };
-                            e.map = Some(copy);
+                        if !self.apply_edge_substitution(node, map, &site) {
+                            return Err(VariableRead::Failed);
                         }
                     }
                     _ => {}
@@ -1354,4 +1376,38 @@ fn flipped_reserved_name(name: &ast::StringBox) -> Option<ast::StringBox> {
             ..Default::default()
         }
     })
+}
+
+#[cfg(test)]
+mod markdown_resolve_tests {
+    use d2_rs_core::{
+        ast::{self, Shared},
+        ir::Node,
+    };
+
+    #[test]
+    fn markdown_references_read_variables_lexically() {
+        // Go resolveMarkdown's resolve callback reads each reference through
+        // readVariable, so `${URL}` finds the scope's case-folded `url`
+        // (v0.10.0 markdown_variables_test.go L57).
+        let source = "vars.url: https://example.com\nservice: {\n  vars: {url: https://example.com/runbook; name: Runbook}\n  markdown: |md [${name}](${URL}) |\n}\n";
+        let parsed = crate::parse("main.d2", source.as_bytes(), None);
+        assert!(parsed.error.is_none());
+        let (mut c, root) = super::super::compile::compile_ir(Shared::new(parsed.map)).unwrap();
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        let path: Vec<_> = ["service", "markdown"]
+            .into_iter()
+            .map(|p| ast::raw_string_box(p, true))
+            .collect();
+        let field = c.arena.get_field_indexed(root, &path).unwrap();
+        let primary = c.arena.primary(field).unwrap();
+        let Node::Scalar(s) = c.arena.node(primary) else {
+            unreachable!()
+        };
+        let text = String::from_utf8_lossy(&s.value.scalar_bytes()).into_owned();
+        assert!(
+            text.contains("[Runbook](https://example.com/runbook)"),
+            "{text}"
+        );
+    }
 }

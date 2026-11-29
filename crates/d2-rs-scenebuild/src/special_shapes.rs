@@ -108,6 +108,7 @@ impl Builder<'_> {
                 &font,
                 fill,
                 false,
+                None,
             );
             for (index, run) in runs.iter_mut().enumerate() {
                 run.id = if index == 0 {

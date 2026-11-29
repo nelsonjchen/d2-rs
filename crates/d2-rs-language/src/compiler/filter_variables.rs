@@ -157,6 +157,7 @@ impl Compiler {
                 Some(operand),
                 Node::Scalar(Scalar {
                     value: value.clone(),
+                    ..Default::default()
                 }),
             );
             let before = self.errors.len();

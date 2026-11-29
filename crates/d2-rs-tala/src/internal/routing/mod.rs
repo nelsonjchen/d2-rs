@@ -276,6 +276,7 @@ mod ordinary_fan_lanes;
 mod priority_queue;
 mod route_directions;
 mod route_geometry;
+mod route_label_boxes;
 pub(super) use route_geometry::recovered_segment_intersects_box;
 mod route_search_guard;
 mod route_stage_guard;

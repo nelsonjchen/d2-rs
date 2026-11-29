@@ -85,8 +85,8 @@ fn make_field(arena: &mut Arena, map: NodeId, name: ast::StringBox) -> NodeId {
         }),
     )
 }
-fn child_map(arena: &mut Arena, field: NodeId) -> NodeId {
-    let id = arena.insert(Some(field), Node::Map(Map::default()));
+fn alias_map(arena: &mut Arena, field: NodeId) -> NodeId {
+    let id = arena.insert(None, Node::Map(Map::default()));
     let Node::Field(f) = arena.node_mut(field) else {
         panic!()
     };
@@ -102,13 +102,20 @@ fn direct_fields(arena: &mut Arena, map: NodeId, fields: Vec<NodeId>) {
 pub fn evaluate(request: Request) -> Value {
     let input: Input = serde_json::from_slice(&bytes(&request.hex)).unwrap();
     let mut arena = Arena::default();
-    let root = arena.new_root();
-    let scope = make_field(&mut arena, root, ast::raw_string_box("scope", true));
-    let middle = child_map(&mut arena, scope);
-    direct_fields(&mut arena, root, vec![scope]);
+    // The hook copies Go literals (nil parents) with Copy(nil), so both
+    // literal composites are aliases at that copy.
+    let literal = arena.insert(None, Node::Map(Map::default()));
+    let scope = make_field(&mut arena, literal, ast::raw_string_box("scope", true));
+    let middle = alias_map(&mut arena, scope);
+    direct_fields(&mut arena, literal, vec![scope]);
     let dive = make_field(&mut arena, middle, ast::raw_string_box("dive", true));
-    let bottom = child_map(&mut arena, dive);
+    alias_map(&mut arena, dive);
     direct_fields(&mut arena, middle, vec![dive]);
+    let root = arena.copy(literal, None);
+    let scope = first_field(&arena, root);
+    let middle = arena.map(scope).unwrap();
+    let dive = first_field(&arena, middle);
+    let bottom = arena.map(dive).unwrap();
     let mut maps = vec![root, middle, bottom];
     let mut fields = vec![scope, dive];
     let mut edges = Vec::new();
@@ -129,14 +136,26 @@ pub fn evaluate(request: Request) -> Value {
         let mut created = None;
         match op.op.as_str() {
             "append" | "insert" | "direct_append" => {
-                let f = make_field(&mut arena, map, op.name.ast());
-                fields.push(f);
+                // The hook copies a literal field into the map, so a child
+                // composite is an alias at that copy.
+                let literal = arena.insert(
+                    None,
+                    Node::Field(Field {
+                        name: op.name.ast(),
+                        ..Default::default()
+                    }),
+                );
                 if op.child {
-                    let m = child_map(&mut arena, f);
+                    let m = alias_map(&mut arena, literal);
                     let target = make_field(&mut arena, m, ast::raw_string_box("target", true));
                     direct_fields(&mut arena, m, vec![target]);
+                }
+                let f = arena.copy(literal, Some(map));
+                fields.push(f);
+                if op.child {
+                    let m = arena.map(f).unwrap();
                     maps.push(m);
-                    fields.push(target);
+                    fields.push(first_field(&arena, m));
                 }
                 if op.op == "append" {
                     arena.append_field(map, f)
@@ -247,7 +266,13 @@ pub fn evaluate(request: Request) -> Value {
                 let value = ast::ScalarBox::from_child(Some(
                     d2_rs_language::parse_value(op.key.as_bytes()).unwrap(),
                 ));
-                let scalar = arena.insert(Some(parent), Node::Scalar(Scalar { value }));
+                let scalar = arena.insert(
+                    Some(parent),
+                    Node::Scalar(Scalar {
+                        value,
+                        ..Default::default()
+                    }),
+                );
                 match arena.node_mut(parent) {
                     Node::Field(f) => f.primary = Some(scalar),
                     Node::Edge(e) => e.primary = Some(scalar),
@@ -265,6 +290,7 @@ pub fn evaluate(request: Request) -> Value {
                             value: ast::ScalarBox::from_child(Some(
                                 d2_rs_language::parse_value(op.key.as_bytes()).unwrap(),
                             )),
+                            ..Default::default()
                         }),
                     ));
                 }
@@ -463,4 +489,10 @@ fn register_value(
         }
         _ => {}
     }
+}
+fn first_field(arena: &Arena, map: NodeId) -> NodeId {
+    let Node::Map(m) = arena.node(map) else {
+        panic!()
+    };
+    m.fields.as_ref().unwrap()[0]
 }

@@ -15,6 +15,8 @@ pub struct RefContext {
     pub scope: Option<Shared<ast::Map>>,
     pub scope_map: Option<NodeId>,
     pub scope_ast: Option<Shared<ast::Map>>,
+    /// Original key position, including its lazy glob applications.
+    pub order: super::FieldOrder,
 }
 #[derive(Clone, Debug, Default)]
 pub struct FieldReference {
@@ -23,16 +25,20 @@ pub struct FieldReference {
     pub context: Option<Shared<RefContext>>,
     pub due_to_glob: bool,
     pub due_to_lazy_glob: bool,
+    pub order: super::FieldOrder,
 }
 #[derive(Clone, Debug, Default)]
 pub struct EdgeReference {
     pub context: Option<Shared<RefContext>>,
     pub due_to_glob: bool,
     pub due_to_lazy_glob: bool,
+    pub order: super::FieldOrder,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Scalar {
     pub value: ScalarBox,
+    /// Occurrence that supplied this primary value.
+    pub order: super::FieldOrder,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Field {
@@ -44,6 +50,32 @@ pub struct Field {
     pub primary: Option<NodeId>,
     pub composite: Option<NodeId>,
     pub references: Option<Vec<Shared<FieldReference>>>,
+    /// Last null assigned in a map variable, retained through later edits.
+    pub template_null: Option<super::FieldOrder>,
+    pub spread_deletions: Option<std::rc::Rc<SpreadDeletion>>,
+    pub declaration: super::FieldOrder,
+    /// Occurrence that supplied the map or array.
+    pub composite_order: super::FieldOrder,
+    /// Last array replacement, even when the map was subsequently reopened.
+    pub map_reset: super::FieldOrder,
+}
+/// Go spreadDeletion: a null recorded on an unresolved spread placeholder.
+/// Copies share the list, so it follows the placeholder into steps and imports.
+#[derive(Debug)]
+pub struct SpreadDeletion {
+    pub path: std::rc::Rc<SpreadMember>,
+    pub next: Option<std::rc::Rc<SpreadDeletion>>,
+}
+/// Go spreadMember.
+#[derive(Debug)]
+pub struct SpreadMember {
+    pub member: SpreadTarget,
+    pub child: Option<std::rc::Rc<SpreadMember>>,
+}
+#[derive(Debug)]
+pub enum SpreadTarget {
+    Field(StringBox),
+    Edge(EdgeId),
 }
 #[derive(Clone, Debug, Default)]
 pub struct Edge {
@@ -193,7 +225,15 @@ impl Arena {
                 f.next_edge_field = None;
                 f.references = f.references.take().filter(|r| !r.is_empty());
                 f.primary = f.primary.map(|n| self.copy(n, Some(id)));
-                f.composite = f.composite.map(|n| self.copy(n, Some(id)));
+                // Go Field.Copy: an alias's map is copied at this occurrence.
+                if self
+                    .map(source)
+                    .is_some_and(|m| self.parent(m) != Some(source))
+                {
+                    f.composite = Some(self.copy_alias_map(source, id));
+                } else {
+                    f.composite = f.composite.map(|n| self.copy(n, Some(id)));
+                }
             }
             Node::Edge(e) => {
                 e.id = e.id.as_ref().map(|i| Shared::new(i.read().clone()));

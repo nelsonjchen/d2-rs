@@ -30,6 +30,14 @@ pub(super) trait Context {
         false
     }
 
+    /// True when `done` and `error` are exactly the installed runtime
+    /// cancellation scope's (`cancellation_done` / `cancellation_error`), so
+    /// a poll has no effect other than noticing a cancellation, as with no
+    /// caller context at all.
+    fn polls_runtime_cancellation(&self) -> bool {
+        false
+    }
+
     /// None corresponds to Go's nil Done channel; Some tests a cached channel.
     fn done(&self) -> Option<bool>;
     fn error(&self) -> Option<ContextError>;

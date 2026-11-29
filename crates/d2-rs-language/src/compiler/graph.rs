@@ -954,6 +954,39 @@ fn source_icon_border_radius(compiler: &Compiler, node: IrNodeId) -> Option<Stri
     radius
 }
 
+/// pinned_near.go `obj.Style != (d2graph.Style{FontSize: obj.Style.FontSize})`.
+/// The source style keeps every raw field except bold, italic and underline,
+/// which it resolves to booleans.
+fn source_style_beyond_font_size(
+    compiler: &Compiler,
+    field: IrNodeId,
+    style: &SourceNodeStyle,
+) -> bool {
+    [
+        &style.opacity,
+        &style.stroke,
+        &style.fill,
+        &style.fill_pattern,
+        &style.stroke_width,
+        &style.stroke_dash,
+        &style.border_radius,
+        &style.shadow,
+        &style.three_dee,
+        &style.multiple,
+        &style.font,
+        &style.font_color,
+        &style.animated,
+        &style.filled,
+        &style.double_border,
+        &style.text_transform,
+    ]
+    .iter()
+    .any(|value| value.is_some())
+        || ["bold", "italic", "underline"]
+            .iter()
+            .any(|key| property_scalar_inherited(compiler, field, &["style", key]).is_some())
+}
+
 fn property_text_inherited(compiler: &Compiler, node: IrNodeId, path: &[&str]) -> Option<String> {
     property_scalar_inherited(compiler, node, path).map(|value| {
         let text = scalar_text(&value);
@@ -5234,6 +5267,7 @@ fn lower_graph_in_class_context(
                     tooltip_value: style.tooltip.as_ref().is_some_and(|tip| !tip.is_empty()),
                     tooltip_position: style.tooltip_position.is_some(),
                     border_radius: style.border_radius.is_some(),
+                    style_beyond_font_size: source_style_beyond_font_size(compiler, field, style),
                 });
         }
         nodes.insert(path.clone(), graph_id);

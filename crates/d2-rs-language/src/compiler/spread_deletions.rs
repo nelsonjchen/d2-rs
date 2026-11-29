@@ -3,31 +3,13 @@
 use super::Compiler;
 use d2_rs_core::{
     ast::{self, Shared},
-    ir::{EdgeId, FieldReference, Node, NodeId},
+    ir::{EdgeId, Node, NodeId, SpreadDeletion, SpreadMember as Path, SpreadTarget as Member},
 };
-use std::{collections::HashMap, ptr, rc::Rc};
-
-enum Member {
-    Field(ast::StringBox),
-    Edge(EdgeId),
-}
-
-struct Path {
-    member: Member,
-    child: Option<Rc<Path>>,
-}
-
-struct Deletion {
-    // Keep this key alive even after its placeholder detaches.
-    _reference: Shared<FieldReference>,
-    path: Rc<Path>,
-    previous: Option<*const FieldReference>,
-}
+use std::{collections::HashMap, rc::Rc};
 
 #[derive(Default)]
 pub(super) struct SpreadDeletions {
     pending: HashMap<NodeId, (Option<u64>, Vec<NodeId>)>,
-    histories: HashMap<*const FieldReference, Deletion>,
 }
 
 fn field_name(part: Option<ast::Child>) -> ast::StringBox {
@@ -147,22 +129,12 @@ impl Compiler {
                     let Node::Field(field) = self.arena.node_mut(id) else {
                         unreachable!()
                     };
-                    // IR copies retain references. Replace just this placeholder's
-                    // handle, so prior copies keep their existing history and later
-                    // copies inherit the new history without mutating either use.
-                    let reference = &mut field.references.as_mut().unwrap()[0];
-                    let previous = ptr::from_ref(&*reference.read());
-                    let previous = state.histories.contains_key(&previous).then_some(previous);
-                    let detached = Shared::new(reference.read().clone());
-                    *reference = detached.clone();
-                    state.histories.insert(
-                        ptr::from_ref(&*detached.read()),
-                        Deletion {
-                            _reference: detached.clone(),
-                            path: path.clone(),
-                            previous,
-                        },
-                    );
+                    // Go Field.spreadDeletions: prior copies keep their existing
+                    // list, and later copies share the extended one.
+                    field.spread_deletions = Some(Rc::new(SpreadDeletion {
+                        path: path.clone(),
+                        next: field.spread_deletions.take(),
+                    }));
                 }
             }
             if !self.arena.board_kind(map).is_empty() {
@@ -196,16 +168,7 @@ impl Compiler {
         let Node::Field(field) = self.arena.node(placeholder) else {
             unreachable!()
         };
-        let Some(state) = self.spread_deletions.as_ref() else {
-            return Some(resolved);
-        };
-        let Some(first) = field
-            .references
-            .as_ref()
-            .and_then(|refs| refs.first())
-            .map(|reference| ptr::from_ref(&*reference.read()))
-            .filter(|reference| state.histories.contains_key(reference))
-        else {
+        let Some(first) = field.spread_deletions.clone() else {
             return Some(resolved);
         };
         if !self.reserve_variable_copy(source, resolved) {
@@ -213,13 +176,11 @@ impl Compiler {
         }
         let copy = self.arena.copy(resolved, None);
         let mut next = Some(first);
-        while let Some(reference) = next {
-            let deletion = &self.spread_deletions.as_ref().unwrap().histories[&reference];
-            let path = deletion.path.clone();
-            next = deletion.previous;
-            if !self.apply_spread_deletion(copy, &path, source) {
+        while let Some(deletion) = next {
+            if !self.apply_spread_deletion(copy, &deletion.path, source) {
                 return None;
             }
+            next = deletion.next.clone();
         }
         Some(copy)
     }
@@ -265,6 +226,36 @@ impl Compiler {
             };
             map = child_map;
             path = child;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use d2_rs_core::ast::Shared;
+
+    #[test]
+    fn null_after_unresolved_spread_reports_the_missing_variable() {
+        // Go DeleteField skips an unresolved spread placeholder (nil Name);
+        // the spread then reports its variable instead of panicking.
+        for source in [
+            "...${t}; a: null",
+            "...${t}; a: null; a -> c",
+            "...${t}; a: null; ...${t}",
+            "...${t}\na: 1\na: null",
+        ] {
+            let parsed = crate::parse("main.d2", source.as_bytes(), None);
+            assert!(parsed.error.is_none());
+            let messages = match super::super::compile::compile_ir(Shared::new(parsed.map)) {
+                Ok((c, _)) => c.errors.iter().map(ToString::to_string).collect(),
+                Err(error) => vec![error.to_string()],
+            };
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m.contains(r#"could not resolve variable "t""#)),
+                "{source}: {messages:?}"
+            );
         }
     }
 }

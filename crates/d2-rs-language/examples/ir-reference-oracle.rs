@@ -47,6 +47,7 @@ pub fn evaluate(r: Request) -> serde_json::Value {
         scope: Some(scope.clone()),
         scope_ast: Some(scope.clone()),
         scope_map: Some(NodeId(0)),
+        ..Default::default()
     });
     let contexts = [
         base.clone(),
@@ -181,6 +182,7 @@ pub fn evaluate(r: Request) -> serde_json::Value {
         context: Some(base.clone()),
         due_to_glob: true,
         due_to_lazy_glob: true,
+        ..Default::default()
     });
     let ecopy = Shared::new(EdgeReference {
         context: Some(context_variant(&base, |_| {})),
@@ -234,16 +236,18 @@ pub fn evaluate(r: Request) -> serde_json::Value {
     for _ in 0..4 {
         arena.insert(None, Node::Map(Map::default()));
     }
-    let root = arena.new_root();
+    // The hook builds Go literals (nil parents) and copies them with
+    // Copy(nil), so each literal composite is an alias at that copy.
+    let literal = arena.insert(None, Node::Map(Map::default()));
     let owner = arena.insert(
-        Some(root),
+        Some(literal),
         Node::Field(Field {
             name: ast::raw_string_box("owner", true),
             references: Some(vec![first.clone()]),
             ..Default::default()
         }),
     );
-    let owner_map = arena.insert(Some(owner), Node::Map(Map::default()));
+    let owner_map = arena.insert(None, Node::Map(Map::default()));
     let nested_edge = arena.insert(
         Some(owner_map),
         Node::Edge(Edge {
@@ -255,13 +259,14 @@ pub fn evaluate(r: Request) -> serde_json::Value {
         Some(nested_edge),
         Node::Scalar(Scalar {
             value: ast::ScalarBox::from_child(ast::raw_string_box("value", false).unbox()),
+            ..Default::default()
         }),
     );
-    let nested_map = arena.insert(Some(nested_edge), Node::Map(Map::default()));
+    let nested_map = arena.insert(None, Node::Map(Map::default()));
     if let Node::Field(f) = arena.node_mut(owner) {
         f.composite = Some(owner_map);
     }
-    if let Node::Map(m) = arena.node_mut(root) {
+    if let Node::Map(m) = arena.node_mut(literal) {
         m.fields = Some(vec![owner]);
     }
     if let Node::Map(m) = arena.node_mut(owner_map) {
@@ -271,6 +276,15 @@ pub fn evaluate(r: Request) -> serde_json::Value {
         e.primary = Some(scalar);
         e.map = Some(nested_map);
     }
+    let root = arena.copy(literal, None);
+    let owner = first_field(&arena, root);
+    let owner_map = arena.map(owner).unwrap();
+    let Node::Map(m) = arena.node(owner_map) else {
+        unreachable!()
+    };
+    let nested_edge = m.edges.as_ref().unwrap()[0];
+    let scalar = arena.primary(nested_edge).unwrap();
+    let nested_map = arena.map(nested_edge).unwrap();
     let parent_selection:Vec<_>=[owner,owner_map,nested_edge,scalar,nested_map].into_iter().map(|id|{
         let reference=arena.last_ref(id);let primary=arena.last_primary_ref(id);
         let is_field=|r:&Option<Reference>|matches!(r,Some(Reference::Field(r)) if r.ptr_eq(first));
@@ -285,4 +299,10 @@ fn main() {
         "{}",
         serde_json::to_string(&requests.into_iter().map(evaluate).collect::<Vec<_>>()).unwrap()
     );
+}
+fn first_field(arena: &Arena, map: NodeId) -> NodeId {
+    let Node::Map(m) = arena.node(map) else {
+        panic!()
+    };
+    m.fields.as_ref().unwrap()[0]
 }

@@ -3331,7 +3331,10 @@ impl VisibilityGraph {
                 let turn_hop_cost;
                 if let Some(edge_index) = edge_index {
                     let endpoint_segment = [entry_point, next_point];
+                    let mut edge_key = None;
                     if !adjacent_is_center {
+                        edge_key = entry_edge_slots
+                            .map(|slots| Self::canonical_slot_edge(slots, adjacency));
                         // Prohibited sharing replaces TALA's accumulated base
                         // hop cost; crossing merely adds to it.
                         let occupied =
@@ -3341,8 +3344,7 @@ impl VisibilityGraph {
                             edge_index,
                             endpoint_segment,
                             hop_cost,
-                            entry_edge_slots
-                                .map(|slots| Self::canonical_slot_edge(slots, adjacency)),
+                            edge_key,
                             occupied,
                             Some(budget),
                         )?;
@@ -3355,11 +3357,12 @@ impl VisibilityGraph {
                     }
                     // Accepted arrowhead labels and node labels are scored
                     // after the center/prohibited/ordinary branch in TALA.
-                    hop_cost = interaction_index.apply_label_obstacle_cost_guarded(
+                    hop_cost = interaction_index.apply_label_obstacle_cost_for_edge_guarded(
                         graph,
                         edge_index,
                         endpoint_segment,
                         hop_cost,
+                        edge_key,
                         Some(budget),
                     )?;
                     #[cfg(feature = "diagnostic-traces")]

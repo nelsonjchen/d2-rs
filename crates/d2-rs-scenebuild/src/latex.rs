@@ -196,6 +196,7 @@ impl Builder<'_> {
         formula: &str,
         raw_color: &str,
         top_left: Option<geo::Point>,
+        scale: f64,
     ) -> Result<Node> {
         if top_left.is_none_or(|p| !finite(p.x) || !finite(p.y)) {
             return Err(invalid_field(
@@ -207,6 +208,8 @@ impl Builder<'_> {
         }
         let asset = self.resolve_latex_asset(object, formula, raw_color)?;
         let top_left = top_left.expect("validated origin");
+        // A sampled pop scales the LaTeX image; zero means its natural size.
+        let scale = if scale == 0.0 { 1.0 } else { scale };
         Ok(node(
             node_id,
             Some(Primitive::Image(Image {
@@ -214,8 +217,8 @@ impl Builder<'_> {
                 r#box: SceneBox {
                     x: top_left.x,
                     y: top_left.y,
-                    width: asset.width,
-                    height: asset.height,
+                    width: asset.width * scale,
+                    height: asset.height * scale,
                 },
                 aspect: AspectRatio {
                     align: AspectAlign::X_MID_Y_MID,

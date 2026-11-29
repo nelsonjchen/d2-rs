@@ -19,8 +19,16 @@ pub(super) fn tighten_pinned_near(input: &Graph, graph: &mut ArenaGraph) -> Opti
         || input.root_grid_columns.is_some()
         || input.root_sequence_diagram
         || input.node_label_levels.values().any(|level| *level > 1)
-        || !super::has_complete_refinement_styles(input)
     {
+        return None;
+    }
+    // A graph lowered from D2 objects carries the object attributes Go
+    // reads (`Node::d2_tala_attributes`); other inputs need a complete
+    // source-style inventory.
+    let lowered = input
+        .nodes()
+        .all(|(_, node)| node.d2_tala_attributes.is_some());
+    if !lowered && !super::has_complete_refinement_styles(input) {
         return None;
     }
 
@@ -49,6 +57,9 @@ pub(super) fn tighten_pinned_near(input: &Graph, graph: &mut ArenaGraph) -> Opti
             return None;
         }
         if node.has_icon
+            || node
+                .d2_tala_attributes
+                .is_some_and(|attrs| attrs.link || attrs.tooltip || attrs.style_beyond_font_size)
             || node.is_3d
             || node.is_multiple
             || input.node_has_language(id)

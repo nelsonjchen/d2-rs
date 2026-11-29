@@ -162,9 +162,22 @@ pub struct TextRun {
     pub fill: Option<Paint>,
     pub stroke: Option<Stroke>,
     pub underline: bool,
+    /// UnderlineProgress overrides `underline` for a sampled transition. The
+    /// fraction is measured over this shaped run's advance, from the left.
+    /// Omitted when unset, so static scene encodings are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub underline_progress: Option<f64>,
     pub strike: bool,
     pub glyphs: Option<Vec<Glyph>>,
     pub ink: Bounds,
+}
+
+/// UnderlineFraction: a static or partially drawn underline.
+pub fn underline_fraction(enabled: bool, progress: Option<f64>) -> f64 {
+    if let Some(progress) = progress {
+        return crate::geometry::go_min(1.0, crate::geometry::go_max(0.0, progress));
+    }
+    if enabled { 1.0 } else { 0.0 }
 }
 
 crate::go_enum!(AspectAlign {
@@ -459,4 +472,19 @@ pub(crate) fn validate_box(b: Box) -> Result<(), String> {
         return Err("negative box size".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod underline_tests {
+    use super::underline_fraction;
+
+    #[test]
+    fn sampled_underline_overrides_the_static_flag() {
+        assert_eq!(underline_fraction(true, None), 1.0);
+        assert_eq!(underline_fraction(false, None), 0.0);
+        assert_eq!(underline_fraction(true, Some(0.0)), 0.0);
+        assert_eq!(underline_fraction(false, Some(0.25)), 0.25);
+        assert_eq!(underline_fraction(false, Some(1.5)), 1.0);
+        assert_eq!(underline_fraction(false, Some(-0.5)), 0.0);
+    }
 }

@@ -478,6 +478,8 @@ pub(super) struct RouteInteractionIndex {
     /// search for (graph address, edge). Search holds `&ArenaGraph`, so the
     /// plain cluster fields cannot change before this search's last hop.
     search_clusters: Option<(usize, usize, super::interactions::SearchClusters)>,
+    /// Go's router-retained routeLabelBoxes: each OVG edge's node-label hits.
+    label_boxes: std::cell::RefCell<super::route_label_boxes::RouteLabelBoxes>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -625,6 +627,7 @@ impl RouteInteractionIndex {
         // Pure graph reads with no work charge, so ahead of every poll.
         self.search_clusters = super::interactions::search_cluster_members(graph, edge_index)
             .map(|clusters| (graph as *const ArenaGraph as usize, edge_index, clusters));
+        self.label_boxes.get_mut().end_search();
         if !self.consider_node_labels {
             return Some(());
         }
@@ -664,6 +667,12 @@ impl RouteInteractionIndex {
             .enumerate()
             .filter_map(|(index, rect)| rect.map(|rect| (NodeId(index as u32), rect)))
             .collect();
+        self.label_boxes.get_mut().begin_search(
+            graph,
+            edge_index,
+            &self.node_label_rects,
+            self.static_index.edges.len(),
+        );
         Some(())
     }
 
@@ -733,6 +742,7 @@ impl RouteInteractionIndex {
             route_directions: Default::default(),
             search_node_count: Default::default(),
             touched_node_count: Default::default(),
+            label_boxes: Default::default(),
         }
     }
 
@@ -1577,16 +1587,47 @@ impl RouteInteractionIndex {
         })
     }
 
-    /// D2 search charges every positioned label visited, including misses.
-    pub(super) fn apply_label_obstacle_cost_guarded(
+    /// `apply_label_obstacle_cost_guarded` for a hop along the OVG edge
+    /// `edge_key`. Go's search reads that edge's node-label hits from the
+    /// router's routeLabelBoxes (route_label_boxes.go), computed once per
+    /// edge, and charges one step per box with a single stepN.
+    pub(super) fn apply_label_obstacle_cost_for_edge_guarded(
         &self,
         graph: &ArenaGraph,
         edge_index: usize,
         candidate_segment: [Point; 2],
         current_cost: f64,
+        edge_key: Option<usize>,
         budget: Option<&LocalRouteSearchWork>,
     ) -> Option<f64> {
-        let edge = &graph.edge_records[edge_index];
+        let mut boxes = self.label_boxes.borrow_mut();
+        let Some(id) = edge_key.filter(|_| boxes.serves(edge_index)) else {
+            drop(boxes);
+            return self.apply_label_obstacle_cost_guarded(
+                graph,
+                edge_index,
+                candidate_segment,
+                current_cost,
+                budget,
+            );
+        };
+        let mut cost = self.apply_positioned_label_cost(candidate_segment, current_cost, budget)?;
+        if let Some(budget) = budget {
+            budget.step_n(boxes.charged()).ok()?;
+        }
+        let points = self.static_index.edge_points(id);
+        cost = boxes.add_hit_costs(id, points, cost, graph.routing_costs.1);
+        Some(cost)
+    }
+
+    /// Positioned arrowhead labels: one step per label visited, stopping at
+    /// the first hit.
+    fn apply_positioned_label_cost(
+        &self,
+        candidate_segment: [Point; 2],
+        current_cost: f64,
+        budget: Option<&LocalRouteSearchWork>,
+    ) -> Option<f64> {
         let mut cost = current_cost;
         for label in &self.positioned_arrowhead_labels {
             if let Some(budget) = budget {
@@ -1601,6 +1642,20 @@ impl RouteInteractionIndex {
                 break;
             }
         }
+        Some(cost)
+    }
+
+    /// D2 search charges every positioned label visited, including misses.
+    pub(super) fn apply_label_obstacle_cost_guarded(
+        &self,
+        graph: &ArenaGraph,
+        edge_index: usize,
+        candidate_segment: [Point; 2],
+        current_cost: f64,
+        budget: Option<&LocalRouteSearchWork>,
+    ) -> Option<f64> {
+        let edge = &graph.edge_records[edge_index];
+        let mut cost = self.apply_positioned_label_cost(candidate_segment, current_cost, budget)?;
         for &(node, rect) in &self.node_label_rects {
             if node == edge.from || node == edge.to {
                 continue;
@@ -5276,6 +5331,44 @@ mod tests {
             assert_eq!(short.used(), limit);
             assert!(short.exhausted());
         }
+        // The per-edge hit lists (Go routeLabelBoxes) give the same cost and
+        // charges, including the endpoints' boxes the edge also crosses.
+        let id = index.static_index.append_value(segment);
+        for _ in 0..2 {
+            let cached = LocalRouteSearchWork::new(2);
+            let cost = index
+                .apply_label_obstacle_cost_for_edge_guarded(
+                    &graph,
+                    0,
+                    segment,
+                    7.0,
+                    Some(id),
+                    Some(&cached),
+                )
+                .unwrap();
+            assert_eq!(
+                cost.to_bits(),
+                ((7.0 + graph.routing_costs.1) + graph.routing_costs.1).to_bits()
+            );
+            assert_eq!(cached.used(), 2);
+            for limit in 0..2 {
+                let short = LocalRouteSearchWork::new(limit);
+                assert!(
+                    index
+                        .apply_label_obstacle_cost_for_edge_guarded(
+                            &graph,
+                            0,
+                            segment,
+                            7.0,
+                            Some(id),
+                            Some(&short),
+                        )
+                        .is_none()
+                );
+                assert_eq!(short.used(), limit);
+                assert!(short.exhausted());
+            }
+        }
         let disabled = RouteInteractionIndex::new(&visibility, &graph);
         assert!(disabled.node_label_rects.is_empty());
         let zero = LocalRouteSearchWork::new(0);
@@ -6515,6 +6608,7 @@ mod tests {
             route_directions: Default::default(),
             search_node_count: Default::default(),
             touched_node_count: Default::default(),
+            label_boxes: Default::default(),
         };
 
         index
@@ -6565,6 +6659,7 @@ mod tests {
             route_directions: Default::default(),
             search_node_count: Default::default(),
             touched_node_count: Default::default(),
+            label_boxes: Default::default(),
         };
 
         // The reverse segment is the same OVG edge geometrically, but Go's

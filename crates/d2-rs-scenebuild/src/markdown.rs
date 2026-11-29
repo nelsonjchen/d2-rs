@@ -8,13 +8,14 @@ use d2_rs_scene::{
     Bounds, Box as SceneBox, Font, LineCap, LineJoin, Matrix, Node, Paint, Path, PathCommand,
     Point, Primitive, Rect, Stroke, TextAnchor, TextRun,
 };
-use d2_rs_target::{Connection, Shape};
+use d2_rs_target::{Connection, MarkdownStrikeTransition, Shape};
 
 use crate::Builder;
 use crate::golib::geo::{self, go_fmadd};
 use crate::golib::label::Position;
 use crate::golib::markdown::paint::{
     ColorRole, FontRole, MarkdownLayout, Primitive as MdPrimitive, PrimitiveKind, layout_markdown,
+    tween_strike,
 };
 use crate::golib::markdown::ruler::Ruler;
 use crate::labels::expanded_label_box;
@@ -86,6 +87,52 @@ pub(crate) fn layout(
     let primary = ruler.family(primary)?;
     let mono = ruler.family(mono)?;
     layout_markdown(source, ruler, primary, mono, font_size)
+}
+
+/// textmeasure.LayoutMarkdownStrikeFrame over named families: the decorated
+/// endpoint, or a tween that keeps the ink shared by the old and new strikes.
+pub(crate) fn layout_strike_frame(
+    ruler: &mut Ruler,
+    from: &str,
+    to: &str,
+    progress: f64,
+    primary: &str,
+    mono: &str,
+    font_size: i64,
+) -> std::result::Result<MarkdownLayout, String> {
+    let mut layout = |source: &str| layout(ruler, source, primary, mono, font_size);
+    if progress <= 0.0 {
+        return layout(from);
+    }
+    if progress >= 1.0 {
+        return layout(to);
+    }
+    let may_contain_strike = |source: &str| source.contains(['~', '<']);
+    let mut previous = None;
+    if may_contain_strike(from) {
+        previous = Some(layout(from)?);
+        if !may_contain_strike(to) {
+            return Ok(tween_strike(previous, None, progress));
+        }
+    }
+    let current = layout(to)?;
+    Ok(tween_strike(previous, Some(current), progress))
+}
+
+/// MarkdownLayout.RunUnderlineProgress: one pen advances across the label
+/// rather than starting an underline at every word or styled run.
+fn run_underline_progress(
+    layout: &MarkdownLayout,
+    run: &MdPrimitive,
+    progress: Option<f64>,
+) -> Option<f64> {
+    let p = progress?;
+    if p <= 0.0 || p >= 1.0 || run.kind != PrimitiveKind::Text || run.width <= 0.0 {
+        return progress;
+    }
+    // ARM64: the tip and its offset fuse into FNMSUBD.
+    let visible = geo::go_fnmsub(p, layout.width as f64, run.x) / run.width;
+    Some(geo::go_min(1.0, geo::go_max(0.0, visible)))
 }
 
 /// textmeasure.MeasureMarkdown with a fresh ruler (calculateTooltipBounds).
@@ -282,9 +329,11 @@ impl Builder<'_> {
             s.text.label_width,
             s.text.label_height,
             &s.font_color(),
-            &s.fill,
+            &crate::sketch::markdown_background(s, self.options.sketch),
             !s.link.is_empty(),
             s.text.underline,
+            s.text.markdown_strike.as_ref(),
+            s.text.underline_progress,
             top_left,
         )?;
         Ok(vec![node])
@@ -307,6 +356,8 @@ impl Builder<'_> {
             &c.fill,
             !c.link.is_empty(),
             c.text.underline,
+            c.text.markdown_strike.as_ref(),
+            c.text.underline_progress,
             top_left,
         )
     }
@@ -325,19 +376,41 @@ impl Builder<'_> {
         background: &str,
         disable_links: bool,
         underline: bool,
+        strike: Option<&MarkdownStrikeTransition>,
+        underline_progress: Option<f64>,
         top_left: geo::Point,
     ) -> Result<Node> {
         let mut root = node(id, None);
         root.transform = Matrix::translate(top_left.x, top_left.y);
         let (primary, mono) = self.markdown_font_families_for(font_name);
         let layout_font_size = if font_size <= 0 { 16 } else { font_size };
-        let markdown_layout = layout(
-            self.markdown_ruler(),
-            source,
-            &primary,
-            &mono,
-            layout_font_size,
-        )
+        let markdown_layout = if let Some(strike) = strike {
+            if strike.from.len() > MAX_MARKDOWN_SOURCE_BYTES {
+                return Err(invalid_field(
+                    object,
+                    "markdownStrike.from",
+                    Some(&strike.from.len().to_string()),
+                    "Markdown source exceeds limit",
+                ));
+            }
+            layout_strike_frame(
+                self.markdown_ruler(),
+                &strike.from,
+                source,
+                strike.progress,
+                &primary,
+                &mono,
+                layout_font_size,
+            )
+        } else {
+            layout(
+                self.markdown_ruler(),
+                source,
+                &primary,
+                &mono,
+                layout_font_size,
+            )
+        }
         .map_err(|e| Error(format!("scene: {object} Markdown layout: {e}")))?;
         if markdown_layout.primitives.len() > MAX_MARKDOWN_PRIMITIVES {
             return err(format!(
@@ -376,7 +449,16 @@ impl Builder<'_> {
         }
         for (index, primitive) in markdown_layout.primitives.iter().enumerate() {
             let (n, link_box) = self
-                .build_markdown_primitive(id, index, primitive, &primary, &mono, &paints, underline)
+                .build_markdown_primitive(
+                    id,
+                    index,
+                    primitive,
+                    &primary,
+                    &mono,
+                    &paints,
+                    underline,
+                    run_underline_progress(&markdown_layout, primitive, underline_progress),
+                )
                 .map_err(|e| Error(format!("scene: {object} Markdown primitive {index}: {e}")))?;
             if let Some(n) = n {
                 children.push(n);
@@ -434,6 +516,7 @@ impl Builder<'_> {
         mono: &str,
         paints: &RolePaints,
         underline: bool,
+        underline_progress: Option<f64>,
     ) -> std::result::Result<(Option<Node>, Bounds), String> {
         let fill = paints.get(primitive.fill_role);
         let stroke_paint = paints.get(primitive.stroke_role);
@@ -535,6 +618,7 @@ impl Builder<'_> {
                     fill,
                     stroke: text_stroke,
                     underline,
+                    underline_progress,
                     strike: primitive.line_through,
                     ink,
                     ..Default::default()
