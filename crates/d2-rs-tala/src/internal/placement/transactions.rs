@@ -8687,6 +8687,7 @@ impl ArenaGraph {
     pub(super) fn global_sized_edge_length_terms_for_verify(
         &self,
         direction_penalty: bool,
+        capture_routes: bool,
     ) -> (Vec<NodeId>, Vec<super::swap_session_verify::Term>, f64) {
         use super::swap_session_verify::{Term, capture_route_reads, capture_symmetry_reads};
 
@@ -8695,9 +8696,14 @@ impl ArenaGraph {
         let terms = nodes
             .iter()
             .map(|&node| {
-                let (length, routes) = capture_route_reads(|| {
+                let length = || {
                     self.swap_session_node_length(node, direction_penalty, materialized_containers)
-                });
+                };
+                let (length, routes) = if capture_routes {
+                    capture_route_reads(length)
+                } else {
+                    (length(), Default::default())
+                };
                 let (symmetry, reads) = capture_symmetry_reads(|| self.sized_symmetry(node, true));
                 Term {
                     length,

@@ -44,11 +44,13 @@ struct Base {
     geometry: Vec<Geometry>,
     slots: Vec<SlotGeometry>,
     near_boxes: Vec<Vec<NearBox>>,
+    score: u64,
     costs: [u64; 3],
     cell_size: u64,
     materialized_containers: bool,
     length_always_dirty: Vec<bool>,
-    length_by_slot: Vec<Vec<LengthDependency>>,
+    length_by_slot: Vec<Vec<usize>>,
+    routes: RouteIndex,
     symmetry_scopes: BTreeMap<Option<NodeId>, Vec<NodeId>>,
 }
 
@@ -63,6 +65,10 @@ pub(super) struct Term {
 #[derive(Default)]
 struct Stats {
     bases: u64,
+    bases_reused: u64,
+    route_prefixes: usize,
+    route_memberships: usize,
+    route_reached: usize,
     trials: u64,
     cost_fallback: u64,
     topology_changed: u64,
@@ -130,7 +136,7 @@ pub(super) struct RouteReads {
 
 struct RouteScan {
     bounds: SymmetryObstructionBounds,
-    visited: Vec<NodeId>,
+    scopes: Vec<(Option<NodeId>, usize)>,
 }
 
 /// A term inherits the inputs of every symmetry call it makes recursively.
@@ -170,16 +176,26 @@ pub(super) fn record_route_scan(bounds: SymmetryObstructionBounds) {
         if let Some(reads) = reads.borrow_mut().as_mut() {
             reads.scans.push(RouteScan {
                 bounds,
-                visited: Vec::new(),
+                scopes: Vec::new(),
             });
         }
     });
 }
 
-pub(super) fn record_route_obstruction(node: NodeId) {
+pub(super) fn record_route_scope(scope: Option<NodeId>, len: usize) {
     ROUTE_READS.with(|reads| {
         if let Some(reads) = reads.borrow_mut().as_mut() {
-            reads.scans.last_mut().unwrap().visited.push(node);
+            reads.scans.last_mut().unwrap().scopes.push((scope, len));
+        }
+    });
+}
+
+pub(super) fn limit_route_scan(set_index: usize, reached: usize) {
+    ROUTE_READS.with(|reads| {
+        if let Some(reads) = reads.borrow_mut().as_mut() {
+            let scopes = &mut reads.scans.last_mut().unwrap().scopes;
+            scopes.truncate(set_index + 1);
+            scopes[set_index].1 = reached;
         }
     });
 }
@@ -385,8 +401,9 @@ fn near_boxes(graph: &ArenaGraph, node: NodeId) -> Vec<NearBox> {
     boxes
 }
 
-fn terms_checked(graph: &ArenaGraph, score: f64, what: &str) -> (Vec<NodeId>, Vec<Term>) {
-    let (nodes, terms, total) = graph.global_sized_edge_length_terms_for_verify(true);
+fn terms_checked(graph: &ArenaGraph, score: f64, base: bool) -> (Vec<NodeId>, Vec<Term>) {
+    let (nodes, terms, total) = graph.global_sized_edge_length_terms_for_verify(true, base);
+    let what = if base { "base" } else { "trial" };
     assert!(
         total.to_bits() == score.to_bits(),
         "swap session verify: {what} total 0x{:016x} differs from the score 0x{:016x}",
@@ -398,11 +415,34 @@ fn terms_checked(graph: &ArenaGraph, score: f64, what: &str) -> (Vec<NodeId>, Ve
 
 /// The swap pass measured its base state (`current_global`).
 pub(super) fn base(graph: &ArenaGraph, score: f64) {
-    let (nodes, terms) = terms_checked(graph, score, "base");
+    let reusable = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let (base, stats) = &mut *state;
+        stats.bases += 1;
+        let reusable = base.as_ref().is_some_and(|base| {
+            base.matches_scoring_state(graph)
+                && base.score == score.to_bits()
+                && base.slots.iter().enumerate().all(|(index, &before)| {
+                    before.same_bits(SlotGeometry::capture(graph, NodeId(index as u32)))
+                })
+                && base
+                    .nodes
+                    .iter()
+                    .zip(&base.near_boxes)
+                    .all(|(&node, before)| near_boxes(graph, node) == *before)
+        });
+        stats.bases_reused += u64::from(reusable);
+        reusable
+    });
+    if reusable {
+        return;
+    }
+    let (nodes, terms) = terms_checked(graph, score, true);
     let geometry = geometry(graph, &nodes);
     let near_boxes = nodes.iter().map(|&node| near_boxes(graph, node)).collect();
     let mut length_always_dirty = vec![false; nodes.len()];
-    let mut length_by_slot: Vec<Vec<LengthDependency>> = vec![Vec::new(); graph.nodes.len()];
+    let mut length_by_slot = vec![Vec::new(); graph.nodes.len()];
+    let mut scans_by_scope: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (index, (&node, term)) in nodes.iter().zip(&terms).enumerate() {
         if term.routes.unresolved {
             length_always_dirty[index] = true;
@@ -413,20 +453,25 @@ pub(super) fn base(graph: &ArenaGraph, score: f64) {
             continue;
         };
         for slot in direct {
-            length_by_slot[slot.0 as usize].push(LengthDependency {
-                term: index,
-                bounds: None,
-            });
+            length_by_slot[slot.0 as usize].push(index);
         }
         for scan in &term.routes.scans {
-            for slot in &scan.visited {
-                length_by_slot[slot.0 as usize].push(LengthDependency {
-                    term: index,
-                    bounds: Some(scan.bounds),
-                });
+            for &(scope, reached) in &scan.scopes {
+                if reached == 0 {
+                    continue;
+                }
+                scans_by_scope
+                    .entry(scope)
+                    .or_default()
+                    .push(RouteDependency {
+                        term: index,
+                        reached,
+                        bounds: scan.bounds,
+                    });
             }
         }
     }
+    let routes = RouteIndex::new(graph, scans_by_scope);
     let mut symmetry_scopes = BTreeMap::new();
     for (scope, _) in terms.iter().flat_map(|term| &term.reads.scans) {
         symmetry_scopes
@@ -435,27 +480,93 @@ pub(super) fn base(graph: &ArenaGraph, score: f64) {
     }
     STATE.with(|state| {
         let mut state = state.borrow_mut();
-        state.1.bases += 1;
+        state.1.route_prefixes += routes.scans_by_scope.iter().map(Vec::len).sum::<usize>();
+        state.1.route_memberships += routes.members_by_slot.iter().map(Vec::len).sum::<usize>();
+        state.1.route_reached += routes
+            .scans_by_scope
+            .iter()
+            .flatten()
+            .map(|scan| scan.reached)
+            .sum::<usize>();
         state.0 = Some(Base {
             nodes,
             terms,
             geometry,
             slots: slot_geometry(graph),
             near_boxes,
+            score: score.to_bits(),
             costs: cost_bits(graph),
             cell_size: graph.cell_size.to_bits(),
             materialized_containers: graph.materialized_ordinary_container_scoring(),
             length_always_dirty,
             length_by_slot,
+            routes,
             symmetry_scopes,
         });
     });
 }
 
-#[derive(Clone, Copy)]
-struct LengthDependency {
+/// An accepted transaction publishes a new base. Rejected trials restore the
+/// same topology, so their next base can keep the term and scan index.
+pub(super) fn invalidate_base() {
+    STATE.with(|state| state.borrow_mut().0 = None);
+}
+
+impl Base {
+    fn matches_scoring_state(&self, graph: &ArenaGraph) -> bool {
+        graph.graph_node_order_cow().as_ref() == self.nodes
+            && graph.nodes.len() == self.slots.len()
+            && graph.raw_turn_cost() != 0.0
+            && graph.raw_crossing_cost() != 0.0
+            && cost_bits(graph) == self.costs
+            && graph.cell_size.to_bits() == self.cell_size
+            && graph.materialized_ordinary_container_scoring() == self.materialized_containers
+    }
+}
+
+struct RouteDependency {
     term: usize,
-    bounds: Option<SymmetryObstructionBounds>,
+    reached: usize,
+    bounds: SymmetryObstructionBounds,
+}
+
+struct RouteMembership {
+    scope: usize,
+    position: usize,
+}
+
+/// Share each ordered child list across its route scans. A scan can stop
+/// early, so only positions inside its recorded prefix can invalidate it.
+struct RouteIndex {
+    members_by_slot: Vec<Vec<RouteMembership>>,
+    scans_by_scope: Vec<Vec<RouteDependency>>,
+}
+
+impl RouteIndex {
+    fn new(
+        graph: &ArenaGraph,
+        scans_by_scope: BTreeMap<Option<NodeId>, Vec<RouteDependency>>,
+    ) -> Self {
+        let mut members_by_slot = (0..graph.nodes.len())
+            .map(|_| Vec::new())
+            .collect::<Vec<_>>();
+        let mut scopes = Vec::with_capacity(scans_by_scope.len());
+        for (scope, scans) in scans_by_scope {
+            let children = graph.obstruction_container_node_order_with_materialized(scope, true);
+            let max_reached = scans.iter().map(|scan| scan.reached).max().unwrap();
+            for (position, &node) in children[..max_reached].iter().enumerate() {
+                members_by_slot[node.0 as usize].push(RouteMembership {
+                    scope: scopes.len(),
+                    position,
+                });
+            }
+            scopes.push(scans);
+        }
+        Self {
+            members_by_slot,
+            scans_by_scope: scopes,
+        }
+    }
 }
 
 /// Go's revNel includes the scoring node, incident endpoints, Nears, and
@@ -513,14 +624,7 @@ pub(super) fn plan_trial(graph: &ArenaGraph) -> Option<TrialPlan> {
     STATE.with(|state| {
         let state = state.borrow();
         let base = state.0.as_ref()?;
-        if graph.graph_node_order_cow().as_ref() != base.nodes
-            || graph.nodes.len() != base.slots.len()
-            || graph.raw_turn_cost() == 0.0
-            || graph.raw_crossing_cost() == 0.0
-            || cost_bits(graph) != base.costs
-            || graph.cell_size.to_bits() != base.cell_size
-            || graph.materialized_ordinary_container_scoring() != base.materialized_containers
-        {
+        if !base.matches_scoring_state(graph) {
             return None;
         }
         let current = slot_geometry(graph);
@@ -534,17 +638,23 @@ pub(super) fn plan_trial(graph: &ArenaGraph) -> Option<TrialPlan> {
         let mut dirty_lengths = base.length_always_dirty.clone();
         for &slot in &moved {
             moved_flag[slot] = true;
-            for &LengthDependency { term, bounds } in &base.length_by_slot[slot] {
-                if dirty_lengths[term] {
-                    continue;
-                }
-                dirty_lengths[term] = bounds.is_none_or(|bounds| {
-                    [base.slots[slot].active, current[slot].active]
-                        .into_iter()
-                        .any(|(position, size)| {
-                            position.is_some() && !bounds.excludes(position, size)
+            for &term in &base.length_by_slot[slot] {
+                dirty_lengths[term] = true;
+            }
+        }
+        for &slot in &moved {
+            let boxes = [base.slots[slot].active, current[slot].active];
+            for &RouteMembership { scope, position } in &base.routes.members_by_slot[slot] {
+                for scan in &base.routes.scans_by_scope[scope] {
+                    if !dirty_lengths[scan.term]
+                        && position < scan.reached
+                        && boxes.into_iter().any(|(position, size)| {
+                            position.is_some() && !scan.bounds.excludes(position, size)
                         })
-                });
+                    {
+                        dirty_lengths[scan.term] = true;
+                    }
+                }
             }
         }
         let changed = |node: NodeId| moved_flag.get(node.0 as usize).copied().unwrap_or(true);
@@ -633,7 +743,7 @@ fn excluded(bounds: Box2, other: Box2) -> bool {
 
 /// A trial's global score was computed.
 pub(super) fn trial(graph: &ArenaGraph, score: f64, plan: Option<TrialPlan>) {
-    let (nodes, terms) = terms_checked(graph, score, "trial");
+    let (nodes, terms) = terms_checked(graph, score, false);
     let current = geometry(graph, &nodes);
     STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -865,6 +975,14 @@ pub(super) fn report() {
             stats.near_dirty,
             stats.symmetry_neighbor_dirty,
             stats.symmetry_obstruction_dirty,
+        );
+        eprintln!(
+            "SWAP_SESSION_INDEX bases={} bases_reused={} route_prefixes={} route_memberships={} route_reached={}",
+            stats.bases,
+            stats.bases_reused,
+            stats.route_prefixes,
+            stats.route_memberships,
+            stats.route_reached,
         );
         eprintln!(
             "SWAP_SESSION_PREDICT trials={} terms={} length_reused={} symmetry_reused={} terms_reused={} length_missed={} symmetry_missed={} total_missed={}",

@@ -10,7 +10,7 @@
 use super::scoring_context::{ScoreContext, score_interval, score_poll};
 #[cfg(feature = "diagnostic-traces")]
 use super::swap_session_verify::{
-    SymmetryRead, record_route_obstruction, record_route_scan, record_symmetry_box,
+    SymmetryRead, limit_route_scan, record_route_scan, record_route_scope, record_symmetry_box,
     record_symmetry_scan, record_unresolved_length_read,
 };
 use super::*;
@@ -4472,6 +4472,8 @@ impl ArenaGraph {
                     scope,
                     tree_children_restored,
                 ));
+                #[cfg(feature = "diagnostic-traces")]
+                record_route_scope(scope, sets.last().unwrap().len());
                 let Some(parent) = scope else { break };
                 scope = self.nodes[parent.0 as usize].container;
                 if scope == ancestor {
@@ -5478,7 +5480,11 @@ impl ArenaGraph {
             && full_obstruction_inventory.is_none()
         {
             #[cfg(feature = "diagnostic-traces")]
-            record_route_scan(scan_bounds);
+            if cached_obstructions.is_some() {
+                record_unresolved_length_read();
+            } else {
+                record_route_scan(scan_bounds);
+            }
             let live_sets = if cached_obstructions.is_some() {
                 Vec::new()
             } else {
@@ -5499,11 +5505,6 @@ impl ArenaGraph {
                         Some(node),
                         obstruction_index
                     )?;
-                    // Include boxes rejected by the current bounds: a swap
-                    // can bring one into the route. The scan's unread suffix
-                    // stays irrelevant until a visited box changes the exit.
-                    #[cfg(feature = "diagnostic-traces")]
-                    record_route_obstruction(obstruction);
                     // Both predicates inspect the same live box after this item's
                     // poll. Keep its geometry through the ancestry checks.
                     let geometry = || {
@@ -5578,6 +5579,12 @@ impl ArenaGraph {
                     if (diagonal && corner_a_blocked && corner_b_blocked)
                         || (!diagonal && direct_blocked && alternate_route_blocked)
                     {
+                        #[cfg(feature = "diagnostic-traces")]
+                        if cached_obstructions.is_none() {
+                            // Include the blocker and all earlier slots,
+                            // even boxes that the current bounds filtered.
+                            limit_route_scan(set_index, obstruction_index + 1);
+                        }
                         break 'sets;
                     }
                 }

@@ -2657,6 +2657,10 @@ impl ArenaGraph {
                 // pointers; refresh flattened projected offsets before the
                 // next node's global score observes that committed state.
                 self.reconcile_projected_offsets_after_rollback();
+                #[cfg(feature = "diagnostic-traces")]
+                if swap_session_verify::enabled() {
+                    swap_session_verify::invalidate_base();
+                }
                 swap_made = true;
             }
         }
