@@ -47,6 +47,14 @@ impl LoopInspection {
         }
     }
 
+    pub(in crate::internal) fn loop_conflicts(&self) -> i64 {
+        self.loop_conflicts
+    }
+
+    pub(in crate::internal) fn improves(&self, before: &Self) -> bool {
+        self.loop_conflicts < before.loop_conflicts && self.preserves(before)
+    }
+
     /// Preserves checks every contact between two distinct pieces of painted
     /// geometry.
     pub(in crate::internal) fn preserves(&self, before: &Self) -> bool {

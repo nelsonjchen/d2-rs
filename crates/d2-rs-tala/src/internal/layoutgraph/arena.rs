@@ -181,6 +181,7 @@ impl ArenaGraph {
                         .get(id.0 as usize)
                         .cloned()
                         .flatten(),
+                    separate_loop_corners: false,
                     nears: NodeNearMap::allocated(),
                     herd_assignment: None,
                     container: node.parent,

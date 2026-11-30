@@ -2804,6 +2804,52 @@ fn hierarchy_recognition_preserves_distinct_abducted_endpoints() {
 }
 
 #[test]
+fn automatic_hierarchy_density_counts_only_direct_structural_incidences() {
+    // Five root nodes in three ranks have a density limit of six. The
+    // center's three structural edges still count when it also has loops.
+    let mut input = Graph::default();
+    let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|id| input.add_node(node(id, 50.0, 30.0)));
+    let connect = |input: &mut Graph, source, target| {
+        let edge = input.add_edge(Edge { source, target });
+        input.set_edge_arrows(
+            edge,
+            EdgeArrows {
+                source: false,
+                target: true,
+            },
+        );
+    };
+    for (source, target) in [(a, b), (b, c), (b, d), (e, c)] {
+        connect(&mut input, source, target);
+    }
+    let mut loops = input.clone();
+    for _ in 0..4 {
+        connect(&mut loops, b, b);
+    }
+    let mut arena = ArenaGraph::from_input(&loops);
+    arena.assign_automatic_hierarchies();
+    assert_eq!(arena.nodes[b.0 as usize].hierarchy.as_ref().unwrap().level(), 1);
+
+    // The same graph with a container in the center retains the degree cap.
+    // Promoted endpoints count at their direct peer. Spread seven redirected
+    // ends on the same leaf across two peers to keep both peers below the cap.
+    let mut child = node("b.leaf", 40.0, 30.0);
+    child.parent = Some(b);
+    let leaf = input.add_node(child);
+    let mut direct = input.clone();
+    for source in [a, a, a, e, e, e, e] {
+        connect(&mut input, source, leaf);
+        connect(&mut direct, source, b);
+    }
+    let mut arena = ArenaGraph::from_input(&input);
+    arena.assign_automatic_hierarchies();
+    assert_eq!(arena.nodes[b.0 as usize].hierarchy.as_ref().unwrap().level(), 1);
+    let mut arena = ArenaGraph::from_input(&direct);
+    arena.assign_automatic_hierarchies();
+    assert!(arena.nodes[b.0 as usize].hierarchy.is_none());
+}
+
+#[test]
 fn nested_descendants_do_not_trigger_branched_workflow_exception() {
     let mut input = Graph::default();
     let scope = input.add_node(node("scope", 300.0, 300.0));

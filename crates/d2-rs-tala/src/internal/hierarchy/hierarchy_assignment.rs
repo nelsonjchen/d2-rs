@@ -14,6 +14,7 @@ use std::cell::Cell;
 /// hierarchy/discovery.go maxAutomaticWorkflowNodes and maxAutomaticWorkflowEdges.
 const MAX_AUTOMATIC_WORKFLOW_NODES: usize = 128;
 const MAX_AUTOMATIC_WORKFLOW_EDGES: usize = 256;
+const MIN_PORT_CLEARANCE: f64 = 20.0;
 
 thread_local! {
     /// The pipeline's `hierarchy.Discovery`: (SkipDirectedSplitJoins,
@@ -489,10 +490,32 @@ impl ArenaGraph {
             return false;
         }
         let max_edges = (2.0 * (nodes.len() as f64).sqrt().ceil()) as usize;
-        if nodes
-            .iter()
-            .any(|node| self.nodes[node.0 as usize].edges.len() > max_edges)
-        {
+        let scope = self.active_node_container(component[0]);
+        // Go counts structural incidences after scope projection, then subtracts
+        // the redirected ends. The arena keeps the original endpoints, so only
+        // a direct end of an edge between distinct scope members counts. An
+        // eligible container's descendants have no structural internal edges.
+        if component.iter().any(|&node| {
+            self.nodes[node.0 as usize]
+                .edges
+                .read()
+                .iter()
+                .filter(|id| {
+                    let edge = &self.edge_records[id.0 as usize];
+                    if edge.from == edge.to {
+                        return false;
+                    }
+                    let other = if edge.from == node {
+                        edge.to
+                    } else {
+                        edge.from
+                    };
+                    self.direct_child_in_hierarchy_scope(other, scope)
+                        .is_some_and(|other| other != node)
+                })
+                .nth(max_edges)
+                .is_some()
+        }) {
             return false;
         }
         if !self.hierarchy_is_1_n_1(component, edges, rank) {
@@ -521,7 +544,6 @@ impl ArenaGraph {
     fn minimum_workflow_extent_fits(&self, component: &[NodeId], rank: &HierarchyRank) -> bool {
         const SIBLING_SPACING: f64 = 60.0;
         const CROSSING_SPACING: f64 = 50.0;
-        const MIN_PORT_CLEARANCE: f64 = 20.0;
         const MAX_GRAPH_SIZE: f64 = 30_000.0;
         // hierarchy.IsHorizontal(g.Nodes).
         let horizontal = component.first().is_some_and(|first| {
@@ -1057,9 +1079,12 @@ impl ArenaGraph {
         hierarchy_id: usize,
         rng: &mut go_rng::GoRng,
         compact_spacing: bool,
-    ) -> Option<HierarchyPlacementTrace> {
+        clear_loop_ranks: bool,
+    ) -> Result<Option<HierarchyPlacementTrace>, limits::Error> {
         let rng_draws_before_build = rng.draw_count();
-        let (roots, mut placement) = self.build_hierarchy_placement(hierarchy_id, rng)?;
+        let Some((roots, mut placement)) = self.build_hierarchy_placement(hierarchy_id, rng) else {
+            return Ok(None);
+        };
         let rng_draws_after_build = rng.draw_count();
         let horizontal = self.begin_hierarchy_direction(&roots);
         let (points, orders, alignments) =
@@ -1069,7 +1094,10 @@ impl ArenaGraph {
         }
         self.sync_hierarchy_containers(&roots);
         self.finish_hierarchy_direction(&roots, horizontal);
-        Some(HierarchyPlacementTrace {
+        if clear_loop_ranks {
+            self.clear_hierarchy_loop_ranks(&roots, horizontal)?;
+        }
+        Ok(Some(HierarchyPlacementTrace {
             hierarchy_id,
             roots,
             rng_draws_before_build,
@@ -1077,7 +1105,88 @@ impl ArenaGraph {
             rng_draws_after_placement: rng.draw_count(),
             orders,
             alignments,
-        })
+        }))
+    }
+
+    /// hierarchy/loop_clearance.go advances occupied ranks in drawing order
+    /// after the normal direction transforms. The envelope includes loop
+    /// offsets and body modifiers, as in Go's Node.BoundingBox(nil).
+    fn clear_hierarchy_loop_ranks(
+        &mut self,
+        roots: &[NodeId],
+        horizontal: bool,
+    ) -> Result<(), limits::Error> {
+        let context = gap_guard::ActiveContext::new();
+        let mut guard =
+            limits::WorkGuard::transaction(Some(&context), "PlaceHierarchiesTransactions")?;
+        let first = &self.nodes[roots[0].0 as usize];
+        let direction = self.directions.get(&first.container);
+        let reverse = if horizontal {
+            direction == Some(&crate::Direction::Left)
+        } else {
+            direction == Some(&crate::Direction::Up)
+        };
+        let mut levels = BTreeMap::<_, Vec<_>>::new();
+        for &node in roots {
+            guard.step()?;
+            let level = self.nodes[node.0 as usize]
+                .hierarchy
+                .as_ref()
+                .unwrap()
+                .level();
+            levels.entry(level).or_default().push(node);
+        }
+        let mut previous_end = f64::NEG_INFINITY;
+        let mut previous_had_loops = false;
+        let mut shift = 0.0_f64;
+        for nodes in levels.values() {
+            let mut start = f64::INFINITY;
+            let mut end = f64::NEG_INFINITY;
+            let mut has_loops = false;
+            for &node in nodes {
+                guard.step()?;
+                let item = &self.nodes[node.0 as usize];
+                let (low, high) =
+                    Self::positioned_node_body_bounds(item, self.position(node).unwrap(), true);
+                let (lo, hi) = if horizontal {
+                    (low.x, high.x)
+                } else {
+                    (low.y, high.y)
+                };
+                let (lo, hi) = if reverse { (-hi, -lo) } else { (lo, hi) };
+                start = start.min(lo);
+                end = end.max(hi);
+                has_loops |= item
+                    .loop_offsets
+                    .as_ref()
+                    .is_some_and(|offsets| !offsets.is_empty());
+            }
+            if has_loops || previous_had_loops {
+                shift = shift.max(previous_end + MIN_PORT_CLEARANCE - start);
+            }
+            previous_end = end + shift;
+            previous_had_loops = has_loops;
+            if shift == 0.0 {
+                continue;
+            }
+            let amount = if reverse { -shift } else { shift };
+            let (dx, dy) = if horizontal {
+                (amount, 0.0)
+            } else {
+                (0.0, amount)
+            };
+            for &node in nodes {
+                guard.step()?;
+                self.translate_owner_point(node, dx, dy);
+                if self.nodes[node.0 as usize].is_container {
+                    for child in self.descendants(node) {
+                        guard.step()?;
+                        self.translate_owner_point(child, dx, dy);
+                    }
+                }
+            }
+        }
+        guard.finish()
     }
 
     /// `iterContainersBFS` (hierarchy/placement.go:518–529): the hierarchy's

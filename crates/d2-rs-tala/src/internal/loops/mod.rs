@@ -307,7 +307,17 @@ fn edge_kind(edge: &ArenaEdge, source: bool) -> Option<String> {
     }
 }
 
-fn choose_slot<'a>(slots: &'a mut [LoopSlot], edge: &ArenaEdge) -> &'a mut LoopSlot {
+fn choose_slot<'a>(
+    slots: &'a mut [LoopSlot],
+    edge: &ArenaEdge,
+    separate_corners: bool,
+    loop_index: usize,
+) -> &'a mut LoopSlot {
+    if separate_corners {
+        // Use opposite corners first, then nest further loops at each corner.
+        let order = [0, 3, 1, 2];
+        return &mut slots[order[loop_index % order.len()]];
+    }
     let source_enabled = has_source_arrow(edge);
     let target_enabled = has_target_arrow(edge);
     let source_arrowhead = edge_kind(edge, true);
@@ -334,6 +344,18 @@ fn choose_slot<'a>(slots: &'a mut [LoopSlot], edge: &ArenaEdge) -> &'a mut LoopS
         })
         .unwrap_or(0);
     &mut slots[index]
+}
+
+fn can_separate_corners(graph: &ArenaGraph, node: NodeId, ordered: &[usize]) -> bool {
+    if !graph.nodes[node.0 as usize].separate_loop_corners || ordered.len() < 2 {
+        return false;
+    }
+    let first = &graph.edge_records[ordered[0]];
+    ordered[1..].iter().all(|&index| {
+        let edge = &graph.edge_records[index];
+        edge.source_arrowhead == first.source_arrowhead
+            && edge.target_arrowhead == first.target_arrowhead
+    })
 }
 
 fn bend_point(port: Point, side: PortSide, vertical_offset: f64, horizontal_offset: f64) -> Point {
@@ -413,7 +435,9 @@ pub(crate) fn self_loop_routes(
         graph.nodes[node.0 as usize].table_column_count,
     );
     let mut result = Vec::new();
-    for edge_index in ordered_self_loop_edges(graph, node) {
+    let ordered = ordered_self_loop_edges(graph, node);
+    let separate_corners = can_separate_corners(graph, node, &ordered);
+    for (loop_index, edge_index) in ordered.into_iter().enumerate() {
         let edge = &graph.edge_records[edge_index];
         if let Some((route, ports)) = row_lanes
             .as_mut()
@@ -422,7 +446,7 @@ pub(crate) fn self_loop_routes(
             result.push((edge_index, route, ports));
             continue;
         }
-        let slot = choose_slot(&mut slots, edge);
+        let slot = choose_slot(&mut slots, edge, separate_corners, loop_index);
         let route = route_slot(slot);
         let (vertical, horizontal) = compute_edge_offset(edge, &route);
         slot.vertical_offset = vertical;
@@ -549,8 +573,12 @@ pub(crate) fn self_loop_routes_selected<'a>(
             .sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     let mut result = Vec::new();
+    let separate_corners = can_separate_corners(graph, node, &ordered);
+    let mut loop_count = 0;
     for edge_index in ordered {
         let moving = selected(edge_index);
+        let loop_index = loop_count;
+        loop_count += usize::from(moving);
         let edge = &graph.edge_records[edge_index];
         if let Some((route, ports)) = row_lanes
             .as_mut()
@@ -562,7 +590,7 @@ pub(crate) fn self_loop_routes_selected<'a>(
         if !moving {
             continue;
         }
-        let slot = choose_slot(&mut slots, edge);
+        let slot = choose_slot(&mut slots, edge, separate_corners, loop_index);
         let route = route_slot(slot);
         let (vertical, horizontal) = compute_edge_offset(edge, &route);
         slot.vertical_offset = vertical;
@@ -592,7 +620,61 @@ pub(super) fn self_loop_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Edge, EdgeArrows, EdgeTableColumns, Engine, Node};
+    use crate::{
+        ArrowheadLabel, Edge, EdgeArrowheadLabels, EdgeArrows, EdgeTableColumns, Engine, Node,
+    };
+
+    #[test]
+    fn selected_seed_separates_compatible_loop_arrowhead_labels() {
+        // Go's TestSelfLoopArrowheadLabelsUseSeparatePorts sends the two
+        // target labels to opposite corners of the same rectangular host.
+        let mut graph = Graph::default();
+        let api = graph.add_node(Node::new(
+            "api",
+            Size {
+                width: 67.0,
+                height: 66.0,
+            },
+        ));
+        let loops = [("request", 65.0), ("reply", 44.0)].map(|(text, width)| {
+            let edge = graph.add_edge(Edge {
+                source: api,
+                target: api,
+            });
+            graph.set_edge_arrows(
+                edge,
+                EdgeArrows {
+                    source: false,
+                    target: true,
+                },
+            );
+            graph.set_edge_arrowhead_labels(
+                edge,
+                EdgeArrowheadLabels {
+                    source: None,
+                    target: Some(ArrowheadLabel {
+                        text: text.into(),
+                        size: Size {
+                            width,
+                            height: 20.0,
+                        },
+                        color: None,
+                    }),
+                },
+            );
+            edge
+        });
+        let options = LayoutOptions {
+            seeds: vec![1],
+            ..LayoutOptions::default()
+        };
+        let result = Engine.layout(&graph, &options).unwrap();
+        let top = result.routes[&loops[0]].last().unwrap();
+        let bottom = result.routes[&loops[1]].last().unwrap();
+        let host = result.boxes[&api];
+        assert_eq!(top.y, host.origin.y);
+        assert_eq!(bottom.y, host.bottom());
+    }
 
     #[test]
     fn selected_table_row_loop_leaves_room_for_the_frozen_lane() {

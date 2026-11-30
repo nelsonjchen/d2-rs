@@ -30,6 +30,7 @@ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[derive(Clone, Copy, Default)]
 struct SeedAttemptOptions<'a> {
     compact_spacing: bool,
+    loop_clearance: bool,
     port_sizing: Option<&'a port_sizing::PortSizing>,
     orientation: Option<OrientationTrial>,
 }
@@ -201,6 +202,16 @@ fn layout_snapshot_attempt(
     if let Some(port_sizing) = options.port_sizing {
         port_sizing.reserve(&mut pipeline.graph);
     }
+    if options.loop_clearance {
+        // loops.EnableSeparateCorners marks only original loop hosts.
+        for index in pipeline.graph.member_edge_indices() {
+            cancellation_boundary!();
+            let edge = &pipeline.graph.edge_records[index];
+            if edge.from == edge.to {
+                pipeline.graph.nodes[edge.from.0 as usize].separate_loop_corners = true;
+            }
+        }
+    }
     pipeline.run_prescale();
     cancellation_boundary!();
     pipeline.trace_node_stage("Prescale");
@@ -221,7 +232,13 @@ fn layout_snapshot_attempt(
     pipeline.trace_node_stage("PreprocessTrees");
     stage_boundary!("PreprocessTrees");
     pipeline.run_preprocess_containers();
-    pipeline.run_preprocess_hierarchies_with_spacing(options.compact_spacing);
+    if let Err(error) = pipeline
+        .run_preprocess_hierarchies_with_spacing(options.compact_spacing, options.loop_clearance)
+    {
+        let mut snapshot = pipeline.snapshot(requested_stage);
+        snapshot.layout_error = Some(error);
+        return snapshot;
+    }
     cancellation_boundary!();
     pipeline.trace_node_stage("PreprocessHierarchies");
     stage_boundary!("PreprocessHierarchies");
@@ -2144,6 +2161,60 @@ fn build_compact_hierarchy_candidate(
     Ok(Some(candidate))
 }
 
+fn build_loop_clearance_candidate(
+    input: &std::sync::Arc<Graph>,
+    incumbent: &SeedCandidate<SeedLayout>,
+    compact_spacing: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
+    let graph = &incumbent.value.graph;
+    if !graph
+        .member_edges()
+        .any(|edge| edge.from == edge.to && !edge.is_invisible())
+    {
+        return Ok(None);
+    }
+    let inspect = |graph| {
+        with_cancellation(cancellation, || {
+            quality::inspect_loop_clearance(
+                graph,
+                OwnerGraphId(0),
+                &gap_guard::ActiveContext::new(),
+            )
+        })
+        .map_err(|error| LayoutError::EngineValidation(error.to_string()))
+    };
+    let before = inspect(graph)?;
+    if before.loop_conflicts() == 0 {
+        return Ok(None);
+    }
+    let input = std::sync::Arc::clone(input);
+    let worker_cancellation = cancellation.cloned();
+    let mut candidate = race_seed_candidates_with_cancellation(
+        &[incumbent.seed],
+        1,
+        cancellation.cloned(),
+        move |_, seed| {
+            layout_result_for_seed(
+                &input,
+                seed,
+                worker_cancellation.as_ref(),
+                SeedAttemptOptions {
+                    compact_spacing,
+                    loop_clearance: true,
+                    ..SeedAttemptOptions::default()
+                },
+            )
+        },
+    )?
+    .winner;
+    if !inspect(&candidate.value.graph)?.improves(&before) {
+        return Ok(None);
+    }
+    candidate.index = incumbent.index;
+    Ok(Some(candidate))
+}
+
 fn race_seed_layouts(
     input: &Graph,
     seeds: &[i64],
@@ -2208,6 +2279,7 @@ fn race_seed_layouts(
     })? {
         winner = proposal;
     }
+    let refine_routes = routing::supports_route_refinements(&input);
     // D2 performs one deterministic rigid-container trial only after the
     // ordinary seed race has selected its incumbent. It is deliberately
     // outside the worker closure: running it per seed would consume a new
@@ -2224,15 +2296,31 @@ fn race_seed_layouts(
         })? {
             winner = refined;
         }
-    } else if let Some(compact) = consider_optional_proposal(cancellation.as_ref(), || {
-        build_compact_hierarchy_candidate(&input, &winner, cancellation.as_ref())
-    })? {
-        winner = compact;
+    } else {
+        let compact = consider_optional_proposal(cancellation.as_ref(), || {
+            build_compact_hierarchy_candidate(&input, &winner, cancellation.as_ref())
+        })?;
+        let compact_spacing = compact.is_some();
+        if let Some(compact) = compact {
+            winner = compact;
+        }
+        if refine_routes
+            && let Some(clearance) = consider_optional_proposal(cancellation.as_ref(), || {
+                build_loop_clearance_candidate(
+                    &input,
+                    &winner,
+                    compact_spacing,
+                    cancellation.as_ref(),
+                )
+            })?
+        {
+            winner = clearance;
+        }
     }
     // layout.go: orderEquivalentBranchSlots precedes refineSelectedRoutes.
     let (slot_nodes, slot_edges) =
         sibling_order::order_equivalent_branch_slots(&input, &mut winner.value.graph)?;
-    let routes_refined = routing::supports_route_refinements(&input)
+    let routes_refined = refine_routes
         && consider_optional_proposal(cancellation.as_ref(), || {
             with_cancellation(cancellation.as_ref(), || {
                 routing::refine_selected_routes(&mut winner.value.graph, winner.seed).map(Some)

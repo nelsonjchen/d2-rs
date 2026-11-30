@@ -9670,10 +9670,15 @@ impl Pipeline {
 
     #[cfg(test)]
     pub(super) fn run_preprocess_hierarchies(&mut self) {
-        self.run_preprocess_hierarchies_with_spacing(false);
+        self.run_preprocess_hierarchies_with_spacing(false, false)
+            .expect("ordinary hierarchy placement");
     }
 
-    pub(super) fn run_preprocess_hierarchies_with_spacing(&mut self, compact_spacing: bool) {
+    pub(super) fn run_preprocess_hierarchies_with_spacing(
+        &mut self,
+        compact_spacing: bool,
+        clear_loop_ranks: bool,
+    ) -> Result<(), LayoutError> {
         // D2 v0.9.0 hierarchy.Assign has no RNG parameter; only hierarchy.Place
         // receives the pipeline's hierarchy-placement stream.
         self.graph.assign_forced_hierarchies();
@@ -9687,11 +9692,23 @@ impl Pipeline {
         // Assign publishes the automatic and forced memberships before the
         // source Place traversal consumes the shared hierarchy-placement RNG.
         for hierarchy_id in hierarchy_ids {
-            if let Some(trace) = self.graph.apply_hierarchy_placement_traced(
-                hierarchy_id,
-                &mut self.hierarchy_rng,
-                compact_spacing,
-            ) {
+            if let Some(trace) = self
+                .graph
+                .apply_hierarchy_placement_traced(
+                    hierarchy_id,
+                    &mut self.hierarchy_rng,
+                    compact_spacing,
+                    clear_loop_ranks,
+                )
+                .map_err(|error| {
+                    container_orientation::layout_error_for_work(
+                        error,
+                        self.seed,
+                        "PlaceHierarchiesTransactions",
+                        limits::MAX_TRANSACTION_WORK_UNITS,
+                    )
+                })?
+            {
                 self.hierarchy_placements.push(trace);
             }
         }
@@ -9708,6 +9725,7 @@ impl Pipeline {
             );
         }
         self.completed_stages.push(Stage::PreprocessHierarchies);
+        Ok(())
     }
 
     pub(super) fn run_preprocess_hubs(&mut self) {

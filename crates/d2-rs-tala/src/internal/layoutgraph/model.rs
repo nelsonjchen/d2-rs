@@ -741,6 +741,8 @@ pub(super) struct ArenaNode {
     pub is_3d: bool,
     pub is_multiple: bool,
     pub icon_position: Option<LabelPosition>,
+    /// Marked on the private graph of a selected-seed loop-clearance trial.
+    pub(super) separate_loop_corners: bool,
 }
 
 // Debug keeps the declaration order this struct had before its fields were
@@ -866,6 +868,7 @@ impl Clone for ArenaNode {
             scope_translation_materialized,
             edges,
             loop_offsets,
+            separate_loop_corners,
             nears,
             herd_assignment,
             container,
@@ -926,6 +929,7 @@ impl Clone for ArenaNode {
         *scope_translation_materialized = source.scope_translation_materialized;
         edges.clone_from(&source.edges);
         loop_offsets.clone_from(&source.loop_offsets);
+        *separate_loop_corners = source.separate_loop_corners;
         nears.clone_from(&source.nears);
         herd_assignment.clone_from(&source.herd_assignment);
         *container = source.container;
@@ -995,6 +999,7 @@ impl ArenaNode {
             label_text_present: false,
             force_hierarchy: false,
             has_icon: false,
+            separate_loop_corners: false,
             layout_margins: Insets::uniform(0.0),
             loop_offsets: None,
             edges: IncidentEdges::default(),
@@ -1087,6 +1092,7 @@ impl ArenaNode {
             scope_translation_materialized: self.scope_translation_materialized,
             edges,
             loop_offsets: self.loop_offsets.clone(),
+            separate_loop_corners: self.separate_loop_corners,
             nears,
             herd_assignment: self.herd_assignment.clone(),
             container: self.container,
