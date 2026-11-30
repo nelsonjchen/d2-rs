@@ -72,6 +72,32 @@ thread_local! {
     // Keep the public cancellation handle out of every recovered function
     // signature while still making those guards observe the caller's token.
     static ACTIVE_CANCELLATION: RefCell<Option<CancellationToken>> = const { RefCell::new(None) };
+    // The installed token's cause cell (CancellationToken::reason_cell), or
+    // null. Scoring polls read it on every call; going through the RefCell
+    // and the token's Arc cost several times the load itself. It points into
+    // the state that the token in ACTIVE_CANCELLATION keeps alive, and is
+    // replaced and restored together with it.
+    static ACTIVE_REASON: std::cell::Cell<*const std::sync::atomic::AtomicU8> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// The installed token's cause, loaded as CancellationToken::error loads it.
+#[inline]
+fn active_reason() -> Option<u8> {
+    let reason = ACTIVE_REASON.with(std::cell::Cell::get);
+    #[cfg(feature = "diagnostic-traces")]
+    if trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+        let installed = ACTIVE_CANCELLATION.with(|active| {
+            active.borrow().as_ref().map_or(std::ptr::null(), |token| {
+                std::ptr::from_ref(token.reason_cell())
+            })
+        });
+        assert_eq!(installed, reason, "cached cancellation cause cell");
+    }
+    // SAFETY: a non-null pointer names the cause cell of the token installed
+    // in ACTIVE_CANCELLATION on this thread, whose Arc keeps it alive until
+    // with_cancellation restores both.
+    (!reason.is_null()).then(|| unsafe { &*reason }.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// Runs a layout operation with a cancellation token installed for this
@@ -80,39 +106,39 @@ pub(crate) fn with_cancellation<T>(
     token: Option<&CancellationToken>,
     operation: impl FnOnce() -> T,
 ) -> T {
-    struct RestoreCancellation(Option<CancellationToken>);
+    struct RestoreCancellation(
+        Option<CancellationToken>,
+        *const std::sync::atomic::AtomicU8,
+    );
     impl Drop for RestoreCancellation {
         fn drop(&mut self) {
+            // Restore the cause pointer before the token that keeps it alive.
+            ACTIVE_REASON.with(|reason| reason.set(self.1));
             ACTIVE_CANCELLATION.with(|active| {
                 active.replace(self.0.take());
             });
         }
     }
-    let restore =
-        RestoreCancellation(ACTIVE_CANCELLATION.with(|active| active.replace(token.cloned())));
+    let previous = ACTIVE_CANCELLATION.with(|active| active.replace(token.cloned()));
+    let reason = token.map_or(std::ptr::null(), |token| {
+        std::ptr::from_ref(token.reason_cell())
+    });
+    let restore = RestoreCancellation(previous, ACTIVE_REASON.with(|cell| cell.replace(reason)));
     let result = operation();
     drop(restore);
     result
 }
 
 /// Returns whether the current layout call has been canceled.
+#[inline]
 pub(crate) fn cancellation_requested() -> bool {
-    ACTIVE_CANCELLATION.with(|active| {
-        active
-            .borrow()
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-    })
+    active_reason().is_some_and(|reason| reason != 0)
 }
 
 /// Returns the Go-context-shaped `Done` state for production work guards.
+#[inline]
 pub(crate) fn cancellation_done() -> Option<bool> {
-    ACTIVE_CANCELLATION.with(|active| {
-        active
-            .borrow()
-            .as_ref()
-            .map(CancellationToken::is_cancelled)
-    })
+    active_reason().map(|reason| reason != 0)
 }
 
 /// Returns a clone of the caller's cancellation handle for work that crosses
@@ -124,6 +150,7 @@ pub(crate) fn current_cancellation() -> Option<CancellationToken> {
 }
 
 /// Returns the context cause expected by the recovered work guards.
+#[inline]
 pub(crate) fn cancellation_error() -> Option<limits::ContextError> {
     match cancellation_layout_error()? {
         LayoutError::DeadlineExceeded => Some(limits::ContextError::DeadlineExceeded),
@@ -132,8 +159,9 @@ pub(crate) fn cancellation_error() -> Option<limits::ContextError> {
 }
 
 /// The caller's typed context error at the current engine boundary.
+#[inline]
 pub(crate) fn cancellation_layout_error() -> Option<LayoutError> {
-    ACTIVE_CANCELLATION.with(|active| active.borrow().as_ref().and_then(CancellationToken::error))
+    active_reason().and_then(CancellationToken::error_for_reason)
 }
 
 /// Checks the current cancellation request at a publication boundary.

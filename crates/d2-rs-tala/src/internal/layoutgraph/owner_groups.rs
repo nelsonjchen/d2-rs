@@ -44,6 +44,15 @@ impl SharedOwnerGroupMapField {
     pub(super) fn entries(&self) -> Vec<(Option<NodeId>, Option<OwnerGroupId>)> {
         self.0.read().expect("graph group map field").entries()
     }
+    /// Append the current map's keys without retaining its header: the
+    /// borrowed form of `header().append_keys`, which clones (and drops) the
+    /// shared allocation's reference count on every call.
+    pub(super) fn append_keys(&self, keys: &mut Vec<Option<NodeId>>) {
+        self.0
+            .read()
+            .expect("graph group map field")
+            .append_keys(keys);
+    }
     pub(super) fn delete(&self, key: Option<NodeId>) {
         self.header().delete(key);
     }

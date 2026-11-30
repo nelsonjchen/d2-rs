@@ -193,7 +193,24 @@ impl CancellationToken {
     /// Returns the original context cause, once cancellation is observed.
     #[must_use]
     pub fn error(&self) -> Option<LayoutError> {
-        match self.state.reason.load(AtomicOrdering::Acquire) {
+        Self::error_for_reason(self.state.reason.load(AtomicOrdering::Acquire))
+    }
+
+    /// The atomic cause that `is_cancelled` and `error` load. A hot polling
+    /// path may keep a pointer to it while a clone of this token is alive,
+    /// and load it with `Acquire` exactly as those methods do.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reason_cell(&self) -> &AtomicU8 {
+        &self.state.reason
+    }
+
+    /// `error` for a cause loaded from `reason_cell`.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn error_for_reason(reason: u8) -> Option<LayoutError> {
+        match reason {
             1 => Some(LayoutError::Cancelled),
             2 => Some(LayoutError::DeadlineExceeded),
             _ => None,

@@ -331,6 +331,28 @@ impl ArenaGraph {
             },
         })
     }
+    /// `append_owner_group_map_keys(&owner_graph_group_map(receiver, kind)?, keys)`
+    /// without materializing the map handle. A freshly built handle always
+    /// names this arena and member scope, so its validation cannot fail; Go
+    /// reads `g.Clusters` in place. Scoring workers call this per node, and
+    /// the handle's reference-count traffic contended across them.
+    pub(super) fn append_owner_graph_group_keys(
+        &self,
+        receiver: OwnerGraphId,
+        kind: OwnerGroupKind,
+        keys: &mut Vec<Option<NodeId>>,
+    ) -> Result<(), OwnerTopologyError> {
+        let view = self
+            .owner_graph_view(receiver)
+            .ok_or(OwnerTopologyError::UnknownGraph(receiver))?;
+        // owner_graph_group_map unwraps the arena identity.
+        self.topology_arena_id().unwrap();
+        match kind {
+            OwnerGroupKind::Cluster => view.clusters.append_keys(keys),
+            OwnerGroupKind::Sequence => view.sequences.append_keys(keys),
+        }
+        Ok(())
+    }
     pub(super) fn allocate_owner_group_map(
         &mut self,
         kind: OwnerGroupKind,

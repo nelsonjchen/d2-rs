@@ -38,6 +38,13 @@ pub(super) trait Context {
         false
     }
 
+    /// True when a poll cannot change graph geometry or topology (it can
+    /// only notice a cancellation), so a pure check may read every node's
+    /// bounds once instead of after each poll.
+    fn polls_cannot_move_nodes(&self) -> bool {
+        self.polls_runtime_cancellation()
+    }
+
     /// None corresponds to Go's nil Done channel; Some tests a cached channel.
     fn done(&self) -> Option<bool>;
     fn error(&self) -> Option<ContextError>;
@@ -601,6 +608,12 @@ impl<'a> WorkGuard<'a> {
         Ok(guard)
     }
 
+    /// Rewinds the consumed work, so a verify mode can rerun a pure check
+    /// from the same budget.
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) fn verify_restore_used(&mut self, used: i64) {
+        self.set_used(used);
+    }
     fn set_used(&mut self, used: i64) {
         if let Some(transaction) = &self.transaction {
             transaction.used.set(used);

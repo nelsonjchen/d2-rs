@@ -73,7 +73,9 @@ pub(super) fn mirror_known(
         return;
     };
     // With D2RS_VERIFY_SIZED_QUIET, a remembered completeness is checked.
-    if known.complete && super::quiet::verify() {
+    if known.complete
+        && (super::quiet::verify() || crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF"))
+    {
         assert!(
             complete_position_projection(workspace, session, true),
             "mirror: a complete position projection became incomplete within a candidate loop"
@@ -81,10 +83,20 @@ pub(super) fn mirror_known(
     }
     if known.complete || complete_position_projection(workspace, session, true) {
         known.complete = true;
-        publish_positions(workspace, session);
+        if let Some(locals) = &known.moved_locals {
+            publish_moved_positions(workspace, session, locals);
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+                verify_positions_published(workspace, session);
+            }
+        } else {
+            publish_positions(workspace, session);
+            known.moved_locals = Some(moved_local_nodes(session, &known.captured));
+        }
         if let Some(slots) = &known.moved_external {
             publish_moved_external_positions(workspace, session, slots);
-            if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW")
+                || crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF")
+            {
                 verify_external_positions_published(workspace, session);
             }
         } else {
@@ -105,6 +117,9 @@ pub(super) struct KnownMirror {
     complete: bool,
     captured: Vec<NodeId>,
     moved_external: Option<Vec<ExternalSlot>>,
+    // After the first complete publication: the workspace nodes whose owner
+    // position a translation of `captured` can change (moved_local_nodes).
+    moved_locals: Option<Vec<NodeId>>,
 }
 
 impl KnownMirror {
@@ -113,7 +128,15 @@ impl KnownMirror {
             complete: false,
             captured: captured.into_iter().collect(),
             moved_external: None,
+            moved_locals: None,
         }
+    }
+
+    /// The caller has just found the projection complete (the admission of
+    /// `owner_edge_score_with_inert_external`) in the state this loop starts
+    /// from; only translations of `captured` follow, so it stays complete.
+    pub(super) fn seed_complete(&mut self) {
+        self.complete = true;
     }
 }
 
@@ -240,6 +263,70 @@ fn complete_position_projection(
         // translate_node_with_children only translates Some external points.
         // Inline points must all remain explicit, as before.
         && session.current_mapping().nodes().iter().all(|&node| session.owner().position(node).is_some())
+}
+
+/// Workspace nodes whose canonical owner position a translation of
+/// `captured` changes: a captured node itself, or one bound to the same
+/// TopLeft allocation as a captured node (as moved_external_slots). Every
+/// other workspace box already holds its owner's position after a complete
+/// publication, and publishing writes only the written node's own slot
+/// (`set_position` gives a bound point a fresh cell), so republishing them
+/// would rewrite identical values.
+fn moved_local_nodes(session: &OwnerScoreSession<'_>, captured: &[NodeId]) -> Vec<NodeId> {
+    let owner = session.owner();
+    let captured_cells = captured
+        .iter()
+        .filter_map(|&node| owner.owner_bound_point_allocation(node))
+        .collect::<Vec<_>>();
+    session
+        .current_mapping()
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|&(_, &canonical)| {
+            captured.contains(&canonical)
+                || owner
+                    .owner_bound_point_allocation(canonical)
+                    .is_some_and(|cell| captured_cells.contains(&cell))
+        })
+        .map(|(index, _)| NodeId(index as u32))
+        .collect()
+}
+
+/// `publish_positions` restricted to `locals`, in the same order.
+fn publish_moved_positions(
+    workspace: &mut ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+    locals: &[NodeId],
+) {
+    let mapping = session.current_mapping().nodes();
+    for &local in locals {
+        match session.owner().position(mapping[local.0 as usize]) {
+            Some(point) => workspace.set_position(local, point),
+            None => workspace.clear_position(local),
+        }
+    }
+}
+
+/// D2RS_VERIFY_UX_PERF: after an incremental publication, the complete
+/// walk would change no workspace position.
+fn verify_positions_published(workspace: &ArenaGraph, session: &OwnerScoreSession<'_>) {
+    let bits = |point: Option<crate::Point>| point.map(|p| (p.x.to_bits(), p.y.to_bits()));
+    for (index, &canonical) in session.current_mapping().nodes().iter().enumerate() {
+        let local = NodeId(index as u32);
+        let expected = session.owner().position(canonical);
+        let record = &workspace.nodes[index];
+        assert_eq!(
+            bits(workspace.position(local)),
+            bits(expected),
+            "ux: incremental publication missed workspace node {}",
+            record.tala_id
+        );
+        if let Some(point) = expected {
+            assert_eq!(bits(Some(record.rect.origin)), bits(Some(point)));
+            assert!(record.unpositioned_scope_translation.is_none());
+        }
+    }
 }
 
 fn publish_positions(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>) {

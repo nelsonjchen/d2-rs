@@ -6,11 +6,21 @@ use crate::internal::owner_groups::OwnerGroupKind;
 use d2_rs_core::stable_sort::StableSort;
 const NIL: &str = "runtime error: invalid memory address or nil pointer dereference";
 type PairSet = BTreeSet<(NodeId, NodeId)>;
+
+/// `D2RS_VERIFY_COMMIT_VALIDATION=1` (diagnostic builds) runs the per-read
+/// commit validation beside the stable-context one and asserts equal results
+/// and equal work.
+#[cfg(feature = "diagnostic-traces")]
+fn verify_commit_validation() -> bool {
+    crate::internal::trace_env_enabled("D2RS_VERIFY_COMMIT_VALIDATION")
+}
 #[derive(Clone)]
 pub(in crate::internal) struct CommitState {
     order: Vec<PackingNodeRef>,
     geometry: crate::internal::IdHashMap<PackingNodeRef, (Option<Point>, Size)>,
     has_fixed: bool,
+    /// `geometry` by `order` index, built on first use.
+    ordered: std::sync::OnceLock<Vec<Option<(Option<Point>, Size)>>>,
 }
 impl CommitState {
     pub(in crate::internal) fn begin_capture(graph: &ArenaGraph) -> Self {
@@ -18,6 +28,7 @@ impl CommitState {
             order: primary(graph),
             geometry: Default::default(),
             has_fixed: false,
+            ordered: Default::default(),
         }
     }
     pub(in crate::internal) fn record_geometry(
@@ -27,7 +38,16 @@ impl CommitState {
     ) {
         let (point, size, metadata) = graph.packing_bounds_geometry(node);
         self.geometry.insert(node, (point, size));
+        self.ordered.take();
         self.has_fixed |= metadata.is_some_and(|node| node.fixed_top_left.is_some());
+    }
+    fn ordered_geometry(&self) -> &[Option<(Option<Point>, Size)>] {
+        self.ordered.get_or_init(|| {
+            self.order
+                .iter()
+                .map(|n| self.geometry.get(n).copied())
+                .collect()
+        })
     }
     pub(super) fn capture(graph: &ArenaGraph, state: &PackingState) -> Self {
         let order = primary(graph);
@@ -35,6 +55,7 @@ impl CommitState {
             order,
             geometry: state.commit_geometry.clone(),
             has_fixed: state.captured_has_fixed,
+            ordered: Default::default(),
         }
     }
 }
@@ -136,6 +157,7 @@ fn finite_bounds(p: Point, s: Size) -> bool {
 fn candidates(
     graph: &ArenaGraph,
     nodes: &[PackingNodeRef],
+    geometry: &[(Option<Point>, Size)],
     dirty: &[bool],
     dirty_only: bool,
     operation_context: Option<&dyn limits::Context>,
@@ -147,14 +169,6 @@ fn candidates(
         ));
     }
     let mut result = vec![Vec::new(); nodes.len()];
-    // Each node's bounds, read once; the graph is not mutated here.
-    let geometry = nodes
-        .iter()
-        .map(|&n| {
-            let (point, size, _) = graph.packing_bounds_geometry(n);
-            (point, size)
-        })
-        .collect::<Vec<_>>();
     let interacts_at = |i: usize, j: usize| {
         if nodes[i] == nodes[j] {
             return false;
@@ -391,6 +405,63 @@ fn exceptions(
     }
     Ok(result)
 }
+/// exceptions() as a sorted list in `out`, with the same work units: the
+/// descendant walk and ancestry walk are those of exceptions(), and each
+/// retained exception is charged as its set insertion was.
+fn exception_list(
+    graph: &ArenaGraph,
+    node: PackingNodeRef,
+    out: &mut Vec<PackingNodeRef>,
+    guard: &mut limits::WorkGuard<'_>,
+) -> Result<(), limits::Error> {
+    out.clear();
+    let is_vessel = graph
+        .sequences
+        .iter()
+        .enumerate()
+        .any(|(i, _)| graph.packing_vessel(false, i) == node)
+        || graph
+            .clusters
+            .iter()
+            .enumerate()
+            .any(|(i, _)| graph.packing_vessel(true, i) == node);
+    let is_container = physical(node).is_some_and(|n| graph.nodes[n.0 as usize].is_container);
+    if is_container || is_vessel {
+        out.extend(descendants(graph, node, guard)?);
+    }
+    let needs = graph.packing_raw_container(node).is_some()
+        || raw_group(graph, node, OwnerGroupKind::Cluster)
+        || raw_group(graph, node, OwnerGroupKind::Sequence);
+    if needs {
+        let mut seen = BTreeSet::new();
+        let mut current = Some(node);
+        let start = out.len();
+        while let Some(n) = current {
+            guard.step()?;
+            if !seen.insert(n) {
+                return Err(limits::Error::Invalid(
+                    "layout invariant violated: cycle in transaction ancestry".into(),
+                ));
+            }
+            if seen.len() > 10000 {
+                return Err(limits::Error::Invalid(
+                    "layout invariant violated: transaction ancestry exceeds node limit".into(),
+                ));
+            }
+            if n != node {
+                out.push(n)
+            }
+            current = parent(graph, n, false);
+        }
+        guard.finish()?;
+        for _ in start..out.len() {
+            guard.step()?;
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+    Ok(())
+}
 fn delta(
     graph: &ArenaGraph,
     a: PackingNodeRef,
@@ -519,6 +590,247 @@ impl CommitState {
     ) -> Result<bool, limits::Error> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(TransactionValidate);
+        // A context whose polls only notice cancellation cannot move a node
+        // (Go's poll.done != nil fast paths). Any other context may change
+        // geometry through a retained point handle and keeps the per-read
+        // path.
+        let stable = guard.context().polls_cannot_move_nodes()
+            && operation_context.is_none_or(|context| context.polls_cannot_move_nodes());
+        if !stable {
+            return self.validate_legacy(
+                graph,
+                overlaps,
+                exact_overlaps,
+                ignore_container_escape,
+                operation_context,
+                guard,
+            );
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if verify_commit_validation() {
+            let start = guard.used();
+            let legacy = self.validate_legacy(
+                graph,
+                overlaps,
+                exact_overlaps,
+                ignore_container_escape,
+                operation_context,
+                guard,
+            );
+            let legacy_used = guard.used();
+            guard.verify_restore_used(start);
+            let stable = self.validate_stable(
+                graph,
+                overlaps,
+                exact_overlaps,
+                ignore_container_escape,
+                operation_context,
+                guard,
+            );
+            // A live token can be canceled between the two validations; each
+            // then legitimately stops at a different poll. Only completed
+            // validations are comparable.
+            let cancelled = |result: &Result<bool, limits::Error>| {
+                matches!(result, Err(limits::Error::Context { .. }))
+            };
+            if cancelled(&legacy) || cancelled(&stable) {
+                return stable;
+            }
+            assert_eq!(
+                format!("{legacy:?}"),
+                format!("{stable:?}"),
+                "D2RS_VERIFY_COMMIT_VALIDATION: stable commit validation result differs"
+            );
+            assert_eq!(
+                legacy_used,
+                guard.used(),
+                "D2RS_VERIFY_COMMIT_VALIDATION: stable commit validation work differs"
+            );
+            return stable;
+        }
+        self.validate_stable(
+            graph,
+            overlaps,
+            exact_overlaps,
+            ignore_container_escape,
+            operation_context,
+            guard,
+        )
+    }
+    /// validate_legacy for a context whose polls cannot move a node: every
+    /// node's bounds are read once (the graph is borrowed shared), the
+    /// captured geometry is read by order index, the structural loop skips
+    /// the parent walk when no fixed origin exists (Go's onlyFixedTopLeft),
+    /// and overlap exceptions are a sorted list. Work units and polls are
+    /// those of validate_legacy, in the same order.
+    fn validate_stable(
+        &self,
+        graph: &ArenaGraph,
+        overlaps: &PairSet,
+        exact_overlaps: &PairSet,
+        ignore_container_escape: bool,
+        operation_context: Option<&dyn limits::Context>,
+        guard: &mut limits::WorkGuard<'_>,
+    ) -> Result<bool, limits::Error> {
+        let nodes = primary(graph);
+        let same_order = nodes == self.order;
+        let mut metas = Vec::with_capacity(nodes.len());
+        let geometry = nodes
+            .iter()
+            .map(|&n| {
+                let (point, size, meta) = graph.packing_bounds_geometry(n);
+                metas.push(meta);
+                (point, size)
+            })
+            .collect::<Vec<_>>();
+        let mut dirty = vec![true; nodes.len()];
+        let mut changed_nodes = vec![false; graph.nodes.len()];
+        let mut changed = crate::internal::IdHashSet::default();
+        if same_order {
+            let original = self.ordered_geometry();
+            for (i, &n) in nodes.iter().enumerate() {
+                guard.step()?;
+                guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
+                let (p, s) = geometry[i];
+                dirty[i] = original[i].is_none_or(|(op, os)| op != p || os != s);
+                if dirty[i] {
+                    match n {
+                        PackingNodeRef::Node(id) if (id.0 as usize) < changed_nodes.len() => {
+                            changed_nodes[id.0 as usize] = true;
+                        }
+                        _ => {
+                            changed.insert(n);
+                        }
+                    }
+                }
+            }
+            guard.finish()?;
+        }
+        let mut origins = BTreeMap::new();
+        if self.has_fixed {
+            for (i, &n) in nodes.iter().enumerate() {
+                guard.step()?;
+                guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
+                if let (Some(p), Some(f)) = (geometry[i].0, metas[i].and_then(|m| m.fixed_top_left))
+                {
+                    origins.entry(parent(graph, n, true)).or_insert(Point {
+                        x: p.x - f.x,
+                        y: p.y - f.y,
+                    });
+                }
+            }
+        }
+        guard.finish()?;
+        for (i, &n) in nodes.iter().enumerate() {
+            guard.step()?;
+            guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
+            let (p, size) = geometry[i];
+            let Some(p) = p else { continue };
+            guard.step()?;
+            let fixed = metas[i].is_some_and(|m| m.fixed_top_left.is_some());
+            if ignore_container_escape && origins.is_empty() && !fixed {
+                // Only the checks below could reject; none applies.
+                continue;
+            }
+            if raw_group(graph, n, OwnerGroupKind::Cluster) {
+                continue;
+            }
+            if !ignore_container_escape
+                && containment_bad(graph, n, Some(Rect { origin: p, size }), guard)?
+            {
+                return Ok(false);
+            }
+            if !origins.is_empty()
+                && origins
+                    .get(&parent(graph, n, true))
+                    .is_some_and(|o| p.x < o.x || p.y < o.y)
+            {
+                return Ok(false);
+            }
+            if fixed {
+                let original = self.geometry.get(&n).and_then(|v| v.0).unwrap_or_default();
+                if p.x != original.x || p.y != original.y {
+                    return Ok(false);
+                }
+            }
+        }
+        let lists = candidates(
+            graph,
+            &nodes,
+            &geometry,
+            &dirty,
+            same_order,
+            operation_context,
+            guard,
+        )?;
+        let mut except = Vec::new();
+        for (i, &n) in nodes.iter().enumerate() {
+            if lists[i].is_empty() {
+                continue;
+            }
+            guard.step()?;
+            guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
+            let (p, size) = geometry[i];
+            let Some(p) = p else { continue };
+            if raw_group(graph, n, OwnerGroupKind::Cluster) {
+                continue;
+            }
+            exception_list(graph, n, &mut except, guard)?;
+            let right = p.x + size.width;
+            let bottom = p.y + size.height;
+            for &j in &lists[i] {
+                guard.step()?;
+                let other = nodes[j];
+                if overlaps.contains(&pair(graph, n, other)) || except.binary_search(&other).is_ok()
+                {
+                    continue;
+                }
+                let (q, s) = geometry[j];
+                let Some(q) = q else {
+                    continue;
+                };
+                if n == other
+                    || p.x > q.x + s.width + 500.
+                    || p.x + size.width + 500. < q.x
+                    || p.y > q.y + s.height + 500.
+                    || p.y + size.height + 500. < q.y
+                {
+                    continue;
+                }
+                let d = delta(graph, n, other, guard)?;
+                if p.x < q.x + s.width + d
+                    && right + d > q.x
+                    && p.y < q.y + s.height + d
+                    && bottom + d > q.y
+                {
+                    return Ok(false);
+                }
+            }
+            guard.finish()?;
+        }
+        let is_changed = |n: NodeId| match changed_nodes.get(n.0 as usize) {
+            Some(&flag) => flag,
+            None => changed.contains(&PackingNodeRef::Node(n)),
+        };
+        regressions(
+            graph,
+            overlaps,
+            exact_overlaps,
+            same_order,
+            is_changed,
+            operation_context,
+            guard,
+        )
+    }
+    fn validate_legacy(
+        &self,
+        graph: &ArenaGraph,
+        overlaps: &PairSet,
+        exact_overlaps: &PairSet,
+        ignore_container_escape: bool,
+        operation_context: Option<&dyn limits::Context>,
+        guard: &mut limits::WorkGuard<'_>,
+    ) -> Result<bool, limits::Error> {
         let nodes = primary(graph);
         let same_order = nodes == self.order;
         let mut dirty = vec![true; nodes.len()];
@@ -597,7 +909,23 @@ impl CommitState {
                 }
             }
         }
-        let lists = candidates(graph, &nodes, &dirty, same_order, operation_context, guard)?;
+        // Each node's bounds, read once by the candidate sweep.
+        let geometry = nodes
+            .iter()
+            .map(|&n| {
+                let (point, size, _) = graph.packing_bounds_geometry(n);
+                (point, size)
+            })
+            .collect::<Vec<_>>();
+        let lists = candidates(
+            graph,
+            &nodes,
+            &geometry,
+            &dirty,
+            same_order,
+            operation_context,
+            guard,
+        )?;
         for (i, &n) in nodes.iter().enumerate() {
             if lists[i].is_empty() {
                 continue;
@@ -643,57 +971,79 @@ impl CommitState {
             }
             guard.finish()?;
         }
-        // Each node's partners in pair order, visited by ascending node id:
-        // the BTreeMap<NodeId, Vec<NodeId>> adjacency, laid out in two passes.
-        let size = overlaps
-            .iter()
-            .map(|&(a, b)| a.0.max(b.0) as usize + 1)
-            .max()
-            .unwrap_or(0);
-        let mut offsets = vec![0usize; size + 1];
-        for &(a, b) in overlaps {
-            offsets[a.0 as usize + 1] += 1;
-            offsets[b.0 as usize + 1] += 1;
-        }
-        for index in 0..size {
-            offsets[index + 1] += offsets[index];
-        }
-        let mut cursor = offsets.clone();
-        let mut partners = vec![NodeId(0); offsets[size]];
-        for &(a, b) in overlaps {
-            partners[cursor[a.0 as usize]] = b;
-            cursor[a.0 as usize] += 1;
-            partners[cursor[b.0 as usize]] = a;
-            cursor[b.0 as usize] += 1;
-        }
         let is_changed = |n: NodeId| match changed_nodes.get(n.0 as usize) {
             Some(&flag) => flag,
             None => changed.contains(&PackingNodeRef::Node(n)),
         };
-        for index in 0..size {
-            let others = &partners[offsets[index]..offsets[index + 1]];
-            if others.is_empty() {
+        regressions(
+            graph,
+            overlaps,
+            exact_overlaps,
+            same_order,
+            is_changed,
+            operation_context,
+            guard,
+        )
+    }
+}
+
+/// Transaction.checkExistingOverlapRegressions: a pair that overlapped with
+/// padding but not exactly when the trial began must not overlap exactly now.
+fn regressions(
+    graph: &ArenaGraph,
+    overlaps: &PairSet,
+    exact_overlaps: &PairSet,
+    same_order: bool,
+    is_changed: impl Fn(NodeId) -> bool,
+    operation_context: Option<&dyn limits::Context>,
+    guard: &mut limits::WorkGuard<'_>,
+) -> Result<bool, limits::Error> {
+    // Each node's partners in pair order, visited by ascending node id:
+    // the BTreeMap<NodeId, Vec<NodeId>> adjacency, laid out in two passes.
+    let size = overlaps
+        .iter()
+        .map(|&(a, b)| a.0.max(b.0) as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut offsets = vec![0usize; size + 1];
+    for &(a, b) in overlaps {
+        offsets[a.0 as usize + 1] += 1;
+        offsets[b.0 as usize + 1] += 1;
+    }
+    for index in 0..size {
+        offsets[index + 1] += offsets[index];
+    }
+    let mut cursor = offsets.clone();
+    let mut partners = vec![NodeId(0); offsets[size]];
+    for &(a, b) in overlaps {
+        partners[cursor[a.0 as usize]] = b;
+        cursor[a.0 as usize] += 1;
+        partners[cursor[b.0 as usize]] = a;
+        cursor[b.0 as usize] += 1;
+    }
+    for index in 0..size {
+        let others = &partners[offsets[index]..offsets[index + 1]];
+        if others.is_empty() {
+            continue;
+        }
+        let a = NodeId(index as u32);
+        guard.step()?;
+        guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
+        for &b in others {
+            if same_order && !is_changed(a) && !is_changed(b) {
                 continue;
             }
-            let a = NodeId(index as u32);
+            let (a, b) = (PackingNodeRef::Node(a), PackingNodeRef::Node(b));
             guard.step()?;
             guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
-            for &b in others {
-                if same_order && !is_changed(a) && !is_changed(b) {
-                    continue;
-                }
-                let (a, b) = (PackingNodeRef::Node(a), PackingNodeRef::Node(b));
-                guard.step()?;
-                guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
-                if !exact_overlaps.contains(&pair(graph, a, b)) && exact(graph, a, b) {
-                    return Ok(false);
-                }
+            if !exact_overlaps.contains(&pair(graph, a, b)) && exact(graph, a, b) {
+                return Ok(false);
             }
         }
-        guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
-        guard.finish()?;
-        Ok(true)
     }
+    guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
+    guard.finish()?;
+    Ok(true)
 }
 
 /// layoutgraph/graph.go::isBadStateContext with a nil GraphState. This path

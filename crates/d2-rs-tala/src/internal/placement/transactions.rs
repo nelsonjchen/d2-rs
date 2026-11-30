@@ -2480,6 +2480,209 @@ impl ArenaGraph {
                 target.y
             );
         }
+        // D2RS_VERIFY_UX_PERF: the fields either walk writes, before it.
+        #[cfg(feature = "diagnostic-traces")]
+        let before = crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF")
+            .then(|| self.projected_copy_fields());
+        // Resolve only the anchors the updated copies name, against the
+        // positions before any update; the last positioned copy wins.
+        // The same walk records where the copies are: only they are written
+        // below, each from the positions read here.
+        #[derive(Clone, Copy)]
+        enum Copy {
+            Node(usize),
+            ContainerChild(i64, usize),
+            AggregateChild(i64, usize),
+            External(usize),
+        }
+        let mut copies = Vec::new();
+        let mut anchor_positions: Vec<(i64, Option<Point>)> = Vec::new();
+        let mut note = |node: &ArenaNode, copy: Copy| {
+            if node.tala_id != tala_id {
+                return;
+            }
+            copies.push(copy);
+            if let Some(anchor) = node.transaction_anchor_tala_id
+                && !anchor_positions.iter().any(|&(id, _)| id == anchor)
+            {
+                anchor_positions.push((anchor, None));
+            }
+        };
+        for (index, node) in self.nodes.iter().enumerate() {
+            note(node, Copy::Node(index));
+        }
+        for (&key, children) in &self.transaction_external_container_children {
+            for (index, node) in children.iter().enumerate() {
+                note(node, Copy::ContainerChild(key, index));
+            }
+        }
+        for (&key, children) in &self.transaction_external_aggregate_children {
+            for (index, node) in children.iter().enumerate() {
+                note(node, Copy::AggregateChild(key, index));
+            }
+        }
+        for (index, node) in self.transaction_external_containers.iter().enumerate() {
+            note(node, Copy::External(index));
+        }
+        if !anchor_positions.is_empty() {
+            for node in self.nodes.iter().chain(
+                self.transaction_external_container_children
+                    .values()
+                    .flatten(),
+            ) {
+                if let Some(position) = node.position
+                    && let Some(entry) = anchor_positions
+                        .iter_mut()
+                        .find(|(id, _)| *id == node.tala_id)
+                {
+                    entry.1 = Some(position);
+                }
+            }
+        }
+        let set = |node: &mut ArenaNode| {
+            if node.tala_id != tala_id {
+                return;
+            }
+            node.position = Some(target);
+            node.rect.origin = target;
+            if let Some(anchor) = node.transaction_anchor_tala_id
+                && let Some(anchor_position) = anchor_positions
+                    .iter()
+                    .find(|(id, _)| *id == anchor)
+                    .and_then(|(_, position)| position.as_ref())
+            {
+                node.transaction_anchor_offset = Some(Point {
+                    x: target.x - anchor_position.x,
+                    y: target.y - anchor_position.y,
+                });
+            }
+        };
+        for copy in copies {
+            let node = match copy {
+                Copy::Node(index) => &mut self.nodes[index],
+                Copy::ContainerChild(key, index) => &mut self
+                    .transaction_external_container_children
+                    .get_mut(&key)
+                    .expect("recorded container child")[index],
+                Copy::AggregateChild(key, index) => &mut self
+                    .transaction_external_aggregate_children
+                    .get_mut(&key)
+                    .expect("recorded aggregate child")[index],
+                Copy::External(index) => &mut self.transaction_external_containers[index],
+            };
+            set(node);
+        }
+        // Rewind those fields, rerun the Gc34 walk and compare.
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(before) = before {
+            let fused = self.projected_copy_fields();
+            self.restore_projected_copy_fields(&before);
+            self.set_projected_node_position_reference(tala_id, target);
+            assert_eq!(
+                self.projected_copy_fields(),
+                fused,
+                "ux: fused projected position publish"
+            );
+        }
+    }
+
+    /// Position, origin and anchor offset of every node and external copy,
+    /// in a fixed walk order.
+    #[cfg(feature = "diagnostic-traces")]
+    fn projected_copy_fields(&self) -> Vec<(i64, Option<Point>, Point, Option<Point>)> {
+        self.nodes
+            .iter()
+            .chain(
+                self.transaction_external_container_children
+                    .values()
+                    .flatten(),
+            )
+            .chain(
+                self.transaction_external_aggregate_children
+                    .values()
+                    .flatten(),
+            )
+            .chain(&self.transaction_external_containers)
+            .map(|node| {
+                (
+                    node.tala_id,
+                    node.position,
+                    node.rect.origin,
+                    node.transaction_anchor_offset,
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn restore_projected_copy_fields(
+        &mut self,
+        fields: &[(i64, Option<Point>, Point, Option<Point>)],
+    ) {
+        let mut fields = fields.iter();
+        let mut restore = |node: &mut ArenaNode| {
+            let &(_, position, origin, offset) = fields.next().expect("same walk");
+            node.position = position;
+            node.rect.origin = origin;
+            node.transaction_anchor_offset = offset;
+        };
+        self.nodes.iter_mut().for_each(&mut restore);
+        self.transaction_external_container_children
+            .values_mut()
+            .flatten()
+            .for_each(&mut restore);
+        self.transaction_external_aggregate_children
+            .values_mut()
+            .flatten()
+            .for_each(&mut restore);
+        self.transaction_external_containers
+            .iter_mut()
+            .for_each(&mut restore);
+    }
+
+    /// D2RS_VERIFY_UX_PERF: the Gc34 walk, run on a copy beside the fused one.
+    #[cfg(feature = "diagnostic-traces")]
+    fn set_projected_node_position_reference(&mut self, tala_id: i64, target: Point) {
+        let trace_target_set = crate::internal::trace_env_value("TALA_TRACE_TARGET_SET")
+            .is_some_and(|target_id| {
+                target_id == "all"
+                    || target_id
+                        .split(',')
+                        .any(|id| id.trim().parse::<i64>().ok() == Some(tala_id))
+            });
+        if trace_target_set {
+            eprintln!(
+                "TARGET_SET_RUST caller={} tala={} target={},{} before_active={:?} before_aliases={:?}",
+                std::panic::Location::caller(),
+                tala_id,
+                target.x,
+                target.y,
+                self.nodes
+                    .iter()
+                    .find(|node| node.tala_id == tala_id)
+                    .and_then(|node| node.position),
+                self.transaction_external_container_children
+                    .values()
+                    .flatten()
+                    .filter(|node| node.tala_id == tala_id)
+                    .map(|node| node.position)
+                    .collect::<Vec<_>>()
+            );
+        }
+        if crate::internal::trace_env_enabled("TALA_TRACE_OBJECT2")
+            && matches!(
+                tala_id,
+                6334824724549167320 | 185443821 | 3356053350 | 4053080803 | 1033547076
+            )
+        {
+            eprintln!(
+                "OBJECT2_SET_RUST caller={} tala={} target={},{}",
+                std::panic::Location::caller(),
+                tala_id,
+                target.x,
+                target.y
+            );
+        }
         // Resolve only the anchors the updated copies name, against the
         // positions before any update; the last positioned copy wins.
         let mut anchor_positions: Vec<(i64, Option<Point>)> = Vec::new();
@@ -6471,16 +6674,36 @@ impl ArenaGraph {
         moved: &BTreeSet<NodeId>,
         containers_only: bool,
     ) -> bool {
-        let graph_node_set = self.graph_node_order().into_iter().collect::<BTreeSet<_>>();
-        let mut node_set = graph_node_set.clone();
-        if containers_only {
+        // Both sets in ascending id order, as the BTreeSets they replace.
+        let mut graph_node_set = self.graph_node_order();
+        graph_node_set.sort_unstable();
+        graph_node_set.dedup();
+        let nodes = if containers_only {
             // Go's Commit validates every Graph.Containers key, including
             // containers temporarily absent from Graph.Nodes while an
             // aggregate vessel is active. Keep the stable arena identity and
             // add those keys to the pre-SyncClusters candidate set.
-            node_set.extend(self.containers.keys().flatten());
+            let mut nodes = graph_node_set.clone();
+            nodes.extend(self.containers.keys().flatten());
+            nodes.sort_unstable();
+            nodes.dedup();
+            nodes
+        } else {
+            graph_node_set.clone()
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+            let reference_graph = self.graph_node_order().into_iter().collect::<BTreeSet<_>>();
+            let mut reference = reference_graph.clone();
+            if containers_only {
+                reference.extend(self.containers.keys().flatten());
+            }
+            assert_eq!(
+                reference_graph.into_iter().collect::<Vec<_>>(),
+                graph_node_set
+            );
+            assert_eq!(reference.into_iter().collect::<Vec<_>>(), nodes);
         }
-        let nodes = node_set.into_iter().collect::<Vec<_>>();
         // A validation call observes one immutable candidate geometry.  The
         // recovered pair scan is quadratic, so resolving aggregate positions,
         // aggregate sizes, and moved membership inside both loops repeats the
@@ -6543,7 +6766,7 @@ impl ArenaGraph {
                 // additional comparison candidates. Including hidden
                 // containers here makes Rust reject a trial against a box
                 // that the Go graph never visits.
-                if containers_only && !graph_node_set.contains(&other) {
+                if containers_only && graph_node_set.binary_search(&other).is_err() {
                     continue;
                 }
                 let Some((other_position, other_size)) = geometry[other_index].0 else {
@@ -8189,6 +8412,24 @@ impl ArenaGraph {
         &self,
         context: ScoreContext<'_>,
     ) -> Result<usize, limits::Error> {
+        // Unpolled counts observe nothing between their reads: inside a swap
+        // pass node they are counted against that node's crossing session,
+        // as Go's swap scores answer GraphEdgeCrossings from their session.
+        if context.is_none() && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_CROSSINGS") {
+            let session = SWAP_CROSSINGS.with(std::cell::Cell::get);
+            if !session.is_null() {
+                // SAFETY: a CrossingSessionScope keeps the pointer installed
+                // only while it borrows the session.
+                return Ok(self.crossing_session_count(unsafe { &*session }));
+            }
+        }
+        self.global_edge_crossings_uncached(context)
+    }
+
+    fn global_edge_crossings_uncached(
+        &self,
+        context: ScoreContext<'_>,
+    ) -> Result<usize, limits::Error> {
         score_poll!(context, self, "graph-crossings.entry", None, None)?;
         if self.edge_order.is_empty() {
             score_poll!(context, self, "graph-crossings.empty-final", None, None)?;
@@ -8343,6 +8584,211 @@ impl ArenaGraph {
             eprintln!("EDGE_CROSSING_TOTAL_RUST count={crossings}");
         }
         Ok(crossings)
+    }
+
+    /// `global_edge_crossings` for one SwapOptimize node and its trials.
+    ///
+    /// Go's swap pass answers GraphEdgeCrossings through its EdgeLengthSession
+    /// (edge_length_session.go buildCrossings/updatedCrossings): crossings
+    /// are an exact integer count, updated from the edges whose endpoint
+    /// centers changed since the base evaluation. This is that count for the
+    /// unpolled (`ScoreContext::none`) crossings the swap trials read. The
+    /// base keeps every level group's edges and centers; a later count
+    /// regroups the edges, falls back to the full count when the grouping
+    /// differs, and otherwise rescans only the pairs that touch a moved edge,
+    /// calling the same `doesCross` on the same operands in the same order.
+    /// The count depends only on the grouping and the centers, so it is exact
+    /// for any geometry with the base's grouping.
+    pub(super) fn crossing_session(&self) -> CrossingSession {
+        let session = self.crossing_session_from_groups(self.crossing_edge_groups());
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+            assert_eq!(
+                session.total,
+                self.global_edge_crossings_uncached(ScoreContext::none())
+                    .expect("unpolled crossings"),
+                "ux: crossing session base"
+            );
+        }
+        session
+    }
+
+    fn crossing_session_from_groups(
+        &self,
+        groups: BTreeMap<usize, Vec<(CrossingEndpoint, CrossingEndpoint)>>,
+    ) -> CrossingSession {
+        let groups = groups
+            .into_values()
+            .map(|edges| {
+                let centers: Vec<(Point, Point)> = edges
+                    .iter()
+                    .map(|&(from, to)| (self.crossing_center(from), self.crossing_center(to)))
+                    .collect();
+                (edges, centers)
+            })
+            .collect::<Vec<_>>();
+        let mut total = 0;
+        for (edges, centers) in &groups {
+            for index in 0..edges.len().saturating_sub(1) {
+                for other in index + 1..edges.len() {
+                    if !crossing_shares_endpoint(edges[index], edges[other])
+                        && crossing_segments_cross(centers[index], centers[other])
+                    {
+                        total += 1;
+                    }
+                }
+            }
+        }
+        CrossingSession { groups, total }
+    }
+
+    /// `global_edge_crossings` of the current geometry, counted against
+    /// `session`'s base (see `crossing_session`).
+    pub(super) fn crossing_session_count(&self, session: &CrossingSession) -> usize {
+        let groups = self.crossing_edge_groups();
+        let total = if crossing_groups_match(&groups, session) {
+            self.crossing_recount(session)
+        } else {
+            self.global_edge_crossings_uncached(ScoreContext::none())
+                .expect("unpolled crossings")
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+            assert_eq!(
+                total,
+                self.global_edge_crossings_uncached(ScoreContext::none())
+                    .expect("unpolled crossings"),
+                "ux: crossing session count"
+            );
+        }
+        total
+    }
+
+    /// The crossing count of the current geometry from `session`'s base,
+    /// whose grouping matches.
+    fn crossing_recount(&self, session: &CrossingSession) -> usize {
+        let bits = |(from, to): (Point, Point)| {
+            [
+                from.x.to_bits(),
+                from.y.to_bits(),
+                to.x.to_bits(),
+                to.y.to_bits(),
+            ]
+        };
+        let mut total = session.total;
+        let mut centers = Vec::new();
+        let mut changed = Vec::new();
+        for (edges, base_centers) in &session.groups {
+            centers.clear();
+            centers.extend(
+                edges
+                    .iter()
+                    .map(|&(from, to)| (self.crossing_center(from), self.crossing_center(to))),
+            );
+            changed.clear();
+            changed.extend(
+                centers
+                    .iter()
+                    .zip(base_centers)
+                    .map(|(&now, &base)| bits(now) != bits(base)),
+            );
+            for index in 0..edges.len() {
+                if !changed[index] {
+                    continue;
+                }
+                for other in 0..edges.len() {
+                    // A pair of two moved edges is rescanned once, from its
+                    // lower index.
+                    if other == index || (changed[other] && other < index) {
+                        continue;
+                    }
+                    if crossing_shares_endpoint(edges[index], edges[other]) {
+                        continue;
+                    }
+                    let (low, high) = (index.min(other), index.max(other));
+                    if crossing_segments_cross(base_centers[low], base_centers[high]) {
+                        total -= 1;
+                    }
+                    if crossing_segments_cross(centers[low], centers[high]) {
+                        total += 1;
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// The level groups of global_edge_crossings_checked, in the same order.
+    fn crossing_edge_groups(&self) -> BTreeMap<usize, Vec<(CrossingEndpoint, CrossingEndpoint)>> {
+        let container_level = |node: NodeId| {
+            self.nodes[node.0 as usize]
+                .scoring_container_ancestors
+                .len()
+                + 1
+        };
+        let mut edges_by_level =
+            BTreeMap::<usize, Vec<(CrossingEndpoint, CrossingEndpoint)>>::new();
+        for (_, edge) in self.member_edge_entries() {
+            let sequence_internal = self.sequences.iter().any(|sequence| {
+                self.sequence_is_active(sequence)
+                    && sequence.members.contains(&edge.from)
+                    && sequence.members.contains(&edge.to)
+            });
+            let from = self.active_aggregate_owner(edge.from);
+            let to = self.active_aggregate_owner(edge.to);
+            if sequence_internal {
+                if self.crossing_step_box(edge.from).is_none()
+                    || self.crossing_step_box(edge.to).is_none()
+                {
+                    continue;
+                }
+            } else if self.position(from).is_none() || self.position(to).is_none() {
+                continue;
+            }
+            let from_level = container_level(from);
+            let to_level = container_level(to);
+            if from_level == to_level {
+                let (from, to) = if sequence_internal {
+                    ((edge.from, true), (edge.to, true))
+                } else {
+                    ((from, false), (to, false))
+                };
+                edges_by_level
+                    .entry(from_level)
+                    .or_default()
+                    .push((from, to));
+            }
+        }
+        edges_by_level
+    }
+
+    /// global_edge_crossings_checked's `step_box`.
+    fn crossing_step_box(&self, step: NodeId) -> Option<(Point, Size)> {
+        let index = self.active_sequence_index(step)?;
+        let vessel = self.active_node_position(self.sequences[index].members[0])?;
+        let (offset, size) = self.sequence_member_geometry(index, step)?;
+        Some((
+            Point {
+                x: vessel.x + offset.x,
+                y: vessel.y + offset.y,
+            },
+            size,
+        ))
+    }
+
+    /// global_edge_crossings_checked's `center`.
+    fn crossing_center(&self, (node, step): CrossingEndpoint) -> Point {
+        if step {
+            let (position, size) = self
+                .crossing_step_box(node)
+                .expect("positioned sequence step");
+            Point {
+                x: position.x + size.width * 0.5,
+                y: position.y + size.height * 0.5,
+            }
+        } else {
+            self.active_node_center(node)
+        }
     }
 
     pub(super) fn global_sized_edge_length(&self) -> f64 {
@@ -10767,4 +11213,83 @@ mod refinement_overlap_tests {
             )
         );
     }
+}
+
+type CrossingEndpoint = (NodeId, bool);
+type CrossingEdge = (CrossingEndpoint, CrossingEndpoint);
+type CrossingGroup = (Vec<CrossingEdge>, Vec<(Point, Point)>);
+
+/// The base of `ArenaGraph::crossing_session`: each level group's edges and
+/// endpoint centers, and their crossing count.
+#[derive(Default)]
+pub(super) struct CrossingSession {
+    groups: Vec<CrossingGroup>,
+    total: usize,
+}
+
+impl CrossingSession {
+    pub(super) fn total(&self) -> usize {
+        self.total
+    }
+}
+
+thread_local! {
+    // The crossing session of the swap pass node being tried on this thread.
+    static SWAP_CROSSINGS: std::cell::Cell<*const CrossingSession> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Routes this thread's unpolled crossing counts to `session` while alive.
+pub(super) struct CrossingSessionScope<'a> {
+    previous: *const CrossingSession,
+    session: std::marker::PhantomData<&'a CrossingSession>,
+}
+
+impl<'a> CrossingSessionScope<'a> {
+    pub(super) fn install(session: &'a CrossingSession) -> Self {
+        Self {
+            previous: SWAP_CROSSINGS.with(|cell| cell.replace(std::ptr::from_ref(session))),
+            session: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for CrossingSessionScope<'_> {
+    fn drop(&mut self) {
+        SWAP_CROSSINGS.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Whether `groups` are `session`'s level groups, edge for edge.
+fn crossing_groups_match(
+    groups: &BTreeMap<usize, Vec<(CrossingEndpoint, CrossingEndpoint)>>,
+    session: &CrossingSession,
+) -> bool {
+    groups.len() == session.groups.len()
+        && groups
+            .values()
+            .zip(&session.groups)
+            .all(|(edges, (base, _))| edges == base)
+}
+
+/// countEdgeCrossingsExcludingSharedNodes skips edges that share a node.
+fn crossing_shares_endpoint(
+    (left_from, left_to): (CrossingEndpoint, CrossingEndpoint),
+    (right_from, right_to): (CrossingEndpoint, CrossingEndpoint),
+) -> bool {
+    left_from == right_from || left_from == right_to || left_to == right_from || left_to == right_to
+}
+
+/// global_edge_crossings_checked's `does_cross` (layoutgraph.SegmentsCross).
+fn crossing_segments_cross((u0, u1): (Point, Point), (v0, v1): (Point, Point)) -> bool {
+    let denom = (u1.y - u0.y) * (v1.x - v0.x) - (u1.x - u0.x) * (v1.y - v0.y);
+    if denom == 0.0 {
+        return false;
+    }
+    let s = ((v0.y - u0.y) * (v1.x - v0.x) - (v0.x - u0.x) * (v1.y - v0.y)) / denom;
+    if !(0.0..=1.0).contains(&s) {
+        return false;
+    }
+    let t = ((u1.x - u0.x) * (v0.y - u0.y) - (u1.y - u0.y) * (v0.x - u0.x)) / denom;
+    (0.0..=1.0).contains(&t)
 }

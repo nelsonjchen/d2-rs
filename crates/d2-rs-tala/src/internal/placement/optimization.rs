@@ -9,6 +9,7 @@
 
 use super::limits::OptimizationError;
 use super::owner_score_session::OwnerScoreSessionError;
+use super::transactions::CrossingSession;
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
 
@@ -56,7 +57,7 @@ impl SwapTrialBaseline {
     }
 }
 
-/// Reuse the base crossing count and the score cache key while swap trials
+/// Reuse the base crossing session and the score cache key while swap trials
 /// return to the same geometry. This session is local to one stable-structure
 /// swap pass. Aggregate endpoints and sequence steps have additional
 /// projected geometry, so those graphs use the ordinary scorer.
@@ -64,7 +65,8 @@ impl SwapTrialBaseline {
 #[derive(Default)]
 struct SwapBaseScore {
     boxes: Vec<Option<[u64; 4]>>,
-    entry: Option<(u64, [u64; 3], usize)>,
+    entry: Option<(u64, [u64; 3])>,
+    crossings: CrossingSession,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -87,20 +89,19 @@ impl SwapBaseScore {
         [port.to_bits(), turn.to_bits(), crossing.to_bits()]
     }
 
-    fn lookup(&self, graph: &ArenaGraph) -> Option<(f64, usize)> {
-        let (key, routing, crossings) = self.entry?;
+    fn lookup(&self, graph: &ArenaGraph) -> Option<f64> {
+        let (key, routing) = self.entry?;
         if Self::routing_bits(graph) == routing && self.boxes.iter().copied().eq(Self::boxes(graph))
         {
             // The score map retains Go's cache semantics, even if another
             // scoring path has cleared it since this base was recorded.
-            return graph
-                .cost_cache
-                .lookup_edge_length(key)
-                .map(|score| (score, crossings));
+            return graph.cost_cache.lookup_edge_length(key);
         }
         None
     }
 }
+
+type SwapOverlapPairs = BTreeSet<(NodeId, NodeId)>;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ActiveMirrorNode {
@@ -2232,12 +2233,12 @@ impl ArenaGraph {
     #[cfg(not(target_arch = "wasm32"))]
     #[cold]
     #[inline(never)]
-    fn memoized_swap_baseline(
+    fn memoized_swap_baseline<'a>(
         &mut self,
         node: NodeId,
-        base: &mut SwapBaseScore,
-    ) -> (f64, f64, usize) {
-        if let Some((score, crossings)) = base.lookup(self) {
+        base: &'a mut SwapBaseScore,
+    ) -> (f64, f64, Option<&'a CrossingSession>) {
+        if let Some(score) = base.lookup(self) {
             #[cfg(feature = "diagnostic-traces")]
             {
                 use crate::internal::{call_counts, trace_env_enabled};
@@ -2248,25 +2249,33 @@ impl ArenaGraph {
                     if verify {
                         let full_crossings = self.global_edge_crossings();
                         assert_eq!(score.to_bits(), full.to_bits(), "swap base score");
-                        assert_eq!(crossings, full_crossings, "swap base crossings");
+                        assert_eq!(
+                            base.crossings.total(),
+                            full_crossings,
+                            "swap base crossings"
+                        );
                         call_counts::count!(SwapBaseScoreVerified);
                     }
                 }
             }
-            return (score, self.swap_local_edge_length(node), crossings);
+            return (
+                score,
+                self.swap_local_edge_length(node),
+                Some(&base.crossings),
+            );
         }
         let entry = self
             .restored_direction_score_key()
             .map(|key| (key, SwapBaseScore::routing_bits(self)));
         let score = self.global_swap_edge_length_with(Some(true));
         let local = self.swap_local_edge_length(node);
-        let crossings = self.global_edge_crossings();
-        if let Some((key, routing)) = entry {
+        base.crossings = self.crossing_session();
+        base.entry = entry;
+        if entry.is_some() {
             base.boxes.clear();
             base.boxes.extend(SwapBaseScore::boxes(self));
-            base.entry = Some((key, routing, crossings));
         }
-        (score, local, crossings)
+        (score, local, Some(&base.crossings))
     }
 
     /// Evaluates one `Nodes.SwapOptimize` transaction. TALA creates the
@@ -2286,8 +2295,8 @@ impl ArenaGraph {
             node,
             candidate,
             smart,
-            existing_overlaps,
-            existing_exact_overlaps,
+            (existing_overlaps, existing_exact_overlaps),
+            None,
             None,
             |_| true,
         )
@@ -2298,9 +2307,9 @@ impl ArenaGraph {
         node: NodeId,
         candidate: NodeId,
         smart: bool,
-        existing_overlaps: &BTreeSet<(NodeId, NodeId)>,
-        existing_exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
+        (existing_overlaps, existing_exact_overlaps): (&SwapOverlapPairs, &SwapOverlapPairs),
         baseline: Option<&SwapTrialBaseline>,
+        crossings: Option<&CrossingSession>,
         needs_global_score: impl FnOnce(f64) -> bool,
     ) -> Option<(f64, f64, usize)> {
         #[cfg(feature = "diagnostic-traces")]
@@ -2419,7 +2428,10 @@ impl ArenaGraph {
                 (
                     local,
                     self.global_swap_edge_length_with(Some(false)),
-                    self.global_edge_crossings(),
+                    crossings.map_or_else(
+                        || self.global_edge_crossings(),
+                        |session| self.crossing_session_count(session),
+                    ),
                 )
             } else {
                 // Only the local score participates in the form selection;
@@ -2589,6 +2601,7 @@ impl ArenaGraph {
             );
         }
         let mut swap_made = false;
+        let use_crossing_session = !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_CROSSINGS");
         // Below the whole-graph scorer's single-worker cutoff, comparing
         // every arena box can cost more than rescoring the small graph.
         #[cfg(not(target_arch = "wasm32"))]
@@ -2600,8 +2613,8 @@ impl ArenaGraph {
             && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_LENGTH_CACHE")
             && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_LENGTH_CACHE_ORDER")
             && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_LENGTH_TERMS")
-            && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_CROSSINGS"))
-        .then(SwapBaseScore::default);
+            && use_crossing_session)
+            .then(SwapBaseScore::default);
         for node in nodes.iter().copied() {
             if crate::internal::trace_env_value("TALA_TRACE_SWAP_PRE").is_some_and(|target| {
                 target == "all" || target == self.nodes[node.0 as usize].tala_id.to_string()
@@ -2632,20 +2645,24 @@ impl ArenaGraph {
                 continue;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            let (current_global, current_local, current_crossings) =
-                if let Some(base) = &mut base_score {
-                    self.memoized_swap_baseline(node, base)
-                } else {
-                    let score = self.global_swap_edge_length_with(Some(true));
-                    let local = self.swap_local_edge_length(node);
-                    (score, local, self.global_edge_crossings())
-                };
+            let memoized = base_score
+                .as_mut()
+                .map(|base| self.memoized_swap_baseline(node, base));
             #[cfg(target_arch = "wasm32")]
-            let current_global = self.global_swap_edge_length_with(Some(true));
-            #[cfg(target_arch = "wasm32")]
-            let current_local = self.swap_local_edge_length(node);
-            #[cfg(target_arch = "wasm32")]
-            let current_crossings = self.global_edge_crossings();
+            let memoized = None;
+            let uncached_crossings;
+            let (current_global, current_local, crossing_session) = if let Some(scores) = memoized {
+                scores
+            } else {
+                let score = self.global_swap_edge_length_with(Some(true));
+                let local = self.swap_local_edge_length(node);
+                uncached_crossings = use_crossing_session.then(|| self.crossing_session());
+                (score, local, uncached_crossings.as_ref())
+            };
+            let current_crossings = crossing_session
+                .map_or_else(|| self.global_edge_crossings(), CrossingSession::total);
+            let crossing_scope =
+                crossing_session.map(super::transactions::CrossingSessionScope::install);
             if crate::internal::trace_env_value("TALA_TRACE_SWAP_SCORE").is_some_and(|target| {
                 target == "all" || target == self.nodes[node.0 as usize].tala_id.to_string()
             }) {
@@ -2670,9 +2687,9 @@ impl ArenaGraph {
                     node,
                     candidate,
                     false,
-                    &existing_overlaps,
-                    &existing_exact_overlaps,
+                    (&existing_overlaps, &existing_exact_overlaps),
                     baseline.as_ref(),
+                    crossing_session,
                     |local| {
                         regular_global_pruned =
                             !regular_swap_requires_global_score(local, current_local);
@@ -2695,9 +2712,9 @@ impl ArenaGraph {
                     node,
                     candidate,
                     true,
-                    &existing_overlaps,
-                    &existing_exact_overlaps,
+                    (&existing_overlaps, &existing_exact_overlaps),
                     Some(baseline),
+                    crossing_session,
                     |local| smart_swap_requires_global_score(regular_score, local, current_local),
                 );
 
@@ -2757,6 +2774,7 @@ impl ArenaGraph {
                 }
             }
 
+            drop(crossing_scope);
             if let Some((candidate, smart)) = best {
                 if crate::internal::trace_env_enabled("TALA_TRACE_SWAP") {
                     eprintln!(
@@ -4262,9 +4280,9 @@ mod trial_geometry_controls {
                         ids[0],
                         candidate,
                         smart,
-                        &overlaps,
-                        &exact,
+                        (&overlaps, &exact),
                         Some(&baseline),
+                        None,
                         |_| true,
                     );
                     assert_eq!(bits(reference), bits(reused));

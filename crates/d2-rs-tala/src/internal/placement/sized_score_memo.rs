@@ -198,13 +198,25 @@ impl ScoreMemo {
         if !(turn > 0.0) {
             return None;
         }
-        if !(crossing > 0.0 && workspace_crossing > 0.0)
-            && graph.nodes[node.0 as usize]
-                .edges
-                .read()
-                .iter()
-                .any(|edge| graph.edge_records[edge.0 as usize].is_between_table_columns())
-        {
+        let column_edge = || {
+            let borrowed = graph.nodes[node.0 as usize].edges.with_header(|edges| {
+                edges.borrowed_slots().any(|edge| {
+                    let edge = edge.expect("nil owner pointer");
+                    graph.edge_records[edge.0 as usize].is_between_table_columns()
+                })
+            });
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+                let copied = graph.nodes[node.0 as usize]
+                    .edges
+                    .read()
+                    .iter()
+                    .any(|edge| graph.edge_records[edge.0 as usize].is_between_table_columns());
+                assert_eq!(borrowed, copied, "ux: borrowed memo edge scan");
+            }
+            borrowed
+        };
+        if !(crossing > 0.0 && workspace_crossing > 0.0) && column_edge() {
             // Only table-column edges read the crossing cost.
             return None;
         }

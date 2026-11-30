@@ -206,7 +206,7 @@ impl NodeNearMap {
             original: self.retained(),
             next_slot: 0,
             end: self.cursor_end(),
-            seen: BTreeSet::new(),
+            seen: SeenKeys::default(),
         }
     }
 
@@ -243,8 +243,48 @@ pub(super) struct NearCursor {
     original: NodeNearMap,
     next_slot: usize,
     end: usize,
-    // A membership set only; traversal never follows BTree key order.
-    seen: BTreeSet<Option<NodeId>>,
+    // A membership set only; traversal never follows its order.
+    seen: SeenKeys,
+}
+
+/// The keys a cursor has returned. Near maps hold a few keys, so the first
+/// ones are kept inline and a cursor allocates only past that; a BTreeSet
+/// allocated a node for every nonempty cursor (ranged per scored node).
+#[derive(Default)]
+struct SeenKeys {
+    len: usize,
+    inline: [Option<NodeId>; SEEN_INLINE],
+    spill: BTreeSet<Option<NodeId>>,
+    // D2RS_VERIFY_UX_PERF: the previous BTreeSet, answered side by side.
+    #[cfg(feature = "diagnostic-traces")]
+    shadow: BTreeSet<Option<NodeId>>,
+}
+
+const SEEN_INLINE: usize = 8;
+
+impl SeenKeys {
+    /// BTreeSet::insert: true when key was not yet present.
+    fn insert(&mut self, key: Option<NodeId>) -> bool {
+        let inserted = self.insert_new(key);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+            assert_eq!(inserted, self.shadow.insert(key), "near cursor seen set");
+        }
+        inserted
+    }
+
+    fn insert_new(&mut self, key: Option<NodeId>) -> bool {
+        if self.inline[..self.len].contains(&key) || self.spill.contains(&key) {
+            return false;
+        }
+        if self.len < SEEN_INLINE {
+            self.inline[self.len] = key;
+            self.len += 1;
+            true
+        } else {
+            self.spill.insert(key)
+        }
+    }
 }
 
 impl Iterator for NearCursor {
@@ -264,7 +304,7 @@ fn next_key(
     map: &NodeNearMap,
     next_slot: &mut usize,
     end: usize,
-    seen: &mut BTreeSet<Option<NodeId>>,
+    seen: &mut SeenKeys,
 ) -> Option<Option<NodeId>> {
     let storage = map.storage.as_ref()?;
     while *next_slot < end {

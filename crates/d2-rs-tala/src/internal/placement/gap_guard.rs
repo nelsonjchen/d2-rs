@@ -59,6 +59,10 @@ impl ActiveContext {
 }
 
 impl limits::Context for ActiveContext {
+    fn polls_cannot_move_nodes(&self) -> bool {
+        true
+    }
+
     fn done(&self) -> Option<bool> {
         self.cancellation
             .as_ref()
@@ -79,6 +83,10 @@ impl limits::Context for ActiveContext {
 struct BackgroundContext;
 
 impl limits::Context for BackgroundContext {
+    fn polls_cannot_move_nodes(&self) -> bool {
+        true
+    }
+
     fn done(&self) -> Option<bool> {
         None
     }

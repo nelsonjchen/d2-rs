@@ -6957,11 +6957,8 @@ impl ArenaGraph {
             && let Some(receiver) = self.topology_node_owner(canonical(node))
         {
             let kind = super::owner_groups::OwnerGroupKind::Cluster;
-            let map = self
-                .owner_graph_group_map(receiver, kind)
-                .map_err(owner_score_error)?;
             let mut vessels = ScoringScratchVec::<Option<NodeId>>::take();
-            self.append_owner_group_map_keys(&map, &mut vessels.0)
+            self.append_owner_graph_group_keys(receiver, kind, &mut vessels.0)
                 .map_err(owner_score_error)?;
             let by_tala_id = |a: &Option<NodeId>, b: &Option<NodeId>| {
                 self.nodes[a.expect("nil cluster vessel").0 as usize].tala_id
@@ -6972,6 +6969,9 @@ impl ArenaGraph {
             let verify = crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_EVALUATOR");
             #[cfg(feature = "diagnostic-traces")]
             if verify {
+                let map = self
+                    .owner_graph_group_map(receiver, kind)
+                    .map_err(owner_score_error)?;
                 let mut prior = self.owner_group_map_keys(&map).map_err(owner_score_error)?;
                 super::go_sort::sort_by(&mut prior, by_tala_id);
                 assert_eq!(&*vessels, prior);
@@ -12021,35 +12021,57 @@ impl ArenaGraph {
                         Some(node),
                         child_index
                     )?;
-                    let mut reaches_outside = false;
-                    for (edge_index, edge_id) in self.nodes[child.0 as usize]
-                        .edges
-                        .read()
-                        .iter()
-                        .copied()
-                        .enumerate()
-                    {
-                        score_interval!(
-                            context,
-                            self,
-                            "symmetry-container-child-edge",
-                            Some(node),
-                            edge_index
-                        )?;
-                        let edge = &self.edge_records[edge_id.0 as usize];
-                        let adjacent = if edge.from == child {
-                            edge.to
-                        } else {
-                            edge.from
+                    // Go ranges over child.Edges in place. When no poll can
+                    // write the graph, borrow the slice rather than copying it
+                    // for every child of every score; other contexts keep the
+                    // copy, which no poll can change under the scan.
+                    let scan_edges =
+                        |edges: &mut dyn Iterator<Item = EdgeId>| -> Result<bool, limits::Error> {
+                            for (edge_index, edge_id) in edges.enumerate() {
+                                score_interval!(
+                                    context,
+                                    self,
+                                    "symmetry-container-child-edge",
+                                    Some(node),
+                                    edge_index
+                                )?;
+                                let edge = &self.edge_records[edge_id.0 as usize];
+                                let adjacent = if edge.from == child {
+                                    edge.to
+                                } else {
+                                    edge.from
+                                };
+                                if self.nodes[adjacent.0 as usize]
+                                    .container
+                                    .is_none_or(|container| !self.is_descendant_of(container, node))
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                            Ok(false)
                         };
-                        if self.nodes[adjacent.0 as usize]
-                            .container
-                            .is_none_or(|container| !self.is_descendant_of(container, node))
-                        {
-                            reaches_outside = true;
-                            break;
-                        }
+                    let child_edges = &self.nodes[child.0 as usize].edges;
+                    #[cfg(feature = "diagnostic-traces")]
+                    if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+                        let borrowed = child_edges.with_header(|edges| {
+                            edges
+                                .borrowed_slots()
+                                .map(|slot| slot.expect("nil owner pointer"))
+                                .collect::<Vec<_>>()
+                        });
+                        assert_eq!(borrowed, child_edges.read(), "ux: borrowed child edges");
                     }
+                    let reaches_outside = if context.stable_owner() {
+                        child_edges.with_header(|edges| {
+                            scan_edges(
+                                &mut edges
+                                    .borrowed_slots()
+                                    .map(|slot| slot.expect("nil owner pointer")),
+                            )
+                        })?
+                    } else {
+                        scan_edges(&mut child_edges.read().into_iter())?
+                    };
                     // Cluster/sequence members have already been replaced by
                     // their live vessel in Graph.Containers. Stable arena
                     // members must collapse to that same active child before

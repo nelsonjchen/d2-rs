@@ -39,6 +39,11 @@ impl<'a> ScoreContext<'a> {
         }
     }
 
+    /// No context and no poll counter: every poll is a no-op.
+    pub(super) fn is_none(self) -> bool {
+        self.context.is_none() && self.preparation_polls.is_none()
+    }
+
     /// Polls through this context cannot mutate the owner being scored:
     /// no context at all, or one with `stable_sized_owner()`.
     pub(super) fn stable_owner(self) -> bool {

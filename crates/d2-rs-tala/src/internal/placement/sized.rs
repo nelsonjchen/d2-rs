@@ -64,6 +64,31 @@ fn position_bits(point: Option<Point>) -> PositionBits {
     point.map(|point| (point.x.to_bits(), point.y.to_bits()))
 }
 
+/// Whether `workspace_positions` would collect exactly `image`, without
+/// collecting it.
+fn workspace_positions_equal(graph: &ArenaGraph, image: &[PositionBits]) -> bool {
+    let mut expected = image.iter();
+    let mut same = |bits: PositionBits| expected.next() == Some(&bits);
+    (0..graph.nodes.len()).all(|index| same(position_bits(graph.position(NodeId(index as u32)))))
+        && graph
+            .transaction_external_containers
+            .iter()
+            .chain(
+                graph
+                    .transaction_external_container_children
+                    .values()
+                    .flatten(),
+            )
+            .chain(
+                graph
+                    .transaction_external_aggregate_children
+                    .values()
+                    .flatten(),
+            )
+            .all(|node| same(position_bits(node.position)))
+        && expected.next().is_none()
+}
+
 /// Every workspace box position a move can write: graph nodes and the
 /// external container projections.
 fn workspace_positions(graph: &ArenaGraph, into: &mut Vec<PositionBits>) {
@@ -338,6 +363,10 @@ pub(super) struct SizedOptimizer<'a> {
     /// starting bits (Go's moveExact, with "not moved").
     move_exact: bool,
     position_scratch: Vec<PositionBits>,
+    /// The candidate loop's mirror state after a successful move-to-best:
+    /// the owner-session publication that follows it republishes only what
+    /// the move can have changed (movement_adapter::mirror_known).
+    finished_mirror: Option<movement_adapter::KnownMirror>,
     /// optimizer_move.go optimizerCurrentScore: the scores of a leaf at its
     /// own position that its last move-to-best computed, for the swap search
     /// that follows when the node did not move.
@@ -563,6 +592,7 @@ impl<'a> SizedOptimizer<'a> {
             memo: Default::default(),
             move_exact: false,
             position_scratch: Vec::new(),
+            finished_mirror: None,
             current: None,
             memo_context: false,
         }
@@ -1487,7 +1517,12 @@ impl<'a> SizedOptimizer<'a> {
                 owner_guard.as_deref_mut(),
                 scoring_context,
             );
-            movement_adapter::mirror(self.graph, session);
+            match self.finished_mirror.take() {
+                Some(mut known) => {
+                    movement_adapter::mirror_known(self.graph, session, Some(&mut known))
+                }
+                None => movement_adapter::mirror(self.graph, session),
+            }
             result
         } else {
             self.move_to_best_inner(
@@ -1511,6 +1546,7 @@ impl<'a> SizedOptimizer<'a> {
     ) -> Result<bool, OptimizationError> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(SizedMove);
+        self.finished_mirror = None;
         let scoring_context = scoring_context.or_else(|| owner_guard.as_ref().map(|g| g.context()));
         let mut scorer = super::scoring::SizedEdgeLengthScorer::new(node, true);
         let score_context = scoring_context.map_or_else(
@@ -1809,12 +1845,18 @@ impl<'a> SizedOptimizer<'a> {
             None
         };
         let mut mirror_complete = reuse_frame_validation.then(|| {
-            movement_adapter::KnownMirror::new(
+            let mut known = movement_adapter::KnownMirror::new(
                 movement
                     .as_ref()
                     .into_iter()
                     .flat_map(|movement| movement.captured_nodes()),
-            )
+            );
+            // The deferral admission ends with complete_position_projection
+            // (with a nil-tolerance at most as strict as the mirror's).
+            if defer_candidate_publication {
+                known.seed_complete();
+            }
+            known
         });
         if defer_candidate_publication
             && exit_context
@@ -2407,15 +2449,23 @@ impl<'a> SizedOptimizer<'a> {
             .as_ref()
             .is_none_or(|movement| movement.positions_exact());
         // Only an unchanged, exact move needs the end image.
-        self.move_exact = !changed && owner_exact && {
-            let mut end_positions = Vec::with_capacity(start_positions.len());
+        self.move_exact =
+            !changed && owner_exact && workspace_positions_equal(self.graph, &start_positions);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+            let mut end_positions = Vec::new();
             workspace_positions(self.graph, &mut end_positions);
-            end_positions == start_positions
-        };
+            assert_eq!(
+                workspace_positions_equal(self.graph, &start_positions),
+                end_positions == start_positions,
+                "ux: streaming move-exact image"
+            );
+        }
         self.position_scratch = start_positions;
         if let Some(movement) = movement {
             movement.commit();
         }
+        self.finished_mirror = mirror_complete;
         Ok(changed)
     }
 
