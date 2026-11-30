@@ -1019,30 +1019,33 @@ impl ArenaGraph {
         generations: ProjectionGenerations,
         memo_hit: bool,
     ) {
-        // Projected owners are stable arena IDs. Keep their indexed values
-        // directly instead of rebuilding a TALA-ID tree map on every trial.
-        let owner_positions = self
-            .nodes
-            .iter()
-            .map(|node| node.position)
-            .collect::<Vec<_>>();
+        // Projections retain stable arena IDs. Borrow the owner nodes while
+        // updating the separate caches, as Go reads the retained node pointers.
+        let nodes = &self.nodes;
+        #[cfg(feature = "diagnostic-traces")]
+        let eager_owner_positions =
+            crate::internal::trace_env_enabled("D2RS_VERIFY_RECONCILE_OWNER_POSITIONS")
+                .then(|| nodes.iter().map(|node| node.position).collect::<Vec<_>>());
         let trace_reconcile = crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE");
-        // Only the trace below names owners.
-        let owner_tala_ids = if trace_reconcile {
-            self.nodes
-                .iter()
-                .map(|node| node.tala_id)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
         let changed = std::cell::Cell::new(false);
         let offset_for_owner = |owner: NodeId, child: Point| {
-            let owner = owner_positions.get(owner.0 as usize).copied().flatten()?;
-            Some(Point {
-                x: child.x - owner.x,
-                y: child.y - owner.y,
-            })
+            let index = owner.0 as usize;
+            let offset = nodes
+                .get(index)
+                .and_then(|node| node.position)
+                .map(|owner| Point {
+                    x: child.x - owner.x,
+                    y: child.y - owner.y,
+                });
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(eager) = &eager_owner_positions {
+                let expected = eager.get(index).copied().flatten().map(|owner| Point {
+                    x: child.x - owner.x,
+                    y: child.y - owner.y,
+                });
+                assert_eq!(offset.map(point_bits), expected.map(point_bits));
+            }
+            offset
         };
         let reconcile = |projected: &mut ProjectedAdjacent| {
             let Some(child_position) = positions.get(&projected.tala_id).copied().flatten() else {
@@ -1062,11 +1065,12 @@ impl ArenaGraph {
                         .and_then(|target| target.parse::<i64>().ok())
                         == Some(projected.tala_id))
             {
-                let owner_position = owner_positions[projected.owner.0 as usize].unwrap();
+                let owner = &nodes[projected.owner.0 as usize];
+                let owner_position = owner.position.unwrap();
                 eprintln!(
                     "PROJECTED_RECONCILE_RUST child={} owner={} child_pos={},{} owner_pos={},{} offset={},{}",
                     projected.tala_id,
-                    owner_tala_ids[projected.owner.0 as usize],
+                    owner.tala_id,
                     child_position.x,
                     child_position.y,
                     owner_position.x,
@@ -1169,10 +1173,16 @@ impl ArenaGraph {
                 .collect(),
         };
         let generations = self.projection_generations();
-        let owner_bits = owner_positions
-            .into_iter()
-            .map(|position| position.map(point_bits))
-            .collect();
+        let owner_bits = self
+            .nodes
+            .iter()
+            .map(|node| node.position.map(point_bits))
+            .collect::<Vec<_>>();
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(eager) = eager_owner_positions {
+            let expected = eager.into_iter().map(|position| position.map(point_bits));
+            assert!(owner_bits.iter().copied().eq(expected));
+        }
         let memo = &mut self.projection_memo.reconciled;
         if memo.len() == PROJECTION_MEMO_ENTRIES {
             memo.remove(0);
@@ -10911,6 +10921,25 @@ mod abducted_geometry_tests {
                 .is_none()
         );
         assert!(arena.position(owner).is_none());
+
+        // An owner change between signed zeros can change an offset's bits
+        // even though the coordinates compare equal.
+        let positions = IdHashMap::from_iter([(tala_id, Some(Point { x: -0.0, y: 110.0 }))]);
+        for (owner_x, offset_x) in [(-0.0, 0.0_f64), (0.0, -0.0), (-0.0, 0.0)] {
+            arena.set_position(
+                owner,
+                Point {
+                    x: owner_x,
+                    y: 80.0,
+                },
+            );
+            arena.reconcile_projected_offsets_from_positions(&positions);
+            let offset = arena.sized_edge_abductions[0].originally_to.unwrap().offset;
+            assert_eq!(
+                offset.map(point_bits),
+                Some((offset_x.to_bits(), 30.0_f64.to_bits()))
+            );
+        }
     }
 }
 
