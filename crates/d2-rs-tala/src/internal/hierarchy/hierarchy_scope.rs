@@ -7712,7 +7712,7 @@ impl Pipeline {
         Some(PlacementScope {
             owner_source: None,
             edge_old_to_new: projected_edge_old_to_new,
-            graph,
+            graph: Arc::new(graph),
             sized_obstacles,
             source_orientation,
             #[cfg(feature = "diagnostic-traces")]
@@ -9486,7 +9486,7 @@ impl Pipeline {
         recovered_component_bounds: bool,
     ) -> Result<FlatScopePlacement, crate::LayoutError> {
         if let Some(source) = &placement.owner_source {
-            let mut owner = Self::new_untraced(&source.input, seed, false, true);
+            let mut owner = Self::new_untraced_shared(&source.input, seed, false, true);
             owner.graph = source.graph.clone();
             owner.source_orientation_disabled_for_loop =
                 source.source_orientation_disabled_for_loop;
@@ -9514,7 +9514,7 @@ impl Pipeline {
         recovered_component_bounds: bool,
         mut owner_session: Option<&mut OwnerScoreSession<'_>>,
     ) -> Result<FlatScopePlacement, crate::LayoutError> {
-        let mut scope = Pipeline::new_untraced(&placement.graph, seed, false, true);
+        let mut scope = Pipeline::new_untraced_shared(&placement.graph, seed, false, true);
         #[cfg(feature = "diagnostic-traces")]
         {
             // This pipeline owns an independently materialized ArenaGraph.

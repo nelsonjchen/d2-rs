@@ -9131,7 +9131,13 @@ impl Pipeline {
     }
 
     pub(super) fn new(input: &Graph, seed: i64, prearranged: bool, fixed_sizes: bool) -> Self {
-        Self::new_with_rng_trace(input, seed, prearranged, fixed_sizes, true)
+        Self::new_with_rng_trace(
+            Arc::new(input.clone()),
+            seed,
+            prearranged,
+            fixed_sizes,
+            true,
+        )
     }
 
     /// Build a graph-only pipeline helper. Structural scope wrappers and
@@ -9143,11 +9149,26 @@ impl Pipeline {
         prearranged: bool,
         fixed_sizes: bool,
     ) -> Self {
-        Self::new_with_rng_trace(input, seed, prearranged, fixed_sizes, false)
+        Self::new_with_rng_trace(
+            Arc::new(input.clone()),
+            seed,
+            prearranged,
+            fixed_sizes,
+            false,
+        )
+    }
+
+    pub(super) fn new_untraced_shared(
+        input: &Arc<Graph>,
+        seed: i64,
+        prearranged: bool,
+        fixed_sizes: bool,
+    ) -> Self {
+        Self::new_with_rng_trace(Arc::clone(input), seed, prearranged, fixed_sizes, false)
     }
 
     fn new_with_rng_trace(
-        input: &Graph,
+        mut input: Arc<Graph>,
         seed: i64,
         prearranged: bool,
         fixed_sizes: bool,
@@ -9220,8 +9241,7 @@ impl Pipeline {
                 directions.clear();
             }
         }
-        let mut pipeline_input = input.clone();
-        let mut graph = ArenaGraph::from_input(input);
+        let mut graph = ArenaGraph::from_input(&input);
         if !prearranged && !fixed_sizes {
             // A source Graph starts with CellSize == 0 in D2 v0.9.0. The Go
             // NodePlacement stage computes the root cell size only after
@@ -9254,20 +9274,7 @@ impl Pipeline {
             // retained source Graph at that same boundary: those scopes read
             // its endpoint IDs as the original pointer topology while
             // projecting the newly discovered aggregate vessels.
-            for edge in graph.member_edges() {
-                let input_edge_index = edge.input_id.0 as usize;
-                let Some(input_edge) = pipeline_input.edges.get_mut(input_edge_index) else {
-                    continue;
-                };
-                input_edge.source = graph.nodes[edge.from.0 as usize].input_id;
-                input_edge.target = graph.nodes[edge.to.0 as usize].input_id;
-            }
-            pipeline_input
-                .source_edge_endpoints
-                .clone_from(&graph.source_edge_endpoints);
-            pipeline_input
-                .source_edge_endpoints_by_id
-                .clone_from(&graph.source_edge_endpoints_by_id);
+            Self::reset_placement_input_endpoints(&mut input, &graph);
             // A fresh full layout owns all automatic routes and route-derived
             // presentation. The Go pipeline clears these at its first stage;
             // graph snapshots can contain a prior result, so retaining those
@@ -9324,7 +9331,7 @@ impl Pipeline {
             go_rng::GoRng::with_stream_untraced(seed, "pipeline-random")
         };
         Self {
-            input: pipeline_input,
+            input,
             graph,
             sized_obstacles: Vec::new(),
             seed,
@@ -9347,6 +9354,69 @@ impl Pipeline {
             ),
             source_orientation_disabled_for_loop: false,
         }
+    }
+
+    fn reset_placement_input_endpoints(input: &mut Arc<Graph>, graph: &ArenaGraph) {
+        if let Some(input) = Arc::get_mut(input) {
+            Self::write_placement_input_endpoints(input, graph);
+            return;
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        let copied_input =
+            crate::internal::trace_env_enabled("D2RS_VERIFY_PLACEMENT_INPUT").then(|| {
+                let mut copy = input.as_ref().clone();
+                Self::write_placement_input_endpoints(&mut copy, graph);
+                copy
+            });
+
+        // A child scope can keep its source snapshot if resetting clusters
+        // preserves every endpoint, as it does for freshly projected edges.
+        let endpoints_changed = input.source_edge_endpoints != graph.source_edge_endpoints
+            || input.source_edge_endpoints_by_id != graph.source_edge_endpoints_by_id
+            || graph.member_edges().any(|edge| {
+                input
+                    .edges
+                    .get(edge.input_id.0 as usize)
+                    .is_some_and(|stored| {
+                        stored.source != graph.nodes[edge.from.0 as usize].input_id
+                            || stored.target != graph.nodes[edge.to.0 as usize].input_id
+                    })
+            });
+        if endpoints_changed {
+            Self::write_placement_input_endpoints(Arc::make_mut(input), graph);
+        }
+
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(copy) = copied_input {
+            assert!(
+                input
+                    .edges
+                    .iter()
+                    .zip(&copy.edges)
+                    .all(|(a, b)| { (a.source, a.target) == (b.source, b.target) }),
+                "placement input edge endpoints"
+            );
+            assert_eq!(input.source_edge_endpoints, copy.source_edge_endpoints);
+            assert_eq!(
+                input.source_edge_endpoints_by_id,
+                copy.source_edge_endpoints_by_id
+            );
+        }
+    }
+
+    fn write_placement_input_endpoints(input: &mut Graph, graph: &ArenaGraph) {
+        for edge in graph.member_edges() {
+            if let Some(input_edge) = input.edges.get_mut(edge.input_id.0 as usize) {
+                input_edge.source = graph.nodes[edge.from.0 as usize].input_id;
+                input_edge.target = graph.nodes[edge.to.0 as usize].input_id;
+            }
+        }
+        input
+            .source_edge_endpoints
+            .clone_from(&graph.source_edge_endpoints);
+        input
+            .source_edge_endpoints_by_id
+            .clone_from(&graph.source_edge_endpoints_by_id);
     }
 
     /// Actual Equidistance engine wrapper; shared with prepared cell tests.

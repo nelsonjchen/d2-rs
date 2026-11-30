@@ -2067,7 +2067,7 @@ impl FromIterator<(i64, Vec<ArenaNode>)> for SharedNodeChildren {
 /// arguments. Compact local storage cannot recover original pointer targets.
 #[derive(Clone, Debug)]
 pub(super) struct PlacementOwnerSource {
-    pub(super) input: Graph,
+    pub(super) input: Arc<Graph>,
     pub(super) graph: ArenaGraph,
     pub(super) root: Option<NodeId>,
     pub(super) materialized: BTreeSet<Option<NodeId>>,
@@ -2077,7 +2077,8 @@ pub(super) struct PlacementOwnerSource {
 #[derive(Clone, Debug)]
 pub(super) struct PlacementScope {
     pub(super) owner_source: Option<std::sync::Arc<PlacementOwnerSource>>,
-    pub(super) graph: Graph,
+    /// The scope and its split components read the same source records.
+    pub(super) graph: Arc<Graph>,
     /// Fixed sibling boxes passed down by `placeNodes` to both the sized
     /// optimizer and component packing. These stay outside its movable graph.
     pub(super) sized_obstacles: Vec<Rect>,
@@ -3626,7 +3627,7 @@ pub(super) fn fnv1a32(bytes: &[u8]) -> i64 {
 
 #[derive(Clone, Debug)]
 pub(super) struct Pipeline {
-    pub input: Graph,
+    pub input: Arc<Graph>,
     pub graph: ArenaGraph,
     /// Fixed ancestor/sibling boxes penalized by D2 v0.9.0's sized optimizer.
     pub(super) sized_obstacles: Vec<Rect>,
