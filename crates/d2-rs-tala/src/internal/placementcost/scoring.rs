@@ -6277,11 +6277,7 @@ impl ArenaGraph {
                     )?;
                     // Both predicates inspect the same live box after this item's
                     // poll. Keep its geometry through the ancestry checks.
-                    let geometry = || {
-                        self.active_node_position(obstruction)
-                            .map(|position| (position, self.active_node_size(obstruction)))
-                    };
-                    let obstruction_box = geometry();
+                    let obstruction_box = self.active_scoring_box(obstruction);
                     if obstruction_box
                         .is_some_and(|(position, size)| obstruction_excluded(position, size))
                     {
@@ -6290,7 +6286,10 @@ impl ArenaGraph {
                     let hits = inspect_obstruction!(obstruction, obstruction_box);
                     #[cfg(feature = "diagnostic-traces")]
                     if crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_EVALUATOR") {
-                        assert_eq!(hits, inspect_obstruction!(obstruction, geometry()));
+                        let original = self
+                            .active_node_position(obstruction)
+                            .map(|position| (position, self.active_node_size(obstruction)));
+                        assert_eq!(hits, inspect_obstruction!(obstruction, original));
                     }
                     let (corner_a, corner_b, direct, alternate_a, alternate_b) = hits;
                     if super::sized::trace_sized_graph_scope(self)
@@ -8710,10 +8709,10 @@ impl ArenaGraph {
                 // arrangement penalty, but use the vessel's full box for the
                 // distance and direction terms when that pointer is the
                 // scored node itself.
-                let Some(position) = self.active_node_position(node) else {
+                let Some(geometry) = self.active_scoring_box(node) else {
                     continue;
                 };
-                (position, self.active_node_size(node))
+                geometry
             } else if let Some(live_box) = live_node_box {
                 live_box
             } else if let Some(projected) = projected_node {
@@ -8722,10 +8721,10 @@ impl ArenaGraph {
                 };
                 projected_box
             } else {
-                let Some(position) = self.active_node_position(node) else {
+                let Some(geometry) = self.active_scoring_box(node) else {
                     continue;
                 };
-                (position, self.active_node_size(node))
+                geometry
             };
             let adjacent_box = if let Some((_, replacement)) = owner_pair {
                 let frame = owner_frame.expect("owner pair retains frame");
@@ -8748,10 +8747,10 @@ impl ArenaGraph {
                 };
                 projected_box
             } else {
-                let Some(position) = self.active_node_position(adjacent) else {
+                let Some(geometry) = self.active_scoring_box(adjacent) else {
                     continue;
                 };
-                (position, self.active_node_size(adjacent))
+                geometry
             };
             let distance_box = |projected: ProjectedAdjacent| {
                 let raw_owner = self.position(projected.owner).unwrap();
@@ -11011,11 +11010,9 @@ impl ArenaGraph {
         )
     }
 
-    /// `(active_node_position, active_node_size)` of a node that is no
-    /// aggregate vessel owner: both then read the node's own position and
-    /// box. `None` when either accessor may substitute a vessel.
+    /// The live node when both scoring accessors use its own geometry.
     #[inline(always)]
-    fn symmetry_plain_geometry(&self, node: NodeId) -> Option<(Option<Point>, Size)> {
+    fn plain_scoring_node(&self, node: NodeId) -> Option<&ArenaNode> {
         let index = node.0 as usize;
         let live = &self.nodes[index];
         let plain = live.sequence.is_none()
@@ -11027,7 +11024,47 @@ impl ArenaGraph {
                     && self.cluster_backlinks_complete
                     && self.sequence_backlinks_complete
             };
-        let geometry = plain.then(|| (self.position(node), live.rect.size));
+        plain.then_some(live)
+    }
+
+    /// edge_length.go's live box read uses one node for TopLeft and size.
+    /// Keep the old vessel resolution and the nil TopLeft short circuit.
+    #[inline(always)]
+    fn active_scoring_box(&self, node: NodeId) -> Option<(Point, Size)> {
+        let geometry = if let Some(live) = self.plain_scoring_node(node) {
+            self.position(node)
+                .map(|position| (position, live.rect.size))
+        } else {
+            self.active_node_position(node)
+                .map(|position| (position, self.active_node_size(node)))
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_ACTIVE_SCORING_BOX") {
+            let original = self
+                .active_node_position(node)
+                .map(|position| (position, self.active_node_size(node)));
+            let bits = |(position, size): (Point, Size)| {
+                [
+                    position.x.to_bits(),
+                    position.y.to_bits(),
+                    size.width.to_bits(),
+                    size.height.to_bits(),
+                ]
+            };
+            assert_eq!(
+                geometry.map(bits),
+                original.map(bits),
+                "scoring box for {node:?}"
+            );
+        }
+        geometry
+    }
+
+    #[inline(always)]
+    fn symmetry_plain_geometry(&self, node: NodeId) -> Option<(Option<Point>, Size)> {
+        let geometry = self
+            .plain_scoring_node(node)
+            .map(|live| (self.position(node), live.rect.size));
         if symmetry_geometry_verify()
             && let Some((position, size)) = geometry
         {
