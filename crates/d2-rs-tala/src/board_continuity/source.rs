@@ -201,13 +201,14 @@ fn group_styles_supported(
     for (id, node) in graph.nodes() {
         let style = styles.get(&id).unwrap_or(&default_style);
         let container = parents.contains(&id);
-        if !matches!(node.shape, ShapeKind::Rectangle | ShapeKind::Square)
+        // The source adapter lowers an authored D2 square to RealSquare.
+        let square = matches!(node.shape, ShapeKind::Square | ShapeKind::RealSquare);
+        if node.shape != ShapeKind::Rectangle && !square
             || node.direction.is_some()
             || style.language.is_some()
             || style.markdown
             || hidden(style.opacity.as_ref())
-            || container
-                && (node.fixed_width || node.fixed_height || node.shape == ShapeKind::Square)
+            || container && (node.fixed_width || node.fixed_height || square)
             || node.has_icon
             || set(style.link.as_ref())
             || set(style.tooltip.as_ref())
@@ -415,5 +416,28 @@ mod tests {
         ] {
             assert_eq!(paint_alpha(paint), alpha, "{paint}");
         }
+    }
+
+    #[test]
+    fn authored_squares_allow_continuity_as_leaves_only() {
+        let mut graph = Graph::default();
+        let size = crate::Size {
+            width: 66.0,
+            height: 66.0,
+        };
+        let mut square = crate::Node::new("square", size);
+        square.shape = ShapeKind::RealSquare;
+        let square_id = graph.add_node(square);
+        let styles = BTreeMap::new();
+        assert!(group_styles_supported(&graph, &styles, &Default::default()));
+
+        let mut child = crate::Node::new("square.child", size);
+        child.parent = Some(square_id);
+        graph.add_node(child);
+        assert!(!group_styles_supported(
+            &graph,
+            &styles,
+            &[square_id].into()
+        ));
     }
 }

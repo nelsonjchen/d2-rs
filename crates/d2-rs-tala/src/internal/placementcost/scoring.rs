@@ -5167,6 +5167,7 @@ impl ArenaGraph {
             edge,
             cached_obstructions,
             projected_endpoints,
+            None,
             projected_obstruction_source,
             cluster_endpoint,
             tree_children_restored,
@@ -5184,6 +5185,7 @@ impl ArenaGraph {
         edge: EdgeId,
         cached_obstructions: Option<&[NodeId]>,
         projected_endpoints: Option<ProjectedEndpoints>,
+        route_orientation: Option<Orientation>,
         projected_obstruction_source: ProjectedObstructionSource<'_>,
         cluster_endpoint: bool,
         tree_children_restored: bool,
@@ -5212,10 +5214,19 @@ impl ArenaGraph {
                 ),
             )
         });
-        let orientation = self.sized_box_orientation(
-            (node_position, node_size),
-            (adjacent_position, adjacent_size),
-        );
+        let orientation_for_endpoints = || {
+            self.sized_box_orientation(
+                (node_position, node_size),
+                (adjacent_position, adjacent_size),
+            )
+        };
+        let orientation = route_orientation.unwrap_or_else(orientation_for_endpoints);
+        #[cfg(feature = "diagnostic-traces")]
+        if route_orientation.is_some()
+            && crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_EDGE_ORIENTATION")
+        {
+            assert_eq!(orientation, orientation_for_endpoints());
+        }
         if orientation == Orientation::None {
             return Ok(0.0);
         }
@@ -8912,6 +8923,9 @@ impl ArenaGraph {
             if verify {
                 assert_eq!(edge_direction, replacement_direction());
             }
+            // The base-distance and obstruction terms use the same endpoint
+            // boxes unless distance is measured from a cluster vessel.
+            let mut route_orientation = same_direction_boxes.then_some(edge_direction);
             let mut distance = if scoring_edge.has_table_column() {
                 if let Some(frame) = owner_frame {
                     let (left, right) = owner_pair.expect("full-owner replacements");
@@ -8937,11 +8951,8 @@ impl ArenaGraph {
             } else if let Some(projected_box) = adjacent_distance_box {
                 Self::sized_box_distance(node_box, projected_box)
             } else {
-                let orientation = if same_direction_boxes {
-                    edge_direction
-                } else {
-                    self.sized_box_orientation(node_box, adjacent_box)
-                };
+                let orientation = *route_orientation
+                    .get_or_insert_with(|| self.sized_box_orientation(node_box, adjacent_box));
                 self.sized_edge_base_distance_between_with_owner_frame_checked(
                     node_box,
                     adjacent_box,
@@ -9112,6 +9123,7 @@ impl ArenaGraph {
                         (node_box.0, node_box.1, node_replacement_id),
                         (adjacent_box.0, adjacent_box.1, adjacent_replacement_id),
                     )),
+                    route_orientation,
                     if let Some((index, reversed)) = restored_endpoint(edge_index).abduction {
                         let abduction = &self.sized_edge_abductions[index];
                         let (recorded_obstructions, recorded_sets) = if reversed {
@@ -14373,6 +14385,7 @@ mod borrowed_owner_route_tests {
             NodeId(0),
             NodeId(1),
             EdgeId(0),
+            None,
             None,
             None,
             ProjectedObstructionSource::Current,
