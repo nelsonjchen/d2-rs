@@ -4971,10 +4971,9 @@ pub fn sampled_target_tree(
     let mut diagram = target::TargetDiagram::decode_json(&json)
         .map_err(|error| error.to_string())?
         .ok_or("null animation target")?;
-    if let Some(transitions) = transitions
-        && transitions.duration_ms > 0
-    {
-        diagram.validate_render_target()?;
+    let transitions = transitions.filter(|transitions| transitions.duration_ms > 0);
+    let pinned_gif = graphs.iter().any(|(_, graph)| graph.pinned_gif_continuity);
+    if transitions.is_some() || pinned_gif {
         let parts = |path: &str| -> Result<Vec<String>, String> {
             if path.is_empty() {
                 return Ok(Vec::new());
@@ -4991,15 +4990,21 @@ pub fn sampled_target_tree(
             .collect::<Result<Vec<_>, String>>()?;
         let graph =
             target::transitions::TransitionGraph::tree(&root_parts, boards).unwrap_or_default();
-        target::transitions::sample_board_transitions_with_fonts(
-            &mut diagram,
-            &graph,
-            transitions.duration_ms,
-            target::transitions::MAX_RENDER_TARGET_BOARDS,
-            transitions.sketch,
-            transitions.structural,
-            &transitions.custom_fonts,
-        )?;
+        if let Some(transitions) = transitions {
+            diagram.validate_render_target()?;
+            target::transitions::sample_board_transitions_with_fonts(
+                &mut diagram,
+                &graph,
+                transitions.duration_ms,
+                target::transitions::MAX_RENDER_TARGET_BOARDS,
+                transitions.sketch,
+                transitions.structural,
+                &transitions.custom_fonts,
+            )?;
+        }
+        if pinned_gif {
+            target::transitions::mark_pinned_gif_boards(&mut diagram, &graph);
+        }
     }
     Ok(diagram)
 }

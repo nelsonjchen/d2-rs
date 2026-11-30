@@ -362,15 +362,10 @@ fn inline_image_resolver(
     .map_err(|e| e.to_string())
 }
 
-pub(super) fn load_into_options(
-    source_args: &[String],
-    graph: &Graph,
-    styles: &BTreeMap<d2_rs_core::NodeId, compiler::SourceNodeStyle>,
-    options: &mut RenderOptions,
-    max_decoded_pixels: Option<u64>,
-) -> Result<(), String> {
-    let base = resolver_base(source_args);
-    let base = base.as_path();
+pub(super) fn inputs<'a>(
+    graph: &'a Graph,
+    styles: &'a BTreeMap<d2_rs_core::NodeId, compiler::SourceNodeStyle>,
+) -> Vec<(String, &'a str)> {
     let mut nodes = graph.nodes().collect::<Vec<_>>();
     nodes.stable_sort_by_key(|(_, node)| {
         let mut parent = node.parent;
@@ -427,9 +422,34 @@ pub(super) fn load_into_options(
             ));
         }
     }
+    inputs
+}
+
+pub(super) fn load_into_options(
+    source_args: &[String],
+    graph: &Graph,
+    styles: &BTreeMap<d2_rs_core::NodeId, compiler::SourceNodeStyle>,
+    options: &mut RenderOptions,
+    max_decoded_pixels: Option<u64>,
+) -> Result<(), String> {
+    load_inputs(
+        &resolver_base(source_args),
+        &inputs(graph, styles),
+        options,
+        max_decoded_pixels,
+    )
+}
+
+pub(super) fn load_inputs(
+    base: &Path,
+    inputs: &[(String, impl AsRef<str>)],
+    options: &mut RenderOptions,
+    max_decoded_pixels: Option<u64>,
+) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     let mut inline_resolver = None;
     for (object, icon) in inputs {
+        let icon = icon.as_ref();
         context()?;
         if !seen.insert(icon) {
             continue;

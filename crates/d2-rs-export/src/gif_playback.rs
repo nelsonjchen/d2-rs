@@ -4,9 +4,11 @@
 use super::{
     ExportError, GifBoard, GifTarget, RenderOptions, append_gif_frame_delays,
     gif_animation_frame_time_ns, gif_encode, gif_frames_per_board, gif_quantize,
-    paged_admission::Resources, validate_gif_normalized_footprint,
+    paged_admission::{GifBoardPlanError, Resources},
+    validate_gif_normalized_footprint,
 };
 use d2_rs_render::target::{TargetDiagram, playback::PlaybackFrame};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const MAX_FRAMES: usize = 1_800;
@@ -296,17 +298,52 @@ pub fn render_target_gif(
     sketch: bool,
     interval_ms: u64,
 ) -> Result<Vec<u8>, ExportError> {
+    render_target_gif_inner(
+        root,
+        Cow::Borrowed(options),
+        sketch,
+        interval_ms,
+        |_| Ok(()),
+    )
+}
+
+/// Resolves source images after admitting the sampled frame schedule.
+pub fn render_target_gif_with_assets(
+    root: &TargetDiagram,
+    options: RenderOptions,
+    sketch: bool,
+    interval_ms: u64,
+    load: impl FnOnce(&mut RenderOptions) -> Result<(), String>,
+) -> Result<Vec<u8>, ExportError> {
+    render_target_gif_inner(root, Cow::Owned(options), sketch, interval_ms, |options| {
+        load(options.to_mut()).map_err(ExportError::Render)
+    })
+}
+
+/// The per-board frame ceiling applies before collecting boards or loading assets.
+pub fn admit_gif_frames_per_board(interval_ms: u64) -> Result<usize, ExportError> {
+    let frames = gif_frames_per_board(interval_ms)?;
+    if frames > MAX_FRAMES {
+        return Err(ExportError::Render(format!(
+            "GIF requires {frames} frames per board, exceeding the {MAX_FRAMES}-frame limit"
+        )));
+    }
+    Ok(frames)
+}
+
+fn render_target_gif_inner(
+    root: &TargetDiagram,
+    mut options: Cow<'_, RenderOptions>,
+    sketch: bool,
+    interval_ms: u64,
+    load: impl FnOnce(&mut Cow<'_, RenderOptions>) -> Result<(), ExportError>,
+) -> Result<Vec<u8>, ExportError> {
     if interval_ms == 0 {
         return Err(ExportError::Gif(
             "GIF animation interval must be positive".into(),
         ));
     }
-    let frames_per_board = gif_frames_per_board(interval_ms)?;
-    if frames_per_board > MAX_FRAMES {
-        return Err(ExportError::Render(format!(
-            "GIF requires {frames_per_board} frames per board, exceeding the {MAX_FRAMES}-frame limit"
-        )));
-    }
+    admit_gif_frames_per_board(interval_ms)?;
     options
         .custom_fonts
         .register()
@@ -337,7 +374,8 @@ pub fn render_target_gif(
             *bounds = union(*bounds, frame);
         }
     }
-    let resources = Resources::for_gif(options)?;
+    load(&mut options)?;
+    let resources = Resources::for_gif(&options)?;
     let segment_count = timeline.len();
     let mut segments = Vec::with_capacity(segment_count);
     let mut canvas = [0, 0];
@@ -350,14 +388,19 @@ pub fn render_target_gif(
         let animated = target.is_animated();
         let board = GifBoard::plan_target_with_resources(
             target,
-            options,
+            &options,
             sketch,
             segment_count,
             delays.len(),
             &resources,
             minimum,
         )
-        .map_err(|error| segment_error(index, error))?;
+        .map_err(|error| match error {
+            GifBoardPlanError::Scene(error) => {
+                ExportError::Render(format!("GIF board {index} scene: {error}"))
+            }
+            GifBoardPlanError::FrameBounds(error) => segment_error(index, error),
+        })?;
         let (width, height) = board.size();
         let [x, y] = minimum.map_or([0, 0], |bounds| {
             board.viewport_offset(bounds, options.scale.unwrap_or(1.0))

@@ -10283,6 +10283,14 @@ impl Pipeline {
                 session
                     .initialize_current_member_positions(&sub_scope.graph)
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
+                if let [canonical] = session.current_mapping().nodes()
+                    && let Some(parent) = placement
+                        .scoring_node_metadata
+                        .first()
+                        .and_then(|metadata| metadata.parent_tala_id)
+                {
+                    session.sync_unplaced_container_child(&mut sub_scope.graph, parent, *canonical);
+                }
             }
             // InitializeNodes/SyncNestedGeometry mutate shared Go pointers at
             // every scope, including top where root.Graph trace hooks are

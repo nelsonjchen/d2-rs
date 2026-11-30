@@ -32,7 +32,9 @@ mod document_links;
 mod gif_encode;
 mod gif_playback;
 pub use gif_encode::ImageGifEncoder;
-pub use gif_playback::render_target_gif;
+pub use gif_playback::{
+    admit_gif_frames_per_board, render_target_gif, render_target_gif_with_assets,
+};
 mod gif_quantize;
 pub use gif_quantize::palette as gif_median_cut_palette;
 mod go_png;
@@ -692,12 +694,7 @@ pub fn render_animated_gif_with_options(
     interval_ms: u64,
 ) -> Result<Vec<u8>, ExportError> {
     // raster.go renderGIFWithSession for a one-board schedule.
-    let frames_per_board = gif_frames_per_board(interval_ms)?;
-    if frames_per_board > 1_800 {
-        return Err(ExportError::Render(format!(
-            "GIF requires {frames_per_board} frames per board, exceeding the 1800-frame limit"
-        )));
-    }
+    let frames_per_board = admit_gif_frames_per_board(interval_ms)?;
     let board = plan_gif_board(
         graph,
         result,

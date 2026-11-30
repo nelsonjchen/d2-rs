@@ -21,8 +21,10 @@ fn components(target: &str) -> Vec<String> {
     }
 }
 
-fn has_absolute_pin(board: &GifSourceBoard) -> bool {
-    let (graph, result, _, _) = &board.source.layout;
+pub(super) fn has_absolute_pin(
+    graph: &d2_rs_core::Graph,
+    result: &d2_rs_tala::LayoutResult,
+) -> bool {
     let coordinates =
         |raw: Option<&[u8]>| -> Option<i64> { std::str::from_utf8(raw?).ok()?.parse().ok() };
     graph.nodes().any(|(id, node)| {
@@ -65,7 +67,10 @@ impl Viewports {
             .enumerate()
             .map(|(index, target)| (components(target), index))
             .collect();
-        let pinned: Vec<bool> = boards.iter().map(has_absolute_pin).collect();
+        let pinned: Vec<bool> = boards
+            .iter()
+            .map(|board| has_absolute_pin(&board.source.layout.0, &board.source.layout.1))
+            .collect();
         let continued = |index: usize| boards[index].source.layout.0.target_layout_continuity;
         let folder_only = |index: usize| boards[index].source.layout.0.nodes().next().is_none();
         let mut previous_steps = BTreeMap::new();

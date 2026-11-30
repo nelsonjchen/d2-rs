@@ -2448,6 +2448,12 @@ struct SourceRenderLayout {
     target_metadata: Result<(Option<String>, bool), String>,
 }
 
+struct SourceAnimationLayout {
+    authored: SourceRenderLayout,
+    tween: Option<(i64, Vec<SourceLayout>)>,
+    pinned_gif_continuity: bool,
+}
+
 // d2lib.compileBoard lays out the whole tree before d2cli starts rendering.
 // Retain those layouts only for this document's traversal; subsequent renders
 // and recursive target hashes reuse them without running an engine again.
@@ -2571,8 +2577,15 @@ fn source_render_layout_with_theme(
     {
         return Ok(cached);
     }
-    let (compiled, _) =
-        source_render_layout_uncached(input, args, requested_theme_id, requested_sketch, false)?;
+    let compiled = source_render_layout_uncached(
+        input,
+        args,
+        requested_theme_id,
+        requested_sketch,
+        false,
+        false,
+    )?
+    .authored;
     if let Some(key) = key {
         BOARD_LAYOUTS.with(|slot| {
             if let Some(layouts) = slot.borrow_mut().as_mut() {
@@ -2609,7 +2622,8 @@ fn source_render_layout_uncached(
     requested_theme_id: Option<i64>,
     requested_sketch: bool,
     include_tweens: bool,
-) -> Result<(SourceRenderLayout, Option<(i64, Vec<SourceLayout>)>), String> {
+    sampled_gif: bool,
+) -> Result<SourceAnimationLayout, String> {
     let mut source_args = Vec::new();
     let mut font_paths = font_paths_from_environment();
     let mut seeds = DEFAULT_SEEDS.to_vec();
@@ -3036,6 +3050,15 @@ fn source_render_layout_uncached(
         );
         graph.target_layout_continuity = continuity && transition_continuous;
     }
+    // Go's markPinnedGIFBoards also checks each compiler tween graph.
+    let pinned_gif_continuity = sampled_gif
+        && !graph.target_layout_continuity
+        && previous
+            .is_some_and(|board| gif_viewport::has_absolute_pin(&board.layout.0, &board.layout.1))
+        && gif_viewport::has_absolute_pin(&graph, &result)
+        && samples
+            .iter()
+            .all(|(graph, result, _, _)| gif_viewport::has_absolute_pin(graph, result));
     let tween = match step_tween {
         Some(tween) if include_tweens => Some((tween.duration_ms, samples)),
         _ => None,
@@ -3099,7 +3122,11 @@ fn source_render_layout_uncached(
             });
         }
     }
-    Ok((authored, tween))
+    Ok(SourceAnimationLayout {
+        authored,
+        tween,
+        pinned_gif_continuity,
+    })
 }
 
 fn layout_compiled_graph(
@@ -3253,6 +3280,7 @@ struct AnimationTarget {
     target_json: Vec<u8>,
     transition_graph: d2_rs_render::target::transitions::TransitionGraph,
     render_options: d2_rs_render::RenderOptions,
+    gif_assets: Vec<Vec<(String, String)>>,
     sketch: bool,
 }
 
@@ -3294,13 +3322,30 @@ fn render_source_target_animation(
         &render_options.dark_theme_overrides,
     )?;
     let sketch = hydrate_render_sketch(input, &source_args, sketch_explicit)?;
-    let (authored, tween) = if include_tweens {
-        source_render_layout_uncached(input, &source_args, render_options.theme_id, sketch, true)?
+    let SourceAnimationLayout {
+        authored,
+        tween,
+        pinned_gif_continuity,
+    } = if include_tweens {
+        source_render_layout_uncached(
+            input,
+            &source_args,
+            render_options.theme_id,
+            sketch,
+            true,
+            gif_assets,
+        )?
     } else {
-        (
-            source_render_layout_with_theme(input, &source_args, render_options.theme_id, sketch)?,
-            None,
-        )
+        SourceAnimationLayout {
+            authored: source_render_layout_with_theme(
+                input,
+                &source_args,
+                render_options.theme_id,
+                sketch,
+            )?,
+            tween: None,
+            pinned_gif_continuity: false,
+        }
     };
     let SourceRenderLayout {
         layout: (graph, result, labels, styles),
@@ -3319,27 +3364,25 @@ fn render_source_target_animation(
         sketch,
         source_config,
     )?;
-    if gif_assets {
-        raster_asset::load_into_options(
-            &source_args,
-            &graph,
-            &styles,
-            &mut render_options,
-            Some(raster_asset::GIF_MAX_DECODED_PIXELS),
-        )?;
-    }
+    let mut asset_batches = Vec::new();
+    let mut collect_assets = |graph: &Graph, styles: &BTreeMap<_, _>| {
+        if gif_assets {
+            let inputs = raster_asset::inputs(graph, styles);
+            if !inputs.is_empty() {
+                asset_batches.push(
+                    inputs
+                        .into_iter()
+                        .map(|(object, icon)| (object, icon.to_owned()))
+                        .collect(),
+                );
+            }
+        }
+    };
+    collect_assets(&graph, &styles);
     if let Some((duration_ms, frames)) = tween {
         let mut samples: Vec<serde_json::Value> = Vec::with_capacity(frames.len());
         for (graph, result, labels, styles) in frames {
-            if gif_assets {
-                raster_asset::load_into_options(
-                    &source_args,
-                    &graph,
-                    &styles,
-                    &mut render_options,
-                    Some(raster_asset::GIF_MAX_DECODED_PIXELS),
-                )?;
-            }
+            collect_assets(&graph, &styles);
             let json = d2_rs_render::target_tween_sample_json(
                 &graph,
                 &result,
@@ -3356,8 +3399,10 @@ fn render_source_target_animation(
         board["tweenDurationMS"] = duration_ms.into();
         target_json = serde_json::to_vec(&board).map_err(|error| error.to_string())?;
     }
+    let mut transition_graph = d2_rs_render::transition_graph(&graph);
+    transition_graph.pinned_gif_continuity = pinned_gif_continuity;
     Ok(AnimationTarget {
-        transition_graph: d2_rs_render::transition_graph(&graph),
+        transition_graph,
         hash_input: d2_rs_render::target_hash_input_with_source_config(
             &graph,
             &result,
@@ -3369,6 +3414,7 @@ fn render_source_target_animation(
         ),
         target_json,
         render_options,
+        gif_assets: asset_batches,
         sketch,
     })
 }
@@ -3736,6 +3782,9 @@ fn render_source_format_with_pptx_properties(
     let (target_root_label, include_config_in_hash) = target_metadata?;
     render_options.target_root_label = target_root_label;
     render_options.include_config_in_hash = include_config_in_hash;
+    if let (ExportFormat::Gif, Some(interval_ms)) = (format, gif_interval_ms) {
+        d2_rs_export::admit_gif_frames_per_board(interval_ms).map_err(|error| error.to_string())?;
+    }
     let mut preview_options = render_options.clone();
     if preview_appendix {
         preview_options.force_appendix = true;
@@ -3945,6 +3994,7 @@ fn render_source_animated_gif(
         layout: (graph, result, labels, styles),
         ..
     } = source_render_layout_with_theme(input, &source_args, render_options.theme_id, sketch)?;
+    d2_rs_export::admit_gif_frames_per_board(interval_ms).map_err(|error| error.to_string())?;
     // GIF is a self-contained raster package, so local and remote assets must be
     // resolved even when the caller disabled SVG bundling.
     raster_asset::load_into_options(
@@ -3980,13 +4030,8 @@ struct GifSchedule {
 impl GifSchedule {
     fn new(interval_ms: u64, total_boards: usize) -> Result<Self, String> {
         const GIF_MAX_FRAMES: usize = 1_800;
-        let frames_per_board =
-            d2_rs_export::gif_frames_per_board(interval_ms).map_err(|error| error.to_string())?;
-        if frames_per_board > GIF_MAX_FRAMES {
-            return Err(format!(
-                "GIF requires {frames_per_board} frames per board, exceeding the {GIF_MAX_FRAMES}-frame limit"
-            ));
-        }
+        let frames_per_board = d2_rs_export::admit_gif_frames_per_board(interval_ms)
+            .map_err(|error| error.to_string())?;
         // Collect authored boards before admitting the expanded frame schedule.
         if total_boards > GIF_MAX_FRAMES {
             return Err(format!(
@@ -5043,9 +5088,11 @@ fn run_multiboard_document(
                     })
             }));
     if (output_format == ExportFormat::Svg && animate_interval.is_some()) || sampled_gif {
+        let interval = animate_interval.unwrap_or(1000);
         let mut frames: Vec<(String, Vec<u8>, bool)> = Vec::new();
         let mut transition_graphs = Vec::new();
         let mut animation_options: Option<(d2_rs_render::RenderOptions, bool)> = None;
+        let mut gif_assets = Vec::new();
         // HashID always includes the document root, even when it is a
         // folder-only board that does not produce an animation frame.
         let mut targets = Vec::with_capacity(hash_targets.len() + 1);
@@ -5103,14 +5150,10 @@ fn run_multiboard_document(
                 || (!target.is_empty() && !renderable_targets.contains(&target)));
             transition_graphs.push((target.clone(), frame.transition_graph));
             frames.push((target, frame.target_json, renderable));
-            if sampled_gif && let Some((options, _)) = &mut animation_options {
-                options.asset_data.extend(frame.render_options.asset_data);
-                options
-                    .unavailable_images
-                    .extend(frame.render_options.unavailable_images);
-            } else {
-                animation_options.get_or_insert((frame.render_options, frame.sketch));
+            if !frame.gif_assets.is_empty() {
+                gif_assets.push((frames.len() - 1, frame.gif_assets));
             }
+            animation_options.get_or_insert((frame.render_options, frame.sketch));
         }
         // The document root is always the first target, so every animation
         // has at least one frame.
@@ -5129,11 +5172,29 @@ fn run_multiboard_document(
             transitions,
         )?;
         let packaged = if sampled_gif {
-            d2_rs_export::render_target_gif(
+            d2_rs_export::render_target_gif_with_assets(
                 &diagram,
-                &options,
+                options,
                 sketch,
-                animate_interval.unwrap_or(1000),
+                interval,
+                |options| {
+                    if gif_assets.is_empty() {
+                        return Ok(());
+                    }
+                    let base = raster_asset::resolver_base(&source_path_args(input_path));
+                    for (index, batches) in gif_assets {
+                        for inputs in batches {
+                            raster_asset::load_inputs(
+                                &base,
+                                &inputs,
+                                options,
+                                Some(raster_asset::GIF_MAX_DECODED_PIXELS),
+                            )
+                            .map_err(|error| format_scene_error(ExportFormat::Gif, index, error))?;
+                        }
+                    }
+                    Ok(())
+                },
             )
             .map_err(|error| error.to_string())?
         } else {
@@ -5141,7 +5202,7 @@ fn run_multiboard_document(
                 &diagram,
                 &options,
                 sketch,
-                animate_interval.unwrap_or(1000),
+                interval,
                 &mut |svg| bundle_animation_board(&source_path_args(input_path), bundle, svg),
             )?;
             // d2cli.renderToPaths bundles each rendered frame before

@@ -35,6 +35,8 @@ pub struct TransitionGraph {
     pub any_sequence: bool,
     /// TALA continued the predecessor's layout (d2target LayoutContinuity).
     pub layout_continuity: bool,
+    /// A GIF board and its predecessor honor absolute pins in all layouts.
+    pub pinned_gif_continuity: bool,
     /// Graph.Objects order.
     pub objects: Vec<TransitionObject>,
     /// Graph.Edges order.
@@ -197,6 +199,22 @@ impl TargetDiagram {
             tween_frame_ends_ms: None,
             grid_motion: false,
             layout_continuity: self.layout_continuity,
+        }
+    }
+}
+
+/// d2cli.markPinnedGIFBoards applies the pin relationship after sampling.
+pub(crate) fn mark_pinned_gif_boards(board: &mut TargetDiagram, graph: &TransitionGraph) {
+    board.layout_continuity |= graph.pinned_gif_continuity;
+    for group in 0..3u8 {
+        for (child, child_graph) in board
+            .group_slice_mut(group)
+            .iter_mut()
+            .zip(graph.group(group))
+        {
+            if let Some(child) = child {
+                mark_pinned_gif_boards(child, child_graph);
+            }
         }
     }
 }

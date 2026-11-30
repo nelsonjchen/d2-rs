@@ -1,41 +1,129 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+
+fn gif_stdout(source: &[u8], flags: &[&str]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+        .args(flags)
+        .args(["--stdout-format=gif", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(source).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn assert_gif_error(output: Output, error: &str) {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("err: failed to compile -: {error}\n")
+    );
+}
+
+#[test]
+fn sampled_gif_distinguishes_scene_and_frame_bounds_errors() {
+    // d2cli/raster.go wraps buildSceneWithResourcesAndLinks and
+    // gifDocumentFrameBounds separately in the v0.10.0 release.
+    for (source, error) in [
+        (
+            "x: |rust\n\"😀\"\n|\nsteps: {one: {a}}\n",
+            "GIF board 0 scene: scene: shape \"x\" code token 0:1: missing glyph U+1F600 at byte 0",
+        ),
+        (
+            "a: \"\" {width: 2000; height: 2000}\nsteps: {one: {a.style.fill: red}}\n",
+            "GIF board 0: GIF frame pixels exceed the 2097152-pixel limit",
+        ),
+    ] {
+        let output = gif_stdout(
+            source.as_bytes(),
+            &[
+                "--layout=dagre",
+                "--pad=0",
+                "--animate-interval=163",
+                "--animate-duration=61",
+            ],
+        );
+        assert_gif_error(output, error);
+    }
+}
 
 #[test]
 fn gif_limits_distinguish_a_single_board_from_the_total_frame_count() {
-    let source = b"a: \"\" {width: 10; height: 10}\nsteps: {next: {a.style.fill: red}}\n";
-    for (interval, error) in [
-        ("60000", "GIF animation exceeds the 1800-frame limit"),
-        (
-            "60001",
-            "GIF requires 1801 frames per board, exceeding the 1800-frame limit",
-        ),
+    const PER_BOARD: &str = "GIF requires 1801 frames per board, exceeding the 1800-frame limit";
+    const TOTAL: &str = "GIF animation exceeds the 1800-frame limit";
+    let steps = b"a: \"\" {width: 10; height: 10}\nsteps: {next: {a.style.fill: red}}\n";
+    let broken_image = br#"a: A
+layers: {second: {b: B {shape: image; icon: "data:image/png;base64,YnJva2VuIGZpbGU="}}}
+"#;
+    // raster.go admits the schedule before wrapping board errors or loading
+    // images, including when the animation uses a sampled target tree.
+    for (source, interval, duration, error) in [
+        (b"a: A\n".as_slice(), "60001", "0", PER_BOARD),
+        (steps.as_slice(), "60000", "0", TOTAL),
+        (steps.as_slice(), "60001", "0", PER_BOARD),
+        (broken_image.as_slice(), "30001", "43", TOTAL),
+        (broken_image.as_slice(), "60001", "43", PER_BOARD),
     ] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
-            .args([
+        let output = gif_stdout(
+            source,
+            &[
                 "--layout=dagre",
                 "--pad=0",
                 "--animate-interval",
                 interval,
-                "--stdout-format=gif",
-                "-",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(source).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert_eq!(
-            String::from_utf8(output.stderr).unwrap(),
-            format!("err: failed to compile -: {error}\n")
+                "--animate-duration",
+                duration,
+            ],
         );
+        assert_gif_error(output, error);
+    }
+}
+
+#[test]
+fn sampled_tala_gif_keeps_pinned_boards_in_world_coordinates() {
+    for group in ["steps", "scenarios"] {
+        let source = format!(
+            "a: \"\" {{left: 20; top: 20; width: 60; height: 48; style: {{fill: red; stroke-width: 0}}}}\n{group}: {{move: {{a.left: 140}}}}\n"
+        );
+        let output = gif_stdout(
+            source.as_bytes(),
+            &[
+                "--layout=tala",
+                "--tala-seeds=1",
+                "--pad=0",
+                "--scale=0.3",
+                "--animate-interval=101",
+                "--animate-duration=81",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut reader = options.read_info(output.stdout.as_slice()).unwrap();
+        assert_eq!((reader.width(), reader.height()), (54, 15));
+        for x in [0, 36] {
+            for delay in [2, 3, 3, 3] {
+                let frame = reader.read_next_frame().unwrap().unwrap();
+                assert_eq!(frame.delay, delay);
+                assert_eq!(
+                    frame
+                        .buffer
+                        .chunks_exact(4)
+                        .position(|pixel| pixel == [255, 0, 0, 255]),
+                    Some(x)
+                );
+            }
+        }
+        assert!(reader.read_next_frame().unwrap().is_none());
     }
 }
 
@@ -49,23 +137,15 @@ layers: {
 scenarios: {west: {a.left: 20}}
 steps: {move: {a.left: 160}; hold: {}}
 "#;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
-        .args([
+    let output = gif_stdout(
+        source,
+        &[
             "--layout=tala",
             "--tala-seeds=1",
             "--pad=0",
             "--animate-interval=30",
-            "--stdout-format=gif",
-            "-",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(source).unwrap();
-    let output = child.wait_with_output().unwrap();
+        ],
+    );
     assert!(
         output.status.success(),
         "{}",

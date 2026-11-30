@@ -789,6 +789,17 @@ impl<'a> SizelessOptimizer<'a> {
             super::compaction_candidates::check_context(
                 &super::compaction_candidates::CompactionContext,
             )?;
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_SIZELESS_COMPACTION") {
+                let before = CompactionImage::capture(self.graph, Some(session.owner()));
+                self.compact_with_owner_session(horizontal, factor, session)?;
+                assert!(
+                    before.matches(self.graph, Some(session.owner())),
+                    "skipped sizeless compaction changed placement state"
+                );
+                crate::internal::call_counts::count!(SizelessCompactionVerified);
+                return Ok(());
+            }
             return self.reset_occupied_after_compaction(session);
         }
         let before = CompactionImage::capture(self.graph, Some(session.owner()));

@@ -253,6 +253,19 @@ pub struct GifBoard {
     frame: FrameOptions,
 }
 
+pub(super) enum GifBoardPlanError {
+    Scene(ExportError),
+    FrameBounds(ExportError),
+}
+
+impl From<GifBoardPlanError> for ExportError {
+    fn from(error: GifBoardPlanError) -> Self {
+        match error {
+            GifBoardPlanError::Scene(error) | GifBoardPlanError::FrameBounds(error) => error,
+        }
+    }
+}
+
 /// A source board exported to the native scene's target representation.
 pub struct GifTarget(d2_rs_target::Diagram);
 
@@ -426,6 +439,7 @@ impl GifBoard {
             &resources,
             minimum_bounds,
         )
+        .map_err(ExportError::from)
     }
 
     pub(super) fn plan_target_with_resources(
@@ -436,7 +450,7 @@ impl GifBoard {
         total_frames: usize,
         resources: &Resources,
         minimum_bounds: Option<[i64; 4]>,
-    ) -> Result<Self, ExportError> {
+    ) -> Result<Self, GifBoardPlanError> {
         let frame = gif_frame_options(total_frames);
         let boards = i64::try_from(total_boards.max(1)).unwrap_or(i64::MAX);
         let document = build_target_document(
@@ -447,8 +461,10 @@ impl GifBoard {
             &frame,
             resources,
             minimum_bounds,
-        )?;
-        validate_gif_frame_dimensions(document.logical_width, document.logical_height)?;
+        )
+        .map_err(GifBoardPlanError::Scene)?;
+        validate_gif_frame_dimensions(document.logical_width, document.logical_height)
+            .map_err(GifBoardPlanError::FrameBounds)?;
         Ok(Self { document, frame })
     }
 

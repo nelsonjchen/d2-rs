@@ -1626,6 +1626,41 @@ impl<'a> OwnerScoreSession<'a> {
         self.sync_current_nested_geometry()
     }
 
+    /// Go's parent Containers slice sees the singleton's initialized TopLeft
+    /// through the same node pointer. Update an unplaced transport alias
+    /// before the sizeless compaction schedule takes its image.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_unplaced_container_child(
+        &self,
+        workspace: &mut ArenaGraph,
+        parent: i64,
+        canonical: NodeId,
+    ) {
+        let Some(children) = workspace
+            .transaction_external_container_children
+            .get_mut(&parent)
+        else {
+            return;
+        };
+        let Some(position) = self.owner.position(canonical) else {
+            return;
+        };
+        for child in children.iter_mut().filter(|child| {
+            child.owner_geometry_source == Some(canonical) && child.position.is_none()
+        }) {
+            child.position = Some(position);
+            child.rect.origin = position;
+            child.transaction_anchor_offset = child
+                .owner_geometry_anchor
+                .and_then(|anchor| self.owner.position(anchor))
+                .map(|origin| Point {
+                    x: position.x - origin.x,
+                    y: position.y - origin.y,
+                });
+        }
+    }
+
     pub(super) fn assign_current_member_positions(
         &mut self,
         workspace: &ArenaGraph,
