@@ -681,7 +681,7 @@ impl ArenaGraph {
             transaction_external_containers: Vec::new(),
             transaction_validation_external_containers: Vec::new(),
             transaction_external_container_children: BTreeMap::new(),
-            trace_container_children: BTreeMap::new(),
+            trace_container_children: Default::default(),
             transaction_external_aggregate_children: BTreeMap::new(),
             transaction_external_cluster_layouts: BTreeMap::new(),
             projected_transaction_nodes: Vec::new(),

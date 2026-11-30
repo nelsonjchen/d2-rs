@@ -104,6 +104,84 @@ pub(super) fn search_owner_node_to_best<P>(
     context: &dyn Context,
     guard: &mut OptimizationWorkGuard<'_>,
 ) -> Result<bool, OptimizationError> {
+    search_owner_node_to_best_admitted(
+        workspace, node, points, read_point, session, context, guard, None,
+    )
+}
+
+/// One successful sizeless scorer admission: the workspace, owner, view and
+/// mapping it checked (see `OwnerSizelessEdgeLengthScorer::reuse_admission`).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SizelessAdmission {
+    workspace: usize,
+    owner: usize,
+    view: super::OwnerGraphId,
+    nodes: Vec<NodeId>,
+    edges: Vec<super::EdgeId>,
+}
+
+impl SizelessAdmission {
+    fn matches(
+        &self,
+        workspace: &ArenaGraph,
+        owner: &ArenaGraph,
+        mapping: &super::CanonicalScoreMapping,
+        view: super::OwnerGraphId,
+    ) -> bool {
+        self.workspace == std::ptr::from_ref(workspace) as usize
+            && self.owner == std::ptr::from_ref(owner) as usize
+            && self.view == view
+            && self.nodes == mapping.nodes()
+            && self.edges == mapping.edges()
+    }
+
+    /// Whether `record` names this admission.
+    pub(super) fn recorded(
+        record: Option<&Self>,
+        workspace: &ArenaGraph,
+        owner: &ArenaGraph,
+        mapping: &super::CanonicalScoreMapping,
+        view: super::OwnerGraphId,
+    ) -> bool {
+        record.is_some_and(|record| record.matches(workspace, owner, mapping, view))
+    }
+
+    /// Records a successful admission of this workspace, owner, view and mapping.
+    pub(super) fn record(
+        record: &mut Option<Self>,
+        workspace: &ArenaGraph,
+        owner: &ArenaGraph,
+        mapping: &super::CanonicalScoreMapping,
+        view: super::OwnerGraphId,
+    ) {
+        if !Self::recorded(record.as_ref(), workspace, owner, mapping, view) {
+            *record = Some(Self {
+                workspace: std::ptr::from_ref(workspace) as usize,
+                owner: std::ptr::from_ref(owner) as usize,
+                view,
+                nodes: mapping.nodes().to_vec(),
+                edges: mapping.edges().to_vec(),
+            });
+        }
+    }
+}
+
+/// `admission` carries the last successful admission of a sweep sequence
+/// whose caller changes only geometry between sweeps (the sizeless anneal,
+/// sizeless_optimizer.go optimizeGuarded). A sweep on the same workspace,
+/// owner, view and mapping under stable contexts then skips the scorer's
+/// whole-owner admission, as `reuse_admission` does for compaction.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_owner_node_to_best_admitted<P>(
+    workspace: &ArenaGraph,
+    node: NodeId,
+    points: impl Iterator<Item = P>,
+    read_point: impl Fn(P) -> Option<Point>,
+    session: &mut OwnerScoreSession<'_>,
+    context: &dyn Context,
+    guard: &mut OptimizationWorkGuard<'_>,
+    mut admission: Option<&mut Option<SizelessAdmission>>,
+) -> Result<bool, OptimizationError> {
     let (canonical, current) = owner_candidate_start(workspace, node, session, guard)?;
 
     // Candidate Drop restores the owner before either the standalone caller
@@ -112,8 +190,25 @@ pub(super) fn search_owner_node_to_best<P>(
         let mut scorer = CloseOwnerSizelessScorer(OwnerSizelessEdgeLengthScorer::new(node, true));
         // Between scores this sweep only moves the candidate's owner boxes,
         // and its polls go to these two contexts.
-        if context.stable_sized_owner() && guard.context().stable_sized_owner() {
+        let stable = context.stable_sized_owner() && guard.context().stable_sized_owner();
+        if stable {
             scorer.0.assume_stable_topology();
+        }
+        if !stable && let Some(admission) = admission.as_deref_mut() {
+            *admission = None;
+        }
+        if stable
+            && admission.as_deref().is_some_and(|admitted| {
+                SizelessAdmission::recorded(
+                    admitted.as_ref(),
+                    workspace,
+                    session.owner(),
+                    session.current_mapping(),
+                    session.current_view(),
+                )
+            })
+        {
+            scorer.0.reuse_admission();
         }
         let mut best_distance = f64::INFINITY;
         let mut best = current;
@@ -183,6 +278,19 @@ pub(super) fn search_owner_node_to_best<P>(
                 }
                 _ => {}
             }
+        }
+        if stable
+            && scorer.0.admitted()
+            && let Some(admission) = admission
+        {
+            let session = movement.session();
+            SizelessAdmission::record(
+                admission,
+                workspace,
+                session.owner(),
+                session.current_mapping(),
+                session.current_view(),
+            );
         }
         #[cfg(feature = "diagnostic-traces")]
         let cause = context.error_with_owner(movement.session().owner_mut());

@@ -147,6 +147,11 @@ pub(super) fn move_to_best(
         scorer.assume_stable_topology();
         scorer
     });
+    // The same candidate moves change no topology of the workspace, so the
+    // sibling orders read by symmetry's obstruction scans hold throughout.
+    let _symmetry_orders =
+        (sized && score_context.stable_owner() && guard.context().stable_sized_owner())
+            .then(|| scoring::SymmetryOrderCacheScope::open(workspace));
     let mut frame_validated = false;
     // This index is never rebuilt, so occupancy always follows the source's
     // full scan. Reuse only overlap scratch; each call captures the current

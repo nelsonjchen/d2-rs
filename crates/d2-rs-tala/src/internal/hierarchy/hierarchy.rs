@@ -1245,7 +1245,7 @@ impl Pipeline {
         if self.graph.node_order.len() <= 1 || frames.iter().any(|(key, _)| *key == root) {
             return Ok(());
         }
-        if let Some((_, Some(owner))) = self.prepare_placement_scope_after(root, materialized)? {
+        if let Some((_, Some(owner))) = self.prepare_placement_owner_frame(root, materialized)? {
             frames.push((root, owner));
         }
         Ok(())

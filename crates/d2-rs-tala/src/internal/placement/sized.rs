@@ -1534,7 +1534,6 @@ impl<'a> SizedOptimizer<'a> {
         // Under the same contexts only candidate translations change the
         // owner between this loop's publications, so a complete position
         // projection stays complete (movement_adapter::mirror_known).
-        let mut mirror_complete = false;
         // edge_length_scorer.go ScoreUnlessAbove: contexts without a Done
         // channel observe every polling point, so they score fully.
         let exit_context = reuse_frame_validation
@@ -1807,6 +1806,14 @@ impl<'a> SizedOptimizer<'a> {
         } else {
             None
         };
+        let mut mirror_complete = reuse_frame_validation.then(|| {
+            movement_adapter::KnownMirror::new(
+                movement
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|movement| movement.captured_nodes()),
+            )
+        });
         if movement
             .as_ref()
             .is_none_or(|movement| movement.captured_nodes().len() != 1)
@@ -1928,7 +1935,7 @@ impl<'a> SizedOptimizer<'a> {
                     movement_adapter::mirror_known(
                         self.graph,
                         movement.session(),
-                        reuse_frame_validation.then_some(&mut mirror_complete),
+                        mirror_complete.as_mut(),
                     );
                 }
             } else {
@@ -2129,7 +2136,7 @@ impl<'a> SizedOptimizer<'a> {
                         .as_mut()
                         .expect("owner candidate movement")
                         .session(),
-                    reuse_frame_validation.then_some(&mut mirror_complete),
+                    mirror_complete.as_mut(),
                 );
             }
             let (column_crossing, symmetry) = if known.level == score_memo::ALL {
@@ -2323,7 +2330,7 @@ impl<'a> SizedOptimizer<'a> {
             movement_adapter::mirror_known(
                 self.graph,
                 movement.session(),
-                reuse_frame_validation.then_some(&mut mirror_complete),
+                mirror_complete.as_mut(),
             );
         } else {
             self.graph.move_active_node_abs_with_children(node, best);

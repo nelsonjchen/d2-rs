@@ -681,6 +681,13 @@ impl ArenaGraph {
 
         let global = self.globally_furthest_behind(horizontal);
         let has_fixed_node = self.has_current_fixed_node();
+        // compaction.go shiftSubgraphs translates subgraphs and restores
+        // their positions; topology is unchanged, so under a context whose
+        // polls cannot mutate the graph the sibling orders read by symmetry's
+        // obstruction scans hold for the whole pass.
+        let _symmetry_orders = scoring_context::ScoreContext::new(context)
+            .stable_owner()
+            .then(|| scoring::SymmetryOrderCacheScope::open(self));
         let all_nodes = self.graph_node_order();
         let fixed: Vec<_> = all_nodes
             .iter()

@@ -1476,7 +1476,7 @@ impl ArenaGraph {
         // projection bridge.  It updates dense nodes and all aliases in the
         // temporary map, giving `TRACE_SYNCED_NODES` the shared-pointer state
         // that Go exposes to `tracePlacement`.
-        self.transaction_external_container_children = self.trace_container_children.clone();
+        self.transaction_external_container_children = (*self.trace_container_children).clone();
         for (roots, padding) in actions {
             self.translate_projected_subtrees(
                 &roots,
@@ -8613,7 +8613,7 @@ impl ArenaGraph {
                 eprintln!("EDGE_LENGTH_CACHE_RUST miss state={state}");
             }
         }
-        let compute = |node, node_context: ScoreContext<'_>| {
+        let compute = |node, node_context: ScoreContext<'_>, symmetry_memo: &mut [Option<f64>]| {
             let sized = self.sized_edge_length_with_cache_mode_materialized_checked(
                 node,
                 direction_penalty,
@@ -8626,7 +8626,8 @@ impl ArenaGraph {
             )?;
             let crossing =
                 self.column_to_column_crossing_cost_checked(node, false, node_context)?;
-            let symmetry = self.sized_symmetry_checked(node, true, node_context)?;
+            let symmetry =
+                self.sized_symmetry_with_memo(node, true, node_context, symmetry_memo)?;
             let active_edges = self.scoring_edge_count(node);
             // graph.go rounds symmetry*CellSize before the edge-count product.
             // Go fuses the final subtraction only on arm64. On amd64 a fused
@@ -8689,21 +8690,40 @@ impl ArenaGraph {
             Ok(value)
         };
         let edge_length = match context {
-            None => self.ordered_global_scoring_result_sum(&nodes, force_serial, |node| {
-                compute(node, ScoreContext::none())
-            })?,
+            None => {
+                // Use a private memo on each scoring stripe. Checked callers
+                // keep their original cancellation and observation points.
+                let memo_slots = if tree_children_restored
+                    && nodes.len() > 10
+                    && crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_NODE").is_none()
+                    && crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_PAIR").is_none()
+                {
+                    self.nodes.len()
+                } else {
+                    0
+                };
+                self.ordered_global_scoring_result_sum(
+                    &nodes,
+                    force_serial,
+                    true,
+                    memo_slots,
+                    |node, memo| compute(node, ScoreContext::none(), memo),
+                )?
+            }
             Some(context) => match context.shared_scoring_context() {
-                Some(shared) => {
-                    self.ordered_global_scoring_result_sum(&nodes, force_serial, |node| {
-                        compute(node, ScoreContext::new(shared))
-                    })?
-                }
+                Some(shared) => self.ordered_global_scoring_result_sum(
+                    &nodes,
+                    force_serial,
+                    false,
+                    0,
+                    |node, memo| compute(node, ScoreContext::new(shared), memo),
+                )?,
                 None => {
                     // Cell/RefCell diagnostic contexts explicitly model the
                     // source's one-worker path and never cross a thread boundary.
                     let mut total = 0.0;
                     for node in nodes.iter().copied() {
-                        total += compute(node, ScoreContext::new(context))?;
+                        total += compute(node, ScoreContext::new(context), &mut [])?;
                     }
                     total
                 }
@@ -9132,10 +9152,12 @@ impl ArenaGraph {
         &self,
         nodes: &[NodeId],
         force_serial: bool,
+        allow_inline: bool,
+        symmetry_memo_slots: usize,
         compute: F,
     ) -> Result<f64, limits::Error>
     where
-        F: Fn(NodeId) -> Result<f64, limits::Error> + Send + Sync,
+        F: Fn(NodeId, &mut [Option<f64>]) -> Result<f64, limits::Error> + Send + Sync,
     {
         #[cfg(feature = "diagnostic-traces")]
         let tracing_enabled = crate::internal::trace_env_enabled("TALA_TRACE_EQ_SCORE")
@@ -9145,23 +9167,47 @@ impl ArenaGraph {
             || crate::internal::trace_env_enabled("TALA_TRACE_SIZED_DETAIL_POSITION");
         #[cfg(not(feature = "diagnostic-traces"))]
         let tracing_enabled = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let pool = scoring_pool();
-            if !force_serial
-                && nodes.len() > 10
-                && pool.current_num_threads() > 1
-                && !tracing_enabled
-            {
-                return scoring_result_sum_in_pool(pool, nodes, compute);
+        let sum_inline = || {
+            let mut total = 0.0;
+            let mut memo = vec![None; symmetry_memo_slots];
+            for node in nodes.iter().copied() {
+                total += compute(node, &mut memo)?;
             }
+            Ok(total)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = scoring_pool_for(nodes.len(), force_serial, tracing_enabled) {
+            // Go's edgeLengthHelpers (edge_length_fanout.go) runs below
+            // 128 nodes plus edges on the caller. Keep checked scoring's
+            // existing worker traversal and cancellation observations.
+            const PARALLEL_MIN_WORK: usize = 128;
+            if !allow_inline
+                || nodes.len().saturating_add(self.edge_order.len()) >= PARALLEL_MIN_WORK
+            {
+                return scoring_result_sum_in_pool(pool, nodes, symmetry_memo_slots, compute);
+            }
+            // This graph used workers before the cutoff. Preserve their
+            // panic boundary on the caller, as Go does in its inline sum.
+            let inline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(sum_inline))
+                .unwrap_or_else(|_| panic!("TALA EdgeLength worker invariant failure"));
+            #[cfg(feature = "diagnostic-traces")]
+            {
+                crate::internal::call_counts::count!(ScoringBelowWorkerCutoff);
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_SCORING_WORKER_CUTOFF") {
+                    let worker =
+                        scoring_result_sum_in_pool(pool, nodes, symmetry_memo_slots, compute);
+                    assert_eq!(
+                        inline.as_ref().expect("unchecked inline score").to_bits(),
+                        worker.expect("unchecked worker score").to_bits(),
+                        "scoring worker cutoff changed the ordered node sum"
+                    );
+                    crate::internal::call_counts::count!(ScoringWorkerCutoffVerified);
+                }
+            }
+            return inline;
         }
-        let _ = (force_serial, tracing_enabled);
-        let mut total = 0.0;
-        for node in nodes.iter().copied() {
-            total += compute(node)?;
-        }
-        Ok(total)
+        let _ = (force_serial, allow_inline, tracing_enabled);
+        sum_inline()
     }
 
     /// Evaluate independent node-scoring terms in parallel while preserving
@@ -9179,18 +9225,11 @@ impl ArenaGraph {
             || crate::internal::trace_env_enabled("TALA_TRACE_SIZED_DETAIL")
             || crate::internal::trace_env_enabled("TALA_TRACE_SIZED_DETAIL_POSITION");
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let pool = scoring_pool();
-            if !force_serial
-                && nodes.len() > 10
-                && pool.current_num_threads() > 1
-                && !tracing_enabled
-            {
-                return scoring_result_sum_in_pool(pool, nodes, |node| {
-                    Ok::<_, limits::Error>(compute(node))
-                })
-                .expect("infallible scoring terms");
-            }
+        if let Some(pool) = scoring_pool_for(nodes.len(), force_serial, tracing_enabled) {
+            return scoring_result_sum_in_pool(pool, nodes, 0, |node, _| {
+                Ok::<_, limits::Error>(compute(node))
+            })
+            .expect("infallible scoring terms");
         }
 
         let _ = (force_serial, tracing_enabled);
@@ -9215,10 +9254,11 @@ impl ArenaGraph {
 fn scoring_result_sum_in_pool<F>(
     pool: &rayon::ThreadPool,
     nodes: &[NodeId],
+    symmetry_memo_slots: usize,
     compute: F,
 ) -> Result<f64, limits::Error>
 where
-    F: Fn(NodeId) -> Result<f64, limits::Error> + Send + Sync,
+    F: Fn(NodeId, &mut [Option<f64>]) -> Result<f64, limits::Error> + Send + Sync,
 {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let worker_count = nodes.len().min(pool.current_num_threads());
@@ -9227,8 +9267,9 @@ where
     let worker_panicked = AtomicBool::new(false);
     let run_stripe = |worker: usize| {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut memo = vec![None; symmetry_memo_slots];
             for index in (worker..nodes.len()).step_by(worker_count) {
-                match compute(nodes[index]) {
+                match compute(nodes[index], &mut memo) {
                     Ok(value) => costs[index].store(value.to_bits(), Ordering::Relaxed),
                     Err(error) => {
                         first_error
@@ -9265,6 +9306,21 @@ where
     Ok(costs.iter().fold(0.0, |total, cost| {
         total + f64::from_bits(cost.load(Ordering::Relaxed))
     }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn scoring_pool_for(
+    node_count: usize,
+    force_serial: bool,
+    tracing_enabled: bool,
+) -> Option<&'static rayon::ThreadPool> {
+    // Go's edgeLengthWorkerCount returns one for ten or fewer nodes.
+    // These callers can finish without starting the scoring pool at all.
+    if force_serial || node_count <= 10 || tracing_enabled {
+        return None;
+    }
+    let pool = scoring_pool();
+    (pool.current_num_threads() > 1).then_some(pool)
 }
 
 /// The global score's node terms are independent but relatively fine-grained:
@@ -9304,7 +9360,7 @@ mod checked_scoring_worker_tests {
             .unwrap();
         let nodes = (0..12).map(NodeId).collect::<Vec<_>>();
         let visited = std::sync::Mutex::new(Vec::new());
-        let result = scoring_result_sum_in_pool(&pool, &nodes, |node| {
+        let result = scoring_result_sum_in_pool(&pool, &nodes, 0, |node, _| {
             visited.lock().unwrap().push(node.0);
             if node.0 == 0 {
                 return Err(limits::Error::Context {
@@ -9348,7 +9404,8 @@ mod checked_scoring_worker_tests {
         terms[0] = 1e16;
         terms[2] = -1e16;
         let result =
-            scoring_result_sum_in_pool(&pool, &nodes, |node| Ok(terms[node.0 as usize])).unwrap();
+            scoring_result_sum_in_pool(&pool, &nodes, 0, |node, _| Ok(terms[node.0 as usize]))
+                .unwrap();
         let ordered = terms.iter().fold(0.0, |sum, term| sum + term);
         let stripe_sum =
             terms.iter().step_by(2).sum::<f64>() + terms.iter().skip(1).step_by(2).sum::<f64>();

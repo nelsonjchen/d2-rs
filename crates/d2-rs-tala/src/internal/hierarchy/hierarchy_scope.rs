@@ -3135,6 +3135,26 @@ impl Pipeline {
         root: Option<NodeId>,
         materialized: &BTreeSet<Option<NodeId>>,
     ) -> Result<Option<(PlacementScope, Option<PreparedOwnerScope>)>, crate::LayoutError> {
+        self.prepare_placement_scope_with(root, materialized, false)
+    }
+
+    /// `prepare_placement_scope_after` for a caller that keeps only the
+    /// prepared owner frame. The returned placement lacks the carriers that
+    /// `build_placement_scope_owner_frame` omits.
+    pub(super) fn prepare_placement_owner_frame(
+        &mut self,
+        root: Option<NodeId>,
+        materialized: &BTreeSet<Option<NodeId>>,
+    ) -> Result<Option<(PlacementScope, Option<PreparedOwnerScope>)>, crate::LayoutError> {
+        self.prepare_placement_scope_with(root, materialized, true)
+    }
+
+    fn prepare_placement_scope_with(
+        &mut self,
+        root: Option<NodeId>,
+        materialized: &BTreeSet<Option<NodeId>>,
+        owner_frame_only: bool,
+    ) -> Result<Option<(PlacementScope, Option<PreparedOwnerScope>)>, crate::LayoutError> {
         self.graph.synchronize_original_owner_graph_view();
         // Source grouping precedes every parent AbductEdges call. Allocate
         // retained nested groups before resolving original endpoint pointers;
@@ -3176,14 +3196,19 @@ impl Pipeline {
             .collect::<BTreeSet<_>>();
         for group_scope in group_scopes {
             if let Some(group_placement) =
-                self.build_placement_scope_graph_after(group_scope, materialized)
+                self.build_placement_scope_owner_frame(group_scope, materialized)
             {
                 self.bind_placement_aggregate_vessels(&group_placement)
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
             }
         }
+        let built = if owner_frame_only {
+            self.build_placement_scope_owner_frame(root, materialized)
+        } else {
+            self.build_placement_scope_graph_after(root, materialized)
+        };
         #[allow(unused_mut)] // Diagnostic traces update the owner graph.
-        let Some(mut placement) = self.build_placement_scope_graph_after(root, materialized) else {
+        let Some(mut placement) = built else {
             return Ok(None);
         };
         let aggregate_input_endpoints = self
@@ -3891,7 +3916,42 @@ impl Pipeline {
         scope: Option<NodeId>,
         materialized_parent_scopes: &BTreeSet<Option<NodeId>>,
     ) -> Option<PlacementScope> {
-        self.build_placement_scope_graph_with_order(scope, materialized_parent_scopes, None)
+        self.build_placement_scope_graph_with_order(scope, materialized_parent_scopes, None, false)
+    }
+
+    /// The scope graph as `prepare_placement_scope_after` reads it when the
+    /// caller drops the returned placement: group scopes and recursive owner
+    /// frames. Preparation reads only the node, edge and tree mappings, the
+    /// scoring metadata, the abduction records and the input graph. It never
+    /// reads the `Transaction.Commit` carrier (`projected_transaction_nodes`)
+    /// or the diagnostic hierarchy copy (`trace_container_children`), and the
+    /// builder computes neither before its last use of anything else, so both
+    /// stay empty here.
+    fn build_placement_scope_owner_frame(
+        &self,
+        scope: Option<NodeId>,
+        materialized_parent_scopes: &BTreeSet<Option<NodeId>>,
+    ) -> Option<PlacementScope> {
+        let placement = self.build_placement_scope_graph_with_order(
+            scope,
+            materialized_parent_scopes,
+            None,
+            true,
+        );
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
+            let full = self.build_placement_scope_graph_after(scope, materialized_parent_scopes);
+            let cleared = full.map(|mut full| {
+                full.projected_transaction_nodes = Vec::new();
+                full.trace_container_children = Default::default();
+                full
+            });
+            assert_eq!(
+                format!("{placement:?}"),
+                format!("{cleared:?}"),
+                "perf-arrow: owner-frame placement scope differs from the full builder"
+            );
+        }
+        placement
     }
 
     /// The scope's `placeChildrenOrder` result alone, as the complete builder
@@ -3910,6 +3970,7 @@ impl Pipeline {
             scope,
             materialized_parent_scopes,
             Some(&mut order),
+            false,
         );
         debug_assert!(full.is_none());
         order
@@ -3920,6 +3981,7 @@ impl Pipeline {
         scope: Option<NodeId>,
         materialized_parent_scopes: &BTreeSet<Option<NodeId>>,
         order_only: Option<&mut Option<Vec<NodeId>>>,
+        owner_frame_only: bool,
     ) -> Option<PlacementScope> {
         // Graph.Containers retains real vessel pointers. The numerical
         // workspace needs the group's input-member lineage to construct its
@@ -6578,10 +6640,10 @@ impl Pipeline {
             }
             projected
         };
-        let projected_transaction_nodes = self
-            .graph
-            .graph_node_order()
+        let projected_transaction_nodes = (!owner_frame_only)
+            .then(|| self.graph.graph_node_order())
             .into_iter()
+            .flatten()
             .map(|node_id| {
                 let node = project_external_active_node(node_id);
                 let container_tala_id = self
@@ -7699,7 +7761,11 @@ impl Pipeline {
             collapsed_restored_mirror_edges,
             scoring_node_metadata,
             projected_clusters,
-            trace_container_children: self.graph.trace_container_children.clone(),
+            trace_container_children: if owner_frame_only {
+                Default::default()
+            } else {
+                self.graph.trace_container_children.clone()
+            },
             transaction_external_containers,
             transaction_validation_external_containers,
             transaction_external_container_children,

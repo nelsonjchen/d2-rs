@@ -177,6 +177,14 @@ impl ArenaGraph {
             .get(&node)
             .map(|p| p.as_ref().map(SharedOwnerPoint::point_address))
     }
+    /// The bound TopLeft allocation's alias-class key, or `None` for an
+    /// unbound slot or a bound nil point. Only compared for equality.
+    pub(super) fn owner_bound_point_allocation(&self, node: NodeId) -> Option<usize> {
+        self.shared_topology
+            .points
+            .get(&node)
+            .and_then(|p| p.as_ref().map(SharedOwnerPoint::allocation_key))
+    }
     pub(super) fn owner_bound_point_value(&self, node: NodeId) -> Option<Option<Point>> {
         self.shared_topology
             .points

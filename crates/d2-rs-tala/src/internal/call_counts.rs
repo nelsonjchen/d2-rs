@@ -82,6 +82,10 @@ pub(crate) enum Counter {
     StageNormalize,
     AggregateProjectionReconcile,
     AggregateProjectionReconcileHit,
+    SymmetryMemoHit,
+    SymmetryMemoMiss,
+    ScoringBelowWorkerCutoff,
+    ScoringWorkerCutoffVerified,
 }
 const NAMES: &[&str] = &[
     "sized_optimize",
@@ -144,6 +148,10 @@ const NAMES: &[&str] = &[
     "stage.Normalize",
     "aggregate_projection_reconcile",
     "aggregate_projection_reconcile_hit",
+    "symmetry_memo_hit",
+    "symmetry_memo_miss",
+    "scoring_below_worker_cutoff",
+    "scoring_worker_cutoff_verified",
 ];
 static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 

@@ -377,6 +377,12 @@ impl NodeGroupMap {
         }
         self.slots[index][Self::kind_index(kind)].replace(group)
     }
+    /// Whether `node` has a present group field of either kind.
+    pub(super) fn has_any(&self, node: NodeId) -> bool {
+        self.slots
+            .get(node.0 as usize)
+            .is_some_and(|slots| slots.iter().any(Option::is_some))
+    }
     pub(super) fn iter(
         &self,
     ) -> impl Iterator<Item = ((NodeId, OwnerGroupKind), &Option<OwnerGroupId>)> {

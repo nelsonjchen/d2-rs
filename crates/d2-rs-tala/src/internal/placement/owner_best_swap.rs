@@ -8,7 +8,7 @@ use super::owner_placement::OwnerPlacementError;
 use super::owner_sizeless_constructor::{OwnerOptimizerRng, OwnerSizelessOptimizer};
 use super::scoring::OwnerSizelessEdgeLengthScorer;
 use super::scoring_context::ScoreContext;
-use super::sizeless::precision_compare;
+use super::sizeless::{SizelessAdmission, precision_compare};
 use super::{ArenaGraph, CanonicalScoreMapping, NodeId, OwnerGraphId};
 
 #[cfg(test)]
@@ -129,6 +129,9 @@ fn charge(
     Ok(node)
 }
 
+/// `shared` is the caller's admission record (see `SizelessAdmission`):
+/// `Some` only while the caller and every context it polls change no
+/// topology between scores.
 fn score(
     workspace: &ArenaGraph,
     owner: &mut ArenaGraph,
@@ -136,6 +139,7 @@ fn score(
     view: OwnerGraphId,
     node: NodeId,
     context: &dyn Context,
+    shared: Option<&mut Option<SizelessAdmission>>,
 ) -> Result<f64, OwnerPlacementError> {
     let local = mapping
         .nodes()
@@ -155,9 +159,20 @@ fn score(
     // (sizeless_optimizer.go:484-524, edge_length.go:145-335).
     if context.stable_sized_owner() {
         scorer.assume_stable_topology();
+        if shared.as_deref().is_some_and(|record| {
+            SizelessAdmission::recorded(record.as_ref(), workspace, owner, mapping, view)
+        }) {
+            scorer.reuse_admission();
+        }
     }
     let result =
         scorer.score_with_owner(workspace, owner, mapping, view, ScoreContext::new(context));
+    if context.stable_sized_owner()
+        && scorer.admitted()
+        && let Some(record) = shared
+    {
+        SizelessAdmission::record(record, workspace, owner, mapping, view);
+    }
     scorer.close();
     result.map_err(score_error)
 }
@@ -172,6 +187,31 @@ impl OwnerSizelessOptimizer {
         context: &dyn Context,
         guard: &mut OptimizationWorkGuard<'_>,
     ) -> Result<Option<NodeId>, OwnerPlacementError> {
+        self.best_swap_candidate_admitted(
+            workspace, owner, mapping, node, context, guard, &mut None,
+        )
+    }
+
+    /// `admission` is the anneal's admission record (see
+    /// `SizelessAdmission`). The search's scores share it only while both
+    /// contexts are stable: between them it charges work, shuffles and
+    /// swaps positions, which change no topology.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn best_swap_candidate_admitted(
+        &self,
+        workspace: &ArenaGraph,
+        owner: &mut ArenaGraph,
+        mapping: &CanonicalScoreMapping,
+        node: Option<NodeId>,
+        context: &dyn Context,
+        guard: &mut OptimizationWorkGuard<'_>,
+        admission: &mut Option<SizelessAdmission>,
+    ) -> Result<Option<NodeId>, OwnerPlacementError> {
+        let stable = context.stable_sized_owner() && guard.context().stable_sized_owner();
+        if !stable {
+            *admission = None;
+        }
+        let mut shared = stable.then_some(admission);
         let node = charge(owner, node, guard)?;
         let mut minimum = score(
             workspace,
@@ -180,6 +220,7 @@ impl OwnerSizelessOptimizer {
             self.selected_graph(),
             node,
             context,
+            shared.as_deref_mut(),
         )?;
         let mut best = None;
         let candidates = self.swap_candidates_guarded(owner, Some(node), guard)?;
@@ -201,6 +242,7 @@ impl OwnerSizelessOptimizer {
                 self.selected_graph(),
                 candidate,
                 context,
+                shared.as_deref_mut(),
             )?;
             let (first, second) = self.with_swap_trial_guarded(
                 owner,
@@ -216,6 +258,7 @@ impl OwnerSizelessOptimizer {
                         self.selected_graph(),
                         node,
                         context,
+                        shared.as_deref_mut(),
                     )
                     .map_err(motion_error)?;
                     let mut second = 0.0;
@@ -228,6 +271,7 @@ impl OwnerSizelessOptimizer {
                             self.selected_graph(),
                             candidate,
                             context,
+                            shared.as_deref_mut(),
                         )
                         .map_err(motion_error)?;
                     }

@@ -66,26 +66,158 @@ pub(super) fn mirror(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>
 pub(super) fn mirror_known(
     workspace: &mut ArenaGraph,
     session: &OwnerScoreSession<'_>,
-    complete: Option<&mut bool>,
+    known: Option<&mut KnownMirror>,
 ) {
-    let Some(complete) = complete else {
+    let Some(known) = known else {
         mirror(workspace, session);
         return;
     };
     // With D2RS_VERIFY_SIZED_QUIET, a remembered completeness is checked.
-    if *complete && super::quiet::verify() {
+    if known.complete && super::quiet::verify() {
         assert!(
             complete_position_projection(workspace, session, true),
             "mirror: a complete position projection became incomplete within a candidate loop"
         );
     }
-    if *complete || complete_position_projection(workspace, session, true) {
-        *complete = true;
+    if known.complete || complete_position_projection(workspace, session, true) {
+        known.complete = true;
         publish_positions(workspace, session);
-        publish_external_positions(workspace, session);
+        if let Some(slots) = &known.moved_external {
+            publish_moved_external_positions(workspace, session, slots);
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
+                verify_external_positions_published(workspace, session);
+            }
+        } else {
+            publish_external_positions(workspace, session);
+            known.moved_external = Some(moved_external_slots(workspace, session, &known.captured));
+        }
         return;
     }
     mirror_with_descendants(workspace, session);
+}
+
+/// The candidate loop's `mirror_known` state. `captured` is the loop's
+/// movement set (candidate_movement.go snapshotNodePositions): the only
+/// owner nodes whose TopLeft the loop translates. Once one complete
+/// publication has refreshed every external projection, a later one only
+/// rereads the projections whose owner point that movement can change.
+pub(super) struct KnownMirror {
+    complete: bool,
+    captured: Vec<NodeId>,
+    moved_external: Option<Vec<ExternalSlot>>,
+}
+
+impl KnownMirror {
+    pub(super) fn new(captured: impl IntoIterator<Item = NodeId>) -> Self {
+        Self {
+            complete: false,
+            captured: captured.into_iter().collect(),
+            moved_external: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExternalSlot {
+    Container(usize),
+    ContainerChild(i64, usize),
+    AggregateChild(i64, usize),
+}
+
+/// External projections whose `owner_geometry_source` position a translation
+/// of `captured` changes: a captured node itself (bound or not), or a node
+/// bound to the same TopLeft allocation as a captured node.
+fn moved_external_slots(
+    workspace: &ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+    captured: &[NodeId],
+) -> Vec<ExternalSlot> {
+    let owner = session.owner();
+    let captured_cells = captured
+        .iter()
+        .filter_map(|&node| owner.owner_bound_point_allocation(node))
+        .collect::<Vec<_>>();
+    let moves = |node: &crate::internal::ArenaNode| {
+        node.owner_geometry_source.is_some_and(|source| {
+            captured.contains(&source)
+                || owner
+                    .owner_bound_point_allocation(source)
+                    .is_some_and(|cell| captured_cells.contains(&cell))
+        })
+    };
+    let mut slots = Vec::new();
+    for (index, node) in workspace.transaction_external_containers.iter().enumerate() {
+        if moves(node) {
+            slots.push(ExternalSlot::Container(index));
+        }
+    }
+    for (&key, children) in &workspace.transaction_external_container_children {
+        for (index, node) in children.iter().enumerate() {
+            if moves(node) {
+                slots.push(ExternalSlot::ContainerChild(key, index));
+            }
+        }
+    }
+    for (&key, children) in &workspace.transaction_external_aggregate_children {
+        for (index, node) in children.iter().enumerate() {
+            if moves(node) {
+                slots.push(ExternalSlot::AggregateChild(key, index));
+            }
+        }
+    }
+    slots
+}
+
+fn publish_moved_external_positions(
+    workspace: &mut ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+    slots: &[ExternalSlot],
+) {
+    for &slot in slots {
+        let node = match slot {
+            ExternalSlot::Container(index) => &mut workspace.transaction_external_containers[index],
+            ExternalSlot::ContainerChild(key, index) => &mut workspace
+                .transaction_external_container_children
+                .get_mut(&key)
+                .expect("candidate loop keeps external container keys")[index],
+            ExternalSlot::AggregateChild(key, index) => &mut workspace
+                .transaction_external_aggregate_children
+                .get_mut(&key)
+                .expect("candidate loop keeps external aggregate keys")[index],
+        };
+        refresh_external_position(node, session);
+    }
+}
+
+/// D2RS_VERIFY_PERF_ARROW: after an incremental publication, the complete
+/// walk would change no external projection.
+fn verify_external_positions_published(workspace: &ArenaGraph, session: &OwnerScoreSession<'_>) {
+    for node in workspace
+        .transaction_external_containers
+        .iter()
+        .chain(
+            workspace
+                .transaction_external_container_children
+                .values()
+                .flatten(),
+        )
+        .chain(
+            workspace
+                .transaction_external_aggregate_children
+                .values()
+                .flatten(),
+        )
+    {
+        let mut refreshed = node.clone();
+        refresh_external_position(&mut refreshed, session);
+        let bits = |point: Option<crate::Point>| point.map(|p| (p.x.to_bits(), p.y.to_bits()));
+        assert!(
+            bits(refreshed.position) == bits(node.position)
+                && bits(Some(refreshed.rect.origin)) == bits(Some(node.rect.origin)),
+            "perf-arrow: incremental external publication missed TALA {}",
+            node.tala_id
+        );
+    }
 }
 
 fn complete_position_projection(
@@ -154,28 +286,31 @@ fn mirror_with_descendants(workspace: &mut ArenaGraph, session: &OwnerScoreSessi
     publish_external_positions(workspace, session);
 }
 
-fn publish_external_positions(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>) {
-    let owner = session.owner();
-    let refresh = |node: &mut crate::internal::ArenaNode| {
-        if let Some(source) = node.owner_geometry_source {
-            match owner.position(source) {
-                Some(point) => {
-                    node.position = Some(point);
-                    node.rect.origin = point;
-                }
-                None => node.position = None,
+fn refresh_external_position(
+    node: &mut crate::internal::ArenaNode,
+    session: &OwnerScoreSession<'_>,
+) {
+    if let Some(source) = node.owner_geometry_source {
+        match session.owner().position(source) {
+            Some(point) => {
+                node.position = Some(point);
+                node.rect.origin = point;
             }
+            None => node.position = None,
         }
-    };
+    }
+}
+
+fn publish_external_positions(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>) {
     for node in &mut workspace.transaction_external_containers {
-        refresh(node);
+        refresh_external_position(node, session);
     }
     for children in workspace
         .transaction_external_container_children
         .values_mut()
     {
         for node in children {
-            refresh(node);
+            refresh_external_position(node, session);
         }
     }
     for children in workspace
@@ -183,7 +318,7 @@ fn publish_external_positions(workspace: &mut ArenaGraph, session: &OwnerScoreSe
         .values_mut()
     {
         for node in children {
-            refresh(node);
+            refresh_external_position(node, session);
         }
     }
 }

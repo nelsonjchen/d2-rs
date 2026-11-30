@@ -1954,6 +1954,115 @@ pub(super) struct ProjectedTransactionState {
     pub(super) existing_exact_overlaps: BTreeSet<(usize, usize)>,
 }
 
+/// The `trace_container_children` hierarchy copy. Placement scopes, their
+/// hydrated pipelines and every induced component carry the same owner
+/// hierarchy and none of them changes it, so they share one allocation.
+/// Any `&mut` access first takes a private copy (`Arc::make_mut`), which is
+/// the deep `ArenaNode::clone` the eager copy made, so every holder still
+/// sees exactly the values it would own. No `&self` path writes a node's
+/// interior storage (Node.Edges headers, Nears slots, hierarchy records)
+/// or retains a handle to it through this map: its only interior readers are
+/// `visit_incident_nodes` (header identity for the batch fork) and the
+/// diagnostic projections.
+#[derive(Default)]
+pub(super) struct SharedNodeChildren {
+    map: Arc<BTreeMap<i64, Vec<ArenaNode>>>,
+    /// D2RS_VERIFY_PERF_ARROW: the content fingerprint taken when this holder
+    /// began sharing the allocation. It must be unchanged whenever the holder
+    /// unshares (make_mut) or drops it.
+    #[cfg(feature = "diagnostic-traces")]
+    shared_fingerprint: Option<u64>,
+}
+
+impl SharedNodeChildren {
+    #[cfg(feature = "diagnostic-traces")]
+    fn fingerprint(map: &BTreeMap<i64, Vec<ArenaNode>>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{map:?}").hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn check_shared_fingerprint(&self) {
+        if let Some(fingerprint) = self.shared_fingerprint {
+            assert_eq!(
+                Self::fingerprint(&self.map),
+                fingerprint,
+                "perf-arrow: a shared trace_container_children allocation changed through a shared reference"
+            );
+        }
+    }
+}
+
+impl Clone for SharedNodeChildren {
+    fn clone(&self) -> Self {
+        Self {
+            map: Arc::clone(&self.map),
+            #[cfg(feature = "diagnostic-traces")]
+            shared_fingerprint: crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW")
+                .then(|| Self::fingerprint(&self.map)),
+        }
+    }
+}
+
+#[cfg(feature = "diagnostic-traces")]
+impl Drop for SharedNodeChildren {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.check_shared_fingerprint();
+        }
+    }
+}
+
+impl std::ops::Deref for SharedNodeChildren {
+    type Target = BTreeMap<i64, Vec<ArenaNode>>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for SharedNodeChildren {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        #[cfg(feature = "diagnostic-traces")]
+        {
+            self.check_shared_fingerprint();
+            self.shared_fingerprint = None;
+        }
+        Arc::make_mut(&mut self.map)
+    }
+}
+
+impl std::fmt::Debug for SharedNodeChildren {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.map.fmt(f)
+    }
+}
+
+impl From<BTreeMap<i64, Vec<ArenaNode>>> for SharedNodeChildren {
+    fn from(map: BTreeMap<i64, Vec<ArenaNode>>) -> Self {
+        Self {
+            map: Arc::new(map),
+            #[cfg(feature = "diagnostic-traces")]
+            shared_fingerprint: None,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedNodeChildren {
+    type Item = (&'a i64, &'a Vec<ArenaNode>);
+    type IntoIter = std::collections::btree_map::Iter<'a, i64, Vec<ArenaNode>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl FromIterator<(i64, Vec<ArenaNode>)> for SharedNodeChildren {
+    fn from_iter<I: IntoIterator<Item = (i64, Vec<ArenaNode>)>>(iter: I) -> Self {
+        BTreeMap::from_iter(iter).into()
+    }
+}
+
 /// Readonly scope callers retain the actual source arena and explicit scope
 /// arguments. Compact local storage cannot recover original pointer targets.
 #[derive(Clone, Debug)]
@@ -2074,7 +2183,7 @@ pub(super) struct PlacementScope {
     /// Snapshot-only copy of the complete owning hierarchy. The temporary
     /// `Graph` intentionally contains only direct scope members, while Go's
     /// trace walks shared child pointers retained by the owner graph.
-    pub(super) trace_container_children: BTreeMap<i64, Vec<ArenaNode>>,
+    pub(super) trace_container_children: SharedNodeChildren,
     pub(super) transaction_external_containers: Vec<ArenaNode>,
     /// Positioned materialized containers used only as overlap-validation
     /// obstacles. They are not moved, wrapped, or included in score inputs.
@@ -3425,7 +3534,7 @@ pub(super) struct ArenaGraph {
     /// Snapshot-only view of the complete source hierarchy. Induced placement
     /// graphs intentionally trim `containers` to direct members, while Go's
     /// trace instrumentation still follows shared descendant pointers.
-    pub(super) trace_container_children: BTreeMap<i64, Vec<ArenaNode>>,
+    pub(super) trace_container_children: SharedNodeChildren,
     pub(super) transaction_external_aggregate_children: BTreeMap<i64, Vec<ArenaNode>>,
     pub(super) transaction_external_cluster_layouts: BTreeMap<i64, ExternalClusterLayout>,
     pub(super) projected_transaction_nodes: Vec<ProjectedTransactionNode>,

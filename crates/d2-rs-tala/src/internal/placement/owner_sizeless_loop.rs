@@ -120,6 +120,9 @@ impl OwnerSizelessOptimizer {
             ))
         })?;
         rng.shuffle_owner(&mut indices, session.owner_mut(), guard)?;
+        // Every sweep below scores the same workspace, owner, view and
+        // mapping; between sweeps this loop moves and swaps positions only.
+        let mut admission = None;
         for index in indices {
             step(session, guard)?;
             let node = self
@@ -198,7 +201,7 @@ impl OwnerSizelessOptimizer {
                         "owner movement has no canonical mapping for {node:?}"
                     ))
                 })?;
-            let moved = super::sizeless::search_owner_node_to_best(
+            let moved = super::sizeless::search_owner_node_to_best_admitted(
                 workspace,
                 local,
                 points.into_iter(),
@@ -206,16 +209,18 @@ impl OwnerSizelessOptimizer {
                 session,
                 context,
                 guard,
+                Some(&mut admission),
             )?;
             if !moved {
                 let mapping = session.current_mapping().clone();
-                let candidate = self.best_swap_candidate_guarded(
+                let candidate = self.best_swap_candidate_admitted(
                     workspace,
                     session.owner_mut(),
                     &mapping,
                     Some(node),
                     context,
                     guard,
+                    &mut admission,
                 )?;
                 if let Some(candidate) = candidate {
                     self.commit_swap_guarded(

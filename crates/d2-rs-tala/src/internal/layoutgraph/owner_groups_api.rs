@@ -76,6 +76,14 @@ impl ArenaGraph {
         self.shared_topology.node_groups.insert((node, kind), group);
         Ok(())
     }
+    /// Whether `owner_node_group_vessel` reads a group of either kind for
+    /// `node`: a raw group field, or a legacy cluster/sequence index.
+    pub(super) fn owner_node_has_group_reference(&self, node: NodeId) -> bool {
+        self.shared_topology.node_groups.has_any(node)
+            || self
+                .topology_node(node)
+                .is_some_and(|live| live.cluster.is_some() || live.sequence.is_some())
+    }
     /// Outer None means no group pointer; Some(None) means an actual group
     /// with a nil Vessel. Legacy indices are consulted only without a raw field.
     pub(super) fn owner_node_group_vessel(

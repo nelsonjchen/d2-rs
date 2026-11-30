@@ -111,6 +111,38 @@ pub(super) fn owner_owning_container(
     let live = owner
         .topology_node(node)
         .ok_or(OwnerTopologyError::UnknownNode(node))?;
+    // Without a group reference of either kind both group reads below
+    // return Ok(None): the answer is the direct container.
+    if !owner.owner_node_has_group_reference(node) {
+        if owning_container_fast_verify() {
+            assert_eq!(
+                owner_owning_container_by_groups(owner, node, live.container),
+                Ok(live.container),
+                "owning-container fast path differs from the group reads"
+            );
+        }
+        return Ok(live.container);
+    }
+    owner_owning_container_by_groups(owner, node, live.container)
+}
+
+/// Verify mode of the owning-container fast path: each fast answer is
+/// checked against the group reads it skips.
+#[cfg(feature = "diagnostic-traces")]
+fn owning_container_fast_verify() -> bool {
+    crate::internal::trace_env_enabled("D2RS_VERIFY_OWNING_CONTAINER_FAST")
+}
+
+#[cfg(not(feature = "diagnostic-traces"))]
+const fn owning_container_fast_verify() -> bool {
+    false
+}
+
+fn owner_owning_container_by_groups(
+    owner: &ArenaGraph,
+    node: NodeId,
+    container: Option<NodeId>,
+) -> Result<Option<NodeId>, OwnerTopologyError> {
     for kind in [
         super::owner_groups::OwnerGroupKind::Cluster,
         super::owner_groups::OwnerGroupKind::Sequence,
@@ -127,7 +159,7 @@ pub(super) fn owner_owning_container(
                 .container);
         }
     }
-    Ok(live.container)
+    Ok(container)
 }
 
 pub(super) fn optimizer_owner_fixed_origin(
