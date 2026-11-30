@@ -3858,11 +3858,11 @@ impl ArenaGraph {
         &self,
         node_box: (Point, Size),
         adjacent_box: (Point, Size),
+        orientation: Orientation,
         scoring_node: NodeId,
         frame: Option<&OwnerScoreFrame<'_>>,
         turn_cost: Option<&std::cell::Cell<Option<f64>>>,
     ) -> Result<f64, limits::Error> {
-        let orientation = self.sized_box_orientation(node_box, adjacent_box);
         if !matches!(
             orientation,
             Orientation::TopLeft
@@ -8875,12 +8875,43 @@ impl ArenaGraph {
             } else {
                 edge
             };
+            let table_columns = scoring_edge.is_between_table_columns();
             let edge_from_is_node = self.active_aggregate_owner(edge.from) == node;
             let (source_box, target_box) = if edge_from_is_node {
                 (node_box, adjacent_box)
             } else {
                 (adjacent_box, node_box)
             };
+            // evaluateNodeEdgeLength reuses the replacement orientation for
+            // distance and penalties. The own-vessel path can measure from
+            // the vessel box while retaining its member's orientation.
+            let same_direction_boxes = owner_pair.is_none() && !node_is_own_aggregate_vessel;
+            let replacement_direction = || {
+                let node_direction_box = live_node_box
+                    .or_else(|| {
+                        projected_node.and_then(|projected| self.sized_projected_box(projected))
+                    })
+                    .unwrap_or(node_box);
+                let adjacent_direction_box = live_adjacent_box
+                    .or_else(|| {
+                        projected_adjacent.and_then(|projected| self.sized_projected_box(projected))
+                    })
+                    .unwrap_or(adjacent_box);
+                self.sized_box_orientation(node_direction_box, adjacent_direction_box)
+            };
+            let edge_direction = if same_direction_boxes {
+                self.sized_box_orientation(node_box, adjacent_box)
+            } else {
+                replacement_direction()
+            };
+            #[cfg(feature = "diagnostic-traces")]
+            let verify = crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_EDGE_ORIENTATION");
+            #[cfg(not(feature = "diagnostic-traces"))]
+            let verify = false;
+            #[cfg(feature = "diagnostic-traces")]
+            if verify {
+                assert_eq!(edge_direction, replacement_direction());
+            }
             let mut distance = if scoring_edge.has_table_column() {
                 if let Some(frame) = owner_frame {
                     let (left, right) = owner_pair.expect("full-owner replacements");
@@ -8906,9 +8937,15 @@ impl ArenaGraph {
             } else if let Some(projected_box) = adjacent_distance_box {
                 Self::sized_box_distance(node_box, projected_box)
             } else {
+                let orientation = if same_direction_boxes {
+                    edge_direction
+                } else {
+                    self.sized_box_orientation(node_box, adjacent_box)
+                };
                 self.sized_edge_base_distance_between_with_owner_frame_checked(
                     node_box,
                     adjacent_box,
+                    orientation,
                     node,
                     receiver_frame,
                     turn_cost,
@@ -8926,24 +8963,6 @@ impl ArenaGraph {
                     distance
                 );
             }
-            // `Node.edgeLength` keeps the replacement node's live box for
-            // orientation even when distance/routing use a cluster vessel.
-            // The induced Go graph points the edge at the original member;
-            // only its placement distance is measured from the vessel. Keep
-            // those two geometries separate so member-specific diagonal
-            // directions (and their compass penalties) survive scoring.
-            let node_direction_box = live_node_box
-                .or_else(|| {
-                    projected_node.and_then(|projected| self.sized_projected_box(projected))
-                })
-                .unwrap_or(node_box);
-            let adjacent_direction_box = live_adjacent_box
-                .or_else(|| {
-                    projected_adjacent.and_then(|projected| self.sized_projected_box(projected))
-                })
-                .unwrap_or(adjacent_box);
-            let edge_direction =
-                self.sized_box_orientation(node_direction_box, adjacent_direction_box);
             // Recovered Node.edgeLength skips a sized edge whose replacement
             // boxes have no strict compass separation (getOrientation()==NONE)
             // before applying distance or direction penalties.  In
@@ -9079,7 +9098,7 @@ impl ArenaGraph {
                 }
                 distance += alignment_penalty;
             }
-            let route_penalty = if scoring_edge.is_between_table_columns() {
+            let route_penalty = if table_columns {
                 0.0
             } else {
                 self.edge_route_penalty_with_owner_frame_checked(
@@ -9163,7 +9182,7 @@ impl ArenaGraph {
             // non-column score even when neither endpoint is a cluster.
             // Keep this actual first-reader boundary after route penalties.
             let mut cluster_penalty = 0.0;
-            if !scoring_edge.is_between_table_columns() {
+            if !table_columns {
                 let cost = self.scoring_turn_cost_with_owner_frame_checked(
                     node,
                     receiver_frame,
@@ -9241,6 +9260,7 @@ impl ArenaGraph {
                                 .then_some(abduction.originally_to_table_neighbors.as_slice())
                         }
                     });
+            // Go gates the crossing loop on the current edge's columns.
             if let Some(frame) = owner_frame {
                 let (left, right) = owner_pair.expect("full-owner replacements");
                 self.sized_owner_table_crossing_cost_into_checked(
@@ -9254,8 +9274,10 @@ impl ArenaGraph {
                     &mut distance,
                     context,
                 )?;
-            } else {
-                self.table_column_order_crossing_cost_into_checked(
+            } else if table_columns || verify {
+                #[cfg(feature = "diagnostic-traces")]
+                let old_distance = distance.to_bits();
+                let _crossings = self.table_column_order_crossing_cost_into_checked(
                     node,
                     adjacent,
                     edge_id,
@@ -9267,6 +9289,11 @@ impl ArenaGraph {
                     &mut distance,
                     context,
                 )?;
+                #[cfg(feature = "diagnostic-traces")]
+                if !table_columns {
+                    assert_eq!(_crossings, 0);
+                    assert_eq!(distance.to_bits(), old_distance);
+                }
             }
             if crate::internal::trace_env_enabled("TALA_TRACE_EDGE_DETAIL") {
                 let node_target = crate::internal::trace_env_value("TALA_TRACE_EDGE_DETAIL_NODE")
@@ -14683,6 +14710,7 @@ mod borrowed_owner_route_tests {
             .sized_edge_base_distance_between_with_owner_frame_checked(
                 (Point { x: 0.0, y: 0.0 }, size),
                 (Point { x: 100.0, y: 100.0 }, size),
+                Orientation::TopLeft,
                 NodeId(0),
                 Some(&frame),
                 None,
