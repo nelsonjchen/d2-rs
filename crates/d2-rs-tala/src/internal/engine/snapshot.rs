@@ -499,7 +499,7 @@ fn layout_snapshot_attempt(
                     .transaction_external_aggregate_children
                     .clear();
                 pipeline.graph.transaction_external_cluster_layouts.clear();
-                pipeline.graph.projected_transaction_nodes.clear();
+                pipeline.graph.projected_transaction_nodes = Arc::default();
                 eprintln!("DROP_ALL_EXTERNAL_RUST");
             }
         }
@@ -1125,7 +1125,7 @@ pub(super) fn prepare_compound_candidate_state(graph: &mut ArenaGraph) {
             node.loop_offsets = None;
         }
     }
-    for node in &mut graph.projected_transaction_nodes {
+    for node in Arc::make_mut(&mut graph.projected_transaction_nodes) {
         node.node.loop_offsets = None;
     }
     for edge_index in graph.member_edge_indices() {
@@ -4701,9 +4701,8 @@ mod race_seed_tests {
         graph
             .transaction_external_containers
             .push(graph.nodes[0].clone());
-        graph
-            .projected_transaction_nodes
-            .push(graph.projected_transaction_node_from_current(node));
+        let projected = graph.projected_transaction_node_from_current(node);
+        Arc::make_mut(&mut graph.projected_transaction_nodes).push(projected);
         let incumbent = graph.clone();
         prepare_compound_candidate_state(&mut graph);
         assert!(graph.nodes[0].loop_offsets.is_none());

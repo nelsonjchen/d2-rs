@@ -7,7 +7,9 @@
 //! Child graphs project stable arena entities through containers and aggregate
 //! carriers, then publish positions and lifecycle order back to their owner.
 
-use super::model::{ProjectedTransactionEdge, ProjectedTransactionNode};
+use super::model::{
+    ProjectedTransactionEdge, ProjectedTransactionNode, retain_projected_transaction_nodes,
+};
 use super::node_near_map::NodeNearMap;
 use super::owner_groups::OwnerGroupKind;
 use super::*;
@@ -3795,8 +3797,7 @@ impl Pipeline {
             .chain(&mut self.graph.transaction_external_containers)
             .chain(&mut self.graph.transaction_validation_external_containers)
             .chain(
-                self.graph
-                    .projected_transaction_nodes
+                Arc::make_mut(&mut self.graph.projected_transaction_nodes)
                     .iter_mut()
                     .map(|p| &mut p.node),
             )
@@ -3941,7 +3942,7 @@ impl Pipeline {
         if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
             let full = self.build_placement_scope_graph_after(scope, materialized_parent_scopes);
             let cleared = full.map(|mut full| {
-                full.projected_transaction_nodes = Vec::new();
+                full.projected_transaction_nodes = Arc::default();
                 full.trace_container_children = Default::default();
                 full
             });
@@ -7779,7 +7780,7 @@ impl Pipeline {
                 .map(|sequence| sequence.vessel_tala_id)
                 .chain(self.graph.abducting_sequence_vessels.iter().copied())
                 .collect(),
-            projected_transaction_nodes,
+            projected_transaction_nodes: Arc::new(projected_transaction_nodes),
         })
     }
 
@@ -9337,9 +9338,8 @@ impl Pipeline {
         self.graph
             .abducting_sequence_vessels
             .clone_from(&placement.abducting_sequence_vessels);
-        self.graph
-            .projected_transaction_nodes
-            .clone_from(&placement.projected_transaction_nodes);
+        self.graph.projected_transaction_nodes =
+            retain_projected_transaction_nodes(&placement.projected_transaction_nodes);
         if crate::internal::trace_env_enabled("TALA_TRACE_MOVE_PROJECTION") {
             eprintln!(
                 "MOVE_PROJECTION_SCOPE_GRAPH_RUST initial={:?}",

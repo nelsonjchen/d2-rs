@@ -13580,9 +13580,8 @@ mod projected_symmetry_tests {
                         .transaction_external_aggregate_children
                         .insert(parent_id, vec![child]);
                 }
-                _ => arena
-                    .projected_transaction_nodes
-                    .push(ProjectedTransactionNode {
+                _ => Arc::make_mut(&mut arena.projected_transaction_nodes).push(
+                    ProjectedTransactionNode {
                         structural_container_tala_id: Some(parent_id),
                         structural_ancestor_tala_ids: vec![parent_id],
                         node: child,
@@ -13590,7 +13589,8 @@ mod projected_symmetry_tests {
                         ancestor_tala_ids: vec![parent_id],
                         child_tala_ids: Vec::new(),
                         edges: Vec::new(),
-                    }),
+                    },
+                ),
             }
             let projected = ProjectedAdjacent {
                 owner: carrier,

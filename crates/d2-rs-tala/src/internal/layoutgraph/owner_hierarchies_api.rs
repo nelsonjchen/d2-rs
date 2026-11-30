@@ -128,7 +128,9 @@ impl ArenaGraph {
         for node in &mut self.nodes { detach(node); }
         for node in &mut self.transaction_external_containers { detach(node); }
         for node in &mut self.transaction_validation_external_containers { detach(node); }
-        for projected in &mut self.projected_transaction_nodes { detach(&mut projected.node); }
+        for projected in Arc::make_mut(&mut self.projected_transaction_nodes) {
+            detach(&mut projected.node);
+        }
         for nodes in self.transaction_external_container_children.values_mut()
             .chain(self.transaction_external_aggregate_children.values_mut())
             .chain(self.trace_container_children.values_mut()) {

@@ -1948,10 +1948,31 @@ pub(super) struct ProjectedTransactionNode {
 
 #[derive(Clone, Debug)]
 pub(super) struct ProjectedTransactionState {
-    pub(super) nodes: Vec<ProjectedTransactionNode>,
+    pub(super) nodes: Arc<Vec<ProjectedTransactionNode>>,
     pub(super) original_geometry: Vec<(Option<Point>, Size)>,
     pub(super) existing_overlaps: BTreeSet<(usize, usize)>,
     pub(super) existing_exact_overlaps: BTreeSet<(usize, usize)>,
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) eager_nodes: Option<Arc<Vec<ProjectedTransactionNode>>>,
+}
+
+pub(super) fn retain_projected_transaction_nodes(
+    nodes: &Arc<Vec<ProjectedTransactionNode>>,
+) -> Arc<Vec<ProjectedTransactionNode>> {
+    // Replay the old ownership boundary through the entire pipeline.
+    #[cfg(feature = "diagnostic-traces")]
+    if crate::internal::trace_env_enabled("D2RS_EAGER_PROJECTED_TRANSACTION_NODES") {
+        return Arc::new(nodes.as_ref().clone());
+    }
+    Arc::clone(nodes)
+}
+
+#[cfg(feature = "diagnostic-traces")]
+pub(super) fn eager_projected_transaction_nodes(
+    nodes: &[ProjectedTransactionNode],
+) -> Option<Arc<Vec<ProjectedTransactionNode>>> {
+    crate::internal::trace_env_enabled("D2RS_VERIFY_PROJECTED_TRANSACTION_NODES")
+        .then(|| Arc::new(nodes.to_vec()))
 }
 
 /// The `trace_container_children` hierarchy copy. Placement scopes, their
@@ -2204,7 +2225,7 @@ pub(super) struct PlacementScope {
     /// `Transaction.Commit`. Unlike the external Containers projections,
     /// membership in this vector means the node was actually snapshotted by
     /// `GraphState.Update`.
-    pub(super) projected_transaction_nodes: Vec<ProjectedTransactionNode>,
+    pub(super) projected_transaction_nodes: Arc<Vec<ProjectedTransactionNode>>,
 }
 
 #[derive(Clone, Debug)]
@@ -3538,7 +3559,9 @@ pub(super) struct ArenaGraph {
     pub(super) trace_container_children: SharedNodeChildren,
     pub(super) transaction_external_aggregate_children: BTreeMap<i64, Vec<ArenaNode>>,
     pub(super) transaction_external_cluster_layouts: BTreeMap<i64, ExternalClusterLayout>,
-    pub(super) projected_transaction_nodes: Vec<ProjectedTransactionNode>,
+    // Each placement scope and its transaction snapshots can read the same
+    // ordered owner records. Fallback geometry refreshes detach on mutation.
+    pub(super) projected_transaction_nodes: Arc<Vec<ProjectedTransactionNode>>,
     /// Ordered `Graph.mirrorAxes` reflections of projected descendants that
     /// have no local node, keyed by TALA ID. Source mirrorNode flips such a
     /// pointer's NodeToTree orientation; publication replays these flips on

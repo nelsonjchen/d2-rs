@@ -8,7 +8,12 @@
 //! This module snapshots the affected geometry, validates global invariants,
 //! and either commits the complete move or restores the prior state.
 
-use super::model::{ProjectedTransactionEdge, ProjectedTransactionNode, ProjectedTransactionState};
+#[cfg(feature = "diagnostic-traces")]
+use super::model::eager_projected_transaction_nodes;
+use super::model::{
+    ProjectedTransactionEdge, ProjectedTransactionNode, ProjectedTransactionState,
+    retain_projected_transaction_nodes,
+};
 use super::scoring_context::{ScoreContext, score_interval, score_poll};
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
@@ -5402,11 +5407,25 @@ impl ArenaGraph {
     }
 
     pub(super) fn initialize_projected_transaction_nodes_from_current_graph(&mut self) {
-        self.projected_transaction_nodes = self
-            .graph_node_order()
-            .into_iter()
-            .map(|node| self.projected_transaction_node_from_current(node))
-            .collect();
+        self.projected_transaction_nodes = Arc::new(
+            self.graph_node_order()
+                .into_iter()
+                .map(|node| self.projected_transaction_node_from_current(node))
+                .collect(),
+        );
+    }
+
+    pub(super) fn projected_transaction_node_snapshot(&self) -> Arc<Vec<ProjectedTransactionNode>> {
+        if self.projected_transaction_nodes.is_empty() {
+            Arc::new(
+                self.graph_node_order()
+                    .into_iter()
+                    .map(|node| self.projected_transaction_node_from_current(node))
+                    .collect(),
+            )
+        } else {
+            retain_projected_transaction_nodes(&self.projected_transaction_nodes)
+        }
     }
 
     /// PlaceTrees appends retained nodes to the owning Graph.Nodes slice after
@@ -5418,9 +5437,9 @@ impl ArenaGraph {
             .into_iter()
             .map(|node| self.projected_transaction_node_from_current(node))
             .collect::<Vec<_>>();
+        let nodes = Arc::make_mut(&mut self.projected_transaction_nodes);
         for current in current {
-            if let Some(existing) = self
-                .projected_transaction_nodes
+            if let Some(existing) = nodes
                 .iter_mut()
                 .find(|entry| entry.node.tala_id == current.node.tala_id)
             {
@@ -5430,7 +5449,7 @@ impl ArenaGraph {
                 // retain the owning Graph.Nodes vector position.
                 *existing = current;
             } else {
-                self.projected_transaction_nodes.push(current);
+                nodes.push(current);
             }
         }
     }
@@ -5526,7 +5545,7 @@ impl ArenaGraph {
     ) {
         let mut geometry = self.projected_transaction_live_geometry();
         let mut state_geometry = Vec::with_capacity(state.nodes.len());
-        for entry in &state.nodes {
+        for entry in state.nodes.iter() {
             let value = geometry.entry(entry.node.tala_id).or_insert_with(|| {
                 (
                     self.anchored_external_position(&entry.node),
@@ -5689,14 +5708,7 @@ impl ArenaGraph {
     }
 
     pub(super) fn projected_transaction_state(&self) -> ProjectedTransactionState {
-        let nodes = if self.projected_transaction_nodes.is_empty() {
-            self.graph_node_order()
-                .into_iter()
-                .map(|node| self.projected_transaction_node_from_current(node))
-                .collect::<Vec<_>>()
-        } else {
-            self.projected_transaction_nodes.clone()
-        };
+        let nodes = self.projected_transaction_node_snapshot();
         let geometry = nodes
             .iter()
             .map(|entry| self.projected_transaction_geometry(entry))
@@ -5740,6 +5752,8 @@ impl ArenaGraph {
             }
         }
         ProjectedTransactionState {
+            #[cfg(feature = "diagnostic-traces")]
+            eager_nodes: eager_projected_transaction_nodes(&nodes),
             nodes,
             original_geometry: geometry,
             existing_overlaps,
@@ -5891,12 +5905,31 @@ impl ArenaGraph {
     ) -> bool {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(TransactionValidate);
+        let valid = self.validate_projected_transaction_nodes(state, dirty_nodes);
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(eager_nodes) = &state.eager_nodes {
+            let mut eager = state.clone();
+            eager.nodes = Arc::clone(eager_nodes);
+            assert_eq!(
+                valid,
+                self.validate_projected_transaction_nodes(&eager, dirty_nodes),
+                "shared owner-node records changed projected transaction validity"
+            );
+        }
+        valid
+    }
+
+    fn validate_projected_transaction_nodes(
+        &self,
+        state: &ProjectedTransactionState,
+        dirty_nodes: Option<&BTreeSet<i64>>,
+    ) -> bool {
         let (state_geometry, geometry) = self.projected_transaction_validation_geometry(state);
         // Each node's fixed-origin bound depends only on its structural
         // container: resolve it once per container, with the same first-match
         // order as a per-node scan of `state.nodes`.
         let mut fixed_origins = BTreeMap::<Option<i64>, Point>::new();
-        for candidate in &state.nodes {
+        for candidate in state.nodes.iter() {
             let container = candidate.structural_container_tala_id;
             if fixed_origins.contains_key(&container) {
                 continue;
@@ -6001,7 +6034,8 @@ impl ArenaGraph {
             .iter()
             .map(|entry| self.projected_transaction_geometry(entry))
             .collect::<Vec<_>>();
-        for (entry, (position, size)) in self.projected_transaction_nodes.iter_mut().zip(geometry) {
+        let nodes = Arc::make_mut(&mut self.projected_transaction_nodes);
+        for (entry, (position, size)) in nodes.iter_mut().zip(geometry) {
             entry.node.position = position;
             entry.node.rect.origin = position.unwrap_or_default();
             entry.node.rect.size = size;

@@ -7,6 +7,7 @@
 //! This boundary establishes stable identities, container maps, directions,
 //! metadata side tables, and the order-sensitive views used by later stages.
 
+use super::model::retain_projected_transaction_nodes;
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
 
@@ -684,7 +685,7 @@ impl ArenaGraph {
             trace_container_children: Default::default(),
             transaction_external_aggregate_children: BTreeMap::new(),
             transaction_external_cluster_layouts: BTreeMap::new(),
-            projected_transaction_nodes: Vec::new(),
+            projected_transaction_nodes: Arc::default(),
             projected_tree_mirrors: Vec::new(),
             projected_sequence_mirrors: Vec::new(),
             abducting_sequence_vessels: BTreeSet::new(),
@@ -2150,7 +2151,7 @@ impl ArenaGraph {
         // transaction carriers so `repositionContainers` and its overlap
         // validation can reject a candidate that collides with a sibling
         // hierarchy outside the local scope.
-        for entry in &self.projected_transaction_nodes {
+        for entry in self.projected_transaction_nodes.iter() {
             let node = &entry.node;
             if node.is_container
                 && node.position.is_some()
@@ -2356,7 +2357,8 @@ impl ArenaGraph {
         // graph behind Cluster.Graph. Every induced component therefore sees
         // the same complete ordered Graph.Nodes carrier; only live aliases
         // are component-local.
-        let projected_transaction_nodes = self.projected_transaction_nodes.clone();
+        let projected_transaction_nodes =
+            retain_projected_transaction_nodes(&self.projected_transaction_nodes);
         if crate::internal::trace_env_enabled("TALA_TRACE_MOVE_PROJECTION") {
             eprintln!(
                 "MOVE_PROJECTION_INDUCED_RUST members={:?} hierarchy_keys={:?} source={:?} retained={:?} aggregate={:?}",

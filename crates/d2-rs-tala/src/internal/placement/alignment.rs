@@ -8,6 +8,8 @@
 //! recovered alignment score and precision ordering improve.
 
 use super::model::ProjectedTransactionState;
+#[cfg(feature = "diagnostic-traces")]
+use super::model::eager_projected_transaction_nodes;
 use super::*;
 use std::cmp::Ordering;
 
@@ -106,15 +108,7 @@ impl AlignmentTrialSnapshot {
     /// capture_with_overlap_state to replace both overlap sets immediately.
     /// Retain the same node records and current original positions directly.
     fn projected_geometry(graph: &ArenaGraph) -> ProjectedTransactionState {
-        let nodes = if graph.projected_transaction_nodes.is_empty() {
-            graph
-                .graph_node_order()
-                .into_iter()
-                .map(|node| graph.projected_transaction_node_from_current(node))
-                .collect::<Vec<_>>()
-        } else {
-            graph.projected_transaction_nodes.clone()
-        };
+        let nodes = graph.projected_transaction_node_snapshot();
         // Capture live sizes as well as positions: a container refit can
         // grow a vessel without moving it. Go's GraphState.geometryChanged
         // still validates that vessel's new overlap pairs.
@@ -134,6 +128,8 @@ impl AlignmentTrialSnapshot {
             })
             .collect();
         ProjectedTransactionState {
+            #[cfg(feature = "diagnostic-traces")]
+            eager_nodes: eager_projected_transaction_nodes(&nodes),
             nodes,
             original_geometry,
             existing_overlaps: BTreeSet::new(),
@@ -1981,7 +1977,7 @@ mod tests {
         graph.set_position(hidden, Point { x: 9.0, y: 9.0 });
         let template = graph.projected_transaction_node_from_current(hidden);
         graph.projected_transaction_nodes =
-            vec![graph.projected_transaction_node_from_current(active)];
+            Arc::new(vec![graph.projected_transaction_node_from_current(active)]);
         for (offset, position) in [
             Some(Point { x: 20.0, y: 2.0 }),
             None,
@@ -1994,7 +1990,7 @@ mod tests {
             let mut entry = template.clone();
             entry.node.tala_id = 100 + offset as i64;
             entry.node.position = position;
-            graph.projected_transaction_nodes.push(entry);
+            Arc::make_mut(&mut graph.projected_transaction_nodes).push(entry);
         }
         let mut child = template.node.clone();
         child.tala_id = 100;

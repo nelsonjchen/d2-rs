@@ -4749,17 +4749,15 @@ mod tests {
         prior_spacing_node.scoring_is_container = false;
         prior_spacing_node.position = Some(Point { x: 0.0, y: 50.0 });
         prior_spacing_node.rect.origin = prior_spacing_node.position.unwrap();
-        graph
-            .projected_transaction_nodes
-            .push(ProjectedTransactionNode {
-                structural_container_tala_id: None,
-                structural_ancestor_tala_ids: Vec::new(),
-                node: prior_spacing_node,
-                container_tala_id: None,
-                ancestor_tala_ids: Vec::new(),
-                child_tala_ids: Vec::new(),
-                edges: Vec::new(),
-            });
+        Arc::make_mut(&mut graph.projected_transaction_nodes).push(ProjectedTransactionNode {
+            structural_container_tala_id: None,
+            structural_ancestor_tala_ids: Vec::new(),
+            node: prior_spacing_node,
+            container_tala_id: None,
+            ancestor_tala_ids: Vec::new(),
+            child_tala_ids: Vec::new(),
+            edges: Vec::new(),
+        });
 
         // The uncentered Column occupies y=128..280. The external container
         // begins at y=284, so TALA's 20-pixel IsBadState spacing rejects it;
@@ -4899,24 +4897,21 @@ mod tests {
             height: 100.0,
         };
         global.edges.clear();
-        graph.projected_transaction_nodes[0]
-            .edges
-            .push(ProjectedTransactionEdge {
-                adjacent_tala_id: GLOBAL_TALA_ID,
-                min_width: 0.0,
-                min_height: 80.0,
-            });
-        graph
-            .projected_transaction_nodes
-            .push(ProjectedTransactionNode {
-                structural_container_tala_id: None,
-                structural_ancestor_tala_ids: Vec::new(),
-                node: global,
-                container_tala_id: None,
-                ancestor_tala_ids: Vec::new(),
-                child_tala_ids: Vec::new(),
-                edges: Vec::new(),
-            });
+        let projected_nodes = Arc::make_mut(&mut graph.projected_transaction_nodes);
+        projected_nodes[0].edges.push(ProjectedTransactionEdge {
+            adjacent_tala_id: GLOBAL_TALA_ID,
+            min_width: 0.0,
+            min_height: 80.0,
+        });
+        projected_nodes.push(ProjectedTransactionNode {
+            structural_container_tala_id: None,
+            structural_ancestor_tala_ids: Vec::new(),
+            node: global,
+            container_tala_id: None,
+            ancestor_tala_ids: Vec::new(),
+            child_tala_ids: Vec::new(),
+            edges: Vec::new(),
+        });
 
         // The boxes have a 28-unit vertical gap. They overlap only because
         // the owning-graph edge raises getDeltaTo above the ordinary 20.
@@ -5055,17 +5050,15 @@ mod tests {
         fallback.tala_id = 61_000;
         fallback.position = Some(Point { x: 100.0, y: 0.0 });
         fallback.rect.origin = fallback.position.unwrap();
-        graph
-            .projected_transaction_nodes
-            .push(ProjectedTransactionNode {
-                structural_container_tala_id: None,
-                structural_ancestor_tala_ids: Vec::new(),
-                node: fallback.clone(),
-                container_tala_id: None,
-                ancestor_tala_ids: Vec::new(),
-                child_tala_ids: Vec::new(),
-                edges: Vec::new(),
-            });
+        Arc::make_mut(&mut graph.projected_transaction_nodes).push(ProjectedTransactionNode {
+            structural_container_tala_id: None,
+            structural_ancestor_tala_ids: Vec::new(),
+            node: fallback.clone(),
+            container_tala_id: None,
+            ancestor_tala_ids: Vec::new(),
+            child_tala_ids: Vec::new(),
+            edges: Vec::new(),
+        });
         let mut live_alias = fallback;
         live_alias.position = Some(Point { x: 250.0, y: 0.0 });
         live_alias.rect.origin = live_alias.position.unwrap();
@@ -5089,6 +5082,11 @@ mod tests {
         assert_eq!(
             graph.projected_transaction_nodes[1].node.position,
             Some(Point { x: 300.0, y: 0.0 })
+        );
+        assert_eq!(
+            state.nodes[1].node.position,
+            Some(Point { x: 100.0, y: 0.0 }),
+            "refreshing fallback boxes must leave the prior transaction records intact"
         );
     }
 
@@ -5139,17 +5137,15 @@ mod tests {
         global.tala_id = 62_000;
         global.position = Some(Point { x: 200.0, y: 0.0 });
         global.rect.origin = global.position.unwrap();
-        graph
-            .projected_transaction_nodes
-            .push(ProjectedTransactionNode {
-                structural_container_tala_id: None,
-                structural_ancestor_tala_ids: Vec::new(),
-                node: global,
-                container_tala_id: None,
-                ancestor_tala_ids: Vec::new(),
-                child_tala_ids: Vec::new(),
-                edges: Vec::new(),
-            });
+        Arc::make_mut(&mut graph.projected_transaction_nodes).push(ProjectedTransactionNode {
+            structural_container_tala_id: None,
+            structural_ancestor_tala_ids: Vec::new(),
+            node: global,
+            container_tala_id: None,
+            ancestor_tala_ids: Vec::new(),
+            child_tala_ids: Vec::new(),
+            edges: Vec::new(),
+        });
         let prior = graph.projected_transaction_state();
         assert!(prior.existing_overlaps.is_empty());
 

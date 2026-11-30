@@ -104,7 +104,9 @@ impl Clone for ArenaGraph {
                 .transaction_external_aggregate_children
                 .clone(),
             transaction_external_cluster_layouts: self.transaction_external_cluster_layouts.clone(),
-            projected_transaction_nodes: self.projected_transaction_nodes.clone(),
+            projected_transaction_nodes: Arc::new(
+                self.projected_transaction_nodes.as_ref().clone(),
+            ),
             projected_tree_mirrors: self.projected_tree_mirrors.clone(),
             projected_sequence_mirrors: self.projected_sequence_mirrors.clone(),
             abducting_sequence_vessels: self.abducting_sequence_vessels.clone(),

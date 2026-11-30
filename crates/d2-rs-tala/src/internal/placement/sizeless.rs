@@ -15,6 +15,7 @@ use super::owner_sizeless_constructor::{OwnerOptimizerRng, OwnerSizelessOptimize
 use super::scoring::OwnerSizelessEdgeLengthScorer;
 use super::scoring_context::ScoreContext;
 use super::{ArenaGraph, NodeId, OwnerScoreSession, Point};
+use std::sync::Arc;
 
 // Open comparison tolerance used by the reference geometry package.
 const PRECISION: f64 = 0.0001;
@@ -369,7 +370,7 @@ fn refresh_owner_candidate_positions(
             refresh(node);
         }
     }
-    for projected in &mut workspace.projected_transaction_nodes {
+    for projected in Arc::make_mut(&mut workspace.projected_transaction_nodes) {
         refresh(&mut projected.node);
     }
 }
