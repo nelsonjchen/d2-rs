@@ -21,6 +21,7 @@ oracle-fixtures = []
 [dependencies]
 d2-rs-goflate.workspace = true
 d2-rs-core.workspace = true
+d2-rs-math.workspace = true
 d2-rs-render.workspace = true
 d2-rs-scene.workspace = true
 d2-rs-fontface.workspace = true

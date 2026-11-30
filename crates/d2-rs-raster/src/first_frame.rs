@@ -5,6 +5,7 @@
 //! Still-image normalization for authored isometric raster assets.
 
 use crate::png::{PngImage, crc32, decode_png};
+use std::borrow::Cow;
 use std::io::Cursor;
 
 fn dimensions(width: u32, height: u32) -> Result<(), String> {
@@ -218,12 +219,12 @@ fn inspect_gif(data: &[u8]) -> Result<(), String> {
 }
 
 #[derive(Default)]
-struct PngPlan {
-    canvas: (u32, u32),
-    frame: (u32, u32, u32, u32),
+pub(crate) struct PngPlan {
+    pub(crate) canvas: (u32, u32),
+    pub(crate) frame: (u32, u32, u32, u32),
     animated: bool,
     uses_idat: bool,
-    source_blend: bool,
+    pub(crate) source_blend: bool,
     prefix: usize,
     frame_bytes: usize,
 }
@@ -231,7 +232,10 @@ struct PngPlan {
 fn be(data: &[u8]) -> u32 {
     u32::from_be_bytes(data[..4].try_into().unwrap())
 }
-fn chunk<'a>(data: &'a [u8], at: &mut usize) -> Result<(&'a [u8], &'a [u8], &'a [u8]), String> {
+fn framed_png_chunk<'a>(
+    data: &'a [u8],
+    at: &mut usize,
+) -> Result<(&'a [u8], &'a [u8], &'a [u8]), String> {
     if data.len().saturating_sub(*at) < 12 {
         return Err("truncated PNG chunk".into());
     }
@@ -241,13 +245,19 @@ fn chunk<'a>(data: &'a [u8], at: &mut usize) -> Result<(&'a [u8], &'a [u8], &'a 
     }
     let raw = &data[*at..*at + size + 12];
     *at += size + 12;
-    if crc32(&raw[4..size + 8]) != be(&raw[size + 8..]) {
+    Ok((&raw[4..8], &raw[8..size + 8], raw))
+}
+
+fn chunk<'a>(data: &'a [u8], at: &mut usize) -> Result<(&'a [u8], &'a [u8], &'a [u8]), String> {
+    let (kind, payload, raw) = framed_png_chunk(data, at)?;
+    let checksum_at = raw.len() - 4;
+    if crc32(&raw[4..checksum_at]) != be(&raw[checksum_at..]) {
         return Err(format!(
             "invalid PNG {} checksum",
-            String::from_utf8_lossy(&raw[4..8])
+            String::from_utf8_lossy(kind)
         ));
     }
-    Ok((&raw[4..8], &raw[8..size + 8], raw))
+    Ok((kind, payload, raw))
 }
 
 fn sequence(payload: &[u8], next: &mut u64) -> Result<(), String> {
@@ -259,7 +269,10 @@ fn sequence(payload: &[u8], next: &mut u64) -> Result<(), String> {
     Ok(())
 }
 
-fn inspect_png(data: &[u8]) -> Result<PngPlan, String> {
+pub(crate) fn inspect_png(
+    data: &[u8],
+    limit_to_normalization_size: bool,
+) -> Result<PngPlan, String> {
     if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("invalid PNG signature".into());
     }
@@ -280,7 +293,9 @@ fn inspect_png(data: &[u8]) -> Result<PngPlan, String> {
                 if plan.canvas.0 == 0 || plan.canvas.1 == 0 {
                     return Err("invalid PNG canvas dimensions".into());
                 }
-                dimensions(plan.canvas.0, plan.canvas.1)?;
+                if limit_to_normalization_size {
+                    dimensions(plan.canvas.0, plan.canvas.1)?;
+                }
             }
             b"acTL" => {
                 if !ihdr || actl || idat || payload.len() != 8 || be(payload) == 0 {
@@ -419,10 +434,125 @@ fn png_chunk(output: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
 }
 
 fn png(data: &[u8]) -> Result<PngImage, String> {
-    let plan = inspect_png(data)?;
+    let plan = inspect_png(data, true)?;
     if !plan.animated || plan.uses_idat {
         return decode_png(data);
     }
+    let still = build_apng_frame(data, &plan)?;
+    let frame = decode_png(&still)?;
+    if plan.frame.0 == 0 && plan.frame.1 == 0 && (plan.frame.2, plan.frame.3) == plan.canvas {
+        return Ok(frame);
+    }
+    let pixels = png_rgba(&still)?;
+    composite(
+        plan.canvas,
+        plan.frame,
+        pixels.0,
+        plan.source_blend && pixels.1,
+    )
+}
+
+impl PngPlan {
+    pub(crate) fn separate_frame(&self, data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if !self.animated || self.uses_idat {
+            return Ok(None);
+        }
+        build_apng_frame(data, self).map(Some)
+    }
+}
+
+/// image/png/reader.go's palette and transparency stages before the first
+/// IDAT. Container admission has already checked framing and all checksums.
+pub(crate) fn png_pixel_input(data: &[u8]) -> Result<(Cow<'_, [u8]>, usize), String> {
+    const ORDER: &str = "png: invalid format: chunk out of order";
+    #[derive(PartialEq, Eq)]
+    enum Stage {
+        Header,
+        Palette,
+        Transparency,
+    }
+
+    let (depth, color) = (data[24], data[25]);
+    let mut stage = Stage::Header;
+    let mut filtered: Option<Vec<u8>> = None;
+    let mut at = 33;
+    loop {
+        let start = at;
+        let (kind, payload, raw) = framed_png_chunk(data, &mut at)?;
+        match kind {
+            b"PLTE" => {
+                if stage != Stage::Header {
+                    return Err(ORDER.into());
+                }
+                let len = payload.len();
+                let entries = len / 3;
+                if !len.is_multiple_of(3) || !(1..=256.min(1 << depth)).contains(&entries) {
+                    return Err("png: invalid format: bad PLTE length".into());
+                }
+                if matches!(color, 0 | 4) {
+                    return Err("png: invalid format: PLTE, color type mismatch".into());
+                }
+                stage = Stage::Palette;
+            }
+            b"tRNS" => {
+                let valid_order = match color {
+                    3 => stage == Stage::Palette,
+                    2 => stage != Stage::Transparency,
+                    _ => stage == Stage::Header,
+                };
+                if !valid_order {
+                    return Err(ORDER.into());
+                }
+                let len = payload.len();
+                let valid_length = match color {
+                    0 => len == 2,
+                    2 => len == 6,
+                    3 => len <= 256,
+                    _ => return Err("png: invalid format: tRNS, color type mismatch".into()),
+                };
+                if !valid_length {
+                    return Err("png: invalid format: bad tRNS length".into());
+                }
+                stage = Stage::Transparency;
+            }
+            b"IDAT" if color != 3 || stage != Stage::Header => {
+                let input = match filtered {
+                    Some(mut filtered) => {
+                        filtered.extend_from_slice(&data[start..]);
+                        Cow::Owned(filtered)
+                    }
+                    None => Cow::Borrowed(data),
+                };
+                return Ok((input, at));
+            }
+            b"IDAT" | b"IEND" => return Err(ORDER.into()),
+            // Go skips unrecognized chunks. The Rust decoder rejects unknown
+            // critical ones before IDAT, so omit them from its input view.
+            _ if kind[0] & 0x20 == 0 => {
+                filtered.get_or_insert_with(|| data[..start].to_vec());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(filtered) = &mut filtered {
+            filtered.extend_from_slice(raw);
+        }
+    }
+}
+
+/// Go checks chunks following the first IDAT after decoding its pixels.
+pub(crate) fn finish_png_pixels(data: &[u8], mut at: usize) -> Result<(), String> {
+    loop {
+        let (kind, _, _) = framed_png_chunk(data, &mut at)?;
+        match kind {
+            b"PLTE" | b"tRNS" => return Err("png: invalid format: chunk out of order".into()),
+            b"IEND" => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn build_apng_frame(data: &[u8], plan: &PngPlan) -> Result<Vec<u8>, String> {
     // Two-pass bounded materialization; no allocation or retained slice per chunk.
     let total = 57usize
         .checked_add(plan.prefix)
@@ -473,17 +603,7 @@ fn png(data: &[u8]) -> Result<PngImage, String> {
     if still.len() != total {
         return Err("APNG first-frame output size overflow".into());
     }
-    let frame = decode_png(&still)?;
-    if plan.frame.0 == 0 && plan.frame.1 == 0 && (plan.frame.2, plan.frame.3) == plan.canvas {
-        return Ok(frame);
-    }
-    let pixels = png_rgba(&still)?;
-    composite(
-        plan.canvas,
-        plan.frame,
-        pixels.0,
-        plan.source_blend && pixels.1,
-    )
+    Ok(still)
 }
 
 fn png_rgba(data: &[u8]) -> Result<(Vec<[u16; 4]>, bool), String> {
@@ -568,8 +688,20 @@ fn composite(
 }
 
 fn webp(data: &[u8]) -> Result<PngImage, String> {
-    // Implemented below after the container is validated and first ANMF extracted.
-    webp_first(data)
+    let Some(first) = webp_first_frame(data)? else {
+        return decode_webp(data);
+    };
+    dimensions(first.canvas.0, first.canvas.1)?;
+    if first.frame == (0, 0, first.canvas.0, first.canvas.1) {
+        return decode_webp(&first.still);
+    }
+    let (pixels, _, _, sixteen) = webp_rgba(&first.still)?;
+    composite(
+        first.canvas,
+        first.frame,
+        pixels,
+        first.source_blend && !sixteen,
+    )
 }
 
 fn le(data: &[u8]) -> u32 {
@@ -583,13 +715,13 @@ fn webp_chunk<'a>(data: &'a [u8], at: &mut usize) -> Result<(&'a [u8], &'a [u8])
         return Err("truncated WebP chunk header".into());
     }
     let size = le(&data[*at + 4..]) as usize;
-    let padded = size + (size & 1);
-    if padded > data.len() - *at - 8 {
+    let remaining = data.len() - *at - 8;
+    if size > remaining || (size & 1) > remaining - size {
         return Err("truncated WebP chunk data".into());
     }
     let kind = &data[*at..*at + 4];
     let payload = &data[*at + 8..*at + 8 + size];
-    *at += 8 + padded;
+    *at += 8 + size + (size & 1);
     Ok((kind, payload))
 }
 fn append_webp(out: &mut Vec<u8>, kind: &[u8], payload: &[u8]) {
@@ -601,7 +733,14 @@ fn append_webp(out: &mut Vec<u8>, kind: &[u8], payload: &[u8]) {
     }
 }
 
-fn webp_first(data: &[u8]) -> Result<PngImage, String> {
+pub(crate) struct WebpFrame {
+    pub(crate) canvas: (u32, u32),
+    pub(crate) frame: (u32, u32, u32, u32),
+    pub(crate) source_blend: bool,
+    pub(crate) still: Vec<u8>,
+}
+
+pub(crate) fn webp_first_frame(data: &[u8]) -> Result<Option<WebpFrame>, String> {
     if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
         return Err("invalid WebP RIFF header".into());
     }
@@ -621,7 +760,6 @@ fn webp_first(data: &[u8]) -> Result<PngImage, String> {
                 vp8x = true;
                 animated = payload[0] & 2 != 0;
                 canvas = (u24(&payload[4..]) + 1, u24(&payload[7..]) + 1);
-                dimensions(canvas.0, canvas.1)?;
             }
             b"ANIM" => {
                 anim_count += 1;
@@ -644,12 +782,11 @@ fn webp_first(data: &[u8]) -> Result<PngImage, String> {
                 "expected exactly one static WebP image bitstream, got {images}"
             ));
         }
-        return decode_webp(data);
+        return Ok(None);
     }
-    if !vp8x || anim_count != 1 || anim_len != 6 || anmf.is_none() {
+    let Some(payload) = anmf.filter(|_| anim_count == 1 && anim_len == 6) else {
         return Err("incomplete animated WebP container".into());
-    }
-    let payload = anmf.unwrap();
+    };
     if payload.len() < 16 {
         return Err("truncated WebP ANMF header".into());
     }
@@ -659,11 +796,6 @@ fn webp_first(data: &[u8]) -> Result<PngImage, String> {
         u24(&payload[6..]) + 1,
         u24(&payload[9..]) + 1,
     );
-    if frame.0 as u64 + frame.2 as u64 > canvas.0 as u64
-        || frame.1 as u64 + frame.3 as u64 > canvas.1 as u64
-    {
-        return Err("WebP first frame falls outside its logical canvas".into());
-    }
     let (mut alpha, mut image, mut image_kind, mut at) = (None, None, &b""[..], 16);
     while at < payload.len() {
         let (kind, bytes) = webp_chunk(payload, &mut at)?;
@@ -709,29 +841,92 @@ fn webp_first(data: &[u8]) -> Result<PngImage, String> {
             frame.2, frame.3, size.0, size.1
         ));
     }
+    if frame.0 + frame.2 > canvas.0 || frame.1 + frame.3 > canvas.1 {
+        return Err("WebP first frame falls outside its logical canvas".into());
+    }
     let mut still = b"RIFF\0\0\0\0WEBP".to_vec();
-    if let Some(alpha) = alpha {
+    // Go's VP8L decoder always returns NRGBA. Request all four channels from
+    // image-webp even when the VP8L header's advisory alpha bit is clear.
+    if alpha.is_some() || image_kind == b"VP8L" {
         let mut vp8x = [0u8; 10];
         vp8x[0] = 0x10;
         vp8x[4..7].copy_from_slice(&(frame.2 - 1).to_le_bytes()[..3]);
         vp8x[7..10].copy_from_slice(&(frame.3 - 1).to_le_bytes()[..3]);
         append_webp(&mut still, b"VP8X", &vp8x);
+    }
+    if let Some(alpha) = alpha {
         append_webp(&mut still, b"ALPH", alpha);
     }
     append_webp(&mut still, image_kind, image);
     let size = (still.len() - 8) as u32;
     still[4..8].copy_from_slice(&size.to_le_bytes());
-    let first = decode_webp(&still)?;
-    if frame.0 == 0 && frame.1 == 0 && (frame.2, frame.3) == canvas {
-        return Ok(first);
-    }
-    let pixels = webp_rgba(&still)?;
-    composite(canvas, frame, pixels.0, payload[15] & 2 != 0 && !pixels.3)
+    Ok(Some(WebpFrame {
+        canvas,
+        frame,
+        source_blend: payload[15] & 2 != 0,
+        still,
+    }))
 }
 
 fn decode_webp(data: &[u8]) -> Result<PngImage, String> {
     let (pixels, width, height, sixteen) = webp_rgba(data)?;
     Ok(PngImage::from_rgba(width, height, pixels, sixteen, false))
+}
+
+pub(crate) fn still_webp_decoder(
+    data: &[u8],
+) -> Result<image_webp::WebPDecoder<Cursor<Cow<'_, [u8]>>>, String> {
+    use image_webp::{DecodingError, WebPDecoder};
+
+    // Go reads VP8L's transform-present bit immediately after its five-byte
+    // header. Check the header and that first read before allocating pixels.
+    let mut at = 12;
+    let mut canvas = None;
+    while at < data.len() {
+        let (kind, payload) = webp_chunk(data, &mut at)?;
+        match kind {
+            b"VP8X" => canvas = Some((u24(&payload[4..]) + 1, u24(&payload[7..]) + 1)),
+            b"VP8L" => {
+                if payload.len() < 5 && canvas.is_some() {
+                    return Err("webp: invalid format".into());
+                }
+                if payload.first().is_some_and(|&magic| magic != 0x2f) {
+                    return Err("vp8l: invalid header".into());
+                }
+                if payload.len() < 5 {
+                    return Err("unexpected EOF".into());
+                }
+                let header = le(&payload[1..]);
+                if header >> 29 != 0 {
+                    return Err("vp8l: invalid version".into());
+                }
+                let size = ((header & 0x3fff) + 1, ((header >> 14) & 0x3fff) + 1);
+                if canvas.is_some_and(|canvas| canvas != size) {
+                    return Err("webp: invalid format".into());
+                }
+                if payload.len() == 5 {
+                    return Err("unexpected EOF".into());
+                }
+                break;
+            }
+            b"VP8 " | b"ALPH" => break,
+            _ => {}
+        }
+    }
+
+    // Go ignores the EXIF and XMP advisory bits. Retry only when image-webp
+    // expected a missing chunk so valid inputs keep borrowing their data.
+    const METADATA_FLAGS: u8 = 0x08 | 0x04;
+    match WebPDecoder::new(Cursor::new(Cow::Borrowed(data))) {
+        Err(DecodingError::ChunkMissing)
+            if data.get(12..16) == Some(b"VP8X") && data[20] & METADATA_FLAGS != 0 =>
+        {
+            let mut input = data.to_vec();
+            input[20] &= !METADATA_FLAGS;
+            WebPDecoder::new(Cursor::new(Cow::Owned(input))).map_err(|e| e.to_string())
+        }
+        result => result.map_err(|e| e.to_string()),
+    }
 }
 
 pub(crate) fn webp_rgba(data: &[u8]) -> Result<(Vec<[u16; 4]>, u32, u32, bool), String> {
@@ -749,7 +944,7 @@ fn webp_pixels(
     data: &[u8],
     premultiplied: bool,
 ) -> Result<(Vec<[u16; 4]>, u32, u32, bool), String> {
-    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
+    let mut decoder = still_webp_decoder(data)?;
     let (width, height) = decoder.dimensions();
     // The straight-alpha adapter has the isometric texture ceiling. Native
     // raster assets use their scene's decoded-pixel and storage budgets.
@@ -843,4 +1038,114 @@ fn webp_pixels(
         }
     }
     Ok((out, width, height, true))
+}
+
+#[cfg(test)]
+mod webp_tests {
+    use super::*;
+    use crate::image::prepare_raster_asset;
+
+    #[test]
+    fn webp_advisory_metadata_flags_and_missing_transform_bit() {
+        let mut encoded = Vec::new();
+        image_webp::WebPEncoder::new(&mut encoded)
+            .encode(&[12, 34, 56], 1, 1, image_webp::ColorType::Rgb8)
+            .unwrap();
+        let (kind, bitstream) = webp_chunk(&encoded, &mut 12).unwrap();
+        assert_eq!(kind, b"VP8L");
+        for payload in [bitstream, &bitstream[..5]] {
+            let mut data = b"RIFF\0\0\0\0WEBP".to_vec();
+            append_webp(&mut data, b"VP8X", &[0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            append_webp(&mut data, b"VP8L", payload);
+            let size = (data.len() - 8) as u32;
+            data[4..8].copy_from_slice(&size.to_le_bytes());
+            let decoded = prepare_raster_asset("webp", "image/webp", &data, 1, 1, 0, 4);
+            if payload.len() == 5 {
+                assert_eq!(
+                    decoded.unwrap_err(),
+                    "d2raster: raster asset \"webp\" has malformed WEBP pixel data: unexpected EOF"
+                );
+            } else {
+                assert_eq!(decoded.unwrap().0.nrgba.unwrap(), [12, 34, 56, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn offset_webp_uses_the_lossless_first_frame_on_a_clear_canvas() {
+        let pixels = [224, 56, 12, 255, 1, 17, 231, 31, 3, 5, 7, 0];
+        let mut still = Vec::new();
+        image_webp::WebPEncoder::new(&mut still)
+            .encode(&pixels, 3, 1, image_webp::ColorType::Rgba8)
+            .unwrap();
+        assert_eq!(&still[12..16], b"VP8L");
+        still[24] &= !0x10; // The VP8L alpha hint is advisory.
+
+        for (flags, expected) in [
+            (2, pixels),
+            (0, [224, 56, 12, 255, 0, 17, 231, 31, 0, 0, 0, 0]),
+        ] {
+            let mut data = b"RIFF\0\0\0\0WEBP".to_vec();
+            append_webp(&mut data, b"VP8X", &[2, 0, 0, 0, 4, 0, 0, 2, 0, 0]);
+            append_webp(&mut data, b"ANIM", &[211, 76, 33, 255, 0, 0]);
+            let mut frame = vec![1, 0, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 100, 0, 0, flags];
+            frame.extend_from_slice(&still[12..]);
+            append_webp(&mut data, b"ANMF", &frame);
+            append_webp(&mut data, b"ANMF", &[0; 16]);
+            let len = (data.len() - 8) as u32;
+            data[4..8].copy_from_slice(&len.to_le_bytes());
+
+            let (asset, _) =
+                prepare_raster_asset("webp", "image/webp", &data, 5, 3, 0, 60).unwrap();
+            let mut canvas = vec![0; 60];
+            canvas[48..].copy_from_slice(&expected);
+            assert_eq!(asset.nrgba.unwrap(), canvas);
+        }
+    }
+}
+
+#[cfg(test)]
+mod png_tests {
+    use super::*;
+    use crate::image::prepare_raster_asset;
+
+    #[test]
+    fn png_pixel_validation_follows_chunk_order_and_skips_unknown_chunks() {
+        let mut data = Vec::new();
+        let mut encoder = png::Encoder::new(&mut data, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[12, 34, 56]).unwrap();
+        writer.finish().unwrap();
+
+        for (kind, payload, position, expected) in [
+            (b"VpAg", &b"metadata"[..], 33, None),
+            (b"PLTE", &[1, 2, 3, 4, 5][..], 33, Some("bad PLTE length")),
+            (b"tRNS", &[0; 7][..], 33, Some("bad tRNS length")),
+            (
+                b"PLTE",
+                &[1, 2, 3][..],
+                data.len() - 12,
+                Some("chunk out of order"),
+            ),
+        ] {
+            let mut encoded = data[..position].to_vec();
+            png_chunk(&mut encoded, kind, payload);
+            encoded.extend_from_slice(&data[position..]);
+            let decoded = prepare_raster_asset("png", "image/png", &encoded, 1, 1, 0, 4);
+            if let Some(expected) = expected {
+                assert_eq!(
+                    decoded.unwrap_err(),
+                    format!(
+                        "d2raster: raster asset \"png\" has malformed PNG pixel data: png: invalid format: {expected}"
+                    )
+                );
+            } else {
+                assert_eq!(
+                    decoded.unwrap().0.rgba64,
+                    [[12 * 257, 34 * 257, 56 * 257, 65535]]
+                );
+            }
+        }
+    }
 }

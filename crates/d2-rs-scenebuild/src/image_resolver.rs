@@ -6,9 +6,12 @@
 //! WebP acquisition remain open. GIF configuration admits animation.
 
 use base64::Engine as _;
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use d2_rs_core::CancellationToken;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -635,84 +638,33 @@ impl RasterImageResolver {
             .split_once(',')
             .ok_or_else(|| error("data URI has no comma separator"))?;
         let parts: Vec<_> = metadata.split(';').collect();
-        let mut base64 = false;
+        let mut base64_encoded = false;
         for (index, part) in parts.iter().enumerate().skip(1) {
             if part.trim().eq_ignore_ascii_case("base64") {
-                if base64 || index != parts.len() - 1 {
+                if base64_encoded || index != parts.len() - 1 {
                     return Err(error("data URI base64 marker must occur once and last"));
                 }
-                base64 = true;
+                base64_encoded = true;
             }
         }
-        let decoded_limit = if base64 {
+        let decoded_limit = if base64_encoded {
             self.limits.max_fetched_bytes
         } else {
             self.limits
                 .max_fetched_bytes
                 .min(self.limits.max_decompressed_bytes)
         };
-        let mut decoded = Vec::new();
-        let bytes = payload.as_bytes();
-        let mut at = 0;
-        while at < bytes.len() {
-            if at % 32768 == 0 {
-                context(cancel)?;
-            }
-            let byte = if bytes[at] == b'%' {
-                let hex = bytes
-                    .get(at + 1..at + 3)
-                    .and_then(|v| std::str::from_utf8(v).ok())
-                    .and_then(|v| u8::from_str_radix(v, 16).ok())
-                    .ok_or_else(|| error("decode data URI escapes: invalid URL escape"))?;
-                at += 3;
-                hex
-            } else {
-                let byte = bytes[at];
-                at += 1;
-                byte
-            };
-            decoded.push(byte);
-            limit(
-                "data URI decoded payload bytes",
-                decoded.len() as i64,
-                decoded_limit,
-            )
+        let decoded = decode_data_escapes(payload.as_bytes(), decoded_limit, cancel)
             .map_err(|e| error(format!("decode data URI escapes: {e}")))?;
-        }
-        let data = if base64 {
-            let raw: Vec<_> = decoded
-                .into_iter()
-                .filter(|&b| b != b'\r' && b != b'\n')
-                .collect();
-            let encoding = if raw.len() % 4 == 0 {
-                &base64::engine::general_purpose::STANDARD
-            } else {
-                &base64::engine::general_purpose::STANDARD_NO_PAD
-            };
-            let mut decoder = base64::read::DecoderReader::new(raw.as_slice(), encoding);
+        let data = if base64_encoded {
             let ceiling = self
                 .limits
                 .max_fetched_bytes
                 .min(self.limits.max_decompressed_bytes);
-            let mut result = Vec::new();
-            let mut chunk = [0; 32768];
-            loop {
-                context(cancel)?;
-                let remaining = (ceiling - result.len() as i64).saturating_add(1);
-                let size = chunk.len().min(remaining as usize);
-                let n = decoder
-                    .read(&mut chunk[..size])
-                    .map_err(|e| error(format!("decode data URI base64: {e}")))?;
-                if n == 0 {
-                    break;
-                }
-                result.extend_from_slice(&chunk[..n]);
-                limit("decompressed bytes", result.len() as i64, ceiling)
-                    .map_err(|e| error(format!("decode data URI base64: {e}")))?;
-            }
-            result
+            decode_data_base64(&decoded, ceiling, cancel)
+                .map_err(|e| error(format!("decode data URI base64: {e}")))?
         } else {
-            decoded
+            decoded.into_owned()
         };
         limit(
             "decompressed bytes",
@@ -868,6 +820,160 @@ impl ImageResolver for RasterImageResolver {
     fn resolve(&self, source: &str) -> Result<Option<ImageResource>, ImageResolveError> {
         self.resolve_with_context(source, None)
             .map(|result| Some(result.resource))
+    }
+}
+
+fn decode_data_escapes<'a>(
+    payload: &'a [u8],
+    ceiling: i64,
+    cancel: Option<&CancellationToken>,
+) -> Result<Cow<'a, [u8]>, ImageResolveError> {
+    if !payload.contains(&b'%') {
+        limit(
+            "data URI decoded payload bytes",
+            (payload.len() as i64).min(ceiling.saturating_add(1)),
+            ceiling,
+        )?;
+        return Ok(Cow::Borrowed(payload));
+    }
+
+    let mut decoded = Vec::new();
+    let mut remaining = payload;
+    while let Some((&byte, tail)) = remaining.split_first() {
+        let block_remaining = 32768 - decoded.len() % 32768;
+        if block_remaining == 32768 {
+            context(cancel)?;
+        }
+        if byte == b'%' {
+            let [high, low, tail @ ..] = tail else {
+                return Err(error("incomplete percent escape"));
+            };
+            let hex = char::from(*high)
+                .to_digit(16)
+                .zip(char::from(*low).to_digit(16));
+            let (high, low) = hex.ok_or_else(|| error("invalid percent escape"))?;
+            limit(
+                "data URI decoded payload bytes",
+                decoded.len() as i64 + 1,
+                ceiling,
+            )?;
+            decoded.push((high << 4 | low) as u8);
+            remaining = tail;
+        } else {
+            let block = &remaining[..remaining.len().min(block_remaining)];
+            let len = block.iter().position(|&b| b == b'%').unwrap_or(block.len());
+            limit(
+                "data URI decoded payload bytes",
+                ((decoded.len() + len) as i64).min(ceiling.saturating_add(1)),
+                ceiling,
+            )?;
+            decoded.extend_from_slice(&remaining[..len]);
+            remaining = &remaining[len..];
+        }
+    }
+    Ok(Cow::Owned(decoded))
+}
+
+const PADDED_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
+const RAW_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+);
+
+fn decode_data_base64(
+    mut input: &[u8],
+    ceiling: i64,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<u8>, ImageResolveError> {
+    let mut symbol_count = 0;
+    for chunk in input.chunks(32768) {
+        context(cancel)?;
+        symbol_count += chunk
+            .iter()
+            .filter(|&&b| !matches!(b, b'\r' | b'\n'))
+            .count();
+    }
+    let has_newlines = symbol_count != input.len();
+    let padded = symbol_count % 4 == 0;
+    let encoding = if padded { &PADDED_BASE64 } else { &RAW_BASE64 };
+    let mut result = Vec::new();
+    // Go's base64.NewDecoder filters CR/LF on each read. Its error offsets
+    // count symbols within the current 1024-byte buffer (encoding/base64).
+    let mut filtered = [0; 1024];
+    let mut output = [0; 768];
+    let mut buffered = 0;
+    loop {
+        context(cancel)?;
+        let symbols = if has_newlines {
+            while buffered < 4 && !input.is_empty() {
+                let (chunk, tail) = input.split_at(input.len().min(filtered.len() - buffered));
+                input = tail;
+                if chunk.contains(&b'\r') || chunk.contains(&b'\n') {
+                    for &byte in chunk {
+                        if !matches!(byte, b'\r' | b'\n') {
+                            filtered[buffered] = byte;
+                            buffered += 1;
+                        }
+                    }
+                } else {
+                    let end = buffered + chunk.len();
+                    filtered[buffered..end].copy_from_slice(chunk);
+                    buffered = end;
+                }
+            }
+            &filtered[..buffered]
+        } else {
+            &input[..input.len().min(filtered.len())]
+        };
+        if symbols.is_empty() {
+            return Ok(result);
+        }
+        let count = if symbols.len() < 4 {
+            symbols.len()
+        } else {
+            symbols.len() / 4 * 4
+        };
+        let encoded = &symbols[..count];
+        let len = encoding.decode_slice(encoded, &mut output).map_err(|_| {
+            let offset = invalid_base64_offset(encoded, padded);
+            error(format!("illegal base64 data at input byte {offset}"))
+        })?;
+        let next_len = result.len() as i64 + len as i64;
+        limit(
+            "decompressed bytes",
+            next_len.min(ceiling.saturating_add(1)),
+            ceiling,
+        )?;
+        result.extend_from_slice(&output[..len]);
+        if has_newlines {
+            filtered.copy_within(count..buffered, 0);
+            buffered -= count;
+        } else {
+            input = &input[count..];
+        }
+    }
+}
+
+fn invalid_base64_offset(encoded: &[u8], padded: bool) -> usize {
+    let Some(offset) = encoded
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
+    else {
+        // A raw trailing quantum contains one valid symbol.
+        return encoded.len() - 1;
+    };
+    if !padded || encoded[offset] != b'=' {
+        return offset;
+    }
+    match offset % 4 {
+        2 if encoded.get(offset + 1) == Some(&b'=') => offset + 2,
+        3 => offset + 1,
+        _ => offset,
     }
 }
 

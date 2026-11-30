@@ -1109,6 +1109,12 @@ follows `golang.org/x/image` v0.45.0 `webp/decode.go`, `vp8/decode.go` and
 reserved. The complete Go Authors BSD-3-Clause conditions and disclaimer above
 apply to this translation.
 
+Native PNG pixel admission in `crates/d2-rs-raster/src/first_frame.rs` and
+`image.rs` follows Go 1.27.4 `image/png/reader.go`. WebP pixel admission in
+`first_frame.rs` follows `golang.org/x/image` v0.48.0 `webp/decode.go` and
+`vp8l/decode.go`. Copyright 2009, 2011, 2014 The Go Authors. All rights
+reserved. The Go BSD-3-Clause conditions and disclaimer above apply.
+
 Native `crates/d2-rs-core/src/jpeg_idct.rs` follows Go 1.27 `image/jpeg/dct.go`. Copyright 2025 The Go Authors. All rights reserved. The Go BSD-3-Clause conditions and disclaimer reproduced above apply.
 
 Native `crates/d2-rs-core/src/jpeg_entropy.rs` follows Go 1.27 `image/jpeg/huffman.go` and buffered entropy reading in `image/jpeg/reader.go`. Copyright 2009 The Go Authors. All rights reserved. The Go BSD-3-Clause conditions and disclaimer reproduced above apply.
@@ -1516,6 +1522,11 @@ path of Go 1.27 `image/gif/writer.go` (Copyright 2013 The Go Authors), used by
 the isometric GIF encoders. The Go BSD-3-Clause conditions and disclaimer above
 apply. GIF assembly follows D2 `lib/xgif/encode.go` under its retained MPL-2.0
 terms.
+
+Native `crates/d2-rs-raster/src/gif_first.rs` follows the first-image path of
+Go 1.27.4 `image/gif/reader.go` and the LSB decoder in
+`compress/lzw/reader.go`. Copyright 2011 The Go Authors. All rights reserved.
+The Go BSD-3-Clause conditions and disclaimer above apply.
 
 ## DejaVu Sans test fonts
 

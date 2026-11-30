@@ -90,7 +90,12 @@ pub fn prepare_raster_asset(
     declared_decoded_bytes: i64,
     available_bytes: i64,
 ) -> Result<(PreparedRasterAsset, i64), String> {
-    let prefix = format!("d2raster: raster asset {id:?}");
+    use d2_rs_math::svg_image_config as config;
+
+    let prefix = format!(
+        "d2raster: raster asset {}",
+        d2_rs_core::quote_go_bytes(id.as_bytes())
+    );
     if data.is_empty() {
         return Err(format!("{prefix} has no data"));
     }
@@ -114,25 +119,31 @@ pub fn prepare_raster_asset(
             got_signature.to_uppercase()
         ));
     }
-    let decoded = decode_first(data, want_format).map_err(|e| {
+    let config_error = |e| {
         format!(
             "{prefix} has malformed {} data: {e}",
             want_format.to_uppercase()
         )
-    })?;
-    let (width, height) = (decoded.asset.bounds.dx(), decoded.asset.bounds.dy());
+    };
+    let png_plan = (want_format == "png")
+        .then(|| crate::first_frame::inspect_png(data, false))
+        .transpose()
+        .map_err(config_error)?;
+    let config = match want_format {
+        "png" => config::png_decode_config(data, None),
+        "gif" => config::gif_config(data, None),
+        "jpeg" => config::jpeg_config(data, None),
+        "webp" => config::webp_config(data, None),
+        _ => unreachable!(),
+    }
+    .map_err(config_error)?;
+    let (width, height) = (config.width, config.height);
     if width != pixel_width || height != pixel_height {
         return Err(format!(
             "{prefix} declares dimensions {pixel_width}x{pixel_height} but encoded data is {width}x{height}"
         ));
     }
-    let pixels = width
-        .checked_mul(height)
-        .ok_or_else(|| format!("{prefix}: decoded pixel count overflows int64"))?;
-    let bytes_per_pixel = if decoded.sixteen_bit { 8 } else { 4 };
-    let mut decoded_bytes = pixels
-        .checked_mul(bytes_per_pixel)
-        .ok_or_else(|| format!("{prefix}: decoded byte count overflows int64"))?;
+    let mut decoded_bytes = config.decoded_bytes;
     if declared_decoded_bytes != 0 {
         if declared_decoded_bytes < decoded_bytes {
             return Err(format!(
@@ -143,11 +154,35 @@ pub fn prepare_raster_asset(
     }
     if available_bytes < 0 || decoded_bytes > available_bytes {
         return Err(format!(
-            "d2raster: raster asset {id:?} decoded storage requires {decoded_bytes} bytes, exceeding the {} bytes remaining under MaxDecodedAssetBytes",
+            "{prefix} decoded storage requires {decoded_bytes} bytes, exceeding the {} bytes remaining under MaxDecodedAssetBytes",
             available_bytes.max(0)
         ));
     }
-    Ok((decoded.asset, decoded_bytes))
+    if decoded_bytes > isize::MAX as i64 {
+        return Err(format!(
+            "{prefix} decoded storage exceeds the platform integer domain"
+        ));
+    }
+    let decoded = match want_format {
+        "png" => decode_png_first_frame(data, &png_plan.expect("validated PNG plan")),
+        "gif" => decode_gif(data, width, height),
+        "jpeg" => decode_jpeg(data),
+        "webp" => decode_webp(data),
+        _ => unreachable!(),
+    }
+    .map_err(|e| {
+        format!(
+            "{prefix} has malformed {} pixel data: {e}",
+            want_format.to_uppercase()
+        )
+    })?;
+    let (width, height) = (decoded.bounds.dx(), decoded.bounds.dy());
+    if width != pixel_width || height != pixel_height {
+        return Err(format!(
+            "{prefix} decoded pixels are {width}x{height}, want declared dimensions {pixel_width}x{pixel_height}"
+        ));
+    }
+    Ok((decoded, decoded_bytes))
 }
 
 fn raster_format_for_mime(mime_type: &str) -> Option<&'static str> {
@@ -174,11 +209,6 @@ fn raster_data_format(data: &[u8]) -> &'static str {
     }
 }
 
-struct Decoded {
-    asset: PreparedRasterAsset,
-    sixteen_bit: bool,
-}
-
 fn rgba_color(r: u8, g: u8, b: u8, a: u8) -> [u32; 4] {
     let c = |v: u8| v as u32 * 0x101;
     [c(r), c(g), c(b), c(a)]
@@ -196,34 +226,50 @@ fn nrgba64_color(r: u32, g: u32, b: u32, a: u32) -> [u32; 4] {
     [r * a / 0xffff, g * a / 0xffff, b * a / 0xffff, a]
 }
 
-fn decode_first(data: &[u8], format: &str) -> Result<Decoded, String> {
-    match format {
-        "png" => decode_png(data),
-        "gif" => decode_gif(data),
-        "jpeg" => decode_jpeg(data),
-        "webp" => decode_webp(data),
-        _ => Err("unsupported format".into()),
+fn decode_png_first_frame(
+    data: &[u8],
+    plan: &crate::first_frame::PngPlan,
+) -> Result<PreparedRasterAsset, String> {
+    if let Some(still) = plan.separate_frame(data)? {
+        let frame = decode_png(&still)?;
+        return composite_first_frame(frame, plan.canvas, plan.frame, plan.source_blend, "png");
+    }
+    decode_png(data)
+}
+
+fn png_pixel_error(error: png::DecodingError) -> String {
+    // png 0.18 keeps the structured filter and zlib errors private.
+    let message = error.to_string();
+    if message.starts_with("Unknown filter method ") {
+        "png: invalid format: bad filter type".into()
+    } else if message == "Corrupt deflate stream. InsufficientInput" {
+        // The PNG container was complete. Go's IDAT reader reports an
+        // undersized zlib stream when the next chunk is not another IDAT.
+        "png: invalid format: not enough pixel data".into()
+    } else {
+        message
     }
 }
 
 /// image/png's decoder output types (Gray, NRGBA, RGBA, Paletted, Gray16,
-/// NRGBA64, RGBA64) and their `At().RGBA()` values. APNG first frames that
-/// do not use IDAT are not yet distinguished.
-fn decode_png(data: &[u8]) -> Result<Decoded, String> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+/// NRGBA64, RGBA64) and their `At().RGBA()` values.
+fn decode_png(data: &[u8]) -> Result<PreparedRasterAsset, String> {
+    let (input, after_first_idat) = crate::first_frame::png_pixel_input(data)?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(input));
     decoder.set_transformations(png::Transformations::IDENTITY);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let mut buffer = vec![0; reader.output_buffer_size().ok_or("png: image too large")?];
-    let frame = reader.next_frame(&mut buffer).map_err(|e| e.to_string())?;
+    let frame = reader.next_frame(&mut buffer).map_err(png_pixel_error)?;
+    crate::first_frame::finish_png_pixels(data, after_first_idat)?;
     let info = reader.info();
     let (width, height) = (frame.width as usize, frame.height as usize);
     let line = frame.line_size;
     let depth = info.bit_depth as u8;
-    let trns = info.trns.as_deref().map(|t| t.to_vec());
-    let palette = info.palette.as_deref().map(|p| p.to_vec());
+    // The png decoder compacts tRNS to one byte per channel below 16 bits.
+    let trns = info.trns.as_deref();
+    let palette = info.palette.as_deref();
     let mut rgba64 = Samples::with_capacity(width * height);
     let mut nrgba: Option<Vec<u8>> = None;
-    let mut sixteen_bit = false;
     let sample = |row: &[u8], x: usize, depth: u8| -> u8 {
         match depth {
             1 => (row[x / 8] >> (7 - x % 8)) & 1,
@@ -241,9 +287,7 @@ fn decode_png(data: &[u8]) -> Result<Decoded, String> {
                 4 => 0x11,
                 _ => 1,
             };
-            let transparent = trns
-                .as_ref()
-                .map(|t| (t.get(1).copied().unwrap_or(0) as u32 * scale as u32) as u8);
+            let transparent = trns.map(|t| t[0].wrapping_mul(scale));
             let mut raw = Vec::new();
             for y in 0..height {
                 let row = &buffer[y * line..(y + 1) * line];
@@ -264,8 +308,7 @@ fn decode_png(data: &[u8]) -> Result<Decoded, String> {
             }
         }
         png::ColorType::Grayscale => {
-            sixteen_bit = true;
-            let transparent = trns.as_ref().map(|t| be16(t, 0));
+            let transparent = trns.map(|t| be16(t, 0));
             for y in 0..height {
                 let row = &buffer[y * line..(y + 1) * line];
                 for x in 0..width {
@@ -292,7 +335,6 @@ fn decode_png(data: &[u8]) -> Result<Decoded, String> {
             nrgba = Some(raw);
         }
         png::ColorType::GrayscaleAlpha => {
-            sixteen_bit = true;
             for y in 0..height {
                 let row = &buffer[y * line..(y + 1) * line];
                 for x in 0..width {
@@ -302,10 +344,7 @@ fn decode_png(data: &[u8]) -> Result<Decoded, String> {
             }
         }
         png::ColorType::Rgb if depth == 8 => {
-            let transparent = trns
-                .as_ref()
-                .filter(|t| t.len() >= 6)
-                .map(|t| (t[1], t[3], t[5]));
+            let transparent = trns.map(|t| (t[0], t[1], t[2]));
             let mut raw = Vec::new();
             for y in 0..height {
                 let row = &buffer[y * line..(y + 1) * line];
@@ -326,9 +365,7 @@ fn decode_png(data: &[u8]) -> Result<Decoded, String> {
             }
         }
         png::ColorType::Rgb => {
-            sixteen_bit = true;
             let transparent = trns
-                .as_ref()
                 .filter(|t| t.len() >= 6)
                 .map(|t| (be16(t, 0), be16(t, 2), be16(t, 4)));
             for y in 0..height {
@@ -364,7 +401,6 @@ fn decode_png(data: &[u8]) -> Result<Decoded, String> {
             nrgba = Some(raw);
         }
         png::ColorType::Rgba => {
-            sixteen_bit = true;
             for y in 0..height {
                 let row = &buffer[y * line..(y + 1) * line];
                 for x in 0..width {
@@ -389,7 +425,7 @@ fn decode_png(data: &[u8]) -> Result<Decoded, String> {
                     }
                 })
                 .collect();
-            if let Some(t) = &trns {
+            if let Some(t) = trns {
                 for (i, alpha) in t.iter().enumerate().take(256) {
                     let (r, g, b) = if i < entries {
                         (palette[3 * i], palette[3 * i + 1], palette[3 * i + 2])
@@ -408,81 +444,129 @@ fn decode_png(data: &[u8]) -> Result<Decoded, String> {
         }
     }
     let bounds = Rect::new(0, 0, width as i64, height as i64);
-    Ok(Decoded {
-        asset: PreparedRasterAsset {
-            bounds,
-            width: width as i64,
-            rgba64: rgba64.0,
-            nrgba,
-        },
-        sixteen_bit,
+    Ok(PreparedRasterAsset {
+        bounds,
+        width: width as i64,
+        rgba64: rgba64.0,
+        nrgba,
+    })
+}
+
+fn composite_first_frame(
+    decoded: PreparedRasterAsset,
+    canvas: (u32, u32),
+    frame: (u32, u32, u32, u32),
+    source_blend: bool,
+    format: &str,
+) -> Result<PreparedRasterAsset, String> {
+    let (x, y, frame_width, frame_height) = frame;
+    if x == 0 && y == 0 && (frame_width, frame_height) == canvas {
+        return Ok(decoded);
+    }
+
+    let (width, height) = (canvas.0 as usize, canvas.1 as usize);
+    let count = width
+        .checked_mul(height)
+        .filter(|&count| count <= isize::MAX as usize / size_of::<[u16; 4]>())
+        .ok_or_else(|| format!("{format}: image too large"))?;
+    let mut rgba64 = vec![[0; 4]; count];
+    let mut nrgba = vec![0; count * 4];
+    let frame_width = frame_width as usize;
+    for (row, pixels) in decoded.rgba64.chunks_exact(frame_width).enumerate() {
+        let src_start = row * frame_width;
+        let dst_start = (y as usize + row) * width + x as usize;
+        let raw = &mut nrgba[4 * dst_start..4 * (dst_start + frame_width)];
+        if source_blend && let Some(src) = &decoded.nrgba {
+            // draw.Src copies NRGBA bytes directly, including RGB under alpha 0.
+            raw.copy_from_slice(&src[4 * src_start..4 * (src_start + frame_width)]);
+            rgba64[dst_start..dst_start + frame_width].copy_from_slice(pixels);
+        } else {
+            // Go's draw.Src and draw.Over on a transparent canvas call
+            // NRGBA.SetRGBA64, then the rasterizer samples the resulting bytes.
+            for (col, &[r, g, b, a]) in pixels.iter().enumerate() {
+                let channel = |value: u16| {
+                    let value = u32::from(value);
+                    let value = if a != 0 && a != u16::MAX {
+                        value * 0xffff / u32::from(a)
+                    } else {
+                        value
+                    };
+                    (value >> 8) as u8
+                };
+                let (r, g, b, a) = (channel(r), channel(g), channel(b), (a >> 8) as u8);
+                raw[4 * col..4 * (col + 1)].copy_from_slice(&[r, g, b, a]);
+                rgba64[dst_start + col] = narrow(nrgba_color(r, g, b, a));
+            }
+        }
+    }
+    Ok(PreparedRasterAsset {
+        bounds: Rect::new(0, 0, width as i64, height as i64),
+        width: width as i64,
+        rgba64,
+        nrgba: Some(nrgba),
     })
 }
 
 /// image/gif's first frame (`*image.Paletted`) on its logical screen.
-fn decode_gif(data: &[u8]) -> Result<Decoded, String> {
-    let mut options = gif::DecodeOptions::new();
-    options.set_color_output(gif::ColorOutput::Indexed);
-    let mut decoder = options
-        .read_info(std::io::Cursor::new(data))
-        .map_err(|e| e.to_string())?;
-    let (canvas_width, canvas_height) = (decoder.width() as i64, decoder.height() as i64);
-    let global = decoder.global_palette().map(|p| p.to_vec());
-    let frame = decoder
-        .read_next_frame()
-        .map_err(|e| e.to_string())?
-        .ok_or("gif: no frames")?
-        .clone();
-    let palette = frame
+fn decode_gif(
+    data: &[u8],
+    canvas_width: i64,
+    canvas_height: i64,
+) -> Result<PreparedRasterAsset, String> {
+    let canvas = Rect::new(0, 0, canvas_width, canvas_height);
+    let frame = crate::gif_first::decode(data, canvas)?;
+    let mut colors: Vec<[u16; 4]> = frame
         .palette
-        .clone()
-        .or(global)
-        .ok_or("gif: no color table")?;
-    let mut colors: Vec<[u32; 4]> = palette
-        .chunks(3)
-        .map(|c| rgba_color(c[0], c[1], c[2], 0xff))
+        .chunks_exact(3)
+        .map(|c| narrow(rgba_color(c[0], c[1], c[2], 0xff)))
         .collect();
     if let Some(index) = frame.transparent {
-        if (index as usize) < colors.len() {
-            colors[index as usize] = [0; 4];
-        }
+        let index = usize::from(index);
+        colors.resize(colors.len().max(index + 1), [0; 4]);
+        colors[index] = [0; 4];
     }
-    let frame_bounds = Rect::new(
-        frame.left as i64,
-        frame.top as i64,
-        frame.left as i64 + frame.width as i64,
-        frame.top as i64 + frame.height as i64,
-    );
-    let canvas = Rect::new(0, 0, canvas_width, canvas_height);
-    if frame_bounds.empty() || !frame_bounds.is_in(canvas) {
+    if colors.len() < 256
+        && frame
+            .indices
+            .iter()
+            .any(|&index| usize::from(index) >= colors.len())
+    {
+        return Err("gif: invalid pixel value".into());
+    }
+    let bounds = frame.bounds;
+    if bounds.empty() {
         return Err(format!(
             "GIF first-frame bounds ({},{})-({},{}) fall outside logical canvas (0,0)-({canvas_width},{canvas_height})",
-            frame_bounds.min.x, frame_bounds.min.y, frame_bounds.max.x, frame_bounds.max.y
+            bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y
         ));
     }
-    let mut rgba64 = vec![[0u16; 4]; (canvas_width * canvas_height) as usize];
-    for y in 0..frame.height as i64 {
-        for x in 0..frame.width as i64 {
-            let index = frame.buffer[(y * frame.width as i64 + x) as usize] as usize;
-            let color = colors.get(index).copied().unwrap_or([0; 4]);
-            rgba64[((frame_bounds.min.y + y) * canvas_width + frame_bounds.min.x + x) as usize] =
-                narrow(color);
+    let width = bounds.dx() as usize;
+    let height = bounds.dy() as usize;
+    let mut rgba64 = vec![[0; 4]; (canvas_width * canvas_height) as usize];
+    let mut rows = frame.indices.chunks_exact(width);
+    let passes: &[(usize, usize)] = if frame.interlaced {
+        &[(0, 8), (4, 8), (2, 4), (1, 2)]
+    } else {
+        &[(0, 1)]
+    };
+    for &(start, step) in passes {
+        for (y, indices) in (start..height).step_by(step).zip(rows.by_ref()) {
+            let dst = (bounds.min.y as usize + y) * canvas_width as usize + bounds.min.x as usize;
+            for (out, &index) in rgba64[dst..dst + width].iter_mut().zip(indices) {
+                *out = colors[usize::from(index)];
+            }
         }
     }
-    Ok(Decoded {
-        asset: PreparedRasterAsset {
-            bounds: canvas,
-            width: canvas_width,
-            rgba64,
-            nrgba: None,
-        },
-        sixteen_bit: false,
+    Ok(PreparedRasterAsset {
+        bounds: canvas,
+        width: canvas_width,
+        rgba64,
+        nrgba: None,
     })
 }
 
-/// JPEG via `d2_rs_core::jpeg_first`. Go's image/jpeg integer IDCT and YCbCr conversion are
-/// not yet reproduced bit-for-bit (no corpus board embeds a JPEG).
-fn decode_jpeg(data: &[u8]) -> Result<Decoded, String> {
+/// Go image/jpeg samples with EXIF orientation applied by the shared decoder.
+fn decode_jpeg(data: &[u8]) -> Result<PreparedRasterAsset, String> {
     let mut input = d2_rs_core::jpeg_first::Bytes { data, offset: 0 };
     let image = d2_rs_core::jpeg_first::decode(data, &mut input, &|| Ok(()))?;
     let (width, height) = (image.width as i64, image.height as i64);
@@ -490,34 +574,41 @@ fn decode_jpeg(data: &[u8]) -> Result<Decoded, String> {
     for pixel in image.rgba {
         rgba64.push(pixel.map(u32::from));
     }
-    Ok(Decoded {
-        asset: PreparedRasterAsset {
-            bounds: Rect::new(0, 0, width, height),
-            width,
-            rgba64: rgba64.0,
-            nrgba: None,
-        },
-        sixteen_bit: false,
+    Ok(PreparedRasterAsset {
+        bounds: Rect::new(0, 0, width, height),
+        width,
+        rgba64: rgba64.0,
+        nrgba: None,
     })
 }
 
+fn decode_webp(data: &[u8]) -> Result<PreparedRasterAsset, String> {
+    let Some(first) = crate::first_frame::webp_first_frame(data)? else {
+        return decode_webp_still(data);
+    };
+    let decoded = decode_webp_still(&first.still)?;
+    composite_first_frame(
+        decoded,
+        first.canvas,
+        first.frame,
+        first.source_blend,
+        "webp",
+    )
+}
+
 /// x/image/webp concrete color models and their image.Color.RGBA samples.
-fn decode_webp(data: &[u8]) -> Result<Decoded, String> {
-    let mut decoder =
-        image_webp::WebPDecoder::new(std::io::Cursor::new(data)).map_err(|e| e.to_string())?;
+fn decode_webp_still(data: &[u8]) -> Result<PreparedRasterAsset, String> {
+    let mut decoder = crate::first_frame::still_webp_decoder(data)?;
     // x/image/webp exposes VP8 as image.YCbCr or image.NYCbCrA. Their RGBA samples
     // retain sixteen-bit conversion precision, which is needed before the
     // rasterizer interpolates scaled images.
-    if !decoder.is_animated() && decoder.is_lossy() {
+    if decoder.is_lossy() {
         let (pixels, width, height, _) = crate::first_frame::webp_premultiplied_rgba(data)?;
-        return Ok(Decoded {
-            asset: PreparedRasterAsset {
-                bounds: Rect::new(0, 0, i64::from(width), i64::from(height)),
-                width: i64::from(width),
-                rgba64: pixels,
-                nrgba: None,
-            },
-            sixteen_bit: false,
+        return Ok(PreparedRasterAsset {
+            bounds: Rect::new(0, 0, i64::from(width), i64::from(height)),
+            width: i64::from(width),
+            rgba64: pixels,
+            nrgba: None,
         });
     }
     let (width, height) = decoder.dimensions();
@@ -547,14 +638,11 @@ fn decode_webp(data: &[u8]) -> Result<Decoded, String> {
         rgba64.push(nrgba_color(r, g, b, a));
     }
     let bounds = Rect::new(0, 0, width as i64, height as i64);
-    Ok(Decoded {
-        asset: PreparedRasterAsset {
-            bounds,
-            width: width as i64,
-            rgba64: rgba64.0,
-            nrgba: Some(raw),
-        },
-        sixteen_bit: false,
+    Ok(PreparedRasterAsset {
+        bounds,
+        width: width as i64,
+        rgba64: rgba64.0,
+        nrgba: Some(raw),
     })
 }
 
@@ -971,6 +1059,128 @@ pub fn composite_premultiplied_rgba64(destination: &mut [u8], source: [u32; 4]) 
 }
 
 #[cfg(test)]
+mod png_first_frame_tests {
+    use super::*;
+
+    #[test]
+    fn png_transparency_keys_use_compact_samples() {
+        for (color, depth, key, pixels) in [
+            (
+                png::ColorType::Grayscale,
+                png::BitDepth::Two,
+                &[0, 3][..],
+                &[0b0011_0000][..],
+            ),
+            (
+                png::ColorType::Rgb,
+                png::BitDepth::Eight,
+                &[0, 255, 0, 255, 0, 255][..],
+                &[0, 0, 0, 255, 255, 255][..],
+            ),
+        ] {
+            let mut data = Vec::new();
+            let mut encoder = png::Encoder::new(&mut data, 2, 1);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            encoder.set_trns(key);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(pixels).unwrap();
+            writer.finish().unwrap();
+
+            let decoded = decode_png(&data).unwrap();
+            assert_eq!(decoded.at(0, 0), [0, 0, 0, 0xffff]);
+            assert_eq!(decoded.at(1, 0), [0; 4]);
+            assert_eq!(decoded.nrgba.unwrap(), [0, 0, 0, 255, 255, 255, 255, 0]);
+        }
+    }
+
+    #[test]
+    fn separate_apng_frame_blends_at_its_offset_on_a_transparent_canvas() {
+        for (blend, expected_pixels) in [
+            (png::BlendOp::Source, [1, 17, 231, 31, 3, 5, 7, 0]),
+            (png::BlendOp::Over, [0, 17, 231, 31, 0, 0, 0, 0]),
+        ] {
+            let mut data = Vec::new();
+            let mut encoder = png::Encoder::new(&mut data, 3, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_animated(1, 0).unwrap();
+            encoder.set_sep_def_img(true).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[0, 0, 255, 255].repeat(6))
+                .unwrap();
+            writer.set_frame_dimension(2, 1).unwrap();
+            writer.set_frame_position(1, 1).unwrap();
+            writer.set_blend_op(blend).unwrap();
+            writer
+                .write_image_data(&[1, 17, 231, 31, 3, 5, 7, 0])
+                .unwrap();
+            writer.finish().unwrap();
+
+            // Go 1.27 image/draw copies NRGBA bytes for Src. For Over it
+            // reads RGBA64At and writes SetRGBA64 into a new NRGBA canvas.
+            let (asset, footprint) =
+                prepare_raster_asset("apng", "image/png", &data, 3, 2, 0, 24).unwrap();
+            assert_eq!(footprint, 24);
+            assert_eq!(asset.bounds, Rect::new(0, 0, 3, 2));
+            assert_eq!(asset.at(0, 0), [0; 4]);
+            let red = if blend == png::BlendOp::Source { 31 } else { 0 };
+            assert_eq!(asset.at(1, 1), [red, 531, 7217, 7967]);
+            assert_eq!(asset.at(2, 1), [0; 4]);
+            assert_eq!(
+                asset.nrgba.unwrap(),
+                [&[0; 16][..], &expected_pixels].concat()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod gif_first_frame_tests {
+    use super::*;
+
+    #[test]
+    fn validates_gif_config_and_palette_before_preparing_pixels() {
+        let mut data = b"GIF89a\x02\x00\x02\x00\x80\x00\x00\xee\x60\x20\x18\x78\xd8".to_vec();
+        let descriptor = b"\x2c\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02";
+        let pixels = b"\x04\x04\x43\x11\x05\x00\x3b";
+        data.extend_from_slice(descriptor);
+        data.extend_from_slice(pixels);
+        let prepare =
+            |data: &[u8], budget| prepare_raster_asset("photo", "image/gif", data, 2, 2, 0, budget);
+        assert_eq!(
+            prepare(&data, 15).unwrap_err(),
+            r#"d2raster: raster asset "photo" decoded storage requires 16 bytes, exceeding the 15 bytes remaining under MaxDecodedAssetBytes"#
+        );
+        assert_eq!(
+            prepare(&data, 16).unwrap_err(),
+            r#"d2raster: raster asset "photo" has malformed GIF pixel data: gif: invalid pixel value"#
+        );
+        data.pop();
+        assert_eq!(
+            prepare(&data, 16).unwrap_err(),
+            r#"d2raster: raster asset "photo" has malformed GIF data: missing GIF trailer"#
+        );
+        data.truncate(19);
+        // A declared transparent index of 3 also makes the intervening index 2 transparent.
+        data.extend_from_slice(b"\x21\xf9\x04\x01\x00\x00\x03\x00");
+        data.extend_from_slice(descriptor);
+        data.extend_from_slice(pixels);
+        let (asset, charge) = prepare(&data, 16).unwrap();
+        assert_eq!(charge, 16);
+        assert_eq!(
+            asset.rgba64,
+            [
+                [0xeeee, 0x6060, 0x2020, 0xffff],
+                [0x1818, 0x7878, 0xd8d8, 0xffff],
+                [0; 4],
+                [0xeeee, 0x6060, 0x2020, 0xffff]
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod webp_color_tests {
     use super::*;
     use base64::Engine as _;
@@ -992,7 +1202,7 @@ mod webp_color_tests {
             .decode(encoded)
             .unwrap();
         let decoded = decode_webp(&data).unwrap();
-        assert!(decoded.asset.nrgba.is_none());
+        assert!(decoded.nrgba.is_none());
         for (x, y, expected) in [
             (0, 0, [0, 0, 0, 0]),
             (1, 0, [818, 939, 961, 7967]),
@@ -1000,7 +1210,7 @@ mod webp_color_tests {
             (4, 2, [18655, 13910, 17731, 40606]),
             (7, 5, [9401, 9079, 9926, 11822]),
         ] {
-            assert_eq!(decoded.asset.at(x, y), expected, "at ({x}, {y})");
+            assert_eq!(decoded.at(x, y), expected, "at ({x}, {y})");
         }
     }
 }

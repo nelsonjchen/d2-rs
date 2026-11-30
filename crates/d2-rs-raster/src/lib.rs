@@ -17,6 +17,7 @@ mod filter;
 mod first_frame;
 mod fma;
 mod geometry;
+mod gif_first;
 mod image;
 mod paint;
 pub mod pixels;

@@ -808,6 +808,78 @@ fn catalog_embedded_raster_whitespace_and_independent_decoded_budget() {
 }
 
 #[test]
+fn data_uri_decoding_matches_go_padding_and_escape_rules() {
+    use base64::Engine as _;
+
+    let resolver = crate::RasterImageResolver::new_data_only(crate::ImageAssetLimits {
+        max_fetched_bytes: 4096,
+        max_encoded_bytes: 4096,
+        max_decompressed_bytes: 4096,
+        max_svg_bytes: 4096,
+        max_decoded_width: 16,
+        max_decoded_height: 16,
+        max_decoded_pixels: 256,
+        max_assets: 16,
+        max_cumulative_encoded_bytes: 4096,
+        max_cumulative_decoded_bytes: 4096,
+    })
+    .unwrap();
+    let mut svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2"/>"#.to_vec();
+    svg.resize(svg.len().next_multiple_of(3) + 1, b' ');
+
+    for padding in [2, 1] {
+        let mut encoded = base64::engine::general_purpose::STANDARD.encode(&svg);
+        let last_symbol = encoded.len() - padding - 1;
+        let alphabet = base64::alphabet::STANDARD.as_str();
+        let index = alphabet
+            .find(char::from(encoded.as_bytes()[last_symbol]))
+            .unwrap();
+        encoded.replace_range(last_symbol..=last_symbol, &alphabet[index + 1..index + 2]);
+        for payload in [encoded.as_str(), encoded.trim_end_matches('=')] {
+            let asset = resolver
+                .resolve_with_context(&format!("data:image/svg+xml;base64,{payload}"), None)
+                .unwrap();
+            assert_eq!(asset.resource.data.as_ref(), svg);
+        }
+        svg.push(b' ');
+    }
+
+    let prefix = "QUJD".repeat(256);
+    for (payload, offset) in [
+        ("AAAAQ".to_owned(), 0),
+        ("TQ=".to_owned(), 2),
+        ("AA=A".to_owned(), 2),
+        ("TQ==AA==".to_owned(), 4),
+        (format!("{prefix}AA=A"), 2),
+        (format!("%0D%0A{prefix}AA=A"), 6),
+    ] {
+        let issue = resolver
+            .resolve_with_context(&format!("data:image/png;base64,{payload}"), None)
+            .unwrap_err();
+        assert_eq!(
+            issue.message,
+            format!(
+                "imageasset: load \"data:image/png\": decode data URI base64: illegal base64 data at input byte {offset}"
+            )
+        );
+    }
+    for (payload, message) in [
+        ("%0", "incomplete percent escape"),
+        ("%G1", "invalid percent escape"),
+        ("%+1", "invalid percent escape"),
+    ] {
+        let issue = resolver
+            .resolve_with_context(&format!("data:image/png,{payload}"), None)
+            .unwrap_err();
+        assert_eq!(
+            issue.message,
+            format!("imageasset: load \"data:image/png\": decode data URI escapes: {message}")
+        );
+    }
+    assert_eq!(resolver.usage().assets, 4);
+}
+
+#[test]
 fn catalog_radial_gradient_pixels() {
     // Upstream 8558856dc TestIconGradientCoordinatesAndPixels radial case.
     let source = r##"<svg viewBox="0 0 40 40"><radialGradient id="r"><stop stop-color="red"/><stop offset="100%" stop-color="blue"/></radialGradient><rect x="4" y="4" width="32" height="32" fill="url(#r)"/></svg>"##;

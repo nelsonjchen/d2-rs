@@ -496,6 +496,7 @@ dependencies = [
  "d2-rs-core",
  "d2-rs-fontface",
  "d2-rs-goflate",
+ "d2-rs-math",
  "d2-rs-render",
  "d2-rs-scene",
  "d2-rs-testdata",
