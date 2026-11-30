@@ -19,6 +19,7 @@ use super::limits::{OptimizationError, OptimizationWorkGuard};
 use super::owner_groups::{OwnerClusterPolicy, OwnerGroupId, OwnerGroupKind};
 use super::shared_topology::OwnerNodePointSnapshot;
 use super::*;
+use crate::internal::IdHashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -572,6 +573,7 @@ impl OwnerCandidatePositions {
     }
 }
 
+#[derive(Debug)]
 struct OwnerCandidatePosition {
     node: NodeId,
     position: Option<Point>,
@@ -624,6 +626,49 @@ impl OwnerCandidatePosition {
             (None, None) => (),
             _ => panic!("candidate point binding differs from eager capture"),
         }
+    }
+}
+
+/// optimizer_move_scratch.go: the walk and empty journal keep their capacity
+/// across moves. A live search takes exclusive ownership of its saved points.
+#[derive(Debug, Default)]
+struct OwnerCandidateScratch {
+    seen: IdHashSet<NodeId>,
+    stack: Vec<NodeId>,
+    descendants: Vec<NodeId>,
+    positions: Vec<OwnerCandidatePosition>,
+}
+
+#[cfg(feature = "diagnostic-traces")]
+fn verify_candidate_scratch(
+    owner: &mut ArenaGraph,
+    root: NodeId,
+    descendant_work: u64,
+    positions: &[OwnerCandidatePosition],
+) {
+    // Replay the allocating walk for contexts that leave the owner stable.
+    // The replay has its own guard so it cannot repeat caller callbacks.
+    struct ReplayContext;
+    impl super::limits::Context for ReplayContext {
+        fn done(&self) -> Option<bool> {
+            None
+        }
+        fn error(&self) -> Option<super::limits::ContextError> {
+            None
+        }
+    }
+    let mut guard = OptimizationWorkGuard::new(
+        Some(&ReplayContext),
+        "candidate scratch verification",
+        u64::MAX,
+    )
+    .unwrap();
+    let eager = owner.optimizer_descendants(Some(root), &mut guard).unwrap();
+    assert_eq!(guard.used(), descendant_work);
+    assert_eq!(positions.len(), eager.len() + 1);
+    for (saved, expected) in positions.iter().zip(std::iter::once(root).chain(eager)) {
+        assert_eq!(saved.node, expected);
+        saved.verify_against_eager_capture(owner);
     }
 }
 
@@ -739,6 +784,11 @@ impl Drop for OwnerCandidateMovement<'_, '_> {
                 self.session.owner.nodes[node.0 as usize].rect.origin = saved.origin;
             }
         }
+        if let OwnerCandidatePositions::Subtree(positions) = &mut self.positions {
+            // Drop point references on every exit, including a committed move.
+            positions.clear();
+            self.session.candidate_scratch.positions = std::mem::take(positions);
+        }
     }
 }
 
@@ -853,6 +903,7 @@ pub(super) struct OwnerScoreSession<'a> {
     parent_ownership: Option<&'a mut Vec<Option<OwnerGraphOwnershipJournal>>>,
     ownership_committed: bool,
     trials: Vec<GeometryTrial>,
+    candidate_scratch: OwnerCandidateScratch,
 }
 
 impl<'a> OwnerScoreSession<'a> {
@@ -890,6 +941,7 @@ impl<'a> OwnerScoreSession<'a> {
             parent_ownership: None,
             ownership_committed: false,
             trials: Vec::new(),
+            candidate_scratch: OwnerCandidateScratch::default(),
         })
     }
 
@@ -2188,23 +2240,34 @@ impl<'a> OwnerScoreSession<'a> {
             });
         }
 
+        let scratch = &mut self.candidate_scratch;
+        scratch.seen.clear();
+        scratch.stack.clear();
+        scratch.descendants.clear();
         let before = guard.used();
-        let mut nodes = vec![root];
-        let mut seen = BTreeSet::from([root]);
-        let mut stack = Vec::new();
-        self.owner
-            .owner_optimizer_push_children(root, receiver, guard, &mut seen, &mut stack)?;
-        while let Some(node) = stack.pop() {
-            step_candidate_owner(self.owner, guard)?;
-            nodes.push(node);
-            self.owner
-                .owner_optimizer_push_children(node, receiver, guard, &mut seen, &mut stack)?;
-        }
+        self.owner.optimizer_descendants_into(
+            root,
+            receiver,
+            guard,
+            &mut scratch.seen,
+            &mut scratch.stack,
+            &mut scratch.descendants,
+        )?;
         let descendant_work = guard.used() - before;
-        let mut positions = Vec::with_capacity(nodes.len());
-        for node in nodes {
+
+        // A failed capture or a panicking guard drops any point snapshots
+        // already taken. No positions have been moved at this boundary.
+        let mut positions = std::mem::take(&mut scratch.positions);
+        positions.reserve(scratch.descendants.len() + 1);
+        for node in std::iter::once(root).chain(scratch.descendants.iter().copied()) {
             step_candidate_owner(self.owner, guard)?;
             positions.push(OwnerCandidatePosition::capture(self.owner, node)?);
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_CANDIDATE_SCRATCH")
+            && (guard.context().stable_sized_owner() || guard.context().polls_cannot_move_nodes())
+        {
+            verify_candidate_scratch(self.owner, root, descendant_work, &positions);
         }
         Ok(OwnerCandidateMovement {
             session: self,
@@ -2632,6 +2695,7 @@ impl<'a> OwnerScoreSession<'a> {
             parent_ownership: Some(&mut self.ownership),
             ownership_committed: false,
             trials: Vec::new(),
+            candidate_scratch: OwnerCandidateScratch::default(),
         }
     }
 
@@ -4873,6 +4937,9 @@ mod tests {
 
     struct MovementContext;
     impl limits::Context for MovementContext {
+        fn polls_cannot_move_nodes(&self) -> bool {
+            true
+        }
         fn done(&self) -> Option<bool> {
             None
         }
@@ -5826,6 +5893,48 @@ mod tests {
         );
         drop(session);
         assert_eq!(owner.position(c), Some(Point { x: 83.0, y: 85.0 }));
+    }
+
+    #[test]
+    fn optimizer_candidate_reuses_empty_journal_and_recovers_from_partial_capture() {
+        let (mut owner, _, view, mapping, [c, child, _, _, _]) = initialization_fixture();
+        let context = MovementContext;
+        let mut session = OwnerScoreSession::new(&mut owner, view, mapping, None).unwrap();
+        let mut guard = OptimizationWorkGuard::new(Some(&context), "candidate", 100).unwrap();
+        let target = Point { x: 83.0, y: 85.0 };
+        let mut movement = session.optimizer_candidate_movement(c, &mut guard).unwrap();
+        movement.move_abs(target, &mut guard).unwrap();
+        movement.commit();
+        let storage = session.candidate_scratch.positions.as_ptr();
+        assert!(session.candidate_scratch.positions.is_empty());
+        assert!(session.candidate_scratch.positions.capacity() >= 2);
+
+        let mut movement = session.optimizer_candidate_movement(c, &mut guard).unwrap();
+        assert_eq!(movement.positions.as_slice().as_ptr(), storage);
+        movement
+            .move_abs(Point { x: 90.0, y: 95.0 }, &mut guard)
+            .unwrap();
+        drop(movement);
+        assert_eq!(session.candidate_scratch.positions.as_ptr(), storage);
+        assert!(session.candidate_scratch.positions.is_empty());
+        assert_eq!(session.owner().position(c), Some(target));
+
+        let mut short = OptimizationWorkGuard::new(Some(&context), "candidate", 3).unwrap();
+        assert!(matches!(
+            session.optimizer_candidate_movement(c, &mut short),
+            Err(OptimizationError::ResourceLimit { .. })
+        ));
+        assert_eq!(short.used(), 3); // push, pop, then the root snapshot
+        assert_eq!(session.owner().position(c), Some(target));
+        assert!(session.candidate_scratch.positions.is_empty());
+
+        session.owner_mut().containers.insert(Some(c), vec![]);
+        let movement = session.optimizer_candidate_movement(c, &mut guard).unwrap();
+        assert_eq!(movement.captured_nodes().collect::<Vec<_>>(), [c]);
+        assert_eq!(movement.descendant_work(), 0);
+        assert!(movement.positions_exact());
+        drop(movement);
+        assert!(session.owner().position(child).is_some());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use super::limits::{OptimizationError, OptimizationWorkGuard};
 use super::shared_topology::OwnerNodePointSnapshot;
 use super::{ArenaGraph, NodeId, OwnerGraphId, OwnerTopologyError, Point};
+use crate::internal::IdHashSet;
 use std::collections::BTreeSet;
 #[cfg(test)]
 #[path = "owner_swap_motion_tests.rs"]
@@ -24,6 +25,34 @@ fn step(
 }
 fn invalid(guard: &OptimizationWorkGuard<'_>, message: &str) -> OptimizationError {
     OptimizationError::Invalid(format!("TALA {} {message}", guard.location()))
+}
+
+const MAX_DESCENDANTS: usize = 10_000;
+
+/// Membership in push order. A duplicate is admissible even at the limit.
+pub(super) trait OptimizerDescendantSet {
+    fn mark(&mut self, node: NodeId) -> Option<bool>;
+}
+
+impl OptimizerDescendantSet for BTreeSet<NodeId> {
+    fn mark(&mut self, node: NodeId) -> Option<bool> {
+        if self.contains(&node) {
+            return Some(false);
+        }
+        if self.len() >= MAX_DESCENDANTS {
+            return None;
+        }
+        Some(self.insert(node))
+    }
+}
+
+impl OptimizerDescendantSet for IdHashSet<NodeId> {
+    fn mark(&mut self, node: NodeId) -> Option<bool> {
+        if self.len() >= MAX_DESCENDANTS {
+            return self.contains(&node).then_some(false);
+        }
+        Some(self.insert(node))
+    }
 }
 
 struct PositionSnapshot {
@@ -97,7 +126,7 @@ impl ArenaGraph {
                 .flatten()
                 .is_none())
     }
-    fn optimizer_descendants(
+    pub(super) fn optimizer_descendants(
         &mut self,
         node: Option<NodeId>,
         guard: &mut OptimizationWorkGuard<'_>,
@@ -106,17 +135,36 @@ impl ArenaGraph {
         let graph = self
             .topology_node_owner(node)
             .ok_or_else(|| invalid(guard, "movement requires a node with a graph"))?;
-        let mut seen = BTreeSet::from([node]);
-        let mut stack = Vec::new();
         let mut descendants = Vec::new();
-        self.owner_optimizer_push_children(node, graph, guard, &mut seen, &mut stack)?;
+        self.optimizer_descendants_into(
+            node,
+            graph,
+            guard,
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+            &mut descendants,
+        )?;
+        Ok(descendants)
+    }
+
+    pub(super) fn optimizer_descendants_into(
+        &mut self,
+        node: NodeId,
+        graph: OwnerGraphId,
+        guard: &mut OptimizationWorkGuard<'_>,
+        seen: &mut impl OptimizerDescendantSet,
+        stack: &mut Vec<NodeId>,
+        descendants: &mut Vec<NodeId>,
+    ) -> Result<(), OptimizationError> {
+        seen.mark(node);
+        self.owner_optimizer_push_children(node, graph, guard, seen, stack)?;
         while !stack.is_empty() {
             step(self, guard)?;
             let current = stack.pop().unwrap();
             descendants.push(current);
-            self.owner_optimizer_push_children(current, graph, guard, &mut seen, &mut stack)?;
+            self.owner_optimizer_push_children(current, graph, guard, seen, stack)?;
         }
-        Ok(descendants)
+        Ok(())
     }
     fn optimizer_capture_positions(
         &mut self,
@@ -291,12 +339,12 @@ impl ArenaGraph {
         scope.owner.optimizer_move_node_abs(Some(b), old_a, guard)?;
         callback(scope.owner, guard)
     }
-    pub(super) fn owner_optimizer_push_children(
+    fn owner_optimizer_push_children(
         &mut self,
         parent: NodeId,
         receiver: OwnerGraphId,
         guard: &mut OptimizationWorkGuard<'_>,
-        seen: &mut BTreeSet<NodeId>,
+        seen: &mut impl OptimizerDescendantSet,
         stack: &mut Vec<NodeId>,
     ) -> Result<(), OptimizationError> {
         self.topology_node(parent).ok_or_else(|| {
@@ -364,25 +412,23 @@ impl ArenaGraph {
         &mut self,
         child: Option<NodeId>,
         guard: &mut OptimizationWorkGuard<'_>,
-        seen: &mut BTreeSet<NodeId>,
+        seen: &mut impl OptimizerDescendantSet,
         stack: &mut Vec<NodeId>,
     ) -> Result<(), OptimizationError> {
         step(self, guard)?;
         let child = child.ok_or_else(|| {
             OptimizationError::Invalid(format!("TALA {} found a nil descendant", guard.location()))
         })?;
-        if seen.contains(&child) {
-            return Ok(());
+        match seen.mark(child) {
+            Some(false) => Ok(()),
+            Some(true) => {
+                stack.push(child);
+                Ok(())
+            }
+            None => Err(OptimizationError::Invalid(format!(
+                "TALA {} descendant count exceeds limit {MAX_DESCENDANTS}",
+                guard.location()
+            ))),
         }
-        if seen.len() >= 10_000 {
-            return Err(OptimizationError::Invalid(format!(
-                "TALA {} descendant count exceeds limit {}",
-                guard.location(),
-                10_000
-            )));
-        }
-        seen.insert(child);
-        stack.push(child);
-        Ok(())
     }
 }
