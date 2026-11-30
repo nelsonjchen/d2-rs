@@ -1715,21 +1715,45 @@ pub(crate) fn layout_result_with_cancellation(
     let canonical = canonical_tala_input(input);
     let mut result = race_seed_layouts(&canonical, &seeds, max_concurrency, cancellation.cloned())?;
     restore_declared_edge_orientation(input, &mut result.routes, &mut result.edge_labels);
+    for (&id, route) in &mut result.routes {
+        let is_curve = result
+            .route_curves
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| input.edge_is_curve(id));
+        finish_edge_route(&canonical, id, is_curve, route, cancellation)?;
+    }
+    Ok(result)
+}
+
+fn finish_edge_route(
+    input: &Graph,
+    id: EdgeId,
+    is_curve: bool,
+    route: &mut Vec<Point>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), LayoutError> {
+    if let Some(error) = cancellation.and_then(CancellationToken::error) {
+        return Err(error);
+    }
     // patch.go buildEdgePatch (v0.10.0): a zero-length polyline leg has no
     // geometry and is rejected by the renderer. On a curve a repeated point
     // can be a control point.
-    let curves = result
-        .routes
-        .keys()
-        .filter(|id| result.route_is_curve(input, **id))
-        .copied()
-        .collect::<BTreeSet<_>>();
-    for (id, route) in &mut result.routes {
-        if !curves.contains(id) {
-            route.dedup();
-        }
+    if !is_curve {
+        route.dedup();
     }
-    Ok(result)
+    if route.len() < 2 {
+        let id = input
+            .tala_edge_ids
+            .get(id.0 as usize)
+            .copied()
+            .flatten()
+            .unwrap_or(0);
+        return Err(LayoutError::EngineValidation(format!(
+            "edge {id} has no non-zero route segment"
+        )));
+    }
+    Ok(())
 }
 
 struct SeedCandidate<T> {
@@ -2966,7 +2990,11 @@ fn route_existing_impl(
     // buildRoutePatch/commitRoutePatch publish only selected edges. Internal
     // simplification of locked routes must not change caller-visible geometry.
     for (id, _) in input.edges() {
-        if !requested_set.contains(&(id.0 as usize)) {
+        if requested_set.contains(&(id.0 as usize)) {
+            if let Some(route) = routes.get_mut(&id) {
+                finish_edge_route(&canonical, id, input.edge_is_curve(id), route, cancellation)?;
+            }
+        } else {
             routes.insert(id, input.edge_route(id).to_vec());
             if let Some(label) = input.edge_label(id) {
                 edge_labels.insert(id, label.clone());

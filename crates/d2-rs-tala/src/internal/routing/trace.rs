@@ -12,7 +12,9 @@ use super::route_stage_guard::{self, RouteAtomicGuard, RouteStageError, RuntimeR
 use super::*;
 use crate::EdgeId;
 use crate::internal::owner_points::SharedOwnerPoint;
-use crate::internal::{OwnerGraphId, bounds::modifier_element_adjustments, limits};
+use crate::internal::{
+    OwnerGraphId, bounds::modifier_element_adjustments, frame_clearance, limits,
+};
 
 use d2_rs_core::shape_geometry::{ShapeBorderTrace, trace_to_shape_border};
 
@@ -171,6 +173,75 @@ fn trace_edge(graph: &mut ArenaGraph, edge: EdgeId) {
         std::panic::resume_unwind(payload);
     }
 }
+
+// Clipping can consume the connector when a modifier touches the other pin.
+// On an isolated pair the left and bottom faces offer exposed ports.
+fn route_touching_pins(graph: &mut ArenaGraph, edge: EdgeId) {
+    const MIN_PORT_CLEARANCE: f64 = 20.0;
+
+    let e = &graph.edge_records[edge.0 as usize];
+    let from = &graph.nodes[e.from.0 as usize];
+    let to = &graph.nodes[e.to.0 as usize];
+    if e.from == e.to
+        || e.is_curve
+        || !(from.is_3d || from.is_multiple || to.is_3d || to.is_multiple)
+    {
+        return;
+    }
+    let Some(owner) = graph
+        .topology_node_owner(e.from)
+        .and_then(|owner| graph.owner_graph_view(owner))
+    else {
+        return;
+    };
+    if owner.nodes.len() != 2 || owner.edges.len() != 1 {
+        return;
+    }
+    for node in [from, to] {
+        // The D2 adapter selects Square for source rectangles. In GraphJSON
+        // the empty native shape has the same outline but fails this gate.
+        let supported_shape = matches!(node.shape, ShapeKind::Square | ShapeKind::Hexagon)
+            || (node.shape == ShapeKind::Rectangle && node.d2_id.is_some());
+        if node.fixed_top_left.is_none()
+            || node.container.is_some()
+            || !supported_shape
+            || node.has_icon
+            || (node.label_size.is_some()
+                && node.label_position_fixed
+                && (node.label_position.is_outside()
+                    || frame_clearance::is_border(node.label_position)))
+        {
+            return;
+        }
+    }
+
+    let from = actual_rect(graph, e.from);
+    let to = actual_rect(graph, e.to);
+    let round_center = |rect: Rect| {
+        let center = rect.center();
+        Point {
+            x: center.x.round(),
+            y: center.y.round(),
+        }
+    };
+    let (mut start, mut end) = (round_center(from), round_center(to));
+    let (mut first, mut last) = (start, end);
+    if from.bottom() <= to.origin.y || to.bottom() <= from.origin.y {
+        (start.x, end.x) = (from.origin.x, to.origin.x);
+        first.x = start.x.min(end.x) - MIN_PORT_CLEARANCE;
+        last.x = first.x;
+    } else if from.right() <= to.origin.x || to.right() <= from.origin.x {
+        (start.y, end.y) = (from.bottom(), to.bottom());
+        first.y = start.y.max(end.y) + MIN_PORT_CLEARANCE;
+        last.y = first.y;
+    } else {
+        return;
+    }
+    e.route
+        .replace(RoutePoints::literal(&[start, first, last, end]));
+    trace_edge(graph, edge);
+}
+
 pub(super) fn trace_edge_guarded(
     graph: &mut ArenaGraph,
     edge: EdgeId,
@@ -194,8 +265,13 @@ pub(super) fn trace_edge_guarded(
     for node in nodes {
         snapshots.push((node, graph.owner_node_point(node).unwrap().snapshot()));
     }
-    let outcome =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trace_edge(graph, edge)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        trace_edge(graph, edge);
+        let route = &graph.edge_records[edge.0 as usize].route;
+        if route.len() == 2 && route.point(0) == route.point(1) {
+            route_touching_pins(graph, edge);
+        }
+    }));
     if outcome.is_err() {
         for (node, snapshot) in snapshots {
             graph.restore_owner_node_point(node, &snapshot).unwrap();
@@ -247,6 +323,67 @@ pub(in crate::internal) fn trace_edges_to_shape_border(graph: &mut ArenaGraph) {
 mod tests {
     use super::*;
     use crate::{Edge, Graph, Node, Size};
+
+    #[test]
+    fn touching_pinned_rectangles_trace_an_exterior_route_atomically() {
+        let mut input = Graph::default();
+        let mut a = Node::new(
+            "a",
+            Size {
+                width: 130.0,
+                height: 90.0,
+            },
+        );
+        a.shape = ShapeKind::Square;
+        a.locked_position = Some(Point { x: 180.0, y: 160.0 });
+        a.is_multiple = true;
+        let a = input.add_node(a);
+        let mut b = Node::new(
+            "b",
+            Size {
+                width: 52.0,
+                height: 32.0,
+            },
+        );
+        b.shape = ShapeKind::Square;
+        b.locked_position = Some(Point { x: 320.0, y: 190.0 });
+        let b = input.add_node(b);
+        let edge = input.add_edge(Edge {
+            source: b,
+            target: a,
+        });
+        let original = [Point { x: 320.0, y: 206.0 }, Point { x: 310.0, y: 206.0 }];
+        input.set_edge_route(edge, original.to_vec());
+
+        let mut graph = ArenaGraph::from_input(&input);
+        let work = RouteStageWork::new(10_000);
+        trace_edges_to_shape_border_with_budget(&mut graph, &work).unwrap();
+        assert_eq!(
+            &*graph.edge_records[0].route.read(),
+            &[
+                Point { x: 346.0, y: 222.0 },
+                Point { x: 346.0, y: 270.0 },
+                Point { x: 245.0, y: 270.0 },
+                Point { x: 245.0, y: 250.0 },
+            ]
+        );
+
+        let mut graph = ArenaGraph::from_input(&input);
+        let header = graph.edge_records[0].route.header();
+        let error = trace_edges_to_shape_border_with_budget(
+            &mut graph,
+            &RouteStageWork::new(work.used() - 1),
+        )
+        .unwrap_err();
+        assert!(error.is_route_work_limit());
+        assert!(header.same_backing_allocation(&graph.edge_records[0].route.header()));
+        assert_eq!(&*graph.edge_records[0].route.read(), &original);
+
+        let mut graph = ArenaGraph::from_input(&input);
+        graph.nodes[a.0 as usize].shape = ShapeKind::Rectangle;
+        trace_edges_to_shape_border_with_budget(&mut graph, &RouteStageWork::new(10_000)).unwrap();
+        assert_eq!(&*graph.edge_records[0].route.read(), &[original[0]; 2]);
+    }
 
     #[test]
     fn modifier_loop_traces_both_ends_against_the_same_shifted_node() {

@@ -26,7 +26,7 @@ pub(super) fn is_outside(position: LabelPosition) -> bool {
     ArenaGraph::label_position_is_outside(position)
 }
 
-fn is_border(position: LabelPosition) -> bool {
+pub(super) fn is_border(position: LabelPosition) -> bool {
     matches!(
         position,
         LabelPosition::BorderTopLeft
