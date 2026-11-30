@@ -10,6 +10,7 @@
 use super::*;
 use crate::RaceScoreComponents;
 use crate::internal::owner_placement::go_general_float;
+use container_orientation::OrientationTrial;
 use d2_rs_core::stable_sort::StableSort;
 use std::borrow::Cow;
 use std::cmp::Ordering as CandidateOrdering;
@@ -20,22 +21,32 @@ use std::thread;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use std::time::Duration;
 
+#[path = "port_sizing.rs"]
+mod port_sizing;
+
 #[cfg(not(target_arch = "wasm32"))]
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Copy, Default)]
+struct SeedAttemptOptions<'a> {
+    compact_spacing: bool,
+    port_sizing: Option<&'a port_sizing::PortSizing>,
+    orientation: Option<OrientationTrial>,
+}
 
 /// Runs one seeded candidate through a requested diagnostic boundary.
 ///
 /// This compatibility entry point is not a stable application API. Use
 /// [`crate::Engine::layout`] for production layout.
 pub fn layout_snapshot(input: &Graph, seed: i64, stage: LayoutStage) -> LayoutSnapshot {
-    layout_snapshot_with_spacing(input, seed, stage, false)
+    layout_snapshot_with_options(input, seed, stage, SeedAttemptOptions::default())
 }
 
-fn layout_snapshot_with_spacing(
+fn layout_snapshot_with_options(
     input: &Graph,
     seed: i64,
     stage: LayoutStage,
-    compact_spacing: bool,
+    options: SeedAttemptOptions<'_>,
 ) -> LayoutSnapshot {
     // engine.Layout (v0.10.0): container fitting, alignment, edge labels and
     // packing can enlarge an automatically ranked split and rejoin beyond its
@@ -44,9 +55,9 @@ fn layout_snapshot_with_spacing(
     let mut skip = false;
     loop {
         hierarchy_assignment::set_skip_directed_split_joins(skip);
-        let snapshot = layout_snapshot_attempt(input, seed, stage, compact_spacing);
+        let snapshot = layout_snapshot_attempt(input, seed, stage, options);
         let retry = !skip
-            && !compact_spacing
+            && !options.compact_spacing
             && matches!(
                 snapshot.layout_error,
                 Some(LayoutError::StageDimensions { .. })
@@ -64,7 +75,7 @@ fn layout_snapshot_attempt(
     input: &Graph,
     seed: i64,
     stage: LayoutStage,
-    compact_spacing: bool,
+    options: SeedAttemptOptions<'_>,
 ) -> LayoutSnapshot {
     let _transactions = limits::AutolayoutTransactionScope::enter();
     #[cfg(feature = "diagnostic-traces")]
@@ -187,6 +198,9 @@ fn layout_snapshot_attempt(
             }
         };
     }
+    if let Some(port_sizing) = options.port_sizing {
+        port_sizing.reserve(&mut pipeline.graph);
+    }
     pipeline.run_prescale();
     cancellation_boundary!();
     pipeline.trace_node_stage("Prescale");
@@ -207,7 +221,7 @@ fn layout_snapshot_attempt(
     pipeline.trace_node_stage("PreprocessTrees");
     stage_boundary!("PreprocessTrees");
     pipeline.run_preprocess_containers();
-    pipeline.run_preprocess_hierarchies_with_spacing(compact_spacing);
+    pipeline.run_preprocess_hierarchies_with_spacing(options.compact_spacing);
     cancellation_boundary!();
     pipeline.trace_node_stage("PreprocessHierarchies");
     stage_boundary!("PreprocessHierarchies");
@@ -1569,6 +1583,7 @@ fn build_compound_candidate(
         value: SeedLayout {
             result,
             graph: candidate.graph,
+            orientation: OrientationTrial::default(),
         },
     }))
 }
@@ -1601,7 +1616,11 @@ fn build_preserved_compound_routes(
         index: selected.index,
         seed: selected.seed,
         score,
-        value: SeedLayout { result, graph },
+        value: SeedLayout {
+            result,
+            graph,
+            orientation: OrientationTrial::default(),
+        },
     }))
 }
 
@@ -1726,6 +1745,7 @@ struct SeedCandidate<T> {
 struct SeedLayout {
     result: LayoutResult,
     graph: ArenaGraph,
+    orientation: OrientationTrial,
 }
 
 struct SeedRace<T> {
@@ -1737,7 +1757,7 @@ fn layout_result_for_seed(
     input: &Graph,
     seed: i64,
     cancellation: Option<&CancellationToken>,
-    compact_spacing: bool,
+    options: SeedAttemptOptions<'_>,
 ) -> Result<SeedCandidate<SeedLayout>, LayoutError> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return Err(cancellation
@@ -1745,9 +1765,11 @@ fn layout_result_for_seed(
             .and_then(|token| token.error())
             .unwrap_or(LayoutError::Cancelled));
     }
-    let mut snapshot = with_cancellation(cancellation, || {
-        layout_snapshot_with_spacing(input, seed, LayoutStage::Normalize, compact_spacing)
-    });
+    let (mut snapshot, orientation) = with_cancellation(cancellation, || {
+        container_orientation::with_orientation_trial(options.orientation, seed, || {
+            layout_snapshot_with_options(input, seed, LayoutStage::Normalize, options)
+        })
+    })?;
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return Err(cancellation
             .as_ref()
@@ -1834,6 +1856,7 @@ fn layout_result_for_seed(
         score: selection_score,
         value: SeedLayout {
             graph,
+            orientation,
             result: LayoutResult {
                 content_aspect_ratios: Default::default(),
                 removed_edges,
@@ -1992,7 +2015,11 @@ fn build_handoffs(
         index: incumbent.index,
         seed: incumbent.seed,
         score,
-        value: SeedLayout { result, graph },
+        value: SeedLayout {
+            result,
+            graph,
+            orientation: OrientationTrial::default(),
+        },
     }))
 }
 
@@ -2056,7 +2083,17 @@ fn build_compact_hierarchy_candidate(
         &[incumbent.seed],
         1,
         cancellation.cloned(),
-        move |_, seed| layout_result_for_seed(&input, seed, worker_cancellation.as_ref(), true),
+        move |_, seed| {
+            layout_result_for_seed(
+                &input,
+                seed,
+                worker_cancellation.as_ref(),
+                SeedAttemptOptions {
+                    compact_spacing: true,
+                    ..SeedAttemptOptions::default()
+                },
+            )
+        },
     )?
     .winner;
     if candidate.score.compare(incumbent.score) != CandidateOrdering::Less
@@ -2098,8 +2135,15 @@ fn race_seed_layouts(
         cancellation.clone(),
         move |index, seed| {
             let input = std::sync::Arc::clone(&worker_input);
-            let mut candidate =
-                layout_result_for_seed(&input, seed, worker_cancellation.as_ref(), false)?;
+            let mut candidate = layout_result_for_seed(
+                &input,
+                seed,
+                worker_cancellation.as_ref(),
+                SeedAttemptOptions {
+                    orientation: Some(OrientationTrial::default()),
+                    ..SeedAttemptOptions::default()
+                },
+            )?;
             candidate.index = index;
             Ok(candidate)
         },
@@ -2132,6 +2176,13 @@ fn race_seed_layouts(
             candidates.len(),
             seeds.len()
         ));
+    }
+    // placement_axes.go retries only the selected seed, before compound and
+    // hierarchy refinements consume its completed placement.
+    if let Some(proposal) = consider_optional_proposal(cancellation.as_ref(), || {
+        port_sizing::build_candidate(&input, &winner, cancellation.as_ref())
+    })? {
+        winner = proposal;
     }
     // D2 performs one deterministic rigid-container trial only after the
     // ordinary seed race has selected its incumbent. It is deliberately

@@ -33,6 +33,7 @@ fn winner(graph: ArenaGraph) -> SeedCandidate<SeedLayout> {
         },
         value: SeedLayout {
             graph,
+            orientation: OrientationTrial::default(),
             result: LayoutResult {
                 content_aspect_ratios: Default::default(),
                 removed_edges: Default::default(),

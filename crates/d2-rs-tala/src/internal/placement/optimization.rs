@@ -317,7 +317,7 @@ impl ArenaGraph {
 
     // Direct translations of moveNodeWithChildren and moveNodeAbsWithChildren.
     pub(super) fn direction_transforms(&self, container: Option<NodeId>) -> (bool, bool) {
-        self.direction_transforms_with_mode(container, false)
+        self.direction_transforms_with_mode(container, false, None)
     }
 
     // TALA's initial direct(false) call walks the temporary graph, where a
@@ -329,7 +329,65 @@ impl ArenaGraph {
         &self,
         container: Option<NodeId>,
         active_vessel_view: bool,
+        component_size: Option<usize>,
     ) -> (bool, bool) {
+        let (counts, edge_count) = self
+            .count_edge_directions(container, active_vessel_view, None)
+            .expect("ordinary direction count has no work guard");
+        let requested = self
+            .scoring_directions
+            .get(&container)
+            .copied()
+            .map(layout_orientation)
+            .unwrap_or(Orientation::None);
+        let transforms = Self::direction_transforms_for_counts(counts, requested);
+        let contested = if requested.is_horizontal() {
+            counts[0].1 > 0 && counts[2].1 > 0
+        } else {
+            requested.is_vertical() && counts[1].1 > 0 && counts[3].1 > 0
+        };
+        if contested
+            && component_size.is_some_and(|size| edge_count >= size)
+            && let Some(trial) = container_orientation::orientation_trial()
+            && (trial.distinct_directions || !trial.direction_eligible)
+        {
+            let distinct = (|| {
+                let mut guard = limits::WorkGuard::new(
+                    Some(&container_orientation::ActiveLayoutContext),
+                    "DistinctEdgeDirections",
+                    limits::MAX_ENGINE_EDGES,
+                )?;
+                let (counts, _) =
+                    self.count_edge_directions(container, active_vessel_view, Some(&mut guard))?;
+                guard.finish()?;
+                Ok(Self::direction_transforms_for_counts(counts, requested))
+            })();
+            match distinct {
+                Ok(alternative) => {
+                    let changes_requested_axis = if requested.is_horizontal() {
+                        alternative.0 != transforms.0
+                    } else {
+                        alternative.1 != transforms.1
+                    };
+                    if changes_requested_axis {
+                        container_orientation::record_direction_eligible();
+                        if trial.distinct_directions {
+                            return alternative;
+                        }
+                    }
+                }
+                Err(error) => container_orientation::record_orientation_error(error),
+            }
+        }
+        transforms
+    }
+
+    fn count_edge_directions(
+        &self,
+        container: Option<NodeId>,
+        active_vessel_view: bool,
+        mut distinct_guard: Option<&mut limits::WorkGuard<'_>>,
+    ) -> Result<([(Orientation, usize); 4], usize), limits::Error> {
         let mut counts = [
             (Orientation::Right, 0_usize),
             (Orientation::Bottom, 0),
@@ -337,6 +395,7 @@ impl ArenaGraph {
             (Orientation::Top, 0),
         ];
         let mut seen = BTreeSet::new();
+        let mut seen_pairs = BTreeSet::new();
         let nodes = if active_vessel_view {
             self.container_node_order(container)
         } else {
@@ -399,6 +458,9 @@ impl ArenaGraph {
             for edge_id in edge_ids {
                 if !seen.insert(edge_id) {
                     continue;
+                }
+                if let Some(guard) = &mut distinct_guard {
+                    guard.step()?;
                 }
                 let edge = &self.edge_records[edge_id.0 as usize];
                 // Graph.DirectedEndpoints preserves declaration order for a
@@ -468,6 +530,10 @@ impl ArenaGraph {
                 let (from_node, to_node) = (
                     self.active_aggregate_owner(semantic_from),
                     self.active_aggregate_owner(semantic_to),
+                );
+                let mut endpoints = (
+                    self.nodes[from_node.0 as usize].tala_id,
+                    self.nodes[to_node.0 as usize].tala_id,
                 );
                 let (mut from_box, mut to_box) = if active_vessel_view {
                     let Some((from_box, to_box)) =
@@ -550,7 +616,7 @@ impl ArenaGraph {
                                         members.iter().map(|node| node.rect.size),
                                     ),
                                 };
-                                return Some((origin, size));
+                                return Some((*vessel_tala_id, (origin, size)));
                             }
                         }
                         if let Some((index, _)) = self
@@ -561,7 +627,7 @@ impl ArenaGraph {
                         {
                             let node = NodeId(index as u32);
                             if let Some(position) = self.active_node_position(node) {
-                                return Some((position, self.active_node_size(node)));
+                                return Some((tala_id, (position, self.active_node_size(node))));
                             }
                         }
                         if crate::internal::trace_env_enabled("TALA_TRACE_DIRECT_ROOT") {
@@ -589,16 +655,18 @@ impl ArenaGraph {
                             );
                         }
                         self.projected_node_by_tala(tala_id).and_then(|node| {
-                            node.position.map(|position| (position, node.rect.size))
+                            node.position
+                                .map(|position| (tala_id, (position, node.rect.size)))
                         })
                     };
                     if let Some((from_tala, to_tala)) = direct_source_tala {
-                        let Some(from_box) = direct_box_for_tala(from_tala) else {
+                        let Some((from_id, from_box)) = direct_box_for_tala(from_tala) else {
                             continue;
                         };
-                        let Some(to_box) = direct_box_for_tala(to_tala) else {
+                        let Some((to_id, to_box)) = direct_box_for_tala(to_tala) else {
                             continue;
                         };
+                        endpoints = (from_id, to_id);
                         (from_box, to_box)
                     } else {
                         let Some(from_position) = self
@@ -624,12 +692,28 @@ impl ArenaGraph {
                         && let Some(position) = self.active_node_position(from_node)
                     {
                         from_box = (position, self.active_node_size(from_node));
+                    } else if distinct_guard.is_some()
+                        && let Some(original) =
+                            self.sized_adjacent_overrides.get(&(semantic_to, edge_id))
+                    {
+                        endpoints.0 = original.tala_id;
                     }
                     if self.active_node_is_aggregate(to_node)
                         && let Some(position) = self.active_node_position(to_node)
                     {
                         to_box = (position, self.active_node_size(to_node));
+                    } else if distinct_guard.is_some()
+                        && let Some(original) =
+                            self.sized_adjacent_overrides.get(&(semantic_from, edge_id))
+                    {
+                        endpoints.1 = original.tala_id;
                     }
+                }
+                // Go deduplicates visible directed pairs. Invisible edges
+                // still contribute their individual votes to this pass.
+                if distinct_guard.is_some() && !edge.is_invisible() && !seen_pairs.insert(endpoints)
+                {
+                    continue;
                 }
                 let orientation = self.sized_box_orientation(from_box, to_box).opposite();
                 if crate::internal::trace_env_enabled("TALA_TRACE_DIRECT_ROOT") {
@@ -674,12 +758,13 @@ impl ArenaGraph {
             }
         }
 
-        let requested = self
-            .scoring_directions
-            .get(&container)
-            .copied()
-            .map(layout_orientation)
-            .unwrap_or(Orientation::None);
+        Ok((counts, seen.len()))
+    }
+
+    fn direction_transforms_for_counts(
+        mut counts: [(Orientation, usize); 4],
+        requested: Orientation,
+    ) -> (bool, bool) {
         counts.stable_sort_by(
             |(left_direction, left_count), (right_direction, right_count)| {
                 right_count.cmp(left_count).then_with(|| {
@@ -1123,7 +1208,8 @@ impl ArenaGraph {
         // direct(false) is the temporary placement graph; direct(true) is the
         // post-placement SwapStuff graph whose aggregate vessel is exposed by
         // the active carrier view.
-        let (mirror_x, mirror_y) = self.direction_transforms_with_mode(None, check_edge_length);
+        let (mirror_x, mirror_y) =
+            self.direction_transforms_with_mode(None, check_edge_length, Some(current_nodes.len()));
         if !mirror_x && !mirror_y {
             return ((false, false), BTreeSet::new());
         }

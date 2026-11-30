@@ -2,15 +2,96 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The pinned v0.9.0 source-container orientation pass.
+//! Source-container orientation and the selected-seed orientation trial.
 //!
 //! `orientSourceInterior` is a small, optional transform after component
-//! combination. It turns a horizontally dominant interior when its container
-//! feeds a vertically directed parent flow, then re-compacts and validates
-//! the candidate through the same graph transaction predicates used by the
-//! placement stages.
+//! combination. It turns a transverse interior to follow the parent flow,
+//! then re-compacts and validates the candidate. Horizontal parent flows
+//! also require a comparison against the completed drawing.
 
 use super::*;
+use std::mem;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct OrientationTrial {
+    pub(super) turn_sources: bool,
+    pub(super) source_eligible: bool,
+    pub(super) distinct_directions: bool,
+    pub(super) direction_eligible: bool,
+}
+
+#[derive(Default)]
+struct TrialState {
+    orientation: Option<OrientationTrial>,
+    error: Option<limits::Error>,
+}
+
+thread_local! {
+    // Like Go's layout context, this belongs to one seed worker. Projected
+    // placement graphs report into the same state as their owning graph.
+    static ORIENTATION_TRIAL: RefCell<TrialState> = const {
+        RefCell::new(TrialState { orientation: None, error: None })
+    };
+}
+
+pub(super) fn with_orientation_trial<T>(
+    orientation: Option<OrientationTrial>,
+    seed: i64,
+    run: impl FnOnce() -> T,
+) -> Result<(T, OrientationTrial), crate::LayoutError> {
+    struct RestoreTrial(TrialState);
+    impl Drop for RestoreTrial {
+        fn drop(&mut self) {
+            ORIENTATION_TRIAL.with(|active| active.replace(mem::take(&mut self.0)));
+        }
+    }
+    let _restore = RestoreTrial(ORIENTATION_TRIAL.with(|active| {
+        active.replace(TrialState {
+            orientation,
+            error: None,
+        })
+    }));
+    let result = run();
+    ORIENTATION_TRIAL.with(|active| {
+        let mut state = active.borrow_mut();
+        if let Some(error) = state.error.take() {
+            return Err(layout_error_for_work(
+                error,
+                seed,
+                "DistinctEdgeDirections",
+                limits::MAX_ENGINE_EDGES,
+            ));
+        }
+        Ok((result, state.orientation.unwrap_or_default()))
+    })
+}
+
+pub(super) fn orientation_trial() -> Option<OrientationTrial> {
+    ORIENTATION_TRIAL.with(|active| active.borrow().orientation)
+}
+
+fn record_source_eligible() {
+    ORIENTATION_TRIAL.with(|active| {
+        if let Some(trial) = &mut active.borrow_mut().orientation {
+            trial.source_eligible = true;
+        }
+    });
+}
+
+pub(super) fn record_direction_eligible() {
+    ORIENTATION_TRIAL.with(|active| {
+        if let Some(trial) = &mut active.borrow_mut().orientation {
+            trial.direction_eligible = true;
+        }
+    });
+}
+
+pub(super) fn record_orientation_error(error: limits::Error) {
+    ORIENTATION_TRIAL.with(|active| {
+        let mut state = active.borrow_mut();
+        state.error.get_or_insert(error);
+    });
+}
 
 #[cfg(feature = "diagnostic-traces")]
 fn trace_orientation_boxes(phase: &str, graph: &ArenaGraph, root: &str, nodes: &[NodeId]) {
@@ -72,7 +153,7 @@ fn trace_orientation_direction(direction: Option<Direction>) -> i32 {
     }
 }
 
-struct ActiveLayoutContext;
+pub(super) struct ActiveLayoutContext;
 
 impl limits::Context for ActiveLayoutContext {
     fn done(&self) -> Option<bool> {
@@ -407,11 +488,18 @@ impl ArenaGraph {
             return Ok(false);
         }
 
-        let nodes = self.graph_node_order();
-        if !matches!(
+        let horizontal = matches!(
             context.parent_direction,
-            Some(Direction::Down | Direction::Up)
-        ) || context.root_adjacency_edge_count < 3
+            Some(Direction::Left | Direction::Right)
+        );
+        let trial = if horizontal {
+            orientation_trial()
+        } else {
+            None
+        };
+        if context.parent_direction.is_none()
+            || (horizontal && trial.is_none())
+            || context.root_adjacency_edge_count < 3
         {
             #[cfg(feature = "diagnostic-traces")]
             trace_source_orientation(
@@ -424,6 +512,7 @@ impl ArenaGraph {
             );
             return Ok(false);
         }
+        let nodes = self.graph_node_order();
 
         let mut work =
             limits::WorkGuard::new(Some(work_context), "ContainerOrientation", work_limit)
@@ -547,20 +636,34 @@ impl ArenaGraph {
                 "along_bits": format!("0x{:016x}", flow.along.to_bits()),
             }),
         );
-        if flow.across <= flow.along + 1e-9 || flow.x.abs() <= 1e-9 {
+        let (across, along, transverse, forward) = if horizontal {
+            (flow.along, flow.across, flow.y, flow.x)
+        } else {
+            (flow.across, flow.along, flow.x, flow.y)
+        };
+        if across <= along + 1e-9 || transverse.abs() <= 1e-9 {
             #[cfg(feature = "diagnostic-traces")]
             trace_source_orientation("reject-flow", &root.external_id, serde_json::json!({}));
             return Ok(false);
         }
+        if trial.is_some_and(|trial| !trial.turn_sources) {
+            work.finish().map_err(|error| {
+                layout_error_for_work(error, seed, "ContainerOrientation", work_limit)
+            })?;
+            record_source_eligible();
+            return Ok(false);
+        }
 
-        let direction = context
-            .parent_direction
-            .expect("vertical direction checked");
-        let turn = if (flow.x < 0.0) != (direction == Direction::Up) {
+        let direction = context.parent_direction.expect("parent direction checked");
+        let negative = matches!(direction, Direction::Up | Direction::Left);
+        let mut turn = if (transverse < 0.0) != negative {
             -1.0
         } else {
             1.0
         };
+        if horizontal {
+            turn = -turn;
+        }
         #[cfg(feature = "diagnostic-traces")]
         trace_source_orientation(
             "candidate",
@@ -774,12 +877,9 @@ impl ArenaGraph {
             trace_source_orientation_rollback(&root.external_id, "invalid layout candidate");
             return Ok(false);
         };
-        let sign = if direction == Direction::Up {
-            -1.0
-        } else {
-            1.0
-        };
-        if sign * after.y <= sign * flow.y + 1e-9 {
+        let sign = if negative { -1.0 } else { 1.0 };
+        let after_forward = if horizontal { after.x } else { after.y };
+        if sign * after_forward <= sign * forward + 1e-9 {
             #[cfg(feature = "diagnostic-traces")]
             trace_source_orientation_rollback(
                 &root.external_id,
@@ -816,6 +916,9 @@ impl ArenaGraph {
                 .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
         }
         *self = candidate;
+        if horizontal {
+            record_source_eligible();
+        }
         Ok(true)
     }
 
@@ -1159,6 +1262,50 @@ mod tests {
                 assert_eq!(node.position, Some(Point { x, y }));
             }
             assert_eq!(graph.cell_size, 100.0);
+        }
+    }
+
+    #[test]
+    fn records_a_horizontal_source_turn_before_the_selected_seed_applies_it() {
+        // The horizontal trial in D2 v0.10.0 container_orientation.go sees
+        // the same placement as the ordinary attempt until a turn is enabled.
+        for direction in [Direction::Right, Direction::Left] {
+            let (mut graph, context) = horizontal_source_graph(direction, false);
+            let nodes = graph.graph_node_order();
+            for (id, y) in nodes.iter().copied().zip([0.0, 400.0, 800.0]) {
+                graph.set_position(id, Point { x: 0.0, y });
+            }
+            let positions = |graph: &ArenaGraph| {
+                nodes
+                    .iter()
+                    .map(|&id| graph.position(id).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let before = positions(&graph);
+            let (applied, trial) =
+                with_orientation_trial(Some(OrientationTrial::default()), 1, || {
+                    graph.orient_source_interior(&context, 1).unwrap()
+                })
+                .unwrap();
+            assert!(trial.source_eligible);
+            assert!(!applied);
+            assert_eq!(positions(&graph), before);
+
+            let (applied, trial) = with_orientation_trial(
+                Some(OrientationTrial {
+                    turn_sources: true,
+                    ..OrientationTrial::default()
+                }),
+                1,
+                || graph.orient_source_interior(&context, 1).unwrap(),
+            )
+            .unwrap();
+            assert!(trial.source_eligible);
+            assert!(applied);
+            for pair in positions(&graph).windows(2) {
+                assert_eq!(pair[0].y, pair[1].y);
+                assert_eq!(pair[0].x < pair[1].x, direction == Direction::Right);
+            }
         }
     }
 

@@ -16,6 +16,7 @@ const WORK_CANCELLABLE_CONTEXT_CHECK_STRIDE: i64 = 1024;
 
 /// Default engine work ceiling from D2 v0.9.0's limits/work.go.
 pub(super) const MAX_ENGINE_WORK_UNITS: i64 = (10_000 + 50_000) * 1_024;
+pub(super) const MAX_ENGINE_EDGES: i64 = 50_000;
 
 pub(super) trait Context {
     /// Candidate polls cannot mutate the sized search's geometry or topology.
