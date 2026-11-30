@@ -4707,10 +4707,8 @@ impl Pipeline {
         // compatibility and stores additional targets separately. Project
         // both forms into every temporary childrenGraph.
         let input_near_targets = |node_id: NodeId| {
-            // ArenaGraph is the authoritative post-hierarchy topology. The
-            // serialized Graph retains its original `near_targets` metadata,
-            // but Go's hierarchy cleanup has already removed links touching
-            // hierarchy members by this point in placement.
+            // The owner retains authored hints for packing. Only hints
+            // within the same placement scope connect the projected graph.
             // node.go orderedNears sorts the map before reachability queues
             // its entries. Map insertion order is not this traversal order.
             // The dense aggregate carrier uses the first member's ID, but

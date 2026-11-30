@@ -201,10 +201,10 @@ pub(super) fn order_equivalent_branch_slots(
     let mut presentation = BTreeMap::new();
     for (id, _) in input.edges() {
         crate::internal::check_cancellation()?;
-        let arrows = input.edge_arrows(id);
         let flags = Presentation {
             decorated: input.edge_icon(id).is_some(),
-            reversed: arrows.source && !arrows.target,
+            // The seed input already has its endpoints and arrow flags normalized.
+            reversed: input.tala_edge_reversed(id),
         };
         if (flags.decorated || flags.reversed)
             && let Some(&edge) = by_input.get(&id)
@@ -302,4 +302,73 @@ pub(super) fn order_equivalent_branch_slots(
     }
     crate::internal::check_cancellation()?;
     Ok((moved_nodes, moved_edges))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_slots_preserve_authored_path_direction() {
+        // Pinned Go TestBranchSlotsPreserveAuthoredPathDirection.
+        let mut input = Graph {
+            root_hierarchy: true,
+            ..Graph::default()
+        };
+        let [hub, a, b, c] = ["hub", "a", "b", "c"].map(|id| {
+            input.add_node(crate::Node::new(
+                id,
+                Size {
+                    width: 60.0,
+                    height: 40.0,
+                },
+            ))
+        });
+        for (source, target) in [(hub, a), (b, hub), (hub, c)] {
+            let id = input.add_edge(crate::Edge { source, target });
+            input.set_edge_arrows(
+                id,
+                crate::EdgeArrows {
+                    source: source == b,
+                    target: source != b,
+                },
+            );
+        }
+        let input = canonical_tala_input(&input);
+        let mut graph = ArenaGraph::from_input(&input);
+        for (id, x, y) in [
+            (hub, 110.0, 0.0),
+            (a, 200.0, 100.0),
+            (b, 0.0, 100.0),
+            (c, 100.0, 100.0),
+        ] {
+            graph.set_position(id, Point { x, y });
+        }
+        for id in graph.edge_order.header().iter_slots().flatten() {
+            let edge = &graph.edge_records[id.0 as usize];
+            assert_eq!(edge.from, hub);
+            let x = graph.position(edge.to).unwrap().x + 30.0;
+            edge.route.replace(RoutePoints::decoded([
+                Some(Point { x: 140.0, y: 40.0 }),
+                Some(Point { x, y: 40.0 }),
+                Some(Point { x, y: 100.0 }),
+            ]));
+        }
+
+        order_equivalent_branch_slots(&input, &mut graph).unwrap();
+
+        let expected = BTreeMap::from([(a, 100.0), (b, 0.0), (c, 200.0)]);
+        for id in graph.edge_order.header().iter_slots().flatten() {
+            let edge = &graph.edge_records[id.0 as usize];
+            let x = expected[&edge.to];
+            assert_eq!(graph.position(edge.to), Some(Point { x, y: 100.0 }));
+            assert_eq!(
+                edge.route.point(2),
+                Point {
+                    x: x + 30.0,
+                    y: 100.0
+                }
+            );
+        }
+    }
 }

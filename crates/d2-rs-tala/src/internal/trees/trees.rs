@@ -402,6 +402,14 @@ impl ArenaGraph {
                     .filter(|sequence| sequence.container == *scope)
                     .filter_map(|sequence| sequence.members.first().copied()),
             );
+            // Go's extractTrees leaves forced hierarchies intact. A tree
+            // sentinel would disqualify the component from layered placement.
+            if scope.map_or(self.root_hierarchy, |node| {
+                self.nodes[node.0 as usize].force_hierarchy
+            }) {
+                surviving_children.insert(*scope, scope_nodes);
+                continue;
+            }
             let mut active = scope_nodes.iter().copied().collect::<BTreeSet<_>>();
             // trees/layout.go (v0.10.0, a612c9933): column ports use the
             // regular placement path. Every node reachable from a table
@@ -2465,7 +2473,22 @@ impl ArenaGraph {
             // placement scope has no explicit direction. The adapter's
             // ordinary `directions` map carries a Down fallback for layout,
             // which must not become placeTree's 200-point preference.
-            let requested = self.tree_placement_direction(tree.node);
+            let mut requested = self.tree_placement_direction(tree.node);
+            // Go places the branches relative to the fixed root. When they
+            // all enter it, the preferred side is upstream of the root.
+            if requested != Orientation::None
+                && isolated
+                && self.nodes[tree.node.0 as usize].fixed_top_left.is_some()
+                && !tree.children.is_empty()
+                && tree.children.iter().all(|child| {
+                    child.sentinel_edge.is_some_and(|edge| {
+                        self.extracted_tree_edge_direction(tree.node, edge)
+                            == TreeEdgeDirection::Inwards
+                    })
+                })
+            {
+                requested = requested.opposite();
+            }
             let mut best_orientation = Orientation::None;
             let mut best_distance = f64::INFINITY;
             let mut best_ratio = f64::INFINITY;
@@ -2736,7 +2759,10 @@ impl ArenaGraph {
 #[cfg(test)]
 mod geometry_crosswalk_tests {
     use super::*;
-    use crate::{ContentAlignment, Insets, LabelPosition, Node, ShapeKind, Size};
+    use crate::{
+        ContentAlignment, Direction, Edge, EdgeArrows, Engine, Insets, LabelPosition,
+        LayoutOptions, Node, ShapeKind, Size,
+    };
 
     fn node(name: &str, width: f64, height: f64) -> Node {
         Node {
@@ -2962,6 +2988,58 @@ mod geometry_crosswalk_tests {
             arena.place_one_tree(&mut tree, &[], &mut [root].into_iter().collect(), &[root]),
             Orientation::Right
         );
+    }
+
+    #[test]
+    fn pinned_tree_join_places_sources_upstream() {
+        let options = LayoutOptions {
+            seeds: vec![1],
+            ..LayoutOptions::default()
+        };
+        let pin = Point { x: 400.0, y: 400.0 };
+        for direction in [
+            Direction::Right,
+            Direction::Left,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            let mut input = Graph::with_direction(direction);
+            let mut publish = node("Publish", 100.0, 66.0);
+            publish.locked_position = Some(pin);
+            let publish = input.add_node(publish);
+            let sources = ["Verify", "Approve", "Archive"].map(|name| {
+                let source = input.add_node(node(name, 100.0, 66.0));
+                let edge = input.add_edge(Edge {
+                    source,
+                    target: publish,
+                });
+                input.set_edge_arrows(
+                    edge,
+                    EdgeArrows {
+                        source: false,
+                        target: true,
+                    },
+                );
+                source
+            });
+
+            let result = Engine.layout(&input, &options).unwrap();
+            let target = result.boxes[&publish];
+            assert_eq!(target.origin, pin);
+            for source in sources {
+                let source = result.boxes[&source];
+                let upstream = match direction {
+                    Direction::Right => source.right() <= target.origin.x,
+                    Direction::Left => source.origin.x >= target.right(),
+                    Direction::Up => source.origin.y >= target.bottom(),
+                    Direction::Down => source.bottom() <= target.origin.y,
+                };
+                assert!(
+                    upstream,
+                    "{direction:?}: {source:?} is downstream of {target:?}"
+                );
+            }
+        }
     }
 
     #[test]

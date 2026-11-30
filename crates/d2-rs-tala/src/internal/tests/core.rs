@@ -3625,6 +3625,41 @@ fn sibling_tree_roots_remain_eligible_for_clustering() {
 }
 
 #[test]
+fn tree_preprocessing_preserves_forced_hierarchy_members_and_edges() {
+    // Go extractTrees skips an explicitly ranked scope before peeling leaves.
+    for nested in [false, true] {
+        let mut input = Graph {
+            root_hierarchy: !nested,
+            ..Graph::default()
+        };
+        let scope = nested.then(|| {
+            let mut group = node("group", 200.0, 200.0);
+            group.force_hierarchy = true;
+            input.add_node(group)
+        });
+        let [c, e, d, f] = ["c", "e", "d", "f"].map(|id| {
+            let mut child = node(id, 60.0, 40.0);
+            child.parent = scope;
+            input.add_node(child)
+        });
+        for (source, target) in [(c, e), (d, f), (c, f)] {
+            input.add_edge(Edge { source, target });
+        }
+        let mut arena = ArenaGraph::from_input(&input);
+        let node_order = arena.node_order.clone();
+        let edge_order = arena.edge_order.read();
+
+        arena.preprocess_trees();
+
+        assert!(arena.tree_routing_nodes.is_empty());
+        assert!(arena.restored_tree_edges.is_empty());
+        assert_eq!(arena.node_order, node_order);
+        assert_eq!(arena.edge_order.read(), edge_order);
+        assert_eq!(arena.container_node_order(scope), [c, e, d, f]);
+    }
+}
+
+#[test]
 fn root_hierarchy_assigns_one_explicit_component_carrier() {
     let mut input = Graph {
         root_hierarchy: true,

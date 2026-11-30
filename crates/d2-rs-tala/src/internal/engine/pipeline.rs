@@ -9713,7 +9713,6 @@ impl Pipeline {
             }
         }
         self.graph.remove_isolated_hierarchy_memberships();
-        self.graph.remove_hierarchy_nears();
         if crate::internal::trace_env_enabled("TALA_TRACE_GRAPH_ORDER") {
             eprintln!(
                 "GRAPH_ORDER_RUST stage=PreprocessHierarchies nodes={:?}",

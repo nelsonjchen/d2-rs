@@ -176,27 +176,14 @@ fn clear(
     }
     Ok(true)
 }
-fn sort(
-    g: &ArenaGraph,
-    node: NodeId,
-    o: Side,
+fn stable_sort_edges(
     edges: &mut [EdgeId],
     guard: &RouteAtomicGuard<'_>,
+    less: impl Fn(EdgeId, EdgeId) -> bool,
 ) -> Result<()> {
     if edges.len() < 2 {
         return guard.step();
     }
-    let less = |a: EdgeId, b: EdgeId| {
-        let [p, _, r] = values(g, a, node);
-        let [q, _, s] = values(g, b, node);
-        if o.vertical() {
-            if p.x == q.x { r.x < s.x } else { p.x < q.x }
-        } else if p.y == q.y {
-            r.y < s.y
-        } else {
-            p.y < q.y
-        }
-    };
     let mut temporary = edges.to_vec();
     let mut width = 1;
     while width < edges.len() {
@@ -236,6 +223,112 @@ fn sort(
         width *= 2;
     }
     Ok(())
+}
+
+// fan_ports.go: an isolated two-rank fan can share ports. Its longest
+// one-bend route needs the port farthest from the target rank.
+fn order_hierarchy_fan_ports(
+    g: &ArenaGraph,
+    hub: NodeId,
+    side: Side,
+    edges: &mut [EdgeId],
+    guard: &RouteAtomicGuard<'_>,
+) -> Result<bool> {
+    let Some(hierarchy) = g.nodes[hub.0 as usize].hierarchy.as_ref() else {
+        return Ok(false);
+    };
+    if edges.len() < 2 {
+        return Ok(false);
+    }
+    let incident = g.owner_node_incident_header(hub).unwrap();
+    let owner = g.owner_graph_view(node_owner(g, hub)).unwrap();
+    if owner.edges.len() != incident.len() || owner.nodes.len() != incident.len() + 1 {
+        return Ok(false);
+    }
+    guard.add((incident.len() + edges.len()) as u64)?;
+
+    let along = |point: Point| if side.vertical() { point.x } else { point.y };
+    let normal = |point: Point| if side.vertical() { point.y } else { point.x };
+    let extent = |size: Size| {
+        if side.vertical() {
+            size.width
+        } else {
+            size.height
+        }
+    };
+    let bounds = rect(g, hub);
+    let lo = along(bounds.origin);
+    let hi = lo + extent(bounds.size);
+    let mut positive = false;
+    let hub_arrow = arrow(g, incident.iter_slots().next().flatten().unwrap(), hub);
+    for (index, id) in incident.iter_slots().map(Option::unwrap).enumerate() {
+        let edge = &g.edge_records[id.0 as usize];
+        let leaf = if edge.from == hub { edge.to } else { edge.from };
+        if g.owner_node_incident_header(leaf).unwrap().len() != 1
+            || g.nodes[leaf.0 as usize].hierarchy.as_ref() != Some(hierarchy)
+            || edge.is_curve
+            || edge.has_table_column()
+            || edge.label.is_some()
+            || edge.source_arrowhead_label.is_some()
+            || edge.target_arrowhead_label.is_some()
+            || arrow(g, id, hub) != hub_arrow
+        {
+            return Ok(false);
+        }
+        let leaf = rect(g, leaf);
+        let ahead = along(leaf.origin) > hi;
+        let behind = along(leaf.origin) + extent(leaf.size) < lo;
+        if (!ahead && !behind) || (index > 0 && ahead != positive) {
+            return Ok(false);
+        }
+        positive = ahead;
+    }
+    let mut ports = Vec::with_capacity(edges.len());
+    let mut face = None;
+    for &id in edges.iter() {
+        if g.edge_records[id.0 as usize].route.len() != 3 {
+            return Ok(false);
+        }
+        let [port, bend, end] = values(g, id, hub);
+        let position = along(port);
+        if face.is_some_and(|face| face != normal(port))
+            || along(bend) != position
+            || (along(end) > position) != positive
+            || along(end) == position
+            || normal(end) != normal(bend)
+        {
+            return Ok(false);
+        }
+        face = Some(normal(port));
+        ports.push(position);
+    }
+
+    let distance = |id| {
+        let [port, bend, _] = values(g, id, hub);
+        (bend.x - port.x).abs() + (bend.y - port.y).abs()
+    };
+    stable_sort_edges(edges, guard, |a, b| {
+        if positive {
+            distance(a) > distance(b)
+        } else {
+            distance(a) < distance(b)
+        }
+    })?;
+    let mut changed = false;
+    for (&id, position) in edges.iter().zip(ports) {
+        let [port, bend, _] = points(g, id, hub);
+        changed |= along(port.get()) != position;
+        for point in [port, bend] {
+            let mut value = point.get();
+            if side.vertical() {
+                value.x = position;
+            } else {
+                value.y = position;
+            }
+            point.set(value);
+        }
+    }
+    Ok(changed)
 }
 fn copy_route(g: &ArenaGraph, id: EdgeId, guard: &RouteAtomicGuard<'_>) -> Result<RoutePoints> {
     let route = &g.edge_records[id.0 as usize].route;
@@ -674,7 +767,24 @@ fn node(g: &mut ArenaGraph, node: NodeId, guard: &RouteAtomicGuard<'_>) -> Resul
     let mut swapped = false;
     for (o, edges) in &mut groups {
         guard.step()?;
-        sort(g, node, *o, edges, guard)?;
+        stable_sort_edges(edges, guard, |a, b| {
+            let [p, _, r] = values(g, a, node);
+            let [q, _, s] = values(g, b, node);
+            let (port, other_port, end, other_end) = if o.vertical() {
+                (p.x, q.x, r.x, s.x)
+            } else {
+                (p.y, q.y, r.y, s.y)
+            };
+            if port == other_port {
+                end < other_end
+            } else {
+                port < other_port
+            }
+        })?;
+        if order_hierarchy_fan_ports(g, node, *o, edges, guard)? {
+            swapped = true;
+            continue;
+        }
         for i in 0..edges.len().saturating_sub(1) {
             guard.step()?;
             let (a, b) = (edges[i], edges[i + 1]);
@@ -812,6 +922,88 @@ mod tests {
     fn fixture(input: &[u8]) -> ArenaGraph {
         ArenaGraph::from_input(&crate::graphjson::graphjson_to_graph(input).unwrap())
     }
+
+    #[test]
+    fn hierarchy_fan_reorders_shared_ports_only_within_an_isolated_strip() {
+        // Pinned Go TestHierarchyFanPortsRetainSharedPortsAndAvoidUnrelatedObstacles.
+        for obstacle in [false, true] {
+            let mut input = crate::Graph {
+                root_hierarchy: true,
+                ..crate::Graph::default()
+            };
+            let hub = input.add_node(crate::Node::new(
+                "hub",
+                Size {
+                    width: 40.0,
+                    height: 40.0,
+                },
+            ));
+            let leaves = ["a", "b", "c"].map(|id| {
+                let leaf = input.add_node(crate::Node::new(
+                    id,
+                    Size {
+                        width: 20.0,
+                        height: 20.0,
+                    },
+                ));
+                input.add_edge(crate::Edge {
+                    source: leaf,
+                    target: hub,
+                });
+                leaf
+            });
+            let extra = obstacle.then(|| {
+                input.add_node(crate::Node::new(
+                    "obstacle",
+                    Size {
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                ))
+            });
+            let mut g = ArenaGraph::from_input(&input);
+            g.set_position(hub, Point { x: 0.0, y: 0.0 });
+            if let Some(extra) = extra {
+                g.set_position(extra, Point { x: 125.0, y: 5.0 });
+            }
+            let destinations = [120.0, 75.0, 160.0];
+            let original = [10.0, 30.0, 30.0];
+            for (i, (leaf, (x, y))) in leaves
+                .into_iter()
+                .zip(destinations.into_iter().zip(original))
+                .enumerate()
+            {
+                g.set_position(
+                    leaf,
+                    Point {
+                        x: x - 10.0,
+                        y: 90.0,
+                    },
+                );
+                g.edge_records[i].route.replace(RoutePoints::literal(&[
+                    Point { x, y: 90.0 },
+                    Point { x, y },
+                    Point { x: 40.0, y },
+                ]));
+            }
+
+            swap_node_for_test(&mut g, hub).unwrap();
+
+            let expected = if obstacle {
+                original
+            } else {
+                [30.0, 30.0, 10.0]
+            };
+            for (i, (x, y)) in destinations.into_iter().zip(expected).enumerate() {
+                let route = g.edge_records[i].route.read();
+                assert_eq!(
+                    &*route,
+                    &[Point { x, y: 90.0 }, Point { x, y }, Point { x: 40.0, y },]
+                );
+            }
+        }
+    }
+
     #[test]
     fn same_side_swaps_live_points_without_replacing_storage() {
         let mut g = fixture(SAME_SIDE);

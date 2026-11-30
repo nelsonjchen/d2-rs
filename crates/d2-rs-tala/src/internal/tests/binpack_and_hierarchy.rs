@@ -102,28 +102,36 @@ fn hierarchy_cleanup_drops_isolated_leaf_memberships() {
 }
 
 #[test]
-fn hierarchy_cleanup_drops_nears_touching_hierarchy_members() {
-    let mut input = Graph::default();
-    let first = input.add_node(node("first", 20.0, 20.0));
-    let second = input.add_node(node("second", 20.0, 20.0));
-    let ordinary = input.add_node(node("ordinary", 20.0, 20.0));
-    let peer = input.add_node(node("peer", 20.0, 20.0));
-    let mut arena = ArenaGraph::from_input(&input);
-    arena.nodes[first.0 as usize].nears.push(second);
-    arena.nodes[second.0 as usize].nears.push(first);
-    arena.nodes[second.0 as usize].nears.push(ordinary);
-    arena.nodes[ordinary.0 as usize].nears.push(second);
-    arena.nodes[ordinary.0 as usize].nears.push(peer);
-    arena.nodes[peer.0 as usize].nears.push(ordinary);
-    arena.assign_hierarchy_member(first, 0, None, 0, 1);
-    arena.assign_hierarchy_member(second, 0, None, 0, 1);
+fn component_packing_keeps_a_note_near_its_hierarchy_rank() {
+    // Go's TestHierarchyNearFollowsRequestedRank checks the requested rank
+    // after the independent components have been packed.
+    let mut input = Graph {
+        root_hierarchy: true,
+        ..Graph::with_direction(Direction::Down)
+    };
+    let a = input.add_node(node("a", 53.0, 66.0));
+    let b = input.add_node(node("b", 53.0, 66.0));
+    let edge = input.add_edge(Edge {
+        source: a,
+        target: b,
+    });
+    input.set_edge_arrows(
+        edge,
+        EdgeArrows {
+            source: false,
+            target: true,
+        },
+    );
+    let mut note = node("note", 34.0, 21.0);
+    note.near = Some(b);
+    let annotation = input.add_node(note);
 
-    arena.remove_hierarchy_nears();
-
-    assert!(arena.nodes[first.0 as usize].nears.is_empty());
-    assert!(arena.nodes[second.0 as usize].nears.is_empty());
-    assert_eq!(arena.nodes[ordinary.0 as usize].nears.keys(), vec![peer]);
-    assert_eq!(arena.nodes[peer.0 as usize].nears.keys(), vec![ordinary]);
+    let snapshot = layout_snapshot(&input, 1, LayoutStage::Normalize);
+    let a = snapshot.nodes[a.0 as usize].rect.center();
+    let b = snapshot.nodes[b.0 as usize].rect.center();
+    let annotation = snapshot.nodes[annotation.0 as usize].rect.center();
+    assert!(a.y < b.y);
+    assert!((annotation.y - b.y).abs() < (annotation.y - a.y).abs());
 }
 
 #[test]

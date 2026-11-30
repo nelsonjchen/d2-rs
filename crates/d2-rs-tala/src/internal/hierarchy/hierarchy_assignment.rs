@@ -907,39 +907,6 @@ impl ArenaGraph {
         }
     }
 
-    /// Mirrors the root-level cleanup in TALA's hierarchy discovery. Nears
-    /// are placement-only proximity constraints; once a node belongs to an
-    /// automatic hierarchy, both that node's links and links from other
-    /// hierarchy members are discarded. Retain only relations whose two
-    /// endpoints remain ordinary root-placement nodes.
-    pub(super) fn remove_hierarchy_nears(&mut self) {
-        let original = self
-            .nodes
-            .iter()
-            .map(|node| node.nears.keys())
-            .collect::<Vec<_>>();
-        for node in &mut self.nodes {
-            node.nears.clear();
-        }
-        for (index, original_nears) in original.iter().enumerate().take(self.nodes.len()) {
-            if self.nodes[index].hierarchy.is_some() {
-                continue;
-            }
-            for near in original_nears.iter().copied() {
-                if self.nodes[near.0 as usize].hierarchy.is_some() {
-                    continue;
-                }
-                if !self.nodes[index].nears.contains(&near) {
-                    self.nodes[index].nears.push(near);
-                }
-                let index_id = NodeId(index as u32);
-                if !self.nodes[near.0 as usize].nears.contains(&index_id) {
-                    self.nodes[near.0 as usize].nears.push(index_id);
-                }
-            }
-        }
-    }
-
     /// Build the ranked placement graph for one materialized hierarchy. This
     /// is the direct bridge between `AssignNodeHierarchy`'s level map and
     /// recovered `placeNodesInHierarchy`; copyback remains owned by the outer
