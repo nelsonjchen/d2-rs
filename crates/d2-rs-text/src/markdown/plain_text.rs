@@ -42,6 +42,7 @@ fn is_block(node: &NodeKind) -> bool {
             | NodeKind::ThematicBreak
             | NodeKind::Table { .. }
             | NodeKind::TableHeader { .. }
+            | NodeKind::TableBody
             | NodeKind::TableRow { .. }
             | NodeKind::TableCell { .. }
             | NodeKind::Paragraph(_)

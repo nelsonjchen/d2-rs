@@ -163,13 +163,12 @@ impl Context {
             pos = closure + 1;
             i += 1;
         }
-        while i < alignments.len() {
+        for &alignment in &alignments[i.min(alignments.len())..] {
             let cell = self.arena.insert(NodeKind::TableCell {
-                alignment: 4,
+                alignment,
                 lines: Vec::new(),
             });
             self.arena.append_child(row, cell);
-            i += 1;
         }
         row
     }
@@ -204,10 +203,16 @@ impl Context {
                 self.arena.append_child(header, child);
             }
             self.arena.append_child(table, header);
-            for &line in &lines[i + 1..] {
-                let row =
-                    self.parse_table_row_shared(line, Some(alignments.clone()), false, source);
-                self.arena.append_child(table, row);
+            let body_lines = &lines[i + 1..];
+            if let Some(first) = body_lines.first() {
+                let body = self.arena.insert(NodeKind::TableBody);
+                self.set_node_position(body, first.start);
+                self.arena.append_child(table, body);
+                for &line in body_lines {
+                    let row =
+                        self.parse_table_row_shared(line, Some(alignments.clone()), false, source);
+                    self.arena.append_child(body, row);
+                }
             }
             let NodeKind::Paragraph(paragraph) = &mut self.arena.node_mut(node).data else {
                 unreachable!()

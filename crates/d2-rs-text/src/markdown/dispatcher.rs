@@ -21,7 +21,13 @@ impl Context {
         match &n.data {
             NodeKind::Document => 0,
             NodeKind::Text(t) => t.index().map_or(-1, |index| index.start),
-            NodeKind::Paragraph(p) => p.lines.first().map_or(-1, |s| s.start),
+            NodeKind::LinkLabel(label) => label.segment.start,
+            NodeKind::Delimiter(delimiter) => delimiter.value.index.start,
+            NodeKind::CodeSpan { value } => value.indices().first().map_or(-1, |index| index.start),
+            NodeKind::RawHtml { segments } => segments.first().map_or(-1, |segment| segment.start),
+            NodeKind::Paragraph(p) => n
+                .position
+                .unwrap_or_else(|| p.lines.first().map_or(-1, |s| s.start)),
             NodeKind::Link(v) | NodeKind::Image(v) => v.position,
             NodeKind::Emphasis { position, .. } | NodeKind::Strikethrough { position } => *position,
             _ => n.position.unwrap_or(-1),
@@ -58,7 +64,7 @@ impl Context {
         raw_parent: bool,
         options: InlineOptions,
     ) {
-        if raw_parent {
+        if raw_parent || lines.is_empty() {
             return;
         }
         let mut escaped = false;
@@ -126,7 +132,9 @@ impl Context {
                         }
                         let node = match trigger {
                             96 => Some(self.parse_code_span(block)),
-                            b'[' | b']' | b'!' => self.parse_link(parent, block),
+                            b'[' | b']' | b'!' => self
+                                .parse_simple_link(block, options.strikethrough)
+                                .or_else(|| self.parse_link(parent, block)),
                             b'<' => {
                                 let node = self.parse_autolink(block);
                                 if node.is_none() {

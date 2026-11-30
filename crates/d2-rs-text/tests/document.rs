@@ -572,7 +572,11 @@ fn document_promotes_pipe_rows_to_a_table() {
         NodeKind::TableHeader { .. }
     ));
     assert_eq!(context.arena.node(header).child_count, 2);
-    let row = context.arena.node(table).last.unwrap();
+    // Goldmark v2.1.16 extension/table.go appends rows to a TableBody.
+    let body = context.arena.node(header).next.unwrap();
+    assert!(matches!(context.arena.node(body).data, NodeKind::TableBody));
+    assert_eq!(context.arena.node(body).child_count, 1);
+    let row = context.arena.node(body).first.unwrap();
     assert!(matches!(
         context.arena.node(row).data,
         NodeKind::TableRow { .. }

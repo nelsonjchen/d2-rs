@@ -7,49 +7,33 @@ use d2_rs_text::markdown::{
     text::Segment,
 };
 use serde_json::{Value, json};
-fn snapshot(c: &Context, id: NodeId) -> Value {
+fn snapshot(c: &Context, id: NodeId, source: &Bytes) -> Value {
+    let node = c.arena.node(id);
+    let kind = match &node.data {
+        NodeKind::Document => "Document",
+        NodeKind::Table { .. } => "Table",
+        NodeKind::TableHeader { .. } => "TableHeader",
+        NodeKind::TableRow { .. } => "TableRow",
+        NodeKind::TableCell { .. } => "TableCell",
+        NodeKind::Paragraph(_) => {
+            let mut data = super::inline_support::tree(c, id, source);
+            data["kind"] = json!("Paragraph");
+            return data;
+        }
+        _ => return super::inline_support::tree(c, id, source),
+    };
     let mut children = Vec::new();
-    let mut child = c.arena.node(id).first;
-    while let Some(n) = child {
-        children.push(snapshot(c, n));
-        child = c.arena.node(n).next;
+    let mut child = node.first;
+    while let Some(id) = child {
+        children.push(snapshot(c, id, source));
+        child = c.arena.node(id).next;
     }
     let mut result =
-        json!({"pos":c.node_position(id),"count":c.arena.node(id).child_count,"children":children});
-    let kind = match &c.arena.node(id).data {
-        NodeKind::CodeSpan { .. } => "CodeSpan",
-        NodeKind::Text(t) => {
-            result["segment"] = json!(t.segment);
-            result["raw"] = json!(t.raw);
-            result["soft"] = json!(t.soft_line_break);
-            result["hard"] = json!(t.hard_line_break);
-            "Text"
-        }
-        NodeKind::Document => "Document",
-        NodeKind::Paragraph(p) => {
-            result["lines"] = json!(p.lines);
-            "Paragraph"
-        }
-        NodeKind::Table { alignments } => {
-            result["alignments"] = json!(alignments);
-            "Table"
-        }
-        NodeKind::TableHeader { alignments } => {
-            result["alignments"] = json!(alignments);
-            "TableHeader"
-        }
-        NodeKind::TableRow { alignments } => {
-            result["alignments"] = json!(alignments);
-            "TableRow"
-        }
-        NodeKind::TableCell { alignment, lines } => {
-            result["alignment"] = json!(alignment);
-            result["lines"] = json!(lines);
-            "TableCell"
-        }
-        _ => panic!("unexpected node"),
-    };
-    result["kind"] = json!(kind);
+        json!({"kind":kind,"pos":c.node_position(id),"count":node.child_count,"children":children});
+    if let NodeKind::TableCell { alignment, lines } = &node.data {
+        result["alignment"] = json!(alignment);
+        result["lines"] = json!(lines);
+    }
     result
 }
 pub fn evaluate(source: &[u8], segments: &[Segment], inline: bool) -> Value {
@@ -81,6 +65,6 @@ pub fn evaluate(source: &[u8], segments: &[Segment], inline: bool) -> Value {
         parse(&mut c, root, &source);
         c.transform_table_escaped_pipes(&source.bytes());
     }
-    let escaped=c.escaped_pipe_cells.as_ref().map(|entries|entries.iter().map(|e|json!({"cell":snapshot(&c,e.cell),"positions":e.positions,"transformed":e.transformed})).collect::<Vec<_>>()).unwrap_or_default();
-    json!({"tree":snapshot(&c,root),"paragraph":snapshot(&c,p),"attached":c.arena.node(p).parent.is_some(),"escaped":escaped,"source":super::hex(&source.bytes())})
+    let escaped=c.escaped_pipe_cells.as_ref().map(|entries|entries.iter().map(|e|json!({"cell":snapshot(&c,e.cell,&source),"positions":e.positions,"transformed":e.transformed})).collect::<Vec<_>>()).unwrap_or_default();
+    json!({"tree":snapshot(&c,root,&source),"paragraph":snapshot(&c,p,&source),"attached":c.arena.node(p).parent.is_some(),"escaped":escaped,"source":super::hex(&source.bytes())})
 }

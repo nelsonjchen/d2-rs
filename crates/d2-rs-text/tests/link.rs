@@ -60,6 +60,7 @@ fn evaluate(q: &Request) -> Value {
             lines: vec![q.segments[0]],
             blank_previous_lines: true,
         }));
+        c.set_node_position(p, -1);
         c.arena.append_child(root, p);
         let mut r = Reader::new(&source);
         r.set_position(1, q.segments[1]);
@@ -81,6 +82,7 @@ fn evaluate(q: &Request) -> Value {
                     },
                     blank_previous_lines: false,
                 }));
+                c.set_node_position(next, -1);
                 c.arena.append_child(root, next);
             }
             c.close_setext_heading(n, &r);
@@ -294,10 +296,8 @@ fn evaluate(q: &Request) -> Value {
     }
     if q.kind == "parse" {
         use d2_rs_text::markdown::{
-            arena::NodeId,
             bytes::Bytes,
             context::{Context, NodeKind},
-            inline::Text,
             reference::Reference,
         };
         use std::{cell::RefCell, rc::Rc};
@@ -309,119 +309,48 @@ fn evaluate(q: &Request) -> Value {
                 title: Some(Bytes::new(b"title")),
             })));
         }
-        let root = c.arena.insert(NodeKind::Container);
+        let root = c.arena.insert(NodeKind::Paragraph(Default::default()));
         let mut r = BlockReader::new(&source, Some(&q.segments));
-        fn tree(c: &Context, id: NodeId, source: &Bytes) -> Value {
-            let n = c.arena.node(id);
-            let mut children = Vec::new();
-            let mut child = n.first;
-            while let Some(id) = child {
-                children.push(tree(c, id, source));
-                child = c.arena.node(id).next;
-            }
-            let mut data = json!({"children":children,"count":n.child_count});
-            match &n.data {
-                NodeKind::Container => data["kind"] = json!("root"),
-                NodeKind::CodeSpan { .. } => data["kind"] = json!("code"),
-                NodeKind::Text(t) => {
-                    data["kind"] = json!("text");
-                    data["segment"] = json!(t.segment);
-                    data["raw"] = json!(t.raw);
-                    data["soft"] = json!(t.soft_line_break);
-                    data["hard"] = json!(t.hard_line_break);
-                }
-                NodeKind::LinkLabel(t) => {
-                    data["kind"] = json!("label");
-                    data["segment"] = json!(t.segment);
-                    data["image"] = json!(t.is_image);
-                }
-                NodeKind::Delimiter(v) => {
-                    data["kind"] = json!("delimiter");
-                    let index = v.value.index;
-                    data["segment"] = json!(Segment::new(index.start, index.stop));
-                    data["length"] = json!(v.value.length);
-                    data["char"] = json!(v.value.char);
-                }
-                NodeKind::Emphasis { level, position } => {
-                    data["kind"] = json!("emphasis");
-                    data["level"] = json!(level);
-                    data["pos"] = json!(position);
-                }
-                NodeKind::AutoLink(v) => {
-                    data["kind"] = json!("auto");
-                    data["type"] = json!(v.typ);
-                    data["label"] = json!(hex(&c.autolink_label(id, source).bytes()));
-                    data["url"] = json!(hex(&c.autolink_url(id, source).bytes()));
-                }
-                NodeKind::RawHtml { segments } => {
-                    data["kind"] = json!("html");
-                    data["segments"] = json!(segments);
-                }
-                NodeKind::Link(v) | NodeKind::Image(v) => {
-                    data["kind"] = json!(if matches!(n.data, NodeKind::Link(_)) {
-                        "link"
-                    } else {
-                        "image"
-                    });
-                    data["destination"] = json!(v.destination.as_ref().map(|v| hex(&v.bytes())));
-                    data["title"] = json!(v.title.as_ref().map(|v| hex(&v.bytes())));
-                    data["pos"] = json!(v.position);
-                    data["reference"] = json!(v.reference.as_ref().map(|r| {
-                        let r = r.borrow();
-                        json!({"type":r.typ,"value":hex(&r.value)})
-                    }));
-                }
-                _ => panic!("unhandled node"),
-            }
-            data
-        }
         let snap = |c: &Context, r: &BlockReader<'_>| {
             let (line, pos) = r.position();
-            json!({"tree":tree(c,root,&r.source()),"line":line,"position":pos})
+            json!({"tree":inline_support::tree(c,root,&r.source()),"line":line,"position":pos})
         };
         let mut rounds = vec![snap(&c, &r)];
         while let (Some(line), seg) = r.peek_line() {
             let saved = r.position();
             let byte = line.bytes().first().copied();
-            let n =
-                if matches!(byte, Some(b'[' | b'!' | b']')) {
-                    c.parse_link(root, &mut r)
-                } else if matches!(byte, Some(b'*' | b'_')) {
-                    match c.parse_emphasis(&mut r) {
-                        Some(DelimiterRun::Delimiter(id)) => Some(id),
-                        Some(DelimiterRun::Text(length)) => {
-                            r.advance(length);
-                            Some(c.arena.insert(NodeKind::Text(Text::new(
-                                seg.with_stop(seg.start + length),
-                            ))))
-                        }
-                        None => None,
+            let n = if matches!(byte, Some(b'[' | b'!' | b']')) {
+                c.parse_link(root, &mut r)
+            } else if matches!(byte, Some(b'*' | b'_')) {
+                match c.parse_emphasis(&mut r) {
+                    Some(DelimiterRun::Delimiter(id)) => Some(id),
+                    Some(DelimiterRun::Text(length)) => {
+                        let (_, segment) = r.peek_line();
+                        r.advance(length);
+                        c.merge_or_append_text_segment(
+                            root,
+                            segment.with_stop(segment.start + length),
+                        );
+                        rounds.push(snap(&c, &r));
+                        continue;
                     }
-                } else if byte == Some(96) {
-                    Some(c.parse_code_span(&mut r))
-                } else if byte == Some(60) {
-                    c.parse_autolink(&mut r)
-                        .or_else(|| c.parse_raw_html(&mut r))
-                } else {
-                    None
-                };
+                    None => None,
+                }
+            } else if byte == Some(96) {
+                Some(c.parse_code_span(&mut r))
+            } else if byte == Some(60) {
+                c.parse_autolink(&mut r)
+                    .or_else(|| c.parse_raw_html(&mut r))
+            } else {
+                None
+            };
             if let Some(n) = n {
                 c.arena.append_child(root, n);
             } else {
                 r.set_position(saved.0, saved.1);
                 r.advance(1);
                 let segment = Segment::new(seg.start, seg.start + 1);
-                let previous = c.arena.node(root).last;
-                if let Some(previous) = previous
-                    && let NodeKind::Text(text) = &mut c.arena.node_mut(previous).data
-                    && text.segment.stop == segment.start
-                    && !text.soft_line_break
-                {
-                    text.segment = text.segment.with_stop(segment.stop);
-                } else {
-                    let n = c.arena.insert(NodeKind::Text(Text::new(segment)));
-                    c.arena.append_child(root, n);
-                }
+                c.merge_or_append_text_segment(root, segment);
             }
             rounds.push(snap(&c, &r));
         }
@@ -434,27 +363,14 @@ fn evaluate(q: &Request) -> Value {
     if q.kind == "openclose" {
         use d2_rs_text::markdown::context::{Context, NodeKind};
         let mut c = Context::default();
-        let root = c.arena.insert(NodeKind::Container);
+        let root = c.arena.insert(NodeKind::Paragraph(Default::default()));
         let mut labels = Vec::new();
         let mut r = BlockReader::new(&source, Some(&q.segments));
         let snap = |c: &Context,
                     r: &BlockReader<'_>,
-                    labels: &Vec<d2_rs_text::markdown::arena::NodeId>| {
-            let mut children = Vec::new();
-            let mut n = c.arena.node(root).first;
-            while let Some(id) = n {
-                let node = c.arena.node(id);
-                children.push(match &node.data {
-                    NodeKind::LinkLabel(v) => {
-                        json!({"kind":"label","segment":v.segment,"image":v.is_image})
-                    }
-                    NodeKind::Text(v) => json!({"kind":"text","segment":v.segment}),
-                    _ => panic!("unexpected child"),
-                });
-                n = node.next;
-            }
+                    labels: &[d2_rs_text::markdown::arena::NodeId]| {
             let (line, pos) = r.position();
-            json!({"children":children,"attached":labels.iter().map(|&id|c.arena.node(id).parent.is_some()).collect::<Vec<_>>(),"count":c.arena.node(root).child_count,"head":c.link_labels.is_some(),"line":line,"position":pos})
+            json!({"tree":inline_support::tree(c,root,&r.source()),"attached":labels.iter().map(|&id|c.arena.node(id).parent.is_some()).collect::<Vec<_>>(),"count":c.arena.node(root).child_count,"head":!c.link_labels.is_empty(),"line":line,"position":pos})
         };
         let mut rounds = vec![snap(&c, &r, &labels)];
         while let (Some(line), _) = r.peek_line() {
@@ -480,27 +396,30 @@ fn evaluate(q: &Request) -> Value {
     if q.kind == "bottoms" {
         use d2_rs_text::markdown::{
             arena::NodeId,
-            context::{Context, DelimiterBottom},
+            context::{Context, NodeKind},
+            reader::Reader,
         };
         let mut c = Context::default();
-        let mut rounds = Vec::new();
-        let pop = |c: &mut Context| match c.pop_link_bottom() {
-            DelimiterBottom::Absent => json!("absent"),
-            DelimiterBottom::TypedNil => json!("typed_nil"),
-            DelimiterBottom::Node(id) => json!(id),
+        let root = c.arena.insert(NodeKind::Paragraph(Default::default()));
+        let mut r = Reader::new(b"[");
+        let pop = |c: &mut Context| match c.link_labels.pop() {
+            None => json!("absent"),
+            Some(id) => c
+                .link_label(id)
+                .bottom
+                .map_or_else(|| json!("nil"), |id| json!(id)),
         };
+        let mut rounds = Vec::new();
         for &op in &source {
             match op {
                 0..=2 => {
-                    c.last_delimiter = if op == 0 {
-                        None
-                    } else {
-                        Some(NodeId(op as usize - 1))
-                    };
-                    c.push_link_bottom();
+                    c.last_delimiter = op.checked_sub(1).map(|index| NodeId(index as usize));
+                    r.set_position(0, Segment::new(0, 1));
+                    let node = c.parse_link_open(&mut r).unwrap();
+                    c.arena.append_child(root, node);
                 }
                 3 => rounds.push(pop(&mut c)),
-                4 => c.clear_link_bottoms(),
+                4 => c.close_link_block(),
                 _ => unreachable!(),
             }
         }
@@ -510,28 +429,38 @@ fn evaluate(q: &Request) -> Value {
         return json!(rounds);
     }
     if q.kind == "labels" {
-        use d2_rs_text::markdown::context::Context;
-        let mut context = Context::default();
-        let ids: Vec<_> = q
-            .segments
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| context.new_link_label(s, i % 2 == 1))
-            .collect();
-        let snap = |c: &Context| {
-            json!({"head":c.link_labels,"nodes":ids.iter().map(|&id|{
-            let s=c.link_label(id);
-            json!({"previous":s.previous,"next":s.next,"first":s.first,"last":s.last,"length":c.link_label_length(Some(id))})
-        }).collect::<Vec<_>>()})
+        use d2_rs_text::markdown::{
+            context::{Context, NodeKind},
+            reader::Reader,
         };
-        let mut rounds = vec![snap(&context)];
-        for &id in &ids {
-            context.push_link_label(id);
-            rounds.push(snap(&context));
+        let mut c = Context::default();
+        let root = c.arena.insert(NodeKind::Paragraph(Default::default()));
+        let mut markdown = vec![0; q.segments.last().unwrap().stop as usize];
+        for (index, segment) in q.segments.iter().enumerate() {
+            let start = segment.start as usize;
+            let stop = segment.stop as usize;
+            let opener = if index % 2 == 0 {
+                b"[".as_slice()
+            } else {
+                b"![".as_slice()
+            };
+            let len = opener.len().min(stop - start);
+            markdown[start..start + len].copy_from_slice(&opener[..len]);
         }
-        for i in source {
-            context.remove_link_label(ids[i as usize]);
-            rounds.push(snap(&context));
+        let mut r = Reader::new(&markdown);
+        let mut ids = std::collections::HashMap::new();
+        let snap = |c: &Context, ids: &std::collections::HashMap<_, _>| json!({"stack":c.link_labels.iter().map(|id| ids[id]).collect::<Vec<_>>(),"span":c.link_label_span(),"in_label":!c.link_labels.is_empty()});
+        let mut rounds = vec![snap(&c, &ids)];
+        for &index in &source {
+            r.set_position(0, q.segments[index as usize]);
+            let node = c.parse_link_open(&mut r).unwrap();
+            c.arena.append_child(root, node);
+            ids.insert(node, index);
+            rounds.push(snap(&c, &ids));
+        }
+        for _ in source {
+            let index = ids[&c.link_labels.pop().unwrap()];
+            rounds.push(json!({"popped":index,"state":snap(&c,&ids)}));
         }
         return json!(rounds);
     }

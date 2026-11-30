@@ -112,10 +112,12 @@ impl Compiler {
         self.graph_copy_check()?;
         self.graph_check()?;
         // d2compiler.compileBoardsField substitutes an empty map for a board
-        // field without a map. Do this in the graph view so the public IR keeps
-        // the authored primary value and absent composite unchanged.
+        // field without a map, then applies the field's primary label. Keep
+        // the field as the view's lexical parent without giving it a composite.
         if matches!(self.arena.node(root), ir::Node::Field(_)) && self.arena.map(root).is_none() {
-            return Ok(self.arena.new_root());
+            return Ok(self
+                .arena
+                .insert(Some(root), ir::Node::Map(ir::Map::default())));
         }
         // Native graph lowering reads immutable IR, and graph_class_root gives
         // each board its own class namespace. Keep the original lexical parent

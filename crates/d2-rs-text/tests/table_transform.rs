@@ -49,7 +49,11 @@ fn preceding_paragraph_and_shared_alignment() {
         NodeKind::TableHeader { alignments: None }
     ));
     assert_eq!(c.node_position(header), 6);
-    let row = c.arena.node(header).next.unwrap();
+    // Goldmark v2.1.16 extension/table.go gives the body its first row's position.
+    let body = c.arena.node(header).next.unwrap();
+    assert!(matches!(c.arena.node(body).data, NodeKind::TableBody));
+    assert_eq!(c.node_position(body), 16);
+    let row = c.arena.node(body).first.unwrap();
     let NodeKind::Table {
         alignments: Some(a),
     } = &c.arena.node(table).data

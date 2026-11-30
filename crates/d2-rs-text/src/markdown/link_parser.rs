@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0 AND MIT
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
-// Goldmark v1.8.5 parser/link.go and ast/inline.go.
+// Goldmark v2.1.16 parser/link.go and ast/inline.go.
 use super::{
     arena::NodeId,
     block_reader::BlockReader,
     bytes::Bytes,
     closure::find_closure,
     context::{Context, NodeKind},
-    link::{normalize_reference_label, parse_link_destination_range, parse_link_title_ranges},
-    text::{Index, is_space},
+    link::{
+        LinkValue, normalize_reference_label, parse_link_destination_range, parse_link_title_ranges,
+    },
+    text::{Index, Segment, SourceRanges, is_space},
 };
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, rc::Rc};
@@ -17,7 +19,7 @@ use std::{cell::RefCell, rc::Rc};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReferenceLink {
     pub typ: u8,
-    pub value: Vec<u8>,
+    pub value: SourceRanges,
     /// Goldmark v2 ReferenceLink.Value's first start to last stop.
     #[serde(skip)]
     pub value_span: Index,
@@ -56,20 +58,8 @@ fn ranges_span(indices: &[Index]) -> Index {
     }
 }
 impl Context {
-    fn contains_link(&self, node: Option<NodeId>) -> bool {
-        let mut current = node;
-        while let Some(id) = current {
-            let node = self.arena.node(id);
-            if matches!(node.data, NodeKind::Link(_)) || self.contains_link(node.first) {
-                return true;
-            }
-            current = node.next;
-        }
-        false
-    }
     fn process_link_label(&mut self, parent: NodeId, link: NodeId, last: NodeId) {
-        let bottom = self.pop_link_bottom();
-        self.process_delimiters_with_bottom(bottom);
+        self.process_delimiters(self.link_label(last).bottom);
         let mut child = self.arena.node(last).next;
         while let Some(id) = child {
             let next = self.arena.node(id).next;
@@ -77,18 +67,11 @@ impl Context {
             self.arena.append_child(link, id);
             child = next;
         }
+        if !self.link_label(last).is_image {
+            self.mark_open_labels_with_link();
+        }
     }
-    fn failed_link_label(&mut self, last: NodeId) {
-        let parent = self.arena.node(last).parent.expect("unattached link label");
-        self.merge_or_replace_text_segment(parent, last, self.link_label(last).segment);
-        self.pop_link_bottom();
-    }
-    fn inline_link(
-        &mut self,
-        parent: NodeId,
-        last: NodeId,
-        block: &mut BlockReader<'_>,
-    ) -> Option<NodeId> {
+    fn inline_link_tail(block: &mut BlockReader<'_>) -> Option<Link> {
         block.advance(1);
         block.skip_spaces();
         let mut data = Link::default();
@@ -120,61 +103,159 @@ impl Context {
                 block.advance(1);
             }
         }
-        let link = self.arena.insert(NodeKind::Link(Link::default()));
-        self.process_link_label(parent, link, last);
-        self.arena.node_mut(link).data = NodeKind::Link(data);
+        Some(data)
+    }
+
+    fn reference_from_value(
+        &self,
+        key: &[u8],
+        typ: u8,
+        value: SourceRanges,
+        source: &Bytes,
+    ) -> Option<Link> {
+        let (reference, node) = self.references.definition(key)?;
+        let mut link = if let Some(node) = node {
+            let NodeKind::ReferenceDefinition(definition) = &self.arena.node(node).data else {
+                unreachable!("definition registry points to a definition node");
+            };
+            let destination_index = match &definition.destination {
+                LinkValue::Source(ranges) => ranges_span(ranges.indices()),
+                LinkValue::Owned(_) => Index::default(),
+            };
+            let title_indices = match &definition.title {
+                Some(LinkValue::Source(ranges)) => ranges.indices().to_vec(),
+                _ => Vec::new(),
+            };
+            Link {
+                destination: Some(definition.destination.byte_slice(source)),
+                title: definition
+                    .title
+                    .as_ref()
+                    .map(|value| value.byte_slice(source)),
+                destination_index,
+                title_indices,
+                ..Link::default()
+            }
+        } else {
+            let reference = reference.borrow();
+            Link {
+                destination: reference.destination.clone(),
+                title: reference.title.clone(),
+                ..Link::default()
+            }
+        };
+        link.reference = Some(Rc::new(RefCell::new(ReferenceLink {
+            typ,
+            value_span: ranges_span(value.indices()),
+            value,
+        })));
         Some(link)
     }
-    fn reference_link(
-        &mut self,
-        parent: NodeId,
-        last: NodeId,
+
+    fn reference_link_tail(
+        &self,
         block: &mut BlockReader<'_>,
-    ) -> (Option<NodeId>, bool) {
-        let original = block.position().1;
+        label: Index,
+    ) -> (Option<Link>, bool) {
         block.advance(1);
-        let Some(closure) = find_closure(block, b'[', b']') else {
+        let Some(value) = find_closure(block, b'[', b']') else {
             return (None, false);
         };
-        let value_span = ranges_span(closure.indices());
         let source = block.source();
-        let source = source.bytes();
-        let mut value = closure.bytes(&source);
-        let mut typ = 1;
-        if value.iter().all(|&b| is_space(b)) {
-            value = block
-                .value_between(Index::new(
-                    self.link_label(last).segment.stop,
-                    original.start - 1,
-                ))
-                .bytes(&source);
-            typ = 2;
-        }
-        if value.len() > 999 {
-            return (None, true);
-        }
-        let key = normalize_reference_label(&value);
-        let Some(reference) = self.references.get(&key) else {
-            return (None, true);
+        let bytes = source.bytes();
+        let full = value.bytes(&bytes);
+        let (typ, collapsed) = if full.iter().all(|&b| is_space(b)) {
+            (2, Some(block.value_between(label)))
+        } else {
+            (1, None)
         };
-        let (destination_index, title_indices) = self.references.indices(&key);
-        let link = self.arena.insert(NodeKind::Link(Link::default()));
-        self.process_link_label(parent, link, last);
-        let r = reference.borrow();
-        self.arena.node_mut(link).data = NodeKind::Link(Link {
-            destination: r.destination.clone(),
-            title: r.title.clone(),
-            reference: Some(Rc::new(RefCell::new(ReferenceLink {
-                typ,
-                value: value.into_owned(),
-                value_span,
-            }))),
-            position: -1,
-            destination_index,
-            title_indices,
-        });
-        (Some(link), true)
+        let lookup = collapsed.as_ref().map(|v| v.bytes(&bytes)).unwrap_or(full);
+        if lookup.len() > 999 {
+            return (None, true);
+        }
+        // Both full and collapsed links retain the second bracketed value.
+        let key = normalize_reference_label(&lookup);
+        let link = self.reference_from_value(&key, typ, value, &source);
+        (link, true)
     }
+
+    fn shortcut_link_tail(&self, block: &BlockReader<'_>, label: Index) -> Option<Link> {
+        let source = block.source();
+        let value = block.value_between(label);
+        let bytes = source.bytes();
+        let lookup = value.bytes(&bytes);
+        if lookup.is_empty() || lookup.len() > 999 {
+            return None;
+        }
+        let key = normalize_reference_label(&lookup);
+        self.reference_from_value(&key, 3, value, &source)
+    }
+
+    /// Single-run labels can be parsed without allocating an opener and replaying
+    /// their bytes through the full inline dispatcher (Goldmark parseSimpleLink).
+    pub(super) fn parse_simple_link(
+        &mut self,
+        block: &mut BlockReader<'_>,
+        strikethrough: bool,
+    ) -> Option<NodeId> {
+        let (line, segment) = block.peek_line();
+        let line = line?;
+        let bytes = line.bytes();
+        let content_start = match &*bytes {
+            [b'!', b'[', ..] => 2,
+            [b'[', ..] => 1,
+            _ => return None,
+        };
+        if content_start >= bytes.len() || bytes.len() > 512 {
+            return None;
+        }
+        let mut i = content_start;
+        let label = loop {
+            let &byte = bytes.get(i)?;
+            match byte {
+                b'\\' if i + 1 < bytes.len() => i += 1,
+                b']' => {
+                    break Index::new(
+                        segment.start + content_start as isize,
+                        segment.start + i as isize,
+                    );
+                }
+                b'\n' | b'[' | b'!' | b'<' | b'`' | b'*' | b'_' => return None,
+                b'~' if strikethrough => return None,
+                b'$' if self.reference_inline.is_some() => return None,
+                _ => {}
+            }
+            i += 1;
+        };
+        let saved = block.position();
+        block.advance(i as isize + 1);
+        let link = match block.peek() {
+            b'(' => Self::inline_link_tail(block),
+            b'[' => self.reference_link_tail(block, label).0,
+            _ => self.shortcut_link_tail(block, label),
+        };
+        let Some(mut link) = link else {
+            block.set_position(saved.0, saved.1);
+            return None;
+        };
+        link.position = segment.start;
+        let output = if content_start == 2 {
+            NodeKind::Image(link)
+        } else {
+            self.mark_open_labels_with_link();
+            NodeKind::Link(link)
+        };
+        let node = self.arena.insert(output);
+        let label = self
+            .arena
+            .insert(NodeKind::Text(super::inline::Text::new(Segment::new(
+                label.start,
+                label.stop,
+            ))));
+        self.arena.append_child(node, label);
+        Some(node)
+    }
+
     /// Goldmark linkParser.Parse. The inline dispatcher must restore the saved
     /// reader position on None and attach returned nodes to parent.
     pub fn parse_link(&mut self, parent: NodeId, block: &mut BlockReader<'_>) -> Option<NodeId> {
@@ -183,88 +264,47 @@ impl Context {
         if byte == b'!' || byte == b'[' {
             return self.parse_link_open(block);
         }
-        let list = self.link_labels?;
-        let Some(last) = self.link_label(list).last else {
-            self.pop_link_bottom();
-            return None;
-        };
+        let last = self.link_labels.pop()?;
         block.advance(1);
-        self.remove_link_label(last);
-        if self.link_label_length(Some(list)) > 998
-            || (!self.link_label(last).is_image && self.contains_link(Some(last)))
-        {
-            self.failed_link_label(last);
+        let label = self.link_label(last);
+        if self.link_label_span() > 998 || (!label.is_image && label.has_link_descendant) {
+            self.link_label_to_text(last);
             return None;
         }
+        let label_start = label.segment.stop;
         let saved = block.position();
-        let mut link = None;
-        match block.peek() {
-            b'(' => link = self.inline_link(parent, last, block),
+        let inline = match block.peek() {
+            b'(' => Self::inline_link_tail(block),
             b'[' => {
-                let (value, has_value) = self.reference_link(parent, last, block);
+                let label = Index::new(label_start, saved.1.start - 1);
+                let (value, has_value) = self.reference_link_tail(block, label);
                 if value.is_none() && has_value {
-                    self.failed_link_label(last);
+                    self.link_label_to_text(last);
                     return None;
                 }
-                link = value;
+                value
             }
-            _ => {}
-        }
-        let link = if let Some(link) = link {
-            link
-        } else {
-            block.set_position(saved.0, saved.1);
-            let source = block.source();
-            let source = source.bytes();
-            let label_index = Index::new(self.link_label(last).segment.stop, segment.start);
-            let value = block.value_between(label_index).bytes(&source);
-            if value.is_empty() || value.len() > 999 {
-                self.failed_link_label(last);
-                return None;
-            }
-            let key = normalize_reference_label(&value);
-            let Some(reference) = self.references.get(&key) else {
-                self.failed_link_label(last);
-                return None;
-            };
-            let (destination_index, title_indices) = self.references.indices(&key);
-            let link = self.arena.insert(NodeKind::Link(Link::default()));
-            self.process_link_label(parent, link, last);
-            let r = reference.borrow();
-            self.arena.node_mut(link).data = NodeKind::Link(Link {
-                destination: r.destination.clone(),
-                title: r.title.clone(),
-                reference: Some(Rc::new(RefCell::new(ReferenceLink {
-                    typ: 3,
-                    value: value.into_owned(),
-                    value_span: label_index,
-                }))),
-                position: -1,
-                destination_index,
-                title_indices,
-            });
-            link
+            _ => None,
         };
-        let label = self.link_label(last).clone();
+        let data = inline.or_else(|| {
+            block.set_position(saved.0, saved.1);
+            self.shortcut_link_tail(block, Index::new(label_start, segment.start))
+        });
+        let Some(mut data) = data else {
+            self.link_label_to_text(last);
+            return None;
+        };
+        let label = self.link_label(last);
+        let is_image = label.is_image;
+        data.position = label.segment.start;
+        let node = self.arena.insert(if is_image {
+            NodeKind::Image(data)
+        } else {
+            NodeKind::Link(data)
+        });
+        self.process_link_label(parent, node, last);
         let label_parent = self.arena.node(last).parent.expect("unattached link label");
         self.arena.remove_child(label_parent, last);
-        let output = if label.is_image {
-            let NodeKind::Link(data) = self.arena.node(link).data.clone() else {
-                unreachable!()
-            };
-            let image = self.arena.insert(NodeKind::Image(data));
-            while let Some(child) = self.arena.node(link).first {
-                self.arena.remove_child(link, child);
-                self.arena.append_child(image, child);
-            }
-            image
-        } else {
-            link
-        };
-        match &mut self.arena.node_mut(output).data {
-            NodeKind::Link(data) | NodeKind::Image(data) => data.position = label.segment.start,
-            _ => unreachable!(),
-        }
-        Some(output)
+        Some(node)
     }
 }

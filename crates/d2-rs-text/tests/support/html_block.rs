@@ -14,13 +14,8 @@ fn snapshot(
     state: BlockState,
 ) -> Value {
     let (line, position) = reader.position();
-    let (typ, lines, closure) = node.map_or((None, None, None), |id| {
-        let NodeKind::HtmlBlock {
-            block_type,
-            lines,
-            closure_line,
-        } = &context.arena.node(id).data
-        else {
+    let (typ, lines) = node.map_or((None, None), |id| {
+        let NodeKind::HtmlBlock { block_type, lines } = &context.arena.node(id).data else {
             panic!()
         };
         let typ = Some(match block_type {
@@ -32,9 +27,17 @@ fn snapshot(
             d2_rs_text::markdown::html_block::HtmlBlockType::Type6 => 6,
             d2_rs_text::markdown::html_block::HtmlBlockType::Type7 => 7,
         });
-        (typ, Some(lines.clone()), *closure_line)
+        (typ, Some(lines))
     });
-    json!({"type":typ,"lines":lines,"closure":closure,"state":state.0,"line":line,"position":position})
+    let mut result =
+        json!({"type":typ,"lines":lines,"state":state.0,"line":line,"position":position});
+    if let Some(lines) = lines {
+        result["bytes"] = json!(super::hex(&super::inline_support::lines_value(
+            lines,
+            &reader.source().bytes()
+        )));
+    }
+    result
 }
 
 pub fn evaluate(source: &[u8], segments: &[Segment]) -> Value {
@@ -47,6 +50,7 @@ pub fn evaluate(source: &[u8], segments: &[Segment]) -> Value {
         steps.push(snapshot(&context, &reader, node, state));
         if let Some(id) = node {
             for (index, &segment) in segments[1..].iter().enumerate() {
+                reader.advance_line();
                 reader.set_position(index as isize + 1, segment);
                 let state = context.continue_html_block(id, &mut reader);
                 steps.push(snapshot(&context, &reader, node, state));

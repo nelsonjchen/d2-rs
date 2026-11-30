@@ -294,7 +294,7 @@ fn append_list_item_content(
         context.set_block_blank_previous_lines(node, blank_before);
         context.arena.append_child(item, node);
         reader.advance_line();
-        loop {
+        while reader.peek_line().0.is_some() {
             if continue_item_containers(context, item, reader)
                 == super::paragraph::BlockState::CLOSE
             {
@@ -349,7 +349,7 @@ fn append_list_item_content(
         return append_list_continuation(context, item, reader, source, false).1;
     }
     let paragraph = context.arena.insert(NodeKind::Paragraph(Paragraph {
-        lines: vec![segment],
+        lines: vec![segment.trim_left_space(source)],
         blank_previous_lines: blank_before,
     }));
     context.arena.append_child(item, paragraph);
@@ -416,7 +416,7 @@ fn append_list_item_content(
                 .unwrap_or(false);
         }
         if let NodeKind::Paragraph(value) = &mut context.arena.node_mut(paragraph).data {
-            value.lines.push(next_segment);
+            value.lines.push(next_segment.trim_left_space(source));
         }
         reader.advance_to_eol();
         reader.advance_line();
@@ -905,7 +905,10 @@ fn append_quote_contents(
         }
     } else {
         let paragraph = context.arena.insert(NodeKind::Paragraph(Paragraph {
-            lines: quoted_lines,
+            lines: quoted_lines
+                .into_iter()
+                .map(|line| line.trim_left_space(source))
+                .collect(),
             blank_previous_lines: false,
         }));
         context.arena.append_child(blockquote, paragraph);
@@ -989,7 +992,7 @@ pub(crate) fn parse_document_with(mut context: Context, source: &[u8]) -> (Conte
             context.set_node_position(node, segment.start + offset);
             context.arena.append_child(root, node);
             reader.advance_line();
-            loop {
+            while reader.peek_line().0.is_some() {
                 let before = reader.position();
                 let state = context.continue_html_block(node, &mut reader);
                 if state == super::paragraph::BlockState::CLOSE {
@@ -1058,7 +1061,7 @@ pub(crate) fn parse_document_with(mut context: Context, source: &[u8]) -> (Conte
             continue;
         }
         let paragraph = context.arena.insert(NodeKind::Paragraph(Paragraph {
-            lines: vec![segment],
+            lines: vec![segment.trim_left_space(source)],
             blank_previous_lines: false,
         }));
         context.set_node_position(paragraph, segment.start);
@@ -1101,7 +1104,7 @@ pub(crate) fn parse_document_with(mut context: Context, source: &[u8]) -> (Conte
                 break;
             }
             if let NodeKind::Paragraph(value) = &mut context.arena.node_mut(paragraph).data {
-                value.lines.push(next_segment);
+                value.lines.push(next_segment.trim_left_space(source));
             }
             reader.advance_to_eol();
             reader.advance_line();

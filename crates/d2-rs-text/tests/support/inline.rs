@@ -6,8 +6,9 @@ use d2_rs_text::markdown::{
     context::{Context, NodeKind},
     dispatcher::InlineOptions,
     inline::Text,
+    link::LinkValue,
     reference::Reference,
-    text::{Index, Segment},
+    text::{Index, Segment, SourceRanges},
 };
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc};
@@ -52,8 +53,7 @@ pub(super) fn raw_html_value(segments: &[Segment], source: &[u8]) -> Value {
 pub(super) fn lines_value(segments: &[Segment], source: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for segment in segments {
-        bytes.extend(std::iter::repeat_n(b' ', segment.padding.max(0) as usize));
-        bytes.extend_from_slice(&source[segment.start as usize..segment.stop as usize]);
+        bytes.extend_from_slice(&segment.value(source));
     }
     bytes
 }
@@ -69,27 +69,77 @@ pub(super) fn tree(c: &Context, id: NodeId, source: &Bytes) -> Value {
     let mut data = json!({"children":children,"count":n.child_count,"pos":c.node_position(id)});
     let kind = match &n.data {
         NodeKind::Container => "root",
+        NodeKind::TableBody => "TableBody",
+        NodeKind::TableRow { .. } => "TableRow",
+        NodeKind::TableCell { .. } => "TableCell",
         // oracleRootTree over v2 OracleTree's Paragraph fields.
         NodeKind::Paragraph(p) => {
             data["lines"] = json!(p.lines);
             data["blank"] = json!(p.blank_previous_lines);
             "root"
         }
-        NodeKind::CodeSpan { .. } => "CodeSpan",
+        NodeKind::CodeSpan { value } => {
+            let bytes = source.bytes();
+            let owned = matches!(value, d2_rs_text::markdown::inline::CodeSpanValue::Owned(_));
+            data["value"] = json!({"indices":(!owned).then(|| value.indices()),"raw_hex":hex(&value.bytes(&bytes)),"decoded_hex":hex(&value.normalized(&bytes)),"owned":owned});
+            "CodeSpan"
+        }
         NodeKind::Text(t) => {
             data["value"] = text_value(t, &source.bytes());
             data["soft"] = json!(t.soft_line_break);
             data["hard"] = json!(t.hard_line_break);
             "Text"
         }
+        NodeKind::Delimiter(delimiter) => {
+            data["value"] = json!(super::observed_ranges(
+                &SourceRanges::from_index(delimiter.value.index),
+                &source.bytes()
+            ));
+            data["length"] = json!(delimiter.value.length);
+            data["char"] = json!(delimiter.value.char);
+            "Delimiter"
+        }
+        NodeKind::LinkLabel(label) => {
+            data["value"] = json!(super::observed_ranges(
+                &SourceRanges::from_index(label.segment.index()),
+                &source.bytes()
+            ));
+            data["image"] = json!(label.is_image);
+            data["has_link_descendant"] = json!(label.has_link_descendant);
+            "LinkLabelState"
+        }
+        NodeKind::Emphasis { level: 2, .. } => "Strong",
         NodeKind::Emphasis { .. } => "Emphasis",
         NodeKind::Strikethrough { .. } => "Strikethrough",
         NodeKind::Link(v) | NodeKind::Image(v) => {
-            data["destination"] = json!(v.destination.as_ref().map(|v| hex(&v.bytes())));
-            data["title"] = json!(v.title.as_ref().map(|v| hex(&v.bytes())));
+            let bytes = source.bytes();
+            let project = |value: Option<&Bytes>, indices: &[Index], single| {
+                if !indices.is_empty() {
+                    super::observed_ranges(
+                        &if let [index] = indices {
+                            SourceRanges::from_index(*index)
+                        } else {
+                            SourceRanges::Multiple(indices.to_vec())
+                        },
+                        &bytes,
+                    )
+                } else {
+                    value.filter(|v| !v.is_empty()).and_then(|value| {
+                        super::observed_link_value(&LinkValue::Owned(value.clone()), &bytes, single)
+                    })
+                }
+            };
+            let destination =
+                (v.destination_index != Index::default()).then_some(v.destination_index);
+            data["destination"] = json!(project(
+                v.destination.as_ref(),
+                destination.as_slice(),
+                true
+            ));
+            data["title"] = json!(project(v.title.as_ref(), &v.title_indices, false));
             data["reference"] = json!(v.reference.as_ref().map(|v| {
                 let v = v.borrow();
-                json!({"type":v.typ,"value":hex(&v.value)})
+                json!({"type":v.typ,"value":super::observed_ranges(&v.value,&bytes)})
             }));
             if matches!(n.data, NodeKind::Link(_)) {
                 "Link"
@@ -98,9 +148,23 @@ pub(super) fn tree(c: &Context, id: NodeId, source: &Bytes) -> Value {
             }
         }
         NodeKind::AutoLink(v) => {
-            data["type"] = json!(v.typ);
-            data["label"] = json!(hex(&c.autolink_label(id, source).bytes()));
-            data["url"] = json!(hex(&c.autolink_url(id, source).bytes()));
+            let NodeKind::Text(label) = &c.arena.node(v.value).data else {
+                unreachable!()
+            };
+            let index = label.index().unwrap();
+            let bytes = source.bytes();
+            let project = |index: Index| {
+                let value = hex(index.bytes(&bytes));
+                json!({"indices":[index],"raw_hex":value,"decoded_hex":value,"owned":false})
+            };
+            data["label"] = project(index);
+            data["text"] = project(Index::new(index.start - 1, index.stop + 1));
+            data["url"] = if v.typ == 1 {
+                let value = hex(&[b"mailto:", index.bytes(&bytes)].concat());
+                json!({"indices":[Index::default()],"raw_hex":value,"decoded_hex":value,"owned":true})
+            } else {
+                project(index)
+            };
             "AutoLink"
         }
         NodeKind::RawHtml { segments } => {

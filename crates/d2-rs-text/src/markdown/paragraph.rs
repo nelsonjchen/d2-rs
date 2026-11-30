@@ -37,9 +37,11 @@ impl Context {
             return (None, BlockState::NO_CHILDREN);
         }
         let node = self.arena.insert(NodeKind::Paragraph(Paragraph {
-            lines: vec![segment],
+            lines: vec![segment.trim_left_space(&reader.source().bytes())],
             blank_previous_lines: false,
         }));
+        // Goldmark's one-segment AppendSource storage has no slice for Pos.
+        self.set_node_position(node, -1);
         reader.advance_to_eol();
         (Some(node), BlockState::NO_CHILDREN)
     }
@@ -52,10 +54,14 @@ impl Context {
         if line.is_none_or(|v| v.bytes().iter().all(|&b| is_space(b))) {
             return BlockState::CLOSE;
         }
-        let NodeKind::Paragraph(paragraph) = &mut self.arena.node_mut(node).data else {
+        let entry = self.arena.node_mut(node);
+        let NodeKind::Paragraph(paragraph) = &mut entry.data else {
             panic!("not a paragraph")
         };
-        paragraph.lines.push(segment);
+        paragraph
+            .lines
+            .push(segment.trim_left_space(&reader.source().bytes()));
+        entry.position = None;
         reader.advance_to_eol();
         BlockState::CONTINUE_NO_CHILDREN
     }
@@ -64,9 +70,6 @@ impl Context {
         let NodeKind::Paragraph(paragraph) = &mut self.arena.node_mut(node).data else {
             panic!("not a paragraph")
         };
-        for line in &mut paragraph.lines {
-            *line = line.trim_left_space(&source.bytes());
-        }
         if let Some(last) = paragraph.lines.last_mut() {
             *last = last.trim_right_space(&source.bytes());
         }
@@ -107,10 +110,6 @@ impl Context {
             let start = start as usize;
             let label = LinkValue::Source(definition.label);
             let destination = LinkValue::Source(SourceRanges::from_index(definition.destination));
-            let title_indices = definition
-                .title
-                .as_ref()
-                .map_or_else(Vec::new, |ranges| ranges.indices().to_vec());
             let title = definition.title.map(LinkValue::Source);
             let reference = Rc::new(RefCell::new(Reference {
                 label: Some(label.byte_slice(source)),
@@ -125,8 +124,7 @@ impl Context {
                     blank_previous_lines: start == 0 && blank,
                 },
             )));
-            self.references
-                .add_with_indices(reference, definition.destination, title_indices);
+            self.references.add_definition(reference, Some(ref_node));
             self.set_node_position(ref_node, lines[start].start);
             let parent = self.arena.node(node).parent.expect("unattached paragraph");
             self.arena.insert_before(parent, Some(node), ref_node);
@@ -150,9 +148,13 @@ impl Context {
         } else {
             lines.truncate(remaining);
         }
-        let NodeKind::Paragraph(paragraph) = &mut self.arena.node_mut(node).data else {
+        let entry = self.arena.node_mut(node);
+        let NodeKind::Paragraph(paragraph) = &mut entry.data else {
             unreachable!()
         };
         paragraph.lines = lines;
+        if remaining > 0 {
+            entry.position = None;
+        }
     }
 }

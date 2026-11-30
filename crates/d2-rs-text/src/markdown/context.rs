@@ -38,7 +38,6 @@ pub enum NodeKind {
     HtmlBlock {
         block_type: super::html_block::HtmlBlockType,
         lines: Vec<Segment>,
-        closure_line: Option<Segment>,
     },
     Blockquote,
     Heading {
@@ -60,6 +59,7 @@ pub enum NodeKind {
     TableHeader {
         alignments: Option<super::table::Alignments>,
     },
+    TableBody,
     TableRow {
         alignments: Option<super::table::Alignments>,
     },
@@ -91,8 +91,7 @@ pub enum NodeKind {
     },
 }
 
-/// A Go ast.Node boundary distinguishes a nil interface from a typed nil
-/// *Delimiter returned by popLinkBottom.
+/// A Go ast.Node boundary distinguishes a nil interface from a typed nil.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DelimiterBottom {
     #[default]
@@ -111,8 +110,7 @@ pub struct Context {
     pub empty_list_item_with_blank_lines: bool,
     pub fence: Option<super::fenced_code::FenceData>,
     pub escaped_pipe_cells: Option<Vec<super::table::EscapedPipeCell>>,
-    link_bottoms: Vec<Option<NodeId>>,
-    pub link_labels: Option<NodeId>,
+    pub link_labels: Vec<NodeId>,
     pub references: super::reference::References,
     pub arena: Arena<NodeKind>,
     pub first_delimiter: Option<NodeId>,
@@ -213,20 +211,6 @@ impl Context {
         Some(DelimiterRun::Delimiter(id))
     }
     /// Process the emphasis and strikethrough delimiter processors used by D2.
-    /// Custom third-party processors are not represented by this context yet.
-    pub fn push_link_bottom(&mut self) {
-        self.link_bottoms.push(self.last_delimiter);
-    }
-    pub fn pop_link_bottom(&mut self) -> DelimiterBottom {
-        match self.link_bottoms.pop() {
-            None => DelimiterBottom::Absent,
-            Some(None) => DelimiterBottom::TypedNil,
-            Some(Some(id)) => DelimiterBottom::Node(id),
-        }
-    }
-    pub fn clear_link_bottoms(&mut self) {
-        self.link_bottoms.clear();
-    }
     pub fn process_delimiters(&mut self, bottom: Option<NodeId>) {
         self.process_delimiters_with_bottom(
             bottom.map_or(DelimiterBottom::Absent, DelimiterBottom::Node),
@@ -350,22 +334,6 @@ impl Context {
             self.delimiter_mut(last).next_delimiter = Some(id);
             self.delimiter_mut(id).previous_delimiter = Some(last);
         }
-    }
-    pub(super) fn merge_or_replace_text_segment(
-        &mut self,
-        parent: NodeId,
-        id: NodeId,
-        segment: Segment,
-    ) {
-        if let Some(previous) = self.arena.node(id).previous
-            && let NodeKind::Text(text) = &mut self.arena.node_mut(previous).data
-            && text.append_contiguous(segment)
-        {
-            self.arena.remove_child(parent, id);
-            return;
-        }
-        let new = self.arena.insert(NodeKind::Text(Text::new(segment)));
-        self.arena.replace_child(parent, id, new);
     }
     pub fn remove_delimiter(&mut self, id: NodeId) {
         let previous = self.delimiter(id).previous_delimiter;

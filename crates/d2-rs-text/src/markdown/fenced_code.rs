@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0 AND MIT
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
-// Goldmark v1.8.5 parser/fcode_block.go.
+// Goldmark v2.1.16 parser/fcode_block.go.
 use super::{
     arena::NodeId,
+    code_block::{code_segment, indent_position},
     context::{Context, NodeKind},
     inline::Text,
     paragraph::BlockState,
@@ -102,55 +103,17 @@ impl Context {
                 return BlockState::CLOSE;
             }
         }
-        let mut consumed = 0isize;
-        let mut width = 0;
-        let mut virtual_padding = segment.padding;
-        if fence.indent != 0 {
-            for &byte in &line {
-                if virtual_padding > 0 {
-                    virtual_padding -= 1;
-                    width += 1;
-                    consumed += 1;
-                    continue;
-                }
-                if width >= fence.indent {
-                    break;
-                }
-                match byte {
-                    b' ' => width += 1,
-                    b'\t' => width += 4 - (offset + width) % 4,
-                    _ => break,
-                }
-                consumed += 1;
-            }
-        }
-        let (pos, padding) = if fence.indent == 0 {
-            (0, segment.padding)
-        } else if width >= fence.indent {
-            (consumed - segment.padding, width - fence.indent)
-        } else {
-            (
-                line.iter()
-                    .position(|&b| b != b' ' && b != b'\t')
+        let indent = fence.indent;
+        let (pos, padding) = indent_position(&line, offset, segment.padding, indent)
+            .unwrap_or_else(|| {
+                let first = line
+                    .iter()
+                    .position(|&byte| !matches!(byte, b' ' | b'\t'))
                     .filter(|&i| line[i] != b'\n')
-                    .unwrap_or(0) as isize
-                    - segment.padding,
-                0,
-            )
-        };
-        let mut span = Segment::new(segment.start + pos, segment.stop);
-        span.padding = padding;
-        if padding != 0 {
-            let offset = reader.line_offset() + fence.indent;
-            let (line, saved) = reader.position();
-            reader.set_position(line, Segment::new(saved.start - 1, saved.stop));
-            if offset == reader.line_offset() {
-                span.padding = 0;
-                span.start -= 1;
-            }
-            reader.set_position(line, saved);
-        }
-        span.force_newline = true;
+                    .unwrap_or(0);
+                (first as isize - segment.padding, 0)
+            });
+        let span = code_segment(reader, segment, pos, padding, indent);
         let NodeKind::FencedCodeBlock { lines, .. } = &mut self.arena.node_mut(node).data else {
             panic!("not fenced code")
         };

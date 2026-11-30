@@ -40,8 +40,8 @@ mod spread_reset;
 mod style_colors;
 mod substitution_maps;
 pub use source_graph::{
-    find_board_base_ast, source_graph_json, source_graph_json_and_format,
-    source_graph_json_with_context,
+    find_board_base_ast, materialize_board_base_asts, source_graph_json,
+    source_graph_json_and_format, source_graph_json_with_context,
 };
 mod substitutions;
 mod summary;

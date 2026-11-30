@@ -84,14 +84,14 @@ impl Context {
             if let Some(next) = next
                 && let NodeKind::Paragraph(paragraph) = &mut self.arena.node_mut(next).data
             {
-                // Segments.Unshift first slices values[:1], bounded by capacity.
-                assert!(paragraph.lines.capacity() > 0, "empty Segments.Unshift");
                 paragraph.lines.insert(0, segment);
+                self.arena.node_mut(next).position = None;
             } else {
                 let paragraph = self.arena.insert(NodeKind::Paragraph(Paragraph {
                     lines: vec![segment],
                     blank_previous_lines: false,
                 }));
+                self.set_node_position(paragraph, -1);
                 self.arena.insert_after(parent, node, paragraph);
             }
             self.arena.remove_child(parent, node);

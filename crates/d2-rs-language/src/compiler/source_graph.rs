@@ -81,6 +81,36 @@ pub fn find_board_base_ast(
     find_board_base_ast_entry(source, path, true, &mut false)
 }
 
+/// Open the writable source maps that d2compiler assigns to child graphs.
+pub fn materialize_board_base_asts(
+    compiler: &Compiler,
+    root: ir::NodeId,
+    source: &ast::Shared<ast::Map>,
+) {
+    for group in ["layers", "scenarios", "steps"] {
+        let Some(boards) = compiler
+            .arena
+            .get_field(root, &[ast::raw_string_box(group, true)])
+            .and_then(|field| compiler.arena.map(field))
+        else {
+            continue;
+        };
+        let ir::Node::Map(boards) = compiler.arena.node(boards) else {
+            unreachable!();
+        };
+        for &board in boards.fields.iter().flatten() {
+            let ir::Node::Field(field) = compiler.arena.node(board) else {
+                unreachable!();
+            };
+            if let Some(base) = find_board_base_ast(source, &[group, &field.name.scalar_string()])
+                && let Some(map) = compiler.arena.map(board)
+            {
+                materialize_board_base_asts(compiler, map, &base);
+            }
+        }
+    }
+}
+
 fn find_board_base_ast_entry(
     source: &ast::Shared<ast::Map>,
     path: &[&str],

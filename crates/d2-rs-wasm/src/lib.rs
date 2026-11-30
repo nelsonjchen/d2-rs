@@ -1976,6 +1976,9 @@ fn compile_source_target(
     }
     // The formatter mutates nodes shared with the IR. Finish layout before
     // formatting, then encode children after formatting their shared names.
+    if !board_targets.is_empty() {
+        compiler::materialize_board_base_asts(&board_context.0, board_context.1, &parsed_ast);
+    }
     let (ast, formatted_source) = source_ast_raw(&mut board_context, parsed_ast, target)?;
     root.set_ast(ast)?;
     for board in &mut boards {

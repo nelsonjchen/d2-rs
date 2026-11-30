@@ -205,19 +205,18 @@ fn valid_standalone_tail(tail: &[u8]) -> Option<bool> {
         if byte == b'>' {
             return line[index + 1..]
                 .iter()
-                .all(|&value| value == b' ')
+                .all(|&value| super::text::is_space(value))
                 .then_some(has_attribute);
         }
         if byte == b'/' && line.get(index + 1) == Some(&b'>') {
             return line[index + 2..]
                 .iter()
-                .all(|&value| value == b' ')
+                .all(|&value| super::text::is_space(value))
                 .then_some(has_attribute);
         }
         if !is_attribute_space(byte) {
             return None;
         }
-        let whitespace_start = index;
         while line
             .get(index)
             .is_some_and(|&value| is_attribute_space(value))
@@ -227,15 +226,14 @@ fn valid_standalone_tail(tail: &[u8]) -> Option<bool> {
         if line.get(index) == Some(&b'>')
             || (line.get(index) == Some(&b'/') && line.get(index + 1) == Some(&b'>'))
         {
-            let whitespace_only = line[whitespace_start..index]
-                .iter()
-                .all(|&value| value == b' ');
             let close_end = if line[index] == b'>' {
                 index + 1
             } else {
                 index + 2
             };
-            return (whitespace_only && line[close_end..].iter().all(|&value| value == b' '))
+            return line[close_end..]
+                .iter()
+                .all(|&value| super::text::is_space(value))
                 .then_some(has_attribute);
         }
         line.get(index)?;
@@ -283,14 +281,8 @@ fn classify(line: &[u8]) -> Option<HtmlBlockType> {
     if trimmed.starts_with(b"<![CDATA[") {
         return Some(HtmlBlockType::Type5);
     }
-    if trimmed.starts_with(b"<!") {
-        let mut index = 2;
-        while trimmed.get(index).is_some_and(u8::is_ascii_uppercase) {
-            index += 1;
-        }
-        if index > 2 {
-            return Some(HtmlBlockType::Type4);
-        }
+    if trimmed.starts_with(b"<!") && trimmed.get(2).is_some_and(u8::is_ascii_alphabetic) {
+        return Some(HtmlBlockType::Type4);
     }
     if let Some((start, end, close_tag)) = tag_name(line) {
         let name = line[start..end].to_ascii_lowercase();
@@ -359,7 +351,6 @@ impl Context {
         let node = self.arena.insert(NodeKind::HtmlBlock {
             block_type: kind,
             lines: vec![segment],
-            closure_line: None,
         });
         reader.advance_to_eol();
         (Some(node), BlockState::NO_CHILDREN)
@@ -371,16 +362,9 @@ impl Context {
         reader: &mut impl BlockCursor,
     ) -> BlockState {
         let (line, segment) = reader.peek_line();
-        let Some(line) = line else {
-            return BlockState::CLOSE;
-        };
-        let bytes = line.bytes();
-        let NodeKind::HtmlBlock {
-            block_type,
-            lines,
-            closure_line,
-        } = &mut self.arena.node_mut(node).data
-        else {
+        let line = line.as_ref().map(|line| line.bytes());
+        let bytes = line.as_deref().unwrap_or_default();
+        let NodeKind::HtmlBlock { block_type, lines } = &mut self.arena.node_mut(node).data else {
             panic!("not an HTML block")
         };
         if matches!(block_type, HtmlBlockType::Type6 | HtmlBlockType::Type7) {
@@ -388,9 +372,10 @@ impl Context {
                 return BlockState::CLOSE;
             }
         } else {
-            let first = lines
-                .first()
-                .map(|value| value.value_shared(&reader.source()));
+            let first = match lines.as_slice() {
+                [line] => Some(line.value_shared(&reader.source())),
+                _ => None,
+            };
             let first_closes = if *block_type == HtmlBlockType::Type1 {
                 first
                     .as_ref()
@@ -408,13 +393,13 @@ impl Context {
                 return BlockState::CLOSE;
             }
             let current_closes = if *block_type == HtmlBlockType::Type1 {
-                type1_closes(&bytes)
+                type1_closes(bytes)
             } else {
                 let pattern = closure(*block_type);
                 bytes.windows(pattern.len()).any(|window| window == pattern)
             };
             if current_closes {
-                *closure_line = Some(segment);
+                lines.push(segment);
                 reader.advance_to_eol();
                 return BlockState::CLOSE;
             }

@@ -527,12 +527,8 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
                 output.push_raw_html(&segment_text(segment, source));
             }
         }
-        NodeKind::HtmlBlock {
-            lines,
-            closure_line,
-            ..
-        } => {
-            for line in lines.into_iter().chain(closure_line) {
+        NodeKind::HtmlBlock { lines, .. } => {
+            for line in lines {
                 output.push_raw_html(&segment_text(line, source));
             }
         }
@@ -546,17 +542,16 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
             output.push_str("<thead>\n<tr>\n");
             render_children(context, node, source, output);
             output.push_str("</tr>\n</thead>\n");
-            if context.arena.node(node).next.is_some() {
-                output.push_str("<tbody>\n");
-            }
+        }
+        NodeKind::TableBody => {
+            output.push_str("<tbody>\n");
+            render_children(context, node, source, output);
+            output.push_str("</tbody>\n");
         }
         NodeKind::TableRow { .. } => {
             output.push_str("<tr>\n");
             render_children(context, node, source, output);
             output.push_str("</tr>\n");
-            if context.arena.node(node).next.is_none() {
-                output.push_str("</tbody>\n");
-            }
         }
         NodeKind::TableCell { alignment, .. } => {
             let tag = context

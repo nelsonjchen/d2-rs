@@ -1957,6 +1957,7 @@ fn finish_grid_objects(
             margin.left += (slot.width - rect.size.width - margin.left - margin.right) / 2.0;
             margin.top += (slot.height - rect.size.height - margin.top - margin.bottom) / 2.0;
         }
+        let size = rect.size;
         if margin.left != 0.0 || margin.top != 0.0 {
             shift_subtree(
                 graph,
@@ -1968,6 +1969,41 @@ fn finish_grid_objects(
                 },
                 deltas,
             );
+        }
+        if size != cell.size && cell.size.width > 0.0 && cell.size.height > 0.0 {
+            // PositionNested places the extracted contents relative to the
+            // cell's usable interior after the parent grid stretches it.
+            let aspect = result
+                .content_aspect_ratios
+                .get(&child)
+                .copied()
+                .unwrap_or(0.0);
+            let inner_origin = |size: Size| {
+                let mut origin = d2_rs_core::shape_geometry::inner_box(
+                    node.shape,
+                    Rect {
+                        origin: Point::default(),
+                        size,
+                    },
+                    aspect,
+                )
+                .origin;
+                if node.shape == d2_rs_core::ShapeKind::Person
+                    && (node.grid_rows.is_some() || node.grid_columns.is_some())
+                {
+                    origin.y += PERSON_CROWN_FRACTION * size.height;
+                }
+                origin
+            };
+            let before = inner_origin(cell.size);
+            let after = inner_origin(size);
+            let delta = Point {
+                x: after.x - before.x,
+                y: after.y - before.y,
+            };
+            if delta != Point::default() {
+                shift_subtree_nodes(graph, result, child, false, delta, deltas);
+            }
         }
     }
 }
@@ -3538,6 +3574,17 @@ fn shift_subtree(
     delta: Point,
     deltas: &mut BTreeMap<NodeId, Point>,
 ) {
+    shift_subtree_nodes(graph, result, root, true, delta, deltas);
+}
+
+fn shift_subtree_nodes(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    root: NodeId,
+    include_root: bool,
+    delta: Point,
+    deltas: &mut BTreeMap<NodeId, Point>,
+) {
     // Move the whole subtree in one transaction.  Translating routes here,
     // instead of rebuilding them from centers, preserves Dagre's cubic route
     // controls and also prevents recursive child visits from shifting a route
@@ -3552,6 +3599,10 @@ fn shift_subtree(
                 .filter_map(|(id, node)| (node.parent == Some(parent)).then_some(id)),
         );
         index += 1;
+    }
+    let ids = &ids[usize::from(!include_root)..];
+    if ids.is_empty() {
+        return;
     }
     for id in ids.iter().copied() {
         if let Some(rect) = result.boxes.get_mut(&id) {

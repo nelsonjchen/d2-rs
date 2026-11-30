@@ -2,7 +2,7 @@
 // Copyright (c) 2019 Yusuke Inuzuka
 // Rust translation Copyright 2026 Nelson Chen.
 // Goldmark v2.1.16 parser/parser.go link definition storage and lookup.
-use super::{bytes::Bytes, link::normalize_reference_label, text::Index};
+use super::{arena::NodeId, bytes::Bytes, link::normalize_reference_label};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 /// Shared reference fields; retain nil separately from an empty byte slice.
@@ -22,9 +22,8 @@ struct Entry {
     /// over the label itself whenever trimming, case folding and space
     /// replacement copy nothing. Such a map key changes with its label.
     alias: Option<Bytes>,
-    /// The definition node's Destination.Index() and Title.Indices().
-    destination_index: Index,
-    title_indices: Vec<Index>,
+    /// Parsed definitions supply the node's current values when linked.
+    node: Option<NodeId>,
 }
 
 impl Entry {
@@ -57,17 +56,12 @@ impl References {
     /// Normalize only at insertion. The first definition for a key wins,
     /// retaining the original reference object rather than copying its fields.
     pub fn add(&mut self, reference: ReferenceHandle) {
-        self.add_with_indices(reference, Index::default(), Vec::new());
+        self.add_definition(reference, None);
     }
 
     /// Context.AddLinkDefinition for a parsed LinkReferenceDefinition node,
     /// whose links share the node's destination and title values.
-    pub fn add_with_indices(
-        &mut self,
-        reference: ReferenceHandle,
-        destination_index: Index,
-        title_indices: Vec<Index>,
-    ) {
+    pub(super) fn add_definition(&mut self, reference: ReferenceHandle, node: Option<NodeId>) {
         let (key, alias) = {
             let value = reference.borrow();
             match value.label.as_ref() {
@@ -93,28 +87,21 @@ impl References {
             Entry {
                 reference,
                 alias,
-                destination_index,
-                title_indices,
+                node,
             },
         );
     }
 
     /// The caller supplies a normalized key, matching Context.LinkDefinition.
     pub fn get(&self, key: &[u8]) -> Option<ReferenceHandle> {
-        self.entries
-            .get(key)
-            .filter(|entry| entry.matches(key))
-            .map(|entry| entry.reference.clone())
+        self.definition(key).map(|(reference, _)| reference.clone())
     }
 
-    /// The destination index and title indices of the definition `get` finds.
-    pub fn indices(&self, key: &[u8]) -> (Index, Vec<Index>) {
+    pub(super) fn definition(&self, key: &[u8]) -> Option<(&ReferenceHandle, Option<NodeId>)> {
         self.entries
             .get(key)
             .filter(|entry| entry.matches(key))
-            .map_or_else(Default::default, |entry| {
-                (entry.destination_index, entry.title_indices.clone())
-            })
+            .map(|entry| (&entry.reference, entry.node))
     }
 
     /// Context.LinkDefinitions is empty exactly when no definition was added.

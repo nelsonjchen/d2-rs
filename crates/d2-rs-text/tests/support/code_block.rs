@@ -18,6 +18,13 @@ fn snap(c: &Context, r: &Reader, node: Option<NodeId>, state: BlockState, fenced
         lines.clone()
     });
     let mut result = json!({"state":state.0,"line":line,"position":position,"lines":lines,"nodepos":node.map(|n|c.node_position(n))});
+    if let Some(lines) = lines {
+        result["kind"] = json!(if fenced { "Fenced" } else { "Indented" });
+        result["bytes"] = json!(super::hex(&super::inline_support::lines_value(
+            &lines,
+            &r.source().bytes()
+        )));
+    }
     if fenced {
         result["context"] = json!(c.fence.is_some());
         result["info"] = json!(node.and_then(|n| {
@@ -28,7 +35,7 @@ fn snap(c: &Context, r: &Reader, node: Option<NodeId>, state: BlockState, fenced
                 let NodeKind::Text(t) = &c.arena.node(id).data else {
                     panic!()
                 };
-                t.segment
+                super::inline_support::text_value(t, &r.source().bytes())
             })
         }));
     }
@@ -55,6 +62,7 @@ pub fn evaluate(source: &[u8], segments: &[Segment], fenced: bool) -> Value {
     let mut steps = vec![snap(&c, &r, node, state, fenced)];
     if let Some(n) = node {
         for (i, &segment) in segments[1..].iter().enumerate() {
+            r.advance_line();
             r.set_position(i as isize + 1, segment);
             state = if fenced {
                 c.continue_fenced_code(n, &mut r)
