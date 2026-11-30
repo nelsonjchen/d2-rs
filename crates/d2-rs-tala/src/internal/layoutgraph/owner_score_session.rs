@@ -17,6 +17,7 @@
 
 use super::limits::{OptimizationError, OptimizationWorkGuard};
 use super::owner_groups::{OwnerClusterPolicy, OwnerGroupId, OwnerGroupKind};
+use super::shared_topology::OwnerNodePointSnapshot;
 use super::*;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -552,15 +553,86 @@ pub(super) struct OwnerGeometryTrialToken {
 /// actual allocation identity; unbound legacy fields retain value restoration.
 pub(super) struct OwnerCandidateMovement<'session, 'owner> {
     session: &'session mut OwnerScoreSession<'owner>,
-    positions: Vec<(NodeId, Option<Point>, Point)>,
-    point_snapshots: Vec<Option<super::shared_topology::OwnerNodePointSnapshot>>,
+    positions: OwnerCandidatePositions,
     descendant_work: u64,
     complete: bool,
 }
 
+enum OwnerCandidatePositions {
+    Leaf([OwnerCandidatePosition; 1]),
+    Subtree(Vec<OwnerCandidatePosition>),
+}
+
+impl OwnerCandidatePositions {
+    fn as_slice(&self) -> &[OwnerCandidatePosition] {
+        match self {
+            Self::Leaf(positions) => positions,
+            Self::Subtree(positions) => positions,
+        }
+    }
+}
+
+struct OwnerCandidatePosition {
+    node: NodeId,
+    position: Option<Point>,
+    origin: Point,
+    binding: Option<OwnerNodePointSnapshot>,
+}
+
+impl OwnerCandidatePosition {
+    fn capture(owner: &ArenaGraph, node: NodeId) -> Result<Self, OptimizationError> {
+        let live = owner.topology_node(node).ok_or_else(|| {
+            OptimizationError::Invalid(OwnerTopologyError::UnknownNode(node).to_string())
+        })?;
+        let (position, binding) = match owner.owner_node_point(node) {
+            Ok(point) => {
+                let snapshot = point.snapshot();
+                (snapshot.captured_value(), Some(snapshot))
+            }
+            Err(OwnerTopologyError::UnboundNodePoint(_)) => (live.position, None),
+            Err(error) => return Err(OptimizationError::Invalid(error.to_string())),
+        };
+        let saved = Self {
+            node,
+            position,
+            origin: live.rect.origin,
+            binding,
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_CANDIDATE_CAPTURE") {
+            saved.verify_against_eager_capture(owner);
+        }
+        Ok(saved)
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_against_eager_capture(&self, owner: &ArenaGraph) {
+        // The former journal read the position and binding separately. Replay
+        // those reads after the real guard step, which may mutate the owner.
+        let position = owner.position(self.node);
+        let origin = owner.nodes[self.node.0 as usize].rect.origin;
+        let binding = match owner.owner_node_point(self.node) {
+            Ok(point) => Some(point.snapshot()),
+            Err(OwnerTopologyError::UnboundNodePoint(_)) => None,
+            Err(error) => panic!("eager candidate capture failed: {error}"),
+        };
+        let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+        assert_eq!(self.position.map(bits), position.map(bits));
+        assert_eq!(bits(self.origin), bits(origin));
+        match (&self.binding, binding) {
+            (Some(actual), Some(expected)) => assert!(actual.same_state(&expected)),
+            (None, None) => (),
+            _ => panic!("candidate point binding differs from eager capture"),
+        }
+    }
+}
+
 impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
     pub(super) fn captured_nodes(&self) -> impl ExactSizeIterator<Item = NodeId> + '_ {
-        self.positions.iter().map(|position| position.0)
+        self.positions
+            .as_slice()
+            .iter()
+            .map(|position| position.node)
     }
 
     pub(super) fn descendant_work(&self) -> u64 {
@@ -572,8 +644,9 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
     pub(super) fn positions_exact(&self) -> bool {
         let bits = |point: Option<Point>| point.map(|point| (point.x.to_bits(), point.y.to_bits()));
         self.positions
+            .as_slice()
             .iter()
-            .all(|&(node, before, _)| bits(self.session.owner.position(node)) == bits(before))
+            .all(|saved| bits(self.session.owner.position(saved.node)) == bits(saved.position))
     }
 
     pub(super) fn session(&mut self) -> &mut OwnerScoreSession<'owner> {
@@ -585,7 +658,8 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
         point: Point,
         guard: &mut OptimizationWorkGuard<'_>,
     ) -> Result<(), OptimizationError> {
-        let root = self.positions[0].0;
+        let positions = self.positions.as_slice();
+        let root = positions[0].node;
         let current = self.session.owner.position(root).ok_or_else(|| {
             OptimizationError::Invalid(format!(
                 "TALA {} cannot move an unpositioned node",
@@ -598,9 +672,9 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
         for _ in 0..self.descendant_work {
             step_candidate_owner(self.session.owner, guard)?;
         }
-        for &(node, _, _) in &self.positions[1..] {
+        for saved in &positions[1..] {
             step_candidate_owner(self.session.owner, guard)?;
-            if self.session.owner.position(node).is_none() {
+            if self.session.owner.position(saved.node).is_none() {
                 return Err(OptimizationError::Invalid(format!(
                     "TALA {} cannot move an unpositioned descendant",
                     guard.location()
@@ -620,20 +694,15 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
         };
         // The root translates before the first descendant mutation poll. A
         // failure here is a real partial move, restored by this search's Drop.
-        self.translate(root, delta);
-        for index in 1..self.positions.len() {
-            step_candidate_owner(self.session.owner, guard)?;
-            self.translate(self.positions[index].0, delta);
-        }
-        Ok(())
-    }
-
-    fn translate(&mut self, node: NodeId, delta: Point) {
         // Translate uses addition even for the root: assigning the requested
         // target instead would alter floating-point rounding.
-        self.session
-            .owner
-            .translate_owner_point(node, delta.x, delta.y);
+        let owner = &mut *self.session.owner;
+        owner.translate_owner_point(root, delta.x, delta.y);
+        for saved in &positions[1..] {
+            step_candidate_owner(owner, guard)?;
+            owner.translate_owner_point(saved.node, delta.x, delta.y);
+        }
+        Ok(())
     }
 
     pub(super) fn commit(mut self) {
@@ -657,16 +726,17 @@ fn step_candidate_owner(
 impl Drop for OwnerCandidateMovement<'_, '_> {
     fn drop(&mut self) {
         if !self.complete {
-            for (index, &(node, position, origin)) in self.positions.iter().enumerate() {
-                if let Some(snapshot) = &self.point_snapshots[index] {
+            for saved in self.positions.as_slice() {
+                let node = saved.node;
+                if let Some(snapshot) = &saved.binding {
                     self.session
                         .owner
                         .restore_owner_node_point(node, snapshot)
                         .expect("captured owner point scope");
                 } else {
-                    self.session.owner.nodes[node.0 as usize].position = position;
+                    self.session.owner.nodes[node.0 as usize].position = saved.position;
                 }
-                self.session.owner.nodes[node.0 as usize].rect.origin = origin;
+                self.session.owner.nodes[node.0 as usize].rect.origin = saved.origin;
             }
         }
     }
@@ -2090,10 +2160,6 @@ impl<'a> OwnerScoreSession<'a> {
                 guard.location()
             ))
         })?;
-        let before = guard.used();
-        let mut nodes = vec![root];
-        let mut seen = BTreeSet::from([root]);
-        let mut stack = Vec::new();
         // captureOptimizerNodePositions' single-root leaf shortcut uses the
         // private flag and selected Graph.Sequences entry, not a global vessel
         // registry or Node.Sequence membership pointer.
@@ -2110,10 +2176,24 @@ impl<'a> OwnerScoreSession<'a> {
                 .map_err(|e| OptimizationError::Invalid(e.to_string()))?
                 .flatten()
                 .is_none();
-        if !leaf {
-            self.owner
-                .owner_optimizer_push_children(root, receiver, guard, &mut seen, &mut stack)?;
+        if leaf {
+            // candidate_movement.go: the leaf needs only one guarded snapshot.
+            step_candidate_owner(self.owner, guard)?;
+            let position = OwnerCandidatePosition::capture(self.owner, root)?;
+            return Ok(OwnerCandidateMovement {
+                session: self,
+                positions: OwnerCandidatePositions::Leaf([position]),
+                descendant_work: 0,
+                complete: false,
+            });
         }
+
+        let before = guard.used();
+        let mut nodes = vec![root];
+        let mut seen = BTreeSet::from([root]);
+        let mut stack = Vec::new();
+        self.owner
+            .owner_optimizer_push_children(root, receiver, guard, &mut seen, &mut stack)?;
         while let Some(node) = stack.pop() {
             step_candidate_owner(self.owner, guard)?;
             nodes.push(node);
@@ -2122,23 +2202,13 @@ impl<'a> OwnerScoreSession<'a> {
         }
         let descendant_work = guard.used() - before;
         let mut positions = Vec::with_capacity(nodes.len());
-        let mut point_snapshots = Vec::with_capacity(nodes.len());
         for node in nodes {
             step_candidate_owner(self.owner, guard)?;
-            let live = self.owner.topology_node(node).ok_or_else(|| {
-                OptimizationError::Invalid(OwnerTopologyError::UnknownNode(node).to_string())
-            })?;
-            positions.push((node, self.owner.position(node), live.rect.origin));
-            point_snapshots.push(match self.owner.owner_node_point(node) {
-                Ok(point) => Some(point.snapshot()),
-                Err(OwnerTopologyError::UnboundNodePoint(_)) => None,
-                Err(error) => return Err(OptimizationError::Invalid(error.to_string())),
-            });
+            positions.push(OwnerCandidatePosition::capture(self.owner, node)?);
         }
         Ok(OwnerCandidateMovement {
             session: self,
-            positions,
-            point_snapshots,
+            positions: OwnerCandidatePositions::Subtree(positions),
             descendant_work,
             complete: false,
         })
@@ -5725,10 +5795,7 @@ mod tests {
             OptimizationWorkGuard::new(Some(&context), "sizelessOptimizer.optimize", 1000).unwrap();
         let mut session = OwnerScoreSession::new(&mut owner, view, mapping, None).unwrap();
         let mut movement = session.optimizer_candidate_movement(c, &mut guard).unwrap();
-        assert_eq!(
-            movement.positions.iter().map(|p| p.0).collect::<Vec<_>>(),
-            [c, child]
-        );
+        assert_eq!(movement.captured_nodes().collect::<Vec<_>>(), [c, child]);
         assert_eq!(guard.used(), 4); // push + pop + two position snapshots
         movement
             .move_abs(Point { x: 83.0, y: 85.0 }, &mut guard)
@@ -5834,7 +5901,7 @@ mod tests {
         let mut session = OwnerScoreSession::new(&mut owner, view, mapping, None).unwrap();
         let mut movement = session.optimizer_candidate_movement(c, &mut guard).unwrap();
         assert_eq!(
-            movement.positions.iter().map(|p| p.0).collect::<Vec<_>>(),
+            movement.captured_nodes().collect::<Vec<_>>(),
             [c, child, nested, leaf]
         );
         assert_eq!(movement.descendant_work, 8); // 5 references + 3 pops
@@ -5916,7 +5983,7 @@ mod tests {
         let mut movement = session
             .optimizer_candidate_movement(NodeId(0), &mut guard)
             .unwrap();
-        assert_eq!(movement.positions[0].0, leaf);
+        assert_eq!(movement.captured_nodes().collect::<Vec<_>>(), [leaf]);
         assert_eq!(guard.used(), 1);
         movement
             .move_abs(Point { x: 3.0, y: 4.0 }, &mut guard)
@@ -5927,6 +5994,54 @@ mod tests {
             session.owner().position(leaf),
             Some(Point { x: 3.0, y: 4.0 })
         );
+    }
+
+    #[test]
+    fn optimizer_candidate_leaf_rollback_restores_bound_position_and_nil() {
+        let (mut owner, [_, _, _, _, leaf]) = fixture();
+        let canonical = mapping(&owner);
+        let context = MovementContext;
+        let mut session =
+            OwnerScoreSession::new(&mut owner, OwnerGraphId(0), canonical, None).unwrap();
+        for position in [Some(Point { x: -0.0, y: 4.0 }), None] {
+            let owner = session.owner_mut();
+            let original = owner.allocate_owner_node_point(position);
+            owner.bind_owner_node_point(leaf, original.clone()).unwrap();
+            let origin = Point { x: 5.0, y: -0.0 };
+            owner.nodes[leaf.0 as usize].rect.origin = origin;
+            let mut guard =
+                OptimizationWorkGuard::new(Some(&context), "sizedOptimizer.optimize", 1).unwrap();
+            {
+                let mut movement = session
+                    .optimizer_candidate_movement(leaf, &mut guard)
+                    .unwrap();
+                assert_eq!(movement.captured_nodes().collect::<Vec<_>>(), [leaf]);
+                assert!(movement.positions_exact());
+                let target = Point { x: 8.0, y: 9.0 };
+                if position.is_some() {
+                    movement.move_abs(target, &mut guard).unwrap();
+                    assert_eq!(original.get(), Some(target));
+                    assert!(matches!(
+                        movement.move_abs(target, &mut guard),
+                        Err(OptimizationError::ResourceLimit { .. })
+                    ));
+                } else {
+                    assert!(matches!(
+                        movement.move_abs(target, &mut guard),
+                        Err(OptimizationError::Invalid(_))
+                    ));
+                }
+                movement.session().owner_mut().set_position(leaf, target);
+                assert!(!movement.positions_exact());
+            }
+            assert_eq!(guard.used(), 1);
+            let owner = session.owner();
+            let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+            let restored = owner.owner_node_point(leaf).unwrap();
+            assert!(restored.same_allocation(&original));
+            assert_eq!(restored.get().map(bits), position.map(bits));
+            assert_eq!(bits(owner.nodes[leaf.0 as usize].rect.origin), bits(origin));
+        }
     }
 
     #[cfg(feature = "diagnostic-traces")]
