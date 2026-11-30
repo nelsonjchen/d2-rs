@@ -741,6 +741,8 @@ impl OwnerSizelessEdgeLengthScorer {
         let node = prepared.topology.node;
         let mut total = 0.0;
         for (index, &edge) in prepared.incident.iter().enumerate() {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(EdgeTermVisited);
             // The interval rebuilds the frame it uses. An entry frame is
             // validated before it only at index 0: a later entry would see
             // exactly the state the previous iteration's frame validated,
@@ -881,6 +883,8 @@ impl OwnerSizelessEdgeLengthScorer {
                 distance += prepared.direction_factor * delta * 1.0 * 0.25;
             }
             total += distance;
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(EdgeTermDone);
         }
         let frame = access.frame()?;
         let near_map = frame
@@ -1603,6 +1607,220 @@ struct SizedOwnerObstructions {
     replacements: (NodeId, NodeId),
     sets: super::owner_score_frame::OwnerObstructionSets,
     filters: Vec<OwnerObstructionFilter>,
+    swept: bool,
+}
+
+/// The topology filters of edge_length.go's sweepObstacles, settled the
+/// first time a scan reaches the obstacle inside an edge's bounds. Each
+/// filter is a skip without side effects that reads only topology, which the
+/// candidate movement leaves unchanged, so testing the geometric bounds
+/// first finds the same obstacles in the same order. Most obstacles of a
+/// spread-out diagram lie outside every candidate's bounds and are never
+/// classified.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerSweepState {
+    Unknown,
+    Eligible,
+    Excluded,
+}
+
+struct OwnerSweepObstacle {
+    node: NodeId,
+    /// The box of an obstacle that cannot move; movers are read live.
+    fixed: Option<RouteObstructionBox>,
+    state: OwnerSweepState,
+}
+
+#[derive(Clone, Copy)]
+struct RouteObstructionBox {
+    position: Point,
+    size: Size,
+    right: f64,
+    bottom: f64,
+    finite: bool,
+}
+
+impl RouteObstructionBox {
+    fn new(position: Point, size: Size) -> Self {
+        let right = position.x + size.width;
+        let bottom = position.y + size.height;
+        // Finite self-differences give zero, while infinities and NaNs give
+        // NaN. Keep the source test in floating-point registers.
+        #[allow(clippy::eq_op)]
+        let finite = (position.x - position.x)
+            + (position.y - position.y)
+            + (right - right)
+            + (bottom - bottom)
+            == 0.0;
+        Self {
+            position,
+            size,
+            right,
+            bottom,
+            finite,
+        }
+    }
+}
+
+/// One edge's swept obstacles in source scan order, with the endpoint
+/// ancestry and graph the deferred filters compare against.
+struct OwnerSweepEdge {
+    graph: Option<OwnerGraphId>,
+    left_chain: super::owner_score_frame::OwnerAncestryChain,
+    right_chain: super::owner_score_frame::OwnerAncestryChain,
+    obstacles: Vec<OwnerSweepObstacle>,
+}
+
+impl OwnerSweepEdge {
+    fn new() -> Self {
+        Self {
+            graph: None,
+            left_chain: super::owner_score_frame::OwnerAncestryChain::unrecorded(),
+            right_chain: super::owner_score_frame::OwnerAncestryChain::unrecorded(),
+            obstacles: Vec::new(),
+        }
+    }
+
+    /// Retain the source scan order, dropping nil and the endpoints, and
+    /// cache boxes of nodes untouched by this move. See edge_length.go's
+    /// sweepObstacles; the remaining filters wait for `classify`.
+    fn collect(
+        &mut self,
+        frame: &OwnerScoreFrame<'_>,
+        moving: &[NodeId],
+        left: NodeId,
+        right: NodeId,
+        sets: &[super::owner_score_frame::OwnerObstructionSet],
+    ) -> Result<(), super::owner_score_frame::OwnerScoreError> {
+        self.obstacles.clear();
+        self.graph = frame.graph_id(left)?;
+        self.left_chain.invalidate();
+        self.right_chain.invalidate();
+        frame.record_ancestry_chain(&mut self.left_chain, Some(left));
+        frame.record_ancestry_chain(&mut self.right_chain, Some(right));
+        for set in sets {
+            for slot in set.slot_readers().readers() {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(ObstructionSweepBuildVisit);
+                let Some(node) = slot.get() else { continue };
+                if node == left || node == right {
+                    continue;
+                }
+                let fixed = if moving.contains(&node) {
+                    None
+                } else {
+                    match frame.position_and_size(node)? {
+                        (Some(position), size) => Some(RouteObstructionBox::new(position, size)),
+                        (None, _) => continue,
+                    }
+                };
+                self.obstacles.push(OwnerSweepObstacle {
+                    node,
+                    fixed,
+                    state: OwnerSweepState::Unknown,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// sweepObstacles' ancestry, graph and cluster vessel filters for one
+/// obstacle of a collected edge.
+fn owner_sweep_classify(
+    frame: &OwnerScoreFrame<'_>,
+    graph: Option<OwnerGraphId>,
+    left_chain: &super::owner_score_frame::OwnerAncestryChain,
+    right_chain: &super::owner_score_frame::OwnerAncestryChain,
+    node: NodeId,
+    left: NodeId,
+    right: NodeId,
+) -> Result<OwnerSweepState, super::owner_score_frame::OwnerScoreError> {
+    let excluded = frame.chain_is_descendant_of(left_chain, Some(node))?
+        || frame.chain_is_descendant_of(right_chain, Some(node))?
+        || frame.graph_id(node)? != graph
+        || frame.is_endpoint_cluster_obstruction(node, left, right)?
+        || frame.obstruction_is_endpoint_descendant(Some(node), left, right)?;
+    Ok(if excluded {
+        OwnerSweepState::Excluded
+    } else {
+        OwnerSweepState::Eligible
+    })
+}
+
+struct OwnerObstructionSweep {
+    moving: Vec<NodeId>,
+    obstacles: Option<OwnerSweepBuffers>,
+}
+
+impl OwnerObstructionSweep {
+    fn build(
+        &mut self,
+        edge: usize,
+        frame: &OwnerScoreFrame<'_>,
+        left: NodeId,
+        right: NodeId,
+        sets: &[super::owner_score_frame::OwnerObstructionSet],
+    ) -> bool {
+        let buffers = self.obstacles.get_or_insert_with(OwnerSweepBuffers::take);
+        if edge >= buffers.0.len() {
+            buffers.0.resize_with(edge + 1, OwnerSweepEdge::new);
+        }
+        let entry = &mut buffers.0[edge];
+        #[cfg(feature = "diagnostic-traces")]
+        let before = entry.obstacles.capacity();
+        let built = entry
+            .collect(frame, &self.moving, left, right, sets)
+            .is_ok();
+        #[cfg(feature = "diagnostic-traces")]
+        if built && !entry.obstacles.is_empty() {
+            if before == entry.obstacles.capacity() {
+                crate::internal::call_counts::count!(ObstructionSweepBufferReuse);
+            } else {
+                crate::internal::call_counts::count!(ObstructionSweepBufferGrowth);
+            }
+        }
+        built
+    }
+}
+
+// edge_length.go's edgeScratch retains the per-edge allocations across
+// moves. Check out all buffers together and clear their contents on return.
+type OwnerSweepStorage = Vec<OwnerSweepEdge>;
+thread_local! {
+    static OWNER_SWEEP_BUFFERS: std::cell::RefCell<Option<OwnerSweepStorage>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct OwnerSweepBuffers(OwnerSweepStorage);
+impl OwnerSweepBuffers {
+    fn take() -> Self {
+        Self(OWNER_SWEEP_BUFFERS.with(|pool| pool.borrow_mut().take().unwrap_or_default()))
+    }
+}
+
+impl Drop for OwnerSweepBuffers {
+    fn drop(&mut self) {
+        if self.0.capacity() > MAX_SCORING_SCRATCH_ENTRIES
+            || self
+                .0
+                .iter()
+                .map(|edge| edge.obstacles.capacity())
+                .sum::<usize>()
+                > MAX_SCORING_SCRATCH_ENTRIES
+        {
+            return;
+        }
+        for buffer in &mut self.0 {
+            buffer.obstacles.clear();
+        }
+        let _ = OWNER_SWEEP_BUFFERS.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.is_none() {
+                *pool = Some(std::mem::take(&mut self.0));
+            }
+        });
+    }
 }
 
 /// The ancestry, graph and grouping predicates in edge_length.go:914-946
@@ -1624,6 +1842,7 @@ pub(super) struct SizedEdgeLengthScorer {
     direction_penalty: bool,
     owner_carrier_positions: bool,
     stable_owner_topology: bool,
+    obstruction_sweep: Option<OwnerObstructionSweep>,
     incident_edges: Option<Vec<EdgeId>>,
     prepared: Option<SizedScoringPrepared>,
     /// edge_length_scorer.go ScoreUnlessAbove: (offset, bound) for the next
@@ -1638,6 +1857,7 @@ impl SizedEdgeLengthScorer {
             direction_penalty,
             owner_carrier_positions: false,
             stable_owner_topology: false,
+            obstruction_sweep: None,
             incident_edges: None,
             prepared: None,
             exit: None,
@@ -1651,6 +1871,7 @@ impl SizedEdgeLengthScorer {
         self.direction_penalty = false;
         self.owner_carrier_positions = false;
         self.stable_owner_topology = false;
+        self.obstruction_sweep = None;
         self.exit = None;
         self.exited = false;
     }
@@ -1678,6 +1899,15 @@ impl SizedEdgeLengthScorer {
     /// contexts must also leave its owning topology unchanged at every poll.
     pub(super) fn use_stable_owner_topology(&mut self) {
         self.stable_owner_topology = true;
+    }
+
+    /// Both contexts are cancellation-only and the candidate movement owns
+    /// all geometry changes until the winning position has been chosen.
+    pub(super) fn use_obstruction_sweep(&mut self, moving: impl ExactSizeIterator<Item = NodeId>) {
+        self.obstruction_sweep = Some(OwnerObstructionSweep {
+            moving: moving.collect(),
+            obstacles: None,
+        });
     }
     pub(super) fn score_owner_routes(
         &mut self,
@@ -4721,6 +4951,8 @@ impl ArenaGraph {
         adjacent: NodeId,
         tree_children_restored: bool,
     ) -> Vec<Vec<NodeId>> {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(ObstructionSetBuild);
         // Container chains, nil-terminated, read in place: Go walks
         // EffectiveContainer pointers without copying either chain, and
         // tracks visited keys in reused scratch rather than a fresh set.
@@ -4843,6 +5075,80 @@ impl ArenaGraph {
         sets
     }
 
+    /// Keep the scan out of the WASM scorer's cold path when a move only
+    /// sees endpoint slots and the filtered list is empty. Returns false,
+    /// before any hit is recorded past the failing obstacle, when an
+    /// obstacle's topology cannot be read: the caller then repeats the
+    /// unswept scan so errors keep their old reachability.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn scan_owner_obstruction_sweep(
+        &self,
+        sweep: &mut OwnerSweepEdge,
+        frame: &OwnerScoreFrame<'_>,
+        _node: NodeId,
+        left: NodeId,
+        right: NodeId,
+        context: ScoreContext<'_>,
+        excluded: impl Fn(&RouteObstructionBox) -> bool,
+        mut blocked: impl FnMut(&RouteObstructionBox) -> bool,
+    ) -> Result<bool, limits::Error> {
+        let OwnerSweepEdge {
+            graph,
+            left_chain,
+            right_chain,
+            obstacles,
+        } = sweep;
+        for (index, obstacle) in obstacles.iter_mut().enumerate() {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(ObstructionCandidate);
+            score_interval!(context, self, "node-obstruction", Some(_node), index)?;
+            if obstacle.state == OwnerSweepState::Excluded {
+                continue;
+            }
+            let fixed = obstacle.fixed;
+            if fixed.as_ref().is_some_and(&excluded) {
+                continue;
+            }
+            if obstacle.state == OwnerSweepState::Unknown {
+                let Ok(state) = owner_sweep_classify(
+                    frame,
+                    *graph,
+                    left_chain,
+                    right_chain,
+                    obstacle.node,
+                    left,
+                    right,
+                ) else {
+                    return Ok(false);
+                };
+                obstacle.state = state;
+                if state == OwnerSweepState::Excluded {
+                    continue;
+                }
+            }
+            let bounds = match fixed {
+                Some(fixed) => fixed,
+                None => {
+                    let (position, size) = frame
+                        .position_and_size(obstacle.node)
+                        .map_err(owner_score_error)?;
+                    let Some(position) = position else { continue };
+                    let live = RouteObstructionBox::new(position, size);
+                    if excluded(&live) {
+                        continue;
+                    }
+                    live
+                }
+            };
+            if blocked(&bounds) {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     fn edge_route_penalty_cached_checked(
         &self,
         node: NodeId,
@@ -4882,7 +5188,10 @@ impl ArenaGraph {
         cluster_endpoint: bool,
         tree_children_restored: bool,
         owner_operands: Option<(&OwnerScoreFrame<'_>, NodeId, NodeId)>,
-        cached_owner_obstructions: Option<&mut Option<SizedOwnerObstructions>>,
+        cached_owner_obstructions: Option<(
+            &mut Option<SizedOwnerObstructions>,
+            Option<(&mut OwnerObstructionSweep, usize)>,
+        )>,
         turn_cost: Option<&std::cell::Cell<Option<f64>>>,
         context: ScoreContext<'_>,
     ) -> Result<f64, limits::Error> {
@@ -5138,29 +5447,16 @@ impl ArenaGraph {
             bottom: bounds_bottom,
             usable: bounds_usable,
         };
-        let obstruction_excluded = |obstruction_position: Point, obstruction_size: Size| {
-            if !bounds_usable {
-                return false;
-            }
-            let right = obstruction_position.x + obstruction_size.width;
-            let bottom = obstruction_position.y + obstruction_size.height;
-            // All four are finite exactly when this sum of self-differences
-            // is zero: a finite value gives +0.0, an infinity or NaN gives NaN.
-            // It stays in floating-point registers, unlike four is_finite
-            // bit tests.
-            #[allow(clippy::eq_op)]
-            let finite = (obstruction_position.x - obstruction_position.x)
-                + (obstruction_position.y - obstruction_position.y)
-                + (right - right)
-                + (bottom - bottom)
-                == 0.0;
-            if !finite {
-                return false;
-            }
-            (obstruction_position.x < bounds_left && right < bounds_left)
-                || (obstruction_position.x > bounds_right && right > bounds_right)
-                || (obstruction_position.y < bounds_top && bottom < bounds_top)
-                || (obstruction_position.y > bounds_bottom && bottom > bounds_bottom)
+        let outside_bounds = |obstruction: &RouteObstructionBox| {
+            obstruction.finite
+                && ((obstruction.position.x < bounds_left && obstruction.right < bounds_left)
+                    || (obstruction.position.x > bounds_right && obstruction.right > bounds_right)
+                    || (obstruction.position.y < bounds_top && obstruction.bottom < bounds_top)
+                    || (obstruction.position.y > bounds_bottom
+                        && obstruction.bottom > bounds_bottom))
+        };
+        let obstruction_excluded = |position, size| {
+            bounds_usable && outside_bounds(&RouteObstructionBox::new(position, size))
         };
         let alternate_route_hits = |obstruction_position: Point,
                                     obstruction_size: Size|
@@ -5612,41 +5908,82 @@ impl ArenaGraph {
                 projected,
             );
         }
-        if let Some((frame, node_replacement, adjacent_replacement)) = owner_operands {
+        macro_rules! record_owner_hit {
+            ($position:expr, $size:expr) => {{
+                let (corner_a, corner_b, direct, alternate_a, alternate_b) =
+                    inspect_obstruction_box!($position, $size);
+                corner_a_blocked |= corner_a;
+                corner_b_blocked |= corner_b;
+                direct_blocked |= direct;
+                if direct_blocked && semi_diagonal {
+                    alternate_a_blocked |= alternate_a;
+                    alternate_b_blocked |= alternate_b;
+                    alternate_route_blocked = alternate_a_blocked && alternate_b_blocked;
+                }
+                (diagonal && corner_a_blocked && corner_b_blocked)
+                    || (!diagonal && direct_blocked && alternate_route_blocked)
+            }};
+        }
+        'owner_scan: {
+            let Some((frame, node_replacement, adjacent_replacement)) = owner_operands else {
+                break 'owner_scan;
+            };
             // Source875/891 copy real map headers before source903 polls.
             // Preserve the header's len/cap/offset and read each live slot only
             // after source907, so later map replacement cannot rebind scratch.
             let fresh_sets;
-            let (sets, mut filters) = if let Some(slot) = cached_owner_obstructions {
-                let replacements = (node_replacement, adjacent_replacement);
-                if slot.as_ref().is_none_or(|cached| {
-                    cached.arena != frame.source_arena()
-                        || cached.view != frame.mapping_view()
-                        || cached.replacements != replacements
-                }) {
-                    let sets = frame
-                        .capture_obstructions(node, node_replacement, adjacent_replacement)
-                        .map_err(owner_score_error)?;
-                    let filters = vec![
-                        OwnerObstructionFilter::Unknown;
-                        sets.iter().map(|set| set.len()).sum()
-                    ];
-                    *slot = Some(SizedOwnerObstructions {
-                        arena: frame.source_arena(),
-                        view: frame.mapping_view(),
-                        replacements,
+            let (sets, mut filters, sweep) =
+                if let Some((slot, mut sweep)) = cached_owner_obstructions {
+                    let replacements = (node_replacement, adjacent_replacement);
+                    if slot.as_ref().is_none_or(|cached| {
+                        cached.arena != frame.source_arena()
+                            || cached.view != frame.mapping_view()
+                            || cached.replacements != replacements
+                    }) {
+                        let sets = frame
+                            .capture_obstructions(node, node_replacement, adjacent_replacement)
+                            .map_err(owner_score_error)?;
+                        // If inspecting an unvisited record fails, fall back to
+                        // the original scan so errors keep their old reachability.
+                        let swept = sweep.as_mut().is_some_and(|(sweep, edge)| {
+                            sweep.build(*edge, frame, node_replacement, adjacent_replacement, &sets)
+                        });
+                        let filters = if swept {
+                            Vec::new()
+                        } else {
+                            vec![
+                                OwnerObstructionFilter::Unknown;
+                                sets.iter().map(|set| set.len()).sum()
+                            ]
+                        };
+                        *slot = Some(SizedOwnerObstructions {
+                            arena: frame.source_arena(),
+                            view: frame.mapping_view(),
+                            replacements,
+                            sets,
+                            filters,
+                            swept,
+                        });
+                    }
+                    let SizedOwnerObstructions {
                         sets,
                         filters,
-                    });
-                }
-                let cached = slot.as_mut().expect("captured obstruction headers");
-                (&cached.sets, Some(cached.filters.as_mut_slice()))
-            } else {
-                fresh_sets = frame
-                    .capture_obstructions(node, node_replacement, adjacent_replacement)
-                    .map_err(owner_score_error)?;
-                (&fresh_sets, None)
-            };
+                        swept,
+                        ..
+                    } = slot.as_mut().expect("captured obstruction headers");
+                    if *swept {
+                        let (sweep, edge) = sweep.expect("swept obstructions retain their buffers");
+                        let buffers = sweep.obstacles.as_mut().expect("built obstruction sweep");
+                        (&*sets, None, Some((&mut buffers.0[edge], swept, filters)))
+                    } else {
+                        (&*sets, Some(filters.as_mut_slice()), None)
+                    }
+                } else {
+                    fresh_sets = frame
+                        .capture_obstructions(node, node_replacement, adjacent_replacement)
+                        .map_err(owner_score_error)?;
+                    (&fresh_sets, None, None)
+                };
             #[cfg(feature = "diagnostic-traces")]
             context.observe_owner_obstruction_inventory(
                 frame,
@@ -5655,6 +5992,75 @@ impl ArenaGraph {
                 adjacent_replacement,
                 sets,
             );
+            #[cfg(feature = "diagnostic-traces")]
+            let mut sweep_result = None;
+            let mut swept_scan = false;
+            if let Some((sweep, swept, unswept_filters)) = sweep {
+                let initial = (
+                    corner_a_blocked,
+                    corner_b_blocked,
+                    direct_blocked,
+                    alternate_a_blocked,
+                    alternate_b_blocked,
+                    alternate_route_blocked,
+                );
+                swept_scan = sweep.obstacles.is_empty()
+                    || self.scan_owner_obstruction_sweep(
+                        sweep,
+                        frame,
+                        node,
+                        node_replacement,
+                        adjacent_replacement,
+                        context,
+                        |obstacle| bounds_usable && outside_bounds(obstacle),
+                        |obstacle| record_owner_hit!(obstacle.position, obstacle.size),
+                    )?;
+                if !swept_scan {
+                    // An unread topology record: forget the sweep for the
+                    // rest of this candidate sweep, as an unbuilt one would.
+                    (
+                        corner_a_blocked,
+                        corner_b_blocked,
+                        direct_blocked,
+                        alternate_a_blocked,
+                        alternate_b_blocked,
+                        alternate_route_blocked,
+                    ) = initial;
+                    *swept = false;
+                    *unswept_filters = vec![
+                        OwnerObstructionFilter::Unknown;
+                        sets.iter().map(|set| set.len()).sum()
+                    ];
+                    filters = Some(unswept_filters.as_mut_slice());
+                }
+                #[cfg(feature = "diagnostic-traces")]
+                if swept_scan && crate::internal::trace_env_enabled("D2RS_VERIFY_OBSTRUCTION_SWEEP")
+                {
+                    sweep_result = Some((
+                        corner_a_blocked,
+                        corner_b_blocked,
+                        direct_blocked,
+                        alternate_route_blocked,
+                    ));
+                    (
+                        corner_a_blocked,
+                        corner_b_blocked,
+                        direct_blocked,
+                        alternate_a_blocked,
+                        alternate_b_blocked,
+                        alternate_route_blocked,
+                    ) = initial;
+                    crate::internal::call_counts::count!(ObstructionSweepVerified);
+                }
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            if swept_scan && sweep_result.is_none() {
+                break 'owner_scan;
+            }
+            #[cfg(not(feature = "diagnostic-traces"))]
+            if swept_scan {
+                break 'owner_scan;
+            }
             // Both replacement ancestry walks depend only on live vessel
             // ancestry, which can change only at a poll. Record each once
             // after an item poll, when first needed, and replay it for the
@@ -5670,6 +6076,8 @@ impl ArenaGraph {
                 context.observe_obstruction_set(set_index);
                 score_interval!(context, self, "node-obstruction-set", Some(node), set_index)?;
                 for (index, slot) in set.slot_readers().readers().enumerate() {
+                    #[cfg(feature = "diagnostic-traces")]
+                    crate::internal::call_counts::count!(ObstructionCandidate);
                     score_interval!(context, self, "node-obstruction", Some(node), index)?;
                     if index % 64 == 0 {
                         node_chain.invalidate();
@@ -5816,22 +6224,23 @@ impl ArenaGraph {
                     if let Some(filter) = filter {
                         *filter = OwnerObstructionFilter::Eligible;
                     }
-                    let (corner_a, corner_b, direct, alternate_a, alternate_b) =
-                        inspect_obstruction_box!(position, size);
-                    corner_a_blocked |= corner_a;
-                    corner_b_blocked |= corner_b;
-                    direct_blocked |= direct;
-                    if direct_blocked && semi_diagonal {
-                        alternate_a_blocked |= alternate_a;
-                        alternate_b_blocked |= alternate_b;
-                        alternate_route_blocked = alternate_a_blocked && alternate_b_blocked;
-                    }
-                    if (diagonal && corner_a_blocked && corner_b_blocked)
-                        || (!diagonal && direct_blocked && alternate_route_blocked)
-                    {
+                    if record_owner_hit!(position, size) {
                         break 'owner_sets;
                     }
                 }
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(expected) = sweep_result {
+                assert_eq!(
+                    (
+                        corner_a_blocked,
+                        corner_b_blocked,
+                        direct_blocked,
+                        alternate_route_blocked
+                    ),
+                    expected,
+                    "sized sweep: obstruction state differs on {node:?} to {adjacent:?}",
+                );
             }
         }
         if owner_operands.is_none()
@@ -5857,6 +6266,8 @@ impl ArenaGraph {
                 context.observe_obstruction_set(set_index);
                 score_interval!(context, self, "node-obstruction-set", Some(node), set_index)?;
                 for (obstruction_index, obstruction) in obstructions.iter().copied().enumerate() {
+                    #[cfg(feature = "diagnostic-traces")]
+                    crate::internal::call_counts::count!(ObstructionCandidate);
                     score_interval!(
                         context,
                         self,
@@ -5973,6 +6384,8 @@ impl ArenaGraph {
                 context.observe_obstruction_set(set_index);
                 score_interval!(context, self, "node-obstruction-set", Some(node), set_index)?;
                 for (index, obstruction) in set.items.iter().flatten().enumerate() {
+                    #[cfg(feature = "diagnostic-traces")]
+                    crate::internal::call_counts::count!(ObstructionCandidate);
                     score_interval!(context, self, "node-obstruction", Some(node), index)?;
                     let (position, size) = self.projected_obstruction_box(obstruction);
                     if position.is_some_and(|position| obstruction_excluded(position, size)) {
@@ -6044,6 +6457,8 @@ impl ArenaGraph {
                 projected_index
             )?;
             projected_index += 1;
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(ObstructionCandidate);
             if projected.tala_id == node_tala_id || projected.tala_id == adjacent_tala_id {
                 continue;
             }
@@ -7842,13 +8257,14 @@ impl ArenaGraph {
                 .is_some_and(|scorer| scorer.stable_owner_topology);
         let exit = sweep.as_ref().and_then(|scorer| scorer.exit);
         let mut local_exited = false;
-        let (slot, cached_edges, exited) = match sweep {
+        let (slot, cached_edges, exited, mut obstruction_sweep) = match sweep {
             Some(scorer) => (
                 &mut scorer.prepared,
                 cache_owner_topology.then_some(&mut scorer.incident_edges),
                 &mut scorer.exited,
+                scorer.obstruction_sweep.as_mut(),
             ),
-            None => (&mut local_prepared, None, &mut local_exited),
+            None => (&mut local_prepared, None, &mut local_exited, None),
         };
         // nonNegativeRest, evaluated at most once per score and only when
         // the running sum first compares above the bound.
@@ -8158,6 +8574,8 @@ impl ArenaGraph {
         // dereferencing any retained replacement geometry (edge_length.go361).
         for (edge_index, edge_id) in active_edges.iter().copied().enumerate() {
             score_interval!(context, self, "node-evaluate-edge", Some(node), edge_index)?;
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(EdgeTermVisited);
             let adjacent = self.active_adjacent(node, edge_id);
             let restored = restored_endpoint(edge_index);
             if let Some(frame) = owner_frame.or(route_owner_frame) {
@@ -8579,6 +8997,8 @@ impl ArenaGraph {
                 // edge_length.go:691: everything this edge still adds to
                 // distance is non-negative, and so is every later
                 // contribution; its obstacle scan and penalties need not run.
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(ExitEdgeBase);
                 *exited = true;
                 return Ok(total + distance);
             }
@@ -8724,7 +9144,14 @@ impl ArenaGraph {
                     tree_children_restored,
                     route_owner_pair,
                     if cache_owner_topology {
-                        owner_obstructions.get_mut(edge_index)
+                        owner_obstructions.get_mut(edge_index).map(|slot| {
+                            (
+                                slot,
+                                obstruction_sweep
+                                    .as_deref_mut()
+                                    .map(|sweep| (sweep, edge_index)),
+                            )
+                        })
                     } else {
                         None
                     },
@@ -9153,6 +9580,8 @@ impl ArenaGraph {
                 );
             }
             total += distance;
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(EdgeTermDone);
             if let Some((offset, bound)) = exit
                 && sized_exit_compares_above(total - offset, bound)
                 && self.sized_exit_rest_non_negative(
@@ -9164,6 +9593,8 @@ impl ArenaGraph {
             {
                 // edge_length.go:1529: everything still to be added is
                 // non-negative, so the full sum compares the same.
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(ExitEdgeTotal);
                 *exited = true;
                 return Ok(total);
             }
@@ -11549,6 +11980,8 @@ impl ArenaGraph {
         frame: &mut SymmetryFrame,
         memo: &mut [Option<f64>],
     ) -> Result<f64, limits::Error> {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(NodeSymmetry);
         score_poll!(context, self, "symmetry-entry", Some(node), None)?;
         let (seen, adjacent) = (&mut frame.seen, &mut frame.adjacent);
         let mut score = 0.0;

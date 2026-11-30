@@ -182,6 +182,8 @@ pub(super) fn search_owner_node_to_best_admitted<P>(
     guard: &mut OptimizationWorkGuard<'_>,
     mut admission: Option<&mut Option<SizelessAdmission>>,
 ) -> Result<bool, OptimizationError> {
+    #[cfg(feature = "diagnostic-traces")]
+    crate::internal::call_counts::count!(SizelessMove);
     let (canonical, current) = owner_candidate_start(workspace, node, session, guard)?;
 
     // Candidate Drop restores the owner before either the standalone caller
@@ -214,6 +216,8 @@ pub(super) fn search_owner_node_to_best_admitted<P>(
         let mut best = current;
         let mut movement = session.optimizer_candidate_movement(node, guard)?;
         for point in points {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(SizelessMovePosition);
             #[cfg(feature = "diagnostic-traces")]
             guard.step_with_owner(movement.session().owner_mut())?;
             #[cfg(not(feature = "diagnostic-traces"))]
@@ -1021,12 +1025,16 @@ impl<'a> SizelessOptimizer<'a> {
     }
 
     fn move_node_to_best(&mut self, node: NodeId, points: &[Point]) -> bool {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(SizelessMove);
         let Some(current) = self.graph.position(node) else {
             return false;
         };
         let mut best_distance = f64::INFINITY;
         let mut best = current;
         for point in points.iter().copied() {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(SizelessMovePosition);
             self.graph.move_node_abs_with_children(node, point);
             let distance = self.graph.sizeless_edge_length(node, true);
             #[cfg(feature = "diagnostic-traces")]
@@ -1203,6 +1211,8 @@ impl<'a> SizelessOptimizer<'a> {
         node: NodeId,
         candidates: Vec<NodeId>,
     ) -> Option<NodeId> {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(SizelessBestSwap);
         let mut minimum_l1 = self.graph.sizeless_edge_length(node, true);
         let trace_swap = trace_sizeless_graph(self.graph)
             && (crate::internal::trace_env_enabled("TALA_TRACE_SIZELESS_ROOT")
@@ -1223,6 +1233,8 @@ impl<'a> SizelessOptimizer<'a> {
         }
         let mut best = None;
         for candidate in candidates {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(SizelessSwapCandidate);
             let current_l2 = self.graph.sizeless_edge_length(candidate, true);
             self.graph.swap_positions(node, candidate);
             let swapped_l1 = self.graph.sizeless_edge_length(node, true);

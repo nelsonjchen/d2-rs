@@ -2322,8 +2322,12 @@ impl ArenaGraph {
             );
         }
         let result = valid.then(|| {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(GlobalSwapLocalScore);
             let local = self.swap_local_edge_length(node);
             if needs_global_score(local) {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(GlobalSwapScore);
                 (
                     local,
                     self.global_swap_edge_length_with(Some(false)),
@@ -2364,6 +2368,8 @@ impl ArenaGraph {
                 ),
             }
         }
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(GlobalSwapRollback);
         match captured {
             Some(captured) => captured.state,
             None => baseline.state.clone(),
@@ -2456,6 +2462,8 @@ impl ArenaGraph {
     }
 
     pub(super) fn swap_optimize(&mut self) -> bool {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(SwapOptimize);
         if crate::internal::trace_env_enabled("TALA_TRACE_DISABLE_SWAP_OPTIMIZE") {
             return false;
         }
@@ -2542,6 +2550,8 @@ impl ArenaGraph {
 
             let mut baseline = None;
             for candidate in self.nearest_swap_candidates(node, &node_to_tree) {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(GlobalSwapCandidate);
                 let mut regular_global_pruned = false;
                 let mut regular = self.evaluate_swap_trial_with_score_filter(
                     node,

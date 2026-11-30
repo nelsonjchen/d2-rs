@@ -238,6 +238,8 @@ impl<T: Copy> PriorityQueue<T> {
 
     fn push_inner(&mut self, priority: f64, value: T) -> Handle {
         let handle = self.allocate_entry(value);
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(QueuePush);
         let index = self.items.len();
         let entry = self.entry_mut(handle).expect("new queue entry");
         entry.index = heap_position(index);

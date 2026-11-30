@@ -6893,6 +6893,8 @@ impl ArenaGraph {
             return false;
         }
         for container in containers {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(OrdinaryRefitVisit);
             let container_tala_id = self.nodes[container.0 as usize].tala_id;
             let trace_wrap = trace_wrap_pass_active
                 && (trace_wrap_all || trace_wrap_tala_id == Some(container_tala_id));
@@ -7462,6 +7464,8 @@ impl ArenaGraph {
             );
         }
         for container in &mut self.transaction_external_containers {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(ProjectedRefitVisit);
             if trace_external_reposition_all
                 || trace_external_reposition_tala_id == Some(container.tala_id)
             {

@@ -6,6 +6,8 @@ use d2_rs_core::stable_sort::StableSort;
 
 impl ArenaGraph {
     fn transaction_wrap_container(&mut self, container: NodeId) {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(ContainerWrap);
         if !self.nodes[container.0 as usize].is_container {
             return;
         }

@@ -741,6 +741,30 @@ impl<'a> OwnerScoreFrame<'a> {
         }
     }
 
+    /// The obstruction scan tests the left endpoint first, then the right.
+    /// Walk the shared chain once after both endpoints have been validated.
+    /// A right match still has to wait for an error on the left's walk.
+    pub(super) fn obstruction_is_endpoint_descendant(
+        &self,
+        mut current: Option<NodeId>,
+        left: NodeId,
+        right: NodeId,
+    ) -> Result<bool, OwnerScoreError> {
+        let mut right_matches = false;
+        let mut seen = AncestryVisited::new();
+        while let Some(node) = current {
+            if node == left {
+                return Ok(true);
+            }
+            right_matches |= node == right;
+            if !seen.insert(node) {
+                return Err(OwnerScoreError::AncestryCycle(node));
+            }
+            current = self.ancestry_parent(node)?;
+        }
+        Ok(right_matches)
+    }
+
     /// The complete walk `is_descendant_of(descendant, _)` performs when no
     /// ancestor matches: the set of visited identities, then how it ended.
     /// Vessel ancestry is live, so a chain is valid only until the next poll.
@@ -848,6 +872,8 @@ impl<'a> OwnerScoreFrame<'a> {
         node_replacement: NodeId,
         adjacent_replacement: NodeId,
     ) -> Result<OwnerObstructionSets, OwnerScoreError> {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(ObstructionSetBuild);
         let receiver = self.receiver_for_local(scoring_local)?;
         let map = self
             .owner

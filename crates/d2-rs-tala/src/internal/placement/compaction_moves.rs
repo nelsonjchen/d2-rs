@@ -87,6 +87,8 @@ pub(super) fn move_to_best(
     context: &dyn Context,
     guard: Option<&mut OptimizationWorkGuard<'_>>,
 ) -> Result<bool, OptimizationError> {
+    #[cfg(feature = "diagnostic-traces")]
+    crate::internal::call_counts::count!(CompactionMove);
     let guard = guard.ok_or_else(|| invalid("TALA moveNodeToBest requires a work guard"))?;
     finish(session.owner_mut(), guard)?;
     let canonical = session.canonical_node(node).map_err(invalid)?;
@@ -172,6 +174,8 @@ pub(super) fn move_to_best(
     let mut previous: Option<(f64, Option<(f64, f64)>)> = None;
     let result = (|| {
         for handle in points {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(CompactionMovePosition);
             step(session.owner_mut(), guard)?;
             let handle = handle.ok_or_else(|| {
                 invalid(format!(
@@ -240,6 +244,8 @@ pub(super) fn move_to_best(
             }
             let reused = previous;
             let mut distance = if let Some((edge_length, _)) = reused {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(CompactionScoreReuse);
                 edge_length
             } else if sized {
                 let reuse_scorer = scorer.is_some();

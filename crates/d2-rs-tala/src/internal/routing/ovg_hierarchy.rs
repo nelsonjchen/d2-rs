@@ -221,6 +221,8 @@ pub(super) fn build_scoped(
     budget: Budget<'_, '_>,
 ) -> Result<HierarchyOvg, ()> {
     check(budget)?;
+    #[cfg(feature = "diagnostic-traces")]
+    crate::internal::call_counts::count!(VisibilityHierarchyBuild);
     let mut nodes = Vec::new();
     for &(key, _) in hierarchy {
         step(budget)?;

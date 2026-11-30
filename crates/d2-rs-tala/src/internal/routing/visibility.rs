@@ -2902,6 +2902,8 @@ impl VisibilityGraph {
                 reached_target = true;
                 break;
             }
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(RouteExpand);
             // The pop's pointToRoute lookup also answers each hop's occupied
             // routes while the entry point's key is unchanged.
             let mut occupied_memo: super::search::OccupiedMemo<'_> = None;

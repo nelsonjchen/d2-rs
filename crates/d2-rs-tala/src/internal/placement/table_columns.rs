@@ -528,6 +528,8 @@ impl ArenaGraph {
         sequence_abductions_only: bool,
         context: ScoreContext<'_>,
     ) -> Result<f64, limits::Error> {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(ColumnCrossingCost);
         score_poll!(context, self, "column-crossing.entry", Some(node), None)?;
         if self.nodes[node.0 as usize].shape != ShapeKind::SqlTable {
             return Ok(0.0);

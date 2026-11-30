@@ -772,6 +772,8 @@ impl ArenaGraph {
 
     /// `geometry_fingerprint` over node ids `trial_geometry_node_ids` chose.
     pub(super) fn geometry_fingerprint_of(&self, selected: Vec<NodeId>) -> GeometryFingerprint {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(GeometryFingerprint);
         let owner_cluster_policies = self.fingerprint_owner_cluster_policies();
         let tree_orientations = self.fingerprint_tree_orientations();
         let group_bounds = self.fingerprint_group_bounds().collect();

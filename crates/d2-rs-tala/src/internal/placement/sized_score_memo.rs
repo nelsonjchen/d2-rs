@@ -208,6 +208,8 @@ impl ScoreMemo {
             // Only table-column edges read the crossing cost.
             return None;
         }
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(MemoUsable);
         Some([
             crossing.to_bits(),
             turn.to_bits(),
@@ -233,6 +235,8 @@ impl ScoreMemo {
     /// The entry for node at (x, y) stored with the given cost bits; its
     /// level is EMPTY if there is none.
     pub(super) fn lookup(&mut self, node: NodeId, x: u64, y: u64, costs: [u64; 3]) -> Slot {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(MemoLookup);
         if self.slots.is_empty() {
             return Slot::default();
         }
@@ -241,6 +245,8 @@ impl ScoreMemo {
         if slot.version != self.version || !self.live(&slot) || slot.costs != costs {
             return Slot::default();
         }
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(MemoHit);
         slot
     }
 
@@ -258,6 +264,8 @@ impl ScoreMemo {
         column: f64,
         symmetry: f64,
     ) {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(MemoStore);
         let index = self.slot_index(node, x, y);
         let slot = self.slots[index];
         if slot.version == self.version {

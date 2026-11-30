@@ -67,6 +67,8 @@ fn position_bits(point: Option<Point>) -> PositionBits {
 /// Every workspace box position a move can write: graph nodes and the
 /// external container projections.
 fn workspace_positions(graph: &ArenaGraph, into: &mut Vec<PositionBits>) {
+    #[cfg(feature = "diagnostic-traces")]
+    crate::internal::call_counts::count!(WorkspacePositions);
     into.clear();
     into.extend(
         (0..graph.nodes.len()).map(|index| position_bits(graph.position(NodeId(index as u32)))),
@@ -1814,6 +1816,12 @@ impl<'a> SizedOptimizer<'a> {
                     .flat_map(|movement| movement.captured_nodes()),
             )
         });
+        if defer_candidate_publication
+            && exit_context
+            && let Some(movement) = &movement
+        {
+            scorer.use_obstruction_sweep(movement.captured_nodes());
+        }
         if movement
             .as_ref()
             .is_none_or(|movement| movement.captured_nodes().len() != 1)
@@ -1823,6 +1831,8 @@ impl<'a> SizedOptimizer<'a> {
             self.current = None;
         }
         for point_index in 0..points.len() {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(SizedMovePosition);
             Self::step_owner_work(
                 movement.as_mut().map(|m| m.session()),
                 owner_guard.as_deref_mut(),
@@ -1941,6 +1951,8 @@ impl<'a> SizedOptimizer<'a> {
             } else {
                 self.graph.move_active_node_abs_with_children(node, point);
             }
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(SizedMovePositionAdmitted);
             let owner_authoritative = movement.is_some();
             // The memo key is the position the node actually has after the
             // move (a translation by addition).
@@ -2560,6 +2572,8 @@ impl<'a> SizedOptimizer<'a> {
         &mut self,
         owner_session: &Option<&mut OwnerScoreSession>,
     ) -> Option<score_memo::Stamp> {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(QuietStamp);
         self.memo.verify_state(
             self.graph,
             owner_session.as_deref().map(OwnerScoreSession::owner),
@@ -2589,6 +2603,8 @@ impl<'a> SizedOptimizer<'a> {
         node: NodeId,
         mut owner_session: Option<&mut OwnerScoreSession>,
     ) -> Result<Option<NodeId>, OptimizationError> {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(SizedBestSwap);
         // sized_optimizer.go bestSwapCandidateAfterMove: node's own scores at
         // its position, when its move-to-best computed them, are reused.
         let kept = self
@@ -2664,6 +2680,8 @@ impl<'a> SizedOptimizer<'a> {
                 || target.parse::<i64>().ok() == Some(self.graph.nodes[node.0 as usize].tala_id)
         });
         for candidate in candidates {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(SizedSwapCandidate);
             if candidate == node
                 || self.graph.nodes[candidate.0 as usize]
                     .fixed_top_left
@@ -2711,6 +2729,8 @@ impl<'a> SizedOptimizer<'a> {
                 continue;
             }
             let candidate_score = self.score_in_place(candidate, &mut owner_session)?;
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(SizedSwapTrial);
             if trace_swap
                 && self.graph.nodes[node.0 as usize].tala_id == 6_334_824_724_549_167_320
                 && self.graph.nodes[candidate.0 as usize].tala_id == 2_039_569_393
@@ -2769,12 +2789,16 @@ impl<'a> SizedOptimizer<'a> {
                     .move_active_node_abs_with_children(candidate, candidate_position);
                 continue;
             }
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(SizedSwapScoreFirst);
             let swapped_node_score = self.score(node, &mut owner_session)?;
             // sized_optimizer.go: the candidate's swapped score is computed
             // only when node's swapped score improves; otherwise the swap is
             // rejected whatever it is.
             let node_improves = swapped_node_score + PRECISION < current_score;
             let swapped_candidate_score = if node_improves || verify_swap_reuse() {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(SizedSwapScoreSecond);
                 self.score(candidate, &mut owner_session)?
             } else {
                 f64::INFINITY

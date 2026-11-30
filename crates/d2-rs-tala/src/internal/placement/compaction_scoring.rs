@@ -15,6 +15,8 @@ pub(super) fn nodes_edge_length(
     session: &mut Option<&mut OwnerScoreSession<'_>>,
     context: &dyn limits::Context,
 ) -> Result<f64, OptimizationError> {
+    #[cfg(feature = "diagnostic-traces")]
+    crate::internal::call_counts::count!(NodesEdgeLength);
     if session.is_none() {
         graph.initialize_shared_topology();
         graph.bind_owner_placement_directions();

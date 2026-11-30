@@ -177,6 +177,8 @@ impl ArenaGraph {
             self.edge_length_direction(node, false, use_recovered_unset_scoring);
         let mut total = 0.0;
         for edge_id in self.nodes[node.0 as usize].edges.read().iter().copied() {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(EdgeTermVisited);
             let adjacent = self.adjacent(node, edge_id);
             if self.position(adjacent).is_none() {
                 continue;
@@ -224,6 +226,8 @@ impl ArenaGraph {
                 distance += delta * factor * 0.25;
             }
             total += distance;
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(EdgeTermDone);
         }
         if !self.nodes[node.0 as usize].nears.is_empty() {
             let mut minimum = f64::INFINITY;

@@ -212,6 +212,8 @@ impl OwnerSizelessOptimizer {
             *admission = None;
         }
         let mut shared = stable.then_some(admission);
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(SizelessBestSwap);
         let node = charge(owner, node, guard)?;
         let mut minimum = score(
             workspace,
@@ -233,6 +235,8 @@ impl OwnerSizelessOptimizer {
         })?;
         rng.shuffle_owner(&mut candidates, owner, guard)?;
         for candidate in candidates {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(SizelessSwapCandidate);
             step(owner, guard)?;
             charge(owner, Some(candidate), guard)?;
             let current = score(
