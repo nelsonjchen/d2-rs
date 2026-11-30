@@ -2261,6 +2261,7 @@ impl ArenaGraph {
         tree: &PlacementTree,
         orientation: Orientation,
         active_nodes: &BTreeSet<NodeId>,
+        fixed_origin: Option<Point>,
     ) -> f64 {
         // trees/layout.go placeAtOrientationGuarded builds isNodeOfTree once.
         // The tree topology is fixed while transactions move its coordinates.
@@ -2292,7 +2293,6 @@ impl ArenaGraph {
         let mut current_best_distance = (border_position - root_position).abs();
         self.move_placement_tree(tree, orientation, 0.0, border_position);
 
-        let fixed_origin = self.container_fixed_origin(self.nodes[tree.node.0 as usize].container);
         let tree_crosses_fixed_origin = |graph: &Self| {
             fixed_origin.is_some_and(|origin| {
                 std::iter::once(tree.node)
@@ -2420,6 +2420,7 @@ impl ArenaGraph {
         tree: &mut PlacementTree,
         existing: &[Orientation],
         active_nodes: &mut BTreeSet<NodeId>,
+        component: &[NodeId],
     ) -> Orientation {
         let mut descendants = Vec::new();
         tree.descendants(&mut descendants);
@@ -2427,6 +2428,12 @@ impl ArenaGraph {
             self.set_position(*node, Point::default());
             active_nodes.insert(*node);
         }
+        // Go scans the live component in graph order after reconnecting the
+        // tree. Fixed nodes stay in the component throughout tree peeling.
+        let fixed_origin = Self::fixed_origin_from_nodes(
+            self.nodes[tree.node.0 as usize].container,
+            component.iter().map(|node| &self.nodes[node.0 as usize]),
+        );
 
         let default_order = [
             Orientation::Bottom,
@@ -2464,7 +2471,8 @@ impl ArenaGraph {
             let mut best_ratio = f64::INFINITY;
             for orientation in order {
                 self.construct_tree_to_orientation(tree, orientation);
-                let mut distance = self.place_at_orientation(tree, orientation, active_nodes);
+                let mut distance =
+                    self.place_at_orientation(tree, orientation, active_nodes, fixed_origin);
                 let ratio = self.normalized_aspect_ratio_for(active_nodes);
                 self.trace_tree_placement_event(
                     "tree-trial",
@@ -2496,7 +2504,7 @@ impl ArenaGraph {
             (best_orientation, best_distance, best_ratio)
         };
         self.construct_tree_to_orientation(tree, best);
-        self.place_at_orientation(tree, best, active_nodes);
+        self.place_at_orientation(tree, best, active_nodes, fixed_origin);
         self.trace_tree_placement_event(
             "tree-selected",
             tree,
@@ -2673,7 +2681,7 @@ impl ArenaGraph {
         for tree in &mut trees {
             self.reconnect_placement_tree(tree, &component_set);
             let existing = placed.entry(tree.node).or_default().clone();
-            let orientation = self.place_one_tree(tree, &existing, &mut active_nodes);
+            let orientation = self.place_one_tree(tree, &existing, &mut active_nodes, component);
             placed.entry(tree.node).or_default().push(orientation);
         }
         // `active_nodes` is a set for membership checks, not a recovered
@@ -2912,7 +2920,7 @@ mod geometry_crosswalk_tests {
         // and the root's border as candidate positions. The closest valid
         // transaction moves the descendants down by the root's height.
         assert_eq!(
-            arena.place_at_orientation(&tree, Orientation::Bottom, &active),
+            arena.place_at_orientation(&tree, Orientation::Bottom, &active, None),
             0.0
         );
         assert_eq!(arena.position(root), Some(Point { x: 100.0, y: 0.0 }));
@@ -2922,6 +2930,38 @@ mod geometry_crosswalk_tests {
             Some(Point { x: 100.0, y: 240.0 })
         );
         assert_eq!(arena.position(obstacle), Some(Point { x: 250.0, y: 500.0 }));
+    }
+
+    #[test]
+    fn tree_orientation_ignores_a_pin_outside_its_component() {
+        let mut input = Graph::default();
+        input.explicit_direction = Some(crate::Direction::Right);
+        let root = input.add_node(node("a", 50.0, 40.0));
+        let b = input.add_node(node("b", 30.0, 20.0));
+        let c = input.add_node(node("c", 30.0, 20.0));
+        let mut pin = node("pin", 40.0, 20.0);
+        pin.locked_position = Some(Point { x: 90.0, y: 160.0 });
+        let pin = input.add_node(pin);
+        let mut arena = ArenaGraph::from_input(&input);
+        arena.set_position(root, Point::default());
+        arena.set_position(
+            pin,
+            Point {
+                x: 1000.0,
+                y: 1000.0,
+            },
+        );
+        let mut tree = PlacementTree {
+            node: root,
+            sentinel_edge: None,
+            children: vec![leaf(b), leaf(c)],
+            orientation: Orientation::Bottom,
+        };
+
+        assert_eq!(
+            arena.place_one_tree(&mut tree, &[], &mut [root].into_iter().collect(), &[root]),
+            Orientation::Right
+        );
     }
 
     #[test]

@@ -182,18 +182,24 @@ fn set(value: Option<&String>) -> bool {
     value.is_some()
 }
 
+fn source_root_attributes(graph: &Graph) -> Option<&serde_json::Value> {
+    graph.source_root.as_ref()?.get("attributes")
+}
+
 /// The D2 attribute part of `groupBoardSupported` (board_groups.go) with
-/// `supportsRefinementStyles` (selected_routes.go). Z-index and connection
-/// shadows are not carried by the lowered graph and are not consulted.
+/// `supportsRefinementStyles` (selected_routes.go).
 fn group_styles_supported(
     graph: &Graph,
     styles: &BTreeMap<NodeId, SourceNodeStyle>,
     parents: &std::collections::BTreeSet<NodeId>,
 ) -> bool {
-    if graph
-        .root_object
-        .as_ref()
-        .is_some_and(|root| root.shape != ShapeKind::Rectangle)
+    if source_root_attributes(graph)
+        .and_then(|attrs| attrs["shape"]["value"].as_str())
+        .is_some_and(|shape| !matches!(shape, "" | "rectangle"))
+        || graph
+            .root_object
+            .as_ref()
+            .is_some_and(|root| root.shape != ShapeKind::Rectangle)
     {
         return false;
     }
@@ -235,6 +241,9 @@ fn group_styles_supported(
             && graph.edge_icon(id).is_none()
             && graph.edge_tooltip(id).is_none()
             && graph.edge_link(id).is_none()
+            && !graph
+                .d2_edge_validation(id)
+                .is_some_and(|edge| edge.attributes.style.contains_key("shadow"))
             && edge_style.border_radius.is_none()
             && edge_style
                 .stroke_width
@@ -255,6 +264,8 @@ pub fn continuity_board(
         && !graph.root_sequence_diagram
         && graph.root_grid_rows.is_none()
         && graph.root_grid_columns.is_none()
+        && !source_root_attributes(graph)
+            .is_some_and(|attrs| !attrs["width"].is_null() || !attrs["height"].is_null())
         && graph.root_object.as_ref().is_none_or(|root| {
             root.locked_position.is_none()
                 && root.d2_near_key.is_none()
@@ -277,13 +288,22 @@ pub fn continuity_board(
             let style = styles.get(&id).unwrap_or(&default_style);
             let label = labels.get(&id).cloned().unwrap_or_default();
             let plain_text = node.shape == ShapeKind::Text && style.language.is_none();
-            let visible = !hidden(style.opacity.as_ref())
-                && (node.has_icon
-                    || !plain_text
-                        && !unpainted_body(
+            // Source lowering already evaluates gradient stops and stroke
+            // width tween offsets for the adapter's unpaintedBody rule.
+            let body_unpainted = || {
+                node.d2_tala_attributes.as_ref().map_or_else(
+                    || {
+                        unpainted_body(
                             style,
                             fill_patterns.as_ref().is_some_and(|p| p.patterns(id)),
                         )
+                    },
+                    |attrs| crate::theme_rules::unpainted_body(attrs, fill_patterns.as_ref(), id),
+                )
+            };
+            let visible = !hidden(style.opacity.as_ref())
+                && (node.has_icon
+                    || !plain_text && !body_unpainted()
                     || paint_visible(style.font_color.as_ref()) && !label.trim().is_empty());
             let state = result.node_labels.get(&id);
             let label_size = state
@@ -439,5 +459,62 @@ mod tests {
             &styles,
             &[square_id].into()
         ));
+    }
+
+    #[test]
+    fn anchor_visibility_uses_projected_gradient_alpha() {
+        let mut graph = Graph::default();
+        let mut node = crate::Node::new("anchor", crate::Size::default());
+        node.d2_tala_attributes = Some(crate::D2TalaObjectAttributes {
+            unpainted_body: true,
+            ..Default::default()
+        });
+        let id = graph.add_node(node);
+        let styles = BTreeMap::from([(
+            id,
+            SourceNodeStyle {
+                fill: Some("linear-gradient(90deg, transparent, transparent)".into()),
+                stroke: Some("transparent".into()),
+                ..Default::default()
+            },
+        )]);
+        let result = super::super::tests::empty();
+        assert!(!continuity_board(&graph, &result, &BTreeMap::new(), &styles).objects[0].visible);
+        let labels = BTreeMap::from([(id, "Visible caption".into())]);
+        assert!(continuity_board(&graph, &result, &labels, &styles).objects[0].visible);
+    }
+
+    #[test]
+    fn source_root_attributes_and_edge_shadow_gate_continuity() {
+        let mut graph = Graph::default();
+        let a = graph.add_node(crate::Node::new("a", crate::Size::default()));
+        let b = graph.add_node(crate::Node::new("b", crate::Size::default()));
+        let edge = graph.add_edge(crate::Edge {
+            source: a,
+            target: b,
+        });
+        let result = super::super::tests::empty();
+        let describe =
+            |graph: &Graph| continuity_board(graph, &result, &BTreeMap::new(), &BTreeMap::new());
+
+        let plain = describe(&graph);
+        assert!(plain.root_alignable && plain.group_supported);
+        graph.source_root = Some(serde_json::json!({"attributes": {"width": {"value": "240"}}}));
+        assert!(!describe(&graph).root_alignable);
+        graph.source_root = Some(serde_json::json!({"attributes": {"shape": {"value": "circle"}}}));
+        assert!(!describe(&graph).group_supported);
+        graph.source_root = None;
+
+        graph.set_d2_edge_validation(
+            edge,
+            crate::D2EdgeValidation {
+                attributes: crate::D2ValidationAttributes {
+                    style: BTreeMap::from([("shadow".into(), b"false".to_vec())]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(!describe(&graph).group_supported);
     }
 }

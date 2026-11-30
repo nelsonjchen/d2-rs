@@ -1160,7 +1160,14 @@ impl ArenaGraph {
     /// occupy different coordinate domains; the optimizer subsequently
     /// divides this result by the graph cell size.
     pub(super) fn container_fixed_origin(&self, container: Option<NodeId>) -> Option<Point> {
-        self.nodes.iter().find_map(|node| {
+        Self::fixed_origin_from_nodes(container, self.nodes.iter())
+    }
+
+    pub(super) fn fixed_origin_from_nodes<'a>(
+        container: Option<NodeId>,
+        mut nodes: impl Iterator<Item = &'a ArenaNode>,
+    ) -> Option<Point> {
+        nodes.find_map(|node| {
             if node.container != container {
                 return None;
             }
