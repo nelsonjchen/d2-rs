@@ -344,7 +344,9 @@ impl ScoreMemo {
     /// already recorded (nothing changed since it was taken).
     pub(super) fn capture_image(&mut self, graph: &ArenaGraph, owner: Option<&ArenaGraph>) {
         if self.enabled && !self.image_current() {
-            self.image = Some(QuietImage::capture(graph, owner));
+            self.image
+                .get_or_insert_with(QuietImage::default)
+                .capture(graph, owner);
             self.image_version = self.version;
             self.image_clock = self.clock;
         }
@@ -386,12 +388,13 @@ impl ScoreMemo {
             );
             return;
         }
-        self.verify_image = Some((
-            self.version,
-            self.clock,
-            costs,
-            QuietImage::capture(graph, owner),
-        ));
+        let (version, clock, saved_costs, image) = self
+            .verify_image
+            .get_or_insert_with(|| (0, 0, [0; 3], QuietImage::default()));
+        image.capture(graph, owner);
+        *version = self.version;
+        *clock = self.clock;
+        *saved_costs = costs;
     }
 
     #[cfg(not(feature = "diagnostic-traces"))]

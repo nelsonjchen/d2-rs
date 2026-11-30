@@ -532,6 +532,7 @@ fn same_geometry_map(
 /// projection maps by their generation stamps (equal stamps, equal
 /// contents). Cluster and sequence vessel bounds are compared as packing
 /// reads them, which also covers serialized vessels of inactive groups.
+#[derive(Default)]
 pub(super) struct GeometryFingerprint {
     nodes: Vec<(NodeId, TrialNodeGeometry)>,
     owner_points: Vec<Option<super::shared_topology::OwnerNodePointSnapshot>>,
@@ -687,7 +688,9 @@ impl ArenaGraph {
     /// GeometryImage.Capture over the fields `trial_geometry_snapshot`
     /// captures. Read-only and uncharged, like the Go image.
     pub(super) fn geometry_fingerprint(&self) -> GeometryFingerprint {
-        self.geometry_fingerprint_of(self.trial_geometry_node_ids())
+        let mut fingerprint = GeometryFingerprint::default();
+        fingerprint.capture(self, self.trial_geometry_node_ids().iter().copied());
+        fingerprint
     }
 
     /// The node ids a geometry fingerprint covers.
@@ -769,62 +772,65 @@ impl ArenaGraph {
             self.sized_collapsed_symmetry_neighbors.generation(),
         ]
     }
+}
 
-    /// `geometry_fingerprint` over node ids `trial_geometry_node_ids` chose.
-    pub(super) fn geometry_fingerprint_of(&self, selected: Vec<NodeId>) -> GeometryFingerprint {
+impl GeometryFingerprint {
+    /// Refresh the image over the selected nodes, reusing the capture buffers.
+    pub(super) fn capture(
+        &mut self,
+        graph: &ArenaGraph,
+        selected: impl ExactSizeIterator<Item = NodeId> + Clone,
+    ) {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(GeometryFingerprint);
-        let owner_cluster_policies = self.fingerprint_owner_cluster_policies();
-        let tree_orientations = self.fingerprint_tree_orientations();
-        let group_bounds = self.fingerprint_group_bounds().collect();
-        GeometryFingerprint {
-            owner_points: selected
+        self.owner_cluster_policies = graph.fingerprint_owner_cluster_policies();
+        self.tree_orientations = graph.fingerprint_tree_orientations();
+        self.group_bounds.clear();
+        self.group_bounds.extend(graph.fingerprint_group_bounds());
+        self.owner_points.clear();
+        self.owner_points.extend(selected.clone().map(|node| {
+            graph
+                .owner_node_point(node)
+                .ok()
+                .map(|point| point.snapshot())
+        }));
+        self.nodes.clear();
+        self.nodes.extend(selected.map(|node| {
+            (
+                node,
+                TrialNodeGeometry::capture(&graph.nodes[node.0 as usize]),
+            )
+        }));
+        self.members = graph
+            .geometry_members_snapshot(super::shared_topology::OwnerGraphId(0))
+            .ok();
+        self.node_order.clone_from(&graph.node_order);
+        self.cluster_policies.clear();
+        self.cluster_policies
+            .extend(graph.clusters.iter().map(|cluster| {
+                (
+                    cluster.arrangement,
+                    cluster.desired_arrangement,
+                    cluster.padding,
+                )
+            }));
+        self.cluster_vessel_sizes
+            .clone_from(&graph.cluster_vessel_sizes);
+        self.external_containers.clear();
+        self.external_containers.extend(
+            graph
+                .transaction_external_containers
                 .iter()
-                .map(|&node| {
-                    self.owner_node_point(node)
-                        .ok()
-                        .map(|point| point.snapshot())
-                })
-                .collect(),
-            nodes: selected
-                .into_iter()
-                .map(|node| {
-                    (
-                        node,
-                        TrialNodeGeometry::capture(&self.nodes[node.0 as usize]),
-                    )
-                })
-                .collect(),
-            members: self
-                .geometry_members_snapshot(super::shared_topology::OwnerGraphId(0))
-                .ok(),
-            node_order: self.node_order.clone(),
-            tree_orientations,
-            cluster_policies: self
-                .clusters
-                .iter()
-                .map(|cluster| {
-                    (
-                        cluster.arrangement,
-                        cluster.desired_arrangement,
-                        cluster.padding,
-                    )
-                })
-                .collect(),
-            owner_cluster_policies,
-            cluster_vessel_sizes: self.cluster_vessel_sizes.clone(),
-            group_bounds,
-            external_containers: trial_external_geometry(&self.transaction_external_containers),
-            external_container_children: trial_external_map_geometry(
-                &self.transaction_external_container_children,
-            ),
-            external_aggregate_children: trial_external_map_geometry(
-                &self.transaction_external_aggregate_children,
-            ),
-            generations: self.fingerprint_generations(),
-            sized_edge_abductions_present: self.sized_edge_abductions_present,
-            pending_cluster_vessel_positions: self.pending_cluster_vessel_positions.clone(),
-        }
+                .map(TrialNodeGeometry::capture),
+        );
+        self.external_container_children =
+            trial_external_map_geometry(&graph.transaction_external_container_children);
+        self.external_aggregate_children =
+            trial_external_map_geometry(&graph.transaction_external_aggregate_children);
+        self.generations = graph.fingerprint_generations();
+        self.sized_edge_abductions_present = graph.sized_edge_abductions_present;
+        self.pending_cluster_vessel_positions
+            .clone_from(&graph.pending_cluster_vessel_positions);
     }
 }
 
@@ -851,11 +857,15 @@ impl GeometryFingerprint {
     /// captured, and the comparison stops at the first difference. `same`
     /// is a pure conjunction, so the cheap scalar fields go first.
     pub(super) fn matches_live(&self, graph: &ArenaGraph) -> bool {
-        self.matches_live_with(graph, &graph.trial_geometry_node_ids())
+        self.matches_live_with(graph, graph.trial_geometry_node_ids().iter().copied())
     }
 
     /// `matches_live` with the node ids `geometry_fingerprint_ids` chose.
-    pub(super) fn matches_live_with(&self, graph: &ArenaGraph, selected: &[NodeId]) -> bool {
+    pub(super) fn matches_live_with(
+        &self,
+        graph: &ArenaGraph,
+        selected: impl ExactSizeIterator<Item = NodeId> + Clone,
+    ) -> bool {
         self.generations == graph.fingerprint_generations()
             && self.sized_edge_abductions_present == graph.sized_edge_abductions_present
             && self.node_order == graph.node_order
@@ -883,10 +893,14 @@ impl GeometryFingerprint {
                 .zip(&graph.pending_cluster_vessel_positions)
                 .all(|((ka, &a), (kb, &b))| ka == kb && same_point(a, b))
             && self.nodes.len() == selected.len()
-            && self.nodes.iter().zip(selected).all(|((a, ga), &node)| {
-                *a == node
-                    && ga.same_bits(&TrialNodeGeometry::capture(&graph.nodes[node.0 as usize]))
-            })
+            && self
+                .nodes
+                .iter()
+                .zip(selected.clone())
+                .all(|((a, ga), node)| {
+                    *a == node
+                        && ga.same_bits(&TrialNodeGeometry::capture(&graph.nodes[node.0 as usize]))
+                })
             && same_live_geometry_list(
                 &self.external_containers,
                 &graph.transaction_external_containers,
@@ -900,17 +914,13 @@ impl GeometryFingerprint {
                 &graph.transaction_external_aggregate_children,
             )
             && self.owner_points.len() == selected.len()
-            && self
-                .owner_points
-                .iter()
-                .zip(selected)
-                .all(
-                    |(saved, &node)| match (saved, graph.owner_node_point(node).ok()) {
-                        (Some(a), Some(point)) => a.same_state(&point.snapshot()),
-                        (None, None) => true,
-                        _ => false,
-                    },
-                )
+            && self.owner_points.iter().zip(selected).all(|(saved, node)| {
+                match (saved, graph.owner_node_point(node).ok()) {
+                    (Some(a), Some(point)) => a.same_state(&point.snapshot()),
+                    (None, None) => true,
+                    _ => false,
+                }
+            })
             && match (
                 &self.members,
                 graph

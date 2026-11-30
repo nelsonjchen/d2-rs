@@ -31,55 +31,82 @@ type HerdImage = Option<(Orientation, u64, BTreeSet<i64>, BTreeSet<i64>)>;
 /// and transposes read: the geometry fingerprint of the workspace graph (and
 /// of the owning arena when an owner session scores), the raw routing costs
 /// and every herd fence.
+#[derive(Default)]
 pub(super) struct QuietImage {
     graph: GeometryFingerprint,
     owner: Option<GeometryFingerprint>,
     costs: [u64; 3],
     herds: Vec<HerdImage>,
-    // The node ids each fingerprint covers.
-    graph_ids: Vec<NodeId>,
-    owner_ids: Option<Vec<NodeId>>,
 }
 
 /// Every arena node: a superset of the nodes a trial checkpoint covers, so
 /// an unchanged image proves every node unchanged.
-fn all_node_ids(graph: &ArenaGraph) -> Vec<NodeId> {
-    (0..graph.nodes.len())
-        .map(|index| NodeId(index as u32))
-        .collect()
+fn all_node_ids(count: usize) -> impl ExactSizeIterator<Item = NodeId> + Clone {
+    (0..count).map(|index| NodeId(index as u32))
 }
 
-fn herd_images(graph: &ArenaGraph) -> Vec<HerdImage> {
-    graph
-        .nodes
-        .iter()
-        .map(|node| {
-            node.herd_assignment.as_ref().map(|herd| {
-                (
-                    herd.orientation,
-                    herd.value.to_bits(),
-                    herd.same_side_paired.clone(),
-                    herd.opposite_side_paired.clone(),
-                )
-            })
+fn herd_images(graph: &ArenaGraph) -> impl ExactSizeIterator<Item = HerdImage> + '_ {
+    graph.nodes.iter().map(|node| {
+        node.herd_assignment.as_ref().map(|herd| {
+            (
+                herd.orientation,
+                herd.value.to_bits(),
+                herd.same_side_paired.clone(),
+                herd.opposite_side_paired.clone(),
+            )
         })
-        .collect()
+    })
 }
 
 impl QuietImage {
-    pub(super) fn capture(graph: &ArenaGraph, owner: Option<&ArenaGraph>) -> Self {
-        let graph_ids = all_node_ids(graph);
-        let owner_ids = owner.map(all_node_ids);
-        Self {
-            graph: graph.geometry_fingerprint_of(graph_ids.clone()),
-            owner: owner
-                .zip(owner_ids.clone())
-                .map(|(owner, ids)| owner.geometry_fingerprint_of(ids)),
-            costs: routing_cost_bits(graph),
-            herds: herd_images(graph),
-            graph_ids,
-            owner_ids,
+    pub(super) fn capture(&mut self, graph: &ArenaGraph, owner: Option<&ArenaGraph>) {
+        self.graph.capture(graph, all_node_ids(graph.nodes.len()));
+        if let Some(owner) = owner {
+            self.owner
+                .get_or_insert_with(GeometryFingerprint::default)
+                .capture(owner, all_node_ids(owner.nodes.len()));
+        } else {
+            self.owner = None;
         }
+        self.costs = routing_cost_bits(graph);
+        self.herds.clear();
+        self.herds.extend(herd_images(graph));
+
+        #[cfg(feature = "diagnostic-traces")]
+        if verify_image() {
+            assert!(
+                self.same(&Self::capture_eager(graph, owner)),
+                "reused sized optimizer image differs from the eager capture"
+            );
+        }
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn capture_eager(graph: &ArenaGraph, owner: Option<&ArenaGraph>) -> Self {
+        let fingerprint = |graph: &ArenaGraph| {
+            let ids: Vec<_> = all_node_ids(graph.nodes.len()).collect();
+            let mut saved = GeometryFingerprint::default();
+            saved.capture(graph, ids.iter().copied());
+            saved
+        };
+        Self {
+            graph: fingerprint(graph),
+            owner: owner.map(fingerprint),
+            costs: routing_cost_bits(graph),
+            herds: herd_images(graph).collect(),
+        }
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn same(&self, other: &Self) -> bool {
+        self.graph.same(&other.graph)
+            && match (&self.owner, &other.owner) {
+                (Some(a), Some(b)) => a.same(b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.costs == other.costs
+            && self.herds == other.herds
     }
 
     /// Whether an image captured now would equal this one, compared in place
@@ -99,33 +126,31 @@ impl QuietImage {
                     _ => false,
                 }
             })
-            && all_node_ids(graph) == self.graph_ids
-            && self.graph.matches_live_with(graph, &self.graph_ids)
-            && match (&self.owner, owner, &self.owner_ids) {
-                (Some(saved), Some(owner), Some(ids)) => {
-                    all_node_ids(owner) == *ids && saved.matches_live_with(owner, ids)
+            && self
+                .graph
+                .matches_live_with(graph, all_node_ids(graph.nodes.len()))
+            && match (&self.owner, owner) {
+                (Some(saved), Some(owner)) => {
+                    saved.matches_live_with(owner, all_node_ids(owner.nodes.len()))
                 }
-                (None, None, _) => true,
+                (None, None) => true,
                 _ => false,
             };
         #[cfg(feature = "diagnostic-traces")]
-        if verify() {
-            let image = Self::capture(graph, owner);
+        if verify_image() || verify() {
             assert_eq!(
                 unchanged,
-                self.graph.same(&image.graph)
-                    && match (&self.owner, &image.owner) {
-                        (Some(a), Some(b)) => a.same(b),
-                        (None, None) => true,
-                        _ => false,
-                    }
-                    && self.costs == image.costs
-                    && self.herds == image.herds,
+                self.same(&Self::capture_eager(graph, owner)),
                 "in-place sized quiet image comparison differs from a capture"
             );
         }
         unchanged
     }
+}
+
+#[cfg(feature = "diagnostic-traces")]
+fn verify_image() -> bool {
+    crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_SCORE_IMAGE")
 }
 
 #[derive(Clone, Copy, Default)]
@@ -208,4 +233,47 @@ pub(super) fn verify() -> bool {
 #[cfg(not(feature = "diagnostic-traces"))]
 pub(super) const fn verify() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Graph, Node, Point, Size};
+
+    #[test]
+    fn recaptured_image_tracks_dense_coverage_and_exact_owner_geometry() {
+        let mut input = Graph::default();
+        let node = input.add_node(Node::new(
+            "owner",
+            Size {
+                width: 20.0,
+                height: 30.0,
+            },
+        ));
+        let mut owner = ArenaGraph::from_input(&input);
+        let empty = ArenaGraph::from_input(&Graph::default());
+        let mut image = QuietImage::default();
+        let bound = owner.allocate_owner_node_point(Some(Point { x: 0.0, y: 0.0 }));
+        owner.bind_owner_node_point(node, bound.clone()).unwrap();
+        image.capture(&empty, Some(&owner));
+        assert!(image.matches(&empty, Some(&owner)));
+        assert!(!image.matches(&empty, None));
+        assert!(!image.matches(&empty, Some(&empty)));
+
+        let moved = Point { x: -0.0, y: 0.0 };
+        owner.write_owner_point(&bound, moved).unwrap();
+        assert!(!image.matches(&empty, Some(&owner)));
+        image.capture(&empty, Some(&owner));
+        assert!(image.matches(&empty, Some(&owner)));
+
+        let replacement = owner.allocate_owner_node_point(Some(moved));
+        owner.bind_owner_node_point(node, replacement).unwrap();
+        assert!(!image.matches(&empty, Some(&owner)));
+
+        image.capture(&empty, Some(&empty));
+        assert!(image.matches(&empty, Some(&empty)));
+        assert!(!image.matches(&empty, Some(&owner)));
+        image.capture(&empty, None);
+        assert!(image.matches(&empty, None));
+    }
 }
