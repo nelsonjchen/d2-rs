@@ -124,12 +124,23 @@ fn probe(
 ) -> Result<Resolved, String> {
     let bytes = d2_rs_export::prepare_image_asset_bytes(icon, mime_hint, bytes)
         .map_err(|error| source_error("probe", label, error))?;
-    // imageasset/probe.go probeRaster: rasterimage.Config validates the WebP
-    // container, including an animation's first frame, before any limit.
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        d2_rs_math::svg_image_config::webp_config(&bytes, None).map_err(|error| {
-            source_error("probe", label, format!("malformed WEBP image: {error}"))
-        })?;
+    // imageasset/probe.go probeRaster: rasterimage.Config validates every
+    // raster container before any limit: GIF framing through the trailer,
+    // JPEG EXIF orientation and frame header, and a WebP animation's first
+    // frame. prepare_image_asset_bytes has already checked PNG this way.
+    use d2_rs_math::svg_image_config as config;
+    let checked = match resource_mime(&bytes) {
+        "image/gif" => Some(("GIF", config::gif_config(&bytes, None))),
+        "image/jpeg" => Some(("JPEG", config::jpeg_config(&bytes, None))),
+        "image/webp" => Some(("WEBP", config::webp_config(&bytes, None))),
+        _ => None,
+    };
+    if let Some((format, Err(error))) = checked {
+        return Err(source_error(
+            "probe",
+            label,
+            format!("malformed {format} image: {error}"),
+        ));
     }
     validate_asset_bytes("resolved-image", &bytes)
         .map_err(|error| source_error("probe", label, error))?;
@@ -454,7 +465,12 @@ pub(super) fn load_inputs(
         if !seen.insert(icon) {
             continue;
         }
-        if icon.starts_with("data:") {
+        // d2cli/raster.go loads every case-insensitive data: URI through the
+        // scene resolver (imageasset classifySource uses hasPrefixFold).
+        if icon
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        {
             if inline_resolver.is_none() {
                 inline_resolver = Some(inline_image_resolver(base, max_decoded_pixels)?);
             }
@@ -511,6 +527,18 @@ mod tests {
         let expected = render("image/png");
         for mime in ["application/octet-stream", "image/x-png", "text/plain"] {
             assert_eq!(render(mime), expected, "{mime}");
+        }
+        // imageasset.classifySource matches the data: scheme case-insensitively.
+        for scheme in ["DATA", "Data"] {
+            let source =
+                format!("a: {{shape: image; icon: \"{scheme}:image/png;base64,{encoded}\"}}");
+            let output = render_source_format(
+                source.as_bytes(),
+                &["--engine=dagre".into()],
+                ExportFormat::Png,
+            )
+            .unwrap();
+            assert_eq!(output, expected, "{scheme}");
         }
         let encoded = base64::engine::general_purpose::STANDARD
             .encode(b"\x89PNG\r\n\x1a\nnot a complete image");
@@ -569,6 +597,37 @@ mod tests {
         std::fs::write(root.join("malformed.png"), b"not an image").unwrap();
         assert!(acquire("malformed.png", &root).is_err());
         assert!(acquire(".", &root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_gif_probe_validates_container_framing() {
+        // imageasset.probeRaster -> rasterimage.Config scans GIF blocks
+        // through the trailer even when bundling never decodes pixels.
+        let root = std::env::temp_dir().join(format!("d2-raster-gif-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let frame = base64::engine::general_purpose::STANDARD
+            .decode("R0lGODlhAgACAIAAAO5gIBh42CwAAAAAAgACAAACBATDEAUA")
+            .unwrap();
+        let mut valid = frame.clone();
+        valid.push(b';');
+        let mut truncated = frame.clone();
+        truncated.extend_from_slice(b",\0\0\0\0\x02\0\x02\0\0\x01\x04\x04\xc3");
+        for (bytes, expected) in [
+            (frame, Some("missing GIF trailer")),
+            (truncated, Some("truncated GIF sub-block data")),
+            (valid, None),
+        ] {
+            std::fs::write(root.join("asset.gif"), &bytes).unwrap();
+            match (acquire("./asset.gif", &root), expected) {
+                (Ok(Acquired::Data(_)), None) => {}
+                (Err(error), Some(detail)) => assert_eq!(
+                    error,
+                    format!("imageasset: probe \"./asset.gif\": malformed GIF image: {detail}")
+                ),
+                (other, _) => panic!("{expected:?}: {:?}", other.map(|_| ())),
+            }
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

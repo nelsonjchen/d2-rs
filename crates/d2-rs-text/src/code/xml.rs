@@ -2,24 +2,38 @@
 // Native execution of pinned Chroma v2.27.0 lexers/embedded XML definitions.
 // Sources: regexp.go LexerState.Iterator/Tokenise, mutators.go and emitters.go.
 // Copyright 2017 Alec Thomas. Rust translation Copyright 2026 Nelson Chen.
-use super::{Control, Token, WORD_CLASS, push, xml_lexers};
+use super::{Control, Token, push, unicode, xml_lexers};
 use fancy_regex::{Regex, RegexBuilder};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{collections::BTreeMap, fmt::Write, sync::OnceLock};
 #[path = "raku.rs"]
 mod raku;
 fn kind(name: &str) -> &'static str {
     super::chroma_style::token_name(name).unwrap_or_else(|| panic!("untranslated XML token {name}"))
 }
+
+/// Emits Unicode class items: spliced into an enclosing class, or bracketed.
+fn append_class(out: &mut String, items: &str, negated: bool, in_class: bool) {
+    if in_class && !negated {
+        out.push_str(items);
+        return;
+    }
+    out.push_str(if negated { "[^" } else { "[" });
+    out.push_str(items);
+    out.push(']');
+}
+
 /// Rewrites regexp2 (.NET-syntax) patterns into fancy-regex syntax.
 /// Escape- and class-aware: an escaped backslash is copied verbatim, `\b`
 /// inside a class stays a backspace, and characters that the Rust class
 /// parser treats as nesting/set operators (`[`, `&`, `~`, a leading `]`)
 /// are escaped inside classes where .NET reads them literally.
-fn translate(pattern: &str) -> String {
-    let word = WORD_CLASS;
-    let not_word = r"[^\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]";
-    let boundary = format!("(?:(?<={word})(?!{word})|(?<!{word})(?={word}))");
-    let nonboundary = format!("(?:(?<={word})(?={word})|(?<!{word})(?!{word}))");
+pub(super) fn translate(pattern: &str, tables: &unicode::Tables) -> String {
+    // Only escapes and classes are rewritten; plain patterns such as keyword
+    // alternations pass through.
+    if !pattern.contains(['\\', '[']) {
+        return optional_assertions(pattern.to_owned());
+    }
+    let word = tables.word_class;
     let mut out = String::with_capacity(pattern.len());
     let chars: Vec<char> = pattern.chars().collect();
     let mut in_class = false;
@@ -38,16 +52,34 @@ fn translate(pattern: &str) -> String {
             i += 1;
             match next {
                 // regexp2's Unicode word class: L, Mn, Nd, Pc and the joiners.
-                'w' => out.push_str(word),
-                'W' => out.push_str(not_word),
-                'd' => out.push_str(r"\p{Nd}"),
+                'w' | 'W' => append_class(&mut out, tables.word, next == 'W', in_class),
+                // A bare escape stays cheaper to parse than a bracketed class.
+                'd' if !in_class && tables.decimal == r"\d" => out.push_str(r"\d"),
+                'd' | 'D' => append_class(&mut out, tables.decimal, next == 'D', in_class),
                 'b' if in_class => out.push_str(r"\x08"),
-                'b' => out.push_str(&boundary),
-                'B' => out.push_str(&nonboundary),
+                'b' => write!(out, "(?:(?<={word})(?!{word})|(?<!{word})(?={word}))").unwrap(),
+                'B' => write!(out, "(?:(?<={word})(?={word})|(?<!{word})(?!{word}))").unwrap(),
+                'p' | 'P' if chars.get(i) == Some(&'{') => {
+                    let name = &chars[i + 1..];
+                    if let Some(end) = name.iter().position(|&ch| ch == '}') {
+                        if let Some(class) = tables.category(&name[..end]) {
+                            append_class(&mut out, class, next == 'P', in_class);
+                            i += end + 2;
+                            continue;
+                        }
+                    }
+                    out.push('\\');
+                    out.push(next);
+                }
+                // regexp2's escaped punctuation is literal, and both regex
+                // parsers read an escaped ASCII punctuation character the same
+                // way, except that fancy-regex gives \< and \> word-boundary
+                // semantics.
+                other if other.is_ascii_punctuation() && !matches!(other, '<' | '>') => {
+                    out.push('\\');
+                    out.push(other);
+                }
                 other if !other.is_ascii_alphanumeric() => {
-                    // regexp2's escaped punctuation is literal. In particular,
-                    // fancy-regex gives \< and \> word-boundary semantics.
-                    use std::fmt::Write;
                     write!(out, r"\x{{{:x}}}", other as u32).unwrap();
                 }
                 other => {
@@ -82,6 +114,16 @@ fn translate(pattern: &str) -> String {
             out.push(c);
         }
     }
+    optional_assertions(out)
+}
+
+/// regexp2 accepts an optional lookahead `(?=x)?`; fancy-regex needs it
+/// spelled as an alternation with the empty match.
+fn optional_assertions(out: String) -> String {
+    // Most patterns have no lookahead; skip compiling the rewrite for them.
+    if !out.contains("(?=") {
+        return out;
+    }
     static OPTIONAL_ASSERTION: OnceLock<regex::Regex> = OnceLock::new();
     OPTIONAL_ASSERTION
         .get_or_init(|| regex::Regex::new(r"\(\?=([^()]*)\)\?").unwrap())
@@ -111,9 +153,11 @@ enum Mutator {
     RakuReplace(Box<raku::Replacement>),
 }
 struct Rule {
-    // Compile lazily: a normal run attempts only a prefix of each state's rules.
+    // Translate and compile lazily: a normal run attempts only a prefix of
+    // each state's rules. `pattern` is the regexp2 source; `regex` holds one
+    // compiled form per unicode::Tables set.
     pattern: String,
-    regex: OnceLock<Matcher>,
+    regex: [OnceLock<Matcher>; 2],
     emitter: Option<Emitter>,
     mutators: Vec<Mutator>,
 }
@@ -302,10 +346,19 @@ impl Matcher {
     }
 }
 impl Rule {
-    fn regex(&self) -> &Matcher {
-        self.regex.get_or_init(|| {
-            Matcher::compile(&self.pattern)
-                .unwrap_or_else(|e| panic!("Chroma {}: {e}", self.pattern))
+    fn new(pattern: String, emitter: Option<Emitter>, mutators: Vec<Mutator>) -> Self {
+        Self {
+            pattern,
+            regex: Default::default(),
+            emitter,
+            mutators,
+        }
+    }
+    fn regex(&self, tables: &unicode::Tables) -> &Matcher {
+        let index = usize::from(tables.unicode17);
+        self.regex[index].get_or_init(|| {
+            let pattern = translate(&self.pattern, tables);
+            Matcher::compile(&pattern).unwrap_or_else(|e| panic!("Chroma {pattern}: {e}"))
         })
     }
 }
@@ -488,17 +541,12 @@ fn compile(source: &str) -> Compiled {
         let rules = rows
             .into_iter()
             .map(|row| {
-                let pattern = translate(row.attribute("pattern").unwrap_or(""));
+                let pattern = row.attribute("pattern").unwrap_or("");
                 let pattern = format!(r"(?{flags})\G(?:{pattern})");
                 let emitter = row.children().find_map(emitter);
                 let mut mutators = Vec::new();
                 mutations(row, &doc, &mut pending, &mut mutators);
-                Rule {
-                    pattern,
-                    regex: OnceLock::new(),
-                    emitter,
-                    mutators,
-                }
+                Rule::new(pattern, emitter, mutators)
             })
             .collect();
         states.insert(name, rules);
@@ -884,6 +932,7 @@ fn run_with_stack<'a>(
         std::borrow::Cow::Borrowed(source)
     };
     let reversed = std::cell::OnceCell::new();
+    let tables = unicode::tables(&text);
     let mut offset = 0;
     let mut tokens = Vec::new();
     while offset < end && stack.len() != 0 && control.check() {
@@ -894,7 +943,10 @@ fn run_with_stack<'a>(
                 return None;
             }
             // regexp.go matchRules treats a regexp2 match timeout as no match.
-            if let Some((end, groups)) = rule.regex().captures(text.as_ref(), offset, &reversed) {
+            if let Some((end, groups)) =
+                rule.regex(tables)
+                    .captures(text.as_ref(), offset, &reversed)
+            {
                 selected = Some((rule, end, groups));
                 break;
             }
@@ -950,7 +1002,8 @@ mod tests {
             (r"[^\W\d]", vec!["_", "\u{200c}", "é"]),
             (r"[\W\d]", vec!["1", "٣", "!"]),
         ] {
-            let regex = super::Regex::new(&super::translate(pattern)).unwrap();
+            let regex =
+                super::Regex::new(&super::translate(pattern, &super::unicode::UNICODE_17)).unwrap();
             let matches: Vec<_> = regex
                 .find_iter("1٣_\u{200c}é!")
                 .map(|result| result.unwrap().as_str())
@@ -965,8 +1018,11 @@ mod tests {
         for &(name, source) in super::xml_lexers::SOURCES {
             for (state, rules) in super::compile(source).states {
                 for rule in rules {
-                    if let Err(error) = super::Matcher::compile(&rule.pattern) {
-                        errors.push(format!("{name}.{state}: {}: {error}", rule.pattern));
+                    for tables in [&super::unicode::UNICODE_16, &super::unicode::UNICODE_17] {
+                        let pattern = super::translate(&rule.pattern, tables);
+                        if let Err(error) = super::Matcher::compile(&pattern) {
+                            errors.push(format!("{name}.{state}: {pattern}: {error}"));
+                        }
                     }
                 }
             }

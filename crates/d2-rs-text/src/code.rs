@@ -10,6 +10,7 @@ mod haxe;
 mod markdown;
 mod python;
 mod registry;
+mod unicode;
 mod xml;
 mod xml_lexers;
 use control::Control;
@@ -24,26 +25,43 @@ pub struct Token {
     pub value: String,
 }
 
-struct Rule {
-    regex: Regex,
-    kinds: &'static [&'static str],
+enum Rule {
+    Regex {
+        regex: Regex,
+        kinds: &'static [&'static str],
+    },
+    Keywords {
+        words: &'static [&'static str],
+        kind: &'static str,
+    },
 }
 
-// regexp2 v2.13.2 syntax/charclass.go: IsWordChar includes both join
-// controls and excludes the Mc and Me categories accepted by Rust \w.
-const WORD_CLASS: &str = r"[\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]";
-
 fn rule(pattern: &str, kinds: &'static [&'static str]) -> Rule {
-    // regexp2 unions class members before applying the outer negation.
-    // [^\W\d] therefore matches word characters other than decimal digits.
-    let pattern = pattern
-        .replace(r"[^\W\d]", r"[\p{L}\p{Mn}\p{Pc}\u{200c}\u{200d}]")
-        .replace(r"\w", WORD_CLASS);
-    Rule {
+    let pattern = xml::translate(pattern, &unicode::UNICODE_17);
+    Rule::Regex {
         regex: Regex::new(&format!(r"\A(?:{pattern})")).expect("pinned Chroma pattern"),
         kinds,
     }
 }
+
+fn keyword_at(tail: &str) -> Option<&str> {
+    // All keyword alternatives consist of ASCII word characters. After
+    // that prefix, apply the regexp2 word class used by the XML translator.
+    let end = tail
+        .bytes()
+        .position(|byte| !byte.is_ascii_alphanumeric() && byte != b'_')
+        .unwrap_or(tail.len());
+    if end == 0 {
+        return None;
+    }
+    if let Some(next) = tail[end..].chars().next() {
+        if !next.is_ascii() && unicode::is_word(&tail[end..end + next.len_utf8()]) {
+            return None;
+        }
+    }
+    Some(&tail[..end])
+}
+
 fn go_rules() -> &'static [Rule] {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| vec![
@@ -52,12 +70,29 @@ fn go_rules() -> &'static [Rule] {
         rule(r"//[^\s\n\r][^\n\r]*", &["CommentPreproc"]),
         rule(r"//[^\n\r]*", &["CommentSingle"]),
         rule(r"/(\\\n)?[*](.|\n)*?[*](\\\n)?/", &["CommentMultiline"]),
-        rule(r"(import|package)\b", &["KeywordNamespace"]),
-        rule(r"(var|func|struct|map|chan|type|interface|const)\b", &["KeywordDeclaration"]),
-        rule(r"(?:break|default|select|case|defer|go|else|goto|switch|fallthrough|if|range|continue|for|return)\b", &["Keyword"]),
-        rule(r"(true|false|iota|nil)\b", &["KeywordConstant"]),
-        rule(r"(uint|uint8|uint16|uint32|uint64|int|int8|int16|int32|int64|float|float32|float64|complex64|complex128|byte|rune|string|bool|error|uintptr|print|println|panic|recover|close|complex|real|imag|len|cap|append|copy|delete|new|make|clear|min|max)\b(\()", &["NameBuiltin", "Punctuation"]),
-        rule(r"(?:uint|uint8|uint16|uint32|uint64|int|int8|int16|int32|int64|float|float32|float64|complex64|complex128|byte|rune|string|bool|error|uintptr|any)\b", &["KeywordType"]),
+        Rule::Keywords { words: &["import", "package"], kind: "KeywordNamespace" },
+        Rule::Keywords {
+            words: &["var", "func", "struct", "map", "chan", "type", "interface", "const"],
+            kind: "KeywordDeclaration",
+        },
+        Rule::Keywords {
+            words: &[
+                "break", "default", "select", "case", "defer", "go", "else", "goto", "switch",
+                "fallthrough", "if", "range", "continue", "for", "return",
+            ],
+            kind: "Keyword",
+        },
+        Rule::Keywords { words: &["true", "false", "iota", "nil"], kind: "KeywordConstant" },
+        // The opening parenthesis guarantees the boundary after a builtin.
+        rule(r"(uint|uint8|uint16|uint32|uint64|int|int8|int16|int32|int64|float|float32|float64|complex64|complex128|byte|rune|string|bool|error|uintptr|print|println|panic|recover|close|complex|real|imag|len|cap|append|copy|delete|new|make|clear|min|max)(\()", &["NameBuiltin", "Punctuation"]),
+        Rule::Keywords {
+            words: &[
+                "uint", "uint8", "uint16", "uint32", "uint64", "int", "int8", "int16", "int32",
+                "int64", "float", "float32", "float64", "complex64", "complex128", "byte", "rune",
+                "string", "bool", "error", "uintptr", "any",
+            ],
+            kind: "KeywordType",
+        },
         rule(r"\d+i", &["LiteralNumber"]),
         rule(r"\d+\.\d*([Ee][-+]\d+)?i", &["LiteralNumber"]),
         rule(r"\.\d+([Ee][-+]\d+)?i", &["LiteralNumber"]),
@@ -81,7 +116,15 @@ fn expression_rules() -> &'static [Rule] {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| vec![
         rule(r"\s+", &["TextWhitespace"]),
-        rule(r"(range|if|else|while|with|template|end|true|false|nil|and|call|html|index|js|len|not|or|print|printf|println|urlquery|eq|ne|lt|le|gt|ge|block|break|continue|define|slice)\b", &["Keyword"]),
+        Rule::Keywords {
+            words: &[
+                "range", "if", "else", "while", "with", "template", "end", "true", "false", "nil",
+                "and", "call", "html", "index", "js", "len", "not", "or", "print", "printf",
+                "println", "urlquery", "eq", "ne", "lt", "le", "gt", "ge", "block", "break",
+                "continue", "define", "slice",
+            ],
+            kind: "Keyword",
+        },
         rule(r"\||:?=|,", &["Operator"]),
         rule(r"[$]?[^\W\d]\w*", &["NameOther"]),
         rule(r"\$|[$]?\.(?:[^\W\d]\w*)?", &["NameAttribute"]),
@@ -118,19 +161,30 @@ fn match_rule(
     tokens: &mut Vec<Token>,
     control: &mut Control<'_>,
 ) -> Option<usize> {
+    let tail = &source[offset..];
+    let mut keyword = None;
     for rule in rules {
         if !control.check() {
             return None;
         }
-        let Some(captures) = rule.regex.captures(&source[offset..]) else {
+        let (regex, kinds) = match *rule {
+            Rule::Regex { ref regex, kinds } => (regex, kinds),
+            Rule::Keywords { words, kind } => {
+                if let Some(value) = *keyword.get_or_insert_with(|| keyword_at(tail)) {
+                    if words.contains(&value) {
+                        push(tokens, kind, value, control);
+                        return Some(offset + value.len());
+                    }
+                }
+                continue;
+            }
+        };
+        let Some(captures) = regex.captures(tail) else {
             continue;
         };
         let matched = captures.get(0).unwrap();
-        if matched.start() != 0 {
-            continue;
-        }
-        for (index, kind) in rule.kinds.iter().enumerate() {
-            let value = if rule.kinds.len() == 1 {
+        for (index, kind) in kinds.iter().enumerate() {
+            let value = if kinds.len() == 1 {
                 matched.as_str()
             } else {
                 captures.get(index + 1).map_or("", |m| m.as_str())
@@ -498,6 +552,63 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn regexp2_keyword_boundaries_use_chromas_word_class() {
+        // regexp2 v2.13.2 syntax/charclass.go: IsWordChar.
+        for (suffix, boundary) in [
+            ('\u{0903}', true),
+            ('\u{20dd}', true),
+            ('\u{2160}', true),
+            ('x', false),
+            ('\u{0301}', false),
+            ('\u{200c}', false),
+            ('\u{200d}', false),
+            ('\u{10940}', false),
+        ] {
+            for (language, source, keyword) in [
+                ("go", format!("return{suffix}"), "return"),
+                ("go-text-template", format!("{{{{if{suffix}}}}}"), "if"),
+                ("go", format!("`{{{{if{suffix}}}}}`"), "if"),
+                ("python", format!("return{suffix}"), "return"),
+                ("sql", format!("select{suffix}"), "select"),
+            ] {
+                let tokens = tokenize(language, &source).unwrap();
+                assert_eq!(
+                    tokens
+                        .iter()
+                        .any(|t| t.kind == "Keyword" && t.value == keyword),
+                    boundary,
+                    "{language}: {source:?}: {tokens:?}"
+                );
+                assert_eq!(
+                    tokens.iter().map(|t| t.value.as_str()).collect::<String>(),
+                    source
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn haskell_categories_follow_go_unicode_17() {
+        // Chroma v2.27.0 lexers/embedded/haskell.xml: Lu, Ll and \d.
+        for (source, kind) in [
+            ("\u{16ea0}", "KeywordType"),
+            ("\u{16ebb}", "NameFunction"),
+            ("\u{11de0}", "LiteralNumberInteger"),
+            ("\u{0295}", "Error"),
+        ] {
+            assert_eq!(
+                tokenize("haskell", source).unwrap(),
+                [Token {
+                    kind,
+                    value: source.into(),
+                }],
+                "{source:?}"
+            );
+        }
+    }
+
     #[test]
     fn token_line_boundaries_keep_empty_groups_and_drop_newline_tails() {
         let tokens = vec![

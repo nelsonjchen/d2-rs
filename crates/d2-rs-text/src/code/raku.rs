@@ -66,12 +66,7 @@ impl Replacement {
         } else {
             Emitter::Token(self.token)
         };
-        Rule {
-            pattern: format!(r"\G(?:{})", translate(&pattern)),
-            regex: OnceLock::new(),
-            emitter: Some(emitter),
-            mutators: Vec::new(),
-        }
+        Rule::new(format!(r"\G(?:{pattern})"), Some(emitter), Vec::new())
     }
 }
 // Go's RegexLexer shares its compiled rule table across Tokenise calls,
@@ -128,12 +123,12 @@ impl Runtime {
         Some(())
     }
 }
-fn names(rule: &Rule) -> Vec<String> {
+fn names(rule: &Rule, tables: &unicode::Tables) -> Vec<String> {
     let mut names = Vec::new();
     let mut append = |regex: &Regex| {
         names.extend(regex.capture_names().skip(1).map(|n| n.map(str::to_owned)));
     };
-    match rule.regex() {
+    match rule.regex(tables) {
         Matcher::Direct(regex) => append(regex),
         Matcher::Behind { assertions, rest } => {
             for (regex, _) in assertions {
@@ -168,6 +163,7 @@ pub(super) fn run(
         ..Runtime::default()
     };
     let reversed = std::cell::OnceCell::new();
+    let tables = unicode::tables(source);
     let mut offset = 0;
     let mut tokens = Vec::new();
     while offset < source.len() && !runtime.stack.is_empty() && control.check() {
@@ -192,7 +188,7 @@ pub(super) fn run(
                 None
             };
             let rule = replacement.map_or(base, |r| r.0.as_ref());
-            if let Some((end, groups)) = rule.regex().captures(source, offset, &reversed) {
+            if let Some((end, groups)) = rule.regex(tables).captures(source, offset, &reversed) {
                 selected = Some((rule, replacement.map(|r| &r.1), end, groups));
                 break;
             }
@@ -200,7 +196,7 @@ pub(super) fn run(
         if let Some((rule, replacement, end, captures)) = selected {
             offset = end;
             let mut groups: Vec<String> = captures.iter().map(|g| g.to_string()).collect();
-            let names = names(rule);
+            let names = names(rule, tables);
             let mut named: BTreeMap<String, String> = names
                 .iter()
                 .cloned()

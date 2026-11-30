@@ -10,17 +10,7 @@ struct Rule {
     delegate: u8,
 }
 fn compile(pattern: &str, kinds: Vec<&'static str>, grouped: bool, delegate: u8) -> Rule {
-    let word = r"[\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]";
-    let nonword = r"[^\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]";
-    let boundary = format!("(?:(?<={word})(?!{word})|(?<!{word})(?={word}))");
-    let pattern = pattern
-        .replace(r"\w", word)
-        .replace(r"\W", nonword)
-        .replace(r"\b", &boundary)
-        .replace(r"\!", "!")
-        .replace(r"\@", "@")
-        .replace(r"\:", ":")
-        .replace(r"\?", "?");
+    let pattern = super::xml::translate(pattern, &super::unicode::UNICODE_17);
     let pattern = format!(r"(?m)\G(?:{pattern})");
     let regex = RegexBuilder::new(&pattern)
         .build()

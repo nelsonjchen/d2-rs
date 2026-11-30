@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Native translation of Chroma v2.27.0 Python RegexLexer state execution.
-use super::{Control, Token, push};
+use super::{Control, Token, push, unicode, xml};
 use regex::Regex;
 use std::{collections::BTreeMap, sync::OnceLock};
 #[path = "python_rules.rs"]
@@ -20,17 +20,24 @@ struct Compiled {
     /// Compiled on first attempt: a lexer run tries only a prefix of each
     /// state's rules, so compiling every pinned rule up front is pure
     /// per-process startup cost.
-    regex: OnceLock<Regex>,
+    /// One compiled form per unicode::Tables set.
+    regex: [OnceLock<Regex>; 2],
 }
 impl Compiled {
-    fn regex(&self) -> &Regex {
-        self.regex.get_or_init(|| {
+    fn regex(&self, tables: &unicode::Tables) -> &Regex {
+        let index = usize::from(tables.unicode17);
+        self.regex[index].get_or_init(|| {
             let definition = self.definition;
             let name = self.name;
-            let pattern = definition.pattern.replace(r"\w", r"[\p{L}\p{Mn}\p{Nd}\p{Pc}\u{200c}\u{200d}]");
+            let pattern = xml::translate(definition.pattern, tables);
             let pattern = if definition.boundary {
-                format!(r"\A(?m:({pattern})(?:\z|[^\p{{L}}\p{{Mn}}\p{{Nd}}\p{{Pc}}\u{{200c}}\u{{200d}}]))")
-            } else { format!(r"\A(?m:{pattern})") };
+                // These keyword rules end in a word character. Match the
+                // following non-word character without including it in the token.
+                let word = tables.word;
+                format!(r"\A(?m:({pattern})(?:\z|[^{word}]))")
+            } else {
+                format!(r"\A(?m:{pattern})")
+            };
             Regex::new(&pattern).unwrap_or_else(|error| panic!("Python {name}: {pattern}: {error}"))
         })
     }
@@ -48,7 +55,7 @@ fn states() -> &'static BTreeMap<&'static str, Vec<Compiled>> {
                         .map(|definition| Compiled {
                             name,
                             definition,
-                            regex: OnceLock::new(),
+                            regex: Default::default(),
                         })
                         .collect(),
                 )
@@ -58,6 +65,7 @@ fn states() -> &'static BTreeMap<&'static str, Vec<Compiled>> {
 }
 pub(super) fn tokenize(source: &str, control: &mut Control<'_>) -> Vec<Token> {
     let states = states();
+    let tables = unicode::tables(source);
     let mut stack = vec![vec!["root"]];
     let mut offset = 0;
     let mut tokens = Vec::new();
@@ -77,7 +85,7 @@ pub(super) fn tokenize(source: &str, control: &mut Control<'_>) -> Vec<Token> {
                 if rule.definition.anchor == 1 && offset != 0 && !source[..offset].ends_with('\n') {
                     continue;
                 }
-                let Some(captures) = rule.regex().captures(&source[offset..]) else {
+                let Some(captures) = rule.regex(tables).captures(&source[offset..]) else {
                     continue;
                 };
                 selected = Some((rule, captures));
@@ -123,7 +131,8 @@ mod tests {
     fn every_pinned_rule_compiles() {
         for rules in super::states().values() {
             for rule in rules {
-                rule.regex();
+                rule.regex(&super::unicode::UNICODE_16);
+                rule.regex(&super::unicode::UNICODE_17);
             }
         }
     }

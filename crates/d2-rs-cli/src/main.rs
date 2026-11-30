@@ -753,7 +753,11 @@ fn svg_image_hrefs(svg: &[u8]) -> Vec<String> {
             continue;
         };
         let href = String::from_utf8_lossy(&unescape_html(href.as_bytes())).into_owned();
-        if !href.starts_with("data:") && seen.insert(href.clone()) {
+        // imgbundler.go skips data: hrefs with strings.EqualFold.
+        let inline = href
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"));
+        if !inline && seen.insert(href.clone()) {
             hrefs.push(href);
         }
     }
@@ -946,7 +950,11 @@ fn validate_asset_bytes(source: &str, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn validate_data_uri_asset(source: &str) -> Result<(), String> {
-    let Some(payload) = source.strip_prefix("data:") else {
+    let Some(payload) = source
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .map(|_| &source[5..])
+    else {
         return Ok(());
     };
     let Some(separator) = payload.find(',') else {
