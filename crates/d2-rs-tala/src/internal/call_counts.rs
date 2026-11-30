@@ -132,6 +132,14 @@ pub(crate) enum Counter {
     SizelessCompactionVerified,
     ObstructionSweepBufferReuse,
     ObstructionSweepBufferGrowth,
+    #[cfg(not(target_arch = "wasm32"))]
+    SwapBaseScoreReuse,
+    #[cfg(not(target_arch = "wasm32"))]
+    SwapBaseScoreVerified,
+    #[cfg(not(target_arch = "wasm32"))]
+    TransposeWrapReuse,
+    #[cfg(not(target_arch = "wasm32"))]
+    TransposeWrapVerified,
 }
 const NAMES: &[&str] = &[
     "sized_optimize",
@@ -244,6 +252,14 @@ const NAMES: &[&str] = &[
     "sizeless_compaction_verified",
     "obstruction_sweep_buffer_reuse",
     "obstruction_sweep_buffer_growth",
+    #[cfg(not(target_arch = "wasm32"))]
+    "swap_base_score_reuse",
+    #[cfg(not(target_arch = "wasm32"))]
+    "swap_base_score_verified",
+    #[cfg(not(target_arch = "wasm32"))]
+    "transpose_wrap_reuse",
+    #[cfg(not(target_arch = "wasm32"))]
+    "transpose_wrap_verified",
 ];
 static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 

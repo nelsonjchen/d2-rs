@@ -56,6 +56,52 @@ impl SwapTrialBaseline {
     }
 }
 
+/// Reuse the base crossing count and the score cache key while swap trials
+/// return to the same geometry. This session is local to one stable-structure
+/// swap pass. Aggregate endpoints and sequence steps have additional
+/// projected geometry, so those graphs use the ordinary scorer.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct SwapBaseScore {
+    boxes: Vec<Option<[u64; 4]>>,
+    entry: Option<(u64, [u64; 3], usize)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SwapBaseScore {
+    fn boxes(graph: &ArenaGraph) -> impl Iterator<Item = Option<[u64; 4]>> + '_ {
+        graph.nodes.iter().enumerate().map(|(index, node)| {
+            graph.position(NodeId(index as u32)).map(|position| {
+                [
+                    position.x.to_bits(),
+                    position.y.to_bits(),
+                    node.rect.size.width.to_bits(),
+                    node.rect.size.height.to_bits(),
+                ]
+            })
+        })
+    }
+
+    fn routing_bits(graph: &ArenaGraph) -> [u64; 3] {
+        let (port, turn, crossing) = graph.raw_routing_costs();
+        [port.to_bits(), turn.to_bits(), crossing.to_bits()]
+    }
+
+    fn lookup(&self, graph: &ArenaGraph) -> Option<(f64, usize)> {
+        let (key, routing, crossings) = self.entry?;
+        if Self::routing_bits(graph) == routing && self.boxes.iter().copied().eq(Self::boxes(graph))
+        {
+            // The score map retains Go's cache semantics, even if another
+            // scoring path has cleared it since this base was recorded.
+            return graph
+                .cost_cache
+                .lookup_edge_length(key)
+                .map(|score| (score, crossings));
+        }
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ActiveMirrorNode {
     Stable(NodeId),
@@ -2181,6 +2227,48 @@ impl ArenaGraph {
         score
     }
 
+    // Keep the memo machinery out of the ordinary swap loop. Small graphs
+    // and graphs with projected endpoints use the scorer directly.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    fn memoized_swap_baseline(
+        &mut self,
+        node: NodeId,
+        base: &mut SwapBaseScore,
+    ) -> (f64, f64, usize) {
+        if let Some((score, crossings)) = base.lookup(self) {
+            #[cfg(feature = "diagnostic-traces")]
+            {
+                use crate::internal::{call_counts, trace_env_enabled};
+                call_counts::count!(SwapBaseScoreReuse);
+                let verify = trace_env_enabled("D2RS_VERIFY_SWAP_BASE_SCORE");
+                if verify || swap_session_verify::enabled() {
+                    let full = self.global_swap_edge_length_with(Some(true));
+                    if verify {
+                        let full_crossings = self.global_edge_crossings();
+                        assert_eq!(score.to_bits(), full.to_bits(), "swap base score");
+                        assert_eq!(crossings, full_crossings, "swap base crossings");
+                        call_counts::count!(SwapBaseScoreVerified);
+                    }
+                }
+            }
+            return (score, self.swap_local_edge_length(node), crossings);
+        }
+        let entry = self
+            .restored_direction_score_key()
+            .map(|key| (key, SwapBaseScore::routing_bits(self)));
+        let score = self.global_swap_edge_length_with(Some(true));
+        let local = self.swap_local_edge_length(node);
+        let crossings = self.global_edge_crossings();
+        if let Some((key, routing)) = entry {
+            base.boxes.clear();
+            base.boxes.extend(SwapBaseScore::boxes(self));
+            base.entry = Some((key, routing, crossings));
+        }
+        (score, local, crossings)
+    }
+
     /// Evaluates one `Nodes.SwapOptimize` transaction. TALA creates the
     /// transaction with `AffectContainers`, so swapping two descendants also
     /// refits their ordinary containers before overlap validation and scoring.
@@ -2501,6 +2589,19 @@ impl ArenaGraph {
             );
         }
         let mut swap_made = false;
+        // Below the whole-graph scorer's single-worker cutoff, comparing
+        // every arena box can cost more than rescoring the small graph.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut base_score = (nodes.len() > 10
+            && self.clusters.is_empty()
+            && self.sequences.is_empty()
+            && self.cost_cache.edge_length_cache_enabled()
+            && !crate::internal::trace_env_enabled("TALA_TRACE_DISABLE_EDGE_CACHE")
+            && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_LENGTH_CACHE")
+            && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_LENGTH_CACHE_ORDER")
+            && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_LENGTH_TERMS")
+            && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_CROSSINGS"))
+        .then(SwapBaseScore::default);
         for node in nodes.iter().copied() {
             if crate::internal::trace_env_value("TALA_TRACE_SWAP_PRE").is_some_and(|target| {
                 target == "all" || target == self.nodes[node.0 as usize].tala_id.to_string()
@@ -2530,8 +2631,20 @@ impl ArenaGraph {
             {
                 continue;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let (current_global, current_local, current_crossings) =
+                if let Some(base) = &mut base_score {
+                    self.memoized_swap_baseline(node, base)
+                } else {
+                    let score = self.global_swap_edge_length_with(Some(true));
+                    let local = self.swap_local_edge_length(node);
+                    (score, local, self.global_edge_crossings())
+                };
+            #[cfg(target_arch = "wasm32")]
             let current_global = self.global_swap_edge_length_with(Some(true));
+            #[cfg(target_arch = "wasm32")]
             let current_local = self.swap_local_edge_length(node);
+            #[cfg(target_arch = "wasm32")]
             let current_crossings = self.global_edge_crossings();
             if crate::internal::trace_env_value("TALA_TRACE_SWAP_SCORE").is_some_and(|target| {
                 target == "all" || target == self.nodes[node.0 as usize].tala_id.to_string()
@@ -2667,6 +2780,10 @@ impl ArenaGraph {
                 // pointers; refresh flattened projected offsets before the
                 // next node's global score observes that committed state.
                 self.reconcile_projected_offsets_after_rollback();
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(base) = &mut base_score {
+                    base.entry = None;
+                }
                 #[cfg(feature = "diagnostic-traces")]
                 if swap_session_verify::enabled() {
                     swap_session_verify::invalidate_base();
@@ -3334,6 +3451,11 @@ impl ArenaGraph {
             aliased_children(&self.transaction_external_container_children);
         let mut original_aliased_aggregate_children =
             aliased_children(&self.transaction_external_aggregate_children);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut container_wraps = super::transactions::TransposeContainerWraps::new(
+            self,
+            &original_aliased_external_children,
+        );
         let mut original_projected_adjacent_overrides = self.sized_adjacent_overrides.clone();
         let mut original_projected_edge_abductions = self.sized_edge_abductions.clone();
         // Copy the two largest projection maps into this thread's retained
@@ -3442,6 +3564,16 @@ impl ArenaGraph {
             // The old call to reposition_ordinary_containers() synchronized
             // clusters/sequences too early and could make a rejected
             // transpose appear to have a different vessel/member geometry.
+            #[cfg(not(target_arch = "wasm32"))]
+            if pre_flip_graph.is_some() || trial_error.is_some() {
+                container_wraps = None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let refit_valid = match container_wraps.as_mut() {
+                Some(wraps) => self.reposition_transpose_containers(true, wraps),
+                None => self.reposition_ordinary_containers_without_sync_sequential(),
+            };
+            #[cfg(target_arch = "wasm32")]
             let refit_valid = self.reposition_ordinary_containers_without_sync_sequential();
             let external_containers_valid =
                 refit_valid && self.transaction_external_containers_are_valid();
@@ -3765,7 +3897,11 @@ impl ArenaGraph {
         };
         for moved in transpose_nodes {
             self.rotate_around(moved, center, rotations, local_edge_score);
-            self.transpose_cluster_only_flip(moved, &mut owner_session)?;
+            let _replacement = self.transpose_cluster_only_flip(moved, &mut owner_session)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if _replacement.is_some() {
+                container_wraps = None;
+            }
         }
         if crate::internal::trace_env_enabled("TALA_TRACE_TRANSPOSE_RESULT") {
             eprintln!(
@@ -3780,6 +3916,13 @@ impl ArenaGraph {
                     .collect::<Vec<_>>()
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(wraps) = container_wraps.as_mut() {
+            let _ = self.reposition_transpose_containers(false, wraps);
+        } else {
+            self.reposition_ordinary_containers_without_sync();
+        }
+        #[cfg(target_arch = "wasm32")]
         self.reposition_ordinary_containers_without_sync();
         self.sync_clusters_after_container_refit();
         self.sync_sequences();
@@ -3848,6 +3991,8 @@ pub(super) struct TransposeRollbackBuffers;
 impl Drop for TransposeRollbackBuffers {
     fn drop(&mut self) {
         drop(TRANSPOSE_ROLLBACK_MAPS.take());
+        #[cfg(not(target_arch = "wasm32"))]
+        super::transactions::TransposeContainerWraps::release_scratch();
     }
 }
 

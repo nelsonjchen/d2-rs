@@ -27,6 +27,132 @@ fn size_bits(size: Size) -> (u64, u64) {
     (size.width.to_bits(), size.height.to_bits())
 }
 
+/// The last projected wrap for each container in one stable transpose.
+/// The child entries that refits can replace with full node copies are
+/// excluded, since their non-geometric inputs can change within the trial.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct TransposeContainerWraps(Vec<ExternalWrapEntry>);
+
+#[cfg(not(target_arch = "wasm32"))]
+type WrapGeometry = (i64, (u64, u64), (u64, u64));
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wrap_geometry(node: &ArenaNode) -> Option<WrapGeometry> {
+    Some((
+        node.tala_id,
+        point_bits(node.position?),
+        size_bits(node.rect.size),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ExternalWrapEntry {
+    parent: Option<WrapGeometry>,
+    children: Vec<WrapGeometry>,
+    output: Option<(Size, Point, Point)>,
+    has_replaced_children: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static TRANSPOSE_WRAPS: std::cell::Cell<Vec<ExternalWrapEntry>> =
+        const { std::cell::Cell::new(Vec::new()) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TransposeContainerWraps {
+    #[inline(never)]
+    pub(super) fn new(graph: &ArenaGraph, aliases: &[(i64, usize, ArenaNode)]) -> Option<Self> {
+        if graph.transaction_external_containers.is_empty()
+            || graph.transaction_external_container_children.is_empty()
+        {
+            return None;
+        }
+        let mut entries = TRANSPOSE_WRAPS.take();
+        entries.resize_with(
+            graph
+                .transaction_external_containers
+                .len()
+                .max(entries.len()),
+            ExternalWrapEntry::default,
+        );
+        for (entry, container) in entries
+            .iter_mut()
+            .zip(&graph.transaction_external_containers)
+        {
+            entry.parent = None;
+            // The rollback journal follows the map's sorted key order.
+            entry.has_replaced_children = aliases
+                .binary_search_by_key(&container.tala_id, |&(parent, _, _)| parent)
+                .is_ok();
+        }
+        Some(Self(entries))
+    }
+
+    pub(super) fn release_scratch() {
+        drop(TRANSPOSE_WRAPS.take());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TransposeContainerWraps {
+    fn drop(&mut self) {
+        // Retain scratch across transposes without giving it graph lifetime.
+        TRANSPOSE_WRAPS.set(std::mem::take(&mut self.0));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ExternalWrapEntry {
+    #[inline(never)]
+    fn wrap(
+        &mut self,
+        container: &ArenaNode,
+        children: &[ArenaNode],
+        current: Point,
+        bounds: impl FnOnce() -> Option<(Size, Point, Point)>,
+    ) -> Option<(Size, Point, Point)> {
+        let parent = (
+            container.tala_id,
+            point_bits(current),
+            size_bits(container.rect.size),
+        );
+        if self.parent == Some(parent)
+            && self.children.len() == children.len()
+            && self
+                .children
+                .iter()
+                .zip(children)
+                .all(|(&old, child)| Some(old) == wrap_geometry(child))
+        {
+            #[cfg(feature = "diagnostic-traces")]
+            {
+                crate::internal::call_counts::count!(TransposeWrapReuse);
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_TRANSPOSE_WRAP") {
+                    let reference = bounds();
+                    let geometry_bits =
+                        |(size, low, high)| (size_bits(size), point_bits(low), point_bits(high));
+                    assert_eq!(self.output.map(geometry_bits), reference.map(geometry_bits));
+                    crate::internal::call_counts::count!(TransposeWrapVerified);
+                }
+            }
+            return self.output;
+        }
+        self.children.clear();
+        let all_positioned = children.iter().all(|child| {
+            let Some(geometry) = wrap_geometry(child) else {
+                return false;
+            };
+            self.children.push(geometry);
+            true
+        });
+        self.parent = all_positioned.then_some(parent);
+        self.output = bounds();
+        self.output
+    }
+}
+
 /// How many recent fixpoints each projection memo keeps.
 const PROJECTION_MEMO_ENTRIES: usize = 32;
 
@@ -6759,18 +6885,42 @@ impl ArenaGraph {
     /// rejects as soon as a wrapped container is invalid, before a later
     /// parent can move that container and make the final graph look valid.
     pub(super) fn reposition_ordinary_containers_without_sync_sequential(&mut self) -> bool {
-        self.reposition_ordinary_containers_with_sync_and_validation(false, true)
+        self.reposition_ordinary_containers_with_sync_and_validation::<false>(
+            false,
+            true,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    pub(super) fn reposition_transpose_containers(
+        &mut self,
+        validate_each_step: bool,
+        wraps: &mut TransposeContainerWraps,
+    ) -> bool {
+        self.reposition_ordinary_containers_with_sync_and_validation::<true>(
+            false,
+            validate_each_step,
+            Some(wraps),
+        )
     }
 
     fn reposition_ordinary_containers_with_sync(&mut self, sync_aggregates: bool) {
-        let _ =
-            self.reposition_ordinary_containers_with_sync_and_validation(sync_aggregates, false);
+        let _ = self.reposition_ordinary_containers_with_sync_and_validation::<false>(
+            sync_aggregates,
+            false,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        );
     }
 
-    fn reposition_ordinary_containers_with_sync_and_validation(
+    fn reposition_ordinary_containers_with_sync_and_validation<const CACHE_WRAPS: bool>(
         &mut self,
         sync_aggregates: bool,
         validate_external_each_step: bool,
+        #[cfg(not(target_arch = "wasm32"))] wraps: Option<&mut TransposeContainerWraps>,
     ) -> bool {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(RefitContainers);
@@ -6889,7 +7039,19 @@ impl ArenaGraph {
                 .map(|node| (node.position, node.rect.size))
                 .collect::<Vec<_>>()
         });
-        if !self.reposition_external_containers(validate_external_each_step) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let external_valid = if CACHE_WRAPS {
+            self.reposition_external_containers_filtered::<true>(
+                validate_external_each_step,
+                None,
+                wraps,
+            )
+        } else {
+            self.reposition_external_containers(validate_external_each_step)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let external_valid = self.reposition_external_containers(validate_external_each_step);
+        if !external_valid {
             return false;
         }
         for container in containers {
@@ -7329,7 +7491,12 @@ impl ArenaGraph {
     }
 
     fn reposition_external_containers(&mut self, validate_each_step: bool) -> bool {
-        self.reposition_external_containers_filtered(validate_each_step, None)
+        self.reposition_external_containers_filtered::<false>(
+            validate_each_step,
+            None,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )
     }
 
     fn reposition_external_containers_for_changed_geometry(
@@ -7337,13 +7504,19 @@ impl ArenaGraph {
         validate_each_step: bool,
         changed_tala_ids: &BTreeSet<i64>,
     ) -> bool {
-        self.reposition_external_containers_filtered(validate_each_step, Some(changed_tala_ids))
+        self.reposition_external_containers_filtered::<false>(
+            validate_each_step,
+            Some(changed_tala_ids),
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )
     }
 
-    fn reposition_external_containers_filtered(
+    fn reposition_external_containers_filtered<const CACHE_WRAPS: bool>(
         &mut self,
         validate_each_step: bool,
         changed_tala_ids: Option<&BTreeSet<i64>>,
+        #[cfg(not(target_arch = "wasm32"))] mut wraps: Option<&mut TransposeContainerWraps>,
     ) -> bool {
         if crate::internal::trace_env_enabled("TALA_TRACE_GRID_CARRIERS") {
             let target_ids = [1_149_337_423_i64, 1_782_109_120_i64];
@@ -7566,38 +7739,53 @@ impl ArenaGraph {
                 .transaction_external_container_children
                 .get(&tala_id)
                 .and_then(|children| {
-                    let (mut top_left, mut bottom_right) =
-                        Self::fixed_external_node_bounds(children)?;
-                    let wide_automatic = self.transaction_external_containers[index]
-                        .needs_automatic_caption_room(children.iter());
-                    for child in children {
-                        let Some(label_size) = child.label_size else {
-                            continue;
-                        };
-                        let Some(position) = child.position else {
-                            continue;
-                        };
-                        if position.x != top_left.x
-                            && position.x + child.rect.size.width != bottom_right.x
-                        {
-                            continue;
+                    let bounds = || {
+                        let (mut top_left, mut bottom_right) =
+                            Self::fixed_external_node_bounds(children)?;
+                        let wide_automatic = self.transaction_external_containers[index]
+                            .needs_automatic_caption_room(children.iter());
+                        for child in children {
+                            let Some(label_size) = child.label_size else {
+                                continue;
+                            };
+                            let Some(position) = child.position else {
+                                continue;
+                            };
+                            if position.x != top_left.x
+                                && position.x + child.rect.size.width != bottom_right.x
+                            {
+                                continue;
+                            }
+                            if child.needs_centered_label_width(wide_automatic) {
+                                let overhang = (label_size.width - child.rect.size.width) * 0.5;
+                                top_left.x = top_left.x.min((position.x - overhang).floor());
+                                bottom_right.x = bottom_right
+                                    .x
+                                    .max((position.x + child.rect.size.width + overhang).ceil());
+                            }
                         }
-                        if child.needs_centered_label_width(wide_automatic) {
-                            let overhang = (label_size.width - child.rect.size.width) * 0.5;
-                            top_left.x = top_left.x.min((position.x - overhang).floor());
-                            bottom_right.x = bottom_right
-                                .x
-                                .max((position.x + child.rect.size.width + overhang).ceil());
-                        }
+                        Some((
+                            Size {
+                                width: bottom_right.x - top_left.x,
+                                height: bottom_right.y - top_left.y,
+                            },
+                            top_left,
+                            bottom_right,
+                        ))
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if CACHE_WRAPS
+                        && let Some(wraps) = wraps.as_deref_mut()
+                        && !wraps.0[index].has_replaced_children
+                    {
+                        return wraps.0[index].wrap(
+                            &self.transaction_external_containers[index],
+                            children,
+                            current_position,
+                            bounds,
+                        );
                     }
-                    Some((
-                        Size {
-                            width: bottom_right.x - top_left.x,
-                            height: bottom_right.y - top_left.y,
-                        },
-                        top_left,
-                        bottom_right,
-                    ))
+                    bounds()
                 })
             else {
                 continue;
@@ -8509,6 +8697,18 @@ impl ArenaGraph {
         direction_penalty: bool,
     ) -> f64 {
         self.global_sized_edge_length_with_direction_mode(direction_penalty, true, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn restored_direction_score_key(&self) -> Option<u64> {
+        self.edge_length_state_key(
+            &self.graph_node_order_cow(),
+            true,
+            true,
+            false,
+            self.materialized_ordinary_container_scoring(),
+            false,
+        )
     }
 
     #[cfg(test)]
