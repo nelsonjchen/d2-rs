@@ -8456,18 +8456,55 @@ impl ArenaGraph {
         &self,
         context: ScoreContext<'_>,
     ) -> Result<usize, limits::Error> {
-        // Unpolled counts observe nothing between their reads: inside a swap
-        // pass node they are counted against that node's crossing session,
-        // as Go's swap scores answer GraphEdgeCrossings from their session.
+        // Unpolled swap scores count crossings against the base geometry.
         if context.is_none() && !crate::internal::trace_env_enabled("TALA_TRACE_EDGE_CROSSINGS") {
             let session = SWAP_CROSSINGS.with(std::cell::Cell::get);
             if !session.is_null() {
                 // SAFETY: a CrossingSessionScope keeps the pointer installed
                 // only while it borrows the session.
-                return Ok(self.crossing_session_count(unsafe { &*session }));
+                let session = unsafe { &*session };
+                let count = self.crossing_session_count(session);
+                session.trial_count.set(Some(count));
+                return Ok(count);
             }
         }
         self.global_edge_crossings_uncached(context)
+    }
+
+    pub(super) fn score_swap_trial_with_crossings(
+        &mut self,
+        session: Option<&CrossingSession>,
+        score: impl FnOnce(&mut Self) -> f64,
+    ) -> (f64, usize) {
+        let Some(session) = session else {
+            let score = score(self);
+            return (score, self.global_edge_crossings());
+        };
+        // The scorer and the acceptance check read the same trial geometry.
+        // Scope the count to those reads, before the trial rolls back. A
+        // cached score can skip crossing evaluation and leave the slot empty.
+        session.trial_count.set(None);
+        let scope = CrossingSessionScope::install(session);
+        let score = score(self);
+        drop(scope);
+        let count = if let Some(count) = session.trial_count.take() {
+            #[cfg(feature = "diagnostic-traces")]
+            {
+                crate::internal::call_counts::count!(SwapCrossingReuse);
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+                    assert_eq!(
+                        count,
+                        self.global_edge_crossings_uncached(ScoreContext::none())
+                            .expect("unpolled crossings"),
+                        "ux: reused swap trial crossings"
+                    );
+                }
+            }
+            count
+        } else {
+            self.crossing_session_count(session)
+        };
+        (score, count)
     }
 
     fn global_edge_crossings_uncached(
@@ -8637,10 +8674,10 @@ impl ArenaGraph {
     /// are an exact integer count, updated from the edges whose endpoint
     /// centers changed since the base evaluation. This is that count for the
     /// unpolled (`ScoreContext::none`) crossings the swap trials read. The
-    /// base keeps every level group's edges and centers; a later count
-    /// regroups the edges, falls back to the full count when the grouping
-    /// differs, and otherwise rescans only the pairs that touch a moved edge,
-    /// calling the same `doesCross` on the same operands in the same order.
+    /// base keeps every level group's edges, centers, and per-edge crossing
+    /// totals. A later count falls back when the grouping differs. Otherwise
+    /// it uses the base totals for old crossings and tests only pairs that
+    /// touch a moved edge, with the same operand order as the full count.
     /// The count depends only on the grouping and the centers, so it is exact
     /// for any geometry with the base's grouping.
     pub(super) fn crossing_session(&self) -> CrossingSession {
@@ -8661,6 +8698,7 @@ impl ArenaGraph {
         &self,
         groups: BTreeMap<usize, Vec<(CrossingEndpoint, CrossingEndpoint)>>,
     ) -> CrossingSession {
+        let mut total = 0;
         let groups = groups
             .into_values()
             .map(|edges| {
@@ -8668,27 +8706,37 @@ impl ArenaGraph {
                     .iter()
                     .map(|&(from, to)| (self.crossing_center(from), self.crossing_center(to)))
                     .collect();
-                (edges, centers)
-            })
-            .collect::<Vec<_>>();
-        let mut total = 0;
-        for (edges, centers) in &groups {
-            for index in 0..edges.len().saturating_sub(1) {
-                for other in index + 1..edges.len() {
-                    if !crossing_shares_endpoint(edges[index], edges[other])
-                        && crossing_segments_cross(centers[index], centers[other])
-                    {
-                        total += 1;
+                let mut base_counts = vec![0; edges.len()];
+                for index in 0..edges.len().saturating_sub(1) {
+                    for other in index + 1..edges.len() {
+                        if !crossing_shares_endpoint(edges[index], edges[other])
+                            && crossing_segments_cross(centers[index], centers[other])
+                        {
+                            total += 1;
+                            base_counts[index] += 1;
+                            base_counts[other] += 1;
+                        }
                     }
                 }
-            }
+                CrossingGroup {
+                    edges,
+                    centers,
+                    base_counts,
+                }
+            })
+            .collect::<Vec<_>>();
+        CrossingSession {
+            groups,
+            total,
+            trial_count: std::cell::Cell::new(None),
         }
-        CrossingSession { groups, total }
     }
 
     /// `global_edge_crossings` of the current geometry, counted against
     /// `session`'s base (see `crossing_session`).
-    pub(super) fn crossing_session_count(&self, session: &CrossingSession) -> usize {
+    fn crossing_session_count(&self, session: &CrossingSession) -> usize {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(SwapCrossingRecount);
         let groups = self.crossing_edge_groups();
         let total = if crossing_groups_match(&groups, session) {
             self.crossing_recount(session)
@@ -8719,10 +8767,16 @@ impl ArenaGraph {
                 to.y.to_bits(),
             ]
         };
-        let mut total = session.total;
+        let mut removed = 0;
+        let mut added = 0;
         let mut centers = Vec::new();
         let mut changed = Vec::new();
-        for (edges, base_centers) in &session.groups {
+        for CrossingGroup {
+            edges,
+            centers: base_centers,
+            base_counts,
+        } in &session.groups
+        {
             centers.clear();
             centers.extend(
                 edges
@@ -8740,6 +8794,7 @@ impl ArenaGraph {
                 if !changed[index] {
                     continue;
                 }
+                removed += base_counts[index];
                 for other in 0..edges.len() {
                     // A pair of two moved edges is rescanned once, from its
                     // lower index.
@@ -8750,16 +8805,20 @@ impl ArenaGraph {
                         continue;
                     }
                     let (low, high) = (index.min(other), index.max(other));
-                    if crossing_segments_cross(base_centers[low], base_centers[high]) {
-                        total -= 1;
+                    // Go's updatedCrossings credits the old crossing back
+                    // when both edges' base totals included it.
+                    if changed[other]
+                        && crossing_segments_cross(base_centers[low], base_centers[high])
+                    {
+                        added += 1;
                     }
                     if crossing_segments_cross(centers[low], centers[high]) {
-                        total += 1;
+                        added += 1;
                     }
                 }
             }
         }
-        total
+        session.total + added - removed
     }
 
     /// The level groups of global_edge_crossings_checked, in the same order.
@@ -9189,7 +9248,7 @@ impl ArenaGraph {
         self.global_sized_edge_length_with_direction_mode(direction_penalty, true, false)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
     pub(super) fn restored_direction_score_key(&self) -> Option<u64> {
         self.edge_length_state_key(
             &self.graph_node_order_cow(),
@@ -9476,46 +9535,77 @@ impl ArenaGraph {
         Ok(total)
     }
 
-    /// Diagnostic only: the node terms of
+    /// Capture the ordered node terms of
     /// `global_sized_edge_length_after_tree_restoration(direction_penalty)`
     /// in graph node order, computed serially, and the total they give with
     /// the crossing penalty (the cache is neither read nor written).
     #[cfg(feature = "diagnostic-traces")]
-    pub(super) fn global_sized_edge_length_terms_for_verify(
+    pub(super) fn global_sized_edge_length_session_terms(
         &self,
         direction_penalty: bool,
         capture_routes: bool,
-    ) -> (Vec<NodeId>, Vec<super::swap_session_verify::Term>, f64) {
-        use super::swap_session_verify::{Term, capture_route_reads, capture_symmetry_reads};
+    ) -> (Vec<NodeId>, Vec<super::edge_length_session::Term>, f64) {
+        use super::edge_length_session::{Term, capture_symmetry_reads};
 
         let nodes = self.graph_node_order_cow().into_owned();
         let materialized_containers = self.materialized_ordinary_container_scoring();
-        let terms = nodes
-            .iter()
-            .map(|&node| {
-                let length = || {
-                    self.swap_session_node_length(node, direction_penalty, materialized_containers)
-                };
-                let (length, routes) = if capture_routes {
-                    capture_route_reads(length)
-                } else {
-                    (length(), Default::default())
-                };
-                let (symmetry, reads) = capture_symmetry_reads(|| self.sized_symmetry(node, true));
-                Term {
-                    length,
-                    symmetry,
-                    reads,
-                    routes,
-                    value: self.swap_session_term_value(node, length, symmetry),
-                }
-            })
-            .collect::<Vec<_>>();
+        let capture = |&node| {
+            let (length, routes) = if capture_routes {
+                self.swap_session_capture_length(node, direction_penalty, materialized_containers)
+            } else {
+                (
+                    self.swap_session_node_length(node, direction_penalty, materialized_containers),
+                    Default::default(),
+                )
+            };
+            let (symmetry, reads) = capture_symmetry_reads(|| {
+                self.with_session_symmetry_workspace(|workspace| {
+                    self.sized_symmetry_in_session(node, true, workspace)
+                })
+            });
+            Term {
+                length,
+                symmetry,
+                reads,
+                routes,
+                value: self.swap_session_term_value(node, length, symmetry),
+            }
+        };
+        let terms: Vec<_> = nodes.iter().map(capture).collect();
         let edge_length = terms.iter().fold(0.0, |total, term| total + term.value);
         (nodes, terms, self.swap_session_add_crossings(edge_length))
     }
 
-    #[cfg(feature = "diagnostic-traces")]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+    fn swap_session_capture_length(
+        &self,
+        node: NodeId,
+        direction_penalty: bool,
+        materialized_containers: bool,
+    ) -> (f64, super::edge_length_session::RouteReads) {
+        super::edge_length_session::capture_route_reads(|| {
+            self.sized_edge_length_capturing_reads(node, direction_penalty, materialized_containers)
+                + self.column_to_column_crossing_cost(node, false)
+        })
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+    #[inline(never)]
+    pub(super) fn swap_session_capture_lengths(
+        &self,
+        nodes: &[NodeId],
+    ) -> Vec<(f64, super::edge_length_session::RouteReads)> {
+        let materialized = self.materialized_ordinary_container_scoring();
+        let capture = |&node| self.swap_session_capture_length(node, true, materialized);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = scoring_pool_for(nodes.len(), false, false) {
+            use rayon::prelude::*;
+            return pool.install(|| nodes.par_iter().map(capture).collect());
+        }
+        nodes.iter().map(capture).collect()
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
     pub(super) fn swap_session_node_length(
         &self,
         node: NodeId,
@@ -9537,7 +9627,7 @@ impl ArenaGraph {
         sized + self.column_to_column_crossing_cost(node, false)
     }
 
-    #[cfg(feature = "diagnostic-traces")]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
     pub(super) fn swap_session_term_value(&self, node: NodeId, length: f64, symmetry: f64) -> f64 {
         let active_edges = self.scoring_edge_count(node) as f64;
         #[cfg(target_arch = "aarch64")]
@@ -9547,7 +9637,7 @@ impl ArenaGraph {
         value
     }
 
-    #[cfg(feature = "diagnostic-traces")]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
     pub(super) fn swap_session_add_crossings(&self, edge_length: f64) -> f64 {
         go_127_crossing_penalty_total(
             edge_length,
@@ -9874,9 +9964,9 @@ impl ArenaGraph {
             // Go's edgeLengthHelpers (edge_length_fanout.go) runs below
             // 128 nodes plus edges on the caller. Keep checked scoring's
             // existing worker traversal and cancellation observations.
-            const PARALLEL_MIN_WORK: usize = 128;
             if !allow_inline
-                || nodes.len().saturating_add(self.edge_order.len()) >= PARALLEL_MIN_WORK
+                || nodes.len().saturating_add(self.edge_order.len())
+                    >= EDGE_LENGTH_PARALLEL_MIN_WORK
             {
                 return scoring_result_sum_in_pool(pool, nodes, symmetry_memo_slots, compute);
             }
@@ -10001,6 +10091,9 @@ where
         total + f64::from_bits(cost.load(Ordering::Relaxed))
     }))
 }
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+pub(super) const EDGE_LENGTH_PARALLEL_MIN_WORK: usize = 128;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn scoring_pool_for(
@@ -10383,6 +10476,48 @@ mod crossing_poll_tests {
         assert_eq!(context.polls.get(), 6);
         assert_eq!(arena.global_edge_crossings(), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn crossing_session_removes_a_base_crossing_once_when_both_edges_move() {
+    let mut input = Graph::default();
+    let [a, b, c, d] = [(0.0, 0.0), (10.0, 0.0), (5.0, -5.0), (5.0, 5.0)].map(|(x, y)| {
+        let mut node = crate::Node::new(format!("{x},{y}"), Size::default());
+        node.locked_position = Some(Point { x, y });
+        input.add_node(node)
+    });
+    input.add_edge(crate::Edge {
+        source: a,
+        target: b,
+    });
+    input.add_edge(crate::Edge {
+        source: c,
+        target: d,
+    });
+    let mut arena = ArenaGraph::from_input(&input);
+    let base = arena.crossing_session();
+    assert_eq!(base.total(), 1);
+
+    arena.set_position(a, Point { x: 0.0, y: 20.0 });
+    assert_eq!(arena.crossing_session_count(&base), 0);
+    arena.set_position(d, Point { x: 5.0, y: 6.0 });
+    assert_eq!(arena.crossing_session_count(&base), 0);
+    arena.set_position(d, Point { x: 5.0, y: 12.0 });
+    assert_eq!(arena.crossing_session_count(&base), 1);
+
+    assert_eq!(
+        arena.score_swap_trial_with_crossings(Some(&base), |graph| {
+            assert_eq!(graph.global_edge_crossings(), 1);
+            7.0
+        }),
+        (7.0, 1)
+    );
+    arena.set_position(d, Point { x: 5.0, y: 6.0 });
+    assert_eq!(
+        arena.score_swap_trial_with_crossings(Some(&base), |_| 7.0),
+        (7.0, 0)
+    );
 }
 
 #[cfg(test)]
@@ -11280,7 +11415,12 @@ mod refinement_overlap_tests {
 
 type CrossingEndpoint = (NodeId, bool);
 type CrossingEdge = (CrossingEndpoint, CrossingEndpoint);
-type CrossingGroup = (Vec<CrossingEdge>, Vec<(Point, Point)>);
+
+struct CrossingGroup {
+    edges: Vec<CrossingEdge>,
+    centers: Vec<(Point, Point)>,
+    base_counts: Vec<usize>,
+}
 
 /// The base of `ArenaGraph::crossing_session`: each level group's edges and
 /// endpoint centers, and their crossing count.
@@ -11288,6 +11428,7 @@ type CrossingGroup = (Vec<CrossingEdge>, Vec<(Point, Point)>);
 pub(super) struct CrossingSession {
     groups: Vec<CrossingGroup>,
     total: usize,
+    trial_count: std::cell::Cell<Option<usize>>,
 }
 
 impl CrossingSession {
@@ -11297,19 +11438,19 @@ impl CrossingSession {
 }
 
 thread_local! {
-    // The crossing session of the swap pass node being tried on this thread.
+    // The crossing session installed while this thread scores a swap trial.
     static SWAP_CROSSINGS: std::cell::Cell<*const CrossingSession> =
         const { std::cell::Cell::new(std::ptr::null()) };
 }
 
-/// Routes this thread's unpolled crossing counts to `session` while alive.
-pub(super) struct CrossingSessionScope<'a> {
+/// Routes this thread's unpolled crossing counts to its active swap trial.
+struct CrossingSessionScope<'a> {
     previous: *const CrossingSession,
     session: std::marker::PhantomData<&'a CrossingSession>,
 }
 
 impl<'a> CrossingSessionScope<'a> {
-    pub(super) fn install(session: &'a CrossingSession) -> Self {
+    fn install(session: &'a CrossingSession) -> Self {
         Self {
             previous: SWAP_CROSSINGS.with(|cell| cell.replace(std::ptr::from_ref(session))),
             session: std::marker::PhantomData,
@@ -11332,7 +11473,7 @@ fn crossing_groups_match(
         && groups
             .values()
             .zip(&session.groups)
-            .all(|(edges, (base, _))| edges == base)
+            .all(|(edges, base)| edges == &base.edges)
 }
 
 /// countEdgeCrossingsExcludingSharedNodes skips edges that share a node.

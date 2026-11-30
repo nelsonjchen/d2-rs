@@ -2,58 +2,184 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Diagnostic verifier for a swap edge-length session (diagnostic-traces
-//! builds only, enabled by `D2RS_VERIFY_SWAP_SESSION`).
+//! Incremental whole-graph edge length for swap and equidistance trials.
 //!
-//! Go's SwapOptimize scores trials through `placementcost.EdgeLengthSession`
-//! (edge_length_session.go), which keeps the per-node terms of its base
-//! evaluation and re-evaluates only the terms a trial can change. Rust still
-//! scores every trial with the full sum. This module recomputes the global
-//! score of the base and of every scored trial serially, term by term, and:
-//!
-//! - asserts that the ordered fold of the terms and the crossing penalty is
-//!   bit-equal to the score the swap pass used, so a session that stores
-//!   terms and sums them in node order reproduces it;
-//! - classifies each trial's terms against the base. The direct rule covers
-//!   movement of the node or an edge endpoint, changed Near target boxes,
-//!   changed symmetry inputs, and herd fence orientation and value as in
-//!   Go's sessionGeom. The bounds
-//!   rule adds terms whose node-to-endpoint bounds intersect a moved box
-//!   before or after the trial. A changed term that neither
-//!   rule marks is a term such a session would get wrong; it is counted and
-//!   the first ones are printed.
-//! - predicts which base components can be reused before the full trial
-//!   score, then evaluates that subset and checks it against the full score.
-//!
-//! The counts are printed after each swap pass as `SWAP_SESSION_VERIFY`.
+//! As in Go's EdgeLengthSession, a base holds the ordered terms and the
+//! dependencies of their geometry reads. A trial recomputes dirty components
+//! and folds all terms in graph order to preserve the scorer's rounding.
 
-use super::scoring::SymmetryObstructionBounds;
-use super::{ArenaGraph, NodeId, Orientation, ShapeKind, TopologyVessel};
+use super::scoring::{SymmetryObstructionBounds, SymmetryWorkspace};
+use super::{
+    ArenaGraph, ClusterArrangement, EdgeId, NodeId, Orientation, ShapeKind, TopologyVessel,
+};
 use d2_rs_core::{Point, Size};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::thread::LocalKey;
 
+#[cfg(feature = "diagnostic-traces")]
 pub(super) fn enabled() -> bool {
     crate::internal::trace_env_enabled("D2RS_VERIFY_SWAP_SESSION")
+}
+
+/// Owned by one refinement pass. Its callers only change geometry between
+/// the base and a trial, or roll that geometry back. Each accepted trial
+/// leaves the next base call to capture the new geometry and dependencies.
+#[derive(Default)]
+pub(super) struct EdgeLengthSession {
+    base: Option<Box<Base>>,
+    trial: TrialPlan,
+    symmetry_trial: Vec<Option<f64>>,
+}
+
+impl EdgeLengthSession {
+    pub(super) fn for_graph(graph: &ArenaGraph, node_count: usize) -> Option<Box<Self>> {
+        // Amortize dependency capture on the graphs where the full scorer
+        // does enough work to fan out. Smaller graphs score directly.
+        (!cfg!(target_arch = "wasm32")
+            && node_count > 10
+            && node_count.saturating_add(graph.edge_order.len())
+                >= super::transactions::EDGE_LENGTH_PARALLEL_MIN_WORK
+            && graph.cost_cache.edge_length_cache_enabled()
+            && ![
+                "TALA_TRACE_DISABLE_EDGE_CACHE",
+                "TALA_TRACE_EDGE_LENGTH_CACHE",
+                "TALA_TRACE_EDGE_LENGTH_CACHE_ORDER",
+                "TALA_TRACE_EDGE_LENGTH_TERMS",
+                "TALA_TRACE_EDGE_LENGTH_TOTAL_BITS",
+                "TALA_TRACE_EDGE_CROSSINGS",
+                "TALA_TRACE_EQ_SCORE",
+                "TALA_TRACE_SIZED_DETAIL",
+                "TALA_TRACE_SIZED_DETAIL_POSITION",
+                "TALA_TRACE_SYMMETRY_NODE",
+                "TALA_TRACE_SYMMETRY_PAIR",
+                "D2RS_DISABLE_INCREMENTAL_EDGE_LENGTH",
+            ]
+            .into_iter()
+            .any(crate::internal::trace_env_enabled))
+        .then(Self::allocate)
+    }
+
+    #[inline(never)]
+    fn allocate() -> Box<Self> {
+        Box::default()
+    }
+
+    #[inline(never)]
+    pub(super) fn score(&mut self, graph: &ArenaGraph, rebase: bool) -> Option<f64> {
+        if graph.raw_turn_cost() == 0.0 || graph.raw_crossing_cost() == 0.0 {
+            self.base = None;
+            return None;
+        }
+        let state = graph.restored_direction_score_key()?;
+        let cached = graph.cost_cache.lookup_edge_length(state);
+        if !rebase && cached.is_some() {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(GlobalSessionCacheHit);
+            return cached;
+        }
+
+        let base = self
+            .base
+            .as_ref()
+            .filter(|base| base.matches_scoring_state(graph));
+        let computed = if rebase {
+            if let Some(base) = base.filter(|base| base.geometry_unchanged(graph)) {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(GlobalSessionBaseReuse);
+                base.score
+            } else {
+                let topology = base.map_or_else(
+                    || Arc::new(LengthTopology::new(graph, &graph.graph_node_order_cow())),
+                    |base| Arc::clone(&base.topology),
+                );
+                let base = Base::capture(graph, topology);
+                let total = base.score;
+                self.base = Some(Box::new(base));
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(GlobalSessionBuild);
+                total
+            }
+        } else {
+            let base = base?;
+            base.plan_trial(graph, &mut self.trial);
+            let symmetry = base.units.as_ref().expect("scoring session symmetry units");
+            self.symmetry_trial.clear();
+            self.symmetry_trial.extend(
+                symmetry
+                    .values
+                    .iter()
+                    .zip(&self.trial.dirty_units)
+                    .map(|(value, &dirty)| {
+                        value.as_ref().filter(|_| !dirty).map(|unit| unit.value)
+                    }),
+            );
+            let (sum, memo) = with_symmetry_evaluation(
+                SymmetryEvaluation::Trial(std::mem::take(&mut self.symmetry_trial)),
+                || {
+                    graph.with_session_symmetry_workspace(|workspace| {
+                        self.trial
+                            .evaluate(graph, base, |node| {
+                                self.trial.symmetry(
+                                    graph,
+                                    symmetry_unit(node, true),
+                                    symmetry,
+                                    workspace,
+                                )
+                            })
+                            .fold(0.0, |sum, (_, _, term)| sum + term)
+                    })
+                },
+            );
+            let SymmetryEvaluation::Trial(memo) = memo else {
+                unreachable!()
+            };
+            self.symmetry_trial = memo;
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(GlobalSessionTrial);
+            graph.swap_session_add_crossings(sum)
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_INCREMENTAL_EDGE_LENGTH") {
+            let old = cached
+                .unwrap_or_else(|| graph.global_sized_edge_length_after_tree_restoration(true));
+            assert_eq!(
+                computed.to_bits(),
+                old.to_bits(),
+                "incremental whole-graph score (base: {rebase})"
+            );
+            crate::internal::call_counts::count!(GlobalSessionVerified);
+        }
+        if cached.is_none() {
+            graph.cost_cache.store_edge_length(state, computed);
+        }
+        Some(cached.unwrap_or(computed))
+    }
 }
 
 struct Base {
     nodes: Vec<NodeId>,
     terms: Vec<Term>,
+    #[cfg(feature = "diagnostic-traces")]
     geometry: Vec<Geometry>,
+    edges: Vec<EdgeId>,
+    arrangements: Vec<ClusterArrangement>,
     slots: Vec<SlotGeometry>,
     near_boxes: Vec<Vec<NearBox>>,
-    score: u64,
+    score: f64,
     costs: [u64; 3],
     cell_size: u64,
     materialized_containers: bool,
-    length_always_dirty: Vec<bool>,
+    always_dirty: Vec<Dirty>,
+    topology: Arc<LengthTopology>,
     length_by_slot: Vec<Vec<usize>>,
     retained_terms: Vec<usize>,
     abductions_generation: u64,
-    routes: RouteIndex,
-    symmetry_scopes: BTreeMap<Option<NodeId>, Vec<NodeId>>,
+    routes: ScanIndex,
+    symmetry_by_slot: Vec<Vec<usize>>,
+    symmetry_scans: ScanIndex,
+    units: Option<SymmetryUnits>,
 }
 
 pub(super) struct Term {
@@ -64,6 +190,7 @@ pub(super) struct Term {
     pub(super) reads: SymmetryReads,
 }
 
+#[cfg(feature = "diagnostic-traces")]
 #[derive(Default)]
 struct Stats {
     bases: u64,
@@ -101,9 +228,104 @@ struct Stats {
 }
 
 thread_local! {
+    #[cfg(feature = "diagnostic-traces")]
     static STATE: RefCell<(Option<Base>, Stats)> = RefCell::new((None, Stats::default()));
     static SYMMETRY_READS: RefCell<Option<SymmetryReads>> = const { RefCell::new(None) };
     static ROUTE_READS: RefCell<Option<RouteReads>> = const { RefCell::new(None) };
+    static SYMMETRY_EVALUATION: RefCell<Option<SymmetryEvaluation>> = const { RefCell::new(None) };
+}
+
+struct SymmetryUnit {
+    value: f64,
+    reads: SymmetryReads,
+}
+
+struct SymmetryUnits {
+    values: Vec<Option<SymmetryUnit>>,
+    reverse: Vec<Vec<usize>>,
+    by_slot: Vec<Vec<usize>>,
+    always_dirty: Vec<usize>,
+    scans: ScanIndex,
+}
+
+enum SymmetryEvaluation {
+    Build(Vec<Option<SymmetryUnit>>),
+    Trial(Vec<Option<f64>>),
+}
+
+fn with_symmetry_evaluation<T>(
+    evaluation: SymmetryEvaluation,
+    score: impl FnOnce() -> T,
+) -> (T, SymmetryEvaluation) {
+    struct ResetSymmetryEvaluation;
+    impl Drop for ResetSymmetryEvaluation {
+        fn drop(&mut self) {
+            SYMMETRY_EVALUATION.with(|state| state.borrow_mut().take());
+            SYMMETRY_READS.with(|reads| reads.borrow_mut().take());
+        }
+    }
+    SYMMETRY_EVALUATION.with(|state| assert!(state.replace(Some(evaluation)).is_none()));
+    let _reset = ResetSymmetryEvaluation;
+    let score = score();
+    let evaluation = SYMMETRY_EVALUATION.with(|state| state.borrow_mut().take().unwrap());
+    (score, evaluation)
+}
+
+fn symmetry_unit(node: NodeId, check_neighbors: bool) -> usize {
+    2 * node.0 as usize + usize::from(check_neighbors)
+}
+
+/// Go indexes each live node's symmetry separately for the two values of
+/// checkNeighbors. Projected originals still execute inside their caller's
+/// current unit, since they do not have an independently tracked live slot.
+pub(super) fn score_symmetry_unit(
+    node: NodeId,
+    check_neighbors: bool,
+    evaluate: impl FnOnce() -> Result<f64, super::limits::Error>,
+) -> Result<f64, super::limits::Error> {
+    let unit = symmetry_unit(node, check_neighbors);
+    let (active, building, cached) =
+        SYMMETRY_EVALUATION.with(|state| match state.borrow().as_ref() {
+            Some(SymmetryEvaluation::Build(values)) => {
+                (true, true, values[unit].as_ref().map(|entry| entry.value))
+            }
+            Some(SymmetryEvaluation::Trial(values)) => (true, false, values[unit]),
+            None => (false, false, None),
+        });
+    let parent = if building {
+        SYMMETRY_READS.with(|reads| {
+            let mut reads = reads.borrow_mut();
+            if let Some(parent) = reads.as_mut() {
+                parent.units.push(unit);
+            }
+            cached
+                .is_none()
+                .then(|| reads.replace(SymmetryReads::default()))
+        })
+    } else {
+        None
+    };
+    if let Some(value) = cached {
+        return Ok(value);
+    }
+    let result = evaluate();
+    if let Some(parent) = parent {
+        let reads = SYMMETRY_READS.with(|reads| reads.replace(parent).unwrap());
+        if let Ok(value) = result {
+            SYMMETRY_EVALUATION.with(|state| {
+                if let Some(SymmetryEvaluation::Build(values)) = state.borrow_mut().as_mut() {
+                    values[unit] = Some(SymmetryUnit { value, reads });
+                }
+            });
+        }
+    } else if active && let Ok(value) = result {
+        SYMMETRY_EVALUATION.with(|state| {
+            if let Some(SymmetryEvaluation::Trial(values)) = state.borrow_mut().as_mut() {
+                values[unit] = Some(value);
+            }
+        });
+    }
+    result
 }
 
 type BoxBits = Option<[u64; 4]>;
@@ -121,15 +343,19 @@ fn box_bits(position: Option<Point>, size: Size) -> BoxBits {
 
 #[derive(Default)]
 pub(super) struct SymmetryReads {
+    #[cfg(feature = "diagnostic-traces")]
     neighbors: Vec<(i64, BoxBits)>,
+    #[cfg(feature = "diagnostic-traces")]
     obstructions: Vec<(i64, BoxBits)>,
     owners: Vec<NodeId>,
+    units: Vec<usize>,
     scans: Vec<(Option<NodeId>, SymmetryObstructionBounds)>,
     unresolved: bool,
 }
 
 pub(super) enum SymmetryRead {
     Neighbor(Option<NodeId>),
+    #[cfg(feature = "diagnostic-traces")]
     Obstruction,
 }
 
@@ -263,15 +489,24 @@ pub(super) fn record_symmetry_box(
 ) {
     SYMMETRY_READS.with(|reads| {
         if let Some(reads) = reads.borrow_mut().as_mut() {
-            let boxes = match read {
+            match read {
                 SymmetryRead::Neighbor(owner) => {
                     reads.owners.extend(owner);
                     reads.unresolved |= owner.is_none();
-                    &mut reads.neighbors
                 }
-                SymmetryRead::Obstruction => &mut reads.obstructions,
-            };
-            boxes.push((identity, box_bits(position, size)));
+                #[cfg(feature = "diagnostic-traces")]
+                SymmetryRead::Obstruction => {}
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            {
+                let boxes = match read {
+                    SymmetryRead::Neighbor(_) => &mut reads.neighbors,
+                    SymmetryRead::Obstruction => &mut reads.obstructions,
+                };
+                boxes.push((identity, box_bits(position, size)));
+            }
+            #[cfg(not(feature = "diagnostic-traces"))]
+            let _ = (identity, position, size);
         }
     });
 }
@@ -334,8 +569,10 @@ fn slot_geometry(graph: &ArenaGraph) -> Vec<SlotGeometry> {
         .collect()
 }
 
+#[cfg(feature = "diagnostic-traces")]
 type Geometry = (Option<Point>, Size, Option<(Orientation, u64)>);
 
+#[cfg(feature = "diagnostic-traces")]
 fn geometry(graph: &ArenaGraph, nodes: &[NodeId]) -> Vec<Geometry> {
     nodes
         .iter()
@@ -431,8 +668,9 @@ fn near_boxes(graph: &ArenaGraph, node: NodeId) -> Vec<NearBox> {
     boxes
 }
 
+#[cfg(feature = "diagnostic-traces")]
 fn terms_checked(graph: &ArenaGraph, score: f64, base: bool) -> (Vec<NodeId>, Vec<Term>) {
-    let (nodes, terms, total) = graph.global_sized_edge_length_terms_for_verify(true, base);
+    let (nodes, terms, total) = graph.global_sized_edge_length_session_terms(true, base);
     let what = if base { "base" } else { "trial" };
     assert!(
         total.to_bits() == score.to_bits(),
@@ -444,6 +682,7 @@ fn terms_checked(graph: &ArenaGraph, score: f64, base: bool) -> (Vec<NodeId>, Ve
 }
 
 /// The swap pass measured its base state (`current_global`).
+#[cfg(feature = "diagnostic-traces")]
 pub(super) fn base(graph: &ArenaGraph, score: f64) {
     let reusable = STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -451,17 +690,8 @@ pub(super) fn base(graph: &ArenaGraph, score: f64) {
         stats.bases += 1;
         let reusable = base.as_ref().is_some_and(|base| {
             base.matches_scoring_state(graph)
-                && base.score == score.to_bits()
-                && (base.retained_terms.is_empty()
-                    || base.abductions_generation == graph.sized_edge_abductions.generation())
-                && base.slots.iter().enumerate().all(|(index, &before)| {
-                    before.same_bits(SlotGeometry::capture(graph, NodeId(index as u32)))
-                })
-                && base
-                    .nodes
-                    .iter()
-                    .zip(&base.near_boxes)
-                    .all(|(&node, before)| near_boxes(graph, node) == *before)
+                && base.score.to_bits() == score.to_bits()
+                && base.geometry_unchanged(graph)
         });
         stats.bases_reused += u64::from(reusable);
         reusable
@@ -470,97 +700,225 @@ pub(super) fn base(graph: &ArenaGraph, score: f64) {
         return;
     }
     let (nodes, terms) = terms_checked(graph, score, true);
-    let geometry = geometry(graph, &nodes);
-    let near_boxes = nodes.iter().map(|&node| near_boxes(graph, node)).collect();
-    let mut length_always_dirty = vec![false; nodes.len()];
-    let mut length_by_slot = vec![Vec::new(); graph.nodes.len()];
-    let mut retained_terms = Vec::new();
-    let mut scans_by_scope: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for (index, (&node, term)) in nodes.iter().zip(&terms).enumerate() {
-        if term.routes.unresolved {
-            length_always_dirty[index] = true;
-            continue;
-        }
-        let Some(mut direct) = length_dependencies(graph, node) else {
-            length_always_dirty[index] = true;
-            continue;
-        };
-        if term.routes.retained {
-            retained_terms.push(index);
-        }
-        if !term.routes.length_slots.is_empty() {
-            direct.extend(&term.routes.length_slots);
-            direct.sort_unstable();
-            direct.dedup();
-        }
-        for slot in direct {
-            length_by_slot[slot.0 as usize].push(index);
-        }
-        for scan in &term.routes.scans {
-            for &(scope, reached) in &scan.scopes {
-                if reached == 0 {
-                    continue;
-                }
-                scans_by_scope
-                    .entry(scope)
-                    .or_default()
-                    .push(RouteDependency {
-                        term: index,
-                        reached,
-                        bounds: scan.bounds,
-                    });
-            }
-        }
-    }
-    let routes = RouteIndex::new(graph, scans_by_scope);
-    let mut symmetry_scopes = BTreeMap::new();
-    for (scope, _) in terms.iter().flat_map(|term| &term.reads.scans) {
-        symmetry_scopes
-            .entry(*scope)
-            .or_insert_with(|| graph.container_node_order(*scope));
-    }
+    let topology = Arc::new(LengthTopology::new(graph, &nodes));
+    let base = Base::new(graph, nodes, terms, score, topology, None);
     STATE.with(|state| {
         let mut state = state.borrow_mut();
-        state.1.route_prefixes += routes.scans_by_scope.iter().map(Vec::len).sum::<usize>();
-        state.1.route_memberships += routes.members_by_slot.iter().map(Vec::len).sum::<usize>();
-        state.1.route_reached += routes
+        state.1.route_prefixes += base
+            .routes
+            .scans_by_scope
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>();
+        state.1.route_memberships += base
+            .routes
+            .members_by_slot
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>();
+        state.1.route_reached += base
+            .routes
             .scans_by_scope
             .iter()
             .flatten()
             .map(|scan| scan.reached)
             .sum::<usize>();
-        state.1.retained_terms += terms.iter().filter(|term| term.routes.retained).count();
-        state.1.retained_indexed += retained_terms.len();
-        state.0 = Some(Base {
-            nodes,
-            terms,
-            geometry,
-            slots: slot_geometry(graph),
-            near_boxes,
-            score: score.to_bits(),
-            costs: cost_bits(graph),
-            cell_size: graph.cell_size.to_bits(),
-            materialized_containers: graph.materialized_ordinary_container_scoring(),
-            length_always_dirty,
-            length_by_slot,
-            retained_terms,
-            abductions_generation: graph.sized_edge_abductions.generation(),
-            routes,
-            symmetry_scopes,
-        });
+        state.1.retained_terms += base
+            .terms
+            .iter()
+            .filter(|term| term.routes.retained)
+            .count();
+        state.1.retained_indexed += base.retained_terms.len();
+        state.0 = Some(base);
     });
 }
 
 /// An accepted transaction publishes a new base. Rejected trials restore the
 /// same topology, so their next base can keep the term and scan index.
+#[cfg(feature = "diagnostic-traces")]
 pub(super) fn invalidate_base() {
     STATE.with(|state| state.borrow_mut().0 = None);
 }
 
 impl Base {
+    fn capture(graph: &ArenaGraph, topology: Arc<LengthTopology>) -> Self {
+        let nodes = graph.graph_node_order_cow().into_owned();
+        let lengths = graph.swap_session_capture_lengths(&nodes);
+        let (terms, evaluation) = with_symmetry_evaluation(
+            SymmetryEvaluation::Build((0..2 * graph.nodes.len()).map(|_| None).collect()),
+            || {
+                graph.with_session_symmetry_workspace(|workspace| {
+                    nodes
+                        .iter()
+                        .copied()
+                        .zip(lengths)
+                        .map(|(node, (length, routes))| {
+                            let symmetry = graph.sized_symmetry_in_session(node, true, workspace);
+                            Term {
+                                length,
+                                symmetry,
+                                routes,
+                                reads: SymmetryReads::default(),
+                                value: graph.swap_session_term_value(node, length, symmetry),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            },
+        );
+        let SymmetryEvaluation::Build(values) = evaluation else {
+            unreachable!()
+        };
+        let units = SymmetryUnits::new(graph, values);
+        let total = terms.iter().fold(0.0, |sum, term| sum + term.value);
+        Self::new(
+            graph,
+            nodes,
+            terms,
+            graph.swap_session_add_crossings(total),
+            topology,
+            Some(units),
+        )
+    }
+
+    fn new(
+        graph: &ArenaGraph,
+        nodes: Vec<NodeId>,
+        terms: Vec<Term>,
+        score: f64,
+        topology: Arc<LengthTopology>,
+        units: Option<SymmetryUnits>,
+    ) -> Self {
+        #[cfg(feature = "diagnostic-traces")]
+        let geometry = geometry(graph, &nodes);
+        let near_boxes = nodes.iter().map(|&node| near_boxes(graph, node)).collect();
+        let mut always_dirty = vec![Dirty::default(); nodes.len()];
+        let mut length_by_slot = vec![Vec::new(); graph.nodes.len()];
+        let mut retained_terms = Vec::new();
+        let mut scans_by_scope = BTreeMap::<_, Vec<_>>::new();
+        for (index, term) in terms.iter().enumerate() {
+            if term.routes.unresolved || topology.untracked[index] {
+                always_dirty[index].length = true;
+                continue;
+            }
+            if term.routes.retained {
+                retained_terms.push(index);
+            }
+            for &slot in &term.routes.length_slots {
+                let Some(dependents) = length_by_slot.get_mut(slot.0 as usize) else {
+                    always_dirty[index].length = true;
+                    continue;
+                };
+                if dependents.last() != Some(&index) {
+                    dependents.push(index);
+                }
+            }
+            for scan in &term.routes.scans {
+                for &(scope, reached) in &scan.scopes {
+                    if reached == 0 {
+                        continue;
+                    }
+                    scans_by_scope
+                        .entry(scope)
+                        .or_default()
+                        .push(ScanDependency {
+                            term: index,
+                            reached,
+                            bounds: scan.bounds,
+                        });
+                }
+            }
+        }
+        let routes = ScanIndex::new(graph.nodes.len(), scans_by_scope, |scope| {
+            graph.obstruction_container_node_order_with_materialized(scope, true)
+        });
+        let mut symmetry_by_slot = Vec::new();
+        let mut symmetry_by_scope = BTreeMap::<_, Vec<_>>::new();
+        if units.is_none() {
+            symmetry_by_slot.resize_with(graph.nodes.len(), Vec::new);
+            for (index, term) in terms.iter().enumerate() {
+                always_dirty[index].symmetry = term.reads.unresolved;
+                for &owner in &term.reads.owners {
+                    let Some(dependents) = symmetry_by_slot.get_mut(owner.0 as usize) else {
+                        always_dirty[index].symmetry = true;
+                        continue;
+                    };
+                    if dependents.last() != Some(&index) {
+                        dependents.push(index);
+                    }
+                }
+                for &(scope, bounds) in &term.reads.scans {
+                    symmetry_by_scope
+                        .entry(scope)
+                        .or_default()
+                        .push(ScanDependency {
+                            term: index,
+                            reached: 0,
+                            bounds,
+                        });
+                }
+            }
+        }
+        let symmetry_scans = ScanIndex::new(symmetry_by_slot.len(), symmetry_by_scope, |scope| {
+            graph.container_node_order(scope)
+        });
+        Self {
+            nodes,
+            terms,
+            #[cfg(feature = "diagnostic-traces")]
+            geometry,
+            edges: graph.edge_order.read(),
+            arrangements: graph
+                .clusters
+                .iter()
+                .map(|cluster| cluster.arrangement)
+                .collect(),
+            slots: slot_geometry(graph),
+            near_boxes,
+            score,
+            costs: cost_bits(graph),
+            cell_size: graph.cell_size.to_bits(),
+            materialized_containers: graph.materialized_ordinary_container_scoring(),
+            always_dirty,
+            topology,
+            length_by_slot,
+            retained_terms,
+            abductions_generation: graph.sized_edge_abductions.generation(),
+            routes,
+            symmetry_by_slot,
+            symmetry_scans,
+            units,
+        }
+    }
+
+    fn geometry_unchanged(&self, graph: &ArenaGraph) -> bool {
+        ((self.retained_terms.is_empty()
+            && self
+                .units
+                .as_ref()
+                .is_none_or(|units| units.always_dirty.is_empty()))
+            || self.abductions_generation == graph.sized_edge_abductions.generation())
+            && self.slots.iter().enumerate().all(|(index, &before)| {
+                before.same_bits(SlotGeometry::capture(graph, NodeId(index as u32)))
+            })
+            && self
+                .nodes
+                .iter()
+                .zip(&self.near_boxes)
+                .all(|(&node, before)| before.is_empty() || near_boxes(graph, node) == *before)
+    }
+
     fn matches_scoring_state(&self, graph: &ArenaGraph) -> bool {
         graph.graph_node_order_cow().as_ref() == self.nodes
             && graph.nodes.len() == self.slots.len()
+            && graph
+                .edge_order
+                .with_header(|edges| edges.iter_slots().eq(self.edges.iter().copied().map(Some)))
+            && graph
+                .clusters
+                .iter()
+                .map(|cluster| cluster.arrangement)
+                .eq(self.arrangements.iter().copied())
             && graph.raw_turn_cost() != 0.0
             && graph.raw_crossing_cost() != 0.0
             && cost_bits(graph) == self.costs
@@ -569,38 +927,89 @@ impl Base {
     }
 }
 
-struct RouteDependency {
+impl SymmetryUnits {
+    fn new(graph: &ArenaGraph, values: Vec<Option<SymmetryUnit>>) -> Self {
+        let mut reverse = vec![Vec::new(); values.len()];
+        let mut by_slot = vec![Vec::new(); graph.nodes.len()];
+        let mut scans = BTreeMap::<_, Vec<_>>::new();
+        let mut always_dirty = Vec::new();
+        for (unit, entry) in values.iter().enumerate() {
+            let Some(entry) = entry else { continue };
+            let mut untracked = entry.reads.unresolved;
+            for &child in &entry.reads.units {
+                if reverse[child].last() != Some(&unit) {
+                    reverse[child].push(unit);
+                }
+            }
+            for &owner in &entry.reads.owners {
+                let Some(dependents) = by_slot.get_mut(owner.0 as usize) else {
+                    untracked = true;
+                    continue;
+                };
+                if dependents.last() != Some(&unit) {
+                    dependents.push(unit);
+                }
+            }
+            if untracked {
+                always_dirty.push(unit);
+            }
+            for &(scope, bounds) in &entry.reads.scans {
+                scans.entry(scope).or_default().push(ScanDependency {
+                    term: unit,
+                    reached: 0,
+                    bounds,
+                });
+            }
+        }
+        let scans = ScanIndex::new(graph.nodes.len(), scans, |scope| {
+            graph.container_node_order(scope)
+        });
+        Self {
+            values,
+            reverse,
+            by_slot,
+            always_dirty,
+            scans,
+        }
+    }
+}
+
+struct ScanDependency {
     term: usize,
     reached: usize,
     bounds: SymmetryObstructionBounds,
 }
 
-struct RouteMembership {
+struct ScanMembership {
     scope: usize,
     position: usize,
 }
 
 /// Share each ordered child list across its route scans. A scan can stop
 /// early, so only positions inside its recorded prefix can invalidate it.
-struct RouteIndex {
-    members_by_slot: Vec<Vec<RouteMembership>>,
-    scans_by_scope: Vec<Vec<RouteDependency>>,
+struct ScanIndex {
+    members_by_slot: Vec<Vec<ScanMembership>>,
+    scans_by_scope: Vec<Vec<ScanDependency>>,
 }
 
-impl RouteIndex {
+impl ScanIndex {
     fn new(
-        graph: &ArenaGraph,
-        scans_by_scope: BTreeMap<Option<NodeId>, Vec<RouteDependency>>,
+        slots: usize,
+        scans_by_scope: BTreeMap<Option<NodeId>, Vec<ScanDependency>>,
+        children: impl Fn(Option<NodeId>) -> Vec<NodeId>,
     ) -> Self {
-        let mut members_by_slot = (0..graph.nodes.len())
-            .map(|_| Vec::new())
-            .collect::<Vec<_>>();
+        let mut members_by_slot = (0..slots).map(|_| Vec::new()).collect::<Vec<_>>();
         let mut scopes = Vec::with_capacity(scans_by_scope.len());
-        for (scope, scans) in scans_by_scope {
-            let children = graph.obstruction_container_node_order_with_materialized(scope, true);
+        for (scope, mut scans) in scans_by_scope {
+            let children = children(scope);
+            for scan in &mut scans {
+                if scan.reached == 0 {
+                    scan.reached = children.len();
+                }
+            }
             let max_reached = scans.iter().map(|scan| scan.reached).max().unwrap();
             for (position, &node) in children[..max_reached].iter().enumerate() {
-                members_by_slot[node.0 as usize].push(RouteMembership {
+                members_by_slot[node.0 as usize].push(ScanMembership {
                     scope: scopes.len(),
                     position,
                 });
@@ -611,6 +1020,26 @@ impl RouteIndex {
             members_by_slot,
             scans_by_scope: scopes,
         }
+    }
+}
+
+struct LengthTopology {
+    by_slot: Vec<Vec<usize>>,
+    untracked: Vec<bool>,
+}
+
+impl LengthTopology {
+    fn new(graph: &ArenaGraph, nodes: &[NodeId]) -> Self {
+        let mut by_slot = vec![Vec::new(); graph.nodes.len()];
+        let mut untracked = Vec::with_capacity(nodes.len());
+        for (term, &node) in nodes.iter().enumerate() {
+            let dependencies = length_dependencies(graph, node);
+            untracked.push(dependencies.is_none());
+            for slot in dependencies.into_iter().flatten() {
+                by_slot[slot.0 as usize].push(term);
+            }
+        }
+        Self { by_slot, untracked }
     }
 }
 
@@ -654,17 +1083,24 @@ fn length_dependencies(graph: &ArenaGraph, node: NodeId) -> Option<Vec<NodeId>> 
         .then_some(dependencies)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Dirty {
     length: bool,
     symmetry: bool,
 }
 
-pub(super) struct TrialPlan(Vec<Dirty>);
+#[derive(Default)]
+pub(super) struct TrialPlan {
+    terms: Vec<Dirty>,
+    dirty_units: Vec<bool>,
+    directly_dirty_units: Vec<bool>,
+    work: Vec<usize>,
+}
 
 /// Build before either scoring path runs. The transaction keeps node and
 /// edge membership fixed. A moved slot can affect a scan if either box lies
 /// within the base scan bounds, including a box the old scan filtered out.
+#[cfg(feature = "diagnostic-traces")]
 pub(super) fn plan_trial(graph: &ArenaGraph) -> Option<TrialPlan> {
     STATE.with(|state| {
         let state = state.borrow();
@@ -672,76 +1108,156 @@ pub(super) fn plan_trial(graph: &ArenaGraph) -> Option<TrialPlan> {
         if !base.matches_scoring_state(graph) {
             return None;
         }
-        let current = slot_geometry(graph);
-        let moved = current
-            .iter()
-            .zip(&base.slots)
-            .enumerate()
-            .filter_map(|(index, (&after, &before))| (!before.same_bits(after)).then_some(index))
-            .collect::<Vec<_>>();
-        let mut moved_flag = vec![false; current.len()];
-        let mut dirty_lengths = base.length_always_dirty.clone();
-        if base.abductions_generation != graph.sized_edge_abductions.generation() {
-            for &term in &base.retained_terms {
-                dirty_lengths[term] = true;
+        let mut plan = TrialPlan::default();
+        base.plan_trial(graph, &mut plan);
+        Some(plan)
+    })
+}
+
+impl Base {
+    fn plan_trial(&self, graph: &ArenaGraph, plan: &mut TrialPlan) {
+        plan.terms.clone_from(&self.always_dirty);
+        if let Some(units) = &self.units {
+            plan.dirty_units.clear();
+            plan.dirty_units.resize(units.values.len(), false);
+            plan.directly_dirty_units.clear();
+            plan.directly_dirty_units.resize(units.values.len(), false);
+            plan.work.clear();
+            for &unit in &units.always_dirty {
+                plan.mark_direct_unit(unit);
             }
         }
-        for &slot in &moved {
-            moved_flag[slot] = true;
-            for &term in &base.length_by_slot[slot] {
-                dirty_lengths[term] = true;
+        if self.abductions_generation != graph.sized_edge_abductions.generation() {
+            for &term in &self.retained_terms {
+                plan.terms[term].length = true;
             }
         }
-        for &slot in &moved {
-            let boxes = [base.slots[slot].active, current[slot].active];
-            for &RouteMembership { scope, position } in &base.routes.members_by_slot[slot] {
-                for scan in &base.routes.scans_by_scope[scope] {
-                    if !dirty_lengths[scan.term]
+        for (slot, &before) in self.slots.iter().enumerate() {
+            let after = SlotGeometry::capture(graph, NodeId(slot as u32));
+            if before.same_bits(after) {
+                continue;
+            }
+            for &term in self.topology.by_slot[slot]
+                .iter()
+                .chain(&self.length_by_slot[slot])
+            {
+                plan.terms[term].length = true;
+            }
+            for &ScanMembership { scope, position } in &self.routes.members_by_slot[slot] {
+                for scan in &self.routes.scans_by_scope[scope] {
+                    if !plan.terms[scan.term].length
                         && position < scan.reached
-                        && boxes.into_iter().any(|(position, size)| {
-                            position.is_some() && !scan.bounds.excludes(position, size)
-                        })
+                        && [before.active, after.active]
+                            .into_iter()
+                            .any(|(position, size)| {
+                                position.is_some() && !scan.bounds.excludes(position, size)
+                            })
                     {
-                        dirty_lengths[scan.term] = true;
+                        plan.terms[scan.term].length = true;
+                    }
+                }
+            }
+            if let Some(units) = &self.units {
+                for &unit in &units.by_slot[slot] {
+                    plan.mark_direct_unit(unit);
+                }
+                for &ScanMembership { scope, .. } in &units.scans.members_by_slot[slot] {
+                    for scan in &units.scans.scans_by_scope[scope] {
+                        if !plan.directly_dirty_units[scan.term]
+                            && (before.intersects(scan.bounds) || after.intersects(scan.bounds))
+                        {
+                            plan.mark_direct_unit(scan.term);
+                        }
+                    }
+                }
+            } else {
+                for &term in &self.symmetry_by_slot[slot] {
+                    plan.terms[term].symmetry = true;
+                }
+                for &ScanMembership { scope, .. } in &self.symmetry_scans.members_by_slot[slot] {
+                    for scan in &self.symmetry_scans.scans_by_scope[scope] {
+                        if !plan.terms[scan.term].symmetry
+                            && (before.intersects(scan.bounds) || after.intersects(scan.bounds))
+                        {
+                            plan.terms[scan.term].symmetry = true;
+                        }
                     }
                 }
             }
         }
-        let changed = |node: NodeId| moved_flag.get(node.0 as usize).copied().unwrap_or(true);
-        let intersects = |index: usize, bounds| {
-            base.slots[index].intersects(bounds) || current[index].intersects(bounds)
-        };
-        let terms = base
-            .nodes
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, node)| {
-                let term = &base.terms[index];
-                let length =
-                    dirty_lengths[index] || near_boxes(graph, node) != base.near_boxes[index];
-                let symmetry = term.reads.unresolved
-                    || term.reads.owners.iter().copied().any(changed)
-                    || term.reads.scans.iter().any(|&(scope, bounds)| {
-                        base.symmetry_scopes[&scope]
-                            .iter()
-                            .any(|&node| changed(node) && intersects(node.0 as usize, bounds))
-                    });
-                Dirty { length, symmetry }
-            })
-            .collect();
-        Some(TrialPlan(terms))
-    })
+        if let Some(units) = &self.units {
+            let mut index = 0;
+            while let Some(&unit) = plan.work.get(index) {
+                for &parent in &units.reverse[unit] {
+                    plan.mark_unit(parent);
+                }
+                index += 1;
+            }
+            for (&node, term) in self.nodes.iter().zip(&mut plan.terms) {
+                term.symmetry = plan.dirty_units[symmetry_unit(node, true)];
+            }
+        }
+        for ((dirty, &node), near) in plan.terms.iter_mut().zip(&self.nodes).zip(&self.near_boxes) {
+            if !dirty.length && !near.is_empty() && near_boxes(graph, node) != *near {
+                dirty.length = true;
+            }
+        }
+    }
 }
 
 impl TrialPlan {
-    fn evaluate(&self, graph: &ArenaGraph, base: &Base) -> Vec<(f64, f64, f64)> {
+    fn mark_direct_unit(&mut self, unit: usize) {
+        self.directly_dirty_units[unit] = true;
+        self.mark_unit(unit);
+    }
+
+    fn mark_unit(&mut self, unit: usize) {
+        if !self.dirty_units[unit] {
+            self.dirty_units[unit] = true;
+            self.work.push(unit);
+        }
+    }
+
+    fn symmetry(
+        &self,
+        graph: &ArenaGraph,
+        unit: usize,
+        units: &SymmetryUnits,
+        workspace: &mut SymmetryWorkspace,
+    ) -> f64 {
+        // Go's depsUnchanged checks the base bits of each changed dependency
+        // before evaluating a parent whose own inputs stayed fixed. A
+        // container's child keeps the caller's checkNeighbors flag, while
+        // recursion through an adjacent node clears it.
+        if !self.directly_dirty_units[unit]
+            && let Some(base) = &units.values[unit]
+            && base.reads.units.iter().copied().all(|child| {
+                !self.dirty_units[child]
+                    || self.symmetry(graph, child, units, workspace).to_bits()
+                        == units.values[child].as_ref().unwrap().value.to_bits()
+            })
+        {
+            return base.value;
+        }
+        graph.sized_symmetry_in_session(
+            NodeId((unit / 2) as u32),
+            !unit.is_multiple_of(2),
+            workspace,
+        )
+    }
+
+    fn evaluate(
+        &self,
+        graph: &ArenaGraph,
+        base: &Base,
+        mut score_symmetry: impl FnMut(NodeId) -> f64,
+    ) -> impl Iterator<Item = (f64, f64, f64)> {
         base.nodes
             .iter()
             .copied()
             .zip(&base.terms)
-            .zip(&self.0)
-            .map(|((node, term), dirty)| {
+            .zip(&self.terms)
+            .map(move |((node, term), dirty)| {
                 if !dirty.length && !dirty.symmetry {
                     return (term.length, term.symmetry, term.value);
                 }
@@ -751,17 +1267,17 @@ impl TrialPlan {
                     term.length
                 };
                 let symmetry = if dirty.symmetry {
-                    graph.sized_symmetry(node, true)
+                    score_symmetry(node)
                 } else {
                     term.symmetry
                 };
-                (
-                    length,
-                    symmetry,
-                    graph.swap_session_term_value(node, length, symmetry),
-                )
+                let value = if !dirty.length && symmetry.to_bits() == term.symmetry.to_bits() {
+                    term.value
+                } else {
+                    graph.swap_session_term_value(node, length, symmetry)
+                };
+                (length, symmetry, value)
             })
-            .collect()
     }
 }
 
@@ -770,8 +1286,10 @@ fn cost_bits(graph: &ArenaGraph) -> [u64; 3] {
     [costs.0.to_bits(), costs.1.to_bits(), costs.2.to_bits()]
 }
 
+#[cfg(feature = "diagnostic-traces")]
 type Box2 = (f64, f64, f64, f64);
 
+#[cfg(feature = "diagnostic-traces")]
 fn box_of(position: Option<Point>, size: Size) -> Option<Box2> {
     let position = position?;
     Some((
@@ -782,16 +1300,19 @@ fn box_of(position: Option<Point>, size: Size) -> Option<Box2> {
     ))
 }
 
+#[cfg(feature = "diagnostic-traces")]
 fn union(a: Box2, b: Box2) -> Box2 {
     (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
 }
 
 /// The scoring paths' bounds filter: entirely on one side of the bounds.
+#[cfg(feature = "diagnostic-traces")]
 fn excluded(bounds: Box2, other: Box2) -> bool {
     other.2 < bounds.0 || other.0 > bounds.2 || other.3 < bounds.1 || other.1 > bounds.3
 }
 
 /// A trial's global score was computed.
+#[cfg(feature = "diagnostic-traces")]
 pub(super) fn trial(graph: &ArenaGraph, score: f64, plan: Option<TrialPlan>) {
     let (nodes, terms) = terms_checked(graph, score, false);
     let current = geometry(graph, &nodes);
@@ -966,6 +1487,7 @@ pub(super) fn trial(graph: &ArenaGraph, score: f64, plan: Option<TrialPlan>) {
     });
 }
 
+#[cfg(feature = "diagnostic-traces")]
 fn verify_prediction(
     graph: &ArenaGraph,
     score: f64,
@@ -975,10 +1497,10 @@ fn verify_prediction(
     stats: &mut Stats,
 ) {
     stats.predicted_trials += 1;
-    let predicted = plan.evaluate(graph, base);
+    let predicted = plan.evaluate(graph, base, |node| graph.sized_symmetry(node, true));
     let mut sum = 0.0;
-    for (index, ((&(length, symmetry, value), full), dirty)) in
-        predicted.iter().zip(full).zip(&plan.0).enumerate()
+    for (index, (((length, symmetry, value), full), dirty)) in
+        predicted.zip(full).zip(&plan.terms).enumerate()
     {
         stats.predicted_terms += 1;
         stats.length_reused += u64::from(!dirty.length);
@@ -1002,6 +1524,7 @@ fn verify_prediction(
 }
 
 /// End of a swap pass: print the cumulative counts.
+#[cfg(feature = "diagnostic-traces")]
 pub(super) fn report() {
     STATE.with(|state| {
         let mut state = state.borrow_mut();

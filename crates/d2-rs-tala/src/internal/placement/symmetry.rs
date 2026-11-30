@@ -157,7 +157,17 @@ impl ArenaGraph {
     /// part in the same `AffectContainers` transaction as flat nodes: each
     /// trial refits its container before overlap, containment, and edge-length
     /// validation.
+    #[cfg(test)]
     pub(super) fn equidistance_node(&mut self, node: NodeId, horizontal: bool) -> bool {
+        self.equidistance_node_with_session(node, horizontal, None)
+    }
+
+    fn equidistance_node_with_session(
+        &mut self,
+        node: NodeId,
+        horizontal: bool,
+        mut session: Option<&mut super::edge_length_session::EdgeLengthSession>,
+    ) -> bool {
         // geo.PRECISION in the recovered Go package. Equidistance uses
         // PrecisionCompare for both trial acceptance and the final choice.
         const PRECISION: f64 = 0.0001;
@@ -468,7 +478,10 @@ impl ArenaGraph {
         // those restored siblings in its obstruction inventory, so use the
         // post-restoration scoring mode for both the baseline and trials.
         let trace_node_id = self.nodes[node.0 as usize].tala_id;
-        let original_length = self.global_sized_edge_length_after_tree_restoration(true);
+        let original_length = session
+            .as_deref_mut()
+            .and_then(|session| session.score(self, true))
+            .unwrap_or_else(|| self.global_sized_edge_length_after_tree_restoration(true));
         if crate::internal::trace_env_enabled("TALA_TRACE_EQUIDISTANCE") {
             eprintln!("EQ_EDGE_BEGIN_RUST node={} label=original", trace_node_id);
         }
@@ -500,7 +513,10 @@ impl ArenaGraph {
         }
         let overlap_geometry = self.refinement_validation_geometry();
         let (existing_overlaps, existing_exact_overlaps) = self.refinement_overlap_pairs();
-        let score_move_once = |graph: &mut Self, moved: &[NodeId], pre_sync: bool| -> Option<f64> {
+        let mut score_move_once = |graph: &mut Self,
+                                   moved: &[NodeId],
+                                   pre_sync: bool|
+         -> Option<f64> {
             // Transaction.Rollback restores the transaction's geometry, as
             // the swap trials do; no whole-graph copy is needed.
             let original = graph.trial_geometry_snapshot();
@@ -584,7 +600,12 @@ impl ArenaGraph {
             } else {
                 !graph.has_node_overlaps()
             };
-            let score = valid.then(|| graph.global_sized_edge_length_after_tree_restoration(true));
+            let score = valid.then(|| {
+                session
+                    .as_deref_mut()
+                    .and_then(|session| session.score(graph, false))
+                    .unwrap_or_else(|| graph.global_sized_edge_length_after_tree_restoration(true))
+            });
             if let Some(target) = crate::internal::trace_env_value("TALA_TRACE_EQ_SCORE")
                 && (target == "all" || target.parse::<i64>().ok() == Some(trace_node_id))
             {
@@ -614,7 +635,7 @@ impl ArenaGraph {
             graph.restore_trial_geometry_snapshot(original);
             score.filter(|score| *score <= original_length + PRECISION && *score != 0.0)
         };
-        let score_move = |graph: &mut Self, moved: &[NodeId]| -> Option<f64> {
+        let mut score_move = |graph: &mut Self, moved: &[NodeId]| -> Option<f64> {
             let score = score_move_once(graph, moved, false);
             // Retry only a rejected aggregate trial. Ordinary graphs and
             // accepted trials keep the exact first attempt, while aggregate
@@ -802,18 +823,23 @@ impl ArenaGraph {
             }
             eprintln!();
         }
+        let mut session =
+            super::edge_length_session::EdgeLengthSession::for_graph(self, nodes.len());
         let mut moved_horizontally = false;
         let mut moved_vertically = false;
         for node in nodes.iter().copied() {
-            moved_horizontally |= self.equidistance_node(node, true);
-            moved_vertically |= self.equidistance_node(node, false);
+            moved_horizontally |=
+                self.equidistance_node_with_session(node, true, session.as_deref_mut());
+            moved_vertically |=
+                self.equidistance_node_with_session(node, false, session.as_deref_mut());
         }
         if moved_horizontally {
             for _ in 0..5 {
                 let mut moved_again = false;
                 // Visit every node: each call may update its placement.
                 for node in nodes.iter().copied() {
-                    moved_again |= self.equidistance_node(node, true);
+                    moved_again |=
+                        self.equidistance_node_with_session(node, true, session.as_deref_mut());
                 }
                 if !moved_again {
                     break;
@@ -825,7 +851,8 @@ impl ArenaGraph {
                 let mut moved_again = false;
                 // Visit every node: each call may update its placement.
                 for node in nodes.iter().copied() {
-                    moved_again |= self.equidistance_node(node, false);
+                    moved_again |=
+                        self.equidistance_node_with_session(node, false, session.as_deref_mut());
                 }
                 if !moved_again {
                     break;

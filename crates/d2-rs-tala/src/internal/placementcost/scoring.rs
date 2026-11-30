@@ -7,13 +7,13 @@
 //! Scores intentionally preserve ordered reductions and open floating-point
 //! comparison boundaries because equal candidates are resolved by visit order.
 
-use super::scoring_context::{ScoreContext, score_interval, score_poll};
-#[cfg(feature = "diagnostic-traces")]
-use super::swap_session_verify::{
+#[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+use super::edge_length_session::{
     SymmetryRead, limit_route_scan, record_length_slot, record_retained_length_read,
     record_route_scan, record_route_scope, record_symmetry_box, record_symmetry_scan,
-    record_unresolved_length_read,
+    record_unresolved_length_read, score_symmetry_unit,
 };
+use super::scoring_context::{ScoreContext, score_interval, score_poll};
 use super::*;
 use crate::internal::limits;
 
@@ -1341,7 +1341,7 @@ struct SymmetryFrame {
 /// cannot change the graph through a poll (`stable_owner`); during such a
 /// score nothing the graph holds changes. The tables hold topology only.
 #[derive(Default)]
-struct SymmetryWorkspace {
+pub(super) struct SymmetryWorkspace {
     frames: Vec<SymmetryFrame>,
     depth: usize,
     tables: bool,
@@ -1918,7 +1918,7 @@ impl SizedEdgeLengthScorer {
         frame: Option<&OwnerScoreFrame<'_>>,
         context: ScoreContext<'_>,
     ) -> Result<f64, limits::Error> {
-        workspace.sized_edge_length_with_cache_mode_materialized_flow_mode(
+        workspace.sized_edge_length_with_cache_mode_materialized_flow_mode::<false>(
             self.node.unwrap_or(NodeId(0)),
             self.direction_penalty,
             cache,
@@ -2525,7 +2525,7 @@ impl ArenaGraph {
         })
     }
 
-    #[cfg(feature = "diagnostic-traces")]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
     fn swap_retained_length_slots(&self, original: AbductedNodeRef) -> Option<[NodeId; 2]> {
         let owner = original.owner?;
         let source = original.source_node?;
@@ -4582,7 +4582,7 @@ impl ArenaGraph {
         Ok(Some([orientation_penalty, side_penalty, center_cost]))
     }
 
-    fn sized_cluster_arrangement_penalty(
+    fn sized_cluster_arrangement_penalty<const CAPTURE: bool>(
         &self,
         projected: ProjectedAdjacent,
         other_box: (Point, Size),
@@ -4686,8 +4686,10 @@ impl ArenaGraph {
                     }
                     let external = if from_in { edge.to } else { edge.from };
                     let external = self.active_aggregate_owner(external);
-                    #[cfg(feature = "diagnostic-traces")]
-                    record_length_slot(external);
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+                    if CAPTURE {
+                        record_length_slot(external);
+                    }
                     if let Some(position) = self.position(external) {
                         external_nodes
                             .entry(self.nodes[external.0 as usize].tala_id)
@@ -4945,7 +4947,7 @@ impl ArenaGraph {
     /// Retain Graph.Containers slice boundaries as well as the existing
     /// endpoint-to-shared-ancestor visit order. Cancellation resets its inner
     /// index at each source slice, including an empty slice.
-    fn scoring_obstruction_sets(
+    fn scoring_obstruction_sets<const CAPTURE: bool>(
         &self,
         node: NodeId,
         adjacent: NodeId,
@@ -5009,8 +5011,10 @@ impl ArenaGraph {
                     scope,
                     tree_children_restored,
                 ));
-                #[cfg(feature = "diagnostic-traces")]
-                record_route_scope(scope, sets.last().unwrap().len());
+                #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+                if CAPTURE {
+                    record_route_scope(scope, sets.last().unwrap().len());
+                }
                 let Some(parent) = scope else { break };
                 scope = self.nodes[parent.0 as usize].container;
                 if scope == ancestor {
@@ -5161,7 +5165,7 @@ impl ArenaGraph {
         tree_children_restored: bool,
         context: ScoreContext<'_>,
     ) -> Result<f64, limits::Error> {
-        self.edge_route_penalty_with_owner_frame_checked(
+        self.edge_route_penalty_with_owner_frame_checked::<false>(
             node,
             adjacent,
             edge,
@@ -5178,7 +5182,7 @@ impl ArenaGraph {
         )
     }
 
-    fn edge_route_penalty_with_owner_frame_checked(
+    fn edge_route_penalty_with_owner_frame_checked<const CAPTURE: bool>(
         &self,
         node: NodeId,
         adjacent: NodeId,
@@ -5450,7 +5454,7 @@ impl ArenaGraph {
         ]
         .into_iter()
         .all(|value| value >= -bound_limit && value <= bound_limit);
-        #[cfg(feature = "diagnostic-traces")]
+        #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
         let scan_bounds = SymmetryObstructionBounds {
             left: bounds_left,
             top: bounds_top,
@@ -6258,16 +6262,18 @@ impl ArenaGraph {
             && projected_obstructions.is_none()
             && full_obstruction_inventory.is_none()
         {
-            #[cfg(feature = "diagnostic-traces")]
-            if cached_obstructions.is_some() {
-                record_unresolved_length_read();
-            } else {
-                record_route_scan(scan_bounds);
+            #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+            if CAPTURE {
+                if cached_obstructions.is_some() {
+                    record_unresolved_length_read();
+                } else {
+                    record_route_scan(scan_bounds);
+                }
             }
             let live_sets = if cached_obstructions.is_some() {
                 Vec::new()
             } else {
-                self.scoring_obstruction_sets(node, adjacent, tree_children_restored)
+                self.scoring_obstruction_sets::<CAPTURE>(node, adjacent, tree_children_restored)
             };
             let sets = cached_obstructions
                 .into_iter()
@@ -6359,8 +6365,8 @@ impl ArenaGraph {
                     if (diagonal && corner_a_blocked && corner_b_blocked)
                         || (!diagonal && direct_blocked && alternate_route_blocked)
                     {
-                        #[cfg(feature = "diagnostic-traces")]
-                        if cached_obstructions.is_none() {
+                        #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+                        if CAPTURE && cached_obstructions.is_none() {
                             // Include the blocker and all earlier slots,
                             // even boxes that the current bounds filtered.
                             limit_route_scan(set_index, obstruction_index + 1);
@@ -6370,10 +6376,11 @@ impl ArenaGraph {
                 }
             }
         }
-        #[cfg(feature = "diagnostic-traces")]
-        if owner_operands.is_some()
-            || projected_obstructions.is_some()
-            || full_obstruction_inventory.is_some()
+        #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+        if CAPTURE
+            && (owner_operands.is_some()
+                || projected_obstructions.is_some()
+                || full_obstruction_inventory.is_some())
         {
             record_unresolved_length_read();
         }
@@ -7845,7 +7852,7 @@ impl ArenaGraph {
         materialized_containers: bool,
         context: ScoreContext<'_>,
     ) -> Result<f64, limits::Error> {
-        self.sized_edge_length_with_cache_mode_materialized_flow_mode(
+        self.sized_edge_length_with_cache_mode_materialized_flow_mode::<false>(
             node,
             direction_penalty,
             obstruction_cache,
@@ -7859,6 +7866,32 @@ impl ArenaGraph {
             context,
             None,
         )
+    }
+
+    /// Record the reads of a native whole-graph session's base length term.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+    #[inline(never)]
+    pub(super) fn sized_edge_length_capturing_reads(
+        &self,
+        node: NodeId,
+        direction_penalty: bool,
+        materialized_containers: bool,
+    ) -> f64 {
+        self.sized_edge_length_with_cache_mode_materialized_flow_mode::<true>(
+            node,
+            direction_penalty,
+            None,
+            false,
+            false,
+            true,
+            materialized_containers,
+            None,
+            None,
+            None,
+            ScoreContext::none(),
+            None,
+        )
+        .expect("an unchecked edge-length term cannot be cancelled")
     }
 
     /// edge_length.go1124–1181 walks the actual adjacent replacement's
@@ -8119,7 +8152,7 @@ impl ArenaGraph {
         } else if !self.sized_edge_abductions.is_empty() {
             return Err(owner_score_error("ordered owner abductions are not bound"));
         }
-        self.sized_edge_length_with_cache_mode_materialized_flow_mode(
+        self.sized_edge_length_with_cache_mode_materialized_flow_mode::<false>(
             node,
             direction_penalty,
             None,
@@ -8147,7 +8180,7 @@ impl ArenaGraph {
         tree_children_restored: bool,
         materialized_containers: bool,
     ) -> f64 {
-        self.sized_edge_length_with_cache_mode_materialized_flow_mode(
+        self.sized_edge_length_with_cache_mode_materialized_flow_mode::<false>(
             node,
             direction_penalty,
             obstruction_cache,
@@ -8216,7 +8249,7 @@ impl ArenaGraph {
         route_owner_frame: Option<&OwnerScoreFrame<'_>>,
         context: ScoreContext<'_>,
     ) -> Result<f64, limits::Error> {
-        self.sized_edge_length_with_cache_mode_materialized_flow_mode(
+        self.sized_edge_length_with_cache_mode_materialized_flow_mode::<false>(
             node,
             direction_penalty,
             obstruction_cache,
@@ -8232,7 +8265,7 @@ impl ArenaGraph {
         )
     }
 
-    fn sized_edge_length_with_cache_mode_materialized_flow_mode(
+    fn sized_edge_length_with_cache_mode_materialized_flow_mode<const CAPTURE: bool>(
         &self,
         node: NodeId,
         direction_penalty: bool,
@@ -8544,14 +8577,16 @@ impl ArenaGraph {
         }
         let prepared = slot.as_mut().expect("successful sized scorer preparation");
         let restored_endpoints = &prepared.restored_endpoints;
-        #[cfg(feature = "diagnostic-traces")]
-        for endpoint in restored_endpoints
-            .as_deref()
-            .into_iter()
-            .flatten()
-            .flat_map(|endpoints| [endpoints.node, endpoints.adjacent].into_iter().flatten())
-        {
-            record_retained_length_read(|| self.swap_retained_length_slots(endpoint));
+        #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+        if CAPTURE {
+            for endpoint in restored_endpoints
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .flat_map(|endpoints| [endpoints.node, endpoints.adjacent].into_iter().flatten())
+            {
+                record_retained_length_read(|| self.swap_retained_length_slots(endpoint));
+            }
         }
         let route_restored_endpoints = &prepared.route_restored_endpoints;
         let desired = prepared.desired;
@@ -9112,7 +9147,7 @@ impl ArenaGraph {
             let route_penalty = if table_columns {
                 0.0
             } else {
-                self.edge_route_penalty_with_owner_frame_checked(
+                self.edge_route_penalty_with_owner_frame_checked::<CAPTURE>(
                     node,
                     adjacent,
                     edge_id,
@@ -9220,7 +9255,7 @@ impl ArenaGraph {
                         projected_node.filter(|projected| projected.cluster_member)
                     {
                         if !node_is_container_aggregate_vessel {
-                            let parts = self.sized_cluster_arrangement_penalty(
+                            let parts = self.sized_cluster_arrangement_penalty::<CAPTURE>(
                                 projected,
                                 adjacent_box,
                                 edge_direction,
@@ -9241,7 +9276,7 @@ impl ArenaGraph {
                     } else if let Some(projected) =
                         projected_adjacent.filter(|projected| projected.cluster_member)
                     {
-                        let parts = self.sized_cluster_arrangement_penalty(
+                        let parts = self.sized_cluster_arrangement_penalty::<CAPTURE>(
                             projected,
                             node_box,
                             edge_direction,
@@ -10521,7 +10556,7 @@ impl ArenaGraph {
     // pair does not earn symmetry credit when another sibling lies on either
     // ray from the center, except across ancestor/descendant boundaries.
     pub(super) fn symmetry_pair_obstructed(&self, center: NodeId, a: NodeId, b: NodeId) -> bool {
-        self.symmetry_pair_obstructed_checked(
+        self.symmetry_pair_obstructed_checked::<false>(
             center,
             a,
             b,
@@ -10588,7 +10623,7 @@ impl ArenaGraph {
         }
     }
 
-    fn symmetry_pair_obstructed_checked(
+    fn symmetry_pair_obstructed_checked<const CAPTURE: bool>(
         &self,
         center: NodeId,
         a: NodeId,
@@ -10621,8 +10656,10 @@ impl ArenaGraph {
         // scan: walk each once, on first use, rather than once per sibling.
         let endpoint_chains = std::cell::OnceCell::new();
         for scope in sibling_scopes.into_iter().flatten() {
-            #[cfg(feature = "diagnostic-traces")]
-            record_symmetry_scan(scope, bounds, false);
+            #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+            if CAPTURE {
+                record_symmetry_scan(scope, bounds, false);
+            }
             let order = self.symmetry_container_order(scope, tables);
             for (sibling_index, sibling) in order.iter().copied().enumerate() {
                 score_interval!(
@@ -10663,12 +10700,14 @@ impl ArenaGraph {
                     continue;
                 }
                 #[cfg(feature = "diagnostic-traces")]
-                record_symmetry_box(
-                    SymmetryRead::Obstruction,
-                    self.active_node_tala_id(sibling),
-                    self.active_node_position(sibling),
-                    self.active_node_size(sibling),
-                );
+                if CAPTURE {
+                    record_symmetry_box(
+                        SymmetryRead::Obstruction,
+                        self.active_node_tala_id(sibling),
+                        self.active_node_position(sibling),
+                        self.active_node_size(sibling),
+                    );
+                }
                 // symmetry_segment_intersects_node: the active vessel box.
                 if Self::segment_intersects_box(
                     center_point,
@@ -10742,7 +10781,7 @@ impl ArenaGraph {
                         .contains(&neighbor.identity)))
     }
 
-    fn symmetry_pair_obstructed_neighbors_checked(
+    fn symmetry_pair_obstructed_neighbors_checked<const CAPTURE: bool>(
         &self,
         center: SymmetryNeighbor,
         a: SymmetryNeighbor,
@@ -10784,8 +10823,10 @@ impl ArenaGraph {
                     .transaction_external_container_children
                     .get(&scope_tala_id)
             {
-                #[cfg(feature = "diagnostic-traces")]
-                record_symmetry_scan(None, bounds, true);
+                #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+                if CAPTURE {
+                    record_symmetry_scan(None, bounds, true);
+                }
                 for (sibling_index, sibling) in children.iter().enumerate() {
                     score_interval!(
                         context,
@@ -10841,12 +10882,14 @@ impl ArenaGraph {
                         continue;
                     }
                     #[cfg(feature = "diagnostic-traces")]
-                    record_symmetry_box(
-                        SymmetryRead::Obstruction,
-                        sibling.tala_id,
-                        Some(position),
-                        sibling_size,
-                    );
+                    if CAPTURE {
+                        record_symmetry_box(
+                            SymmetryRead::Obstruction,
+                            sibling.tala_id,
+                            Some(position),
+                            sibling_size,
+                        );
+                    }
                     let hit_a =
                         Self::segment_intersects_box(center_point, a_point, position, sibling_size);
                     let hit_b =
@@ -10880,8 +10923,10 @@ impl ArenaGraph {
                     .position(|node| node.tala_id == scope_tala_id)
                     .map(|index| NodeId(index as u32))
             });
-            #[cfg(feature = "diagnostic-traces")]
-            record_symmetry_scan(scope_node, bounds, false);
+            #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+            if CAPTURE {
+                record_symmetry_scan(scope_node, bounds, false);
+            }
             if let Some(scope_node) = scope_node {
                 for (sibling_index, sibling) in self
                     .symmetry_container_order(Some(scope_node), tables)
@@ -10926,12 +10971,14 @@ impl ArenaGraph {
                         continue;
                     }
                     #[cfg(feature = "diagnostic-traces")]
-                    record_symmetry_box(
-                        SymmetryRead::Obstruction,
-                        sibling_identity,
-                        self.position(sibling),
-                        self.active_node_size(sibling),
-                    );
+                    if CAPTURE {
+                        record_symmetry_box(
+                            SymmetryRead::Obstruction,
+                            sibling_identity,
+                            self.position(sibling),
+                            self.active_node_size(sibling),
+                        );
+                    }
                     if Self::segment_intersects_box(
                         center_point,
                         a_point,
@@ -10997,12 +11044,14 @@ impl ArenaGraph {
                         continue;
                     }
                     #[cfg(feature = "diagnostic-traces")]
-                    record_symmetry_box(
-                        SymmetryRead::Obstruction,
-                        self.nodes[sibling.0 as usize].tala_id,
-                        self.position(sibling),
-                        self.active_node_size(sibling),
-                    );
+                    if CAPTURE {
+                        record_symmetry_box(
+                            SymmetryRead::Obstruction,
+                            self.nodes[sibling.0 as usize].tala_id,
+                            self.position(sibling),
+                            self.active_node_size(sibling),
+                        );
+                    }
                     if Self::segment_intersects_box(
                         center_point,
                         a_point,
@@ -11033,7 +11082,7 @@ impl ArenaGraph {
             .map(|owner| self.direct_symmetry_neighbor(owner))
             .collect::<Vec<_>>();
         let (score, matched) = self
-            .symmetry_pair_score_from_center_checked(
+            .symmetry_pair_score_from_center_checked::<false>(
                 self.direct_symmetry_neighbor(center),
                 &neighbors,
                 ScoreContext::none(),
@@ -11470,18 +11519,22 @@ impl ArenaGraph {
     /// opposite endpoint, but deliberately keeps a current cluster or sequence
     /// vessel instead of restoring one of its retired members.
     fn projected_original_symmetry(&self, center: SymmetryNeighbor, check_neighbors: bool) -> f64 {
-        self.projected_original_symmetry_checked(center, check_neighbors, ScoreContext::none())
-            .expect("unchecked scoring context cannot cancel")
+        self.projected_original_symmetry_checked::<false>(
+            center,
+            check_neighbors,
+            ScoreContext::none(),
+        )
+        .expect("unchecked scoring context cannot cancel")
     }
 
-    fn projected_original_symmetry_checked(
+    fn projected_original_symmetry_checked<const CAPTURE: bool>(
         &self,
         center: SymmetryNeighbor,
         check_neighbors: bool,
         context: ScoreContext<'_>,
     ) -> Result<f64, limits::Error> {
         let mut workspace = SymmetryWorkspace::begin(self, context.stable_owner());
-        let result = self.projected_original_symmetry_framed(
+        let result = self.projected_original_symmetry_framed::<CAPTURE>(
             center,
             check_neighbors,
             context,
@@ -11492,7 +11545,7 @@ impl ArenaGraph {
         result
     }
 
-    fn projected_original_symmetry_framed(
+    fn projected_original_symmetry_framed<const CAPTURE: bool>(
         &self,
         center: SymmetryNeighbor,
         check_neighbors: bool,
@@ -11501,7 +11554,7 @@ impl ArenaGraph {
         memo: &mut [Option<f64>],
     ) -> Result<f64, limits::Error> {
         let mut frame = workspace.push(0);
-        let result = self.projected_original_symmetry_in_frame(
+        let result = self.projected_original_symmetry_in_frame::<CAPTURE>(
             center,
             check_neighbors,
             context,
@@ -11513,7 +11566,7 @@ impl ArenaGraph {
         result
     }
 
-    fn projected_original_symmetry_in_frame(
+    fn projected_original_symmetry_in_frame<const CAPTURE: bool>(
         &self,
         center: SymmetryNeighbor,
         check_neighbors: bool,
@@ -11546,9 +11599,9 @@ impl ArenaGraph {
             }
         }
         self.recover_symmetry_abduction_neighbors_checked(center, seen, adjacent, context)?;
-        self.filter_symmetry_neighbors_checked(center, adjacent, context)?;
+        self.filter_symmetry_neighbors_checked::<CAPTURE>(center, adjacent, context)?;
         let tables = workspace.tables;
-        let mut score = self.symmetry_pair_score_into(
+        let mut score = self.symmetry_pair_score_into::<CAPTURE>(
             center,
             adjacent,
             context,
@@ -11608,11 +11661,17 @@ impl ArenaGraph {
                     continue;
                 }
                 let child_score = if candidate.projected {
-                    self.projected_original_symmetry_framed(
+                    self.projected_original_symmetry_framed::<CAPTURE>(
                         candidate, false, context, workspace, memo,
                     )?
                 } else {
-                    self.sized_symmetry_framed(candidate.owner, false, context, workspace, memo)?
+                    self.sized_symmetry_framed::<CAPTURE>(
+                        candidate.owner,
+                        false,
+                        context,
+                        workspace,
+                        memo,
+                    )?
                 };
                 if trace_symmetry_detail {
                     eprintln!(
@@ -11697,14 +11756,14 @@ impl ArenaGraph {
         }
     }
 
-    fn filter_symmetry_neighbors_checked(
+    fn filter_symmetry_neighbors_checked<const CAPTURE: bool>(
         &self,
         center: SymmetryNeighbor,
         neighbors: &mut Vec<SymmetryNeighbor>,
         context: ScoreContext<'_>,
     ) -> Result<(), limits::Error> {
-        #[cfg(feature = "diagnostic-traces")]
-        if !neighbors.is_empty() {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+        if CAPTURE && !neighbors.is_empty() {
             record_symmetry_box(
                 SymmetryRead::Neighbor((!center.projected).then_some(center.owner)),
                 center.identity,
@@ -11724,13 +11783,15 @@ impl ArenaGraph {
                 index
             )?;
             let candidate = neighbors[index];
-            #[cfg(feature = "diagnostic-traces")]
-            record_symmetry_box(
-                SymmetryRead::Neighbor((!candidate.projected).then_some(candidate.owner)),
-                candidate.identity,
-                candidate.position,
-                candidate.size,
-            );
+            #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+            if CAPTURE {
+                record_symmetry_box(
+                    SymmetryRead::Neighbor((!candidate.projected).then_some(candidate.owner)),
+                    candidate.identity,
+                    candidate.position,
+                    candidate.size,
+                );
+            }
             if Self::sized_box_border_distance(
                 (center.positioned(), center.size),
                 (candidate.positioned(), candidate.size),
@@ -11750,7 +11811,11 @@ impl ArenaGraph {
         neighbors: &[SymmetryNeighbor],
     ) -> (f64, Vec<i64>) {
         let (score, matched) = self
-            .symmetry_pair_score_from_center_checked(center, neighbors, ScoreContext::none())
+            .symmetry_pair_score_from_center_checked::<false>(
+                center,
+                neighbors,
+                ScoreContext::none(),
+            )
             .expect("unchecked scoring context cannot cancel");
         (
             score,
@@ -11762,14 +11827,14 @@ impl ArenaGraph {
         )
     }
 
-    fn symmetry_pair_score_from_center_checked(
+    fn symmetry_pair_score_from_center_checked<const CAPTURE: bool>(
         &self,
         center: SymmetryNeighbor,
         neighbors: &[SymmetryNeighbor],
         context: ScoreContext<'_>,
     ) -> Result<(f64, ScoringScratchVec<bool>), limits::Error> {
         let mut matched = Vec::new();
-        let score = self.symmetry_pair_score_into(
+        let score = self.symmetry_pair_score_into::<CAPTURE>(
             center,
             neighbors,
             context,
@@ -11785,7 +11850,7 @@ impl ArenaGraph {
     /// `tables` are the score's (see `SymmetryWorkspace`); without them,
     /// sibling orders are still shared within this scan under a context
     /// whose polls cannot mutate the owner.
-    fn symmetry_pair_score_into(
+    fn symmetry_pair_score_into<const CAPTURE: bool>(
         &self,
         center: SymmetryNeighbor,
         neighbors: &[SymmetryNeighbor],
@@ -11888,7 +11953,7 @@ impl ArenaGraph {
                     // owner is only a carrier; retain the original identity,
                     // geometry, and container sibling inventory instead.
                     let obstructed = if center.projected || first.projected || second.projected {
-                        self.symmetry_pair_obstructed_neighbors_checked(
+                        self.symmetry_pair_obstructed_neighbors_checked::<CAPTURE>(
                             center,
                             *first,
                             *second,
@@ -11896,7 +11961,7 @@ impl ArenaGraph {
                             &mut tables,
                         )?
                     } else {
-                        self.symmetry_pair_obstructed_checked(
+                        self.symmetry_pair_obstructed_checked::<CAPTURE>(
                             center.owner,
                             first.owner,
                             second.owner,
@@ -11988,15 +12053,52 @@ impl ArenaGraph {
         memo: &mut [Option<f64>],
     ) -> Result<f64, limits::Error> {
         let mut workspace = SymmetryWorkspace::begin(self, context.stable_owner());
-        let result =
-            self.sized_symmetry_framed(node, check_neighbors, context, &mut workspace, memo);
+        let result = self.sized_symmetry_framed::<false>(
+            node,
+            check_neighbors,
+            context,
+            &mut workspace,
+            memo,
+        );
+        workspace.end();
+        result
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+    #[inline(never)]
+    pub(super) fn sized_symmetry_in_session(
+        &self,
+        node: NodeId,
+        check_neighbors: bool,
+        workspace: &mut SymmetryWorkspace,
+    ) -> f64 {
+        self.sized_symmetry_framed::<true>(
+            node,
+            check_neighbors,
+            ScoreContext::none(),
+            workspace,
+            &mut [],
+        )
+        .expect("an unchecked symmetry term cannot be cancelled")
+    }
+
+    /// Go's EdgeLengthSession.evaluateTerms uses one symmetry workspace for
+    /// all ordered terms. The frame stack empties after each top-level term.
+    /// Topology answers stay valid throughout this unpolled evaluation.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+    pub(super) fn with_session_symmetry_workspace<T>(
+        &self,
+        evaluate: impl FnOnce(&mut SymmetryWorkspace) -> T,
+    ) -> T {
+        let mut workspace = SymmetryWorkspace::begin(self, true);
+        let result = evaluate(&mut workspace);
         workspace.end();
         result
     }
 
     /// symmetry.go nodeSymmetryPolled: one evaluation in a new frame of the
     /// top-level score's workspace.
-    fn sized_symmetry_framed(
+    fn sized_symmetry_framed<const CAPTURE: bool>(
         &self,
         node: NodeId,
         check_neighbors: bool,
@@ -12004,14 +12106,31 @@ impl ArenaGraph {
         workspace: &mut SymmetryWorkspace,
         memo: &mut [Option<f64>],
     ) -> Result<f64, limits::Error> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+        if CAPTURE {
+            return score_symmetry_unit(node, check_neighbors, || {
+                self.sized_symmetry_evaluate::<CAPTURE>(
+                    node,
+                    check_neighbors,
+                    context,
+                    workspace,
+                    memo,
+                )
+            });
+        }
         if !check_neighbors && let Some(entry) = memo.get(node.0 as usize) {
             if let Some(value) = *entry {
                 #[cfg(feature = "diagnostic-traces")]
                 {
                     crate::internal::call_counts::count!(SymmetryMemoHit);
                     if crate::internal::trace_env_enabled("D2RS_VERIFY_SYMMETRY_MEMO") {
-                        let full =
-                            self.sized_symmetry_framed(node, false, context, workspace, &mut [])?;
+                        let full = self.sized_symmetry_framed::<CAPTURE>(
+                            node,
+                            false,
+                            context,
+                            workspace,
+                            &mut [],
+                        )?;
                         assert_eq!(value.to_bits(), full.to_bits(), "symmetry memo at {node:?}");
                     }
                 }
@@ -12019,14 +12138,15 @@ impl ArenaGraph {
             }
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(SymmetryMemoMiss);
-            let value = self.sized_symmetry_evaluate(node, false, context, workspace, memo)?;
+            let value =
+                self.sized_symmetry_evaluate::<CAPTURE>(node, false, context, workspace, memo)?;
             memo[node.0 as usize] = Some(value);
             return Ok(value);
         }
-        self.sized_symmetry_evaluate(node, check_neighbors, context, workspace, memo)
+        self.sized_symmetry_evaluate::<CAPTURE>(node, check_neighbors, context, workspace, memo)
     }
 
-    fn sized_symmetry_evaluate(
+    fn sized_symmetry_evaluate<const CAPTURE: bool>(
         &self,
         node: NodeId,
         check_neighbors: bool,
@@ -12035,7 +12155,7 @@ impl ArenaGraph {
         memo: &mut [Option<f64>],
     ) -> Result<f64, limits::Error> {
         let mut frame = workspace.push(self.sized_edge_abductions.len());
-        let result = self.sized_symmetry_in_frame(
+        let result = self.sized_symmetry_in_frame::<CAPTURE>(
             node,
             check_neighbors,
             context,
@@ -12047,7 +12167,7 @@ impl ArenaGraph {
         result
     }
 
-    fn sized_symmetry_in_frame(
+    fn sized_symmetry_in_frame<const CAPTURE: bool>(
         &self,
         node: NodeId,
         check_neighbors: bool,
@@ -12169,7 +12289,7 @@ impl ArenaGraph {
                         child_index
                     )?;
                     let identity = self.active_node_tala_id(active_child);
-                    let child_score = self.sized_symmetry_framed(
+                    let child_score = self.sized_symmetry_framed::<CAPTURE>(
                         active_child,
                         check_neighbors,
                         context,
@@ -12250,7 +12370,7 @@ impl ArenaGraph {
                     Some(node),
                     child_index
                 )?;
-                let child_score = self.projected_original_symmetry_framed(
+                let child_score = self.projected_original_symmetry_framed::<CAPTURE>(
                     original_child,
                     check_neighbors,
                     context,
@@ -12436,9 +12556,9 @@ impl ArenaGraph {
         }
         let center = self.direct_symmetry_neighbor(node);
         self.recover_symmetry_abduction_neighbors_checked(center, seen, adjacent, context)?;
-        self.filter_symmetry_neighbors_checked(center, adjacent, context)?;
+        self.filter_symmetry_neighbors_checked::<CAPTURE>(center, adjacent, context)?;
         let tables = workspace.tables;
-        let direct_score = self.symmetry_pair_score_into(
+        let direct_score = self.symmetry_pair_score_into::<CAPTURE>(
             center,
             adjacent,
             context,
@@ -12502,11 +12622,17 @@ impl ArenaGraph {
                     continue;
                 }
                 let child_score = if candidate.projected {
-                    self.projected_original_symmetry_framed(
+                    self.projected_original_symmetry_framed::<CAPTURE>(
                         candidate, false, context, workspace, memo,
                     )?
                 } else {
-                    self.sized_symmetry_framed(candidate.owner, false, context, workspace, memo)?
+                    self.sized_symmetry_framed::<CAPTURE>(
+                        candidate.owner,
+                        false,
+                        context,
+                        workspace,
+                        memo,
+                    )?
                 };
                 if trace_sized_detail {
                     eprintln!(
@@ -13053,7 +13179,7 @@ mod projected_symmetry_tests {
             cluster_member: true,
         };
         let read = |graph: &ArenaGraph| {
-            graph.sized_cluster_arrangement_penalty(
+            graph.sized_cluster_arrangement_penalty::<false>(
                 projected,
                 (
                     graph.position(a).unwrap(),
@@ -13493,7 +13619,11 @@ mod projected_symmetry_tests {
             cancel_at: Some(2),
         };
         let error = arena
-            .filter_symmetry_neighbors_checked(center, &mut neighbors, ScoreContext::new(&context))
+            .filter_symmetry_neighbors_checked::<false>(
+                center,
+                &mut neighbors,
+                ScoreContext::new(&context),
+            )
             .unwrap_err();
         assert_eq!(error.to_string(), "EdgeLength: context canceled");
         assert_eq!(context.polls.get(), 2);
@@ -13509,7 +13639,11 @@ mod projected_symmetry_tests {
             cancel_at: None,
         };
         arena
-            .filter_symmetry_neighbors_checked(center, &mut neighbors, ScoreContext::new(&context))
+            .filter_symmetry_neighbors_checked::<false>(
+                center,
+                &mut neighbors,
+                ScoreContext::new(&context),
+            )
             .unwrap();
         assert_eq!(context.polls.get(), 2);
         assert_eq!(
@@ -14184,7 +14318,7 @@ mod projected_symmetry_tests {
             cancel_at: None,
         };
         let (score, matched) = arena
-            .symmetry_pair_score_from_center_checked(
+            .symmetry_pair_score_from_center_checked::<false>(
                 center,
                 &[first, second],
                 ScoreContext::new(&context),
@@ -14199,7 +14333,7 @@ mod projected_symmetry_tests {
         };
         assert_eq!(
             arena
-                .symmetry_pair_score_from_center_checked(
+                .symmetry_pair_score_from_center_checked::<false>(
                     center,
                     &[first, second],
                     ScoreContext::new(&context)
@@ -14381,7 +14515,7 @@ mod borrowed_owner_route_tests {
     ) -> Result<f64, limits::Error> {
         let frame =
             OwnerScoreFrame::new(owner, owner.topology_arena_id().unwrap(), view, mapping).unwrap();
-        workspace.edge_route_penalty_with_owner_frame_checked(
+        workspace.edge_route_penalty_with_owner_frame_checked::<false>(
             NodeId(0),
             NodeId(1),
             EdgeId(0),

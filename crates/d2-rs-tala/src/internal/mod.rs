@@ -412,6 +412,25 @@ mod container_packing;
 mod container_shapes;
 #[path = "engine/containers.rs"]
 mod containers;
+#[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+#[path = "placement/edge_length_session.rs"]
+mod edge_length_session;
+#[cfg(all(target_arch = "wasm32", not(feature = "diagnostic-traces")))]
+mod edge_length_session {
+    use super::ArenaGraph;
+
+    pub(super) struct EdgeLengthSession;
+
+    impl EdgeLengthSession {
+        pub(super) fn for_graph(_: &ArenaGraph, _: usize) -> Option<Box<Self>> {
+            None
+        }
+
+        pub(super) fn score(&mut self, _: &ArenaGraph, _: bool) -> Option<f64> {
+            None
+        }
+    }
+}
 #[path = "placementcost/evaluation.rs"]
 mod evaluation;
 #[path = "placement/gap_guard.rs"]
@@ -565,9 +584,6 @@ mod snapshot;
 mod step_connectors;
 #[path = "grouping/step_paths.rs"]
 mod step_paths;
-#[cfg(feature = "diagnostic-traces")]
-#[path = "placement/swap_session_verify.rs"]
-mod swap_session_verify;
 #[cfg(feature = "diagnostic-traces")]
 pub use gap_stage_probe::diagnostic_gap_stage_probe;
 #[cfg(feature = "diagnostic-traces")]
