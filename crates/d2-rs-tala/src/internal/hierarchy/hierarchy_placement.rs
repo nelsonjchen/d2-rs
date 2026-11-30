@@ -121,6 +121,32 @@ mod tests {
     use crate::{ContentAlignment, Edge, Node};
 
     #[test]
+    fn crossing_length_uses_endpoint_rank_order() {
+        let mut placement = HierarchyPlacement {
+            nodes: (0..7)
+                .map(|id| {
+                    HierarchyPlacementNode::from_graph_node(NodeId(id), usize::from(id != 0), 0)
+                })
+                .collect(),
+            roots: (0..7).collect(),
+            by_level: [(0, vec![0]), (1, vec![1, 6, 5, 4, 3, 2])]
+                .into_iter()
+                .collect(),
+            node_to_placement: BTreeMap::new(),
+        };
+        for neighbor in [2, 5, 6] {
+            placement.connect(0, neighbor);
+        }
+        placement.compute_all_ranks();
+
+        let (crossings, length) = placement.crossings_and_length(&[0]);
+
+        assert_eq!(crossings, 0);
+        // Go's addLengths adds sqrt(2), sqrt(5), sqrt(26) in that order.
+        assert_eq!(length.to_bits(), 0x4021_7fa4_633e_fc9e);
+    }
+
+    #[test]
     fn count_rank_crossings_matches_geometry() {
         // 64288a936 crossing_test.go TestCountRankCrossingsMatchesGeometry.
         let mut placement = HierarchyPlacement {
@@ -148,6 +174,8 @@ mod tests {
                     }
                 }
             }
+            segments
+                .sort_by_key(|&(from, to)| (placement.nodes[from].rank, placement.nodes[to].rank));
             let mut expected = 0;
             for (i, &(a, b)) in segments.iter().enumerate() {
                 for &(c, d) in &segments[i + 1..] {
@@ -760,6 +788,9 @@ impl HierarchyPlacement {
                 segments.push((node, below));
             }
         }
+        // Go scores both crossings and length in endpoint-rank order. The
+        // sum's rounding matters when sifting accepts equal-length moves.
+        segments.sort_by_key(|&(from, to)| (self.nodes[from].rank, self.nodes[to].rank));
         let crossings = self.count_rank_crossings(&segments).unwrap_or_else(|| {
             let mut crossings = 0;
             for (index, &(from, to)) in segments.iter().enumerate() {
@@ -780,12 +811,13 @@ impl HierarchyPlacement {
         });
         let length = segments
             .iter()
-            .map(|(from, to)| {
-                let from = &self.nodes[*from];
-                let to = &self.nodes[*to];
-                let dx = from.rank as f64 - to.rank as f64;
-                let dy = from.level as f64 - to.level as f64;
-                crate::internal::routing::channel_points::go_hypot(dx, dy)
+            .map(|&(from, to)| {
+                let (x1, y1) = self.rank_point(from);
+                let (x2, y2) = self.rank_point(to);
+                crate::internal::routing::euclidean_distance(
+                    Point { x: x1, y: y1 },
+                    Point { x: x2, y: y2 },
+                )
             })
             .sum();
         (crossings, length)
@@ -807,13 +839,11 @@ impl HierarchyPlacement {
             }
             max_rank = max_rank.max(to.rank);
         }
-        let mut ordered = segments.to_vec();
-        ordered.sort_by_key(|&(from, to)| (self.nodes[from].rank, self.nodes[to].rank));
         let size = max_rank + 2;
         let mut rank_counts = vec![[0usize; 2]; size];
         let mut seen = [0usize; 2];
         let mut crossings = 0;
-        for (_, to) in ordered {
+        for &(_, to) in segments {
             let to = &self.nodes[to];
             let side = usize::from(to.level > level);
             let index = to.rank + 1;

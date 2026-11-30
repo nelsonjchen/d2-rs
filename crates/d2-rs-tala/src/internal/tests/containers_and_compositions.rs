@@ -55,6 +55,31 @@
     }
 
     #[test]
+    fn container_fit_expands_wide_captions_in_owner_child_order() {
+        let mut input = Graph::default();
+        let mut parent = node("scope", 114.0, 81.0);
+        parent.label_size = Some(Size { width: 44.0, height: 21.0 });
+        let parent = input.add_node(parent);
+        for (name, width) in [("scope.a", 164.0), ("scope.b", 86.0)] {
+            let mut child = node(name, 50.0, 30.0);
+            child.parent = Some(parent);
+            child.fixed_width = true;
+            child.fixed_height = true;
+            child.label_size = Some(Size { width, height: 21.0 });
+            input.add_node(child);
+        }
+        input.add_node(node("t", 51.0, 66.0));
+
+        let snapshot = layout_snapshot(&input, 1, LayoutStage::NodePlacement);
+        // Pinned Go expands raw (0, 0)..(50, 80) around scope.a before
+        // visiting scope.b, then adds 60 units of padding on each side.
+        assert_eq!(
+            snapshot.nodes[parent.0 as usize].rect.size,
+            Size { width: 284.0, height: 200.0 }
+        );
+    }
+
+    #[test]
     fn reflected_container_children_retain_centered_label_overhang() {
         // Pinned placement/direct.go mirrorAxes and node.go
         // positionContainerChildren: label expansion precedes InsidePlacement.

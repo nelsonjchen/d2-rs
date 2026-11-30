@@ -11391,6 +11391,44 @@ fn dejitter_allows_proposed_segments_inside_endpoint_ancestors() {
 }
 
 #[test]
+fn dejitter_rejects_a_container_refit_past_the_fixed_origin() {
+    let mut input = Graph::default();
+    let frame = input.add_node(node("workers", 170.0, 170.0));
+    let mut leaf = node("workers.gate", 50.0, 50.0);
+    leaf.parent = Some(frame);
+    let leaf = input.add_node(leaf);
+    let mut anchor = node("anchor", 50.0, 50.0);
+    anchor.locked_position = Some(Point { x: 49.0, y: 290.0 });
+    let anchor = input.add_node(anchor);
+    let edge = input.add_edge(Edge { source: leaf, target: anchor });
+
+    let mut arena = ArenaGraph::from_input(&input);
+    let frame_position = Point { x: 1000.0, y: 1000.0 };
+    let leaf_position = Point { x: 1060.0, y: 1060.0 };
+    arena.set_position(frame, frame_position);
+    arena.set_position(leaf, leaf_position);
+    arena.set_position(anchor, Point { x: 1049.0, y: 1290.0 });
+    let route = [
+        Point { x: 1085.0, y: 1110.0 },
+        Point { x: 1085.0, y: 1200.0 },
+        Point { x: 1074.0, y: 1200.0 },
+        Point { x: 1074.0, y: 1290.0 },
+    ];
+    let edge_index = edge.0 as usize;
+    arena.edge_records[edge_index].route.replace(RoutePoints::literal(&route));
+
+    assert!(!routing::dejitter(&mut arena));
+    assert_eq!(arena.position(frame), Some(frame_position));
+    assert_eq!(arena.position(leaf), Some(leaf_position));
+    assert_eq!(arena.edge_records[edge_index].route.read(), route);
+
+    // The same 11-pixel move is allowed when the refit lands on the origin.
+    arena.nodes[anchor.0 as usize].fixed_top_left = Some(Point { x: 60.0, y: 290.0 });
+    assert!(routing::dejitter(&mut arena));
+    assert_eq!(arena.position(frame), Some(Point { x: 989.0, y: 1000.0 }));
+}
+
+#[test]
 fn sized_second_compaction_matches_recovered_ent2d2_right_boundary_and_rng() {
     let input = recovered_ent2d2_right_input();
     let snapshot = layout_snapshot(&input, 1, LayoutStage::SizedSecondCompaction);

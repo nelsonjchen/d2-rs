@@ -2227,30 +2227,46 @@ impl Pipeline {
             // outside by the labeling stage.
             let direct_child_tala_ids = local_children
                 .iter()
-                .filter_map(|child| scope.nodes.get(child.0 as usize))
-                .map(|child| child.tala_id)
-                .chain(
-                    placement
-                        .tree_auxiliary_nodes
-                        .iter()
-                        .filter_map(|child| scope.nodes.get(child.0 as usize))
-                        .map(|child| child.tala_id),
-                )
+                .map(|child| scope.nodes[child.0 as usize].tala_id)
                 .collect::<BTreeSet<_>>();
             // A scope without external projections took its bounds directly
             // from local_children above. Those same child pointers still
             // participate in expandForLabels.
-            let fit_children = fit_nodes.iter().chain(
-                local_children
+            let mut fit_children = fit_nodes
+                .iter()
+                .chain(
+                    local_children
+                        .iter()
+                        .filter(|_| fit_nodes.is_empty())
+                        .map(|child| &scope.nodes[child.0 as usize]),
+                )
+                .filter(|child| direct_child_tala_ids.contains(&child.tala_id))
+                .collect::<Vec<_>>();
+            // expandForLabels walks the owner's Containers slice. Each
+            // expansion changes which children touch the fitted boundary.
+            if fit_children
+                .iter()
+                .filter(|child| child.needs_centered_label_width(true))
+                .nth(1)
+                .is_some()
+            {
+                let owner_order = children
                     .iter()
-                    .filter(|_| fit_nodes.is_empty())
-                    .map(|child| &scope.nodes[child.0 as usize]),
-            );
+                    .enumerate()
+                    .map(|(index, child)| (self.graph.nodes[child.0 as usize].tala_id, index))
+                    .collect::<BTreeMap<_, _>>();
+                fit_children.sort_by_key(|child| {
+                    owner_order
+                        .get(&child.tala_id)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
+            }
             ArenaGraph::expand_for_child_labels(
                 &mut top_left,
                 &mut bottom_right,
                 Some(&self.graph.nodes[container.0 as usize]),
-                fit_children.filter(|child| direct_child_tala_ids.contains(&child.tala_id)),
+                fit_children,
             );
             if crate::internal::trace_env_value("TALA_TRACE_FIT_CANDIDATES").is_some_and(|target| {
                 target == "all"

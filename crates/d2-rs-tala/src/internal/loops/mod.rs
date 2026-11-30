@@ -9,8 +9,165 @@
 
 use super::*;
 use crate::internal::ArenaEdge;
+use crate::internal::nodeshape::ports::nth_port_on_side;
 use crate::internal::routing::{Port, PortSide, ports_with_table_column_count};
 use d2_rs_core::stable_sort::StableSort;
+
+const SHARED_PORT_LOOP_GAP: f64 = 30.0;
+
+/// A table row loop keeps each row attachment and reserves a lane separate
+/// from the ordinary corner slots. In a partial reroute, retained loops
+/// reserve the depths of their actual routes, including routes from other
+/// engines. See Go loops.tableRowRoutes.
+struct TableRowLanes {
+    columns: usize,
+    depth: f64,
+    next_free: f64,
+    occupied: VecDeque<(f64, f64)>,
+}
+
+impl TableRowLanes {
+    fn new(node: &ArenaNode) -> Option<Self> {
+        let columns = node.table_column_count?;
+        (node.shape == ShapeKind::SqlTable && columns > 0).then_some(Self {
+            columns,
+            depth: SHARED_PORT_LOOP_GAP,
+            next_free: SHARED_PORT_LOOP_GAP,
+            occupied: VecDeque::new(),
+        })
+    }
+
+    fn reserve(&mut self, rect: Rect, edge: &ArenaEdge, points: &[Point]) {
+        let mut near = f64::INFINITY;
+        let mut far = f64::NEG_INFINITY;
+        for pair in points.windows(2) {
+            let [p, q] = [pair[0], pair[1]];
+            let depth = if p.x == q.x {
+                (rect.origin.x - p.x).max(p.x - rect.origin.x - rect.size.width)
+            } else if p.y == q.y {
+                (rect.origin.y - p.y).max(p.y - rect.origin.y - rect.size.height)
+            } else {
+                continue;
+            };
+            if depth > 0.0 {
+                near = near.min(depth);
+                far = far.max(depth);
+            }
+        }
+        if near <= far {
+            self.occupied.push_back((near, far + Self::width(edge)));
+        }
+    }
+
+    fn width(edge: &ArenaEdge) -> f64 {
+        SHARED_PORT_LOOP_GAP + edge.label.as_ref().map_or(0.0, |label| label.size.width)
+    }
+
+    fn take_lane(&mut self, edge: &ArenaEdge) -> f64 {
+        let width = Self::width(edge);
+        let mut lane = self.depth.max(self.next_free);
+        while let Some(&(near, far)) = self.occupied.front() {
+            if lane + width <= near {
+                break;
+            }
+            lane = lane.max(far);
+            self.occupied.pop_front();
+        }
+        self.next_free = lane + width;
+        lane
+    }
+
+    /// Both callers visit loops in their routing order, including retained
+    /// loops. Every row loop advances the nominal depth.
+    fn route(
+        &mut self,
+        rect: Rect,
+        edge: &ArenaEdge,
+        selected: bool,
+    ) -> Option<(Vec<Point>, Vec<Port>)> {
+        if !edge.has_table_column() {
+            return None;
+        }
+        let gap = if selected { self.take_lane(edge) } else { 0.0 };
+        self.depth += Self::width(edge);
+        if !selected {
+            return None;
+        }
+        let port = |side, index| {
+            nth_port_on_side(rect, ShapeKind::SqlTable, Some(self.columns), side, index)
+        };
+        let left = rect.origin.x - gap;
+        match (edge.source_table_column, edge.target_table_column) {
+            (Some(source), Some(target)) => {
+                let from = port(PortSide::Left, source)?;
+                let mut to = port(PortSide::Left, target)?;
+                let left_from = Point {
+                    x: left,
+                    y: from.point.y,
+                };
+                let points = if from.point.y != to.point.y {
+                    vec![
+                        from.point,
+                        left_from,
+                        Point {
+                            x: left,
+                            y: to.point.y,
+                        },
+                        to.point,
+                    ]
+                } else {
+                    to = port(PortSide::Right, target)?;
+                    let across = if from.point.y > rect.origin.y + rect.size.height / 2.0 {
+                        rect.bottom() + gap
+                    } else {
+                        rect.origin.y - gap
+                    };
+                    let right = to.point.x + gap;
+                    vec![
+                        from.point,
+                        left_from,
+                        Point { x: left, y: across },
+                        Point {
+                            x: right,
+                            y: across,
+                        },
+                        Point {
+                            x: right,
+                            y: to.point.y,
+                        },
+                        to.point,
+                    ]
+                };
+                Some((points, vec![from, to]))
+            }
+            (Some(row), None) | (None, Some(row)) => {
+                let row = port(PortSide::Left, row)?;
+                let top = port(PortSide::Top, 0)?;
+                let above = top.point.y - gap;
+                let mut points = vec![
+                    row.point,
+                    Point {
+                        x: left,
+                        y: row.point.y,
+                    },
+                    Point { x: left, y: above },
+                    Point {
+                        x: top.point.x,
+                        y: above,
+                    },
+                    top.point,
+                ];
+                if edge.source_table_column.is_none() {
+                    points.reverse();
+                    Some((points, vec![top, row]))
+                } else {
+                    Some((points, vec![row, top]))
+                }
+            }
+            (None, None) => None,
+        }
+    }
+}
 
 /// The four loop slots are deliberately ordered like TALA's `makeLoopPorts`:
 /// left/top, top/right, bottom/left, and right/bottom.  A slot is reused only
@@ -249,6 +406,7 @@ pub(crate) fn self_loop_routes(
     node: NodeId,
     rect: Rect,
 ) -> Vec<(usize, Vec<Point>, Vec<Port>)> {
+    let mut row_lanes = TableRowLanes::new(&graph.nodes[node.0 as usize]);
     let mut slots = make_loop_slots(
         rect,
         graph.nodes[node.0 as usize].shape,
@@ -257,6 +415,13 @@ pub(crate) fn self_loop_routes(
     let mut result = Vec::new();
     for edge_index in ordered_self_loop_edges(graph, node) {
         let edge = &graph.edge_records[edge_index];
+        if let Some((route, ports)) = row_lanes
+            .as_mut()
+            .and_then(|lanes| lanes.route(rect, edge, true))
+        {
+            result.push((edge_index, route, ports));
+            continue;
+        }
         let slot = choose_slot(&mut slots, edge);
         let route = route_slot(slot);
         let (vertical, horizontal) = compute_edge_offset(edge, &route);
@@ -286,14 +451,15 @@ pub(crate) fn self_loop_routes(
 /// loops.go RouteSelected (v0.10.0): plan only the `selected` loops on
 /// `node` and keep every other loop's route fixed. Frozen routes reserve the
 /// corner space they actually occupy (reserveFrozenCorners).
-pub(crate) fn self_loop_routes_selected(
+pub(crate) fn self_loop_routes_selected<'a>(
     graph: &ArenaGraph,
     node: NodeId,
     rect: Rect,
     selected: impl Fn(usize) -> bool,
-    frozen_route: impl Fn(usize) -> Vec<Point>,
+    frozen_route: impl Fn(usize) -> &'a [Point],
 ) -> Vec<(usize, Vec<Point>, Vec<Port>)> {
     let ordered = ordered_self_loop_edges(graph, node);
+    let mut row_lanes = TableRowLanes::new(&graph.nodes[node.0 as usize]);
     let mut slots = make_loop_slots(
         rect,
         graph.nodes[node.0 as usize].shape,
@@ -310,6 +476,9 @@ pub(crate) fn self_loop_routes_selected(
         // Edge.BoundingBoxValues: the route and its positioned labels, with
         // each corner rounded.
         let edge = &graph.edge_records[edge_index];
+        if let Some(lanes) = &mut row_lanes {
+            lanes.reserve(rect, edge, points);
+        }
         let (mut low, mut high) = (points[0], points[0]);
         let mut include = |origin: Point, width: f64, height: f64| {
             low.x = low.x.min(origin.x);
@@ -317,13 +486,13 @@ pub(crate) fn self_loop_routes_selected(
             high.x = high.x.max(origin.x + width);
             high.y = high.y.max(origin.y + height);
         };
-        for point in &points {
+        for point in points {
             include(*point, 0.0, 0.0);
         }
         if let Some(label) = &edge.label
             && label.position != crate::LabelPosition::Unset
             && let Some(origin) = crate::internal::labels::route_label_top_left(
-                &points,
+                points,
                 label.position,
                 label.percentage,
                 label.size.width,
@@ -335,7 +504,7 @@ pub(crate) fn self_loop_routes_selected(
         }
         for target in [false, true] {
             if let Some(rect) =
-                crate::internal::labels::arrowhead_label_rect_for_route(edge, &points, target)
+                crate::internal::labels::arrowhead_label_rect_for_route(edge, points, target)
             {
                 include(rect.origin, rect.size.width, rect.size.height);
             }
@@ -373,12 +542,26 @@ pub(crate) fn self_loop_routes_selected(
             }
         }
     }
+    if let Some(lanes) = &mut row_lanes {
+        lanes
+            .occupied
+            .make_contiguous()
+            .sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
     let mut result = Vec::new();
     for edge_index in ordered {
-        if !selected(edge_index) {
+        let moving = selected(edge_index);
+        let edge = &graph.edge_records[edge_index];
+        if let Some((route, ports)) = row_lanes
+            .as_mut()
+            .and_then(|lanes| lanes.route(rect, edge, moving))
+        {
+            result.push((edge_index, route, ports));
             continue;
         }
-        let edge = &graph.edge_records[edge_index];
+        if !moving {
+            continue;
+        }
         let slot = choose_slot(&mut slots, edge);
         let route = route_slot(slot);
         let (vertical, horizontal) = compute_edge_offset(edge, &route);
@@ -404,4 +587,80 @@ pub(super) fn self_loop_route(
     let slots = make_loop_slots(rect, shape, None);
     let slot = &slots[loop_index % slots.len()];
     (route_slot(slot), vec![slot.source, slot.target])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Edge, EdgeArrows, EdgeTableColumns, Engine, Node};
+
+    #[test]
+    fn selected_table_row_loop_leaves_room_for_the_frozen_lane() {
+        let mut graph = Graph::default();
+        let mut table = Node::new(
+            "table",
+            Size {
+                width: 120.0,
+                height: 160.0,
+            },
+        );
+        table.shape = ShapeKind::SqlTable;
+        let table = graph.add_node(table);
+        graph.set_table_column_count(table, Some(3));
+        let point = |x, y| Point { x, y };
+        graph.set_initial_position(table, Some(point(100.0, 100.0)));
+        let selected = graph.add_edge(Edge {
+            source: table,
+            target: table,
+        });
+        graph.set_edge_table_columns(
+            selected,
+            EdgeTableColumns {
+                source: Some(0),
+                target: Some(1),
+            },
+        );
+        let frozen = graph.add_edge(Edge {
+            source: table,
+            target: table,
+        });
+        for edge in [selected, frozen] {
+            graph.set_edge_arrows(
+                edge,
+                EdgeArrows {
+                    source: false,
+                    target: true,
+                },
+            );
+        }
+        graph.set_edge_table_columns(
+            frozen,
+            EdgeTableColumns {
+                source: Some(2),
+                target: Some(0),
+            },
+        );
+        let occupied = vec![
+            point(100.0, 240.0),
+            point(70.0, 240.0),
+            point(70.0, 160.0),
+            point(100.0, 160.0),
+        ];
+        graph.set_edge_route(frozen, occupied.clone());
+
+        let result = Engine
+            .route_edges_selected(&graph, &LayoutOptions::default(), &[selected])
+            .unwrap();
+        assert_eq!(result.routes[&frozen], occupied);
+        // Go's tableRowRoutes reserves depths [30, 60] for the frozen path.
+        assert_eq!(
+            result.routes[&selected],
+            [
+                point(100.0, 160.0),
+                point(40.0, 160.0),
+                point(40.0, 200.0),
+                point(100.0, 200.0),
+            ]
+        );
+    }
 }

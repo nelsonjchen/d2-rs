@@ -33,6 +33,7 @@ pub(in crate::internal) fn dejitter(graph: &mut ArenaGraph) -> bool {
     // UpdateState refreshes it after each accepted move.
     let mut existing_overlaps = graph.existing_overlap_pairs();
     let mut existing_exact_overlaps = graph.exact_overlap_pairs();
+    let has_fixed_positions = graph.nodes.iter().any(|node| node.fixed_top_left.is_some());
 
     for node_id in node_ids {
         let node_index = node_id.0 as usize;
@@ -398,22 +399,25 @@ pub(in crate::internal) fn dejitter(graph: &mut ArenaGraph) -> bool {
             // generic Commit validation after the closure's Dejitter-specific
             // checks and before the accepted route mutation.
             candidate.reposition_ordinary_containers_without_sync();
-            let fixed_moved = candidate.nodes.iter().enumerate().any(|(index, node)| {
-                node.fixed_top_left.is_some() && node.position != graph.nodes[index].position
-            });
-            let transaction_invalid = !candidate.is_within_max_size()
+            // A refitted parent can cross its placement origin even when
+            // every explicitly positioned node stays in place.
+            let fixed_valid = !has_fixed_positions
+                || (!candidate.nodes.iter().enumerate().any(|(index, node)| {
+                    node.fixed_top_left.is_some() && node.position != graph.nodes[index].position
+                }) && candidate.transaction_fixed_origin_is_valid());
+            let transaction_invalid = !fixed_valid
+                || !candidate.is_within_max_size()
                 || candidate.transaction_has_new_overlap(&existing_overlaps)
                 || candidate.existing_spacing_overlap_became_exact(
                     &existing_overlaps,
                     &existing_exact_overlaps,
                 )
-                || fixed_moved
                 || !candidate.transaction_containment_is_valid()
                 || !candidate.transaction_external_containers_are_valid();
             if transaction_invalid {
                 if trace_node {
                     eprintln!(
-                        "DEJITTER_REJECT_RUST edge={} reason=transaction within={} new_overlap={} exact={} fixed={} containment={} external={}",
+                        "DEJITTER_REJECT_RUST edge={} reason=transaction within={} new_overlap={} exact={} fixed_valid={} containment={} external={}",
                         edge.input_id.0,
                         candidate.is_within_max_size(),
                         candidate.transaction_has_new_overlap(&existing_overlaps),
@@ -421,7 +425,7 @@ pub(in crate::internal) fn dejitter(graph: &mut ArenaGraph) -> bool {
                             &existing_overlaps,
                             &existing_exact_overlaps,
                         ),
-                        fixed_moved,
+                        fixed_valid,
                         candidate.transaction_containment_is_valid(),
                         candidate.transaction_external_containers_are_valid(),
                     );

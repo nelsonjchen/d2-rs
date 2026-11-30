@@ -2327,7 +2327,7 @@ fn prepare_route_flavor_owned(
                     node,
                     boxes[&node],
                     |candidate| ordered_edges.contains(&candidate),
-                    |candidate| frozen.get(candidate).cloned().unwrap_or_default(),
+                    |candidate| frozen.get(candidate).map_or(&[], Vec::as_slice),
                 )
                 .into_iter()
                 .map(|(index, route, consumed)| (index, (route, consumed)))
