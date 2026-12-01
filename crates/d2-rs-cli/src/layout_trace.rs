@@ -299,7 +299,7 @@ fn layout_input_signature(graph: &Graph, engine: &str) -> Option<serde_json::Val
     let object = |id: Option<d2_rs_core::NodeId>, value: &Value| {
         let attrs = &value["attributes"];
         let shape = attrs["shape"]["value"].as_str().unwrap_or("");
-        let has_label = !matches!(shape, "text" | "class" | "sql_table" | "code")
+        let has_label = !matches!(shape, "text" | "class" | "sql_table" | "sql-table" | "code")
             && attrs["label"]["value"]
                 .as_str()
                 .is_some_and(|label| !label.is_empty());

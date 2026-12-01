@@ -366,6 +366,7 @@ pub(crate) fn render_validated(
         &share_themes,
         &wire_segments,
         &edge_blocked,
+        true,
     );
     let (left, top, w, h) = {
         let mut dims = dimensions(diagram, pad, tl, br)?;
@@ -1098,7 +1099,7 @@ fn marker_ref_x(arrowhead: &str, is_target: bool, stroke_width: f64, width: f64)
 }
 
 /// d2svg.arrowheadAdjustment.
-fn connection_path<'a>(
+pub(super) fn connection_path<'a>(
     c: &'a TargetConnection,
     shapes: &std::collections::HashMap<&str, &TargetShape>,
 ) -> ConnectionPath<'a, impl Fn(usize) -> Point + use<'a>> {
@@ -1863,7 +1864,7 @@ fn render_double_oval(
 
 /// d2themes.ShapeTheme.
 fn shape_theme(s: &TargetShape) -> (String, String) {
-    if s.shape_type == "sql_table" || s.shape_type == "class" {
+    if s.shape_type == "sql-table" || s.shape_type == "class" {
         (s.stroke.clone(), s.fill.clone())
     } else {
         (s.fill.clone(), s.stroke.clone())
@@ -2069,7 +2070,7 @@ pub(crate) fn draw_shape(
         closing_tag += "</svg>";
     }
     // This clipPath must be defined outside the shape's `g` element.
-    if s.border_radius != 0 && matches!(s.shape_type.as_str(), "class" | "sql_table") {
+    if s.border_radius != 0 && matches!(s.shape_type.as_str(), "class" | "sql-table") {
         w.push_str(&super::classtable::clip_path_for_border_radius(
             resource_hash,
             s,
@@ -2110,7 +2111,7 @@ pub(crate) fn draw_shape(
     let shadow_attr = if s.shadow
         && !matches!(
             s.shape_type.as_str(),
-            "text" | "code" | "class" | "sql_table"
+            "text" | "code" | "class" | "sql-table"
         ) {
         r#" filter="url(#shadow-filter)""#
     } else {
@@ -2126,7 +2127,7 @@ pub(crate) fn draw_shape(
         !s.label.is_empty() && Position::from_string(s.label_position_str()).is_border();
     let fill_pattern = s.fill_pattern_str();
     match s.shape_type.as_str() {
-        "class" | "sql_table" => {
+        "class" | "sql-table" => {
             if sketch {
                 w.push_str(&if s.shape_type == "class" {
                     super::sketch::class(s)?

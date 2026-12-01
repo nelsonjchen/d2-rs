@@ -301,6 +301,7 @@ impl Builder<'_> {
             width: b.width,
             height: row_height,
         };
+        let key_layout = primary_key_layout(s);
         for (index, column) in columns.iter().enumerate() {
             let name_top_left = Position::InsideMiddleLeft.get_point_on_box(
                 &scene_box_to_geo(row_box),
@@ -314,6 +315,10 @@ impl Builder<'_> {
             if s.row_reveal.is_some() && visible <= 0.0 {
                 break;
             }
+            let (constraint, span) = key_layout.constraint(index as i64, &constraint_abbr(column));
+            let mut constraint_box = row_box;
+            constraint_box.height *= span.max(1) as f64;
+            let constraint_baseline = baseline + (constraint_box.height - row_height) / 2.0;
             let row_nodes = vec![
                 structured_text_node(
                     format!("{prefix}:name"),
@@ -340,13 +345,16 @@ impl Builder<'_> {
                 ),
                 structured_text_node(
                     format!("{prefix}:constraint"),
-                    &constraint_abbr(column),
-                    Point::new(row_box.x + row_box.width - NAME_PADDING as f64, baseline),
+                    &constraint,
+                    Point::new(
+                        row_box.x + row_box.width - NAME_PADDING as f64,
+                        constraint_baseline,
+                    ),
                     TextAnchor::END,
                     &row_font,
                     constraint_paint.clone(),
                     false,
-                    row_box,
+                    constraint_box,
                 ),
             ];
             if visible < row_height {
@@ -372,7 +380,13 @@ impl Builder<'_> {
             if last && !self.options.sketch && border_covers_divider(s, y, 2.0, &self.theme) {
                 break;
             }
-            let (line_start, line_end) = (row_box.x + inset, row_box.x + row_box.width - inset);
+            let right_inset = if last {
+                inset
+            } else {
+                inset.max(key_layout.divider_inset(index as i64, s.text.font_size))
+            };
+            let line_start = row_box.x + inset;
+            let line_end = line_start.max(row_box.x + row_box.width - right_inset);
             nodes.push(node(
                 format!("{prefix}:separator"),
                 Some(Primitive::Path(Path {

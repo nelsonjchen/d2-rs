@@ -882,7 +882,7 @@ impl Builder<'_> {
             let pattern = self
                 .builtin_pattern(&s.fill_pattern)
                 .map_err(|e| Error(format!("scene: shape {} fill pattern: {e}", q(&s.id))))?;
-            return patterns::interleave_pattern(nodes, pattern.as_ref(), &s.id, |n| {
+            return patterns::interleave_pattern(nodes, None, pattern.as_ref(), &s.id, |n| {
                 patterns::effect_pattern_node(s, n)
             });
         }
@@ -930,10 +930,13 @@ impl Builder<'_> {
                 let pattern = self
                     .builtin_pattern(&s.fill_pattern)
                     .map_err(|e| Error(format!("scene: shape {} fill pattern: {e}", q(&s.id))))?;
-                duplicate =
-                    patterns::interleave_pattern(duplicate, pattern.as_ref(), &s.id, |n| {
-                        n.id == format!("{}:multiple:outer", s.id)
-                    })?;
+                duplicate = patterns::interleave_pattern(
+                    duplicate,
+                    None,
+                    pattern.as_ref(),
+                    &s.id,
+                    |n: &Node| n.id == format!("{}:multiple:outer", s.id),
+                )?;
             }
             nodes.extend(duplicate);
         }

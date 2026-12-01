@@ -3541,6 +3541,26 @@ fn lower_legend(compiler: &Compiler, root: IrNodeId) -> Result<Option<Legend>, G
 /// target columns; flattening them to names loses information required by the
 /// SVG and edge-label stages.
 fn field_values(compiler: &Compiler, field: IrNodeId, path: &[&str]) -> Vec<String> {
+    let mut values = raw_field_values(compiler, field, path);
+    if path.last() == Some(&"constraint") {
+        // compileConstraint: the canonical name of a deprecated spelling.
+        for value in &mut values {
+            if let Some(canonical) = deprecated_constraint_replacement(value) {
+                *value = canonical.to_owned();
+            }
+        }
+    }
+    values
+}
+
+pub(super) fn canonical_shape_text(lower: String) -> String {
+    match deprecated_shape_replacement(&lower) {
+        Some(canonical) => canonical.to_owned(),
+        None => lower,
+    }
+}
+
+fn raw_field_values(compiler: &Compiler, field: IrNodeId, path: &[&str]) -> Vec<String> {
     let Some(map) = compiler.arena.map(field) else {
         return Vec::new();
     };
@@ -3591,6 +3611,137 @@ struct SqlTableDimensions {
     size: Size,
     max_name_width: u32,
     columns: Vec<SourceSqlColumn>,
+    primary_key: Vec<usize>,
+    primary_key_label_width: i64,
+}
+
+/// d2target.SQLTable.PrimaryKeyLayout.
+#[derive(Default)]
+struct SqlPrimaryKeyLayout {
+    first: usize,
+    count: usize,
+    ordinals: std::collections::HashMap<usize, usize>,
+}
+
+impl SqlPrimaryKeyLayout {
+    fn new(primary_key: &[usize], columns: &[SourceSqlColumn]) -> Self {
+        if primary_key.len() < 2 {
+            return Self::default();
+        }
+        let first = primary_key[0];
+        let mut shared = true;
+        for (ordinal, &row) in primary_key.iter().enumerate() {
+            let Some(column) = columns.get(row) else {
+                return Self::default();
+            };
+            if row != first + ordinal || column.constraint.as_ref().is_some_and(|c| !c.is_empty()) {
+                shared = false;
+            }
+        }
+        if shared {
+            return Self {
+                first,
+                count: primary_key.len(),
+                ordinals: Default::default(),
+            };
+        }
+        Self {
+            first: 0,
+            count: 0,
+            ordinals: primary_key
+                .iter()
+                .enumerate()
+                .map(|(ordinal, &row)| (row, ordinal + 1))
+                .collect(),
+        }
+    }
+
+    /// The constraint text and the rows its cell spans.
+    fn constraint(&self, index: usize, text: &str) -> (String, usize) {
+        if self.count != 0 && index >= self.first && index < self.first + self.count {
+            if index == self.first {
+                return ("PK".into(), self.count);
+            }
+            return (String::new(), 0);
+        }
+        match self.ordinals.get(&index) {
+            Some(&ordinal) if ordinal != 0 => {
+                let mut key = format!("PK·{ordinal}");
+                if !text.is_empty() {
+                    key.push_str(", ");
+                    key.push_str(text);
+                }
+                (key, 1)
+            }
+            _ => (text.to_owned(), 1),
+        }
+    }
+}
+
+/// compileSQLTableShapeOptions: `shape: sql-table {primary-key: [a; b]}`,
+/// where the last declaration (class, then direct) wins and an empty array
+/// clears an inherited key. Invalid keys are diagnosed by validation.
+fn sql_primary_key(
+    compiler: &Compiler,
+    field: IrNodeId,
+    columns: &[SourceSqlColumn],
+) -> Vec<usize> {
+    let mut sources: Vec<IrNodeId> = class_maps(compiler, field).iter().copied().collect();
+    if let Some(map) = compiler.arena.map(field) {
+        sources.push(map);
+    }
+    let mut names: Option<Vec<String>> = None;
+    for map in sources {
+        let Some(key) = compiler.graph_field(map, &["shape", "primary-key"]) else {
+            continue;
+        };
+        if let IrNode::Field(node) = compiler.arena.node(key)
+            && let Some(composite) = node.composite
+            && let IrNode::Array(array) = compiler.arena.node(composite)
+        {
+            names = Some(
+                array
+                    .values
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|value| match compiler.arena.node(value) {
+                        IrNode::Scalar(scalar) if scalar.value.null.is_none() => {
+                            Some(scalar_text(&scalar.value))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let Some(names) = names.filter(|names| names.len() >= 2) else {
+        return Vec::new();
+    };
+    if columns.iter().any(|column| {
+        column
+            .constraint
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|v| v == "primary-key"))
+    }) {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for name in names {
+        let lower = name.to_lowercase();
+        let Some(index) = columns
+            .iter()
+            .position(|column| column.name.label.to_lowercase() == lower)
+        else {
+            return Vec::new();
+        };
+        if !seen.insert(index) {
+            return Vec::new();
+        }
+        out.push(index);
+    }
+    out
 }
 
 fn structured_inner_padding(compiler: &Compiler, field: IrNodeId) -> f64 {
@@ -3654,6 +3805,7 @@ fn sql_table_dimensions(
     let mut max_constraint: f64 = 0.0;
     let mut count = 0usize;
     let mut columns = Vec::new();
+    let mut constraint_texts: Vec<String> = Vec::new();
     for column in fields {
         let Some(name) = field_name(compiler, column) else {
             continue;
@@ -3687,10 +3839,7 @@ fn sql_table_dimensions(
             .iter()
             .map(|value| sql_constraint_abbreviation(value))
             .collect::<Vec<_>>();
-        if !constraints.is_empty() {
-            let text = constraints.join(", ");
-            max_constraint = max_constraint.max(measure_column(&text).width);
-        }
+        constraint_texts.push(constraints.join(", "));
         columns.push(SourceSqlColumn {
             name: SourceSqlText::measured(name, name_size),
             type_text: SourceSqlText::measured(type_name, type_size),
@@ -3699,6 +3848,19 @@ fn sql_table_dimensions(
             // original exported column retains its empty reference.
             reference: String::new(),
         });
+    }
+    let primary_key = sql_primary_key(compiler, field, &columns);
+    let key_layout = SqlPrimaryKeyLayout::new(&primary_key, &columns);
+    let mut primary_key_label_width = 0i64;
+    for (index, abbreviation) in constraint_texts.iter().enumerate() {
+        let (text, span) = key_layout.constraint(index, abbreviation);
+        if columns[index].constraint.is_some() || !text.is_empty() {
+            let width = measure_column(&text).width;
+            max_constraint = max_constraint.max(width);
+            if span > 1 {
+                primary_key_label_width = width as i64;
+            }
+        }
     }
     // GetDefaultSize suppresses inner label padding when either authored
     // dimension is nonzero, including for structured headers.
@@ -3725,6 +3887,8 @@ fn sql_table_dimensions(
         // count.
         max_name_width: max_name.ceil().max(0.0) as u32,
         columns,
+        primary_key,
+        primary_key_label_width,
     }
 }
 
@@ -6280,16 +6444,26 @@ fn lower_graph_in_class_context(
             raw_label_size
         };
         let mut node = GraphNode::new(path.clone(), size);
-        let (table_max_name_width, table_target_columns) = if shape_kind == ShapeKind::SqlTable {
+        let (
+            table_max_name_width,
+            table_target_columns,
+            table_primary_key,
+            table_primary_key_label_width,
+        ) = if shape_kind == ShapeKind::SqlTable {
             let dimensions =
                 sql_table_dimensions(compiler, field, label_size, measurer, theme_mono);
             node.size = dimensions.size;
-            (dimensions.max_name_width, dimensions.columns)
+            (
+                dimensions.max_name_width,
+                dimensions.columns,
+                dimensions.primary_key,
+                dimensions.primary_key_label_width,
+            )
         } else if shape_kind == ShapeKind::Class {
             node.size = class_dimensions(compiler, field, label_size, measurer);
-            (0, Vec::new())
+            (0, Vec::new(), Vec::new(), 0)
         } else {
-            (0, Vec::new())
+            (0, Vec::new(), Vec::new(), 0)
         };
         node.declared_size = Some(node.size);
         // Structured targets keep the source/base font in the graph when it
@@ -6455,6 +6629,8 @@ fn lower_graph_in_class_context(
                         .collect(),
                     table_target_columns,
                     table_max_name_width,
+                    table_primary_key,
+                    table_primary_key_label_width,
                     class_field_underlines: if shape_kind == ShapeKind::Class {
                         class_member_underlines(compiler, field, false)
                     } else {

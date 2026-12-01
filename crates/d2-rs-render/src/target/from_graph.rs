@@ -139,8 +139,13 @@ fn shape(value: crate::HashShape) -> TargetShape {
                 .collect::<Vec<_>>()
                 .into()
         }),
-        primary_key: GoSlice::default(),
-        primary_key_label_width: 0,
+        primary_key: value
+            .primary_key
+            .into_iter()
+            .map(|index| index as i64)
+            .collect::<Vec<_>>()
+            .into(),
+        primary_key_label_width: value.primary_key_label_width,
         // d2exporter copies obj.ContentAspectRatio as is; a NaN or infinite
         // ratio reaches d2target render validation, which rejects it.
         // Unlike float above, keep a nonfinite ratio for validation to report.

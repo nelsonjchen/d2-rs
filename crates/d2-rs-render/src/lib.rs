@@ -11,6 +11,8 @@
 mod image_mime;
 #[doc(hidden)]
 pub use target::d2svg::connection;
+#[doc(hidden)]
+pub use target::d2svg::png_strokes;
 
 /// Go net/http.DetectContentType without filename-extension precedence.
 /// Shared by imageasset's malformed-resource diagnostics.
@@ -3360,6 +3362,13 @@ struct HashShape {
     fields: Option<Vec<HashClassField>>,
     methods: Option<Vec<HashClassMethod>>,
     columns: Option<Vec<SourceSqlColumn>>,
+    #[serde(rename = "primaryKey", skip_serializing_if = "Vec::is_empty")]
+    primary_key: Vec<usize>,
+    #[serde(
+        rename = "primaryKeyLabelWidth",
+        skip_serializing_if = "label_width_is_zero"
+    )]
+    primary_key_label_width: i64,
     #[serde(rename = "contentAspectRatio", skip_serializing_if = "Option::is_none")]
     content_aspect_ratio: Option<GoFloat>,
     label: String,
@@ -3603,10 +3612,10 @@ fn target_shape_name(shape: ShapeKind) -> &'static str {
         // is visible in Diagram.Bytes and therefore in every SVG hash.
         ShapeKind::Circle | ShapeKind::Oval => "oval",
         ShapeKind::RealSquare | ShapeKind::Square => "rectangle",
-        ShapeKind::SqlTable => "sql_table",
+        ShapeKind::SqlTable => "sql-table",
         ShapeKind::C4Person => "c4-person",
         ShapeKind::Parallelogram => "parallelogram",
-        ShapeKind::StoredData => "stored_data",
+        ShapeKind::StoredData => "stored-data",
         ShapeKind::Person => "person",
         ShapeKind::Diamond => "diamond",
         ShapeKind::Hexagon => "hexagon",
@@ -4206,6 +4215,16 @@ fn target_hash_shape_for_stage(
         } else {
             None
         },
+        primary_key: if node.shape == ShapeKind::SqlTable {
+            style.table_primary_key.clone()
+        } else {
+            Vec::new()
+        },
+        primary_key_label_width: if node.shape == ShapeKind::SqlTable {
+            style.table_primary_key_label_width
+        } else {
+            0
+        },
         // d2grid's container fit replaces the compiler's cloud ratio.
         content_aspect_ratio: result
             .content_aspect_ratios
@@ -4685,6 +4704,8 @@ fn target_hash_root(graph: &Graph, options: &RenderOptions) -> HashShape {
         fields: None,
         methods: None,
         columns: None,
+        primary_key: Vec::new(),
+        primary_key_label_width: 0,
         content_aspect_ratio: None,
         label: options.target_root_label.clone().unwrap_or_default(),
         font_size: 0,
@@ -6944,4 +6965,8 @@ mod legend_target_source_contract {
 /// parity from layout parity (`scripts/d2svg-golden.py`).
 pub fn render_d2svg_e2e(json: &[u8], theme_id: Option<i64>) -> Result<Vec<u8>, String> {
     target::d2svg::render_e2e(json, theme_id)
+}
+
+fn label_width_is_zero(value: &i64) -> bool {
+    *value == 0
 }

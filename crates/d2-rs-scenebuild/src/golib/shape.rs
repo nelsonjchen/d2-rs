@@ -59,7 +59,7 @@ pub fn dsl_shape_to_shape_type(dsl: &str) -> &'static str {
         "package" => PACKAGE_TYPE,
         "step" => STEP_TYPE,
         "callout" => CALLOUT_TYPE,
-        "stored_data" => STORED_DATA_TYPE,
+        "stored-data" => STORED_DATA_TYPE,
         "person" => PERSON_TYPE,
         "c4-person" => C4_PERSON_TYPE,
         "diamond" => DIAMOND_TYPE,
@@ -70,7 +70,7 @@ pub fn dsl_shape_to_shape_type(dsl: &str) -> &'static str {
         "text" => TEXT_TYPE,
         "code" => CODE_TYPE,
         "class" => CLASS_TYPE,
-        "sql_table" => TABLE_TYPE,
+        "sql-table" => TABLE_TYPE,
         "image" => IMAGE_TYPE,
         "sequence_diagram"
         | "sequence-diagram"

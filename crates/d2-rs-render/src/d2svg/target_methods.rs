@@ -165,7 +165,7 @@ impl TargetShape {
 
     /// Shape.GetFontColor.
     pub(crate) fn get_font_color(&self) -> String {
-        if self.shape_type == "class" || self.shape_type == "sql_table" {
+        if self.shape_type == "class" || self.shape_type == "sql-table" {
             if !super::color::is_theme_color(&self.color) {
                 return self.color.clone();
             }
@@ -711,13 +711,15 @@ impl TargetDiagram {
                     corpus += super::classtable::visibility_token(&method.visibility);
                 }
             }
-            if s.shape_type == "sql_table" {
-                for column in s.columns.iter().flatten() {
-                    let abbr = super::classtable::constraint_abbr(column);
+            if s.shape_type == "sql-table" {
+                let key_layout = s.primary_key_layout();
+                for (index, column) in s.columns.iter().flatten().enumerate() {
+                    let (constraint, _) = key_layout
+                        .constraint(index as i64, &super::classtable::constraint_abbr(column));
                     corpus += &column.name.label;
                     corpus += &column.type_text.label;
-                    corpus += &abbr;
-                    corpus += &abbr;
+                    corpus += &constraint;
+                    corpus += &constraint;
                 }
             }
         }
@@ -814,7 +816,7 @@ mod tests {
     fn primary_key_layout_matches_v0_10_1() {
         // d2target/sqltable.go PrimaryKeyLayout, Constraint, DividerInset.
         let shared = shape(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "primaryKey": [0, 1],
             "columns": [{}, {}, {}],
         }));
@@ -827,7 +829,7 @@ mod tests {
         assert_eq!(layout.divider_inset(1, 16), 0.0);
 
         let labeled = shape(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "primaryKey": [0, 1],
             "primaryKeyLabelWidth": 24,
             "columns": [{}, {}],
@@ -835,7 +837,7 @@ mod tests {
         assert_eq!(labeled.primary_key_layout().divider_inset(0, 16), 44.0);
 
         let ordinal = shape(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "primaryKey": [0, 2],
             "columns": [{}, {}, {}],
         }));
@@ -845,7 +847,7 @@ mod tests {
         assert_eq!(layout.constraint(2, ""), ("PK\u{00B7}2".into(), 1));
 
         let blocked = shape(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "primaryKey": [0, 1],
             "columns": [{"constraint": ["foreign_key"]}, {}],
         }));

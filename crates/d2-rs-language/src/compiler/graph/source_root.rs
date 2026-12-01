@@ -96,7 +96,7 @@ pub(super) fn object_at(
     let mut object = json!({"id":"","id_val":"","attributes":{
         "label":scalar(text(&["label"]).unwrap_or_default()),"labelDimensions":{"width":0,"height":0},
         "style":{},"iconStyle":{},"near_key":null,
-        "shape":scalar(text(&["shape"]).unwrap_or_default().to_lowercase()),
+        "shape":scalar(super::canonical_shape_text(text(&["shape"]).unwrap_or_default().to_lowercase())),
         "direction":scalar(text(&["direction"]).unwrap_or_default().to_lowercase()),"constraint":null},"zIndex":0});
     let attrs = object["attributes"].as_object_mut().unwrap();
     for (source, key) in [
@@ -246,7 +246,7 @@ pub(super) fn object_at(
             };
             object["class"] = json!({"fields":members(false),"methods":members(true)});
         }
-        "sql_table" => {
+        "sql-table" => {
             let mut columns = Vec::new();
             if let Some(map) = compiler.arena.map(root) {
                 if let IrNode::Map(map) = compiler.arena.node(map) {

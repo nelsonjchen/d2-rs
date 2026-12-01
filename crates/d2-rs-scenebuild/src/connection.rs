@@ -37,6 +37,7 @@ impl Builder<'_> {
         &mut self,
         c: &Connection,
         crossing_mask: Option<Mask>,
+        shared_commands: Option<&[d2_rs_render::png_strokes::PlanCommand]>,
     ) -> Result<Node> {
         let resolved = crate::color::connection_with_gradient_angles(c);
         let c = resolved.as_ref();
@@ -131,12 +132,33 @@ impl Builder<'_> {
             ));
             geometry_children.extend(dst_arrow_node);
         } else {
-            geometry_children.push(animated_connection_path_node(
-                format!("{}:path", c.id),
-                path,
-                forward_track,
-                crossing_mask,
-            ));
+            // A shared shaft's geometry replaces the path at its paint position.
+            // Other members keep their own arrowheads and metadata.
+            if let Some(commands) = shared_commands {
+                path.commands = commands
+                    .iter()
+                    .map(|cmd| match cmd.kind {
+                        b'M' => PathCommand::move_to(cmd.end.0, cmd.end.1),
+                        b'L' => PathCommand::line_to(cmd.end.0, cmd.end.1),
+                        _ => PathCommand::cubic_to(
+                            cmd.control1.0,
+                            cmd.control1.1,
+                            cmd.control2.0,
+                            cmd.control2.1,
+                            cmd.end.0,
+                            cmd.end.1,
+                        ),
+                    })
+                    .collect();
+            }
+            if !path.commands.is_empty() {
+                geometry_children.push(animated_connection_path_node(
+                    format!("{}:path", c.id),
+                    path,
+                    forward_track,
+                    crossing_mask,
+                ));
+            }
             geometry_children.extend(src_arrow_node);
             geometry_children.extend(dst_arrow_node);
         }
@@ -151,13 +173,13 @@ impl Builder<'_> {
             }
         }
         match &self.connection_mask {
-            None => group_children.extend(geometry_children),
-            Some(mask) => {
+            Some(mask) if shared_commands.is_none() => {
                 let mut geometry = node(format!("{}:geometry", c.id), None);
                 geometry.mask = Some(mask.clone());
                 geometry.children = opt_vec(geometry_children);
                 group_children.push(geometry);
             }
+            _ => group_children.extend(geometry_children),
         }
         group_children.extend(self.build_connection_labels(c)?);
         append_children(&mut group, group_children);

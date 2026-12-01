@@ -526,7 +526,12 @@ fn layout_document_with_cancellation(
                 .and_then(|attributes| attributes.get("shape"))
                 .and_then(|shape| shape.get("value"))
                 .and_then(Value::as_str);
-            if has_label && !matches!(shape, Some("text" | "sql_table" | "code" | "class")) {
+            if has_label
+                && !matches!(
+                    shape,
+                    Some("text" | "sql_table" | "sql-table" | "code" | "class")
+                )
+            {
                 object.insert(
                     "labelPosition".into(),
                     Value::String(
@@ -1030,7 +1035,10 @@ fn decode_graph(document: &Value, lock_existing: bool) -> Result<DecodedGraph, D
             .and_then(Value::as_str)
             .is_some_and(|label| !label.is_empty());
         let label_size = (has_label_text
-            && !matches!(shape, Some("text" | "code" | "class" | "sql_table")))
+            && !matches!(
+                shape,
+                Some("text" | "code" | "class" | "sql_table" | "sql-table")
+            ))
         .then(|| {
             attributes
                 .and_then(|value| value.get("labelDimensions"))
@@ -2321,7 +2329,7 @@ fn parse_shape(value: Option<&str>) -> ShapeKind {
         Some("package") => ShapeKind::Package,
         Some("step") => ShapeKind::Step,
         Some("callout") => ShapeKind::Callout,
-        Some("stored_data") => ShapeKind::StoredData,
+        Some("stored_data" | "stored-data") => ShapeKind::StoredData,
         Some("person") => ShapeKind::Person,
         Some("c4-person") => ShapeKind::C4Person,
         Some("diamond") => ShapeKind::Diamond,
@@ -2329,7 +2337,7 @@ fn parse_shape(value: Option<&str>) -> ShapeKind {
         Some("circle") => ShapeKind::Circle,
         Some("hexagon") => ShapeKind::Hexagon,
         Some("cloud") => ShapeKind::Cloud,
-        Some("sql_table") => ShapeKind::SqlTable,
+        Some("sql_table" | "sql-table") => ShapeKind::SqlTable,
         Some("class") => ShapeKind::Class,
         Some("text") => ShapeKind::Text,
         Some("code") => ShapeKind::Code,

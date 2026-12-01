@@ -212,7 +212,7 @@ fn can_shade_sketch_fill(s: &TargetShape) -> bool {
     }
     if matches!(
         s.shape_type.as_str(),
-        "text" | "code" | "image" | "class" | "sql_table"
+        "text" | "code" | "image" | "class" | "sql-table"
     ) {
         return false;
     }
@@ -297,7 +297,7 @@ pub(super) fn plan(
             continue;
         }
         let mut edit = ShapeInk::default();
-        if !pencil_only && s.shape_type != "class" && s.shape_type != "sql_table" {
+        if !pencil_only && s.shape_type != "class" && s.shape_type != "sql-table" {
             edit.label = labels.plan(
                 Text {
                     label: &old.label,

@@ -234,6 +234,7 @@ pub(crate) struct Builder<'a> {
     pub id_to_shape: Option<HashMap<String, Shape>>,
     /// Shared by every connection geometry node.
     pub connection_mask: Option<Mask>,
+    pub shared_strokes: d2_rs_render::png_strokes::SharedStrokes,
     pub links: Vec<LinkRegion>,
     pub link_bytes: i64,
     pub appendix_items: Vec<AppendixItem>,
@@ -320,6 +321,7 @@ pub fn build_with_minimum_bounds(
                 .collect(),
         ),
         connection_mask: None,
+        shared_strokes: Default::default(),
         links: Vec::new(),
         link_bytes: 0,
         appendix_items: Vec::new(),
@@ -940,6 +942,27 @@ impl<'a> Builder<'a> {
                 }
             },
         );
+        self.shared_strokes = Default::default();
+        if !self.options.sketch && !shapes.is_empty() {
+            let blocked: Vec<bool> = crossings.iter().map(|gaps| !gaps.is_empty()).collect();
+            let diagram_json = serde_json::to_vec(self.diagram)
+                .map_err(|e| Error(format!("scene: shared strokes: {e}")))?;
+            let overrides_json = match &self.options.theme_overrides {
+                Some(overrides) => Some(
+                    serde_json::to_vec(overrides)
+                        .map_err(|e| Error(format!("scene: shared strokes: {e}")))?,
+                ),
+                None => None,
+            };
+            self.shared_strokes = d2_rs_render::png_strokes::plan(
+                &diagram_json,
+                self.options.theme_id.unwrap_or(0),
+                overrides_json.as_deref(),
+                &blocked,
+                self.connection_mask.is_some(),
+            )
+            .map_err(|e| Error(format!("scene: shared strokes: {e}")))?;
+        }
         let mut objects: Vec<DiagramObject> = Vec::with_capacity(shapes.len() + connections.len());
         for (i, s) in shapes.iter().enumerate() {
             objects.push(DiagramObject {
@@ -982,9 +1005,11 @@ impl<'a> Builder<'a> {
 
         let mut rendered_objects = Vec::with_capacity(objects.len());
         let mut positioned_tooltips: Vec<Option<Node>> = Vec::with_capacity(objects.len());
+        let mut masked_shaft_group: Option<usize> = None;
         for object in &objects {
             if let Some(s) = object.shape {
-                let built = self.build_shape(s)?;
+                let borders = self.shared_strokes.borders.get(&s.id).cloned();
+                let built = self.build_shape_with_borders(s, borders.as_ref())?;
                 rendered_objects.push(clip_motion_node(built, s.motion_clip));
                 positioned_tooltips.push(self.build_positioned_tooltip(s)?);
             } else {
@@ -993,8 +1018,27 @@ impl<'a> Builder<'a> {
                     .map_or(&[][..], Vec::as_slice);
                 let mask = labels::crossing_mask(connection_view_box, gaps);
                 let c = object.connection.expect("connection");
-                let built = self.build_connection(c, mask)?;
-                rendered_objects.push(clip_motion_node(built, c.motion_clip));
+                let shared = self
+                    .shared_strokes
+                    .shafts
+                    .get(&(object.order - shapes.len()))
+                    .cloned();
+                let built = self.build_connection(c, mask, shared.as_deref())?;
+                let built = clip_motion_node(built, c.motion_clip);
+                if shared.is_some() && self.connection_mask.is_some() {
+                    // Composite the shared shafts and markers before the label
+                    // mask; applying it twice darkens their join.
+                    if shared.as_ref().is_some_and(|commands| !commands.is_empty()) {
+                        let mut group = node(String::new(), None);
+                        group.mask = self.connection_mask.clone();
+                        rendered_objects.push(group);
+                        masked_shaft_group = Some(rendered_objects.len() - 1);
+                    }
+                    let index = masked_shaft_group.expect("masked shaft group");
+                    append_children(&mut rendered_objects[index], vec![built]);
+                } else {
+                    rendered_objects.push(built);
+                }
                 positioned_tooltips.push(None);
             }
         }
@@ -1081,6 +1125,14 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn build_shape(&mut self, s: &Shape) -> Result<Node> {
+        self.build_shape_with_borders(s, None)
+    }
+
+    pub(crate) fn build_shape_with_borders(
+        &mut self,
+        s: &Shape,
+        borders: Option<&std::collections::BTreeMap<usize, d2_rs_render::png_strokes::PlanBorder>>,
+    ) -> Result<Node> {
         let resolved = crate::color::shape_with_gradient_angles(s);
         let s = resolved.as_ref();
         let (fill_value, stroke_value) = if s.type_ == SHAPE_SQL_TABLE || s.type_ == SHAPE_CLASS {
@@ -1126,12 +1178,17 @@ impl<'a> Builder<'a> {
                     .builtin_pattern(&s.fill_pattern)
                     .map_err(|e| Error(format!("scene: shape {} fill pattern: {e}", q(&s.id))))?;
                 let id = s.id.clone();
-                children =
-                    patterns::interleave_pattern(children, pattern.as_ref(), &s.id, |n: &Node| {
+                children = patterns::interleave_pattern(
+                    children,
+                    borders,
+                    pattern.as_ref(),
+                    &s.id,
+                    |n: &Node| {
                         n.id == format!("{id}:outline")
                             || n.id == format!("{id}:class-header")
                             || n.id == format!("{id}:table-header")
-                    })?;
+                    },
+                )?;
             }
             if let Some(icon) = self.build_shape_icon(s, true)? {
                 children.push(icon);
@@ -1157,6 +1214,7 @@ impl<'a> Builder<'a> {
                     .map_err(|e| Error(format!("scene: shape {} fill pattern: {e}", q(&s.id))))?;
                 let effect_nodes = patterns::interleave_pattern(
                     effect_nodes,
+                    None,
                     pattern.as_ref(),
                     &s.id,
                     |n: &Node| patterns::effect_pattern_node(s, n),
@@ -1175,6 +1233,7 @@ impl<'a> Builder<'a> {
                     })?;
                     outline_nodes = patterns::interleave_pattern(
                         outline_nodes,
+                        borders,
                         pattern.as_ref(),
                         &s.id,
                         |_: &Node| true,

@@ -859,7 +859,7 @@ fn draw_shape(
         "page"
             | "hexagon"
             | "person"
-            | "stored_data"
+            | "stored-data"
             | "cylinder"
             | "package"
             | "parallelogram"
@@ -869,7 +869,7 @@ fn draw_shape(
             | "document"
             | "diamond"
             | "class"
-            | "sql_table"
+            | "sql-table"
     );
     if rectangle || kind == "page" {
         if !label.is_empty() && h % 2 == 0 && !(rectangle && preserve_height) {
@@ -885,7 +885,7 @@ fn draw_shape(
     if kind == "cylinder" {
         w = adjust_width(w, label);
     }
-    if kind == "stored_data" {
+    if kind == "stored-data" {
         if h < 5 {
             h = 5;
         } else if h % 2 == 0 {
@@ -903,7 +903,7 @@ fn draw_shape(
             h += 1;
         }
     }
-    let (right, bottom) = if rectangle || matches!(kind, "class" | "sql_table") {
+    let (right, bottom) = if rectangle || matches!(kind, "class" | "sql-table") {
         (x + w, y + h)
     } else {
         (x + w - 1, y + h - 1)
@@ -916,13 +916,13 @@ fn draw_shape(
             _ => None,
         };
         border(canvas, x, y, right, bottom, symbol);
-    } else if matches!(kind, "class" | "sql_table") {
+    } else if matches!(kind, "class" | "sql-table") {
         border(canvas, x, y, right, bottom, None);
         let fields = values(&shape["fields"]);
         let methods = values(&shape["methods"]);
         let columns = values(&shape["columns"]);
         if (kind == "class" && fields.is_empty() && methods.is_empty())
-            || (kind == "sql_table" && columns.is_empty())
+            || (kind == "sql-table" && columns.is_empty())
         {
             shape_label(canvas, x, y, bottom, w, h, label, position);
             return Ok(());
@@ -1208,7 +1208,7 @@ fn draw_shape(
                             c = Some('╱');
                         }
                     }
-                    "stored_data" => {
+                    "stored-data" => {
                         let offset = (h + 1) / 2;
                         if iy == y + offset - 1 && ix == x {
                             c = Some('│');
@@ -2004,11 +2004,11 @@ mod source_contract {
     fn composite_primary_key_badges_match_v0_10_1() {
         // d2ascii/asciishapes/sqltable.go DrawSQLTable, Unicode charset,
         // width 220 height 140, keys [0, 1]. Go's artist uses the canonical
-        // "sql-table" spelling; this target keeps "sql_table".
+        // "sql-table" spelling; this target now uses it too.
         let target: TargetDiagram = serde_json::from_value(serde_json::json!({
             "shapes": [{
                 "id": "users",
-                "type": "sql_table",
+                "type": "sql-table",
                 "label": "users",
                 "width": 220,
                 "height": 140,
@@ -2041,7 +2041,7 @@ mod source_contract {
         let target: TargetDiagram = serde_json::from_value(serde_json::json!({
             "shapes": [{
                 "id": "a",
-                "type": "sql_table",
+                "type": "sql-table",
                 "label": "T",
                 "pos": {"x": 0, "y": 0},
                 "width": 187,

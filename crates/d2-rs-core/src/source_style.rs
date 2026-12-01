@@ -116,6 +116,12 @@ pub struct SourceNodeStyle {
     /// rendering measurement and is omitted from serialized source metadata.
     #[serde(skip)]
     pub table_max_name_width: u32,
+    /// SQL-table composite primary key: zero-based column indices in key order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_primary_key: Vec<usize>,
+    /// Measured width of the shared composite-key constraint cell.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub table_primary_key_label_width: i64,
     /// Source-order class member names and their declared types/values.
     pub class_fields: Vec<(String, String)>,
     /// Source-order class methods rendered in the lower compartment.
@@ -203,4 +209,8 @@ impl GraphAnnotation {
             .or(self.label.as_deref())
             .unwrap_or("")
     }
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }

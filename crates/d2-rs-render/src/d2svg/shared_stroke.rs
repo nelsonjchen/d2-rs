@@ -19,19 +19,19 @@ use crate::target::{TargetConnection, TargetShape};
 
 #[derive(Clone, Debug)]
 pub(crate) struct OutlineCmd {
-    kind: u8,
-    x: f64,
-    y: f64,
+    pub(crate) kind: u8,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct RectRegion {
-    x: i64,
-    y: i64,
-    width: i64,
-    height: i64,
-    outline: Vec<OutlineCmd>,
-    dividers: Vec<(Point, Point)>,
+    pub(crate) x: i64,
+    pub(crate) y: i64,
+    pub(crate) width: i64,
+    pub(crate) height: i64,
+    pub(crate) outline: Vec<OutlineCmd>,
+    pub(crate) dividers: Vec<(Point, Point)>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,16 +47,16 @@ pub(crate) struct StrokePlan {
 /// d2target.ShapeBorder for one rect-family contour.
 #[derive(Clone, Debug)]
 pub(crate) struct ResidualBorder {
-    path: Vec<BorderPathCmd>,
+    pub(crate) path: Vec<BorderPathCmd>,
     cuts: Vec<BorderCut>,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct BorderPathCmd {
-    kind: u8,
-    c1: Point,
-    c2: Point,
-    end: Point,
+pub(crate) struct BorderPathCmd {
+    pub(crate) kind: u8,
+    pub(crate) c1: Point,
+    pub(crate) c2: Point,
+    pub(crate) end: Point,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +83,7 @@ pub(crate) fn shape_border_plans(
     themes: &[Theme],
     wires: &[Vec<WireSegment>],
     edge_blocked: &[bool],
+    class_checks: bool,
 ) -> (HashMap<String, StrokePlan>, Vec<bool>) {
     let mut out = HashMap::new();
     let none_owned = vec![false; connections.len()];
@@ -101,7 +102,14 @@ pub(crate) fn shape_border_plans(
             .cmp(&shapes[j].z_index)
             .then(shapes[i].level.cmp(&shapes[j].level))
     });
-    let classified = classify_border_connections(shapes, connections, themes, wires, edge_blocked);
+    let classified = classify_border_connections(
+        shapes,
+        connections,
+        themes,
+        wires,
+        edge_blocked,
+        class_checks,
+    );
     let mut start = 0;
     while start < order.len() {
         let first = order[start];
@@ -109,13 +117,13 @@ pub(crate) fn shape_border_plans(
         let mut end = start + 1;
         if duplicate.get(shape.id.as_str()).copied().unwrap_or(0) <= 1
             && can_share_border(shape)
-            && eligible_shape(shape, themes)
+            && eligible_shape(shape, themes, class_checks)
         {
             while end < order.len() {
                 let next = &shapes[order[end]];
                 if duplicate.get(next.id.as_str()).copied().unwrap_or(0) > 1
                     || !can_share_border(next)
-                    || !eligible_shape(next, themes)
+                    || !eligible_shape(next, themes, class_checks)
                     || shape.z_index != next.z_index
                     || border_ink(shape) != border_ink(next)
                     || shape.rendered_stroke_width() != next.rendered_stroke_width()
@@ -157,7 +165,7 @@ pub(crate) fn shape_border_plans(
 fn covering_disabled(shapes: &[TargetShape], connections: &[TargetConnection]) -> bool {
     shapes.iter().any(|shape| {
         shape.shape_type != "class"
-            && shape.shape_type != "sql_table"
+            && shape.shape_type != "sql-table"
             && !shape.label.is_empty()
             && Position::from_string(shape.label_position_str()).is_border()
     }) || connections.iter().any(|connection| {
@@ -185,6 +193,7 @@ fn classify_border_connections(
     themes: &[Theme],
     wires: &[Vec<WireSegment>],
     edge_blocked: &[bool],
+    class_checks: bool,
 ) -> ClassifiedWires {
     let mut border_owned = vec![false; connections.len()];
     if covering_disabled(shapes, connections) {
@@ -209,7 +218,7 @@ fn classify_border_connections(
             && strip_cell(shape)
             && shape.tooltip.is_empty()
             && shape.link.is_empty()
-            && eligible_shape(shape, themes)
+            && eligible_shape(shape, themes, class_checks)
     });
     let mut first_at_z = HashMap::<i64, isize>::new();
     let mut covering = Vec::new();
@@ -224,7 +233,7 @@ fn classify_border_connections(
         });
         if !can_share_shaft(connection)
             || edge_blocked.get(i).copied().unwrap_or(false)
-            || !shareable_connection(connection, themes)
+            || !shareable_connection(connection, themes, class_checks)
             || paint_break
         {
             first_at_z.insert(z, -1);
@@ -305,8 +314,12 @@ fn solid_marker(arrow: &str) -> bool {
     )
 }
 
-fn shareable_connection(connection: &TargetConnection, themes: &[Theme]) -> bool {
-    shareable_class_values(connection.classes.iter())
+fn shareable_connection(
+    connection: &TargetConnection,
+    themes: &[Theme],
+    class_checks: bool,
+) -> bool {
+    (!class_checks || shareable_class_values(connection.classes.iter()))
         && opaque_stroke_in(&connection.stroke, themes)
 }
 
@@ -490,7 +503,7 @@ fn overlaps(extents: &[Extent], shape: &TargetShape, axis: u8, at: i64, lo: i64,
 }
 
 fn border_ink(shape: &TargetShape) -> &str {
-    if shape.shape_type == "class" || shape.shape_type == "sql_table" {
+    if shape.shape_type == "class" || shape.shape_type == "sql-table" {
         &shape.fill
     } else {
         &shape.stroke
@@ -532,10 +545,10 @@ fn can_share_border(shape: &TargetShape) -> bool {
     super::color::is_theme_color(ink) || is_opaque_literal(ink)
 }
 
-fn eligible_shape(shape: &TargetShape, themes: &[Theme]) -> bool {
+fn eligible_shape(shape: &TargetShape, themes: &[Theme], class_checks: bool) -> bool {
     shape.shape_type != "square"
         && shape.shape_type != "circle"
-        && shareable_classes(shape)
+        && (!class_checks || shareable_classes(shape))
         && opaque_stroke_in(border_ink(shape), themes)
 }
 
@@ -1224,7 +1237,7 @@ fn outline_path(commands: &[OutlineCmd]) -> String {
 fn rect_family(shape: &TargetShape) -> bool {
     matches!(
         shape.shape_type.as_str(),
-        "" | "rectangle" | "square" | "sequence_diagram" | "hierarchy" | "class" | "sql_table"
+        "" | "rectangle" | "square" | "sequence_diagram" | "hierarchy" | "class" | "sql-table"
     )
 }
 
@@ -2013,6 +2026,7 @@ mod tests {
             &[super::Theme::find(0)],
             &[vec![segment]],
             &[false],
+            true,
         )
     }
 

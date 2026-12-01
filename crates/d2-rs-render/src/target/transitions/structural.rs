@@ -421,7 +421,7 @@ fn plan_sql_row_reveal(prev: &TargetDiagram, next: &TargetDiagram) -> Option<Sql
     }
     let mut tables = Vec::new();
     for (i, (from, to)) in prev_shapes.iter().zip(next_shapes).enumerate() {
-        if to.shape_type != "sql_table" || columns(to).len() == columns(from).len() {
+        if to.shape_type != "sql-table" || columns(to).len() == columns(from).len() {
             continue;
         }
         let removing = columns(from).len() > columns(to).len();
@@ -647,7 +647,7 @@ fn unchanged_survivors<T: PartialEq>(before: &[T], after: &[T]) -> bool {
 fn integral_board_text(s: &TargetShape) -> bool {
     matches!(
         s.shape_type.as_str(),
-        "text" | "code" | "class" | "sql_table"
+        "text" | "code" | "class" | "sql-table"
     ) || !s.language.is_empty() && s.language != "markdown" && s.language != "latex"
 }
 

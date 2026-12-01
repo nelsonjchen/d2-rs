@@ -22,6 +22,7 @@ pub(crate) mod fill_patterns;
 pub(crate) mod fonts;
 pub mod markup;
 pub(crate) mod paint_validation;
+pub mod png_strokes;
 pub(crate) mod render;
 pub(crate) mod shared_shaft;
 pub(crate) mod shared_stroke;

@@ -111,7 +111,7 @@ pub(crate) fn define_fill_patterns(buf: &mut String, diagram_hash: &str) {
 
 /// d2themes.ShapeTheme.
 fn shape_theme(s: &TargetShape) -> (String, String) {
-    if s.shape_type == "sql_table" || s.shape_type == "class" {
+    if s.shape_type == "sql-table" || s.shape_type == "class" {
         (s.stroke.clone(), s.fill.clone())
     } else {
         (s.fill.clone(), s.stroke.clone())
@@ -1212,7 +1212,7 @@ mod tests {
     #[test]
     fn table_emits_composite_primary_key_badges() {
         let shape: crate::target::TargetShape = serde_json::from_value(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "width": 200,
             "height": 80,
             "fontSize": 16,

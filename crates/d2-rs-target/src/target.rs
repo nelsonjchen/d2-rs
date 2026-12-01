@@ -337,6 +337,10 @@ pub struct Shape {
     pub fields: Option<Vec<ClassField>>,
     pub methods: Option<Vec<ClassMethod>>,
     pub columns: Option<Vec<SqlColumn>>,
+    #[serde(rename = "primaryKey", skip_serializing_if = "Option::is_none")]
+    pub primary_key: Option<Vec<i64>>,
+    #[serde(rename = "primaryKeyLabelWidth", skip_serializing_if = "is_zero_i64")]
+    pub primary_key_label_width: i64,
     #[serde(rename = "contentAspectRatio", skip_serializing_if = "Option::is_none")]
     pub content_aspect_ratio: Option<f64>,
     #[serde(flatten)]
@@ -375,7 +379,7 @@ pub const SHAPE_QUEUE: &str = "queue";
 pub const SHAPE_PACKAGE: &str = "package";
 pub const SHAPE_STEP: &str = "step";
 pub const SHAPE_CALLOUT: &str = "callout";
-pub const SHAPE_STORED_DATA: &str = "stored_data";
+pub const SHAPE_STORED_DATA: &str = "stored-data";
 pub const SHAPE_PERSON: &str = "person";
 pub const SHAPE_C4_PERSON: &str = "c4-person";
 pub const SHAPE_DIAMOND: &str = "diamond";
@@ -386,7 +390,7 @@ pub const SHAPE_CLOUD: &str = "cloud";
 pub const SHAPE_TEXT: &str = "text";
 pub const SHAPE_CODE: &str = "code";
 pub const SHAPE_CLASS: &str = "class";
-pub const SHAPE_SQL_TABLE: &str = "sql_table";
+pub const SHAPE_SQL_TABLE: &str = "sql-table";
 pub const SHAPE_IMAGE: &str = "image";
 pub const SHAPE_SEQUENCE_DIAGRAM: &str = "sequence_diagram";
 pub const SHAPE_HIERARCHY: &str = "hierarchy";

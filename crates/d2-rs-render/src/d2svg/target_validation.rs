@@ -310,7 +310,7 @@ fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
         ));
     }
     if let Some(reveal) = s.row_reveal
-        && (s.shape_type != "sql_table"
+        && (s.shape_type != "sql-table"
             || s.width <= 0
             || s.height <= 0
             || reveal.full_height < s.height
@@ -326,7 +326,7 @@ fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
     }
     if !s.primary_key.is_empty() {
         let columns = s.columns.as_deref().unwrap_or_default();
-        if s.shape_type != "sql_table"
+        if s.shape_type != "sql-table"
             || s.primary_key.len() < 2
             || s.primary_key.len() > columns.len()
         {
@@ -715,7 +715,7 @@ mod tests {
     #[test]
     fn primary_key_validation_matches_v0_10_1() {
         let short = diagram(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "primaryKey": [0],
             "columns": [{}, {}],
         }));
@@ -724,7 +724,7 @@ mod tests {
             "render target root.shapes[0].primaryKey length has invalid value 1: must contain at least two distinct SQL table column indices"
         );
         let constrained = diagram(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "primaryKey": [0, 1],
             "columns": [{"name": {"label": "id"}, "constraint": ["primary_key"]}, {}],
         }));
@@ -733,7 +733,7 @@ mod tests {
             "render target root.shapes[0].primaryKey has invalid value id: cannot be used with a primary-key column constraint"
         );
         let negative = diagram(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "primaryKey": [0, 1],
             "primaryKeyLabelWidth": -1,
             "columns": [{}, {}],
@@ -743,7 +743,7 @@ mod tests {
             "render target root.shapes[0].primaryKeyLabelWidth has invalid value -1: must be non-negative"
         );
         let ok = diagram(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "primaryKey": [0, 1],
             "columns": [{}, {}],
             "width": 80,

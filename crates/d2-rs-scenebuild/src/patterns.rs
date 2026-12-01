@@ -347,31 +347,122 @@ pub(crate) fn overlay_pattern_node(
     Ok(overlay)
 }
 
-/// interleavePattern.
+/// interleaveShapePaint: keep every primitive's fill, residual outline and
+/// pattern at its original position in the object.
 pub(crate) fn interleave_pattern(
     nodes: Vec<Node>,
+    borders: Option<&std::collections::BTreeMap<usize, d2_rs_render::png_strokes::PlanBorder>>,
     pattern: Option<&BuiltinPattern>,
     id_prefix: &str,
     eligible: impl Fn(&Node) -> bool,
 ) -> Result<Vec<Node>> {
-    let Some(pattern) = pattern else {
+    let borders = borders.filter(|borders| !borders.is_empty());
+    if pattern.is_none() && borders.is_none() {
         return Ok(nodes);
-    };
+    }
     let mut output = Vec::with_capacity(nodes.len() * 2);
-    for (index, n) in nodes.into_iter().enumerate() {
-        let overlay = if eligible(&n) {
-            Some(overlay_pattern_node(
+    for (index, mut n) in nodes.into_iter().enumerate() {
+        let split = match borders.and_then(|borders| borders.get(&index)) {
+            Some(outline) => Some(split_shape_border(&mut n, outline)?),
+            None => None,
+        };
+        let overlay = match pattern {
+            Some(pattern) if eligible(&n) => Some(overlay_pattern_node(
                 &n,
                 pattern,
                 &format!("{id_prefix}:fill-pattern:{index}"),
-            )?)
-        } else {
-            None
+            )?),
+            _ => None,
         };
         output.push(n);
+        output.extend(split.into_iter().flatten());
         output.extend(overlay);
     }
     Ok(output)
+}
+
+fn plan_path(
+    commands: &[d2_rs_render::png_strokes::PlanCommand],
+    stroke: Option<d2_rs_scene::Stroke>,
+) -> Path {
+    use d2_rs_scene::PathCommand;
+    Path {
+        stroke,
+        commands: commands
+            .iter()
+            .map(|cmd| match cmd.kind {
+                b'M' => PathCommand::move_to(cmd.end.0, cmd.end.1),
+                b'L' => PathCommand::line_to(cmd.end.0, cmd.end.1),
+                b'Z' => PathCommand::close(),
+                _ => PathCommand::cubic_to(
+                    cmd.control1.0,
+                    cmd.control1.1,
+                    cmd.control2.0,
+                    cmd.control2.1,
+                    cmd.end.0,
+                    cmd.end.1,
+                ),
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// splitShapeBorder: preserve the original body primitive for its fill and
+/// return just the part of its stroke which that primitive still owns.
+fn split_shape_border(
+    body: &mut Node,
+    outline: &d2_rs_render::png_strokes::PlanBorder,
+) -> Result<Vec<Node>> {
+    let stroke = match &mut body.primitive {
+        Some(Primitive::Rect(shape)) => shape.stroke.take(),
+        Some(Primitive::Ellipse(shape)) => shape.stroke.take(),
+        Some(Primitive::Path(shape)) => shape.stroke.take(),
+        _ => {
+            return Err(Error(format!(
+                "scene: unexpected shared outline primitive for {}",
+                q(&body.id)
+            )));
+        }
+    };
+    if let Some(region) = &outline.region {
+        let r#box = SceneBox {
+            x: region.x as f64,
+            y: region.y as f64,
+            width: region.width as f64,
+            height: region.height as f64,
+        };
+        let mut perimeter = Node::new(Some(Primitive::Rect(Rect {
+            r#box,
+            stroke: stroke.clone(),
+            ..Default::default()
+        })));
+        if !region.outline.is_empty() {
+            perimeter = Node::new(Some(Primitive::Path(plan_path(
+                &region.outline,
+                stroke.clone(),
+            ))));
+        }
+        let mut nodes = vec![perimeter];
+        for (from, to) in &region.dividers {
+            nodes.push(Node::new(Some(Primitive::Path(Path {
+                commands: vec![
+                    d2_rs_scene::PathCommand::move_to(from.0, from.1),
+                    d2_rs_scene::PathCommand::line_to(to.0, to.1),
+                ],
+                stroke: stroke.clone(),
+                ..Default::default()
+            }))));
+        }
+        return Ok(nodes);
+    }
+    if outline.path.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Node::new(Some(Primitive::Path(plan_path(
+        &outline.path,
+        stroke,
+    ))))])
 }
 
 /// effectPatternNode.

@@ -551,7 +551,7 @@ fn sketch_ordinary_shapes_keep_typed_paths_and_split_streaks() {
             ],
         ),
         (
-            "sql_table",
+            "sql-table",
             vec![
                 "a:outline:sketch:set:0",
                 "a:outline:sketch:set:1",
@@ -999,7 +999,7 @@ fn border_covers_the_bottom_divider() {
     // d2themes.BorderCoversDivider via special_shapes.go. A default SQL
     // stroke is 2px, the same width as the row divider, so the last line is
     // the border. A class divider is 1px and is omitted only at that width.
-    let mut table = structured("sql_table", 2, "#000");
+    let mut table = structured("sql-table", 2, "#000");
     table["columns"] = serde_json::json!([
         {"name": {"label": "id"}, "type": {"label": "int"}}
     ]);
@@ -1033,7 +1033,7 @@ fn border_covers_the_bottom_divider() {
     assert_eq!(separator_ids(class, false), ["t:class-separator"]);
 
     let mut gradient = structured(
-        "sql_table",
+        "sql-table",
         1,
         "linear-gradient(to right, red 0%, #0000ff 100%)",
     );

@@ -116,6 +116,12 @@ pub(super) fn object(
         } else {
             json!(style.table_target_columns)
         };
+        if !style.table_primary_key.is_empty() {
+            value["sql_table"]["primaryKey"] = json!(style.table_primary_key);
+        }
+        if style.table_primary_key_label_width != 0 {
+            value["sql_table"]["primaryKeyLabelWidth"] = json!(style.table_primary_key_label_width);
+        }
     }
     let references = field
         .references

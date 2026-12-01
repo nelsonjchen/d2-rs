@@ -641,7 +641,7 @@ mod tests {
         // divider inside that cell stops before the badge. 200x90, font 16,
         // two columns: row height 30, DividerInset(0, 16) = 52, so x2 is 148.
         let shape: TargetShape = serde_json::from_value(serde_json::json!({
-            "type": "sql_table",
+            "type": "sql-table",
             "width": 200,
             "height": 90,
             "fontSize": 16,

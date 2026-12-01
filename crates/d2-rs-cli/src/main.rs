@@ -9691,15 +9691,19 @@ mod tests {
             (compound_position.as_slice(), "tala", "593754608"),
             (modifier_label.as_slice(), "dagre", "2721557747"),
             (empty_grid_label.as_slice(), "dagre", "2599487348"),
-            (sql_icon_port.as_slice(), "elk", "1787285706"),
+            // v0.10.1 hyphenated sql-table target type. Go: d2-v0.10.1-release.
+            (sql_icon_port.as_slice(), "elk", "394630740"),
             (self_loop_center.as_slice(), "dagre", "1485139401"),
             (first_constraint.as_slice(), "elk", "1486478533"),
-            (opposing_loops.as_slice(), "elk", "3585752355"),
+            // v0.10.1 hyphenated target type names. Go: d2-v0.10.1-release.
+            (opposing_loops.as_slice(), "elk", "3073473553"),
             (external_fanin.as_slice(), "elk", "2589457099"),
             (label_overflow.as_slice(), "elk", "882734882"),
             (isolated_tree_label.as_slice(), "tala", "1738344229"),
-            (compound_label_score.as_slice(), "tala", "4236667171"),
-            (herd_after_swap.as_slice(), "tala", "3938423341"),
+            // v0.10.1 hyphenated target type names. Go: d2-v0.10.1-release.
+            (compound_label_score.as_slice(), "tala", "1893279873"),
+            // v0.10.1 hyphenated target type names. Go: d2-v0.10.1-release.
+            (herd_after_swap.as_slice(), "tala", "3003574227"),
             // v0.10.1 RouteNestedChannels straight shaft. Go: d2-v0.10.1-release, nested_channels.go:203.
             (horizontal_hierarchy.as_slice(), "tala", "719414985"),
             (fitted_origin.as_slice(), "dagre", "4180049586"),
