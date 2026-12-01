@@ -176,7 +176,7 @@ fn sort_work(
 /// optimizer_work.go chargeOrReplay: charge `units` at once. Ok(true) means
 /// the guard rejected the total for its resource limit (leaving its state
 /// unchanged) and the caller must replay the stepped work.
-fn charge_or_replay(
+pub(super) fn charge_or_replay(
     owner: &mut ArenaGraph,
     guard: &mut OptimizationWorkGuard<'_>,
     units: u64,

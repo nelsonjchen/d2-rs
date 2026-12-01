@@ -9,11 +9,15 @@
 
 use super::go_rng::GoRng;
 use super::limits::{OptimizationError, OptimizationWorkGuard};
+use super::optimizer_spatial_index::OptimizerSpatialIndex;
 use super::{
     ArenaGraph, CONTAINER_PADDING, NodeId, OwnerScoreSession, OwnerTopologyError, Point, Rect,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+#[path = "sized_candidate_work.rs"]
+mod candidate_work;
+use candidate_work::{CandidateWork, FlushBefore};
 #[path = "sized_generation.rs"]
 mod generation;
 #[path = "sized_median.rs"]
@@ -354,7 +358,7 @@ pub(super) struct SizedOptimizer<'a> {
     fixed_origin: Option<Point>,
     obstacles: Vec<Rect>,
     mutation_scratch: super::owner_score_session::OwnerOptimizerMutationSnapshot,
-    spatial_index: super::optimizer_spatial_index::OptimizerSpatialIndex,
+    spatial_index: OptimizerSpatialIndex,
     placement_scratch: generation::PlacementScratch,
     quiet: quiet::SizedQuiet,
     /// optimizer_score_memo.go: scores of leaves at positions across passes.
@@ -1872,28 +1876,34 @@ impl<'a> SizedOptimizer<'a> {
             record_current = false;
             self.current = None;
         }
-        let counted_occupancy_scan = if reuse_frame_validation {
+        let counted_move = if reuse_frame_validation {
             movement.as_ref().and_then(|movement| {
                 let session = movement.session_ref();
                 let canonical = session.canonical_node(node).ok()?;
-                self.spatial_index.prepare_counted_move(
-                    session.owner(),
-                    session.current_view(),
-                    canonical,
-                    movement.captured_nodes(),
-                )
+                self.spatial_index
+                    .prepare_counted_move(
+                        session.owner(),
+                        session.current_view(),
+                        canonical,
+                        movement.captured_nodes(),
+                    )
+                    .map(|full_scan| (canonical, full_scan))
             })
         } else {
             None
         };
-        for point_index in 0..points.len() {
+        let mut work = CandidateWork::new(points, current, self.fixed_origin);
+        for (point_index, &point) in points.iter().enumerate() {
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(SizedMovePosition);
-            Self::step_owner_work(
-                movement.as_mut().map(|m| m.session()),
-                owner_guard.as_deref_mut(),
-            )?;
-            let point = points[point_index];
+            if counted_move.is_some() {
+                work.add(1);
+            } else {
+                Self::step_owner_work(
+                    movement.as_mut().map(|m| m.session()),
+                    owner_guard.as_deref_mut(),
+                )?;
+            }
             if self
                 .fixed_origin
                 .is_some_and(|origin| point.x < origin.x || point.y < origin.y)
@@ -1903,76 +1913,50 @@ impl<'a> SizedOptimizer<'a> {
             let can_move = if point == current {
                 true
             } else if let Some(session) = movement.as_mut().map(|m| m.session()) {
-                let canonical = session
-                    .canonical_node(node)
-                    .map_err(|e| OptimizationError::Invalid(e.to_string()))?;
-                let receiver = session.current_view();
                 let guard = owner_guard
                     .as_deref_mut()
                     .expect("owner candidate movement guard");
-                // A prepared scan retains the search's point answers and
-                // the exact work for either indexed or live occupancy.
-                let counted = counted_occupancy_scan.and_then(|full_scan| {
-                    self.spatial_index.counted_can_move(
+                let counted = counted_move.and_then(|(canonical, full_scan)| {
+                    let answer = self.spatial_index.counted_can_move(
                         session.owner(),
                         canonical,
                         point,
                         self.cell_size,
                         full_scan,
-                    )
-                });
-                #[cfg(feature = "diagnostic-traces")]
-                if counted_occupancy_scan == Some(true) && counted.is_some() {
-                    crate::internal::call_counts::count!(SizedMoveCountedDescendantPosition);
-                }
-                #[allow(unused_mut)]
-                let mut verified = None;
-                #[cfg(feature = "diagnostic-traces")]
-                if quiet::verify()
-                    && let Some((movable, units)) = counted
-                {
-                    let before = guard.used();
-                    let stepped = self.spatial_index.can_move(
-                        session.owner_mut(),
-                        receiver,
-                        Some(canonical),
-                        Some(&point),
-                        guard,
-                    )?;
-                    assert_eq!(
-                        (stepped, guard.used() - before),
-                        (movable, units),
-                        "counted sized can_move differs from the stepped check"
                     );
-                    verified = Some(stepped);
-                }
-                let charged = match counted.filter(|_| verified.is_none()) {
-                    Some((movable, units)) => {
-                        #[cfg(feature = "diagnostic-traces")]
-                        let added = if units == 0 {
-                            Ok(())
-                        } else {
-                            guard.add_with_owner(units, session.owner_mut())
-                        };
-                        #[cfg(not(feature = "diagnostic-traces"))]
-                        let added = if units == 0 { Ok(()) } else { guard.add(units) };
-                        match added {
-                            Ok(()) => Some(movable),
-                            Err(OptimizationError::ResourceLimit { .. }) => None,
-                            Err(error) => return Err(error),
-                        }
+                    #[cfg(feature = "diagnostic-traces")]
+                    if full_scan && answer.is_some() {
+                        crate::internal::call_counts::count!(SizedMoveCountedDescendantPosition);
                     }
-                    None => None,
-                };
-                match charged.or(verified) {
-                    Some(movable) => movable,
-                    None => self.spatial_index.can_move(
+                    answer
+                });
+                if let Some((movable, units)) = counted {
+                    work.add(units);
+                    movable
+                } else {
+                    let canonical = if let Some((canonical, _)) = counted_move {
+                        work.flush(
+                            &mut self.spatial_index,
+                            session,
+                            guard,
+                            canonical,
+                            point_index + 1,
+                            FlushBefore::LiveCheck,
+                        )?;
+                        canonical
+                    } else {
+                        session
+                            .canonical_node(node)
+                            .map_err(|e| OptimizationError::Invalid(e.to_string()))?
+                    };
+                    let receiver = session.current_view();
+                    self.spatial_index.can_move(
                         session.owner_mut(),
                         receiver,
                         Some(canonical),
                         Some(&point),
                         guard,
-                    )?,
+                    )?
                 }
             } else {
                 self.can_move_to(node, point)
@@ -1990,17 +1974,40 @@ impl<'a> SizedOptimizer<'a> {
                         },
                     )
                 {
+                    if let Some((canonical, _)) = counted_move {
+                        work.flush(
+                            &mut self.spatial_index,
+                            movement
+                                .as_mut()
+                                .expect("counted candidate movement")
+                                .session(),
+                            owner_guard
+                                .as_deref_mut()
+                                .expect("owner candidate movement guard"),
+                            canonical,
+                            point_index + 1,
+                            FlushBefore::Observation,
+                        )?;
+                    }
                     eprintln!("SIZED_MOVE_RUST candidate={},{} rejected", point.x, point.y);
                 }
                 continue;
             }
             if let Some(movement) = movement.as_mut() {
-                movement.move_abs(
-                    point,
-                    owner_guard
-                        .as_deref_mut()
-                        .expect("owner trial movement guard"),
-                )?;
+                let guard = owner_guard
+                    .as_deref_mut()
+                    .expect("owner trial movement guard");
+                if let Some((canonical, _)) = counted_move {
+                    work.flush(
+                        &mut self.spatial_index,
+                        movement.session(),
+                        guard,
+                        canonical,
+                        point_index + 1,
+                        FlushBefore::Move,
+                    )?;
+                }
+                movement.move_abs(point, guard)?;
                 if !defer_candidate_publication {
                     movement_adapter::mirror_known(
                         self.graph,
@@ -2375,6 +2382,21 @@ impl<'a> SizedOptimizer<'a> {
                 }
                 _ => {}
             }
+        }
+        if let Some((canonical, _)) = counted_move {
+            work.flush(
+                &mut self.spatial_index,
+                movement
+                    .as_mut()
+                    .expect("counted candidate movement")
+                    .session(),
+                owner_guard
+                    .as_deref_mut()
+                    .expect("owner candidate movement guard"),
+                canonical,
+                points.len(),
+                FlushBefore::Observation,
+            )?;
         }
         if let Some(context) = scoring_context {
             #[cfg(feature = "diagnostic-traces")]
