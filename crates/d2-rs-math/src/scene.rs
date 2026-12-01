@@ -308,6 +308,7 @@ pub fn import_scene_svg(source: &str) -> Result<String, String> {
                 &attributes,
                 &std::collections::HashSet::new(),
                 &[],
+                &[],
                 &mut mathjax,
                 None,
             )

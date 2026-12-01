@@ -2,7 +2,10 @@
 // Source: D2 d2renderers/d2svgimport/compile.go, boilerplate.go,
 // stylesheet.go. Parsed-tree compilation admission, before compileElement.
 use super::{
-    svg_clip, svg_declarations::Rule, svg_geometry::trim_space, svg_gradient_tree, svg_stylesheet,
+    svg_clip,
+    svg_declarations::{Rule, TransformOriginRule},
+    svg_geometry::trim_space,
+    svg_gradient_tree, svg_stylesheet,
     svg_xml_document::Document,
 };
 fn context(cancel: Option<&d2_rs_core::CancellationToken>) -> Result<(), String> {
@@ -15,7 +18,13 @@ fn context(cancel: Option<&d2_rs_core::CancellationToken>) -> Result<(), String>
 pub fn non_rendering(name: &str) -> bool {
     matches!(
         name,
-        "title"
+        "animate"
+            | "animateColor"
+            | "animateTransform"
+            | "animateMotion"
+            | "set"
+            | "mpath"
+            | "title"
             | "desc"
             | "dc:title"
             | "metadata"
@@ -157,6 +166,7 @@ pub fn prepare(
     source: &str,
     document: &Document,
     rules: &mut Vec<Rule>,
+    origins: &mut Vec<TransformOriginRule>,
     cancel: Option<&d2_rs_core::CancellationToken>,
 ) -> Result<Vec<svg_gradient_tree::Element>, String> {
     validate_metadata(source, document, cancel)?;
@@ -188,7 +198,8 @@ pub fn prepare(
             )?;
             let text = String::from_utf8_lossy(&node.text);
             let parsed = svg_stylesheet::parse(source, &text, cancel)?;
-            rules.extend(parsed);
+            rules.extend(parsed.rules);
+            origins.extend(parsed.transform_origin);
         }
         stack.extend(node.children.iter().rev().copied());
     }
@@ -206,13 +217,14 @@ mod tests {
         .unwrap();
         for row in rows.as_array().unwrap() {
             let mut rules = Vec::new();
+            let mut origins = Vec::new();
             let result = super::super::svg_xml_document::parse(
                 "math",
                 row["input"].as_str().unwrap(),
                 [10000, 100, 100, 100, 10000, 100, 100, 100, 100],
                 None,
             )
-            .and_then(|document| prepare("math", &document, &mut rules, None));
+            .and_then(|document| prepare("math", &document, &mut rules, &mut origins, None));
             assert_eq!(
                 result.as_ref().err().map(String::as_str).unwrap_or(""),
                 row["error"].as_str().unwrap(),
@@ -240,6 +252,7 @@ pub struct Compilation {
     pub use_targets: Vec<Option<usize>>,
     pub use_positions: Vec<[f64; 2]>,
     pub rules: Vec<Rule>,
+    pub transform_origin: Vec<TransformOriginRule>,
     pub work: super::svg_element::Work,
     pub parsed_commands: usize,
 }
@@ -274,6 +287,7 @@ impl Compilation {
             use_targets: vec![None; document.elements.len()],
             use_positions: vec![[0.; 2]; document.elements.len()],
             rules: Vec::new(),
+            transform_origin: Vec::new(),
             work: Default::default(),
             parsed_commands: 0,
         }
@@ -294,7 +308,13 @@ pub fn compile_elements(
     limits: [usize; 9],
     cancel: Option<&d2_rs_core::CancellationToken>,
 ) -> Result<Progress, String> {
-    output.elements = prepare(source, document, &mut output.rules, cancel)?;
+    output.elements = prepare(
+        source,
+        document,
+        &mut output.rules,
+        &mut output.transform_origin,
+        cancel,
+    )?;
     let ids = document
         .ids
         .iter()
@@ -326,6 +346,7 @@ pub fn compile_elements(
             index == 0,
             rendering,
             &output.rules,
+            &output.transform_origin,
             limits[4],
             limits[6],
             &mut output.work,

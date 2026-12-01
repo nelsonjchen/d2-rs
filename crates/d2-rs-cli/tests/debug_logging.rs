@@ -93,6 +93,11 @@ fn nested_layout_records_follow_layout_nested_object_moves() {
             stderr_lines(&result.stderr),
             [
                 "debug: using theme Neutral Default (ID: 0)".to_owned(),
+                // v0.10.1 d2compiler reports the legacy sequence shape.
+                format!(
+                    "warn: {}/input.d2:1:45: shape \"sequence_diagram\" uses the legacy sequence rules and will be removed in D2 1.0. To migrate, use \"sequence-diagram\" and mark message groups with \"shape: edge-group\".",
+                    root.display()
+                ),
                 format!("debug: using layout engine {layout} (built-in)"),
                 "success: successfully compiled input.d2 to out.svg in T".to_owned(),
             ]
@@ -309,8 +314,10 @@ fn a_failing_sequence_layout_ends_the_records_like_go_compile() {
     assert_eq!(
         stderr_lines(&result.stderr),
         [
-            "debug: using theme Neutral Default (ID: 0)",
-            "err: failed to compile input.d2: actors in sequence diagrams cannot themselves be sequence diagrams: a",
+            "debug: using theme Neutral Default (ID: 0)".to_owned(),
+            format!("warn: {}/input.d2:1:8: shape \"sequence_diagram\" uses the legacy sequence rules and will be removed in D2 1.0. To migrate, use \"sequence-diagram\" and mark message groups with \"shape: edge-group\".", root.display()),
+            format!("warn: {}/input.d2:2:12: shape \"sequence_diagram\" uses the legacy sequence rules and will be removed in D2 1.0. To migrate, use \"sequence-diagram\" and mark message groups with \"shape: edge-group\".", root.display()),
+            "err: failed to compile input.d2: actors in sequence diagrams cannot themselves be sequence diagrams: a".to_owned(),
         ]
     );
     fs::remove_dir_all(root).unwrap();

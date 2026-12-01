@@ -2,9 +2,10 @@
 //! Source-ordered lazy glob worklist from d2ir/compile.go.
 use super::{Compiler, FieldQuery, FieldQueryResult};
 use d2_rs_core::{
-    ast::{self, Node as AstNode, Shared},
+    ast::{self, Node as AstNode, Shared, keywords::BOARD_KEYWORDS},
     ir::*,
 };
+use std::collections::HashMap;
 impl Compiler {
     pub(super) fn version(&self, map: NodeId) -> u64 {
         let Node::Map(m) = self.arena.node(map) else {
@@ -200,8 +201,11 @@ impl Compiler {
             && !self.applying_lazy_worklist
             && self.lazy_post_targets.len() > post_start
         {
+            // compile.go compileKey: new fields replay through applyFieldGlobs,
+            // which enters each written board before the rules run. A root
+            // glob such as steps.*.* must not be applied in the writing scope.
             let targets = self.take_post_targets(post_start);
-            self.apply_lazy_globs(&targets);
+            self.apply_field_globs(map, &targets, true);
             settled = true;
         }
         if old_version != self.version(map) && !self.applying_lazy_worklist && !settled {
@@ -265,7 +269,12 @@ impl Compiler {
     /// enters each written board's own rules for evaluation.
     fn apply_field_globs(&mut self, scope: NodeId, fields: &[NodeId], created: bool) {
         let targets = |fields: &[NodeId]| if created { fields.to_vec() } else { Vec::new() };
-        if self.applying_lazy_worklist {
+        // compile.go applyFieldGlobs: a glob value and the lazy worklist
+        // replay in the active frame. Board entry is only for a dotted write.
+        if fields.is_empty()
+            || !self.glob_ref_context_stack.is_empty()
+            || self.applying_lazy_worklist
+        {
             self.apply_lazy_globs(&targets(fields));
             return;
         }
@@ -277,45 +286,59 @@ impl Compiler {
                 .iter()
                 .take_while(|&&f| self.enclosing_board_map(f) == board)
                 .count();
-            let push = board.filter(|&b| Some(b) != origin && !self.arena.root(b));
-            let mut saved = false;
-            if let Some(board) = push {
-                let top = self.glob_context_stack.last().cloned().unwrap_or_default();
-                let saved_rules: Vec<_> = self.map_globs(board).collect();
-                if saved_rules.is_empty() {
-                    let inherited = self.inherited_globs(board, top);
-                    self.glob_context_stack.push(inherited);
-                    saved = true;
-                } else {
-                    // Go dottedBoardGlobs: replay the rules declared in this
-                    // board, then the rules visible across its boundary from
-                    // the writing scope, in source order.
-                    let root = |c: &Self, g: GlobId| c.arena.glob(g).root.unwrap_or(g);
-                    let mut frame: Vec<_> = saved_rules
-                        .into_iter()
-                        .filter(|&g| {
-                            let scope = self.glob_scope(root(self, g));
-                            self.enclosing_board_map(scope) == Some(board)
-                        })
-                        .collect();
-                    let inherited = self.inherited_globs(board, top);
-                    for g in inherited {
-                        if !frame.iter().any(|&f| root(self, f) == root(self, g)) {
-                            frame.push(g);
-                        }
-                    }
-                    self.glob_context_stack.push(frame);
-                }
-            }
+            let pushed = self.push_dotted_board_globs(origin, board);
             self.apply_lazy_globs(&targets(&rest[..n]));
-            if let Some(board) = push {
-                if saved {
-                    self.save_map_globs(board);
-                } else {
-                    self.glob_context_stack.pop();
-                }
+            if pushed {
+                self.glob_context_stack.pop();
             }
             rest = &rest[n..];
+        }
+    }
+    /// compile.go pushDottedBoardGlobs. `origin` is enclosingBoardMap(scope).
+    fn push_dotted_board_globs(&mut self, origin: Option<NodeId>, board: Option<NodeId>) -> bool {
+        if !self.glob_ref_context_stack.is_empty() {
+            return false;
+        }
+        let Some(board) = board else {
+            return false;
+        };
+        if self.arena.root(board) || origin == Some(board) {
+            return false;
+        }
+        let Some(origin) = origin else {
+            return false;
+        };
+        let rules = self.glob_context_stack.last().cloned().unwrap_or_default();
+        let frame = self.dotted_board_globs(origin, board, board, &rules);
+        self.glob_context_stack.push(frame);
+        true
+    }
+    /// d2ir.go applyBoardEntryGlobs. A dotted path gives each board prefix the
+    /// same rule pass as opening its map. An existing board replays every
+    /// current rule; a newly created board only receives rules for itself.
+    pub(super) fn apply_board_entry_globs(&mut self, field: NodeId, created: bool) {
+        if self.glob_context_stack.is_empty()
+            || self.glob_contexts().is_empty()
+            || !self.glob_ref_context_stack.is_empty()
+        {
+            return;
+        }
+        let Node::Field(node) = self.arena.node(field) else {
+            return;
+        };
+        let name_is_group =
+            super::keyword(&node.name).is_some_and(|name| BOARD_KEYWORDS.contains(&name));
+        let parent_is_group = self
+            .arena
+            .parent_map(field)
+            .is_some_and(|map| self.is_board_group(map));
+        if !name_is_group && !parent_is_group {
+            return;
+        }
+        if created {
+            self.apply_lazy_globs(&[field]);
+        } else {
+            self.apply_lazy_globs(&[]);
         }
     }
     fn apply_lazy_globs(&mut self, created: &[NodeId]) {
@@ -397,5 +420,122 @@ impl Compiler {
         self.lazy_glob_target = None;
         self.lazy_glob_worklist.clear();
         self.lazy_glob_queued = None;
+    }
+    /// d2ir compileEdges: push the destination board's globs, including
+    /// inherited rules, before compiling a nested edge. Pop after, and replay
+    /// lazy globs if that board's structure changed.
+    pub(super) fn begin_dotted_board_edges(
+        &mut self,
+        scope: NodeId,
+        map: NodeId,
+    ) -> Option<(NodeId, u64)> {
+        let board = self.enclosing_board_map(map).unwrap_or(map);
+        if self.glob_context_stack.is_empty() || board == scope || self.arena.root(board) {
+            return None;
+        }
+        let rules = self.glob_context_stack.last().cloned().unwrap_or_default();
+        let frame = self.dotted_board_globs(scope, board, board, &rules);
+        self.glob_context_stack.push(frame);
+        Some((board, self.version(board)))
+    }
+    pub(super) fn end_dotted_board_edges(&mut self, begun: Option<(NodeId, u64)>) {
+        let Some((board, before)) = begun else {
+            return;
+        };
+        if before != self.version(board) && !self.applying_lazy_worklist {
+            self.apply_lazy_globs(&[]);
+        }
+        self.glob_context_stack.pop();
+    }
+    /// d2ir dottedBoardGlobs. Rules authored inside a glob value are not local.
+    fn dotted_board_globs(
+        &mut self,
+        origin: NodeId,
+        board: NodeId,
+        destination: NodeId,
+        rules: &[GlobId],
+    ) -> Vec<GlobId> {
+        if origin == board {
+            return rules.to_vec();
+        }
+        if self.arena.root(board) {
+            return Vec::new();
+        }
+        let Some(parent) = self.outer_board_map(board) else {
+            return rules.to_vec();
+        };
+        let parent_rules = self.dotted_board_globs(origin, parent, destination, rules);
+        let inherited = self.inherited_globs(board, parent_rules);
+        let saved: Vec<GlobId> = self.map_globs(board).collect();
+        if saved.is_empty() {
+            self.replace_map_globs(board, &inherited);
+            return inherited;
+        }
+        let mut visible: HashMap<GlobId, bool> = HashMap::new();
+        for rule in &inherited {
+            if let Some(root) = self.arena.glob(*rule).root {
+                visible.insert(root, true);
+            }
+        }
+        let mut active = Vec::new();
+        for rule in saved {
+            let root = self.arena.glob(rule).root;
+            let from_parent = root.is_some_and(|root| visible.get(&root) == Some(&true));
+            let local = board == destination
+                && !self.glob_authored_in_glob_value(rule)
+                && self.glob_declared_on_board(rule, board);
+            if from_parent || local {
+                active.push(rule);
+                if let Some(root) = root {
+                    visible.insert(root, false);
+                }
+            }
+        }
+        let mut extra = Vec::new();
+        for rule in &inherited {
+            let Some(root) = self.arena.glob(*rule).root else {
+                continue;
+            };
+            if visible.get(&root) == Some(&true) {
+                active.push(*rule);
+                extra.push(*rule);
+                visible.insert(root, false);
+            }
+        }
+        if !extra.is_empty() {
+            let mut globs: Vec<GlobId> = self.map_globs(board).collect();
+            globs.extend(extra);
+            self.replace_map_globs(board, &globs);
+        }
+        active
+    }
+    fn outer_board_map(&self, board: NodeId) -> Option<NodeId> {
+        let parent = self.arena.parent(board)?;
+        let outer = self.arena.parent_board(parent)?;
+        self.arena.map(outer)
+    }
+    fn glob_declared_on_board(&self, rule: GlobId, board: NodeId) -> bool {
+        let Some(root) = self.arena.glob(rule).root else {
+            return false;
+        };
+        let Some(context) = self.arena.glob(root).context.clone() else {
+            return false;
+        };
+        context
+            .read()
+            .scope_map
+            .is_some_and(|scope| self.enclosing_board_map(scope) == Some(board))
+    }
+    fn glob_authored_in_glob_value(&self, rule: GlobId) -> bool {
+        // compile.go dottedBoardGlobs reads rule.root.inGlobValue.
+        let root = self.arena.glob(rule).root.unwrap_or(rule);
+        self.arena.glob(root).in_glob_value
+    }
+    fn replace_map_globs(&mut self, board: NodeId, globs: &[GlobId]) {
+        let Node::Map(map) = self.arena.node_mut(board) else {
+            unreachable!()
+        };
+        map.globs =
+            (!globs.is_empty()).then(|| globs.iter().copied().map(Some).collect::<Vec<_>>().into());
     }
 }

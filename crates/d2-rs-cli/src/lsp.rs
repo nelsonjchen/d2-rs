@@ -382,7 +382,7 @@ fn serve(
     }
 }
 
-/// The capabilities server.go initialize decodes, with encoding/json's
+/// The initialize payload server.go decodes, with encoding/json's
 /// case-insensitive field match and type errors.
 #[derive(Default)]
 struct ClientCapabilities {
@@ -394,6 +394,10 @@ struct ClientCapabilities {
 const EDIT_TYPE: &str = "struct { DocumentChanges bool }";
 const WATCH_TYPE: &str = "struct { DynamicRegistration bool }";
 const HOVER_TYPE: &str = "struct { ContentFormat []string }";
+/// server.go's anonymous InitializationOptions, including the json tags
+/// encoding/json prints in an unmarshal error.
+const INIT_TYPE: &str =
+    r#"struct { Warn []string "json:\"warn\""; Layout *string "json:\"layout\"" }"#;
 
 fn json_kind(value: &Value) -> &'static str {
     match value {
@@ -446,6 +450,70 @@ fn field_is(name: &str, field: &str) -> bool {
     d2_rs_core::ir::equal_fold(name.as_bytes(), field.as_bytes())
 }
 
+/// encoding/json's slice-element error omits "Go struct field".
+fn unmarshal_element_error(value: &Value, path: &[&str], index: usize, kind: &str) -> String {
+    format!(
+        "json: cannot unmarshal {} into .{}.{index} of type {kind}",
+        json_kind(value),
+        path.join(".")
+    )
+}
+
+fn decode_warn_names(value: &Value, path: &[&str], out: &mut Vec<String>) -> Result<(), String> {
+    match value {
+        Value::Null => Ok(()),
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                match item {
+                    // A null element unmarshals as the string zero value.
+                    Value::Null => out.push(String::new()),
+                    Value::String(text) => out.push(text.clone()),
+                    other => return Err(unmarshal_element_error(other, path, index, "string")),
+                }
+            }
+            Ok(())
+        }
+        other => Err(unmarshal_error(other, path, "[]string")),
+    }
+}
+
+fn decode_layout_name(
+    value: &Value,
+    path: &[&str],
+    out: &mut Option<String>,
+) -> Result<(), String> {
+    match value {
+        Value::Null => Ok(()),
+        Value::String(text) => {
+            *out = Some(text.clone());
+            Ok(())
+        }
+        // The pointer's element type is what the error names.
+        other => Err(unmarshal_error(other, path, "string")),
+    }
+}
+
+/// EnableWarning, then the layout switch. The prefix is the Go source
+/// spelling, not the key the client sent.
+fn reject_unknown_warning_request(names: &[String], layout: Option<&str>) -> Result<(), String> {
+    for name in names {
+        if !matches!(name.as_str(), "unmatched-glob" | "overwritten-style") {
+            return Err(format!(
+                "initializationOptions.warn: unknown opt-in warning {} (choose unmatched-glob or overwritten-style)",
+                d2_rs_core::quote_go_bytes(name.as_bytes())
+            ));
+        }
+    }
+    if let Some(layout) = layout {
+        if !matches!(layout, "dagre" | "elk" | "tala") {
+            return Err("initializationOptions.layout must be dagre, elk, or tala".into());
+        }
+    }
+    // CheckSourceWarnings is not on this compiler. A valid request is
+    // accepted and diagnostics stay unchanged. Do not reimplement the catalog.
+    Ok(())
+}
+
 impl ClientCapabilities {
     fn decode(params: &Value) -> Result<Self, String> {
         let workspace_type =
@@ -453,9 +521,25 @@ impl ClientCapabilities {
         let document_type = format!("struct {{ Hover {HOVER_TYPE} }}");
         let capabilities_type =
             format!("struct {{ Workspace {workspace_type}; TextDocument {document_type} }}");
-        let root_type = format!("struct {{ Capabilities {capabilities_type} }}");
+        let root_type = format!(
+            "struct {{ InitializationOptions {INIT_TYPE}; Capabilities {capabilities_type} }}"
+        );
         let mut out = Self::default();
+        let mut warn_names = Vec::new();
+        let mut layout = None;
         for (name, value) in go_struct(params, &[], &root_type)? {
+            if field_is(name, "initializationOptions") {
+                let path = [name.as_str()];
+                for (key, value) in go_struct(value, &path, INIT_TYPE)? {
+                    let path = [path[0], key.as_str()];
+                    if field_is(key, "warn") {
+                        decode_warn_names(value, &path, &mut warn_names)?;
+                    } else if field_is(key, "layout") {
+                        decode_layout_name(value, &path, &mut layout)?;
+                    }
+                }
+                continue;
+            }
             if !field_is(name, "capabilities") {
                 continue;
             }
@@ -517,6 +601,7 @@ impl ClientCapabilities {
                 }
             }
         }
+        reject_unknown_warning_request(&warn_names, layout.as_deref())?;
         Ok(out)
     }
 }

@@ -131,6 +131,11 @@ pub fn import_labeled_with_decoded_limit(
         scene.root = Some(index);
     }
     context(cancel)?;
+    if document.has_visibility_animation && !poster_has_artwork(&scene, scene.root) {
+        return Err(format!(
+            "d2svgimport: {source}: the animated SVG has no visible static artwork; give its base shape a visible opacity, display or visibility for raster export"
+        ));
+    }
     if super::svg_bounds::validate_imported(&scene, scene.root, viewport.transform, cancel).is_err()
     {
         context(cancel)?;
@@ -162,6 +167,22 @@ pub fn import_labeled_with_decoded_limit(
         metrics,
     }))
 }
+fn poster_has_artwork(scene: &Scene, index: Option<usize>) -> bool {
+    let Some(index) = index else {
+        return false;
+    };
+    let node = &scene.nodes[index];
+    if node.opacity == 0.0 {
+        return false;
+    }
+    if node.primitive.is_some() {
+        return true;
+    }
+    node.children
+        .iter()
+        .any(|&child| poster_has_artwork(scene, Some(child)))
+}
+
 #[cfg(all(test, feature = "oracle-fixtures"))]
 mod tests {
     use super::*;
@@ -216,6 +237,132 @@ mod tests {
                     tree,
                     "{row}"
                 );
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod v0101 {
+    use super::*;
+    fn import(svg: &str) -> Result<Imported, String> {
+        match import_labeled("math", svg.as_bytes(), [100_000; 9], None, None)? {
+            Outcome::Imported(imported) => Ok(imported),
+            Outcome::Image(_) => panic!("pending image"),
+        }
+    }
+    fn rect(imported: &Imported, child: usize) -> &super::super::svg_scene::Node {
+        let root = &imported.scene.nodes[imported.scene.root.unwrap()];
+        &imported.scene.nodes[root.children[child]]
+    }
+    fn solid(node: &super::super::svg_scene::Node) -> [u8; 4] {
+        match node.primitive.as_ref().and_then(|p| p.fill.as_ref()) {
+            Some(super::super::svg_primitive::Paint::Solid { color }) => *color,
+            other => panic!("fill {other:?}"),
+        }
+    }
+    #[test]
+    fn animation_elements_stay_out_of_the_scene() {
+        let imported = import(r##"<svg width="10" height="10"><defs><path id="route" d="M0,0 L5,5"/></defs><rect width="10" height="10" fill="#123456"><animate attributeName="width" values="10;5;10" dur="1s" repeatCount="indefinite"><title>Pulse</title><desc>Grow</desc></animate><animateTransform attributeName="transform" type="rotate" from="0" to="180" dur="2s"/><animateMotion dur="2s"><mpath href="#route"/></animateMotion><set attributeName="fill" to="red" begin="1s"/></rect></svg>"##).unwrap();
+        assert_eq!(imported.metrics.parsed_elements, 11);
+        assert_eq!(imported.metrics.emitted_elements, 2);
+        assert_eq!(solid(rect(&imported, 0)), [0x12, 0x34, 0x56, 0xff]);
+    }
+    #[test]
+    fn reveal_rewrites_opacity_visibility_and_display() {
+        let opacity = import(r##"<svg width="8" height="8"><style>@keyframes pulse{from{opacity:0}to{opacity:1}} .paint{fill:#127944;animation-duration:2s}</style><rect width="8" height="8" class="paint" opacity="0"><set attributeName="opacity" to="1"/></rect></svg>"##).unwrap();
+        assert_eq!(rect(&opacity, 0).opacity, 1.0);
+        assert_eq!(solid(rect(&opacity, 0)), [0x12, 0x79, 0x44, 0xff]);
+        for src in [
+            r##"<svg width="8" height="8"><rect width="8" height="8" fill="#127944" opacity="0"><animate attributeName="opacity" values="0;1;" dur="1s" fill="freeze"/></rect></svg>"##,
+            r##"<svg width="8" height="8"><rect width="8" height="8" fill="#127944" visibility="hidden"><animate attributeName="visibility" values="hidden; visible ; " dur="1s" fill="freeze"/></rect></svg>"##,
+            r##"<svg width="8" height="8"><rect width="8" height="8" fill="#127944" display="none"><animate attributeName="display" values="none;block;" dur="1s" fill="freeze"/></rect></svg>"##,
+        ] {
+            let imported = import(src).unwrap();
+            assert_eq!(rect(&imported, 0).opacity, 1.0, "{src}");
+            assert_eq!(solid(rect(&imported, 0)), [0x12, 0x79, 0x44, 0xff], "{src}");
+        }
+    }
+    #[test]
+    fn click_and_degenerate_reveals_have_no_static_artwork() {
+        let err = import(r#"<svg width="8" height="8"><rect width="8" height="8" style="opacity:0"><set attributeName="opacity" to="1" begin="click"/></rect></svg>"#).unwrap_err();
+        assert!(err.contains("no visible static artwork"), "{err}");
+        let err = import(r##"<svg width="8" height="8"><rect width="8" height="8" fill="#127944" opacity="0"><animate attributeName="opacity" values=";;;" dur="1s" fill="freeze"/></rect></svg>"##).unwrap_err();
+        assert!(err.contains("no visible static artwork"), "{err}");
+        let imported = import(r##"<svg width="8" height="8"><rect width="8" height="8" style="opacity:0"><set attributeName="opacity" to="1" begin="click"/></rect><rect width="1" height="1" fill="#127944"/></svg>"##).unwrap();
+        assert_eq!(solid(rect(&imported, 1)), [0x12, 0x79, 0x44, 0xff]);
+    }
+    #[test]
+    fn animation_children_href_and_transform_origin() {
+        let err = import(r#"<svg width="8" height="8"><rect width="8" height="8"><animateMotion><rect/></animateMotion></rect></svg>"#).unwrap_err();
+        assert!(err.contains("unsupported child"), "{err}");
+        let err = import(r##"<svg width="8" height="8"><rect width="8" height="8"><mpath href="#route"/></rect></svg>"##).unwrap_err();
+        assert!(err.contains("child of <animateMotion>"), "{err}");
+        let err = import(r#"<svg width="8" height="8"><rect width="8" height="8"><animate><title class="x">t</title></animate></rect></svg>"#).unwrap_err();
+        assert!(err.contains("unsupported attribute"), "{err}");
+        let err = import(r#"<svg width="8" height="8"><style>.a{transform-origin:center}</style><rect class="a" width="8" height="8" transform="translate(1)"/></svg>"#).unwrap_err();
+        assert!(err.contains("unsupported transform-origin"), "{err}");
+        import(r#"<svg width="8" height="8"><style>.a{transform-origin:center}</style><rect class="a" width="8" height="8"/></svg>"#).unwrap();
+        let painted = import(r##"<svg width="8" height="8"><rect width="8" height="8" style="fill:#127944/*x*/"/></svg>"##).unwrap();
+        assert_eq!(solid(rect(&painted, 0)), [0x12, 0x79, 0x44, 0xff]);
+        let err = import(r#"<svg width="8" height="8"><style><!-- no --></style><rect width="8" height="8"/></svg>"#).unwrap_err();
+        assert!(err.contains("XML comments"), "{err}");
+    }
+    #[test]
+    fn stylesheet_rejects_split_comments_and_origin_selectors() {
+        let cases = [
+            (
+                r#"<svg width="8" height="8"><style>.a{fi/*c*/ll:red}</style><rect class="a" width="8" height="8"/></svg>"#,
+                "malformed stylesheet declaration",
+            ),
+            (
+                r#"<svg width="8" height="8"><style>@keyframes {from{opacity:0}}</style><rect width="8" height="8"/></svg>"#,
+                "at-rules",
+            ),
+            (
+                r#"<svg width="8" height="8"><style>.spin{transform-box:fill-box}</style><rect class="spin" width="8" height="8" transform="scale(2)"/></svg>"#,
+                "transform-box",
+            ),
+            (
+                r#"<svg width="8" height="8"><style>rect{transform-origin:center}</style><rect width="8" height="8" transform="rotate(45)"/></svg>"#,
+                "transform-origin",
+            ),
+            (
+                r#"<svg width="8" height="8"><style>#gear{transform-origin:center}</style><rect id="gear" width="8" height="8" transform="rotate(45)"/></svg>"#,
+                "transform-origin",
+            ),
+            (
+                r#"<svg width="8" height="8"><style>g > rect{transform-origin:center}</style><g><rect width="8" height="8" transform="rotate(45)"/></g></svg>"#,
+                "transform-origin",
+            ),
+            (
+                r#"<svg width="8" height="8"><rect width="8" height="8" transform="rotate(45)" style="transform-origin:center"/></svg>"#,
+                "transform-origin",
+            ),
+            (
+                r#"<svg width="8" height="8"><style>@media (prefers-reduced-motion: reduce){.spin{transform-origin:center}}</style><rect class="spin" width="8" height="8" transform="rotate(45)"/></svg>"#,
+                "transform-origin",
+            ),
+            (
+                r#"<svg width="8" height="8"><style>@media (prefers-reduced-motion: no-preference){.spin{transform-origin:center}}</style><rect class="spin" width="8" height="8" transform="rotate(45)"/></svg>"#,
+                "transform-origin",
+            ),
+            (
+                r#"<svg width="8" height="8"><rect width="8" height="8" style="fill:red /* oops"/></svg>"#,
+                "unterminated CSS comment",
+            ),
+            (
+                r#"<svg width="8" height="8"><style>@-webkit-keyframes pulse{from{opacity:0}to{opacity:1}} .paint{fill:#127944}</style><rect class="paint" width="8" height="8"/></svg>"#,
+                "",
+            ),
+        ];
+        for (src, want) in cases {
+            let result = import(src);
+            if want.is_empty() {
+                let imported = result.unwrap();
+                assert_eq!(solid(rect(&imported, 0)), [0x12, 0x79, 0x44, 0xff], "{src}");
+            } else {
+                let err = result.unwrap_err();
+                assert!(err.contains(want), "{src}: {err}");
             }
         }
     }

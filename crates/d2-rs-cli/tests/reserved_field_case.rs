@@ -2,10 +2,10 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-// Outcomes of the official D2 v0.10.0 release for capitalized reserved keys.
-// v0.10.0 dispatches unquoted keys through d2ast.Keyword, so mixed-case
-// spellings behave like their lowercase keywords (d2compiler/compile.go:555).
-// Quoted names stay literal objects.
+// Outcomes of the official D2 v0.10.1 release for capitalized reserved keys.
+// v0.10.1 dispatches unquoted keys through d2ast.Keyword, so mixed-case
+// spellings behave like their lowercase keywords. The constraint diagnostic
+// names the hyphenated sql-table shape. Quoted names stay literal objects.
 const EMPTY_SUCCESS: &[&str] = &[
     "Label: rectangle\n",
     "Shape: rectangle\n",
@@ -23,7 +23,7 @@ const EMPTY_SUCCESS: &[&str] = &[
 const DIAGNOSTICS: &[(&str, &str)] = &[
     (
         "Constraint: rectangle\n",
-        "-:1:1: \"constraint\" keyword can only be used in \"sql_table\" shapes\n",
+        "-:1:1: \"constraint\" keyword can only be used in \"sql-table\" shapes\n",
     ),
     (
         "Width: rectangle\n",
@@ -122,7 +122,7 @@ const DIAGNOSTICS: &[(&str, &str)] = &[
     ),
     (
         "Constraint: { x }\n",
-        "-:1:1: \"constraint\" keyword can only be used in \"sql_table\" shapes\n",
+        "-:1:1: \"constraint\" keyword can only be used in \"sql-table\" shapes\n",
     ),
 ];
 

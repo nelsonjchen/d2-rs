@@ -86,7 +86,7 @@ impl std::fmt::Display for GraphCompileError {
             Self::DuplicateEdge(path) => write!(f, "duplicate graph edge identity {path:?}"),
             Self::UnresolvedNear(path) => write!(f, "near target is not a graph node: {path:?}"),
             Self::ImageMissingIcon(path) => {
-                write!(f, "{path}: image shape must include an \"icon\" field")
+                write!(f, "{path}: image shape requires \"shape.src\" or \"icon\"")
             }
             Self::ImageHasChildren(path) => write!(f, "{path}: image shapes cannot have children."),
         }
@@ -281,6 +281,7 @@ fn is_metadata_name(name: &str) -> bool {
             | "icon"
             | "icon-position"
             | "tooltip"
+            | "annotation"
             | "link"
             | "direction"
             | "elk-layer-constraint"
@@ -290,7 +291,6 @@ fn is_metadata_name(name: &str) -> bool {
             | "grid-gap"
             | "vertical-gap"
             | "horizontal-gap"
-            | "language"
             | "classes"
             | "class"
             | "vars"
@@ -366,20 +366,26 @@ fn arrowhead_shape(compiler: &Compiler, edge: IrNodeId, endpoint: &str) -> Optio
 
 /// Returns the explicit board label used by paged document exporters.
 ///
-/// compileBoardsField applies the enclosing field's primary label after
-/// compileBoard has consumed the map's `label` property.
+/// compileBoardsField applies a nested board field's primary after
+/// compileBoard has consumed the map's `label` property. The document root
+/// has no such step: compileBoard never reads the synthetic root field's
+/// primary, so a spread that copies one there does not become Root.Label.
 pub fn board_label(compiler: &Compiler, board: IrNodeId) -> Option<String> {
     let field = match compiler.arena.node(board) {
         IrNode::Field(_) => Some(board),
         _ => compiler.arena.parent_field(board),
     };
-    field
-        .and_then(|field| compiler.arena.primary(field))
-        .and_then(|primary| match compiler.arena.node(primary) {
-            IrNode::Scalar(value) => Some(scalar_text(&value.value)),
-            _ => None,
-        })
-        .or_else(|| property_text(compiler, board, &["label"]))
+    let primary = if compiler.arena.root(board) {
+        None
+    } else {
+        field
+            .and_then(|field| compiler.arena.primary(field))
+            .and_then(|primary| match compiler.arena.node(primary) {
+                IrNode::Scalar(value) => Some(scalar_text(&value.value)),
+                _ => None,
+            })
+    };
+    primary.or_else(|| property_text(compiler, board, &["label"]))
 }
 
 /// Whether a field is nested below a sequence-diagram scope. D2 keeps actor
@@ -1032,6 +1038,10 @@ fn property_text_inherited(compiler: &Compiler, node: IrNodeId, path: &[&str]) -
         {
             return (number + offset).to_string();
         }
+        if path == ["shape"] {
+            return String::from_utf8(canonical_internal_shape(text.as_bytes()))
+                .expect("canonical shape bytes are UTF-8");
+        }
         text
     })
 }
@@ -1049,17 +1059,14 @@ pub(super) fn normalize_language(value: &str) -> String {
     }
 }
 
-/// Returns the effective label language using D2's explicit attribute first,
-/// then the block-string tag carried by the label or primary value.
+/// Label language comes from the block-string tag. compileLabel does not
+/// read a `language` field; that name is an ordinary child.
 pub(super) fn field_language(compiler: &Compiler, field: IrNodeId) -> Option<String> {
     declared_field_language(compiler, field)
         .or_else(|| compiler.carried_label_languages.get(&field).cloned())
 }
 
 fn declared_field_language(compiler: &Compiler, field: IrNodeId) -> Option<String> {
-    if let Some(language) = property_text_inherited(compiler, field, &["language"]) {
-        return Some(normalize_language(&language));
-    }
     let block_language = |value: &ScalarBox| {
         value
             .block_string
@@ -1259,6 +1266,422 @@ fn default_shape(language: Option<&str>, sequence_ancestor: bool) -> ShapeKind {
     }
 }
 
+/// Internal shape name. Hyphenated sql-table and stored-data fold to the
+/// underscore form existing layout comparisons already use. The user-facing
+/// replacement is the hyphenated name.
+pub(super) fn canonical_internal_shape(bytes: &[u8]) -> Vec<u8> {
+    let lower = d2_rs_core::ir::go_lowercase(bytes);
+    match lower.as_slice() {
+        b"sql-table" => b"sql_table".to_vec(),
+        b"stored-data" => b"stored_data".to_vec(),
+        _ => lower,
+    }
+}
+
+/// Image-shape options that survive class inheritance and shape changes.
+///
+/// Go `compileImageShapeOptions` walks shape fields accumulated by
+/// `compileMapFields`. Rust IR merges those assignments, so a primary-order
+/// cutoff stands in for `ShapeOptionsAfterPrimary` and the missing intra-field
+/// reset.
+pub(super) struct ImageShapePlan {
+    pub image: bool,
+    pub fields: Vec<ImageShapeField>,
+    pub src: Option<String>,
+    pub fit: Option<String>,
+    pub position: Option<String>,
+}
+
+pub(super) struct ImageShapeField {
+    pub options: Vec<IrNodeId>,
+    pub edges: Vec<IrNodeId>,
+}
+
+pub(super) fn image_shape_plan(
+    compiler: &Compiler,
+    map: IrNodeId,
+    classes: &[IrNodeId],
+) -> ImageShapePlan {
+    let mut shape = String::new();
+    let mut fields = Vec::new();
+    for scope in classes.iter().copied().chain(std::iter::once(map)) {
+        let Some(field) = compiler.graph_field(scope, &["shape"]) else {
+            continue;
+        };
+        if !shape_field_is_map(compiler, field) {
+            if let Some(next) = shape_field_primary(compiler, field) {
+                if !shape.is_empty() && next != shape {
+                    fields.clear();
+                }
+                shape = next;
+            }
+            continue;
+        }
+        let next = shape_field_primary(compiler, field);
+        let changed = next
+            .as_ref()
+            .is_some_and(|next| !shape.is_empty() && next != &shape);
+        if let Some(next) = next {
+            if changed {
+                fields.clear();
+            }
+            shape = next;
+        }
+        if shape != "image" {
+            continue;
+        }
+        let cutoff = if changed {
+            shape_change_cutoff(compiler, field).or_else(|| shape_primary_order(compiler, field))
+        } else {
+            shape_change_cutoff(compiler, field)
+        };
+        fields.push(filter_shape_field(compiler, field, cutoff.as_ref()));
+    }
+    let src = image_src_from_fields(compiler, &fields);
+    let (fit, position) = if shape == "image" {
+        image_fit_position_from_fields(compiler, &fields)
+    } else {
+        (None, None)
+    };
+    ImageShapePlan {
+        image: shape == "image",
+        fields,
+        src,
+        fit,
+        position,
+    }
+}
+
+fn image_shape_src(compiler: &Compiler, field: IrNodeId) -> Option<String> {
+    let map = compiler.arena.map(field)?;
+    image_shape_plan(compiler, map, &class_maps(compiler, field)).src
+}
+
+fn node_has_icon(compiler: &Compiler, field: IrNodeId) -> bool {
+    image_shape_src(compiler, field).is_some()
+        || property_text_inherited(compiler, field, &["icon"]).is_some()
+}
+
+pub(super) fn image_src_accepted(value: &str) -> bool {
+    super::import_urls::parse(value.as_bytes(), false).is_ok() && !value.trim().is_empty()
+}
+
+fn shape_field_is_map(compiler: &Compiler, field: IrNodeId) -> bool {
+    let IrNode::Field(holder) = compiler.arena.node(field) else {
+        return false;
+    };
+    let Some(composite) = holder.composite else {
+        return false;
+    };
+    matches!(compiler.arena.node(composite), IrNode::Map(_))
+}
+
+fn shape_field_primary(compiler: &Compiler, field: IrNodeId) -> Option<String> {
+    let IrNode::Field(holder) = compiler.arena.node(field) else {
+        return None;
+    };
+    let primary = holder.primary?;
+    let IrNode::Scalar(scalar) = compiler.arena.node(primary) else {
+        return None;
+    };
+    if scalar.value.null.is_some() {
+        return None;
+    }
+    String::from_utf8(canonical_internal_shape(&scalar.value.scalar_bytes())).ok()
+}
+
+fn shape_primary_order(compiler: &Compiler, field: IrNodeId) -> Option<d2_rs_core::ir::FieldOrder> {
+    let IrNode::Field(holder) = compiler.arena.node(field) else {
+        return None;
+    };
+    let primary = holder.primary?;
+    let IrNode::Scalar(scalar) = compiler.arena.node(primary) else {
+        return None;
+    };
+    Some(scalar.order.clone())
+}
+
+fn reference_shape(reference: &d2_rs_core::ir::FieldReference) -> Option<String> {
+    let context = reference.context.as_ref()?.read();
+    let key = context.key.as_ref()?.read();
+    let bytes = if key.primary.null.is_none() && key.primary.unbox().is_some() {
+        if super::substitutions::scalar_has_substitution(&key.primary) {
+            return None;
+        }
+        key.primary.scalar_bytes()
+    } else {
+        let value = key.value.scalar_box();
+        if value.null.is_some()
+            || value.unbox().is_none()
+            || super::substitutions::scalar_has_substitution(&value)
+        {
+            return None;
+        }
+        value.scalar_bytes()
+    };
+    String::from_utf8(canonical_internal_shape(&bytes)).ok()
+}
+
+fn shape_change_cutoff(compiler: &Compiler, field: IrNodeId) -> Option<d2_rs_core::ir::FieldOrder> {
+    let IrNode::Field(holder) = compiler.arena.node(field) else {
+        return None;
+    };
+    let refs = holder.references.as_ref()?;
+    let mut previous = String::new();
+    let mut cutoff = None;
+    for reference in refs {
+        let reference = reference.read();
+        if !reference.primary() {
+            continue;
+        }
+        let Some(next) = reference_shape(&reference) else {
+            continue;
+        };
+        if !previous.is_empty() && next != previous {
+            cutoff = Some(reference.order.clone());
+        }
+        previous = next;
+    }
+    cutoff
+}
+
+fn assigned_after(
+    compiler: &Compiler,
+    field: IrNodeId,
+    cutoff: Option<&d2_rs_core::ir::FieldOrder>,
+) -> bool {
+    let Some(cutoff) = cutoff else {
+        return true;
+    };
+    let IrNode::Field(holder) = compiler.arena.node(field) else {
+        return false;
+    };
+    if let Some(primary) = holder.primary
+        && let IrNode::Scalar(scalar) = compiler.arena.node(primary)
+        && cutoff.before(&scalar.order)
+    {
+        return true;
+    }
+    holder.references.as_ref().is_some_and(|refs| {
+        refs.iter()
+            .any(|reference| cutoff.before(&reference.read().order))
+    })
+}
+
+fn edge_assigned_after(
+    compiler: &Compiler,
+    edge: IrNodeId,
+    cutoff: Option<&d2_rs_core::ir::FieldOrder>,
+) -> bool {
+    let Some(cutoff) = cutoff else {
+        return true;
+    };
+    let IrNode::Edge(edge) = compiler.arena.node(edge) else {
+        return false;
+    };
+    if let Some(primary) = edge.primary
+        && let IrNode::Scalar(scalar) = compiler.arena.node(primary)
+        && cutoff.before(&scalar.order)
+    {
+        return true;
+    }
+    edge.references.as_ref().is_some_and(|refs| {
+        refs.iter()
+            .any(|reference| cutoff.before(&reference.read().order))
+    })
+}
+
+fn filter_shape_field(
+    compiler: &Compiler,
+    field: IrNodeId,
+    cutoff: Option<&d2_rs_core::ir::FieldOrder>,
+) -> ImageShapeField {
+    let IrNode::Field(holder) = compiler.arena.node(field) else {
+        return ImageShapeField {
+            options: Vec::new(),
+            edges: Vec::new(),
+        };
+    };
+    let Some(composite) = holder.composite else {
+        return ImageShapeField {
+            options: Vec::new(),
+            edges: Vec::new(),
+        };
+    };
+    let IrNode::Map(map) = compiler.arena.node(composite) else {
+        return ImageShapeField {
+            options: Vec::new(),
+            edges: Vec::new(),
+        };
+    };
+    ImageShapeField {
+        options: map
+            .fields
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|child| assigned_after(compiler, *child, cutoff))
+            .collect(),
+        edges: map
+            .edges
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|edge| edge_assigned_after(compiler, *edge, cutoff))
+            .collect(),
+    }
+}
+
+fn image_src_from_fields(compiler: &Compiler, fields: &[ImageShapeField]) -> Option<String> {
+    let mut src = None;
+    for field in fields {
+        if !field.edges.is_empty() {
+            continue;
+        }
+        for option in &field.options {
+            src = apply_image_src(compiler, *option, src);
+        }
+    }
+    src
+}
+
+fn apply_image_src(compiler: &Compiler, option: IrNodeId, src: Option<String>) -> Option<String> {
+    let IrNode::Field(holder) = compiler.arena.node(option) else {
+        return src;
+    };
+    if holder.name.unquoted_string.is_none()
+        || !holder.name.scalar_string().eq_ignore_ascii_case("src")
+    {
+        return src;
+    }
+    if holder.primary.is_none() || holder.composite.is_some() {
+        return src;
+    }
+    let Some(primary) = holder.primary else {
+        return src;
+    };
+    let IrNode::Scalar(scalar) = compiler.arena.node(primary) else {
+        return src;
+    };
+    if scalar.value.null.is_some() {
+        return None;
+    }
+    let value = scalar.value.scalar_string();
+    if image_src_accepted(&value) {
+        Some(value)
+    } else {
+        src
+    }
+}
+
+fn image_fit_position_from_fields(
+    compiler: &Compiler,
+    fields: &[ImageShapeField],
+) -> (Option<String>, Option<String>) {
+    let mut fit = None;
+    let mut position = None;
+    for field in fields {
+        if !field.edges.is_empty() {
+            continue;
+        }
+        for option in &field.options {
+            apply_image_fit_position(compiler, *option, &mut fit, &mut position);
+        }
+    }
+    (fit, position)
+}
+
+fn apply_image_fit_position(
+    compiler: &Compiler,
+    option: IrNodeId,
+    fit: &mut Option<String>,
+    position: &mut Option<String>,
+) {
+    let IrNode::Field(holder) = compiler.arena.node(option) else {
+        return;
+    };
+    if holder.name.unquoted_string.is_none() {
+        return;
+    }
+    let name = holder.name.scalar_string().to_ascii_lowercase();
+    if name != "fit" && name != "position" {
+        return;
+    }
+    if holder.primary.is_none() || holder.composite.is_some() {
+        return;
+    }
+    let Some(primary) = holder.primary else {
+        return;
+    };
+    let IrNode::Scalar(scalar) = compiler.arena.node(primary) else {
+        return;
+    };
+    if scalar.value.null.is_some() {
+        if name == "fit" {
+            *fit = None;
+        } else {
+            *position = None;
+        }
+        return;
+    }
+    let value = scalar.value.scalar_string().to_ascii_lowercase();
+    if name == "fit" {
+        if matches!(
+            value.as_str(),
+            "contain" | "cover" | "fill" | "none" | "scale-down"
+        ) {
+            *fit = Some(value);
+        }
+    } else if matches!(
+        value.as_str(),
+        "top-left"
+            | "top-center"
+            | "top-right"
+            | "center-left"
+            | "center"
+            | "center-center"
+            | "center-right"
+            | "bottom-left"
+            | "bottom-center"
+            | "bottom-right"
+    ) {
+        *position = Some(value);
+    }
+}
+
+fn resolved_image_presentation(
+    compiler: &Compiler,
+    field: IrNodeId,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let icon = property_text_inherited(compiler, field, &["icon"]);
+    let Some(map) = compiler.arena.map(field) else {
+        return (icon, None, None);
+    };
+    let plan = image_shape_plan(compiler, map, &class_maps(compiler, field));
+    let icon = plan.src.clone().or(icon);
+    if plan.image {
+        (icon, plan.fit, plan.position)
+    } else {
+        (icon, None, None)
+    }
+}
+
+pub(super) fn deprecated_shape_replacement(lower: &str) -> Option<&'static str> {
+    match lower {
+        "sql_table" => Some("sql-table"),
+        "stored_data" => Some("stored-data"),
+        _ => None,
+    }
+}
+
+pub(super) fn deprecated_constraint_replacement(value: &str) -> Option<&'static str> {
+    match value {
+        "primary_key" => Some("primary-key"),
+        "foreign_key" => Some("foreign-key"),
+        _ => None,
+    }
+}
+
 fn parse_shape(value: Option<&str>) -> ShapeKind {
     match value {
         // D2's public `square` selects the unit-aspect RealSquare shape;
@@ -1273,7 +1696,7 @@ fn parse_shape(value: Option<&str>) -> ShapeKind {
         Some("package") => ShapeKind::Package,
         Some("step") => ShapeKind::Step,
         Some("callout") => ShapeKind::Callout,
-        Some("stored_data") => ShapeKind::StoredData,
+        Some("stored_data" | "stored-data") => ShapeKind::StoredData,
         Some("person") => ShapeKind::Person,
         // `c4-person` is the public shape name used by D2 v0.9.0. Keep the
         // underscore spelling as a compatibility alias for older callers,
@@ -1284,7 +1707,7 @@ fn parse_shape(value: Option<&str>) -> ShapeKind {
         Some("circle") => ShapeKind::Circle,
         Some("hexagon") => ShapeKind::Hexagon,
         Some("cloud") => ShapeKind::Cloud,
-        Some("sql_table") => ShapeKind::SqlTable,
+        Some("sql_table" | "sql-table") => ShapeKind::SqlTable,
         Some("class") => ShapeKind::Class,
         Some("text") => ShapeKind::Text,
         Some("code") => ShapeKind::Code,
@@ -1817,6 +2240,10 @@ fn canonical_graph_fields(
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut children: BTreeMap<Option<String>, GraphChildren> = BTreeMap::new();
     let mut sequences = HashSet::new();
+    // compileClass and compileSQLTable set Children to nil. EnsureChild then
+    // returns the object, and a later nested-sequence field compiles onto it
+    // instead of becoming a child graph object.
+    let mut structured: HashSet<String> = HashSet::new();
     let mut property_view: Option<Compiler> = None;
     let mut copied = HashSet::new();
     let mut components: Vec<String> = Vec::new();
@@ -1988,7 +2415,41 @@ fn canonical_graph_fields(
                 }
                 (None, None) => {}
             }
+            // compileMap ends with compileClass/compileSQLTable. A second
+            // pass on an object whose children were already nil rebuilds the
+            // member list from nothing.
+            if structured.contains(&canonical[index].path)
+                && compiler.arena.map(field.field).is_some()
+            {
+                view.reset_structured_members.insert(canonical[index].field);
+            }
             index
+        } else if parent
+            .as_ref()
+            .is_some_and(|path| structured.contains(path))
+        {
+            let index = canonical
+                .iter()
+                .position(|candidate| parent.as_ref() == Some(&candidate.path))
+                .expect("class or sql_table parent");
+            if canonical[index].merged_reference_scopes.is_none() {
+                canonical[index].merged_reference_scopes = Some(field_reference_scopes(
+                    compiler,
+                    canonical[index].field,
+                    canonical[index].parent_path.as_deref(),
+                ));
+            }
+            canonical[index]
+                .merged_reference_scopes
+                .as_mut()
+                .unwrap()
+                .extend(field_reference_scopes(
+                    compiler,
+                    field.field,
+                    reference_parent,
+                ));
+            aliases.insert(lexical_path, canonical[index].path.clone());
+            continue;
         } else {
             field.parent_path = parent.clone();
             field.path = append_path(parent.as_deref(), &component);
@@ -2006,6 +2467,9 @@ fn canonical_graph_fields(
                 sequences.insert(canonical[index].path.clone());
             } else {
                 sequences.remove(&canonical[index].path);
+            }
+            if shape == "class" || shape == "sql_table" {
+                structured.insert(canonical[index].path.clone());
             }
         }
         if root_sequence || !sequences.is_empty() || !scope_stack.is_empty() {
@@ -2279,6 +2743,9 @@ fn sequence_edge_line(compiler: &Compiler, edge: IrNodeId) -> Option<i64> {
 }
 
 fn content_field_count(compiler: &Compiler, field: IrNodeId) -> Option<usize> {
+    if compiler.reset_structured_members.contains(&field) {
+        return compiler.arena.map(field).map(|_| 0);
+    }
     let map = compiler.arena.map(field)?;
     let IrNode::Map(map_node) = compiler.arena.node(map) else {
         return None;
@@ -2298,6 +2765,9 @@ fn content_field_count(compiler: &Compiler, field: IrNodeId) -> Option<usize> {
 }
 
 fn content_field_names(compiler: &Compiler, field: IrNodeId) -> Vec<String> {
+    if compiler.reset_structured_members.contains(&field) {
+        return Vec::new();
+    }
     let Some(map) = compiler.arena.map(field) else {
         return Vec::new();
     };
@@ -2526,8 +2996,8 @@ fn field_values(compiler: &Compiler, field: IrNodeId, path: &[&str]) -> Vec<Stri
 
 fn sql_constraint_abbreviation(value: &str) -> String {
     match value {
-        "primary_key" => "PK".into(),
-        "foreign_key" => "FK".into(),
+        "primary_key" | "primary-key" => "PK".into(),
+        "foreign_key" | "foreign-key" => "FK".into(),
         "unique" => "UNQ".into(),
         _ => value.to_owned(),
     }
@@ -2574,12 +3044,15 @@ fn sql_table_dimensions(
     measurer: &dyn GraphMeasurer,
     theme_mono: bool,
 ) -> SqlTableDimensions {
-    let Some(map) = compiler.arena.map(field) else {
+    let fields = if compiler.reset_structured_members.contains(&field) {
+        Vec::new()
+    } else if let Some(map) = compiler.arena.map(field) {
+        match compiler.arena.node(map) {
+            IrNode::Map(map) => map.fields.clone().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    } else {
         return SqlTableDimensions::default();
-    };
-    let fields = match compiler.arena.node(map) {
-        IrNode::Map(map) => map.fields.clone().unwrap_or_default(),
-        _ => Vec::new(),
     };
     let font_size = property_number_inherited(compiler, field, &["style", "font-size"])
         .and_then(|value| u32::try_from(value as i64).ok())
@@ -2673,6 +3146,9 @@ fn sql_table_dimensions(
 }
 
 fn class_member_rows(compiler: &Compiler, field: IrNodeId) -> Vec<(String, String)> {
+    if compiler.reset_structured_members.contains(&field) {
+        return Vec::new();
+    }
     compiler
         .arena
         .map(field)
@@ -2713,6 +3189,9 @@ fn class_member_rows(compiler: &Compiler, field: IrNodeId) -> Vec<(String, Strin
 }
 
 fn class_member_underlines(compiler: &Compiler, field: IrNodeId, methods: bool) -> Vec<bool> {
+    if compiler.reset_structured_members.contains(&field) {
+        return Vec::new();
+    }
     compiler
         .arena
         .map(field)
@@ -3266,24 +3745,7 @@ fn transform_text(label: String, transform: Option<&str>) -> String {
     match transform {
         Some("uppercase") => d2_rs_core::ir::go_uppercase_text(&label),
         Some("lowercase") => d2_rs_core::ir::go_lowercase_text(&label),
-        Some("capitalize") => {
-            let mut output = String::with_capacity(label.len());
-            let mut word_start = true;
-            for character in label.chars() {
-                if character.is_alphanumeric() {
-                    if word_start {
-                        output.extend(character.to_uppercase());
-                    } else {
-                        output.extend(character.to_lowercase());
-                    }
-                    word_start = false;
-                } else {
-                    output.push(character);
-                    word_start = true;
-                }
-            }
-            output
-        }
+        Some("capitalize") => d2_rs_core::ir::go_title_text(&label),
         _ => label,
     }
 }
@@ -3329,37 +3791,7 @@ fn transform_label_bytes(
     if transform != Some("capitalize") {
         return bytes;
     }
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut remaining = bytes.as_slice();
-    let mut word_start = true;
-    while !remaining.is_empty() {
-        let (valid, invalid) = match std::str::from_utf8(remaining) {
-            Ok(_) => (remaining.len(), false),
-            Err(error) => (error.valid_up_to(), true),
-        };
-        for character in std::str::from_utf8(&remaining[..valid]).unwrap().chars() {
-            let text = if character.is_alphanumeric() {
-                let text = if word_start {
-                    character.to_uppercase().collect::<String>()
-                } else {
-                    character.to_lowercase().collect::<String>()
-                };
-                word_start = false;
-                text
-            } else {
-                word_start = true;
-                character.to_string()
-            };
-            output.extend_from_slice(text.as_bytes());
-        }
-        remaining = &remaining[valid..];
-        if invalid {
-            output.push(remaining[0]);
-            remaining = &remaining[1..];
-            word_start = true;
-        }
-    }
-    output
+    d2_rs_core::ir::go_title_bytes(&bytes)
 }
 
 fn field_label_info(
@@ -3794,11 +4226,23 @@ pub trait GraphMeasurer {
         self.measure_label_at_size(label, font_size)
     }
 
-    /// Returns raw monospace bounds for a source `code` label. D2 uses
-    /// Source Code Pro for these labels, independently of the diagram's
-    /// ordinary Source Sans Pro family.
+    /// Returns raw monospace bounds for a source `code` label or an edge
+    /// code label. `GetTextDimensions` passes a nil mono family
+    /// (`d2graph.go` shape and edge branches), so these labels always
+    /// measure with bundled Source Code Pro. `--font-mono` applies only to
+    /// Markdown `pre`/`code` spans.
     fn measure_code_label_at_size(&self, label: &str, font_size: u32) -> Size {
         self.measure_label_at_size(label, font_size)
+    }
+
+    /// Returns raw code bounds using the supplied mono family.
+    ///
+    /// `GetTextDimensionsWithMono` measures a class header that has a
+    /// language with `--font-mono` when that family is set (`d2graph.go`
+    /// class branch). Absent that flag the family is Source Code Pro, so
+    /// the default delegates to [`Self::measure_code_label_at_size`].
+    fn measure_mono_family_code_label_at_size(&self, label: &str, font_size: u32) -> Size {
+        self.measure_code_label_at_size(label, font_size)
     }
 
     /// Returns raw Source Code Pro bounds for a class field or method row.
@@ -4342,7 +4786,7 @@ fn apply_node_properties(
     node.person = matches!(node.shape, ShapeKind::Person | ShapeKind::C4Person);
     node.is_3d = property_is_true_inherited(compiler, field, &["style", "3d"]);
     node.is_multiple = property_is_true_inherited(compiler, field, &["style", "multiple"]);
-    node.has_icon = property_text_inherited(compiler, field, &["icon"]).is_some();
+    node.has_icon = node_has_icon(compiler, field);
     node.content_alignment = match node.shape {
         ShapeKind::Circle | ShapeKind::Oval => d2_rs_core::ContentAlignment::Center,
         ShapeKind::Diamond => d2_rs_core::ContentAlignment::Diamond,
@@ -5071,10 +5515,7 @@ fn lower_graph_in_class_context(
             })
             .unwrap_or(if tabular_shape { 20 } else { 16 });
         let effective_font_size = base_font_size.saturating_add(if tabular_shape { 4 } else { 0 });
-        let has_icon = property_text_inherited(compiler, field, &["icon"]).is_some();
-        // validateKeys checks missing image icons only while visiting a local
-        // shape key (d2compiler/compile.go). Attribute validation above mirrors
-        // that walk; a shape inherited from a class has no such key to visit.
+        let has_icon = node_has_icon(compiler, field);
         // Class maps can provide link and tooltip decorations as well as
         // visual styles. SetDimensions reserves a lane for every retained
         // link paired with a tooltip, including validated board links
@@ -5104,10 +5545,11 @@ fn lower_graph_in_class_context(
                 measurer.measure_styled_label_at_size("Table", effective_font_size, bold, italic)
             }
         } else if shape_kind == ShapeKind::Class {
-            // Class.Text retains Language and italic, but clears bold. The
-            // Go ruler routes nonempty languages through its code branch.
+            // Class.Text retains Language and italic, but clears bold.
+            // GetTextDimensionsWithMono passes the caller mono family, so a
+            // language on a class header uses --font-mono. Shape code does not.
             if language.as_deref().is_some_and(|value| !value.is_empty()) {
-                measurer.measure_code_label_at_size(&label, effective_font_size)
+                measurer.measure_mono_family_code_label_at_size(&label, effective_font_size)
             } else {
                 measurer.measure_mono_styled_label_at_size(
                     &label,
@@ -5326,6 +5768,8 @@ fn lower_graph_in_class_context(
             } else {
                 None
             };
+            let (image_icon, image_fit, image_position) =
+                resolved_image_presentation(compiler, field);
             styles.insert(
                 graph_id,
                 SourceNodeStyle {
@@ -5454,11 +5898,9 @@ fn lower_graph_in_class_context(
                         field,
                         &["tooltip", "near"],
                     ),
-                    // Icons participate in the same class inheritance chain as
-                    // shape and style properties. A direct lookup left
-                    // class-provided icons visible to sizing (`has_icon`) but
-                    // dropped them at the target/render boundary.
-                    icon: property_text_inherited(compiler, field, &["icon"]),
+                    icon: image_icon,
+                    image_fit,
+                    image_position,
                     icon_border_radius: source_icon_border_radius(compiler, field),
                 },
             );
@@ -6060,10 +6502,10 @@ fn lower_graph_in_class_context(
         };
         let edge_transform = property_text_inherited(compiler, edge, &["style", "text-transform"]);
         let edge_transform = if measure_labels { edge_transform } else { None };
-        let source_arrowhead_label = arrowhead_label("source-arrowhead")
-            .map(|text| transform_text(text, edge_transform.as_deref()));
-        let target_arrowhead_label = arrowhead_label("target-arrowhead")
-            .map(|text| transform_text(text, edge_transform.as_deref()));
+        // SetDimensions measures arrowhead labels without ApplyTextTransform.
+        // The connection's text-transform applies to the connection label only.
+        let source_arrowhead_label = arrowhead_label("source-arrowhead");
+        let target_arrowhead_label = arrowhead_label("target-arrowhead");
         let source_arrowhead_color =
             property_text_inherited(compiler, edge, &["source-arrowhead", "style", "font-color"]);
         let target_arrowhead_color =

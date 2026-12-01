@@ -8,6 +8,7 @@ mod spread_reset;
 pub use edge_rules::{SpreadEdgeRule, edge_rule_reaches_parent, replays_edge_properties};
 mod fold;
 mod go_case;
+mod go_title;
 
 /// Go strings case conversions use one Unicode rune per input rune.
 #[doc(hidden)]
@@ -24,6 +25,18 @@ pub fn go_lowercase_text(s: &str) -> String {
         return s.to_ascii_lowercase();
     }
     s.chars().map(fold::to_lower).collect()
+}
+
+/// `cases.Title(language.Und)` from golang.org/x/text v0.44.0.
+#[doc(hidden)]
+pub fn go_title_text(s: &str) -> String {
+    go_title::go_title_text(s)
+}
+
+/// Byte form of [`go_title_text`]. Invalid UTF-8 bytes are word breaks and are copied.
+#[doc(hidden)]
+pub fn go_title_bytes(bytes: &[u8]) -> Vec<u8> {
+    go_title::go_title_bytes(bytes)
 }
 
 pub use edge_resolution::{InvalidUnderscore, ResolvedEdge};

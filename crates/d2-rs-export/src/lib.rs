@@ -29,13 +29,17 @@ use thiserror::Error;
 
 pub mod ascii_target;
 mod document_links;
+mod gif_delta;
+pub use gif_delta::{PalettedCanvas, encode_opaque_overlay};
 mod gif_encode;
 mod gif_playback;
 pub use gif_encode::ImageGifEncoder;
 pub use gif_playback::{
     admit_gif_frames_per_board, render_target_gif, render_target_gif_with_assets,
 };
+mod gif_progress;
 mod gif_quantize;
+pub use gif_progress::GifRasterMatte;
 pub use gif_quantize::palette as gif_median_cut_palette;
 mod go_png;
 mod go_zip;
@@ -108,6 +112,10 @@ pub enum ExportFormat {
     Pdf,
     /// PowerPoint output as an OOXML package containing the rendered slide.
     Pptx,
+    /// MP4 video. Encoded by the CLI through FFmpeg, not by `export`.
+    Mp4,
+    /// WebM video. Encoded by the CLI through FFmpeg, not by `export`.
+    Webm,
 }
 
 impl ExportFormat {
@@ -120,6 +128,8 @@ impl ExportFormat {
             "gif" => Ok(Self::Gif),
             "pdf" => Ok(Self::Pdf),
             "pptx" | "ppt" => Ok(Self::Pptx),
+            "mp4" => Ok(Self::Mp4),
+            "webm" => Ok(Self::Webm),
             other => Err(ExportError::UnknownFormat(other.to_owned())),
         }
     }
@@ -133,7 +143,14 @@ impl ExportFormat {
             Self::Gif => "gif",
             Self::Pdf => "pdf",
             Self::Pptx => "pptx",
+            Self::Mp4 => "mp4",
+            Self::Webm => "webm",
         }
+    }
+
+    /// MP4 and WebM are encoded by the CLI, not by [`export`].
+    pub const fn is_video(self) -> bool {
+        matches!(self, Self::Mp4 | Self::Webm)
     }
 }
 
@@ -267,6 +284,7 @@ pub fn export_with_sketch(
         ExportFormat::Pptx => {
             render_pptx_with_options(graph, result, labels, styles, options, sketch)
         }
+        ExportFormat::Mp4 | ExportFormat::Webm => Err(ExportError::Unsupported { format: "video" }),
     }
 }
 
@@ -708,7 +726,12 @@ pub fn render_animated_gif_with_options(
     let (width, height) = board.size();
     validate_gif_normalized_footprint(width, height, frames_per_board)?;
     let animated = has_animated_content(graph, styles);
-    encode_planned_gif_board(board, animated, interval_ms)
+    encode_planned_gif_board(
+        board,
+        animated,
+        interval_ms,
+        Some(gif_board_matte(graph, &options)),
+    )
 }
 
 /// Plans one GIF board of a `total_boards`-board, `total_frames`-frame
@@ -763,6 +786,21 @@ pub fn plan_gif_board_with_fonts(
     )
 }
 
+/// Plans one video board at `options.scale` (measurement uses 1.0). Skips the
+/// GIF cumulative-pixel check; the CLI applies the video canvas limits.
+pub fn plan_video_board(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    options: &RenderOptions,
+    sketch: bool,
+) -> Result<VideoBoard, ExportError> {
+    VideoBoard::plan(graph, result, labels, styles, options, sketch)
+}
+
+pub use paged_admission::VideoBoard;
+
 /// Plans a GIF frame from the target used to compute its shared viewport.
 pub fn plan_gif_target_with_viewport(
     target: GifTarget,
@@ -784,15 +822,15 @@ pub fn plan_gif_target_with_viewport(
     )
 }
 
-/// raster.go validateGIFNormalizedFootprint: every frame is normalized to
-/// the running max(width) x max(height) canvas, charged against
-/// gifMaxNormalizedPixels across the whole schedule.
+/// raster.go validateGIFNormalizedFootprint. v0.10.1 raises the ceiling from
+/// 160 Mi to 256 Mi (`lib/xgif/encode.go` gifMaxNormalizedPixels). Video
+/// exports do not use this budget.
 pub fn validate_gif_normalized_footprint(
     width: u32,
     height: u32,
     total_frames: usize,
 ) -> Result<(), ExportError> {
-    const MAX_NORMALIZED_PIXELS: i64 = 160 * 1024 * 1024;
+    const MAX_NORMALIZED_PIXELS: i64 = 256 * 1024 * 1024;
     let total_frames = i64::try_from(total_frames).unwrap_or(i64::MAX);
     if width == 0 || height == 0 || total_frames <= 0 {
         return Err(ExportError::Render(
@@ -833,13 +871,14 @@ pub fn render_planned_gif_board(
     render_gif_board_samples(board, interval_ms)
 }
 
-/// Encodes a single planned board as its samples are rendered. Like
-/// d2cli/raster.go's single-board OpaquePalettedAnimationEncoder path, this
-/// retains the scene and one quantized frame, without PNG intermediates.
+/// Encodes a single planned board. A motionless board is one still hold plus
+/// the v0.10.1 progress split (`raster.go`, `gif_progress.go`). An animated
+/// board keeps the 30fps sample loop.
 pub fn encode_planned_gif_board(
     mut board: GifBoard,
     animated: bool,
     interval_ms: u64,
+    matte: Option<GifRasterMatte>,
 ) -> Result<Vec<u8>, ExportError> {
     if interval_ms == 0 {
         return Err(ExportError::Gif(
@@ -847,6 +886,17 @@ pub fn encode_planned_gif_board(
         ));
     }
     board.preflight()?;
+    if !animated {
+        let (width, height, rgba) = board.render(0, 0)?;
+        let mattes = matte.map(|matte| [matte]);
+        return gif_progress::encode_still_boards(
+            &[(&rgba, width, height)],
+            None,
+            None,
+            interval_ms,
+            mattes.as_ref().map(|mattes| mattes.as_slice()),
+        );
+    }
     let frame_count = gif_frames_per_board(interval_ms)?;
     let delays = gif_sampled_frame_delays(frame_count, interval_ms)?;
     let mut encoder = gif_encode::Encoder::new(frame_count, true);
@@ -1082,6 +1132,120 @@ pub fn package_gif_samples_with_placements(
     board_offsets: &[[u32; 2]],
 ) -> Result<Vec<u8>, ExportError> {
     package_gif_sampled_boards(board_frames, interval_ms, Some((canvas, board_offsets)))
+}
+/// Packages motionless boards with the v0.10.1 still-hold schedule.
+///
+/// Each board is one graphic-control hold plus the progress split, painted on
+/// a shared canvas. Animated samples stay on
+/// [`package_gif_sampled_boards_with_interval`]. `placements` is the measured
+/// camera canvas and per-board offsets; without it, each board is centered on
+/// the largest board.
+pub fn package_static_gif_boards(
+    png_boards: &[&[u8]],
+    interval_ms: u64,
+    placements: Option<([u32; 2], &[[u32; 2]])>,
+    mattes: Option<&[GifRasterMatte]>,
+) -> Result<Vec<u8>, ExportError> {
+    if png_boards.is_empty() {
+        return Err(ExportError::Gif("cannot create an empty GIF".into()));
+    }
+    if let Some((_, offsets)) = placements
+        && offsets.len() != png_boards.len()
+    {
+        return Err(ExportError::Gif("GIF requires one offset per board".into()));
+    }
+    if let Some(mattes) = mattes
+        && mattes.len() != png_boards.len()
+    {
+        return Err(ExportError::Gif("GIF requires one matte per board".into()));
+    }
+    let mut decoded = Vec::with_capacity(png_boards.len());
+    for png in png_boards {
+        decoded.push(
+            DecodedFrame::decode_png(png).map_err(|error| {
+                ExportError::Gif(format!("could not decode PNG frame: {error}"))
+            })?,
+        );
+    }
+    let boards = decoded
+        .iter()
+        .map(|frame| (frame.data(), frame.width(), frame.height()))
+        .collect::<Vec<_>>();
+    gif_progress::encode_still_boards(
+        &boards,
+        placements.map(|(canvas, _)| canvas),
+        placements.map(|(_, offsets)| offsets),
+        interval_ms,
+        mattes,
+    )
+}
+/// `d2cli.boardRasterMattes` for one compiled board.
+pub fn gif_board_matte(graph: &Graph, options: &RenderOptions) -> GifRasterMatte {
+    let fill = graph
+        .root_style
+        .as_ref()
+        .and_then(|style| style.fill.as_deref())
+        .unwrap_or("N7");
+    let theme = themed_palette(options.theme_id.unwrap_or(0), &options.theme_overrides);
+    let board = video_board_matte(theme.as_ref(), fill);
+    let footer = if d2_rs_scenebuild::is_gradient(fill) {
+        video_board_matte(theme.as_ref(), "N7")
+    } else {
+        board
+    };
+    GifRasterMatte { board, footer }
+}
+
+fn themed_palette(
+    theme_id: i64,
+    overrides: &BTreeMap<String, String>,
+) -> Option<d2_rs_target::theme::Theme> {
+    let mut theme = d2_rs_target::theme::Theme::find(theme_id)?;
+    if !overrides.is_empty() {
+        theme.apply_overrides(Some(&theme_overrides_from_map(overrides)));
+    }
+    Some(theme)
+}
+
+fn theme_overrides_from_map(
+    map: &BTreeMap<String, String>,
+) -> d2_rs_target::target::ThemeOverrides {
+    let get = |name: &str| {
+        map.get(name)
+            .cloned()
+            .or_else(|| map.get(&name.to_ascii_uppercase()).cloned())
+    };
+    d2_rs_target::target::ThemeOverrides {
+        n1: get("n1"),
+        n2: get("n2"),
+        n3: get("n3"),
+        n4: get("n4"),
+        n5: get("n5"),
+        n6: get("n6"),
+        n7: get("n7"),
+        b1: get("b1"),
+        b2: get("b2"),
+        b3: get("b3"),
+        b4: get("b4"),
+        b5: get("b5"),
+        b6: get("b6"),
+        aa2: get("aa2"),
+        aa4: get("aa4"),
+        aa5: get("aa5"),
+        ab4: get("ab4"),
+        ab5: get("ab5"),
+    }
+}
+
+/// `d2cli.videoBoardMatte`: an opaque parsed color, otherwise white.
+fn video_board_matte(theme: Option<&d2_rs_target::theme::Theme>, fill: &str) -> [u8; 4] {
+    let resolved = theme
+        .map(|theme| theme.resolve(fill))
+        .unwrap_or_else(|| fill.to_owned());
+    match d2_rs_math::svg_color::parse_rgba(&resolved) {
+        Some([red, green, blue, 255]) => [red, green, blue, 255],
+        _ => [255, 255, 255, 255],
+    }
 }
 
 fn package_gif_sampled_boards(

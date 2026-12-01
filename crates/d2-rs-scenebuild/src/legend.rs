@@ -222,6 +222,7 @@ fn add_legend_shape_animation(n: &mut Node) {
         delay: 0,
         duration: 1_000_000_000,
         repeat: true,
+        phase: 0,
         keyframes: Some(vec![
             Keyframe {
                 offset: 0.0,
@@ -247,6 +248,7 @@ fn add_legend_shape_animation(n: &mut Node) {
             delay: 0,
             duration: 1_000_000_000,
             repeat: true,
+            phase: 0,
             keyframes: Some(vec![
                 Keyframe {
                     offset: 0.0,

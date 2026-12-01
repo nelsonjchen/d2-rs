@@ -38,6 +38,9 @@ impl Builder<'_> {
         c: &Connection,
         crossing_mask: Option<Mask>,
     ) -> Result<Node> {
+        let mut resolved = c.clone();
+        crate::color::resolve_connection_gradients(&mut resolved);
+        let c = &resolved;
         let stroke_paint = self.paint(&c.stroke, &format!("connection {} stroke", q(&c.id)))?;
         let mut stroke_dash = c.stroke_dash;
         if c.animated && stroke_dash == 0.0 {
@@ -627,6 +630,7 @@ fn animated_connection_track(base_offset: f64, duration: i64, reverse: bool) -> 
         delay: 0,
         duration,
         repeat: true,
+        phase: 0,
         keyframes: Some(vec![
             Keyframe {
                 offset: 0.0,

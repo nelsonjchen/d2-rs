@@ -59,6 +59,7 @@ pub(super) fn rename_conflict(
     for o in &symbol.occurrences {
         authored.insert(range_key(&o.rng));
         if o.near.is_none()
+            && o.sql_key.is_none()
             && let Some(name) = &o.name
         {
             authored.insert(range_key(&name.range()));
@@ -119,7 +120,7 @@ pub(super) fn rename_conflict(
                 "this shape shares its declaration with a different kind of symbol".into(),
             );
         }
-        if o.kind == Kind::Object && o.near.is_none() {
+        if o.kind == Kind::Object && o.near.is_none() && o.sql_key.is_none() {
             if let Some(name) = &o.name {
                 indexed.insert(range_key(&name.range()), o.group);
             }

@@ -19,6 +19,8 @@ const MAX_TWEEN_FRAMES: usize = 120;
 const MAX_BOARD_SAMPLE_ELEMENTS: i64 = 1_000_000;
 /// d2target.MaxRenderTargetBoards.
 pub const MAX_RENDER_TARGET_BOARDS: i64 = 16_384;
+/// d2target.MaxTweenDurationMS.
+const MAX_TWEEN_DURATION_MS: i64 = 600_000;
 
 /// d2target.TweenFrameCount: 25 fps up to the per-transition frame limit.
 fn tween_frame_count(duration_ms: i64) -> usize {
@@ -323,6 +325,28 @@ fn sample_board_transitions_inner(
         false,
         step_plans,
         fonts,
+    )
+}
+
+/// PrepareSketchTransitions adds pencil samples when a caller enables sketch
+/// at render time. It modifies the supplied board tree.
+/// d2lib/grid_steps.go PrepareSketchTransitions.
+pub fn prepare_sketch_transitions(root: &mut TargetDiagram, duration: i64) -> Result<(), String> {
+    if !(0..=MAX_TWEEN_DURATION_MS).contains(&duration) {
+        return Err(format!("unsupported animation duration {duration}"));
+    }
+    if duration == 0 {
+        return Ok(());
+    }
+    root.validate_render_target()?;
+    sample_planned_transitions(
+        root,
+        duration,
+        MAX_RENDER_TARGET_BOARDS,
+        true,
+        true,
+        HashMap::new(),
+        &d2_rs_text::d2fonts::CustomFonts::default(),
     )
 }
 

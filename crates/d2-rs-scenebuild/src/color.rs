@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 //! color.go (builder.paint) and d2renderers/internal/scenepaint/gradient.go,
-//! over lib/color ParseGradient (master, with canonical stop positions) and
+//! over lib/color ParseGradient and GradientForBox (d2 v0.10.1) and
 //! csscolorparser v0.2.0 (d2-rs-math svg_color).
 
 use d2_rs_scene::{
     GradientStop, LinearGradient, Matrix, Nrgba, Paint, PaintUnits, Point, RadialGradient,
     SpreadMethod,
 };
+use d2_rs_target::{Connection, Shape};
 
 use crate::golib::color::is_gradient;
-use crate::golib::geo::{go_fmadd, gomath};
+use crate::golib::geo::{go_fmadd, go_fmsub, go_format_v, gomath, route_get_bounding_box};
+use crate::target_ext::{arrowhead_dimensions, route_points};
 use crate::util::*;
 
 type SResult<T> = std::result::Result<T, String>;
@@ -240,13 +242,16 @@ fn linear_gradient_vector(direction: &str) -> SResult<(f64, f64, f64, f64)> {
     if let Some(degrees) = direction.strip_suffix("deg") {
         let degrees = go_parse_float(degrees.trim())
             .ok_or_else(|| format!("invalid linear-gradient angle {}", q(direction)))?;
-        let radians = (90.0 - degrees) * std::f64::consts::PI / 180.0;
-        // ARM64 scenepaint/gradient.go: `.5 + .5*cos` is FMADDD.
+        // CSS measures clockwise from upward. lib/color LinearGradientVector.
+        let radians = (degrees % 360.0) * (std::f64::consts::PI / 180.0);
+        let dx = gomath::sin(radians);
+        let dy = -gomath::cos(radians);
+        let half = (dx.abs() + dy.abs()) / 2.0;
         return Ok((
-            0.5,
-            0.5,
-            go_fmadd(0.5, gomath::cos(radians), 0.5),
-            go_fmadd(0.5, gomath::sin(radians), 0.5),
+            go_fmsub(dx, half, 0.5),
+            go_fmsub(dy, half, 0.5),
+            go_fmadd(dx, half, 0.5),
+            go_fmadd(dy, half, 0.5),
         ));
     }
     if !direction.is_empty() {
@@ -256,4 +261,69 @@ fn linear_gradient_vector(direction: &str) -> SResult<(f64, f64, f64, f64)> {
         ));
     }
     Ok((0.0, 0.0, 0.0, 1.0))
+}
+
+/// color.GradientForBox. Axis-aligned angles and non-positive or square boxes
+/// keep the authored spelling. The converted angle is `strconv` `%v`.
+pub(crate) fn gradient_for_box(paint: &str, width: f64, height: f64) -> String {
+    if width == height || width <= 0.0 || height <= 0.0 {
+        return paint.to_owned();
+    }
+    let Some(params) = paint.strip_prefix("linear-gradient(") else {
+        return paint.to_owned();
+    };
+    let Some((direction, stops)) = params.split_once(',') else {
+        return paint.to_owned();
+    };
+    let Some(angle) = direction.trim().strip_suffix("deg") else {
+        return paint.to_owned();
+    };
+    let Some(degrees) = go_parse_float(angle.trim()) else {
+        return paint.to_owned();
+    };
+    if degrees % 90.0 == 0.0 {
+        return paint.to_owned();
+    }
+    let radians = (degrees % 360.0) * (std::f64::consts::PI / 180.0);
+    let sin = gomath::sin(radians);
+    let cos = gomath::cos(radians);
+    let unit = (width * sin).atan2(height * cos) * (180.0 / std::f64::consts::PI);
+    format!("linear-gradient({}deg,{stops}", go_format_v(unit))
+}
+
+/// Shape.ResolveGradientAngles.
+pub(crate) fn resolve_shape_gradients(s: &mut Shape) {
+    let (w, h) = (s.width as f64, s.height as f64);
+    s.fill = gradient_for_box(&s.fill, w, h);
+    s.stroke = gradient_for_box(&s.stroke, w, h);
+    let (lw, lh) = (s.text.label_width as f64, s.text.label_height as f64);
+    s.text.color = gradient_for_box(&s.text.color, lw, lh);
+    s.text.label_fill = gradient_for_box(&s.text.label_fill, lw, lh);
+}
+
+/// Connection.ResolveGradientAngles.
+pub(crate) fn resolve_connection_gradients(c: &mut Connection) {
+    if c.stroke.starts_with("linear-gradient(") && c.stroke.contains("deg") {
+        let (w, h) = connection_gradient_size(c);
+        c.stroke = gradient_for_box(&c.stroke, w, h);
+    }
+    let (lw, lh) = (c.text.label_width as f64, c.text.label_height as f64);
+    c.text.color = gradient_for_box(&c.text.color, lw, lh);
+    let (fw, fh) = if c.text.language.is_empty() {
+        (lw + 8.0, lh + 6.0)
+    } else {
+        (lw, lh)
+    };
+    c.fill = gradient_for_box(&c.fill, fw, fh);
+}
+
+fn connection_gradient_size(c: &Connection) -> (f64, f64) {
+    let route = route_points(c);
+    let stroke = c.rendered_stroke_width();
+    let (_, src_height) = arrowhead_dimensions(&c.src_arrow, stroke);
+    let (_, dst_height) = arrowhead_dimensions(&c.dst_arrow, stroke);
+    let min_size = 1.0_f64.max(stroke).max(src_height).max(dst_height);
+    let (tl, br) = route_get_bounding_box(&route);
+    let (w, h) = (br.x - tl.x, br.y - tl.y);
+    (w.max(min_size), h.max(min_size))
 }

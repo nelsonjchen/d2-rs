@@ -3,7 +3,7 @@
 // nested viewport admission; geometry/use compilation follows this boundary.
 use super::{
     svg_compile::non_rendering,
-    svg_declarations::{self, Rule},
+    svg_declarations::{self, Rule, TransformOriginRule},
     svg_geometry::trim_space,
     svg_gradient_tree::{self, Element},
     svg_length, svg_stylesheet, svg_transform,
@@ -133,6 +133,7 @@ pub fn admit(
     root: bool,
     rendering_children: bool,
     rules: &[Rule],
+    origins: &[TransformOriginRule],
     max_bytes: usize,
     max_transforms: usize,
     work: &mut Work,
@@ -157,6 +158,7 @@ pub fn admit(
             source,
             element,
             rules,
+            origins,
             max_bytes,
             max_transforms,
             &mut work.transforms,
@@ -228,6 +230,7 @@ pub fn admit(
         &element.attrs,
         &element.class_set,
         rules,
+        origins,
         &mut work.mathjax_root,
         cancel,
     )?;
@@ -323,6 +326,7 @@ mod tests {
                 row["root"].as_bool().unwrap(),
                 row["child"] == "path",
                 &rules,
+                &[],
                 10000,
                 2,
                 &mut work,

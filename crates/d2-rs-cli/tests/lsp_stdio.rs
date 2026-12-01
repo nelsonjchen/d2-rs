@@ -385,14 +385,14 @@ fn lsp_keyword_hover_follows_document_versions_and_client_markup() {
     assert_eq!(
         replies[&2]["result"],
         plaintext(
-            "shape (attribute)\n\nWhat the node looks like, such as `cylinder`, `person`, `queue`, `sql_table`, `class` or `sequence_diagram`. Default `rectangle`.",
+            "shape (attribute)\n\nWhat the node looks like, such as `cylinder`, `person`, `queue`, `image`, `sql-table`, `class` or `sequence-diagram`. The deprecated `sequence_diagram` selects legacy sequence rules until D2 1.0. Default `rectangle`. Some shapes accept nested options: `image` accepts `shape.src`, `shape.fit`, and `shape.position`; `sql-table` accepts `shape.primary-key`; `sequence-diagram` accepts `shape.numbered` and `shape.mirrored`; `edge-group` accepts `shape.branched`.",
             10
         )
     );
     assert_eq!(
         replies[&3]["result"],
         plaintext(
-            "link (attribute)\n\nURL to open when the shape is clicked, or a board path such as `layers.detail`.",
+            "link (attribute)\n\nURL, relative file path, or board path to open when clicked. Use `_.steps.name` for a sibling step, `steps.name` for a child step, and `./name` for an extensionless file.",
             9
         )
     );
@@ -638,6 +638,152 @@ fn lsp_reference_index_navigates_and_renames_shapes() {
     );
 }
 
+fn apply_text_edits(source: &str, edits: &Value) -> String {
+    let mut spans: Vec<(usize, usize, String)> = edits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edit| {
+            (
+                lsp_offset(source, &edit["range"]["start"]),
+                lsp_offset(source, &edit["range"]["end"]),
+                edit["newText"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    spans.sort_by_key(|span| std::cmp::Reverse(span.0));
+    let mut out = source.to_string();
+    for (start, end, text) in spans {
+        out.replace_range(start..end, &text);
+    }
+    out
+}
+
+fn lsp_offset(source: &str, pos: &Value) -> usize {
+    let line = pos["line"].as_u64().unwrap() as usize;
+    let character = pos["character"].as_u64().unwrap() as usize;
+    let mut at = 0;
+    for (index, src_line) in source.split_inclusive('\n').enumerate() {
+        if index == line {
+            return at + character;
+        }
+        at += src_line.len();
+    }
+    panic!("position past end of {source:?}");
+}
+
+fn rename_sql(text: &str, line: u32, character: u32, new_name: &str) -> Value {
+    let uri = "untitled:sql";
+    let messages = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{
+            "workspace":{"workspaceEdit":{"documentChanges":true}}}}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":uri,"languageId":"d2","version":1,"text":text}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{
+            "textDocument":{"uri":uri},
+            "position":{"line":line,"character":character},
+            "newName":new_name}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ];
+    let replies = lsp_session(&messages);
+    replies[&2].clone()
+}
+
+fn sql_edits(reply: &Value) -> &Value {
+    &reply["result"]["documentChanges"][0]["edits"]
+}
+
+// D2 v0.10.1 d2lsp/lspserver/sqlkey_test.go TestRenameSQLPrimaryKey.
+#[test]
+fn lsp_renames_sql_primary_key_members() {
+    let uri_edits = |text: &str, line, character, new_name| {
+        let reply = rename_sql(text, line, character, new_name);
+        assert!(reply.get("error").is_none(), "{reply}");
+        sql_edits(&reply).clone()
+    };
+    let nested = "group: {\n  projects: {\n    shape: sql-table {primary-key: [tenant_id; project_id]}\n    tenant_id: uuid\n    project_id: uuid\n  }\n}\nsource -> group.projects.tenant_id";
+    let edits = uri_edits(nested, 3, 6, "tenant_key");
+    assert_eq!(edits.as_array().unwrap().len(), 3);
+    assert_eq!(
+        apply_text_edits(nested, &edits),
+        nested.replace("tenant_id", "tenant_key")
+    );
+
+    let deprecated = "projects: {\n  shape: sql_table {primary-key: [tenant_id; project_id]}\n  tenant_id: uuid\n  project_id: uuid\n}";
+    let edits = uri_edits(deprecated, 2, 4, "tenant_key");
+    assert_eq!(edits.as_array().unwrap().len(), 2);
+    assert_eq!(
+        apply_text_edits(deprecated, &edits),
+        deprecated.replace("tenant_id", "tenant_key")
+    );
+
+    let quoted = "group.projects: {\n  shape: sql-table\n  \"project.id\": uuid\n  tenant_id: uuid\n}\ngroup.projects.shape.primary-key: [\"project.id\"; tenant_id]";
+    let edits = uri_edits(quoted, 5, 39, "001");
+    assert_eq!(edits.as_array().unwrap().len(), 2);
+    let got = apply_text_edits(quoted, &edits);
+    // Go replaces the quoted column token with the raw new name and
+    // quotes only the primary-key member (sqlKeyRename).
+    assert!(got.contains("\n  001: uuid\n"), "{got}");
+    assert!(got.contains("primary-key: [\"001\"; tenant_id]"), "{got}");
+    assert!(!got.contains("project.id"), "{got}");
+
+    let local = "classes: {projects: {shape: sql-table {primary-key: [a; b]}}}\nx: {class: projects; shape.primary-key: [tenant_id; project_id]; tenant_id: uuid; project_id: uuid}";
+    let edits = uri_edits(local, 1, 45, "tenant_key");
+    assert_eq!(edits.as_array().unwrap().len(), 2);
+    assert_eq!(
+        apply_text_edits(local, &edits),
+        local.replace("tenant_id", "tenant_key")
+    );
+
+    let unrelated = "classes: {projects: {shape: sql-table {primary-key: [tenant_id; project_id]}}}\nx: {class: projects; tenant_id: uuid; project_id: uuid; title: text}\ny: {shape: sql-table; tenant_id: uuid}";
+    let edits = uri_edits(unrelated, 2, 22, "tenant_key");
+    assert_eq!(edits.as_array().unwrap().len(), 1);
+    assert!(
+        apply_text_edits(unrelated, &edits).contains("y: {shape: sql-table; tenant_key: uuid}"),
+        "{edits}"
+    );
+
+    for (name, marked) in [
+        (
+            "class",
+            "classes: {projects: {shape: sql-table {primary-key: [tenant_id; project_id]}}}\nx: {class: projects; tenant_\u{00a6}id: uuid; project_id: uuid}",
+        ),
+        (
+            "glob",
+            "x: {shape: sql-table; tenant_\u{00a6}id: uuid; project_id: uuid}\n*: {&shape: sql-table; shape.primary-key: [tenant_id; project_id]}",
+        ),
+        (
+            "variable",
+            "vars: {key: [tenant_id; project_id]}\nx: {shape: sql-table {primary-key: ${key}}; tenant_\u{00a6}id: uuid; project_id: uuid}",
+        ),
+        (
+            "member substitution",
+            "vars: {member: tenant_id}\nx: {shape: sql-table {primary-key: [${member}; project_id]}; tenant_\u{00a6}id: uuid; project_id: uuid}",
+        ),
+        (
+            "spread map",
+            "vars: {options: {primary-key: [tenant_id; project_id]}}\nx: {shape: sql-table {...${options}}; tenant_\u{00a6}id: uuid; project_id: uuid}",
+        ),
+    ] {
+        let byte = marked.find('\u{00a6}').unwrap();
+        let (line, character) = marked[..byte]
+            .chars()
+            .fold((0u32, 0u32), |(line, column), ch| {
+                if ch == '\n' {
+                    (line + 1, 0)
+                } else {
+                    (line, column + 1)
+                }
+            });
+        let text = marked.replacen('\u{00a6}', "", 1);
+        let reply = rename_sql(&text, line, character, "tenant_key");
+        let message = reply["error"]["message"].as_str().unwrap_or("");
+        assert_eq!(reply["error"]["code"], -32803, "{name}: {reply}");
+        assert!(message.contains("composite primary key"), "{name}: {reply}");
+    }
+}
+
 // Go decodes request parameters with encoding/json: type errors keep its
 // message, root struct name and the field spelling the client sent.
 #[test]
@@ -742,4 +888,96 @@ fn lsp_initialize_rejects_mistyped_capabilities_like_go() {
         replies[&4]["result"]["capabilities"]["referencesProvider"],
         true
     );
+}
+
+// server.go initialize accepts initializationOptions.warn and layout before
+// marking the server initialized. Names and type errors match the v0.10.1
+// release binary. The compiler has no warning catalog, so a valid request
+// does not add diagnostics.
+#[test]
+fn lsp_initialize_validates_warning_options_like_go() {
+    let initialize = |id: u64, params: Value| json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":params});
+    let init_type = r#"struct { Warn []string "json:\"warn\""; Layout *string "json:\"layout\"" }"#;
+    let replies = lsp_session(&[
+        initialize(1, json!({"initializationOptions": {"warn": ["nope"]}})),
+        initialize(2, json!({"initializationOptions": {"layout": "nope"}})),
+        initialize(3, json!({"initializationOptions": {"layout": ""}})),
+        initialize(4, json!({"initializationOptions": {"layout": "Dagre"}})),
+        initialize(
+            5,
+            json!({"initializationOptions": {"warn": "unmatched-glob"}}),
+        ),
+        initialize(6, json!({"initializationOptions": {"Layout": 1}})),
+        initialize(7, json!({"initializationOptions": "x"})),
+        initialize(8, json!({"initializationOptions": {"WARN": [1]}})),
+        initialize(9, json!({"initializationOptions": {"warn": [null]}})),
+        initialize(
+            10,
+            json!({"initializationOptions": {"warn": ["unmatched-glob", "nope"]}}),
+        ),
+        initialize(11, json!(3)),
+        initialize(
+            12,
+            json!({"InitializationOptions": {"Warn": ["unmatched-glob"], "Layout": "elk"}}),
+        ),
+        json!({"jsonrpc":"2.0","id":13,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let message = |id: u64| {
+        replies[&id]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(replies[&1]["error"]["code"], -32602);
+    assert_eq!(
+        message(1),
+        "initializationOptions.warn: unknown opt-in warning \"nope\" (choose unmatched-glob or overwritten-style)"
+    );
+    assert_eq!(
+        message(2),
+        "initializationOptions.layout must be dagre, elk, or tala"
+    );
+    assert_eq!(message(3), message(2));
+    assert_eq!(message(4), message(2));
+    assert_eq!(
+        message(5),
+        "json: cannot unmarshal string into Go struct field .initializationOptions.warn of type []string"
+    );
+    assert_eq!(
+        message(6),
+        "json: cannot unmarshal number into Go struct field .initializationOptions.Layout of type string"
+    );
+    assert_eq!(
+        message(7),
+        format!(
+            "json: cannot unmarshal string into Go struct field .initializationOptions of type {init_type}"
+        )
+    );
+    assert_eq!(
+        message(8),
+        "json: cannot unmarshal number into .initializationOptions.WARN.0 of type string"
+    );
+    assert_eq!(
+        message(9),
+        "initializationOptions.warn: unknown opt-in warning \"\" (choose unmatched-glob or overwritten-style)"
+    );
+    assert_eq!(
+        message(10),
+        "initializationOptions.warn: unknown opt-in warning \"nope\" (choose unmatched-glob or overwritten-style)"
+    );
+    let workspace = "struct { WorkspaceEdit struct { DocumentChanges bool }; DidChangeWatchedFiles struct { DynamicRegistration bool } }";
+    let document = "struct { Hover struct { ContentFormat []string } }";
+    let capabilities = format!("struct {{ Workspace {workspace}; TextDocument {document} }}");
+    assert_eq!(
+        message(11),
+        format!(
+            "json: cannot unmarshal number into Go value of type struct {{ InitializationOptions {init_type}; Capabilities {capabilities} }}"
+        )
+    );
+    assert_eq!(
+        replies[&12]["result"]["capabilities"]["referencesProvider"],
+        true
+    );
+    assert!(replies[&13]["result"].is_null());
 }

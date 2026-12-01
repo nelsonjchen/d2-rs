@@ -4,7 +4,7 @@ use super::edge_creation::error;
 use crate::{ParseOptions, parser::ParseError};
 use d2_rs_core::{
     ast::{self, Shared},
-    ir::clone_ast,
+    ir::{NodeId, clone_ast},
 };
 use std::collections::HashMap;
 /// Maximum imported files in one active chain, excluding the root source.
@@ -215,11 +215,47 @@ impl super::Compiler {
             .into_iter()
             .map(|child| ast::ValueBox::from_child(child).string_box())
             .collect();
-        let result = self.arena.get_field_indexed(root, &path);
+        let result = self.get_field_indexed_variables(root, &path);
         if result.is_none() {
             self.import_key_error(import, &path);
         }
         result
+    }
+    /// d2ir getFieldIndexedMode(..., variableNames=true): an unquoted board
+    /// keyword or `classes` inside variable data is stored quoted.
+    pub(super) fn get_field_indexed_variables(
+        &mut self,
+        mut map: NodeId,
+        mut path: &[ast::StringBox],
+    ) -> Option<NodeId> {
+        while path.first().is_some_and(|name| {
+            name.unquoted_string.is_some() && name.with_scalar_bytes(|bytes| bytes == b"_")
+        }) {
+            map = self.arena.parent_map(map)?;
+            path = &path[1..];
+        }
+        let (name, rest) = path.split_first()?;
+        let field = if let Some(field) = self
+            .arena
+            .get_field_indexed(map, std::slice::from_ref(name))
+        {
+            field
+        } else if name.unquoted_string.is_some() && self.literal_field_name(map, name) {
+            let quoted = ast::StringBox {
+                double_quoted_string: Some(Shared::new(ast::DoubleQuotedString::flat(
+                    name.scalar_bytes(),
+                ))),
+                ..Default::default()
+            };
+            self.arena.lookup_field(map, &quoted)?
+        } else {
+            return None;
+        };
+        if rest.is_empty() {
+            Some(field)
+        } else {
+            self.get_field_indexed_variables(self.arena.map(field)?, rest)
+        }
     }
     pub(super) fn import_key_error(
         &mut self,

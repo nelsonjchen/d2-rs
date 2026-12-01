@@ -26,7 +26,7 @@
   {
     "name": "check",
     "title": "Check D2 source",
-    "description": "Check D2 source for errors without rendering. Fast. Returns each error with its line and column. Set fmt to true to also get the canonically formatted source.",
+    "description": "Check D2 source without rendering. Returns errors and advisory warnings with source positions. Warnings include a rule code. Set fmt to true to also get the canonically formatted source.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -39,10 +39,63 @@
           "type": "string",
           "description": "Path to a .d2 file, absolute or relative to the server root. Available only when the server was started with --root. Pass exactly one of source and path."
         },
+        "warn": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["unmatched-glob", "overwritten-style"]
+          },
+          "description": "Enable optional source warnings in addition to the defaults."
+        },
+        "layout": {
+          "type": "string",
+          "enum": ["dagre", "elk", "tala"],
+          "description": "Override the diagram's layout engine for layout-dependent warnings. No layout is run."
+        },
         "fmt": {
           "type": "boolean",
           "description": "Also return the canonically formatted source. Default false."
         }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": ["ok", "diagnostics", "warnings"],
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "description": "True when the source compiles, including when it has warnings."
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "Source range with one-based lines and UTF-8 byte columns. The end is exclusive.",
+            "required": ["severity", "message", "line", "column", "end_line", "end_column"],
+            "properties": {
+              "severity": {"enum": ["error", "warning"]},
+              "code": {
+                "type": "string",
+                "description": "Stable rule code for a warning."
+              },
+              "file": {"type": "string"},
+              "line": {"type": "integer"},
+              "column": {"type": "integer"},
+              "end_line": {"type": "integer"},
+              "end_column": {"type": "integer"},
+              "message": {"type": "string"}
+            }
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Human-readable versions of the warning diagnostics."
+        },
+        "shapes": {"type": "integer"},
+        "connections": {"type": "integer"},
+        "formatted": {"type": "string"},
+        "changed": {"type": "boolean"}
       }
     },
     "annotations": {

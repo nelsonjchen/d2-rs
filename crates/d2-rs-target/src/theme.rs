@@ -11,9 +11,9 @@ const CODES: [&str; 18] = [
     "AA5", "AB4", "AB5",
 ];
 
-/// lib/color.IsThemeColor: `^(N[1-7]|B[1-6]|AA[245]|AB[45])$`.
+/// lib/color.IsThemeColor: `^(N[1-7]|B[1-6]|AA[245]|AB[45])$` or `N5N7`.
 pub fn is_theme_color(value: &str) -> bool {
-    CODES.contains(&value)
+    value == "N5N7" || CODES.contains(&value)
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +59,11 @@ impl Theme {
     /// d2themes.ResolveThemeColor: theme codes map to the palette, anything
     /// else is returned unchanged.
     pub fn resolve(&self, code: &str) -> String {
+        if code == "N5N7" {
+            // Neutrals.N5 is index 4, Neutrals.N7 is index 6.
+            let index = if self.dark { 6 } else { 4 };
+            return self.colors[index].clone();
+        }
         match CODES.iter().position(|candidate| *candidate == code) {
             Some(index) => self.colors[index].clone(),
             None => code.to_owned(),

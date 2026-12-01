@@ -64,17 +64,17 @@ fn in_sequence(graph: &Graph, node: NodeId) -> bool {
     graph.root_sequence_diagram
 }
 
-fn in_grid(graph: &Graph, mut node: NodeId) -> bool {
-    loop {
-        let object = graph.node(node).expect("resolved near object");
+fn in_grid(graph: &Graph, node: NodeId) -> bool {
+    // ClosestGridCell reports the object whose parent is a grid, not the grid itself.
+    let mut parent = graph.node(node).expect("resolved near object").parent;
+    while let Some(current) = parent {
+        let object = graph.node(current).expect("resolved near object");
         if object.grid_rows.is_some() || object.grid_columns.is_some() {
             return true;
         }
-        let Some(parent) = object.parent else {
-            return graph.root_grid_rows.is_some() || graph.root_grid_columns.is_some();
-        };
-        node = parent;
+        parent = object.parent;
     }
+    graph.root_grid_rows.is_some() || graph.root_grid_columns.is_some()
 }
 
 pub(super) fn apply_and_validate(
@@ -246,10 +246,6 @@ mod tests {
                 "near keys cannot be set to an object with a constant near key",
             ),
             (
-                "grid: {grid-columns: 1; a}\nb.near: grid\n",
-                "near keys cannot be set to descendants of special objects, like grid cells",
-            ),
-            (
                 "grid-columns: 1\na\nb.near: a\n",
                 "near keys cannot be set to descendants of special objects, like grid cells",
             ),
@@ -267,6 +263,21 @@ mod tests {
             "near key \"missing\" must be the absolute path to a shape or one of the following constants: {}",
             keywords::NEAR_CONSTANTS.join(", ")
         )));
+    }
+
+    #[test]
+    fn near_on_a_grid_container_is_not_a_grid_cell() {
+        // d2graph.ClosestGridCell returns nil unless the target's parent is a grid.
+        for source in [
+            "grid: {grid-columns: 1; a}\nb.near: grid\n",
+            "g: {grid-columns: 2; a; b}\nn: {near: g}\n",
+        ] {
+            let graph = compile(source).unwrap();
+            assert!(
+                graph.nodes.iter().any(|node| node.near.is_some()),
+                "{source}"
+            );
+        }
     }
 
     #[test]

@@ -194,6 +194,11 @@ Go-derived portions retain the Go BSD terms below (Copyright 2009 The Go Authors
 The IR edge matching table in `crates/d2-rs-core/src/ir/fold.rs` is generated
 from Go 1.27.0 `unicode.SimpleFold` and its Unicode 17.0.0 tables.
 
+The title-case state machine in `crates/d2-rs-core/src/ir/go_title.rs` is
+derived from `golang.org/x/text` v0.44.0 `cases.Title(language.Und)` and Go
+1.27.0 `unicode.ToUpper`/`ToLower`. Copyright 2014 The Go Authors. The Go
+BSD-3-Clause terms below apply.
+
 The substitution array backing model in
 `crates/d2-rs-language/src/compiler/arrays.rs` translates Go 1.27.0
 `src/runtime/slice.go`, `src/runtime/msize.go`, and the allocation constants in

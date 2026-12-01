@@ -224,6 +224,7 @@ pub fn compile_ir_with_source_animation(
         c.retain_tween_bindings(root, animation);
     }
     c.compile_substitutions(root, Vec::new());
+    c.resolve_shape_changes();
     c.spread_deletions = None;
     if !c.stopped() {
         c.overlay_classes(root);
@@ -262,6 +263,7 @@ pub fn compile_ir_with_source_animation(
     if let Some(pending) = c.untranslated.first() {
         return Err(pending.clone().into());
     }
+    c.collect_source_warnings(root);
     Ok((c, root))
 }
 impl Compiler {
@@ -428,19 +430,215 @@ impl Compiler {
         value: ast::ScalarBox,
         order: FieldOrder,
     ) {
+        let old_primary = self.arena.primary(field);
+        let old_shape = self.known_shape_primary(field);
+        let old_order = self.primary_order(field);
         let scalar = self.arena.insert(
             Some(field),
             Node::Scalar(Scalar {
                 value,
-                order,
+                order: order.clone(),
                 ..Default::default()
             }),
         );
+        let new_shape = {
+            let Node::Scalar(scalar) = self.arena.node(scalar) else {
+                unreachable!()
+            };
+            self.known_shape_scalar(&scalar.value)
+        };
         match self.arena.node_mut(field) {
             Node::Field(f) => f.primary = Some(scalar),
             Node::Edge(e) => e.primary = Some(scalar),
             _ => unreachable!(),
         }
+        if !self.is_shape_option_field(field)
+            || old_order.is_some_and(|previous| order.before(&previous))
+        {
+            return;
+        }
+        if let (Some(old), Some(new)) = (old_shape, new_shape) {
+            if old != new {
+                self.reset_shape_options_before(field, &order);
+            }
+        } else if let Some(prev) = old_primary
+            && self.deferred_shape_scalar(prev)
+            && self.deferred_shape_scalar(scalar)
+        {
+            self.shape_changes.push((field, prev, scalar, order));
+        }
+    }
+    fn deferred_shape_scalar(&self, scalar: NodeId) -> bool {
+        let Node::Scalar(scalar) = self.arena.node(scalar) else {
+            return false;
+        };
+        scalar.value.null.is_none() && scalar.value.unbox().is_some()
+    }
+    fn resolve_shape_changes(&mut self) {
+        for (field, prev, next, order) in std::mem::take(&mut self.shape_changes) {
+            if self.stopped() {
+                return;
+            }
+            let (Some(prev), Some(next)) =
+                (self.known_shape_node(prev), self.known_shape_node(next))
+            else {
+                continue;
+            };
+            if prev != next {
+                self.reset_shape_options_before(field, &order);
+            }
+        }
+    }
+    fn known_shape_node(&self, scalar: NodeId) -> Option<String> {
+        let Node::Scalar(scalar) = self.arena.node(scalar) else {
+            return None;
+        };
+        self.known_shape_scalar(&scalar.value)
+    }
+    fn known_shape_primary(&self, field: NodeId) -> Option<String> {
+        let primary = self.arena.primary(field)?;
+        let Node::Scalar(scalar) = self.arena.node(primary) else {
+            return None;
+        };
+        self.known_shape_scalar(&scalar.value)
+    }
+    fn known_shape_scalar(&self, value: &ast::ScalarBox) -> Option<String> {
+        if value.null.is_some()
+            || value.unbox().is_none()
+            || super::substitutions::scalar_has_substitution(value)
+        {
+            return None;
+        }
+        String::from_utf8(super::graph::canonical_internal_shape(
+            &value.scalar_bytes(),
+        ))
+        .ok()
+    }
+    /// Go isShapeOptionField: a reserved shape attribute, not icon.shape or a board named shape.
+    fn is_shape_option_field(&self, field: NodeId) -> bool {
+        let Node::Field(holder) = self.arena.node(field) else {
+            return false;
+        };
+        if super::keyword(&holder.name) != Some("shape") {
+            return false;
+        }
+        let Some(parent_map) = self.arena.parent_map(field) else {
+            return false;
+        };
+        if !self.arena.board_kind(parent_map).is_empty() {
+            return true;
+        }
+        let Some(parent) = self.arena.parent(parent_map) else {
+            return false;
+        };
+        if !matches!(self.arena.node(parent), Node::Field(_))
+            || !self.arena.board_kind(field).is_empty()
+        {
+            return false;
+        }
+        if let Some(grandparent) = self.arena.parent_field(parent) {
+            let Node::Field(grand) = self.arena.node(grandparent) else {
+                unreachable!()
+            };
+            match super::keyword(&grand.name) {
+                Some("classes") => {
+                    return self
+                        .arena
+                        .parent_map(grandparent)
+                        .is_some_and(|map| !self.arena.board_kind(map).is_empty());
+                }
+                Some("vars") => {
+                    let Node::Field(parent) = self.arena.node(parent) else {
+                        unreachable!()
+                    };
+                    return super::keyword(&parent.name) != Some("vars");
+                }
+                _ => {}
+            }
+        }
+        let Node::Field(parent) = self.arena.node(parent) else {
+            unreachable!()
+        };
+        super::keyword(&parent.name).is_none()
+    }
+    /// Go resetShapeOptionsBefore for a primary written after the current shape.
+    fn reset_shape_options_before(&mut self, field: NodeId, cutoff: &FieldOrder) {
+        let Node::Field(holder) = self.arena.node_mut(field) else {
+            return;
+        };
+        if holder.map_reset.before(cutoff) {
+            holder.map_reset = cutoff.clone();
+        }
+        let Some(composite) = holder.composite else {
+            return;
+        };
+        if self.arena.parent(composite) != Some(field)
+            || matches!(self.arena.node(composite), Node::Array(_))
+        {
+            let Node::Field(holder) = self.arena.node(field) else {
+                return;
+            };
+            if holder.composite_order.before(cutoff) {
+                self.arena.set_composite(field, None);
+            }
+            return;
+        }
+        let Node::Map(map) = self.arena.node(composite) else {
+            return;
+        };
+        let children = map.fields.clone().unwrap_or_default();
+        for child in children {
+            if !self.field_retained_after(child, cutoff) {
+                self.arena.delete_field_node(composite, child);
+            }
+        }
+        let Node::Map(map) = self.arena.node(composite) else {
+            return;
+        };
+        let edges = map.edges.clone().unwrap_or_default();
+        for (index, edge) in edges.into_iter().enumerate().rev() {
+            let Node::Edge(holder) = self.arena.node(edge) else {
+                continue;
+            };
+            let keep = holder.references.as_ref().is_some_and(|refs| {
+                refs.iter()
+                    .any(|reference| cutoff.before(&reference.read().order))
+            });
+            if !keep {
+                self.arena.remove_edge(composite, index);
+            }
+        }
+        let Node::Map(map) = self.arena.node(composite) else {
+            return;
+        };
+        let empty = map.fields.as_ref().is_none_or(|fields| fields.is_empty())
+            && map.edges.as_ref().is_none_or(|edges| edges.is_empty());
+        if empty {
+            let Node::Field(holder) = self.arena.node(field) else {
+                return;
+            };
+            if holder.composite_order.before(cutoff) {
+                self.arena.set_composite(field, None);
+            }
+        }
+    }
+    fn field_retained_after(&self, field: NodeId, cutoff: &FieldOrder) -> bool {
+        let Node::Field(holder) = self.arena.node(field) else {
+            return false;
+        };
+        if cutoff.before(&holder.declaration) || cutoff.before(&holder.composite_order) {
+            return true;
+        }
+        if let Some(primary) = holder.primary
+            && let Node::Scalar(scalar) = self.arena.node(primary)
+            && cutoff.before(&scalar.order)
+        {
+            return true;
+        }
+        holder.references.as_ref().is_some_and(|refs| {
+            refs.iter()
+                .any(|reference| cutoff.before(&reference.read().order))
+        })
     }
     fn apply_field_value(&mut self, field: NodeId, context: Shared<RefContext>) {
         if !self.filter_value_map(field, context.clone()) || self.stopped() {

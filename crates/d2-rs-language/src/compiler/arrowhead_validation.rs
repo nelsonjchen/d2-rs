@@ -3,7 +3,7 @@
 use super::{
     Compiler,
     edge_creation::error,
-    graph::{ClassApplication, class_applications_at_root, class_maps_at_root},
+    graph::{ClassApplication, class_applications_at_root, class_maps_at_root, image_shape_plan},
     keyword,
 };
 use d2_rs_core::{
@@ -374,6 +374,7 @@ impl ArrowheadValidation<'_> {
 
     fn validate_keys(&mut self, map: NodeId, board_root: NodeId) {
         let mut frames = vec![self.key_frame(map, 0, false)];
+        let mut objects = vec![map];
         while let Some(frame) = frames.last_mut() {
             let Some(field) = frame.fields.next() else {
                 frames.pop();
@@ -403,8 +404,12 @@ impl ArrowheadValidation<'_> {
                 && let Some(child_object) =
                     self.states.last().unwrap().validation_child(*object, field)
             {
+                objects.push(child);
                 frames.push(self.key_frame(child, child_object, in_sequence));
             }
+        }
+        for object in objects {
+            self.missing_image_source(object, board_root);
         }
     }
 
@@ -455,9 +460,6 @@ impl ArrowheadValidation<'_> {
         }
         match keyword {
             "shape" => {
-                if shape == "image" && self.effective_field(map, board_root, &["icon"]).is_none() {
-                    self.key_error(field, "image shape must include an \"icon\" field");
-                }
                 if matches!(
                     shape,
                     "none"
@@ -476,9 +478,9 @@ impl ArrowheadValidation<'_> {
                     );
                 }
             }
-            "constraint" if shape != "sql_table" => self.field_error(
+            "constraint" if !matches!(shape, "sql_table" | "sql-table") => self.field_error(
                 field,
-                "\"constraint\" keyword can only be used in \"sql_table\" shapes",
+                "\"constraint\" keyword can only be used in \"sql-table\" shapes",
             ),
             "style" => {
                 if !matches!(shape, "square" | "rectangle" | "hexagon")
@@ -577,7 +579,7 @@ impl ArrowheadValidation<'_> {
                     let message = if kind == "class" {
                         "class fields cannot have children"
                     } else {
-                        "sql_table columns cannot have children"
+                        "sql-table columns cannot have children"
                     };
                     self.errors.push(error(&node, message));
                 }
@@ -630,7 +632,7 @@ impl ArrowheadValidation<'_> {
                 }
             }
         }
-        self.object_shape(map);
+        self.object_shape(map, board_root);
         let shape = self.object_shape_value(map, board_root);
         Some(ScopeFrame {
             map,
@@ -768,6 +770,10 @@ impl ArrowheadValidation<'_> {
     }
 
     fn compile_reserved(&mut self, field: NodeId, name: &str) {
+        if name == "annotation" {
+            self.validate_annotation(field);
+            return;
+        }
         if name == "elk-layer-constraint" {
             self.key_error(field, "elk-layer-constraint can only be set on shapes");
             return;
@@ -1003,7 +1009,7 @@ impl ArrowheadValidation<'_> {
         if let Some(primary) = self.compiler.arena.primary(field)
             && let Node::Scalar(scalar) = self.compiler.arena.node(primary)
         {
-            let value = go_lowercase(&scalar.value.scalar_bytes());
+            let value = super::graph::canonical_internal_shape(&scalar.value.scalar_bytes());
             if !valid_shape(&value)
                 && let Some(node) = scalar.value.unbox()
             {
@@ -1080,8 +1086,10 @@ impl ArrowheadValidation<'_> {
                     .and_then(|field| self.compiler.arena.primary(field))
                     .and_then(|primary| match self.compiler.arena.node(primary) {
                         Node::Scalar(scalar) => Some(
-                            String::from_utf8_lossy(&go_lowercase(&scalar.value.scalar_bytes()))
-                                .into_owned(),
+                            String::from_utf8(super::graph::canonical_internal_shape(
+                                &scalar.value.scalar_bytes(),
+                            ))
+                            .unwrap_or_default(),
                         ),
                         _ => None,
                     })
@@ -1089,22 +1097,239 @@ impl ArrowheadValidation<'_> {
             .next_back()
     }
 
-    fn object_shape(&mut self, map: NodeId) {
-        // compileMap validates shape before the other fields.
+    fn object_shape(&mut self, map: NodeId, board_root: NodeId) {
+        // compileMap validates shape before the other fields. Class bodies
+        // accumulate options; the applying object validates them.
+        let in_class = self.active_class_maps.contains(&map);
         if let Some(field) = self.compiler.graph_field(map, &["shape"]) {
-            if let Node::Field(holder) = self.compiler.arena.node(field)
-                && holder.composite.is_some()
-            {
-                if let Some(key) = self.compiler.arena.last_primary_key(field) {
+            if self.shape_composite_kind(field) == Some("array") {
+                self.reject_shape_composite(field);
+                return;
+            }
+            if self.sql_table_shape_field(field) {
+                // The scalar is still the shape. Options are a composite on
+                // that field; skipping the scalar leaves columns as rectangles.
+                self.object_style_field(field, "shape");
+                self.validate_sql_shape_options(map, field);
+                return;
+            }
+            if self.shape_composite_kind(field) == Some("map") {
+                if self.image_shape_composite(map, field, board_root) {
+                    self.object_style_field(field, "shape");
+                    if !in_class {
+                        self.validate_image_shape_options(map, board_root);
+                    }
+                    return;
+                }
+                self.reject_shape_composite(field);
+                return;
+            }
+            self.object_style_field(field, "shape");
+        }
+        if !in_class {
+            self.validate_image_shape_options(map, board_root);
+        }
+    }
+
+    fn shape_composite_kind(&self, field: NodeId) -> Option<&'static str> {
+        let Node::Field(holder) = self.compiler.arena.node(field) else {
+            return None;
+        };
+        let composite = holder.composite?;
+        Some(match self.compiler.arena.node(composite) {
+            Node::Map(_) => "map",
+            Node::Array(_) => "array",
+            _ => "other",
+        })
+    }
+
+    fn reject_shape_composite(&mut self, field: NodeId) {
+        if let Some(key) = self.compiler.arena.last_primary_key(field) {
+            self.errors.push(error(
+                &ast::Child::Key(key),
+                "reserved field shape does not accept composite",
+            ));
+        }
+    }
+
+    fn image_shape_composite(&self, map: NodeId, field: NodeId, board_root: NodeId) -> bool {
+        if self.shape_primary_is(field, b"image") {
+            return true;
+        }
+        self.compiler.arena.primary(field).is_none()
+            && self.object_shape_value(map, board_root).as_deref() == Some("image")
+    }
+
+    fn shape_primary_is(&self, field: NodeId, expected: &[u8]) -> bool {
+        self.compiler.arena.primary(field).is_some_and(|primary| {
+            matches!(self.compiler.arena.node(primary), Node::Scalar(scalar)
+                if scalar.value.null.is_none()
+                    && super::graph::canonical_internal_shape(&scalar.value.scalar_bytes()) == expected)
+        })
+    }
+
+    fn validate_image_shape_options(&mut self, map: NodeId, board_root: NodeId) {
+        let classes = class_maps_at_root(self.compiler, map, board_root);
+        let plan = image_shape_plan(self.compiler, map, &classes);
+        if !plan.image {
+            return;
+        }
+        for field in &plan.fields {
+            self.validate_image_shape_field(field);
+        }
+    }
+
+    fn validate_image_shape_field(&mut self, field: &super::graph::ImageShapeField) {
+        if let Some(edge) = field.edges.first().copied()
+            && let Some(node) = self
+                .compiler
+                .arena
+                .last_ref(edge)
+                .and_then(|reference| reference.ast())
+        {
+            self.errors.push(error(
+                &node,
+                "image shape options cannot contain connections",
+            ));
+            return;
+        }
+        for option in &field.options {
+            self.validate_image_shape_option(*option);
+        }
+    }
+
+    fn validate_image_shape_option(&mut self, option: NodeId) {
+        let name = self.scalar_field_name(option);
+        let unquoted = matches!(
+            self.compiler.arena.node(option),
+            Node::Field(node) if node.name.unquoted_string.is_some()
+        );
+        let lower = name.to_ascii_lowercase();
+        if !unquoted || !matches!(lower.as_str(), "src" | "fit" | "position") {
+            self.field_error(
+                option,
+                format!(
+                    "unknown image shape option {}",
+                    crate::parser::quote_input(name.as_bytes())
+                ),
+            );
+            return;
+        }
+        let needs_single = match self.compiler.arena.node(option) {
+            Node::Field(holder) => holder.primary.is_none() || holder.composite.is_some(),
+            _ => return,
+        };
+        if needs_single {
+            self.field_error(
+                option,
+                format!("image shape.{lower} requires a single value"),
+            );
+            return;
+        }
+        let Some(primary) = self.compiler.arena.primary(option) else {
+            return;
+        };
+        let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+            return;
+        };
+        if scalar.value.null.is_some() {
+            return;
+        }
+        let value = scalar.value.scalar_string();
+        let Some(node) = scalar.value.unbox() else {
+            return;
+        };
+        match lower.as_str() {
+            "src" => {
+                if let Err(err) = super::import_urls::parse(value.as_bytes(), false) {
                     self.errors.push(error(
-                        &ast::Child::Key(key),
-                        "reserved field shape does not accept composite",
+                        &node,
+                        format!(
+                            "bad image shape.src URL {}: {err}",
+                            crate::parser::quote_input(value.as_bytes())
+                        ),
+                    ));
+                } else if value.trim().is_empty() {
+                    self.errors.push(error(
+                        &node,
+                        "image shape.src requires an image URL or file path",
                     ));
                 }
-            } else {
-                self.object_style_field(field, "shape");
             }
+            "fit"
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "contain" | "cover" | "fill" | "none" | "scale-down"
+                ) =>
+            {
+                self.errors.push(error(
+                    &node,
+                    "image shape.fit must be contain, cover, fill, none, or scale-down",
+                ));
+            }
+            "position"
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "top-left"
+                        | "top-center"
+                        | "top-right"
+                        | "center-left"
+                        | "center"
+                        | "center-center"
+                        | "center-right"
+                        | "bottom-left"
+                        | "bottom-center"
+                        | "bottom-right"
+                ) =>
+            {
+                self.errors.push(error(
+                    &node,
+                    "image shape.position must be center or a top, center, or bottom anchor such as top-left",
+                ));
+            }
+            _ => {}
         }
+    }
+
+    fn missing_image_source(&mut self, map: NodeId, board_root: NodeId) {
+        if self.object_shape_value(map, board_root).as_deref() != Some("image") {
+            return;
+        }
+        if self.has_image_icon(map, board_root) {
+            return;
+        }
+        let classes = class_maps_at_root(self.compiler, map, board_root);
+        if image_shape_plan(self.compiler, map, &classes).src.is_some() {
+            return;
+        }
+        let location = if let Some(icon) = self.compiler.graph_field(map, &["icon"])
+            && self.compiler.arena.primary(icon).is_some()
+        {
+            Some(icon)
+        } else if let Some(shape) = self.compiler.graph_field(map, &["shape"]) {
+            Some(shape)
+        } else {
+            self.compiler.graph_field(map, &["class"])
+        };
+        if let Some(field) = location {
+            self.field_error(field, "image shape requires \"shape.src\" or \"icon\"");
+        }
+    }
+
+    fn has_image_icon(&self, map: NodeId, board_root: NodeId) -> bool {
+        let Some(field) = self.effective_field(map, board_root, &["icon"]) else {
+            return false;
+        };
+        let Some(primary) = self.compiler.arena.primary(field) else {
+            return false;
+        };
+        let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+            return false;
+        };
+        if scalar.value.null.is_some() {
+            return false;
+        }
+        super::graph::image_src_accepted(&scalar.value.scalar_string())
     }
 
     fn object_style_field(&mut self, field: NodeId, name: &str) {
@@ -1413,6 +1638,402 @@ impl ArrowheadValidation<'_> {
             }
         }
     }
+    fn annotation_holder(&self, field: NodeId) -> AnnotationHolder {
+        let Some(map) = self.compiler.arena.parent(field) else {
+            return AnnotationHolder::Board;
+        };
+        let Some(holder) = self.compiler.arena.parent(map) else {
+            return AnnotationHolder::Board;
+        };
+        match self.compiler.arena.node(holder) {
+            Node::Edge(_) => AnnotationHolder::Edge(holder),
+            Node::Field(_) if self.compiler.arena.root(holder) => AnnotationHolder::Board,
+            _ => AnnotationHolder::Shape,
+        }
+    }
+
+    fn scalar_field_name(&self, field: NodeId) -> String {
+        match self.compiler.arena.node(field) {
+            Node::Field(node) => node.name.scalar_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn validate_annotation(&mut self, field: NodeId) {
+        const HINT: &str = ". If \"annotation\" is the name of a shape here, quote it";
+        if let Node::Field(node) = self.compiler.arena.node(field)
+            && let Some(composite) = node.composite
+            && matches!(self.compiler.arena.node(composite), Node::Array(_))
+        {
+            self.field_error(
+                field,
+                "annotation takes text, a map of shape, near and style, or both; not a list",
+            );
+            return;
+        }
+        if self.compiler.arena.primary(field).is_none() && self.compiler.arena.map(field).is_none()
+        {
+            self.field_error(field, "reserved field \"annotation\" must have a value");
+            return;
+        }
+        let Some(map) = self.compiler.arena.map(field) else {
+            return;
+        };
+        let holder = self.annotation_holder(field);
+        for child in self.fields(map) {
+            match self.field_keyword(child) {
+                Some("shape" | "near") => {
+                    self.validate_annotation_value(child, holder, HINT);
+                }
+                Some("style") => self.validate_annotation_style(child),
+                _ => {
+                    let name = self.scalar_field_name(child);
+                    self.field_error(
+                        child,
+                        format!(
+                            "unexpected field {name} in annotation, expected shape, near or style{HINT}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn validate_annotation_value(&mut self, field: NodeId, holder: AnnotationHolder, hint: &str) {
+        let keyword = self.field_keyword(field).unwrap_or("shape");
+        let Node::Field(node) = self.compiler.arena.node(field) else {
+            return;
+        };
+        if node.primary.is_none() || node.composite.is_some() {
+            self.field_error(
+                field,
+                format!("annotation {keyword} must be a single value"),
+            );
+            return;
+        }
+        let Some(primary) = self.compiler.arena.primary(field) else {
+            return;
+        };
+        let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+            return;
+        };
+        if scalar.value.null.is_some() {
+            return;
+        }
+        let original = scalar.value.scalar_string();
+        let value =
+            String::from_utf8(go_lowercase(original.as_bytes())).unwrap_or(original.clone());
+        let shapes = d2_rs_core::ast::keywords::ANNOTATION_SHAPES;
+        let positions = d2_rs_core::ast::keywords::ANNOTATION_POSITIONS;
+        if keyword == "shape" {
+            if !shapes.contains(&value.as_str()) {
+                let shape_hint = if valid_shape(value.as_bytes()) {
+                    hint
+                } else {
+                    ""
+                };
+                if let Some(node) = scalar.value.unbox() {
+                    self.errors.push(error(
+                        &node,
+                        format!(
+                            "unknown annotation shape \"{original}\", expected one of: {}{shape_hint}",
+                            shapes.join(", ")
+                        ),
+                    ));
+                }
+                return;
+            }
+        } else if !positions.contains(&value.as_str()) {
+            if let Some(node) = scalar.value.unbox() {
+                self.errors.push(error(
+                    &node,
+                    format!(
+                        "invalid annotation near \"{original}\", expected one of: {}{hint}",
+                        positions.join(", ")
+                    ),
+                ));
+            }
+            return;
+        }
+        match holder {
+            AnnotationHolder::Board if keyword == "shape" => {
+                self.key_error(
+                    field,
+                    "a board's annotation is its caption and has no shape",
+                );
+            }
+            AnnotationHolder::Board => {
+                self.key_error(
+                    field,
+                    "a board's annotation is its caption and is always placed below the diagram",
+                );
+            }
+            AnnotationHolder::Shape if value == "trace" => {
+                self.key_error(
+                    field,
+                    "annotation shape \"trace\" follows a connection; on a shape use circle, box, underline, brace, cross, highlight, arrow or lasso",
+                );
+            }
+            AnnotationHolder::Edge(edge) => {
+                if !matches!(value.as_str(), "trace" | "cross" | "arrow" | "highlight") {
+                    self.key_error(
+                        field,
+                        format!(
+                            "annotation shape \"{value}\" marks a shape; on a connection use trace, cross, highlight or arrow"
+                        ),
+                    );
+                } else if value == "highlight" && !self.edge_has_label(edge) {
+                    self.key_error(
+                        field,
+                        "annotation shape \"highlight\" runs over a label, and this connection has none; use trace to mark its route",
+                    );
+                }
+            }
+            AnnotationHolder::Shape => {}
+        }
+    }
+
+    fn validate_annotation_style(&mut self, field: NodeId) {
+        let Some(map) = self.compiler.arena.map(field) else {
+            self.field_error(
+                field,
+                "\"style\" expected to be set to a map of key-values, or contain an additional keyword like \"style.stroke: red\"",
+            );
+            return;
+        };
+        let fields = self.fields(map);
+        if fields.is_empty() {
+            self.field_error(
+                field,
+                "\"style\" expected to be set to a map of key-values, or contain an additional keyword like \"style.stroke: red\"",
+            );
+            return;
+        }
+        for style in fields {
+            let Some(name) = self.field_keyword(style) else {
+                self.field_error(
+                    style,
+                    "an annotation can only style its \"stroke\", the color of the pen, and its \"font-color\", the color of the text alone",
+                );
+                continue;
+            };
+            if name != "stroke" && name != "font-color" {
+                self.field_error(
+                    style,
+                    "an annotation can only style its \"stroke\", the color of the pen, and its \"font-color\", the color of the text alone",
+                );
+                continue;
+            }
+            let Some(primary) = self.compiler.arena.primary(style) else {
+                continue;
+            };
+            let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+                continue;
+            };
+            if scalar.value.null.is_some() {
+                continue;
+            }
+            let value = scalar.value.scalar_string();
+            if super::style_colors::gradient_parts(&value).is_some()
+                || !super::style_colors::valid_color(&value)
+            {
+                if let Some(node) = scalar.value.unbox() {
+                    self.errors.push(error(
+                        &node,
+                        format!(
+                            "expected \"{name}\" to be a valid named color (\"orange\") or a hex code (\"#f0ff3a\")"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn edge_has_label(&self, edge: NodeId) -> bool {
+        self.compiler.arena.primary(edge).is_some_and(|primary| {
+            matches!(self.compiler.arena.node(primary), Node::Scalar(scalar) if !scalar.value.scalar_string().is_empty())
+        })
+    }
+
+    fn sql_table_shape_field(&self, field: NodeId) -> bool {
+        self.compiler.arena.primary(field).is_some_and(|primary| {
+            matches!(self.compiler.arena.node(primary), Node::Scalar(scalar)
+                if super::graph::canonical_internal_shape(&scalar.value.scalar_bytes()) == b"sql_table")
+        })
+    }
+
+    fn validate_sql_shape_options(&mut self, table_map: NodeId, shape_field: NodeId) {
+        let Some(composite) = (match self.compiler.arena.node(shape_field) {
+            Node::Field(holder) => holder.composite,
+            _ => None,
+        }) else {
+            return;
+        };
+        let Node::Map(options) = self.compiler.arena.node(composite) else {
+            self.field_error(
+                shape_field,
+                "reserved field shape does not accept composite",
+            );
+            return;
+        };
+        if let Some(edge) = options
+            .edges
+            .as_ref()
+            .and_then(|edges| edges.first())
+            .copied()
+            && let Some(node) = self
+                .compiler
+                .arena
+                .last_ref(edge)
+                .and_then(|reference| reference.ast())
+        {
+            self.errors.push(error(
+                &node,
+                "sql-table shape options cannot contain connections",
+            ));
+            return;
+        }
+        let mut key = None;
+        for option in options.fields.clone().unwrap_or_default() {
+            let name = self.scalar_field_name(option);
+            let unquoted = matches!(
+                self.compiler.arena.node(option),
+                Node::Field(node) if node.name.unquoted_string.is_some()
+            );
+            if unquoted && equal_fold(name.as_bytes(), b"primary-key") {
+                key = Some(option);
+            } else {
+                self.field_error(option, format!("unknown sql-table shape option \"{name}\""));
+            }
+        }
+        if let Some(key) = key {
+            self.validate_primary_key(table_map, key);
+        }
+    }
+
+    fn validate_primary_key(&mut self, table_map: NodeId, key: NodeId) {
+        let Node::Field(holder) = self.compiler.arena.node(key) else {
+            return;
+        };
+        let has_primary = holder.primary.is_some();
+        let values = match holder.composite.and_then(|composite| {
+            match self.compiler.arena.node(composite) {
+                Node::Array(array) => Some(array.values.clone().unwrap_or_default()),
+                _ => None,
+            }
+        }) {
+            Some(values) if !has_primary && values.len() != 1 => values,
+            _ => {
+                self.field_error(
+                    key,
+                    "shape.primary-key must be an empty array or an array of at least two column names",
+                );
+                return;
+            }
+        };
+        if values.is_empty() {
+            return;
+        }
+        let columns = self.table_column_names(table_map);
+        for (name, column) in &columns {
+            if self.column_has_primary_key(*column) {
+                self.field_error(
+                    key,
+                    format!(
+                        "shape.primary-key cannot be used with a primary-key constraint on column \"{name}\""
+                    ),
+                );
+                return;
+            }
+        }
+        let mut seen = HashSet::new();
+        for value in values {
+            let Node::Scalar(scalar) = self.compiler.arena.node(value) else {
+                self.field_error(key, "shape.primary-key entries must be column names");
+                return;
+            };
+            if scalar.value.null.is_some() {
+                if let Some(node) = scalar.value.unbox() {
+                    self.errors.push(error(
+                        &node,
+                        "shape.primary-key entries must be column names",
+                    ));
+                }
+                return;
+            }
+            let name = scalar.value.scalar_string();
+            let folded = go_lowercase(name.as_bytes());
+            let Some(index) = columns
+                .iter()
+                .position(|(column, _)| go_lowercase(column.as_bytes()) == folded)
+            else {
+                if let Some(node) = scalar.value.unbox() {
+                    self.errors.push(error(
+                        &node,
+                        format!("column \"{name}\" in shape.primary-key does not exist"),
+                    ));
+                }
+                return;
+            };
+            if !seen.insert(index) {
+                if let Some(node) = scalar.value.unbox() {
+                    self.errors.push(error(
+                        &node,
+                        format!("column \"{name}\" appears more than once in shape.primary-key"),
+                    ));
+                }
+                return;
+            }
+        }
+    }
+
+    fn table_column_names(&self, table_map: NodeId) -> Vec<(String, NodeId)> {
+        self.fields(table_map)
+            .into_iter()
+            .filter(|field| self.field_keyword(*field).is_none())
+            .map(|field| (self.scalar_field_name(field), field))
+            .collect()
+    }
+
+    fn column_has_primary_key(&self, column: NodeId) -> bool {
+        let Some(map) = self.compiler.arena.map(column) else {
+            return false;
+        };
+        self.fields(map).into_iter().any(|field| {
+            self.field_keyword(field) == Some("constraint")
+                && self
+                    .constraint_values(field)
+                    .iter()
+                    .any(|value| matches!(value.as_str(), "primary_key" | "primary-key"))
+        })
+    }
+
+    fn constraint_values(&self, field: NodeId) -> Vec<String> {
+        let mut values = Vec::new();
+        if let Some(primary) = self.compiler.arena.primary(field)
+            && let Node::Scalar(scalar) = self.compiler.arena.node(primary)
+        {
+            values.push(scalar.value.scalar_string());
+        }
+        if let Node::Field(holder) = self.compiler.arena.node(field)
+            && let Some(composite) = holder.composite
+            && let Node::Array(array) = self.compiler.arena.node(composite)
+        {
+            for value in array.values.as_deref().unwrap_or_default() {
+                if let Node::Scalar(scalar) = self.compiler.arena.node(*value) {
+                    values.push(scalar.value.scalar_string());
+                }
+            }
+        }
+        values
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AnnotationHolder {
+    Board,
+    Shape,
+    Edge(NodeId),
 }
 
 fn invalid_integer(value: &str, minimum: i64, maximum: i64) -> bool {
@@ -1439,6 +2060,7 @@ pub(super) fn valid_shape(shape: &[u8]) -> bool {
         "step",
         "callout",
         "stored_data",
+        "stored-data",
         "person",
         "c4-person",
         "diamond",
@@ -1450,8 +2072,14 @@ pub(super) fn valid_shape(shape: &[u8]) -> bool {
         "code",
         "class",
         "sql_table",
+        "sql-table",
         "image",
         "sequence_diagram",
+        "sequence-diagram",
+        "sequence-diagram-checkpoint",
+        "actor",
+        "actor-group",
+        "edge-group",
         "hierarchy",
     ];
     const ARROWHEADS: &[&str] = &[

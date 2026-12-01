@@ -68,7 +68,8 @@ impl State {
                     "svg" | "g" | "defs" | "style" | "path" | "rect" | "circle" | "ellipse"
                     | "line" | "polyline" | "polygon" | "image" | "text" | "tspan" | "use"
                     | "clipPath" | "linearGradient" | "radialGradient" | "stop" | "title"
-                    | "desc" | "metadata" | "mask" | "filter" | "feGaussianBlur" => {
+                    | "desc" | "metadata" | "mask" | "filter" | "feGaussianBlur" | "animate"
+                    | "animateColor" | "animateTransform" | "animateMotion" | "set" | "mpath" => {
                         return Ok(name.into());
                     }
                     "script" | "foreignObject" => {

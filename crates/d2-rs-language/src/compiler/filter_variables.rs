@@ -300,7 +300,7 @@ impl Compiler {
                 // use its resolved field names (including quoted reserved names).
                 let root = self.filter_root_map(local);
                 let path: Vec<_> = selected.iter().flatten().cloned().collect();
-                if let Some(f) = self.arena.get_field_indexed(root, &path) {
+                if let Some(f) = self.get_field_indexed_variables(root, &path) {
                     selected = self.import_filter_path(Some(f));
                 }
             }

@@ -157,10 +157,18 @@ pub(crate) struct TargetShape {
     icon_border_radius: i64,
     #[serde(rename = "iconPosition")]
     icon_position: String,
+    #[serde(rename = "imageFit", skip_serializing_if = "Option::is_none")]
+    image_fit: Option<String>,
+    #[serde(rename = "imagePosition", skip_serializing_if = "Option::is_none")]
+    image_position: Option<String>,
     blend: bool,
     fields: Option<GoSlice<TargetClassField>>,
     methods: Option<GoSlice<TargetClassMethod>>,
     columns: Option<GoSlice<TargetSqlColumn>>,
+    #[serde(rename = "primaryKey", skip_serializing_if = "GoSlice::is_empty")]
+    primary_key: GoSlice<i64>,
+    #[serde(rename = "primaryKeyLabelWidth", skip_serializing_if = "is_zero_int")]
+    primary_key_label_width: i64,
     #[serde(rename = "contentAspectRatio", skip_serializing_if = "Option::is_none")]
     content_aspect_ratio: Option<GoFloat>,
     label: String,
@@ -784,6 +792,17 @@ impl TargetDiagram {
     pub fn is_folder_only(&self) -> bool {
         self.is_folder_only
     }
+    /// Compiled animate-duration for d2js late sketch
+    /// (`d2js/d2wasm/functions.go` render). None when the diagram has no
+    /// config, sketch was already compiled, or the duration is not positive.
+    pub fn late_sketch_duration(&self) -> Option<i64> {
+        let config = self.config.as_ref()?;
+        if config.sketch == Some(true) {
+            return None;
+        }
+        config.animate_duration.filter(|duration| *duration > 0)
+    }
+
     /// The child boards of one wrapper (`layers`, `scenarios` or `steps`),
     /// in order and including nil entries.
     pub fn wrapper_boards(&self, wrapper: &str) -> &[Option<TargetDiagram>] {
@@ -1385,6 +1404,28 @@ mod tests {
             .count();
         assert_eq!(shapes, tree.shapes.as_ref().unwrap().len());
         assert_eq!(shapes, 2);
+    }
+    #[test]
+    fn render_target_board_cap_matches_go_16384() {
+        let diagram = |children: usize| {
+            let mut json = String::from("{\"layers\":[");
+            for index in 0..children {
+                if index > 0 {
+                    json.push(',');
+                }
+                json.push_str("{}");
+            }
+            json.push_str("]}");
+            TargetDiagram::decode_json(json.as_bytes())
+                .unwrap()
+                .unwrap()
+        };
+        // Root plus 4096 layers is 4097 boards. The old 4096 cap rejected this.
+        assert!(diagram(4096).validate_render_target().is_ok());
+        // Go counts the root first and rejects only after the 16384th board.
+        assert!(diagram(16_383).validate_render_target().is_ok());
+        let over = diagram(16_384).validate_render_target().unwrap_err();
+        assert_eq!(over, "render target board tree exceeds 16384 total boards");
     }
 }
 

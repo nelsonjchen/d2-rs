@@ -99,6 +99,9 @@ impl Compiler {
         self.import_state.pop();
         match result {
             Ok(result) => {
+                if let Some(node) = result {
+                    self.mark_imported_playback_root(importer, node);
+                }
                 self.pop_filter_import(frame, importer, result);
                 result
             }
@@ -132,7 +135,7 @@ impl Compiler {
                     .into_iter()
                     .map(|p| ast::ValueBox::from_child(p).string_box())
                     .collect();
-                if let Some(field) = self.arena.get_field_indexed(source, &path) {
+                if let Some(field) = self.get_field_indexed_variables(source, &path) {
                     if !self.reserve_variable_copy(&ast::Child::Import(import.clone()), field) {
                         return None;
                     }

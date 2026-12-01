@@ -347,9 +347,9 @@ pub(crate) fn frame_at(
 }
 
 pub(crate) struct QuantizedFrame {
-    width: u16,
-    indices: Vec<u8>,
-    palette: Vec<[u8; 4]>,
+    pub(crate) width: u16,
+    pub(crate) indices: Vec<u8>,
+    pub(crate) palette: Vec<[u8; 4]>,
 }
 
 pub(crate) fn quantize(pixels: &[u8], source_width: u16) -> QuantizedFrame {

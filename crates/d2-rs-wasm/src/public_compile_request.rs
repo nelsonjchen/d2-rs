@@ -587,7 +587,12 @@ fn render_option_fields(options: &Map<String, Value>) -> Map<String, Value> {
 }
 
 pub(super) fn validate_interval(value: Option<&Value>) -> Result<(), String> {
-    if value.and_then(Value::as_i64).is_some_and(|ms| ms < 0) {
+    // d2js/d2wasm/functions.go validateAnimateInterval. That file is
+    // js/wasm, where int is 32-bit, so math.MaxInt is 2147483647.
+    if value
+        .and_then(Value::as_i64)
+        .is_some_and(|ms| ms < 0 || ms > i32::MAX as i64)
+    {
         return Err("animateInterval must be non-negative and fit in the supported range".into());
     }
     Ok(())
@@ -792,5 +797,18 @@ mod tests {
         ] {
             assert_eq!(render_options(malformed).unwrap_err(), "invalid JSON input");
         }
+    }
+    #[test]
+    fn animate_interval_rejects_wasm_int_overflow() {
+        // js/wasm math.MaxInt is 2147483647 (d2js/d2wasm/functions.go:278).
+        assert!(super::validate_interval(None).is_ok());
+        assert!(super::validate_interval(Some(&json!(0))).is_ok());
+        assert!(super::validate_interval(Some(&json!(i32::MAX as i64))).is_ok());
+        let err = super::validate_interval(Some(&json!(i32::MAX as i64 + 1))).unwrap_err();
+        assert_eq!(
+            err,
+            "animateInterval must be non-negative and fit in the supported range"
+        );
+        assert!(super::validate_interval(Some(&json!(-1))).is_err());
     }
 }

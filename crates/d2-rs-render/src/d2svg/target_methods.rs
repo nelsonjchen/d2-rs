@@ -9,6 +9,7 @@ use super::shape::{self, Shape as _};
 use super::svgpath::get_stroke_dash_attributes;
 use super::svgtext::format_float;
 use crate::target::{TargetConnection, TargetDiagram, TargetShape};
+use std::collections::HashMap;
 
 pub(crate) const DEFAULT_ICON_SIZE: i64 = 32;
 pub(crate) const MAX_ICON_SIZE: i64 = 64;
@@ -70,6 +71,48 @@ impl TargetShape {
             .row_reveal
             .map_or(self.height, |reveal| reveal.full_height);
         height as f64 / (1 + self.columns.as_deref().unwrap_or_default().len()) as f64
+    }
+
+    /// Shape.PrimaryKeyLayout. A shared constraint cell when the key follows
+    /// row order and those cells have no individual constraints; otherwise
+    /// ordinals identify row membership and key order.
+    pub(crate) fn primary_key_layout(&self) -> SqlPrimaryKeyLayout {
+        let keys = self.primary_key.as_ref();
+        if keys.len() < 2 {
+            return SqlPrimaryKeyLayout::default();
+        }
+        let columns = self.columns.as_deref().unwrap_or_default();
+        let first = keys[0];
+        let mut shared = true;
+        for (ordinal, &row) in keys.iter().enumerate() {
+            if row < 0 || row as usize >= columns.len() {
+                return SqlPrimaryKeyLayout::default();
+            }
+            let constraints = columns[row as usize]
+                .constraint
+                .as_deref()
+                .map(<[_]>::len)
+                .unwrap_or(0);
+            if row != first + ordinal as i64 || constraints != 0 {
+                shared = false;
+            }
+        }
+        if shared {
+            return SqlPrimaryKeyLayout {
+                first,
+                count: keys.len() as i64,
+                label_width: self.primary_key_label_width,
+                ordinals: HashMap::new(),
+            };
+        }
+        let mut ordinals = HashMap::with_capacity(keys.len());
+        for (ordinal, &row) in keys.iter().enumerate() {
+            ordinals.insert(row, ordinal as i64 + 1);
+        }
+        SqlPrimaryKeyLayout {
+            ordinals,
+            ..SqlPrimaryKeyLayout::default()
+        }
     }
 
     pub(crate) fn rendered_stroke_width(&self) -> f64 {
@@ -656,5 +699,108 @@ impl TargetDiagram {
             }
         }
         Ok(corpus)
+    }
+}
+
+/// sqltable.go SQLPrimaryKeyLayout. Shared cells span consecutive rows;
+/// ordinals identify every other composite key.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SqlPrimaryKeyLayout {
+    first: i64,
+    count: i64,
+    label_width: i64,
+    ordinals: HashMap<i64, i64>,
+}
+
+impl SqlPrimaryKeyLayout {
+    /// Constraint text and the number of consecutive rows its cell occupies.
+    /// The empty portion of a shared cell is zero rows.
+    pub(crate) fn constraint(&self, index: i64, text: &str) -> (String, i64) {
+        if self.count != 0 && index >= self.first && index < self.first + self.count {
+            if index == self.first {
+                return ("PK".into(), self.count);
+            }
+            return (String::new(), 0);
+        }
+        if let Some(&ordinal) = self.ordinals.get(&index).filter(|ordinal| **ordinal != 0) {
+            let mut key = format!("PK\u{00B7}{ordinal}");
+            if !text.is_empty() {
+                key.push_str(", ");
+                key.push_str(text);
+            }
+            return (key, 1);
+        }
+        (text.to_owned(), 1)
+    }
+
+    /// DividerInset shortens only the dividers inside the shared constraint cell.
+    pub(crate) fn divider_inset(&self, index: i64, font_size: i64) -> f64 {
+        if index < self.first || index >= self.first + self.count - 1 {
+            return 0.0;
+        }
+        let width = if self.label_width == 0 {
+            // A target constructed directly can omit the measured width.
+            2 * font_size
+        } else {
+            self.label_width
+        };
+        i64_to_pad(width)
+    }
+}
+
+fn i64_to_pad(width: i64) -> f64 {
+    20.0 + width as f64
+}
+#[cfg(test)]
+mod tests {
+    use crate::target::TargetShape;
+
+    fn shape(value: serde_json::Value) -> TargetShape {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn primary_key_layout_matches_v0_10_1() {
+        // d2target/sqltable.go PrimaryKeyLayout, Constraint, DividerInset.
+        let shared = shape(serde_json::json!({
+            "type": "sql_table",
+            "primaryKey": [0, 1],
+            "columns": [{}, {}, {}],
+        }));
+        let layout = shared.primary_key_layout();
+        assert_eq!(layout.constraint(0, "FK"), ("PK".into(), 2));
+        assert_eq!(layout.constraint(1, "FK"), (String::new(), 0));
+        assert_eq!(layout.constraint(2, "FK"), ("FK".into(), 1));
+        assert_eq!(layout.divider_inset(0, 16), 52.0);
+        assert_eq!(layout.divider_inset(0, 0), 20.0);
+        assert_eq!(layout.divider_inset(1, 16), 0.0);
+
+        let labeled = shape(serde_json::json!({
+            "type": "sql_table",
+            "primaryKey": [0, 1],
+            "primaryKeyLabelWidth": 24,
+            "columns": [{}, {}],
+        }));
+        assert_eq!(labeled.primary_key_layout().divider_inset(0, 16), 44.0);
+
+        let ordinal = shape(serde_json::json!({
+            "type": "sql_table",
+            "primaryKey": [0, 2],
+            "columns": [{}, {}, {}],
+        }));
+        let layout = ordinal.primary_key_layout();
+        assert_eq!(layout.constraint(0, ""), ("PK\u{00B7}1".into(), 1));
+        assert_eq!(layout.constraint(1, ""), (String::new(), 1));
+        assert_eq!(layout.constraint(2, ""), ("PK\u{00B7}2".into(), 1));
+
+        let blocked = shape(serde_json::json!({
+            "type": "sql_table",
+            "primaryKey": [0, 1],
+            "columns": [{"constraint": ["foreign_key"]}, {}],
+        }));
+        assert_eq!(
+            blocked.primary_key_layout().constraint(0, "FK"),
+            ("PK\u{00B7}1, FK".into(), 1)
+        );
     }
 }

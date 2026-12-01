@@ -10,6 +10,9 @@ use std::collections::HashMap;
 pub struct NodeId(pub usize);
 #[derive(Clone, Debug, Default)]
 pub struct RefContext {
+    /// Set on a file-root playback key that arrived through a board import.
+    /// d2ir.markImportedPlaybackRoot (compile.go).
+    pub imported_playback_root: bool,
     pub edge: Option<Shared<ast::Edge>>,
     pub key: Option<Shared<ast::Key>>,
     pub scope: Option<Shared<ast::Map>>,

@@ -41,9 +41,9 @@ pub(super) fn quote_rune(r: char) -> String {
 }
 impl<R: RuneReader> Parser<R> {
     pub fn parse_value(&mut self) -> ValueBox {
-        self.parse_value_in(false)
+        self.parse_value_in(StringContext::default())
     }
-    fn parse_value_in(&mut self, in_array: bool) -> ValueBox {
+    pub(super) fn parse_value_in(&mut self, context: StringContext) -> ValueBox {
         let (r, newlines) = self.peek_not_space();
         if r.is_none() || newlines > 0 {
             self.rewind();
@@ -66,17 +66,14 @@ impl<R: RuneReader> Parser<R> {
             }
             '@' => {
                 return ValueBox {
-                    import: Some(Shared::new(self.parse_import_in(false, in_array))),
+                    import: Some(Shared::new(self.parse_import_in(false, context.in_array))),
                     ..Default::default()
                 };
             }
             _ => {}
         }
         self.replay(r);
-        let strings = self.parse_string_in(StringContext {
-            in_array,
-            ..Default::default()
-        });
+        let strings = self.parse_string_in(context);
         if strings.double_quoted_string.is_some() {
             return ValueBox {
                 double_quoted_string: strings.double_quoted_string,
@@ -335,7 +332,10 @@ impl<R: RuneReader> Parser<R> {
                 ArrayNodeBox::from_child(special.unbox())
             } else {
                 self.replay(r);
-                let value = self.parse_value_in(true);
+                let value = self.parse_value_in(StringContext {
+                    in_array: true,
+                    ..Default::default()
+                });
                 if let Some(unquoted) = &value.unquoted_string {
                     let unquoted = unquoted.read();
                     let substitution = unquoted

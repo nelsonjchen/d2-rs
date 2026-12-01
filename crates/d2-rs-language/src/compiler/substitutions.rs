@@ -1,5 +1,69 @@
+fn markdown_reference_end(s: &[u8], start: usize) -> (usize, usize) {
+    let mut quote = 0u8;
+    let mut segment_start = true;
+    let mut i = start;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'\n' {
+            return (0, i + 1);
+        }
+        if c == b'\\' && quote != b'\'' {
+            i += 2;
+            segment_start = false;
+            continue;
+        }
+        if quote != 0 {
+            if c == quote {
+                if quote == b'\'' && i + 1 < s.len() && s[i + 1] == b'\'' {
+                    i += 1;
+                } else {
+                    quote = 0;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'}' => return (i + 1, i + 1),
+            b'{' => {
+                if i > start && s[i - 1] == b'$' {
+                    return (0, i - 1);
+                }
+                return (0, i + 1);
+            }
+            b'.' => segment_start = true,
+            b'"' | b'\'' => {
+                if segment_start {
+                    quote = c;
+                }
+                segment_start = false;
+            }
+            _ => {
+                if segment_start {
+                    let (ch, size) = decode_markdown_rune(&s[i..]);
+                    segment_start = ch.is_whitespace();
+                    i += size.max(1) - 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    (0, s.len())
+}
+fn decode_markdown_rune(bytes: &[u8]) -> (char, usize) {
+    let width = bytes.len().min(4);
+    for n in (1..=width).rev() {
+        if let Ok(text) = std::str::from_utf8(&bytes[..n])
+            && let Some(ch) = text.chars().next()
+            && ch.len_utf8() == n
+        {
+            return (ch, n);
+        }
+    }
+    ('\u{FFFD}', 1)
+}
 // SPDX-License-Identifier: MPL-2.0
-//! Scope lookup and IR substitution from pinned d2ir/compile.go.
+// Scope lookup and IR substitution from pinned d2ir/compile.go.
 use super::{
     Compiler, edge_creation::error, substitution_maps::SpreadSite, tween::step_scope_count,
 };
@@ -73,7 +137,6 @@ struct SubstitutionFrame {
     // Go `missing`: an imported module leaves unresolved references for its
     // importer and keeps the boxes it did bind.
     missing: bool,
-    imported_step: bool,
 }
 
 enum VariableRead {
@@ -155,6 +218,7 @@ impl Compiler {
     fn collect_markdown_variables(
         &mut self,
         map: NodeId,
+        prefix: &str,
         variables: &mut BTreeMap<String, String>,
         seen: &mut HashSet<NodeId>,
         source: Option<&ast::Child>,
@@ -169,28 +233,34 @@ impl Compiler {
             let Node::Field(f) = self.arena.node(field) else {
                 unreachable!()
             };
+            // d2ir collectVariables: a field with neither a primary nor a map
+            // contributes no name. The first spelling wins; nested maps keep
+            // the primary and still walk children (`key}tail.child`).
+            if f.name.unbox().is_none() || (f.primary.is_none() && self.arena.map(field).is_none())
+            {
+                continue;
+            }
             let name = f.name.scalar_string();
-            if let Some(primary) = f.primary
+            let primary = f.primary;
+            let child = self.arena.map(field);
+            if !self.reserve_variable(source, (prefix.len() + name.len() + 3) as u64) {
+                return;
+            }
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}{name}")
+            };
+            if let Some(primary) = primary
                 && let Node::Scalar(s) = self.arena.node(primary)
             {
-                let value = s.value.clone();
-                if !self.reserve_variable(source, name.len() as u64 + 3) {
-                    return;
-                }
-                variables.insert(name, value.scalar_string());
-            } else if let Some(map) = self.arena.map(field) {
-                let mut nested = BTreeMap::new();
-                self.collect_markdown_variables(map, &mut nested, seen, source);
-                if self.stopped() {
-                    return;
-                }
-                for (key, value) in nested {
-                    if !self.reserve_variable(source, (name.len() + key.len() + 4) as u64) {
-                        return;
-                    }
-                    variables.insert(format!("{name}.{key}"), value);
-                }
-                self.collect_markdown_variables(map, variables, seen, source);
+                variables
+                    .entry(path.clone())
+                    .or_insert_with(|| s.value.scalar_string());
+            }
+            if let Some(child) = child {
+                let nested = format!("{path}.");
+                self.collect_markdown_variables(child, &nested, variables, seen, source);
                 if self.stopped() {
                     return;
                 }
@@ -728,11 +798,11 @@ impl Compiler {
         } else {
             None
         };
-        self.save_tween_binding(primary, &value, vars.maps());
-        let module = self.tweens.sample_scopes.get(&primary);
-        let imported_step = module.is_some()
-            || (self.import_state.stack.len() > 1 && self.arena.tween_origin(primary).is_some());
-        let vars = if let Some(module) = module {
+        self.save_tween_binding(node, primary, &value, vars.maps());
+        let vars = if let Some(scopes) = self.tweens.template_scopes.get(&primary) {
+            // d2ir resolveSubstitutions: sampledTemplateScopes replaces the stack.
+            VariableScopes::new(scopes.to_vec())
+        } else if let Some(module) = self.tweens.sample_scopes.get(&primary) {
             let scopes = vars.maps();
             let live = step_scope_count(&self.arena, scopes).unwrap_or(0);
             let mut restored = Vec::with_capacity(scopes.len() + module.len());
@@ -754,7 +824,6 @@ impl Compiler {
             errors_before: self.errors.len(),
             subbed: false,
             missing: false,
-            imported_step,
         })
     }
 
@@ -763,21 +832,14 @@ impl Compiler {
         vars: &[NodeId],
         node: NodeId,
         block: &Shared<ast::BlockString>,
-        imported_step: bool,
     ) {
         let source = self.arena.last_ref(node).and_then(|r| r.ast());
         let mut variables = BTreeMap::new();
         let mut seen = HashSet::new();
-        // Imported step scopes take precedence over module and caller
-        // scopes. This collector replaces any entries it has already seen.
-        if imported_step {
-            for scope in vars.iter().rev() {
-                self.collect_markdown_variables(*scope, &mut variables, &mut seen, source.as_ref());
-            }
-        } else {
-            for scope in vars {
-                self.collect_markdown_variables(*scope, &mut variables, &mut seen, source.as_ref());
-            }
+        // Innermost scope first. or_insert keeps that spelling; an imported
+        // step does not walk the stack backwards and overwrite it.
+        for scope in vars {
+            self.collect_markdown_variables(*scope, "", &mut variables, &mut seen, source.as_ref());
         }
         if self.stopped() {
             return;
@@ -983,7 +1045,92 @@ impl Compiler {
                 }
             }
         }
+        self.pending_markdown_reference(vars, node, block, text, state)
+    }
+    /// A case-folded, spaced, or quoted `${key}` is not the collected bytes.
+    /// Suspend when the substituter would read a field that still has an
+    /// unresolved substitution (d2ir/markdown.go readVariable).
+    fn pending_markdown_reference(
+        &mut self,
+        vars: &[NodeId],
+        node: NodeId,
+        block: &Shared<ast::BlockString>,
+        text: &[u8],
+        state: &SubstitutionState,
+    ) -> Result<(), VariableRead> {
+        let mut i = 0;
+        while i < text.len() {
+            if i + 1 < text.len() && text[i] == b'$' && text[i + 1] == b'{' {
+                let (end, next) = markdown_reference_end(text, i + 2);
+                if end > i + 2
+                    && let Some((field, scope)) =
+                        self.unresolved_markdown_key(vars, node, &text[i + 2..end - 1], state)?
+                {
+                    return Err(VariableRead::Pending {
+                        field,
+                        scope,
+                        source: ast::Child::Block(block.clone()),
+                    });
+                }
+                i = next;
+                continue;
+            }
+            i += 1;
+        }
         Ok(())
+    }
+    fn unresolved_markdown_key(
+        &mut self,
+        vars: &[NodeId],
+        node: NodeId,
+        key: &[u8],
+        state: &SubstitutionState,
+    ) -> Result<Option<(NodeId, usize)>, VariableRead> {
+        let mut token = b"${".to_vec();
+        token.extend_from_slice(key);
+        token.push(b'}');
+        let Ok(ast::Child::Unquoted(parsed)) = crate::parse::parse_value(&token) else {
+            return Ok(None);
+        };
+        let sub = {
+            let parsed = parsed.read();
+            let Some(sub) = parsed
+                .value
+                .as_ref()
+                .filter(|slots| slots.iter().count() == 1)
+                .and_then(|slots| slots.iter().next())
+                .and_then(|slot| slot.read().substitution.clone())
+            else {
+                return Ok(None);
+            };
+            sub
+        };
+        for fallback in [false, true] {
+            for (scope, &map) in vars.iter().enumerate() {
+                let field = match self.lookup_substitution(map, node, &sub, scope, None, fallback) {
+                    Ok(Some(field)) => field,
+                    Ok(None) => continue,
+                    Err(err) => return Err(err),
+                };
+                if field == node {
+                    return Ok(None);
+                }
+                let Some(primary) = self.arena.primary(field) else {
+                    return Ok(None);
+                };
+                if state.scalars.contains_key(&primary) {
+                    return Ok(None);
+                }
+                let Node::Scalar(scalar) = self.arena.node(primary) else {
+                    return Ok(None);
+                };
+                if scalar_has_substitution(&scalar.value) {
+                    return Ok(Some((field, scope)));
+                }
+                return Ok(None);
+            }
+        }
+        Ok(None)
     }
 
     fn continue_substitution(
@@ -998,7 +1145,7 @@ impl Compiler {
             // Go resolveMarkdown reads each referenced binding with
             // readVariable, which first resolves a forward declaration.
             self.markdown_pending_binding(vars, node, block, state)?;
-            self.resolve_block_substitutions(vars, node, block, frame.imported_step);
+            self.resolve_block_substitutions(vars, node, block);
             return Ok(());
         }
         let Some(slots) = &frame.slots else {

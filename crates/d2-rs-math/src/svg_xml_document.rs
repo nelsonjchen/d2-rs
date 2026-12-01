@@ -25,6 +25,10 @@ pub struct Document {
     pub elements: Vec<Element>,
     pub ids: BTreeMap<String, usize>,
     pub counts: [usize; 4],
+    /// Set when an animation names opacity, display, or visibility. Omitted
+    /// from v0.9 fixture JSON; serde default keeps those comparisons stable.
+    #[serde(default)]
+    pub has_visibility_animation: bool,
 }
 impl Document {
     /// Count authored ID declarations, including ambiguous repetitions.
@@ -436,6 +440,7 @@ fn parse_decoded(
         elements: Vec::new(),
         ids: BTreeMap::new(),
         counts: [0; 4],
+        has_visibility_animation: false,
     };
     let mut declared_ids = 0;
     let mut state = State::default();
@@ -564,7 +569,40 @@ fn parse_decoded(
                 }
                 let parent = stack.last().copied();
                 if let Some(parent) = parent {
-                    document.elements[parent].children.push(index);
+                    let parent_name = document.elements[parent].name.clone();
+                    if is_animation(&parent_name) {
+                        if name == "title" || name == "desc" {
+                            for attribute in &attributes.order {
+                                if attribute != "id" {
+                                    return Err(error(format!(
+                                        "element <{name}> has unsupported attribute {:?}",
+                                        display_name(attribute)
+                                    )));
+                                }
+                            }
+                        } else if name != "mpath" || parent_name != "animateMotion" {
+                            return Err(error(format!(
+                                "animation element <{parent_name}> has unsupported child <{name}>"
+                            )));
+                        }
+                    }
+                    if matches!(parent_name.as_str(), "title" | "desc" | "dc:title") {
+                        return Err(error(format!(
+                            "non-rendering element <{parent_name}> cannot contain child elements"
+                        )));
+                    }
+                    if is_animation(&name) {
+                        validate_animation(
+                            source,
+                            &name,
+                            &attributes,
+                            parent,
+                            &mut document,
+                            cancel,
+                        )?;
+                    } else {
+                        document.elements[parent].children.push(index);
+                    }
                 }
                 document.elements.push(Element {
                     name,
@@ -635,7 +673,7 @@ fn parse_decoded(
                     .last()
                     .is_some_and(|&index| document.elements[index].name == "style")
                 {
-                    return Err(error("CSS comments in <style> are unsupported".into()));
+                    return Err(error("XML comments in <style> are unsupported".into()));
                 }
                 declaration_allowed = false;
             }
@@ -693,6 +731,201 @@ fn parse_decoded(
     document.counts[1] = state.attributes;
     document.counts[2] = state.attribute_bytes;
     Ok(document)
+}
+fn is_animation(name: &str) -> bool {
+    matches!(
+        name,
+        "animate" | "animateColor" | "animateTransform" | "animateMotion" | "set" | "mpath"
+    )
+}
+fn display_name(name: &str) -> &str {
+    if name.len() > 64 {
+        "<oversized-name>"
+    } else {
+        name
+    }
+}
+fn animation_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "id" | "href"
+            | "attributeName"
+            | "attributeType"
+            | "type"
+            | "begin"
+            | "dur"
+            | "end"
+            | "min"
+            | "max"
+            | "restart"
+            | "repeatCount"
+            | "repeatDur"
+            | "fill"
+            | "calcMode"
+            | "values"
+            | "keyTimes"
+            | "keySplines"
+            | "from"
+            | "to"
+            | "by"
+            | "additive"
+            | "accumulate"
+            | "path"
+            | "keyPoints"
+            | "rotate"
+    )
+}
+/// import.go StartElement animation branch plus boilerplate.go validateAnimation.
+fn validate_animation(
+    source: &str,
+    name: &str,
+    attributes: &Attributes,
+    parent: usize,
+    document: &mut Document,
+    cancel: Option<&d2_rs_core::CancellationToken>,
+) -> Result<(), String> {
+    let error = |reason: String| format!("d2svgimport: {source}: {reason}");
+    if name == "mpath" && document.elements[parent].name != "animateMotion" {
+        return Err(error("<mpath> must be a child of <animateMotion>".into()));
+    }
+    for attribute in &attributes.order {
+        if !animation_attribute(attribute)
+            || (name == "mpath" && attribute != "href" && attribute != "id")
+        {
+            return Err(error(format!(
+                "element <{name}> has unsupported attribute {:?}",
+                display_name(attribute)
+            )));
+        }
+    }
+    if attributes.values.contains_key("href") || name == "mpath" {
+        let href = attributes
+            .values
+            .get("href")
+            .map(String::as_str)
+            .unwrap_or("");
+        let Some(id) = href.strip_prefix('#') else {
+            return Err(error(format!(
+                "element <{name}> href must be one local #id reference"
+            )));
+        };
+        if !super::svg_xml_admission::valid_id(id, cancel)? {
+            return Err(error(format!(
+                "element <{name}> href must be one local #id reference"
+            )));
+        }
+    }
+    let attribute_name = attributes
+        .values
+        .get("attributeName")
+        .map(String::as_str)
+        .unwrap_or("");
+    if matches!(attribute_name, "opacity" | "display" | "visibility") {
+        document.has_visibility_animation = true;
+    }
+    let base = document.elements[parent]
+        .attributes
+        .values
+        .get(attribute_name)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(to) = reveal(name, attribute_name, &base, &attributes.values) {
+        document.elements[parent]
+            .attributes
+            .values
+            .insert(attribute_name.to_owned(), to);
+    }
+    Ok(())
+}
+/// svgposter.Reveal. A direct unconditional reveal replaces the parent's
+/// presentation attribute; every other SMIL keeps the authored base.
+fn reveal(
+    element: &str,
+    attribute: &str,
+    base: &str,
+    attrs: &BTreeMap<String, String>,
+) -> Option<String> {
+    let attr = |key: &str| attrs.get(key).map(String::as_str).unwrap_or("");
+    if !attr("href").is_empty()
+        || (element != "set" && (element != "animate" || attr("fill").trim() != "freeze"))
+    {
+        return None;
+    }
+    match attr("begin").trim() {
+        "" | "0" | "0s" | "0ms" => {}
+        _ => return None,
+    }
+    if attr("repeatCount").trim() == "indefinite" || attr("repeatDur").trim() == "indefinite" {
+        return None;
+    }
+    let values = attr("values").trim();
+    let to = if element == "animate" && !values.is_empty() {
+        last_smil_value(values)
+    } else {
+        attr("to").trim().to_owned()
+    };
+    let base = base.trim();
+    match attribute {
+        "opacity" => {
+            let start = base.parse::<f64>().ok()?;
+            let end = to.parse::<f64>().ok()?;
+            if start == 0.0 && end > 0.0 && end <= 1.0 {
+                Some(format_g(end))
+            } else {
+                None
+            }
+        }
+        "visibility" if (base == "hidden" || base == "collapse") && to == "visible" => Some(to),
+        "display" if base == "none" && (to == "inline" || to == "block") => Some(to),
+        _ => None,
+    }
+}
+fn last_smil_value(values: &str) -> String {
+    let trimmed = values.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let start = trimmed.rfind(';').map(|index| index + 1).unwrap_or(0);
+    trimmed[start..].trim().to_owned()
+}
+/// strconv.FormatFloat(v, 'g', -1, 64) for the (0, 1] reveal endpoint.
+fn format_g(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let sci = format!("{value:e}");
+    let (mantissa, exp) = sci.split_once('e').expect("scientific float");
+    let exp: i32 = exp.parse().expect("float exponent");
+    let digits: String = mantissa
+        .chars()
+        .filter(|c| *c != '.' && *c != '-')
+        .collect();
+    let mut out = String::new();
+    if !(-4..6).contains(&exp) {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        out.push(if exp < 0 { '-' } else { '+' });
+        out.push_str(&format!("{:02}", exp.abs()));
+    } else if exp >= 0 {
+        let int_len = exp as usize + 1;
+        if digits.len() <= int_len {
+            out.push_str(&digits);
+            out.extend(std::iter::repeat_n('0', int_len - digits.len()));
+        } else {
+            out.push_str(&digits[..int_len]);
+            out.push('.');
+            out.push_str(&digits[int_len..]);
+        }
+    } else {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-exp - 1) as usize));
+        out.push_str(&digits);
+    }
+    out
 }
 fn text_event(
     document: &mut Document,

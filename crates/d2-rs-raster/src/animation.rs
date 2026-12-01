@@ -25,6 +25,9 @@ pub fn animation_value_at(track: &Track, time: i64) -> Result<AnimationValue, St
     if track.duration <= 0 {
         return Err("d2scene: animation duration must be positive".into());
     }
+    if track.phase < 0 || track.phase >= track.duration {
+        return Err("d2scene: animation phase must be within its duration".into());
+    }
     let keyframes = track.keyframes.as_deref().unwrap_or_default();
     if keyframes.is_empty() {
         return Err("d2scene: animation has no keyframes".into());
@@ -61,15 +64,24 @@ pub fn animation_value_at(track: &Track, time: i64) -> Result<AnimationValue, St
     }
     let first = &keyframes[0];
     let last = &keyframes[keyframes.len() - 1];
-    if time <= track.delay {
+    // animation_value.go: a zero phase at the delay still holds the first
+    // keyframe. A positive phase samples the shifted local time instead.
+    if time < track.delay || (time == track.delay && track.phase == 0) {
         return Ok(first.value);
     }
     let mut local = time - track.delay;
-    if !track.repeat && local >= track.duration {
-        return Ok(last.value);
-    }
-    if track.repeat {
+    if !track.repeat {
+        if local >= track.duration - track.phase {
+            return Ok(last.value);
+        }
+        local += track.phase;
+    } else {
         local %= track.duration;
+        if local >= track.duration - track.phase {
+            local -= track.duration - track.phase;
+        } else {
+            local += track.phase;
+        }
     }
     let progress = local as f64 / track.duration as f64;
     if progress <= first.offset {
@@ -260,4 +272,74 @@ fn interpolate_renderer_animation_color(left: Nrgba, right: Nrgba, value: f64) -
         channel(left.b, right.b),
         channel(left.a, right.a),
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2_rs_scene::{AnimationProperty, AnimationValue, AnimationValueKind, Keyframe, Track};
+
+    fn opacity_track(phase: i64, repeat: bool) -> Track {
+        Track {
+            property: AnimationProperty::OPACITY,
+            duration: 1_000_000_000,
+            phase,
+            repeat,
+            keyframes: Some(vec![
+                Keyframe {
+                    offset: 0.0,
+                    value: AnimationValue {
+                        kind: AnimationValueKind::NUMBER,
+                        number: 0.0,
+                        ..AnimationValue::default()
+                    },
+                    ..Keyframe::default()
+                },
+                Keyframe {
+                    offset: 0.5,
+                    value: AnimationValue {
+                        kind: AnimationValueKind::NUMBER,
+                        number: 40.0,
+                        ..AnimationValue::default()
+                    },
+                    ..Keyframe::default()
+                },
+                Keyframe {
+                    offset: 1.0,
+                    value: AnimationValue {
+                        kind: AnimationValueKind::NUMBER,
+                        number: 100.0,
+                        ..AnimationValue::default()
+                    },
+                    ..Keyframe::default()
+                },
+            ]),
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn phase_samples_match_v0_10_1() {
+        // d2raster/animation_value.go animationValueAt, printed from the
+        // v0.10.1 package for this track (0 -> 40 at 0.5 -> 100).
+        let cases = [
+            (0, 0, false, 0.0),
+            (0, 400_000_000, false, 32.0),
+            (200_000_000, 0, false, 16.0),
+            (200_000_000, 400_000_000, false, 52.0),
+            (1_000_000_000, 200_000_000, false, 100.0),
+            (700_000_000, 400_000_000, false, 100.0),
+            (1_500_000_000, 400_000_000, true, 88.0),
+            (0, 400_000_000, true, 32.0),
+            (-1, 0, false, 0.0),
+        ];
+        for (time, phase, repeat, want) in cases {
+            let got = animation_value_at(&opacity_track(phase, repeat), time).unwrap();
+            assert_eq!(
+                got.number, want,
+                "time={time} phase={phase} repeat={repeat}"
+            );
+        }
+        let err = animation_value_at(&opacity_track(1_000_000_000, false), 0).unwrap_err();
+        assert_eq!(err, "d2scene: animation phase must be within its duration");
+    }
 }

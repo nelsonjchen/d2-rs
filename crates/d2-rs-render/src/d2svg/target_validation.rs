@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Port of d2target/render_validation.go at master 6a7b48378. Validate the
+//! Port of d2target/render_validation.go at D2 v0.10.1. Validate the
 //! entire owned target tree before recursive hashing or geometry evaluation.
 use super::{label::Position, svgpath};
 use crate::target::{TargetConnection, TargetDiagram, TargetMotionBox, TargetShape, TargetText};
@@ -108,8 +108,8 @@ pub(crate) fn validate(root: &TargetDiagram) -> Result<(), String> {
                         ));
                     }
                     board_count += 1;
-                    if board_count > 4096 {
-                        return Err("render target board tree exceeds 4096 total boards".into());
+                    if board_count > 16_384 {
+                        return Err("render target board tree exceeds 16384 total boards".into());
                     }
                     stack.push((child, path, depth + 1));
                 }
@@ -321,6 +321,67 @@ fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
             "rowReveal",
             format!("{reveal:?}"),
             "must describe rows within a growing SQL table",
+        ));
+    }
+    if !s.primary_key.is_empty() {
+        let columns = s.columns.as_deref().unwrap_or_default();
+        if s.shape_type != "sql_table"
+            || s.primary_key.len() < 2
+            || s.primary_key.len() > columns.len()
+        {
+            return Err(invalid(
+                path,
+                "primaryKey length",
+                s.primary_key.len(),
+                "must contain at least two distinct SQL table column indices",
+            ));
+        }
+        let mut seen = vec![false; columns.len()];
+        for &index in s.primary_key.iter() {
+            let Some(slot) = usize::try_from(index)
+                .ok()
+                .filter(|slot| *slot < columns.len())
+            else {
+                return Err(invalid(
+                    path,
+                    "primaryKey index",
+                    index,
+                    "must name a distinct SQL table column in range",
+                ));
+            };
+            if seen[slot] {
+                return Err(invalid(
+                    path,
+                    "primaryKey index",
+                    index,
+                    "must name a distinct SQL table column in range",
+                ));
+            }
+            seen[slot] = true;
+        }
+        for column in columns {
+            if column
+                .constraint
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|constraint| matches!(constraint.as_str(), "primary-key" | "primary_key"))
+            {
+                return Err(invalid(
+                    path,
+                    "primaryKey",
+                    &column.name.label,
+                    "cannot be used with a primary-key column constraint",
+                ));
+            }
+        }
+    }
+    if s.primary_key_label_width < 0 {
+        return Err(invalid(
+            path,
+            "primaryKeyLabelWidth",
+            s.primary_key_label_width,
+            "must be non-negative",
         ));
     }
     if let Some(t) = &s.sketch_fill_transition {
@@ -640,4 +701,53 @@ fn validate_connection(c: &TargetConnection, path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn diagram(shape: serde_json::Value) -> TargetDiagram {
+        serde_json::from_value(serde_json::json!({"shapes": [shape]})).unwrap()
+    }
+
+    #[test]
+    fn primary_key_validation_matches_v0_10_1() {
+        let short = diagram(serde_json::json!({
+            "type": "sql_table",
+            "primaryKey": [0],
+            "columns": [{}, {}],
+        }));
+        assert_eq!(
+            validate(&short).unwrap_err(),
+            "render target root.shapes[0].primaryKey length has invalid value 1: must contain at least two distinct SQL table column indices"
+        );
+        let constrained = diagram(serde_json::json!({
+            "type": "sql_table",
+            "primaryKey": [0, 1],
+            "columns": [{"name": {"label": "id"}, "constraint": ["primary_key"]}, {}],
+        }));
+        assert_eq!(
+            validate(&constrained).unwrap_err(),
+            "render target root.shapes[0].primaryKey has invalid value id: cannot be used with a primary-key column constraint"
+        );
+        let negative = diagram(serde_json::json!({
+            "type": "sql_table",
+            "primaryKey": [0, 1],
+            "primaryKeyLabelWidth": -1,
+            "columns": [{}, {}],
+        }));
+        assert_eq!(
+            validate(&negative).unwrap_err(),
+            "render target root.shapes[0].primaryKeyLabelWidth has invalid value -1: must be non-negative"
+        );
+        let ok = diagram(serde_json::json!({
+            "type": "sql_table",
+            "primaryKey": [0, 1],
+            "columns": [{}, {}],
+            "width": 80,
+            "height": 40,
+        }));
+        assert_eq!(validate(&ok), Ok(()));
+    }
 }

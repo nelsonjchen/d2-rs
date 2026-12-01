@@ -246,6 +246,7 @@ pub fn evaluate(arena: &mut Arena, nodes: &[NodeId], root: NodeId, config: &str)
             context: Some(contexts[[0, 1, 4][i]].clone()),
             applied_fields: sets(0),
             applied_edges: sets(1),
+            in_glob_value: false,
         };
     }
     for (i, id) in maps.iter().enumerate() {

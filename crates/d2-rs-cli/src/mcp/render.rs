@@ -70,7 +70,7 @@ fn draw(
     };
     let target_name = if target.is_empty() { "root" } else { target };
     let selected = compiler::resolve_board_target(compiled, root, target).ok();
-    let board_targets = compiler::board_targets(compiled, root);
+    let board_targets = compiler::board_target_labels(compiled, root);
     let checkpoint = compiled.variable_expansion_usage().1;
     let folder = match selected {
         Some(board) => {
@@ -245,6 +245,8 @@ fn draw(
 
     let source_args = [format!("--path={}", source.path)];
     let _files = cli::LocalFilesScope::with_policy(server.files.clone());
+    // d2cli/mcp_render.go: includeAppendix is ResolveForceAppendix.
+    let include_appendix = config.force_appendix == Some(true);
     let svg = |appendix| -> Result<Vec<u8>, String> {
         let svg = d2_rs_render::render_d2svg_with_source_config(
             &graph,
@@ -311,10 +313,13 @@ fn draw(
             json!({"type":"image","data":base64::engine::general_purpose::STANDARD.encode(png.bytes),"mimeType":"image/png"})
         }
         "svg" => {
-            let (svg, errors) = cli::imgbundler_cli::bundle(&source_args, true, &svg(false)?);
+            let (svg, errors) =
+                cli::imgbundler_cli::bundle(&source_args, true, &svg(include_appendix)?);
             if !errors.is_empty() {
+                // BundleWithResolver's error is already "failed to bundle images:".
+                // Go prefixes one "could not bundle images:".
                 warnings.push(format!(
-                    "could not bundle images: failed to bundle images: {}",
+                    "could not bundle images: {}",
                     cli::report_asset_failures(&errors)
                 ));
             }
@@ -329,7 +334,7 @@ fn draw(
     };
 
     if server.ui && format != "svg" {
-        let bundled = svg(format == "png").and_then(|svg| {
+        let bundled = svg(format == "png" || include_appendix).and_then(|svg| {
             if svg.len() > PREVIEW_BYTES {
                 return Ok(None);
             }

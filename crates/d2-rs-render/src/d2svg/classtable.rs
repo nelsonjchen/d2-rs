@@ -47,8 +47,8 @@ pub(crate) fn constraint_abbr(column: &TargetSqlColumn) -> String {
         .iter()
         .flatten()
         .map(|c| match c.as_str() {
-            "primary_key" => "PK",
-            "foreign_key" => "FK",
+            "primary_key" | "primary-key" => "PK",
+            "foreign_key" | "foreign-key" => "FK",
             "unique" => "UNQ",
             other => other,
         })
@@ -155,7 +155,7 @@ fn icon(w: &mut String, s: &TargetShape, b: &geo::Box) -> Result<(), String> {
         let tl = position.get_point_on_box(b, label::PADDING, size as f64, size as f64);
         write!(
             w,
-            r#"<image href="{}" x="{}" y="{}" width="{size}" height="{size}" />"#,
+            r#"<image href="{}" x="{}" y="{}" width="{size}" height="{size}"/>"#,
             super::markup::escape_attribute(crate::target::url(url)),
             format_float(tl.x),
             format_float(tl.y)
@@ -366,6 +366,7 @@ pub(crate) fn draw_table(
         .max(0) as f64;
     let mut row = geo::Box::new(Point::new(b.top_left.x, b.top_left.y), b.width, row_height);
     row.top_left.y += header.height;
+    let key_layout = s.primary_key_layout();
     for (index, column) in columns.iter().enumerate() {
         if revealing && bottom <= row.top_left.y {
             break;
@@ -387,12 +388,15 @@ pub(crate) fn draw_table(
             )
             .unwrap();
         }
+        let (constraint, span) = key_layout.constraint(index as i64, &constraint_abbr(column));
+        let constraint_offset = row_height * (span - 1).max(0) as f64 / 2.0;
         w.push_str(&table_row(
             s,
             &row,
             &column.name.label,
             &column.type_text.label,
-            &constraint_abbr(column),
+            &constraint,
+            constraint_offset,
             font_size,
             longest_name,
             theme,
@@ -412,9 +416,18 @@ pub(crate) fn draw_table(
         } else {
             0.0
         };
+        let last = moving_edge || index + 1 == columns.len();
+        let right_inset = if last {
+            inset
+        } else {
+            inset.max(key_layout.divider_inset(index as i64, s.font_size))
+        };
         let mut line = ThemableElement::new("line", theme);
         (line.x1, line.y1) = (row.top_left.x + inset, row.top_left.y);
-        (line.x2, line.y2) = (row.top_left.x + row.width - inset, row.top_left.y);
+        (line.x2, line.y2) = (
+            (row.top_left.x + row.width - right_inset).max(line.x1),
+            row.top_left.y,
+        );
         line.stroke.clone_from(&s.fill);
         line.style = "stroke-width:2".into();
         w.push_str(&line.render());
@@ -433,6 +446,7 @@ fn table_row(
     name: &str,
     type_text: &str,
     constraint: &str,
+    constraint_offset: f64,
     font_size: f64,
     longest_name: f64,
     theme: Option<&Theme>,
@@ -451,9 +465,41 @@ fn table_row(
     text.content = escape_text(type_text);
     out += &text.render();
     text.x = b.top_left.x + (b.width - NAME_PADDING);
+    text.y += constraint_offset;
     text.fill.clone_from(&s.secondary_accent_color);
     text.style = format!("text-anchor:end;font-size:{}px", go_v(font_size));
     text.set_text(constraint);
     out += &text.render();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_primary_key_matches_v0_10_1_table() {
+        // d2svg/table.go drawTable: a shared key is one centered "PK" and the
+        // divider inside that cell stops before the badge. 200x90, font 16,
+        // two columns: row height 30, DividerInset(0, 16) = 52, so x2 is 148.
+        let shape: TargetShape = serde_json::from_value(serde_json::json!({
+            "type": "sql_table",
+            "width": 200,
+            "height": 90,
+            "fontSize": 16,
+            "fill": "#fff",
+            "stroke": "#000",
+            "primaryKey": [0, 1],
+            "columns": [
+                {"name": {"label": "id"}, "type": {"label": "int"}},
+                {"name": {"label": "name"}, "type": {"label": "text"}}
+            ]
+        }))
+        .unwrap();
+        let mut svg = String::new();
+        draw_table(&mut svg, "h", &shape, None).unwrap();
+        assert!(svg.contains(">PK<"), "{svg}");
+        assert!(!svg.contains("PK\u{00B7}"), "{svg}");
+        assert!(svg.contains("x2=\"148\""), "{svg}");
+    }
 }

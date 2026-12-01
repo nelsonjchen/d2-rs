@@ -221,6 +221,77 @@ fn imported_actor_references_keep_each_lexical_parent_scope() {
 }
 
 #[test]
+fn class_and_sql_table_sequence_fields_compile_onto_the_actor() {
+    // d2graph.EnsureChild returns the object once compileClass or
+    // compileSQLTable has set Children to nil. A nested sequence edge or
+    // note that resolves through that actor must not become a child object.
+    // The note's reference stays on the actor so the nested sequence is a
+    // group, matching Go's infinity error rather than an actor rejection.
+    let cases = [
+        (
+            "shape: sequence_diagram\na: {shape: class}\nk9seq: {\n  shape: sequence_diagram\n  a.t -> a.t: loop\n}\n",
+            true,
+        ),
+        (
+            "shape: sequence_diagram\na: {shape: sql_table}\nk9seq: {\n  shape: sequence_diagram\n  a.t -> a.t: loop\n}\n",
+            true,
+        ),
+        (
+            "shape: sequence_diagram\na: {shape: class}\nk9seq: {\n  shape: sequence_diagram\n  a.\"after\"\n}\n",
+            false,
+        ),
+    ];
+    for (source, expect_edge) in cases {
+        let parsed = parse("class-span.d2", source.as_bytes(), None);
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let (compiler, root) = compiler::compile_ir(Shared::new(parsed.map)).unwrap();
+        let graph = compiler::lower_graph(&compiler, root).unwrap();
+        let ids: Vec<_> = graph
+            .nodes()
+            .map(|(_, node)| node.external_id.clone())
+            .collect();
+        assert!(
+            !ids.iter()
+                .any(|id| id.contains(".t") || id.contains("after")),
+            "{ids:?} from {source}"
+        );
+        assert!(ids.iter().any(|id| id == "a"), "{ids:?}");
+        assert!(ids.iter().any(|id| id == "k9seq"), "{ids:?}");
+        if expect_edge {
+            let edges: Vec<_> = graph
+                .edges()
+                .map(|(_, edge)| {
+                    (
+                        graph.node(edge.source).unwrap().external_id.clone(),
+                        graph.node(edge.target).unwrap().external_id.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(edges, [("a".to_owned(), "a".to_owned())], "{source}");
+        } else {
+            let actor = graph
+                .nodes()
+                .find(|(_, node)| node.external_id == "a")
+                .unwrap()
+                .0;
+            let seq = graph
+                .nodes()
+                .find(|(_, node)| node.external_id == "k9seq")
+                .unwrap()
+                .0;
+            assert!(
+                graph
+                    .sequence_object_scopes
+                    .get(&actor)
+                    .is_some_and(|scopes| scopes.contains(&seq)),
+                "note reference must scope the actor to the nested sequence: {:?}",
+                graph.sequence_object_scopes
+            );
+        }
+    }
+}
+
+#[test]
 fn child_board_objects_retain_nested_edge_creation_order() {
     // compileMap visits a's edges before b's fields. EnsureChild creates z
     // at that point; compileBoard never runs Compile's document AST sort.
@@ -486,12 +557,12 @@ b: {class: right; icon: https://example.com/icon.svg}
 
 #[test]
 fn lowering_preserves_latex_language_and_uses_math_measurement_hooks() {
+    // compile.go compileLabel sets language from the block-string tag only.
+    // A field named language is an ordinary child (d2-v0.10.0 SVG: parent
+    // label "E=mc^2", child shape "language" labeled "tex").
     let parsed = parse(
         "-",
-        br#"x: {
-  label: E=mc^2
-  language: tex
-}"#,
+        b"x: |tex\n  E=mc^2\n|\n",
         Some(ParseOptions::default()),
     );
     assert!(parsed.error.is_none(), "{:?}", parsed.error);

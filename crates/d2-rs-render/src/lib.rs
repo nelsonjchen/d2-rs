@@ -41,6 +41,16 @@ pub fn svg_theme_css(hash: &str, options: &SvgRenderOptions) -> Result<String, S
 pub use target::d2svg::color;
 /// Pinned lib/svg typed markup and local-resource APIs.
 pub use target::d2svg::markup as svg;
+/// d2sketch.roundedRectPath, shared with the raster sketch overlay.
+pub fn sketch_rounded_rect_path(width: f64, height: f64, radius: f64) -> String {
+    target::d2svg::sketch::rounded_rect_path(width, height, radius)
+}
+/// lib/svgposter.Images. Still alternatives for embedded animated SVG images.
+/// The no-op path returns `doc` unchanged. imgbundler should call this after
+/// inlining external SVG assets; render_validated already does for inline data URIs.
+pub fn svg_poster_images(doc: Vec<u8>, max_output: i64) -> Result<Vec<u8>, String> {
+    target::d2svg::svgposter::apply_images(doc, max_output)
+}
 /// Pinned d2themes element and palette APIs.
 pub mod themes {
     pub use crate::target::d2svg::element::{Colors, ThemableElement, Theme};
@@ -3245,6 +3255,10 @@ struct HashShape {
     icon_border_radius: i64,
     #[serde(rename = "iconPosition")]
     icon_position: String,
+    #[serde(rename = "imageFit", skip_serializing_if = "Option::is_none")]
+    image_fit: Option<String>,
+    #[serde(rename = "imagePosition", skip_serializing_if = "Option::is_none")]
+    image_position: Option<String>,
     blend: bool,
     fields: Option<Vec<HashClassField>>,
     methods: Option<Vec<HashClassMethod>>,
@@ -3905,6 +3919,8 @@ fn target_hash_shape_for_stage(
             .as_deref()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0),
+        image_fit: style.image_fit.clone(),
+        image_position: style.image_position.clone(),
         blend: sequence_group,
         fields,
         methods,
@@ -4351,6 +4367,8 @@ fn target_hash_root(graph: &Graph, options: &RenderOptions) -> HashShape {
         icon: None,
         icon_position: String::new(),
         icon_border_radius: 0,
+        image_fit: None,
+        image_position: None,
         blend: false,
         fields: None,
         methods: None,

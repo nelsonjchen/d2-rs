@@ -61,16 +61,18 @@ fn mode(path: &Path) -> u32 {
 
 #[test]
 fn output_modes_follow_each_formats_go_publication_contract() {
-    // Pinned d2cli/main.go writeWithStatus, raster_png_output.go
-    // writePNGWithStatus: CreateTemp + Rename gives 0600 on publication.
-    // lib/pdf/pdf.go and lib/pptx/pptx.go use os.Create (0666 & umask),
-    // which preserves existing files and follows symlinks.
+    // SVG, GIF, and text still use writeWithStatus (0600, symlink replaced).
+    // PNG follows d2cli/staged_output.go: a new file is 0600, an existing
+    // owner-writable mode is copied onto the temp before rename, and a
+    // symlink is left in place while the copy replaces its target.
+    // lib/pdf/pdf.go and lib/pptx/pptx.go use os.Create (0666 & umask).
     let directory = Directory::new();
     let input = directory.0.join("input.d2");
     std::fs::write(&input, "a -> b\n").unwrap();
     for (mask, mask_bits) in [("000", 0), ("027", 0o027), ("077", 0o077)] {
         for format in ["svg", "png", "gif", "txt", "pdf", "pptx"] {
             let paged = matches!(format, "pdf" | "pptx");
+            let staged_png = format == "png";
             for state in ["new", "existing", "symlink"] {
                 let output = directory.0.join(format!("{mask}-{state}.{format}"));
                 let target = directory.0.join(format!("{mask}-{state}-{format}-target"));
@@ -93,17 +95,55 @@ fn output_modes_follow_each_formats_go_publication_contract() {
                     } else {
                         0o640
                     }
+                } else if staged_png && state != "new" {
+                    0o640
                 } else {
                     0o600
                 };
                 assert_eq!(mode(&output), expected, "{mask}/{state}/{format}");
-                assert_eq!(output.is_symlink(), paged && state == "symlink");
-                if state == "symlink" && !paged {
+                assert_eq!(
+                    output.is_symlink(),
+                    state == "symlink" && (paged || staged_png),
+                    "{mask}/{state}/{format}"
+                );
+                if state == "symlink" && !paged && !staged_png {
                     assert_eq!(std::fs::read(&target).unwrap(), b"sentinel");
+                }
+                if state == "symlink" && staged_png {
+                    assert!(
+                        std::fs::read(&target).unwrap().starts_with(b"\x89PNG"),
+                        "{mask} png symlink target was not replaced"
+                    );
                 }
             }
         }
     }
+}
+
+#[test]
+fn png_directory_uses_the_staged_publisher_error() {
+    let directory = Directory::new();
+    let input = directory.0.join("input.d2");
+    std::fs::write(&input, "a -> b\n").unwrap();
+    let output = directory.0.join("dir.png");
+    std::fs::create_dir(&output).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+        .arg("--layout=dagre")
+        .arg(&input)
+        .arg(&output)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(
+        stderr.contains(&format!("output path {} is a directory", output.display())),
+        "{stderr}"
+    );
+    assert!(output.is_dir());
 }
 
 #[test]

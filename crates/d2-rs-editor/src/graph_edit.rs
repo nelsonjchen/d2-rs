@@ -1283,7 +1283,10 @@ pub fn reconnect_edge(
 
 #[cfg(test)]
 mod tests {
-    use super::{GraphEditError, create_root_field, move_object, reconnect_edge};
+    use super::{
+        GraphEditError, MoveOptions, create_root_field, delete_object_with_options, move_object,
+        reconnect_edge,
+    };
 
     #[test]
     fn creates_and_validates_a_root_field() {
@@ -1801,5 +1804,83 @@ d
                 .unwrap_or_else(|error| panic!("{old_key} -> {new_key} in {source:?}: {error}"));
             assert_eq!(actual.source, expected, "{old_key} -> {new_key}");
         }
+    }
+
+    fn delete_case(source: &str, key: &str, board: &[&str]) -> Result<String, GraphEditError> {
+        let options = MoveOptions {
+            path: "index.d2".into(),
+            board_path: board.iter().map(|part| (*part).to_owned()).collect(),
+            ..MoveOptions::default()
+        };
+        delete_object_with_options(source, key, &options).map(|result| result.source)
+    }
+
+    #[test]
+    fn deletes_shape_fields_and_options_like_go() {
+        let cases = [
+            ("a: {\n  shape: circle\n}\n", "a.shape", "", "a: {}\n"),
+            ("a.shape: circle\n", "a.shape", "", "a\n"),
+            ("a\na.shape: cylinder\n", "a.shape", "", "a\n"),
+            ("a.\"shape\": circle\n", "a.\"shape\"", "", "a\n"),
+            ("a.shape: circle\n", "a.shape.fit", "", "a.shape: circle\n"),
+            (
+                "a: {\n  \"shape\": circle\n}\n",
+                "a.\"shape\"",
+                "",
+                "a: {}\n",
+            ),
+            ("shape: circle\na -> b\n", "shape", "", "a -> b\n"),
+            ("shape: sequence_diagram\na -> b\n", "shape", "", "a -> b\n"),
+            (
+                "a.shape: cylinder\nscenarios: {\n  alt: {\n    a.shape: circle\n  }\n}\n",
+                "a.shape",
+                "alt",
+                "a.shape: cylinder\n\nscenarios: {\n  alt: {\n    a.shape: null\n  }\n}\n",
+            ),
+            (
+                "a\nscenarios: {\n  alt: {\n    a.shape: circle\n  }\n}\n",
+                "a.shape",
+                "alt",
+                "a\n\nscenarios: {\n  alt: {}\n}\n",
+            ),
+            (
+                "a.shape: cylinder\nscenarios: {\n  alt: {}\n}\n",
+                "a.shape",
+                "alt",
+                "a.shape: cylinder\n\nscenarios: {\n  alt: {\n    a.shape: null\n  }\n}\n",
+            ),
+            (
+                "a -> b\nscenarios: {\n  alt: {}\n}\n",
+                "shape",
+                "alt",
+                "a -> b\n\nscenarios: {\n  alt: {}\n}\n",
+            ),
+            (
+                "a\nlayers: {\n  detail: {\n    a.shape: circle\n  }\n}\n",
+                "a.shape",
+                "detail",
+                "a\n\nlayers: {\n  detail: {\n    a\n  }\n}\n",
+            ),
+        ];
+        for (source, key, board, expected) in cases {
+            let board: Vec<&str> = if board.is_empty() {
+                Vec::new()
+            } else {
+                vec![board]
+            };
+            let actual = delete_case(source, key, &board)
+                .unwrap_or_else(|error| panic!("{key} in {source:?}: {error}"));
+            assert_eq!(actual, expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn deleting_sql_table_shape_reports_go_constraint_error() {
+        let source = "t: {\n  shape: sql_table\n  id: int {constraint: primary_key}\n}\n";
+        let error = delete_case(source, "t.shape", &[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "failed to delete \"t.shape\": failed to recompile:\nt: {\n  id: int {constraint: primary_key}\n}\n\nindex.d2:2:12: \"constraint\" keyword can only be used in \"sql-table\" shapes"
+        );
     }
 }

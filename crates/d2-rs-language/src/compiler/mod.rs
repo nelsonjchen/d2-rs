@@ -33,6 +33,8 @@ mod near_validation;
 mod recursive_edge_selector;
 mod scheduler;
 mod source_graph;
+mod source_warnings;
+pub use source_warnings::SourceWarning;
 mod spread_deletions;
 mod spread_edge_rules;
 mod spread_null;
@@ -48,7 +50,10 @@ mod summary;
 #[cfg(feature = "compiler-trace")]
 mod trace;
 mod tween;
-pub use boards::{BoardTargetError, board_targets, board_targets_postorder, resolve_board_target};
+pub use boards::{
+    BoardTargetError, board_target_labels, board_targets, board_targets_postorder,
+    resolve_board_target,
+};
 pub use compile::{
     CompileContext, CompileError, CompileLimits, CompileOptions, UntranslatedFeature, compile_ir,
     compile_ir_with_context, compile_ir_with_import_resolver, compile_ir_with_imports,
@@ -121,6 +126,10 @@ pub struct Compiler {
     // sequence group's reference to an actor descendant is overlaid onto the
     // object's earlier declaration, the earlier block-string language stays.
     pub(super) carried_label_languages: HashMap<NodeId, String>,
+    // A later compileMap on a class or sql_table calls compileClass or
+    // compileSQLTable again. Children is already nil, so that pass replaces
+    // the member list with an empty one.
+    pub(super) reset_structured_members: HashSet<NodeId>,
     // Graph compilation has a board-local class namespace even when an IR
     // composite is shared with a variable definition in an ancestor board.
     pub(crate) graph_class_root: Option<NodeId>,
@@ -147,6 +156,7 @@ pub struct Compiler {
     #[cfg(feature = "compiler-trace")]
     pub key_trace: Vec<KeyTrace>,
     pub errors: Vec<d2_rs_core::ast::Error>,
+    pub warnings: Vec<SourceWarning>,
     pub map_ref_context_stack: Vec<Shared<RefContext>>,
     pub applying_lazy_worklist: bool,
     pub lazy_glob_worklist: VecDeque<NodeId>,
@@ -163,6 +173,7 @@ pub struct Compiler {
     // Go replayingSpreadGlobs and the fieldOrder counter (d2ir/field_order.go).
     replaying_spread_globs: bool,
     field_order: u64,
+    shape_changes: Vec<(NodeId, NodeId, NodeId, FieldOrder)>,
     // Go hasEdgePropertyGlob and spreadRuleCopies (d2ir/spread_edge_rules.go).
     has_edge_property_glob: bool,
     spread_rule_copies: HashMap<(NodeId, GlobId), GlobId>,
@@ -245,6 +256,9 @@ impl Compiler {
             context: Some(context),
             applied_fields: Some(Shared::new(HashSet::new())),
             applied_edges: Some(Shared::new(HashSet::new())),
+            // compile.go ensureGlobContext: len(globRefContextStack) > 1.
+            // The declaring key is already on the stack.
+            in_glob_value: self.glob_ref_context_stack.len() > 1,
             ..Default::default()
         });
         self.arena.glob_mut(id).root = Some(id);

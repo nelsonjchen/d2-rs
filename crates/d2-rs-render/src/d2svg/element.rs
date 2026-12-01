@@ -108,6 +108,13 @@ impl Theme {
 pub(crate) fn resolve_theme_color<'a>(theme: &'a Theme, code: &'a str) -> &'a str {
     let c = &theme.colors;
     match code {
+        "N5N7" => {
+            if theme.is_dark() {
+                &c.n7
+            } else {
+                &c.n5
+            }
+        }
         "N1" => &c.n1,
         "N2" => &c.n2,
         "N3" => &c.n3,
@@ -412,7 +419,7 @@ impl<'t> ThemableElement<'t> {
             return out;
         }
         out.pop();
-        out += " />";
+        out += "/>";
         let fill_pattern = self.fill_pattern.to_lowercase();
         if !fill_pattern.is_empty() && fill_pattern != "none" {
             let mut pattern = self.clone();

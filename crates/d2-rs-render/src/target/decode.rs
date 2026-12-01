@@ -517,6 +517,8 @@ go_struct!(TargetShape{
     "fields" => fields: normal,
     "methods" => methods: normal,
     "columns" => columns: normal,
+    "primarykey" => primary_key: normal,
+    "primarykeylabelwidth" => primary_key_label_width: normal,
     "contentaspectratio" => content_aspect_ratio: normal,
     "label" => label: normal,
     "fontsize" => font_size: normal,

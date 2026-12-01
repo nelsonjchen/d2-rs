@@ -9,9 +9,7 @@
 //! `*image.NRGBA`, whose premultiplication rounds differently; that type
 //! keeps its raw bytes and dedicated path.
 
-use d2_rs_scene::{
-    AspectAlign, AspectFit, AspectRatio, Box as SceneBox, Matrix, Point, go_max, go_min,
-};
+use d2_rs_scene::{AspectAlign, AspectRatio, Box as SceneBox, Matrix, Point, go_max, go_min};
 
 use crate::fma::{finite, finite_point, go_fmadd, go_fmsub, gomath, mpoint};
 use crate::pixels::{Pt, Rect, Rgba};
@@ -660,10 +658,7 @@ pub fn image_placement(
     let (source_width, source_height) = (source_width as f64, source_height as f64);
     let sx = r#box.width / source_width;
     let sy = r#box.height / source_height;
-    let mut scale = go_min(sx, sy);
-    if aspect.fit == AspectFit::SLICE {
-        scale = go_max(sx, sy);
-    }
+    let scale = aspect.fit.uniform_scale(sx, sy);
     let width = source_width * scale;
     let height = source_height * scale;
     if !finite(scale) || !finite(width) || !finite(height) || scale <= 0.0 {

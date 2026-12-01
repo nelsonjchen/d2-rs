@@ -574,7 +574,7 @@ impl<'d> Preflight<'d> {
         }
         validate_box(image.r#box).map_err(|e| format!("d2raster: node {node_id:?} image: {e}"))?;
         if image.aspect.align.0 > d2_rs_scene::AspectAlign::X_MAX_Y_MAX.0
-            || image.aspect.fit.0 > d2_rs_scene::AspectFit::SLICE.0
+            || image.aspect.fit.0 > d2_rs_scene::AspectFit::SCALE_DOWN.0
         {
             return Err(format!(
                 "d2raster: node {node_id:?} image has invalid aspect-ratio policy align={} fit={}",

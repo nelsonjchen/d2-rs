@@ -240,12 +240,20 @@ pub(crate) fn render_validated(
     define(&root.fill);
     define(&root.stroke);
     for s in shapes {
-        define(&s.fill);
-        define(&s.stroke);
-        define(&s.color);
+        let mut resolved = s.clone();
+        color::resolve_shape_gradient_angles(&mut resolved);
+        define(&resolved.fill);
+        define(&resolved.stroke);
+        define(&resolved.color);
+        if let Some(fill) = resolved.label_fill.as_deref() {
+            define(fill);
+        }
     }
     for c in connections {
-        define(c.fill_str());
+        let mut resolved = c.clone();
+        color::resolve_connection_gradient_angles(&mut resolved);
+        define(&resolved.color);
+        define(resolved.fill_str());
     }
 
     let mut diagram_hash = match &opts.hash_input_override {
@@ -374,12 +382,12 @@ pub(crate) fn render_validated(
     {
         write!(
             buf,
-            r#"<mask id="crossings-{isolated_diagram_hash}-{index}" maskUnits="userSpaceOnUse" x="{left}" y="{top}" width="{w}" height="{h}"><rect x="{left}" y="{top}" width="{w}" height="{h}" fill="white" />"#
+            r#"<mask id="crossings-{isolated_diagram_hash}-{index}" maskUnits="userSpaceOnUse" x="{left}" y="{top}" width="{w}" height="{h}"><rect x="{left}" y="{top}" width="{w}" height="{h}" fill="white"/>"#
         ).unwrap();
         for gap in gaps {
             write!(
                 buf,
-                r#"<circle cx="{}" cy="{}" r="{}" fill="black" />"#,
+                r#"<circle cx="{}" cy="{}" r="{}" fill="black"/>"#,
                 format_float(gap.center.x),
                 format_float(gap.center.y),
                 format_float(gap.radius),
@@ -410,8 +418,15 @@ pub(crate) fn render_validated(
     background.y = top as f64;
     background.width = w as f64;
     background.height = h as f64;
-    background.fill.clone_from(&root.fill);
-    background.stroke.clone_from(&root.stroke);
+    background.fill = color::gradient_for_box(&root.fill, w as f64, h as f64);
+    background.stroke = color::gradient_for_box(&root.stroke, w as f64, h as f64);
+    for paint in [&background.fill, &background.stroke] {
+        if color::is_gradient(paint)
+            && let Some(gradient) = color::parse_gradient(paint)
+        {
+            define_gradient(&mut buf, &mut defined, &gradient);
+        }
+    }
     background.fill_pattern = root.fill_pattern_str().to_owned();
     background.rx = root.border_radius as f64;
     if root.stroke_dash.0 != 0.0 {
@@ -532,10 +547,11 @@ pub(crate) fn render_validated(
         id_attr = "d2-svg";
         tag = "svg";
     }
-    Ok(format!(
+    let doc = format!(
         r#"{xml_tag}{opening}<{tag} class="{diagram_hash} {id_attr}" width="{w}" height="{h}" viewBox="{left} {top} {w} {h}">{double_border}{background_str}{upper}{buf}</{tag}>{closing}"#
-    )
-    .into_bytes())
+    );
+    // d2svg.go renderValidated: still alternatives for embedded animated SVGs.
+    super::svgposter::apply_images(doc.into_bytes(), super::svgposter::RENDER_MAX_OUTPUT)
 }
 
 /// d2svg.defineShadowFilter.
@@ -1133,6 +1149,9 @@ pub(crate) fn draw_connection(
     theme: Option<&Theme>,
     markdown: &mut super::markdown::MarkdownRenderer<'_>,
 ) -> Result<String, String> {
+    let mut resolved = c.clone();
+    color::resolve_connection_gradient_angles(&mut resolved);
+    let c = &resolved;
     if let Some(clip) = &c.motion_clip {
         open_motion_viewport(w, clip);
     }
@@ -1250,7 +1269,7 @@ pub(crate) fn draw_connection(
             };
             write!(
                 w,
-                r#"<image href="{}" x="{}" y="{}" width="{DEFAULT_ICON_SIZE}" height="{DEFAULT_ICON_SIZE}"{clip} />"#,
+                r#"<image href="{}" x="{}" y="{}" width="{DEFAULT_ICON_SIZE}" height="{DEFAULT_ICON_SIZE}"{clip}/>"#,
                 super::markup::escape_attribute(crate::target::url(icon)),
                 format_float(position.x),
                 format_float(position.y)
@@ -1703,6 +1722,9 @@ pub(crate) fn draw_shape(
     theme: Option<&Theme>,
     markdown: &mut super::markdown::MarkdownRenderer<'_>,
 ) -> Result<String, String> {
+    let mut resolved = s.clone();
+    color::resolve_shape_gradient_angles(&mut resolved);
+    let s = &resolved;
     if let Some(clip) = &s.motion_clip {
         open_motion_viewport(w, clip);
     }
@@ -2017,7 +2039,7 @@ pub(crate) fn draw_shape(
         };
         write!(
             w,
-            r#"<image href="{}" x="{}" y="{}" width="{size}" height="{size}"{clip} />"#,
+            r#"<image href="{}" x="{}" y="{}" width="{size}" height="{size}"{clip}/>"#,
             super::markup::escape_attribute(crate::target::url(icon)),
             format_float(tl.x),
             format_float(tl.y)

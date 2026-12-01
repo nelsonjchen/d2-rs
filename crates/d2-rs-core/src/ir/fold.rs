@@ -1519,7 +1519,7 @@ const FOLD: &[(u32, u32)] = &[
     (0x1e942, 0x1e920),
     (0x1e943, 0x1e921),
 ];
-pub(super) fn to_lower(r: char) -> char {
+pub(in crate::ir) fn to_lower(r: char) -> char {
     let r = r as u32;
     let i = LOWER.partition_point(|p| p.0 < r);
     char::from_u32(LOWER.get(i).filter(|p| p.0 == r).map_or(r, |p| p.1)).unwrap()

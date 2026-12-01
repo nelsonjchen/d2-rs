@@ -143,4 +143,8 @@ pub struct SourceNodeStyle {
     pub icon: Option<String>,
     /// Authored icon clipping radius, retained for d2exporter target metadata.
     pub icon_border_radius: Option<String>,
+    /// Image-shape fit, present only while the resolved shape is `image`.
+    pub image_fit: Option<String>,
+    /// Image-shape anchor, present only while the resolved shape is `image`.
+    pub image_position: Option<String>,
 }

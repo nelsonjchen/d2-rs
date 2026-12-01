@@ -20,6 +20,7 @@ pub mod markup;
 pub(crate) mod paint_validation;
 pub(crate) mod render;
 pub(crate) mod svgframe;
+pub(crate) mod svgposter;
 pub(crate) mod svgtext;
 pub(crate) mod target_methods;
 pub(crate) mod target_validation;

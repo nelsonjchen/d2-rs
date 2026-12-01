@@ -35,6 +35,10 @@ declare namespace d2rs {
   export type RenderOptions = Api.RenderOptions;
   export type CompileOptions = Api.CompileOptions;
   export type CompileRequest = Api.CompileRequest;
+  export type ValidationOptions = Api.ValidationOptions;
+  export type ValidationRequest = Api.ValidationRequest;
+  export type ValidationDiagnostic = Api.ValidationDiagnostic;
+  export type ValidationReport = Api.ValidationReport;
   export type CompileResponse = Api.CompileResponse;
   export type CompiledRenderOptions = Api.CompiledRenderOptions;
   export type CompiledGraph = Api.CompiledGraph;

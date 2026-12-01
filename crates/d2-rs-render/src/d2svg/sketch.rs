@@ -81,7 +81,7 @@ pub(crate) fn define_fill_patterns(buf: &mut String, diagram_hash: &str) {
     if share_path {
         write!(
             buf,
-            r#"<path id="streak-path-{diagram_hash}" d="{path_data}" fill-rule="evenodd" clip-rule="evenodd" />"#
+            r#"<path id="streak-path-{diagram_hash}" d="{path_data}" fill-rule="evenodd" clip-rule="evenodd"/>"#
         )
         .unwrap();
     }
@@ -94,13 +94,13 @@ pub(crate) fn define_fill_patterns(buf: &mut String, diagram_hash: &str) {
         if share_path {
             write!(
                 buf,
-                r##"<use href="#streak-path-{diagram_hash}" xlink:href="#streak-path-{diagram_hash}" fill="{ink}" />"##
+                r##"<use href="#streak-path-{diagram_hash}" xlink:href="#streak-path-{diagram_hash}" fill="{ink}"/>"##
             )
             .unwrap();
         } else {
             write!(
                 buf,
-                r#"<path d="{path_data}" fill="{ink}" fill-rule="evenodd" clip-rule="evenodd" />"#
+                r#"<path d="{path_data}" fill="{ink}" fill-rule="evenodd" clip-rule="evenodd"/>"#
             )
             .unwrap();
         }
@@ -168,7 +168,7 @@ fn compute_rough_paths(g: &Generator, drawable: &Drawable) -> Vec<RoughPath> {
     g.to_paths(drawable)
         .into_iter()
         .map(|path| RoughPath {
-            d: truncate_path_data(&path.d),
+            d: compact_path_data(&path.d),
             stroke: path.stroke,
             stroke_width: js_number_string(path.stroke_width),
             fill: path.fill,
@@ -184,11 +184,12 @@ fn compute_rough_path_data(g: &Generator, drawable: &Drawable) -> Vec<String> {
         .collect()
 }
 
-/// sketch.go `truncatePathData`: every `(\d+)\.(\d+)` keeps at most six
-/// decimals (truncated, not rounded).
-fn truncate_path_data(path_data: &str) -> String {
+/// sketch.go `compactPathData` (v0.10.1). Six fractional digits, trailing
+/// zeros dropped, a leading `0` before the decimal dropped, then the rough.js
+/// separators that a sign or command already delimits.
+fn compact_path_data(path_data: &str) -> String {
     let bytes = path_data.as_bytes();
-    let mut out = String::with_capacity(path_data.len());
+    let mut data = String::with_capacity(path_data.len());
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -196,7 +197,7 @@ fn truncate_path_data(path_data: &str) -> String {
             while i < bytes.len() && !bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            out.push_str(&path_data[start..i]);
+            data.push_str(&path_data[start..i]);
             continue;
         }
         let start = i;
@@ -204,18 +205,82 @@ fn truncate_path_data(path_data: &str) -> String {
             i += 1;
         }
         if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-            let decimals_start = i + 1;
-            let mut end = decimals_start;
+            let mut end = i + 1;
             while end < bytes.len() && bytes[end].is_ascii_digit() {
                 end += 1;
             }
-            out.push_str(&path_data[start..decimals_start + (end - decimals_start).min(6)]);
+            // `.` is at `i`; keep at most six fractional digits, then trim.
+            let mut number = &path_data[start..(i + 7).min(end)];
+            number = number.trim_end_matches('0').trim_end_matches('.');
+            if let Some(rest) = number.strip_prefix("0.") {
+                data.push('.');
+                data.push_str(rest);
+            } else {
+                data.push_str(number);
+            }
             i = end;
         } else {
-            out.push_str(&path_data[start..i]);
+            data.push_str(&path_data[start..i]);
         }
     }
-    out
+    // strings.NewReplacer order: ", -", ", ", " -", " M", " L", " C".
+    data.replace(", -", "-")
+        .replace(", ", " ")
+        .replace(" -", "-")
+        .replace(" M", "M")
+        .replace(" L", "L")
+        .replace(" C", "C")
+}
+
+/// d2themes.ClampBorderRadius. Positive radii only reach the path helper.
+fn clamp_sketch_radius(radius: f64, width: f64, height: f64) -> f64 {
+    radius.min(width.min(height) / 2.0)
+}
+
+/// sketch.go `roundedRectPath`.
+pub(crate) fn rounded_rect_path(width: f64, height: f64, radius: f64) -> String {
+    let r = clamp_sketch_radius(radius, width, height);
+    let f = format_float;
+    format!(
+        "M {} 0 H {} A {} {} 0 0 1 {} {} V {} A {} {} 0 0 1 {} {} H {} A {} {} 0 0 1 0 {} V {} A {} {} 0 0 1 {} 0 Z",
+        f(r),
+        f(width - r),
+        f(r),
+        f(r),
+        f(width),
+        f(r),
+        f(height - r),
+        f(r),
+        f(r),
+        f(width - r),
+        f(height),
+        f(r),
+        f(r),
+        f(r),
+        f(height - r),
+        f(r),
+        f(r),
+        f(r),
+        f(r),
+    )
+}
+
+/// sketch.go `Rectangle`: a plain rough rectangle, or a rounded path.
+fn sketch_rectangle(
+    g: &mut Generator,
+    width: f64,
+    height: f64,
+    border_radius: i64,
+    options: &Options,
+) -> Drawable {
+    if border_radius <= 0 {
+        g.rectangle(0.0, 0.0, width, height, Some(options))
+    } else {
+        g.path(
+            &rounded_rect_path(width, height, border_radius as f64),
+            Some(options),
+        )
+    }
 }
 
 /// The shared `pathEl` of Rect/Oval/DoubleRect/DoubleOval.
@@ -242,12 +307,12 @@ fn render_paths(el: &mut ThemableElement<'_>, paths: &[String], output: &mut Str
 /// sketch.go `Rect`.
 pub(crate) fn rect(s: &TargetShape, diagram_hash: &str) -> Result<String, String> {
     let mut g = new_generator();
-    let d = g.rectangle(
-        0.0,
-        0.0,
+    let d = sketch_rectangle(
+        &mut g,
         s.width as f64,
         s.height as f64,
-        Some(&base_options(s.rendered_stroke_width())),
+        s.border_radius,
+        &base_options(s.rendered_stroke_width()),
     );
     let paths = compute_rough_path_data(&g, &d);
     let mut output = String::new();
@@ -259,6 +324,9 @@ pub(crate) fn rect(s: &TargetShape, diagram_hash: &str) -> Result<String, String
     overlay.set_translate(x, y);
     overlay.width = s.width as f64;
     overlay.height = s.height as f64;
+    if s.border_radius > 0 {
+        overlay.rx = s.border_radius as f64;
+    }
     if border_label(s) {
         overlay.mask = format!("url(#{diagram_hash})");
     }
@@ -274,20 +342,20 @@ pub(crate) fn rect(s: &TargetShape, diagram_hash: &str) -> Result<String, String
 /// sketch.go `DoubleRect`.
 pub(crate) fn double_rect(s: &TargetShape, diagram_hash: &str) -> Result<String, String> {
     let mut g = new_generator();
-    let big = g.rectangle(
-        0.0,
-        0.0,
+    let big = sketch_rectangle(
+        &mut g,
         s.width as f64,
         s.height as f64,
-        Some(&base_options(s.rendered_stroke_width())),
+        s.border_radius,
+        &base_options(s.rendered_stroke_width()),
     );
     let paths_big = compute_rough_path_data(&g, &big);
-    let small = g.rectangle(
-        0.0,
-        0.0,
+    let small = sketch_rectangle(
+        &mut g,
         (s.width - INNER_BORDER_OFFSET * 2) as f64,
         (s.height - INNER_BORDER_OFFSET * 2) as f64,
-        Some(&base_options(s.rendered_stroke_width())),
+        s.border_radius,
+        &base_options(s.rendered_stroke_width()),
     );
     let paths_small = compute_rough_path_data(&g, &small);
     let mut output = String::new();
@@ -305,6 +373,9 @@ pub(crate) fn double_rect(s: &TargetShape, diagram_hash: &str) -> Result<String,
     overlay.set_translate(x, y);
     overlay.width = s.width as f64;
     overlay.height = s.height as f64;
+    if s.border_radius > 0 {
+        overlay.rx = s.border_radius as f64;
+    }
     if border_label(s) {
         overlay.mask = format!("url(#{diagram_hash})");
     }
@@ -581,6 +652,7 @@ pub(crate) fn table(s: &TargetShape) -> Result<String, String> {
     // contents travel with the bottom of the table.
     let revealing = s.row_reveal.is_some();
     let bottom = s.pos.y as f64 + s.height as f64;
+    let key_layout = s.primary_key_layout();
     for (index, column) in columns.iter().enumerate() {
         let visible = if revealing {
             0f64.max(row_height.min(bottom - row.top_left.y))
@@ -624,13 +696,16 @@ pub(crate) fn table(s: &TargetShape) -> Result<String, String> {
         output += &text.render();
 
         text.x = constraint_tr.x;
-        text.y = constraint_tr.y + font_size * 3.0 / 4.0;
+        let (constraint, span) =
+            key_layout.constraint(index as i64, &super::classtable::constraint_abbr(column));
+        let constraint_offset = row_height * (span - 1).max(0) as f64 / 2.0;
+        text.y = constraint_tr.y + font_size * 3.0 / 4.0 + constraint_offset;
         text.fill.clone_from(&s.secondary_accent_color);
         text.style = format!(
             "text-anchor:end;font-size:{}px;letter-spacing:2px",
             geo::go_format_v(font_size)
         );
-        text.set_text(&super::classtable::constraint_abbr(column));
+        text.set_text(&constraint);
         output += &text.render();
         if visible < row_height {
             output.push_str("</svg>");
@@ -643,10 +718,19 @@ pub(crate) fn table(s: &TargetShape) -> Result<String, String> {
             last = true;
         }
 
+        let mut line_end = row.top_left.x + row.width;
+        let inset = key_layout.divider_inset(index as i64, s.font_size);
+        if !last && inset > 0.0 {
+            // Sketch constraints use additional letter spacing and right padding.
+            line_end = row
+                .top_left
+                .x
+                .max(line_end - inset - (TYPE_PADDING - NAME_PADDING) - 4.0);
+        }
         let d = g.line(
             row.top_left.x,
             row.top_left.y,
-            row.top_left.x + row.width,
+            line_end,
             row.top_left.y,
             Some(&base_options(1.0)),
         );
@@ -960,9 +1044,9 @@ fn arrowhead_paths(
     let mut g = new_generator();
     let (arrow, extra) = arrowhead_drawable(&mut g, arrowhead, stroke, stroke_width)?;
     let transform = format!(
-        r#"transform="translate({:.6} {:.6}) rotate({})""#,
-        at.x,
-        at.y,
+        r#"transform="translate({} {}) rotate({})""#,
+        format_float(at.x),
+        format_float(at.y),
         geo::go_format_v(angle)
     );
     let mut rough_paths = compute_rough_paths(&g, &arrow);
@@ -1033,32 +1117,84 @@ pub(crate) fn arrowheads(
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_path_data;
+    use super::{compact_path_data, rounded_rect_path};
 
     #[test]
-    fn truncates_decimals_like_sketch_float_re() {
+    fn compact_path_data_matches_go() {
+        // d2sketch/path_data_test.go TestCompactPathData.
+        for (input, want) in [
+            (
+                "M-0.0010001 -12.0000008 L1.2300009 10.0000004",
+                "M-.001-12L1.23 10",
+            ),
+            (
+                "M1.23456799 2 C-1.000002 4.0, -0.123456789 6.00009, 7 8.6",
+                "M1.234567 2C-1.000002 4-.123456 6.00009 7 8.6",
+            ),
+            ("M1.0040001e-8 -2.500000e-7", "M1.004e-8-2.5e-7"),
+        ] {
+            assert_eq!(compact_path_data(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn rounded_rect_path_clamps_like_svg_rx() {
+        // sketch.go roundedRectPath + svg.FormatFloat. radius 999 on a
+        // 200x30 pill clamps to half the shorter side.
         assert_eq!(
-            truncate_path_data("M0.8572634477168322 -1.5 C1.234e-7, 12.3456789"),
-            "M0.857263 -1.5 C1.234e-7, 12.345678"
+            rounded_rect_path(200.0, 30.0, 999.0),
+            "M 15 0 H 185 A 15 15 0 0 1 200 15 V 15 A 15 15 0 0 1 185 30 H 15 A 15 15 0 0 1 0 15 V 15 A 15 15 0 0 1 15 0 Z"
         );
-        assert_eq!(truncate_path_data("M1. 2.x .5"), "M1. 2.x .5");
+        assert_eq!(
+            rounded_rect_path(86.0, 66.0, 0.0),
+            "M 0 0 H 86 A 0 0 0 0 1 86 0 V 66 A 0 0 0 0 1 86 66 H 0 A 0 0 0 0 1 0 66 V 0 A 0 0 0 0 1 0 0 Z"
+        );
     }
 
     #[test]
     fn rough_rect_matches_upstream_sketch_golden() {
         // e2etests/testdata/txtar/sketch-cross-arrowhead/dagre/sketch.exp.svg,
         // shape "start" (86x66, stroke-width 2): solid fill, then outline.
+        // Coordinates are the v0.10.0 truncation; v0.10.1 compactPathData
+        // only shortens that spelling.
         let mut g = super::new_generator();
         let d = g.rectangle(0.0, 0.0, 86.0, 66.0, Some(&super::base_options(2.0)));
         let paths = super::compute_rough_path_data(&g, &d);
         assert_eq!(paths.len(), 2);
         assert_eq!(
             paths[0],
-            "M-1.600310 -0.578379 L87.045551 1.811030 L86.253697 64.234072 L0.925556 67.532483"
+            compact_path_data(
+                "M-1.600310 -0.578379 L87.045551 1.811030 L86.253697 64.234072 L0.925556 67.532483"
+            )
         );
         assert_eq!(
             paths[1],
-            "M0.857263 0.963884 C16.880632 0.814602, 33.840649 -2.078734, 85.206405 0.392335 M-0.648665 0.264598 C19.475715 0.071148, 38.158917 -0.498524, 85.419625 0.752815 M87.536704 -1.749433 C86.489431 15.585410, 87.180967 27.069513, 87.390547 65.130645 M86.297677 -0.799274 C86.657560 16.854002, 85.681091 35.455552, 86.406876 66.352243 M87.052801 65.786559 C68.482595 67.508497, 47.220740 66.964972, 1.836456 65.596476 M85.056573 65.856267 C53.583644 66.460688, 22.138958 66.189224, 0.938949 66.041844 M-0.720604 65.718532 C0.302797 45.542204, -1.429636 28.321166, 0.591800 -1.206080 M0.217956 66.998223 C-1.587850 41.337487, -1.081795 17.082362, 0.440740 0.988030"
+            compact_path_data(
+                "M0.857263 0.963884 C16.880632 0.814602, 33.840649 -2.078734, 85.206405 0.392335 M-0.648665 0.264598 C19.475715 0.071148, 38.158917 -0.498524, 85.419625 0.752815 M87.536704 -1.749433 C86.489431 15.585410, 87.180967 27.069513, 87.390547 65.130645 M86.297677 -0.799274 C86.657560 16.854002, 85.681091 35.455552, 86.406876 66.352243 M87.052801 65.786559 C68.482595 67.508497, 47.220740 66.964972, 1.836456 65.596476 M85.056573 65.856267 C53.583644 66.460688, 22.138958 66.189224, 0.938949 66.041844 M-0.720604 65.718532 C0.302797 45.542204, -1.429636 28.321166, 0.591800 -1.206080 M0.217956 66.998223 C-1.587850 41.337487, -1.081795 17.082362, 0.440740 0.988030"
+            )
         );
+    }
+
+    #[test]
+    fn table_emits_composite_primary_key_badges() {
+        let shape: crate::target::TargetShape = serde_json::from_value(serde_json::json!({
+            "type": "sql_table",
+            "width": 200,
+            "height": 80,
+            "fontSize": 16,
+            "fill": "#fff",
+            "stroke": "#000",
+            "primaryKey": [0, 2],
+            "columns": [
+                {"name": {"label": "id"}, "type": {"label": "int"}},
+                {"name": {"label": "name"}, "type": {"label": "text"}},
+                {"name": {"label": "tenant"}, "type": {"label": "int"}}
+            ]
+        }))
+        .unwrap();
+        let svg = super::table(&shape).unwrap();
+        assert!(svg.contains("PK\u{00B7}1"), "{svg}");
+        assert!(svg.contains("PK\u{00B7}2"), "{svg}");
+        assert!(!svg.contains("PK\u{00B7}3"), "{svg}");
     }
 }

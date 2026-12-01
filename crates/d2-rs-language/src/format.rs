@@ -2,6 +2,7 @@
 //! Native translation of pinned d2format. Output retains arbitrary AST bytes.
 use std::borrow::Cow;
 
+use crate::parser::key_scope::KeyScope;
 use d2_rs_core::ast::keywords::{BOARD_KEYWORDS, is_reserved_keyword};
 use d2_rs_core::ast::*;
 
@@ -45,35 +46,23 @@ struct Printer<'a> {
     key_scope: KeyScope,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum KeyScope {
-    #[default]
-    Board,
-    Shape,
-    BoardNames,
-    ClassNames,
-    Variables,
-}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TokenPosition(u8);
+impl TokenPosition {
+    const STANDALONE: Self = Self(0);
+    const ARRAY_ITEM: Self = Self(1);
+    const BEFORE_MAP: Self = Self(2);
+    const LINK: Self = Self(4);
 
-impl KeyScope {
-    fn child(self, keyword: &str) -> Self {
-        match (self, keyword) {
-            (Self::Variables, _) => Self::Variables,
-            (Self::BoardNames, _) => Self::Board,
-            (Self::ClassNames, _) => Self::Shape,
-            (_, "vars") => Self::Variables,
-            (_, "classes") => Self::ClassNames,
-            (Self::Board, "layers" | "scenarios" | "steps") => Self::BoardNames,
-            _ => Self::Shape,
-        }
+    fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
     }
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TokenPosition {
-    Standalone,
-    ArrayItem,
-    BeforeMap,
+impl std::ops::BitOr for TokenPosition {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
 }
 impl Printer<'_> {
     fn put(&mut self, bytes: impl AsRef<[u8]>) {
@@ -84,7 +73,7 @@ impl Printer<'_> {
         self.output.resize(self.output.len() + self.indent, b' ');
     }
     fn node(&mut self, node: &Child) {
-        self.node_at(node, TokenPosition::Standalone);
+        self.node_at(node, TokenPosition::STANDALONE);
     }
     fn node_at(&mut self, node: &Child, position: TokenPosition) {
         match node {
@@ -398,10 +387,15 @@ impl Printer<'_> {
         } else if key.not_ampersand {
             self.put("!&");
         }
-        let value_scope = key
-            .key
-            .as_ref()
-            .map_or(self.key_scope, |k| self.field_path(&k.read()));
+        let (value_scope, link) = self.key_scope.assignment(key);
+        if let Some(path) = &key.key {
+            self.field_path(&path.read());
+        }
+        let value_pos = if link {
+            TokenPosition::LINK
+        } else {
+            TokenPosition::STANDALONE
+        };
         if let Some(edges) = key.edges.as_ref().filter(|edges| !edges.is_empty()) {
             let first = edges.get(0).expect("nonempty edges");
             let first = first.read();
@@ -442,12 +436,12 @@ impl Printer<'_> {
         let has_primary = primary.is_some();
         if let Some(primary) = primary {
             self.put(": ");
-            self.node_at(&primary, TokenPosition::BeforeMap);
+            self.node_at(&primary, TokenPosition::BEFORE_MAP | value_pos);
         }
         if let Some(value) = key.value.unbox() {
             self.put(if has_primary { " " } else { ": " });
             let parent = std::mem::replace(&mut self.key_scope, value_scope);
-            self.node(&value);
+            self.node_at(&value, value_pos);
             self.key_scope = parent;
         }
     }
@@ -480,7 +474,7 @@ impl Printer<'_> {
             } else if i > 0 {
                 self.put("; ");
             }
-            self.node_at(&node, TokenPosition::ArrayItem);
+            self.node_at(&node, TokenPosition::ARRAY_ITEM);
             previous = range;
             has_previous = true;
         }
@@ -581,11 +575,22 @@ fn escape_raw(
             || raw.starts_with("...")
             || (in_key && raw.starts_with("!&")));
     let hash_opener = raw.starts_with('#')
-        && (position == TokenPosition::ArrayItem || !first || in_key || (last && raw == "#"));
+        && (position == TokenPosition::ARRAY_ITEM || !first || in_key || (last && raw == "#"));
     let folded_edge = continued && in_key && raw.contains(['-', '<']);
-    let array_bracket = position == TokenPosition::ArrayItem && raw.contains(']');
-    let primary_dollar = position == TokenPosition::BeforeMap && last && raw.ends_with('$');
-    if !(folded_opener || hash_opener || folded_edge || array_bracket || primary_dollar) {
+    let array_bracket = position == TokenPosition::ARRAY_ITEM && raw.contains(']');
+    let primary_dollar =
+        position.intersects(TokenPosition::BEFORE_MAP) && last && raw.ends_with('$');
+    // d2format/escape.go escapeRawInContext: link values keep an internal '#'.
+    let internal_hash = raw.bytes().position(|byte| byte == b'#') > Some(0)
+        && (!position.intersects(TokenPosition::LINK)
+            || (position.intersects(TokenPosition::BEFORE_MAP) && last && raw.ends_with('#')));
+    if !(folded_opener
+        || hash_opener
+        || folded_edge
+        || array_bracket
+        || primary_dollar
+        || internal_hash)
+    {
         return Cow::Borrowed(raw);
     }
 
@@ -607,6 +612,7 @@ fn escape_raw(
                     && matches!(raw.as_bytes().get(index + 1), Some(b'-' | b'>' | b'*')))))
             || (array_bracket && byte == b']')
             || (primary_dollar && index == raw.len() - 1)
+            || (internal_hash && index > 0 && byte == b'#')
         {
             output.push_str(&raw[start..index]);
             output.push('\\');

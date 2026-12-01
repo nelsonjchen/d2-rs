@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! IR reference index, navigation, symbol hover and rename from D2 v0.10.0
+//! IR reference index, navigation, symbol hover and rename from D2 v0.10.1
 //! d2lsp/lspserver/{analysis,navigation,variable_definition,hover,
-//! workspace,renamecheck}.go.
+//! workspace,renamecheck,sqlkey}.go.
 
 use super::super::super::{ImportOpener, compile_ir_with_native_imports, filesystem_import_opener};
 use super::near::{self, NearRef};
+use super::sqlkey::{self, SqlKeyRef};
 use super::{Document, Documents, Position, SourceBytes, import_path, lsp_range, path_to_uri};
 use super::{RpcError, rpc_error};
 use d2_rs_core::ast::{self, Child, KeyPath, Node as _, Range, Scalar as _, Shared, StringBox};
@@ -73,6 +74,7 @@ pub(super) struct Occurrence {
     pub(super) name: Option<Child>,
     pub(super) group: isize,
     pub(super) near: Option<Rc<NearRef>>,
+    pub(super) sql_key: Option<Rc<SqlKeyRef>>,
 }
 
 pub(super) struct Compiled {
@@ -402,6 +404,11 @@ impl<'a> Analysis<'a> {
         };
         let fields = node.fields.clone().unwrap_or_default();
         let edges = node.edges.clone().unwrap_or_default();
+        if matches!(context, WalkContext::Objects) {
+            near_out.extend(sqlkey::sql_key_occurrences(
+                self, doc, arena, ir, map, lines,
+            ));
+        }
         for field_id in fields {
             let ir::Node::Field(field) = arena.node(field_id) else {
                 continue;
@@ -435,6 +442,7 @@ impl<'a> Analysis<'a> {
                     name: Some(name),
                     group: 0,
                     near: None,
+                    sql_key: None,
                 });
             }
             if let Some(child) = arena.map(field_id) {
@@ -459,6 +467,7 @@ impl<'a> Analysis<'a> {
                     name: None,
                     group: 0,
                     near: None,
+                    sql_key: None,
                 });
             }
             if let Some(child) = arena.map(edge_id) {
@@ -739,7 +748,7 @@ pub(super) fn group_symbols(index: &mut [Occurrence]) {
         let key = (o.field, o.edge, o.kind);
         if let Some(&prev) = owners.get(&key) {
             parent[i] = root(&mut parent, prev);
-        } else if o.near.is_some() {
+        } else if o.near.is_some() || o.sql_key.is_some() {
             // There is no authored declaration to rename with this use.
             o.group = -1;
             continue;
@@ -747,7 +756,8 @@ pub(super) fn group_symbols(index: &mut [Occurrence]) {
             owners.insert(key, i);
         }
         // The same imported near value can resolve differently on two boards.
-        if index[i].near.is_some() {
+        // A sql-key member is joined onto the column, not declared by itself.
+        if index[i].near.is_some() || index[i].sql_key.is_some() {
             continue;
         }
         let site = (range_key(&index[i].rng), index[i].kind);
@@ -783,6 +793,9 @@ impl Snapshot {
                 .as_ref()
                 .is_some_and(|near| near.computed || near.no_hit)
             {
+                continue;
+            }
+            if o.sql_key.as_ref().is_some_and(|key| key.computed) {
                 continue;
             }
             if o.group < 0 || o.rng.path != path || !contains(&o.rng, pos) {
@@ -1192,10 +1205,21 @@ impl Analysis<'_> {
                         .into(),
                 ));
             }
+            if use_.sql_key.as_ref().is_some_and(|key| key.computed) {
+                return Err(rename_error(
+                    "cannot rename this column because its composite primary key is computed or shared"
+                        .into(),
+                ));
+            }
         }
         if near::shared_near_target(snap, &symbol) {
             return Err(rename_error(
                 "a shared near value refers to different shapes on different boards".into(),
+            ));
+        }
+        if sqlkey::shared_sql_key(snap, &symbol) {
+            return Err(rename_error(
+                "a shared composite primary key refers to different columns".into(),
             ));
         }
         if let Some(reason) =
@@ -1251,12 +1275,19 @@ impl Analysis<'_> {
             let uri = self
                 .docs
                 .uri_for_path(request.uri, request.doc, &o.rng.path);
-            let change = match &o.near {
-                Some(near) => near.rename(&name),
-                None => json!({
+            let change = if o.sql_key.is_some() {
+                json!({
                     "range": lsp_range(o.rng.start, o.rng.end),
-                    "newText": replacement,
-                }),
+                    "newText": sqlkey::sql_key_rename(new_name),
+                })
+            } else {
+                match &o.near {
+                    Some(near) => near.rename(&name),
+                    None => json!({
+                        "range": lsp_range(o.rng.start, o.rng.end),
+                        "newText": replacement,
+                    }),
+                }
             };
             changes.entry(uri).or_default().push(change);
         }

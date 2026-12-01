@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Case mapping data from Go's unicode package, Copyright 2009 The Go Authors.
 // Distributed under the BSD-style license in THIRD_PARTY_NOTICES.md.
-pub(super) fn to_upper(c: char) -> char {
+pub(in crate::ir) fn to_upper(c: char) -> char {
     let r = c as u32;
     let i = CASE_RANGES.partition_point(|range| range.1 < r);
     let Some(&(lo, hi, upper, _)) = CASE_RANGES.get(i) else {

@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Source D2 master 6a7b48378 lib/imageasset (Resolver.Resolve/classifySource/
 //! loadLocal/loadHTTP, SourceError), lib/localfile (Unrestricted policy) and
-//! d2scenebuild.preflightAssets. The same resolver backs SVG bundling
-//! (imgbundler.BundleWithResolver) and native raster scenes; acquisition
-//! errors retain their availability kind until the caller's boundary.
+//! d2scenebuild.preflightAssets. SVG bundling and raster preflight both use
+//! ResolveReference on the renderer's `icon.String()`; compiler paths use
+//! Resolve. Errors retain their availability kind until the caller's boundary.
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
-
-enum Acquired {
-    Data(AssetData),
-    Unavailable,
-}
 
 /// One probed imageasset.Resource: its retained bytes and MIME type.
 pub(super) struct Resolved {
@@ -151,7 +146,28 @@ fn probe(
 }
 
 /// imageasset.Resolver.Resolve with the CLI's file and network policies.
+/// Compiler and raster paths pass the raw source; they must not unescape it.
 pub(super) fn resolve(icon: &str, base: &Path, files: &ImageLocalFiles) -> Result<Outcome, String> {
+    resolve_at(icon, base, files, false)
+}
+
+/// imageasset.Resolver.ResolveReference. The SVG bundler loads a renderer href
+/// (`url.URL.String`), so local references decode path escapes. The file policy
+/// is the same as Resolve.
+pub(super) fn resolve_reference(
+    icon: &str,
+    base: &Path,
+    files: &ImageLocalFiles,
+) -> Result<Outcome, String> {
+    resolve_at(icon, base, files, true)
+}
+
+fn resolve_at(
+    icon: &str,
+    base: &Path,
+    files: &ImageLocalFiles,
+    reference: bool,
+) -> Result<Outcome, String> {
     context()?;
     if icon.is_empty() {
         return Err(source_error("classify source", "", "empty source"));
@@ -234,7 +250,25 @@ pub(super) fn resolve(icon: &str, base: &Path, files: &ImageLocalFiles) -> Resul
             format!("unsupported URI scheme {}", go_quote(scheme)),
         ));
     }
-    let path = Path::new(icon);
+    // classifySource unescapes only after the scheme checks, and only for
+    // ResolveReference. A decoded `//` or `\\` is rejected before join.
+    let decoded = if reference {
+        match reference_local_path(icon) {
+            ReferencePath::EncodedNetwork => {
+                return Err(source_error(
+                    "classify source",
+                    &display_source(icon),
+                    "encoded network-path references are unsupported",
+                ));
+            }
+            ReferencePath::Decoded(path) => Some(path),
+            ReferencePath::Raw => None,
+        }
+    } else {
+        None
+    };
+    let local = decoded.as_deref().unwrap_or(icon);
+    let path = Path::new(local);
     let joined = if path.is_absolute() {
         path.to_owned()
     } else {
@@ -281,6 +315,64 @@ pub(super) fn resolve(icon: &str, base: &Path, files: &ImageLocalFiles) -> Resul
     probe(icon, icon, None, &bytes).map(Outcome::Data)
 }
 
+/// net/url.PathUnescape for encodePathSegment. `+` is not a space. A malformed
+/// `%` keeps the raw reference (classifySource ignores the unescape error).
+enum ReferencePath {
+    Raw,
+    Decoded(String),
+    EncodedNetwork,
+}
+
+fn reference_local_path(raw: &str) -> ReferencePath {
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    let mut escapes = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        if index + 2 >= bytes.len()
+            || !bytes[index + 1].is_ascii_hexdigit()
+            || !bytes[index + 2].is_ascii_hexdigit()
+        {
+            return ReferencePath::Raw;
+        }
+        escapes += 1;
+        index += 3;
+    }
+    if escapes == 0 {
+        return ReferencePath::Raw;
+    }
+    let mut decoded = Vec::with_capacity(bytes.len() - 2 * escapes);
+    index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            decoded.push((hex_nibble(bytes[index + 1]) << 4) | hex_nibble(bytes[index + 2]));
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    // imageasset/resolve.go: strings.HasPrefix(decoded, "//") || `\\`.
+    if decoded.starts_with(b"//") || decoded.starts_with(b"\\\\") {
+        return ReferencePath::EncodedNetwork;
+    }
+    String::from_utf8(decoded)
+        .map(ReferencePath::Decoded)
+        .unwrap_or(ReferencePath::Raw)
+}
+
+fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => unreachable!("hex digit checked before decode"),
+    }
+}
+
 /// imageasset.New: BaseDir is filepath.Abs(filepath.Dir(inputPath)), or the
 /// working directory for stdin.
 pub(super) fn resolver_base(source_args: &[String]) -> PathBuf {
@@ -300,14 +392,15 @@ pub(super) fn resolver_base(source_args: &[String]) -> PathBuf {
     clean_asset_path(&absolute)
 }
 
-fn acquire(icon: &str, base: &Path) -> Result<Acquired, String> {
-    match resolve(icon, base, &local_files())? {
-        Outcome::Data(resolved) => Ok(Acquired::Data(AssetData {
-            bytes: resolved.bytes,
-            content_type: Some(resolved.mime.to_owned()),
-        })),
-        Outcome::Unavailable(_) => Ok(Acquired::Unavailable),
-    }
+/// The scene resolver is called with `icon.String()` (net/url URL.String),
+/// then ResolveReference. Preload under that same key.
+fn scene_icon_source(icon: &str) -> String {
+    d2_rs_language::compiler::import_urls::graph_url_metadata(icon.as_bytes())
+        .ok()
+        .and_then(|value| serde_json::from_value::<d2_rs_target::Url>(value).ok())
+        .map(|url| url.string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| icon.to_owned())
 }
 
 /// d2cli/raster.go gifSceneAssetOptions: GIF sessions cap each raster
@@ -459,18 +552,19 @@ pub(super) fn load_inputs(
 ) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     let mut inline_resolver = None;
+    let files = local_files();
     for (object, icon) in inputs {
         let icon = icon.as_ref();
         context()?;
-        if !seen.insert(icon) {
-            continue;
-        }
         // d2cli/raster.go loads every case-insensitive data: URI through the
         // scene resolver (imageasset classifySource uses hasPrefixFold).
         if icon
             .get(..5)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
         {
+            if !seen.insert(icon.to_owned()) {
+                continue;
+            }
             if inline_resolver.is_none() {
                 inline_resolver = Some(inline_image_resolver(base, max_decoded_pixels)?);
             }
@@ -481,14 +575,20 @@ pub(super) fn load_inputs(
             }
             continue;
         }
-        match acquire(icon, base).map_err(|e| format!("scene: {object} image asset: {e}"))? {
-            Acquired::Data(asset) => {
-                validate_session_decoded_pixels(icon, &asset.bytes, max_decoded_pixels)
+        let source = scene_icon_source(icon);
+        if !seen.insert(source.clone()) {
+            continue;
+        }
+        match resolve_reference(&source, base, &files)
+            .map_err(|e| format!("scene: {object} image asset: {e}"))?
+        {
+            Outcome::Data(resolved) => {
+                validate_session_decoded_pixels(&source, &resolved.bytes, max_decoded_pixels)
                     .map_err(|e| format!("scene: {object} image asset: {e}"))?;
-                options.asset_data.insert(icon.to_owned(), asset.bytes);
+                options.asset_data.insert(source, resolved.bytes);
             }
-            Acquired::Unavailable => {
-                options.unavailable_images.insert(icon.to_owned());
+            Outcome::Unavailable(_) => {
+                options.unavailable_images.insert(source);
             }
         }
     }
@@ -584,19 +684,23 @@ mod tests {
             std::env::temp_dir().join(format!("d2-raster-unavailable-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let name = "missing.svg";
+        let files = local_files();
         assert!(matches!(
-            acquire(name, &root).unwrap(),
-            Acquired::Unavailable
+            resolve(name, &root, &files).unwrap(),
+            Outcome::Unavailable(_)
         ));
         std::fs::write(
             root.join(name),
             b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"/>",
         )
         .unwrap();
-        assert!(matches!(acquire(name, &root).unwrap(), Acquired::Data(_)));
+        assert!(matches!(
+            resolve(name, &root, &files).unwrap(),
+            Outcome::Data(_)
+        ));
         std::fs::write(root.join("malformed.png"), b"not an image").unwrap();
-        assert!(acquire("malformed.png", &root).is_err());
-        assert!(acquire(".", &root).is_err());
+        assert!(resolve("malformed.png", &root, &files).is_err());
+        assert!(resolve(".", &root, &files).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -619,8 +723,8 @@ mod tests {
             (valid, None),
         ] {
             std::fs::write(root.join("asset.gif"), &bytes).unwrap();
-            match (acquire("./asset.gif", &root), expected) {
-                (Ok(Acquired::Data(_)), None) => {}
+            match (resolve("./asset.gif", &root, &local_files()), expected) {
+                (Ok(Outcome::Data(_)), None) => {}
                 (Err(error), Some(detail)) => assert_eq!(
                     error,
                     format!("imageasset: probe \"./asset.gif\": malformed GIF image: {detail}")
@@ -629,5 +733,95 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_reference_unescapes_and_resolve_keeps_the_literal_name() {
+        let root = std::env::temp_dir().join(format!("d2-ref-unescape-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+        std::fs::write(root.join("my icon.svg"), svg).unwrap();
+        std::fs::write(root.join("café.svg"), svg).unwrap();
+        std::fs::write(root.join("a%20b.svg"), svg).unwrap();
+        std::fs::write(root.join("a b.svg"), svg).unwrap();
+        std::fs::write(root.join("my+icon.svg"), svg).unwrap();
+        std::fs::write(root.join("100%.svg"), svg).unwrap();
+        std::fs::write(root.join("%ff"), svg).unwrap();
+        let files = local_files();
+        assert!(matches!(
+            resolve_reference("./my%20icon.svg", &root, &files).unwrap(),
+            Outcome::Data(_)
+        ));
+        assert!(matches!(
+            resolve_reference("./caf%C3%A9.svg", &root, &files).unwrap(),
+            Outcome::Data(_)
+        ));
+        // ResolveReference of an already-encoded name opens the decoded file.
+        assert!(matches!(
+            resolve_reference("./a%20b.svg", &root, &files).unwrap(),
+            Outcome::Data(_)
+        ));
+        // Resolve, used by raster and compiler paths, keeps the literal name.
+        assert!(matches!(
+            resolve("./a%20b.svg", &root, &files).unwrap(),
+            Outcome::Data(_)
+        ));
+        std::fs::remove_file(root.join("a b.svg")).unwrap();
+        match resolve_reference("./a%20b.svg", &root, &files).unwrap() {
+            Outcome::Unavailable(error) => {
+                assert!(
+                    error.contains("/a b.svg"),
+                    "decoded open path missing: {error}"
+                );
+                assert!(
+                    error.starts_with("imageasset: load \"./a%20b.svg\":"),
+                    "{error}"
+                );
+            }
+            Outcome::Data(_) => panic!("reference resolver inlined the literal percent name"),
+        }
+        let classify = |source: &str| match resolve_reference(source, &root, &files) {
+            Err(error) => error,
+            Ok(_) => panic!("expected classify error for {source}"),
+        };
+        assert_eq!(
+            classify("%2f%2fexample.com/photo.png"),
+            "imageasset: classify source \"%2f%2fexample.com/photo.png\": encoded network-path references are unsupported"
+        );
+        assert_eq!(
+            classify("%2F%2Fexample.com/photo.png"),
+            "imageasset: classify source \"%2F%2Fexample.com/photo.png\": encoded network-path references are unsupported"
+        );
+        assert_eq!(
+            classify("%5c%5cserver/share.svg"),
+            "imageasset: classify source \"%5c%5cserver/share.svg\": encoded network-path references are unsupported"
+        );
+        assert!(classify("%2f%2f%ff").contains("encoded network-path references are unsupported"));
+        assert!(matches!(
+            resolve_reference("./my+icon.svg", &root, &files).unwrap(),
+            Outcome::Data(_)
+        ));
+        assert!(matches!(
+            resolve_reference("./100%.svg", &root, &files).unwrap(),
+            Outcome::Data(_)
+        ));
+        assert!(matches!(
+            resolve_reference("%ff", &root, &files).unwrap(),
+            Outcome::Data(_)
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scene_icon_source_is_the_string_the_scene_resolves() {
+        assert_eq!(scene_icon_source("./my icon.svg"), "./my%20icon.svg");
+        assert_eq!(scene_icon_source("./café.svg"), "./caf%C3%A9.svg");
+        assert_eq!(scene_icon_source("./a%20b.svg"), "./a%20b.svg");
+        assert_eq!(scene_icon_source("./icon.svg"), "./icon.svg");
+        assert_eq!(scene_icon_source("./my+icon.svg"), "./my+icon.svg");
+        assert_eq!(
+            scene_icon_source("%2f%2fexample.com/photo.png"),
+            "%2f%2fexample.com/photo.png"
+        );
     }
 }

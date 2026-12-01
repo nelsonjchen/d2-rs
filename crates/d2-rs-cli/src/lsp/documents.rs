@@ -24,6 +24,7 @@ mod cursor;
 mod near;
 mod renamecheck;
 mod semantic;
+mod sqlkey;
 mod symbols;
 mod variables;
 

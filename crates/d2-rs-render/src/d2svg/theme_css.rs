@@ -60,6 +60,9 @@ fn single_theme_rulesets(
             out += &format!("\n\t\t.{diagram_hash} .{property}-{code}{{{property}:{value};}}");
         }
     }
+    // Nested sequence frames: fill only, resolved to N5 or N7.
+    let nested = if theme.is_dark() { &c.n7 } else { &c.n5 };
+    out += &format!(".{diagram_hash} .fill-N5N7{{fill:{nested}}}");
     out += &format!(".appendix text.text{{fill:{}}}", c.n1);
     out += &format!(
         ".md{{--color-fg-default:{};--color-fg-muted:{};--color-fg-subtle:{};--color-canvas-default:{};--color-canvas-subtle:{};--color-border-default:{};--color-border-muted:{};--color-neutral-muted:{};--color-accent-fg:{};--color-accent-emphasis:{};--color-attention-subtle:{};--color-danger-fg:{};}}",
@@ -93,6 +96,11 @@ fn single_theme_rulesets(
             blend_mode(lc)
         );
     }
+    let lc = color::luminance_category(nested)?;
+    out += &format!(
+        ".sketch-overlay-N5N7{{fill:url(#streaks-{lc}-{diagram_hash});mix-blend-mode:{}}}",
+        blend_mode(lc)
+    );
     if theme.is_dark() {
         out += ".light-code{display: none}.dark-code{display: block}";
     } else {

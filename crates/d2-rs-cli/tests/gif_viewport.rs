@@ -154,27 +154,31 @@ steps: {move: {a.left: 160}; hold: {}}
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
     let mut reader = options.read_info(output.stdout.as_slice()).unwrap();
-    assert_eq!((reader.width(), reader.height()), (170, 30));
-    // v0.10.0 d2cli/gif_viewport.go and raster.go place related boards in
-    // world coordinates and center the independent layer in the final GIF.
-    for (color, x, y) in [
-        ([255, 0, 0, 255], 40, 0),
-        ([0, 0, 255, 255], 79, 9),
-        ([255, 0, 0, 255], 0, 0),
-        ([255, 0, 0, 255], 140, 0),
-        ([255, 0, 0, 255], 140, 0),
+    // Captured from the D2 v0.10.1 release on arm64: the progress footer adds
+    // 10 rows, and later pictures are encoded as changed rectangles.
+    assert_eq!((reader.width(), reader.height()), (170, 40));
+    // d2cli/gif_viewport.go and raster.go place related boards in world
+    // coordinates and center the independent layer in the final GIF.
+    let mut canvas = vec![[0u8; 4]; 170 * 40];
+    for (rect, color, x, y) in [
+        ((0, 0, 170, 40), [255, 0, 0, 255], 40, 0),
+        ((0, 0, 91, 40), [0, 0, 255, 255], 79, 9),
+        ((0, 0, 91, 40), [255, 0, 0, 255], 0, 0),
+        ((0, 0, 170, 40), [255, 0, 0, 255], 140, 0),
+        ((104, 38, 66, 2), [255, 0, 0, 255], 140, 0),
     ] {
         let frame = reader.read_next_frame().unwrap().unwrap();
-        assert_eq!(
-            (frame.left, frame.top, frame.width, frame.height),
-            (0, 0, 170, 30)
-        );
+        assert_eq!((frame.left, frame.top, frame.width, frame.height), rect);
         assert_eq!(frame.delay, 3);
+        for (index, pixel) in frame.buffer.chunks_exact(4).enumerate() {
+            if pixel[3] != 0 {
+                let row = frame.top as usize + index / frame.width as usize;
+                let column = frame.left as usize + index % frame.width as usize;
+                canvas[row * 170 + column].copy_from_slice(pixel);
+            }
+        }
         assert_eq!(
-            frame
-                .buffer
-                .chunks_exact(4)
-                .position(|pixel| pixel == color),
+            canvas.iter().position(|pixel| *pixel == color),
             Some(y * 170 + x),
         );
     }

@@ -327,6 +327,7 @@ fn flag_table(flags: &[(&Flag, &String)]) -> String {
                 "Int64" => " int",
                 "Float64" => " float",
                 "Int64Slice" => " int64Slice",
+                "StringArray" => " stringArray",
                 _ => "",
             });
             let env = if flag.env.is_empty() {
@@ -352,6 +353,8 @@ fn flag_table(flags: &[(&Flag, &String)]) -> String {
         let value = match flag.kind.as_str() {
             "String" => quote(value),
             "Int64Slice" => format!("[{value}]"),
+            // pflag prints a nil StringArray default as [].
+            "StringArray" => "[]".to_owned(),
             _ => (*value).clone(),
         };
         let description = format!("{} (default {value})", flag.usage)
@@ -760,6 +763,39 @@ pub fn set_engine_option(
     }
 }
 
+/// d2cli.Run: validate options and --motion are rejected before help or dispatch.
+fn reject_validate_and_motion_flags(
+    positionals: &[String],
+    remaining: &[String],
+) -> Result<(), String> {
+    let command = positionals.first().map(String::as_str);
+    let explicit = |name: &str| -> Option<&str> {
+        let prefix = format!("--{name}=");
+        remaining
+            .iter()
+            .take_while(|argument| *argument != "--")
+            .filter_map(|argument| argument.strip_prefix(&prefix))
+            .last()
+    };
+    let changed = |name: &str| explicit(name).is_some();
+    if (changed("json") || changed("max-warnings") || changed("warn"))
+        && command != Some("validate")
+    {
+        return Err(usage(
+            "--json, --max-warnings and --warn are validate options",
+        ));
+    }
+    if explicit("max-warnings")
+        .is_some_and(|value| value.parse::<i64>().ok().is_some_and(|n| n < 0))
+    {
+        return Err(usage("--max-warnings requires a nonnegative integer"));
+    }
+    if explicit("motion") == Some("true") && command != Some("lint") {
+        return Err(usage("--motion is used with d2 lint"));
+    }
+    Ok(())
+}
+
 /// Parse before version dispatch, as d2cli.Run does. Other invocations retain
 /// their existing renderer/command parser. Consumed string values cannot turn
 /// into version flags and `--` terminates flag parsing.
@@ -942,6 +978,9 @@ pub fn version_boundary(args: &[String]) -> Result<Boundary, String> {
             ))
         })?;
     }
+    // d2cli.Run rejects validate-only and lint-only flags before help, version,
+    // or subcommand dispatch. Changed is an explicit argument, not an env default.
+    reject_validate_and_motion_flags(&positionals, &remaining)?;
     if positionals.first().is_some_and(|p| p == "version") {
         if positionals.len() > 1 {
             return Err(usage("version subcommand accepts no arguments"));

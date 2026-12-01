@@ -83,6 +83,8 @@ fn shape(value: crate::HashShape) -> TargetShape {
         icon: value.icon.map(url),
         icon_border_radius: value.icon_border_radius,
         icon_position: value.icon_position,
+        image_fit: value.image_fit,
+        image_position: value.image_position,
         blend: value.blend,
         fields: value.fields.map(|fields| {
             fields
@@ -120,6 +122,8 @@ fn shape(value: crate::HashShape) -> TargetShape {
                 .collect::<Vec<_>>()
                 .into()
         }),
+        primary_key: GoSlice::default(),
+        primary_key_label_width: 0,
         // d2exporter copies obj.ContentAspectRatio as is; a NaN or infinite
         // ratio reaches d2target render validation, which rejects it.
         // Unlike float above, keep a nonfinite ratio for validation to report.

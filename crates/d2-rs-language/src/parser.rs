@@ -83,6 +83,7 @@ mod block;
 mod containers;
 mod edges;
 pub mod indent;
+pub(crate) mod key_scope;
 pub mod numeric;
 mod strings;
 mod unicode;
@@ -166,6 +167,8 @@ pub struct Parser<R> {
     halted: bool,
     read_count: usize,
     pub(crate) context: Option<ParseContext>,
+    /// Nested map values inherit the scope after assignment (`d2parser` keyScope).
+    pub(crate) key_scope: key_scope::KeyScope,
     pub(crate) context_error: Option<d2_rs_core::LayoutError>,
 }
 impl<R: RuneReader> Parser<R> {
@@ -280,6 +283,7 @@ impl<R: RuneReader> Parser<R> {
             read_count: 0,
             context: None,
             context_error: None,
+            key_scope: key_scope::KeyScope::default(),
         }
     }
     fn enter_nesting(&mut self, start: Position) -> bool {

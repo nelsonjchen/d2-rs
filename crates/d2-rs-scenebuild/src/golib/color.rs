@@ -2,8 +2,11 @@
 // Port of the parts of D2 v0.9.0 lib/color (color.go, gradient.go) used by
 // d2svg and d2themes.
 
-/// color.IsThemeColor: `^(N[1-7]|B[1-6]|AA[245]|AB[45])$`.
+/// color.IsThemeColor: `^(N[1-7]|B[1-6]|AA[245]|AB[45])$` or `N5N7`.
 pub(crate) fn is_theme_color(value: &str) -> bool {
+    if value == "N5N7" {
+        return true;
+    }
     let b = value.as_bytes();
     match b {
         [b'N', d] => (b'1'..=b'7').contains(d),
@@ -254,13 +257,7 @@ pub(crate) fn gradient_to_svg(g: &Gradient) -> String {
     let stops = |out: &mut String| {
         let total = g.color_stops.len();
         for (i, (color, position)) in g.color_stops.iter().enumerate() {
-            let offset = if !position.is_empty() {
-                position.clone()
-            } else if total == 1 {
-                "0.00%".into()
-            } else {
-                format!("{:.2}%", i as f64 / (total - 1) as f64 * 100.0)
-            };
+            let offset = gradient_stop_offset(position, i, total);
             out.push_str(&format!(
                 "<stop offset=\"{offset}\" stop-color=\"{color}\" />\n"
             ));
@@ -283,6 +280,35 @@ pub(crate) fn gradient_to_svg(g: &Gradient) -> String {
         }
         _ => String::new(),
     }
+}
+
+fn gradient_stop_offset(position: &str, index: usize, total: usize) -> String {
+    if !position.is_empty() {
+        if let Some(offset) = authored_stop_offset(position) {
+            if offset < 0.0 {
+                return "0%".into();
+            }
+            if offset > 1.0 {
+                return "100%".into();
+            }
+        }
+        return position.to_owned();
+    }
+    if total == 1 {
+        return "0.00%".into();
+    }
+    format!("{:.2}%", index as f64 / (total - 1) as f64 * 100.0)
+}
+
+fn authored_stop_offset(position: &str) -> Option<f64> {
+    let position = position.trim();
+    let (number, divisor) = if let Some(rest) = position.strip_suffix('%') {
+        (rest.trim(), 100.0)
+    } else {
+        (position, 1.0)
+    };
+    let value = d2_rs_core::parse_d2_float(number)?;
+    value.is_finite().then_some(value / divisor)
 }
 
 /// color.parseLinearGradientDirection.
@@ -398,7 +424,7 @@ mod tests {
 
     #[test]
     fn theme_colors_and_gradients() {
-        assert!(is_theme_color("AA4") && is_theme_color("N7") && !is_theme_color("N8"));
+        assert!(is_theme_color("AA4") && is_theme_color("N7") && is_theme_color("N5N7"));
         assert!(!is_theme_color("AB2") && !is_theme_color("b1"));
         assert!(is_gradient("linear-gradient(#000, #fff)"));
         assert!(!is_gradient("linear-gradient()"));

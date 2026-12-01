@@ -216,7 +216,7 @@ fn render_checked(diagram_json: &str, options_json: &str) -> Result<String, Rend
 }
 
 fn render_prepared(
-    diagram: TargetDiagram,
+    mut diagram: TargetDiagram,
     mut options: Map<String, Value>,
     config: Map<String, Value>,
     fonts: CustomFonts,
@@ -264,15 +264,18 @@ fn render_prepared(
     if descendants && interval <= 0 {
         return Err(format!("target '{target}' only supported for animated SVGs").into());
     }
-    let board = diagram.get_board(&path).ok_or_else(|| {
-        RenderError::bad_request(format!("render target '{}' not found", path.join(".")))
-    })?;
+    let not_found =
+        || RenderError::bad_request(format!("render target '{}' not found", path.join(".")));
+    if diagram.get_board(&path).is_none() {
+        return Err(not_found());
+    }
     if options.get("ascii") == Some(&Value::Bool(true)) {
         if descendants {
             return Err(RenderError::bad_request(
                 "ASCII rendering does not support multi-board animation",
             ));
         }
+        let board = diagram.get_board(&path).ok_or_else(not_found)?;
         return d2_rs_export::ascii_target::render(
             &board.without_children(),
             options
@@ -283,6 +286,23 @@ fn render_prepared(
         )
         .map_err(|error| format!("ASCII render failed: {error}").into());
     }
+    // functions.go:611-621. Late sketch walks the original tree so a selected
+    // subtree still receives its incoming pencil samples. Compile-time sketch
+    // already sampled those frames.
+    let sketch = options.get("sketch") == Some(&Value::Bool(true));
+    if interval > 0 && descendants && sketch {
+        if let Some(duration) = diagram.late_sketch_duration() {
+            if let Err(error) = d2_rs_render::target::transitions::prepare_sketch_transitions(
+                &mut diagram,
+                duration,
+            ) {
+                return Err(RenderError::bad_request(format!(
+                    "cannot prepare sketch animation: {error}"
+                )));
+            }
+        }
+    }
+    let board = diagram.get_board(&path).ok_or_else(not_found)?;
     let board = if descendants {
         Cow::Borrowed(board)
     } else {
@@ -290,6 +310,7 @@ fn render_prepared(
     };
     // Render computes the selected target's recursive hash before rendering
     // any frames, including when a folder-only tree has no painted boards.
+    // Go hashes after late sketch, so the new pencil samples are included.
     if interval > 0 {
         board
             .hash_input()
@@ -310,7 +331,7 @@ fn render_prepared(
         }
         return Err(format!("render failed: SVG scale {scale} produces invalid dimensions").into());
     }
-    let sketch = options.get("sketch") == Some(&Value::Bool(true));
+
     let no_xml = options.get("noXMLTag") == Some(&Value::Bool(true));
     let options = RenderOptions {
         custom_fonts: fonts,

@@ -191,6 +191,7 @@ pub(super) fn near_occurrences(
                         computed: false,
                         no_hit: false,
                     })),
+                    sql_key: None,
                 }];
             }
             return Vec::new();
@@ -214,6 +215,7 @@ pub(super) fn near_occurrences(
                 computed: value.computed,
                 no_hit: spans.is_empty() && parts.len() > 1,
             })),
+            sql_key: None,
         });
         map = arena.map(field);
     }

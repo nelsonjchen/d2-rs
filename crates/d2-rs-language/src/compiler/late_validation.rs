@@ -327,16 +327,16 @@ impl<'a> Board<'a> {
     fn grid(&self, id: usize) -> bool {
         self.objects[id].grid_rows.is_some() || self.objects[id].grid_columns.is_some()
     }
-    fn in_grid(&self, mut id: usize) -> bool {
-        loop {
-            if self.grid(id) {
+    fn in_grid(&self, id: usize) -> bool {
+        // ClosestGridCell reports the object whose parent is a grid, not the grid itself.
+        let mut parent = self.objects[id].parent;
+        while let Some(current) = parent {
+            if self.grid(current) {
                 return true;
             }
-            let Some(parent) = self.objects[id].parent else {
-                return false;
-            };
-            id = parent;
+            parent = self.objects[current].parent;
         }
+        false
     }
     fn ensure(&mut self, mut parent: usize, name: &StringBox) -> usize {
         let bytes = name.scalar_bytes();
@@ -403,7 +403,7 @@ impl<'a> Board<'a> {
             "width" => self.objects[obj].width = Some(field),
             "height" => self.objects[obj].height = Some(field),
             "shape" => {
-                let lower = go_lowercase(&bytes);
+                let lower = super::graph::canonical_internal_shape(&bytes);
                 if super::arrowhead_validation::valid_shape(&lower) {
                     self.objects[obj].shape = lower;
                     if self.shape(obj, b"code") {
@@ -497,9 +497,7 @@ impl<'a> Board<'a> {
                     self.active.remove(&class);
                 }
                 Frame::BeginFields(obj, map) => {
-                    if let Some(shape) = self.compiler.graph_field(map, &["shape"])
-                        && matches!(self.compiler.arena.node(shape),Node::Field(field) if field.composite.is_none())
-                    {
+                    if let Some(shape) = self.compiler.graph_field(map, &["shape"]) {
                         self.reserved(obj, shape, "shape");
                     }
                     frames.push(Frame::Fields(obj, map, self.fields(map).into_iter()));
@@ -682,7 +680,7 @@ impl<'a> Board<'a> {
             {
                 Some("shape text must have a non-empty label")
             } else if equal_fold(&object.shape, b"sql_table") && object.label.contains(&b'\n') {
-                Some("shape sql_table cannot have newlines in label")
+                Some("shape sql-table cannot have newlines in label")
             } else {
                 None
             };

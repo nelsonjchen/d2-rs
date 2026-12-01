@@ -242,7 +242,7 @@ impl Compiler {
         }
         true
     }
-    fn primary_order(&self, node: NodeId) -> Option<FieldOrder> {
+    pub(super) fn primary_order(&self, node: NodeId) -> Option<FieldOrder> {
         let primary = self.arena.primary(node)?;
         let Node::Scalar(s) = self.arena.node(primary) else {
             unreachable!()

@@ -52,6 +52,27 @@ pub(super) fn format_applied_path(
     key
 }
 
+/// `shape.primary-key` is the one dotted shape path the IR must keep so
+/// sql-table keys match v0.10.1. The next part has to be an unquoted
+/// `primary-key`; quoted and other shape options stay on the old path.
+fn shape_primary_key_continuation(q: &FieldQuery, index: usize, keyword: &str) -> bool {
+    if keyword != "shape" {
+        return false;
+    }
+    let Some(next) = q
+        .path
+        .read()
+        .path
+        .as_ref()
+        .and_then(|parts| parts.get(index + 1))
+        .and_then(|slot| slot.read().clone())
+    else {
+        return false;
+    };
+    let next = next.read();
+    next.unquoted_string.is_some() && go_lowercase(&next.scalar_bytes()) == b"primary-key"
+}
+
 impl Compiler {
     /// Execute the recursive ensureField primitive, preserving partial effects
     /// on error. The caller handles leading underscores and lazy scheduling.
@@ -242,7 +263,7 @@ impl Compiler {
     }
     /// Go Map.fieldName with variable names enabled: whether `name` is kept
     /// as a literal (double-quoted) name in `map`.
-    fn literal_field_name(&self, map: NodeId, name: &ast::StringBox) -> bool {
+    pub(super) fn literal_field_name(&self, map: NodeId, name: &ast::StringBox) -> bool {
         let Some(keyword) = super::keyword(name) else {
             return false;
         };
@@ -522,11 +543,18 @@ impl Compiler {
             range: range.clone(),
             message: format!("{range}: {message}"),
         };
+        // v0.10.1 lists `shape` in CompositeReservedKeywords, so
+        // `shape.primary-key` is stored on the shape field
+        // (d2ast/keywords.go). Other dotted shape keys stay rejected
+        // here until shape-option validation is ported; Go reports
+        // those later from d2compiler/shape_options.go with the same
+        // message.
         if reserved
             && lower != "vars"
             && !COMPOSITE_RESERVED_KEYWORDS.contains(&lower)
             && i + 1 < path_len
             && !self.in_variable_data(map)
+            && !shape_primary_key_continuation(q, i, lower)
         {
             return Err(error(format!(
                 "\"{text}\" must be the last part of the key"
@@ -585,6 +613,9 @@ impl Compiler {
             {
                 return Err(error("cannot index into array".into()));
             }
+            // d2ir.go ensureField: re-entering a board group replays rules;
+            // creating one applies them only to the new board field.
+            self.apply_board_entry_globs(field, false);
             if let Some(nested) = self.field_path_map(field, q) {
                 frames.push(FieldFrame::Enter(nested, i + 1));
             }
@@ -634,6 +665,7 @@ impl Compiler {
             self.select_fields([field], q, result);
             return Ok(());
         }
+        self.apply_board_entry_globs(field, true);
         let nested = self.open_field_map(field);
         frames.push(FieldFrame::Enter(nested, i + 1));
         Ok(())

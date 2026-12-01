@@ -50,8 +50,12 @@ impl Compiler {
         matches!(self.arena.node(field),Node::Field(f) if f.composite.is_some_and(|n|matches!(self.arena.node(n),Node::Array(_))))
     }
     pub(super) fn is_container(&mut self, map: Option<NodeId>) -> bool {
-        let Some(map) = map else { return false };
-        let parent = self.arena.parent(map).unwrap();
+        // d2ir/d2ir.go isContainer. Keyword misses on a quoted name. An
+        // import or a compiled field uses Keyword on the field name itself.
+        // A reference key uses fieldName first, which quotes board keywords
+        // nested in a shape, then Keyword on that spelling.
+        let Some(shape) = map else { return false };
+        let parent = self.arena.parent(shape).unwrap();
         let Node::Field(f) = self.arena.node(parent) else {
             panic!("container map parent is not a field")
         };
@@ -76,9 +80,7 @@ impl Compiler {
                             let Node::Field(f) = self.arena.node(*id) else {
                                 unreachable!()
                             };
-                            !(std::str::from_utf8(&f.name.scalar_bytes())
-                                .is_ok_and(is_reserved_keyword)
-                                && f.name.unquoted_string.is_some())
+                            super::keyword(&f.name).is_none()
                         }) {
                             return true;
                         }
@@ -99,10 +101,12 @@ impl Compiler {
                                 .read()
                                 .clone()
                                 .unwrap();
-                            let bytes = first.read().scalar_bytes();
-                            let reserved =
-                                std::str::from_utf8(&bytes).is_ok_and(is_reserved_keyword);
-                            if !(reserved && f.name.unquoted_string.is_some()) {
+                            let child = {
+                                let name = first.read();
+                                self.literal_field_name(shape, &name)
+                                    || super::keyword(&name).is_none()
+                            };
+                            if child {
                                 return true;
                             }
                         }
@@ -110,16 +114,14 @@ impl Compiler {
                 }
             }
         }
-        let Node::Map(m) = self.arena.node(map) else {
+        let Node::Map(m) = self.arena.node(shape) else {
             unreachable!()
         };
         m.fields.iter().flatten().any(|f| {
             let Node::Field(f) = self.arena.node(*f) else {
                 unreachable!()
             };
-            let bytes = f.name.scalar_bytes();
-            !(std::str::from_utf8(&bytes).is_ok_and(is_reserved_keyword)
-                && f.name.unquoted_string.is_some())
+            super::keyword(&f.name).is_none()
         })
     }
     pub(super) fn create_edges(

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Source-shaped D2 v0.9.0 ASCII target artist. No compilation or layout.
-//! Source: d2ascii/d2ascii.go, asciicanvas, charset and asciishapes.
+//! Source-shaped D2 v0.10.1 ASCII target artist. No compilation or layout.
 use d2_rs_render::target::TargetDiagram;
 use serde_json::Value;
 
@@ -939,16 +938,48 @@ fn draw_shape(
                 }
             }
         } else {
-            for column in columns {
+            let primary_key: Vec<i64> = values(&shape["primaryKey"])
+                .iter()
+                .filter_map(|value| value.as_i64())
+                .collect();
+            let mut key_ordinals = std::collections::HashMap::new();
+            let mut badge_width = 0i64;
+            if !primary_key.is_empty() {
+                // There is no row divider or shared cell in a text table.
+                for (index, row) in primary_key.iter().enumerate() {
+                    key_ordinals.insert(*row, index as i64 + 1);
+                }
+                badge_width = 2 + primary_key.len().to_string().len() as i64 + 1;
+                for column in columns {
+                    let name = text(&column["name"], "label").chars().count() as i64;
+                    let kind = text(&column["type"], "label").chars().count() as i64;
+                    if w - badge_width < name + kind + 3 {
+                        badge_width = 0;
+                        break;
+                    }
+                }
+            }
+            for (index, column) in columns.iter().enumerate() {
                 if current >= bottom {
                     break;
+                }
+                let mut field_right = right;
+                let mut field_width = w;
+                if let Some(&ordinal) = key_ordinals.get(&(index as i64))
+                    && ordinal != 0
+                    && badge_width > 0
+                {
+                    let badge = format!("PK{ordinal}");
+                    canvas.label(right - badge.chars().count() as i64 - 1, current, &badge);
+                    field_right -= badge_width;
+                    field_width -= badge_width;
                 }
                 field(
                     canvas,
                     x,
-                    right,
+                    field_right,
                     current,
-                    w,
+                    field_width,
                     text(&column["name"], "label"),
                     text(&column["type"], "label"),
                 );
@@ -1671,5 +1702,38 @@ mod source_contract {
                 );
             }
         }
+    }
+
+    #[test]
+    fn composite_primary_key_badges_match_v0_10_1() {
+        // d2ascii/asciishapes/sqltable.go DrawSQLTable, Unicode charset,
+        // width 220 height 140, keys [0, 1]. Go's artist uses the canonical
+        // "sql-table" spelling; this target keeps "sql_table".
+        let target: TargetDiagram = serde_json::from_value(serde_json::json!({
+            "shapes": [{
+                "id": "users",
+                "type": "sql_table",
+                "label": "users",
+                "width": 220,
+                "height": 140,
+                "primaryKey": [0, 1],
+                "columns": [
+                    {"name": {"label": "id"}, "type": {"label": "int"}},
+                    {"name": {"label": "name"}, "type": {"label": "text"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            render(&target, "extended", None).unwrap(),
+            "┌──────────────────────┐\n\
+             │        users         │\n\
+             │                      │\n\
+             ├──────────────────────┤\n\
+             │id            int PK1 │\n\
+             │name         text PK2 │\n\
+             │                      │\n\
+             └──────────────────────┘\n"
+        );
     }
 }

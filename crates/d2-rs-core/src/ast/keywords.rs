@@ -1,7 +1,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//! D2 v0.9.0 language keyword inventories, translated from d2ast/keywords.go.
+//! D2 v0.10.1 language keyword inventories, translated from d2ast/keywords.go.
 //! Slice order is significant only for the upstream arrays, not keyword sets.
 
 use crate::LabelPosition;
@@ -13,6 +13,7 @@ pub const SIMPLE_RESERVED_KEYWORDS: &[&str] = &[
     "icon",
     "constraint",
     "tooltip",
+    "annotation",
     "link",
     "near",
     "width",
@@ -42,6 +43,7 @@ pub const COMPOSITE_RESERVED_KEYWORDS: &[&str] = &[
     "label",
     "icon",
     "tooltip",
+    "annotation",
     "style",
     "layers",
     "scenarios",
@@ -135,6 +137,23 @@ pub const TOOLTIP_POSITIONS: &[&str] = &[
     "bottom-center",
     "bottom-right",
 ];
+
+/// Marks an annotation can draw over its target. Order is the error-list order.
+pub const ANNOTATION_SHAPES: &[&str] = &[
+    "circle",
+    "box",
+    "underline",
+    "brace",
+    "cross",
+    "trace",
+    "highlight",
+    "arrow",
+    "lasso",
+];
+
+/// Sides of its target an annotation's text can be placed on.
+pub const ANNOTATION_POSITIONS: &[&str] =
+    &["top-center", "center-left", "center-right", "bottom-center"];
 
 /// Pinned upstream fill patterns.
 pub const FILL_PATTERNS: &[&str] = &["none", "dots", "lines", "grain", "paper"];

@@ -56,7 +56,7 @@ pub(super) fn pencil_paint(
     output.push_str("<defs>");
     write!(
         output,
-        "<path{} />",
+        "<path{}/>",
         render_attributes(&[attr("id", &stroke_id), attr("d", path)])
     )
     .unwrap();

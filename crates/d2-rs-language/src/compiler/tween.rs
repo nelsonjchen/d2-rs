@@ -30,12 +30,18 @@ pub struct StepTween {
 pub(super) struct Tweens {
     bindings: Option<HashMap<NodeId, TweenBinding>>,
     pub(super) sample_scopes: HashMap<NodeId, Rc<[NodeId]>>,
+    /// Declaration scopes that replace the stack for one sampled scalar.
+    /// d2ir sampledTemplateScopes.
+    pub(super) template_scopes: HashMap<NodeId, Rc<[NodeId]>>,
     steps: HashMap<NodeId, StepTween>,
 }
 
 struct TweenBinding {
     source: ScalarBox,
     module_scopes: Option<Rc<[NodeId]>>,
+    /// Vars map of the template declaration, when the scalar sits in one.
+    /// d2ir tweenBinding.templateVars.
+    template_vars: Option<NodeId>,
 }
 
 type Bindings = HashMap<NodeId, TweenBinding>;
@@ -109,6 +115,7 @@ impl Compiler {
 
     pub(super) fn save_tween_binding(
         &mut self,
+        node: NodeId,
         primary: NodeId,
         value: &ScalarBox,
         scopes: &[NodeId],
@@ -116,6 +123,8 @@ impl Compiler {
         let Some(bindings) = &self.tweens.bindings else {
             return;
         };
+        // A copy shares the declaration's binding. Go Scalar.Copy copies the
+        // pointer; the side map keeps that identity in tween_origins.
         if bindings.contains_key(&primary) || self.arena.tween_origin(primary).is_some() {
             return;
         }
@@ -131,24 +140,24 @@ impl Compiler {
         if !has_expression {
             return;
         }
+        // d2ir saveTweenBinding returns before saving when the scalar is not
+        // inside a step (stepVariableScopeCount == 0).
+        let Some(outer) = step_scope_count(&self.arena, scopes) else {
+            return;
+        };
         let module_scopes = if self.import_state.stack.len() > 1 {
-            let Some(live) = step_scope_count(&self.arena, scopes) else {
-                return;
-            };
-            Some(Rc::from(&scopes[live..]))
+            Some(Rc::from(&scopes[outer..]))
         } else {
             None
         };
-        // Selected imports are detached and overlaid before sampling. Keep
-        // their declaration identity when that overlay copies the scalar.
-        if module_scopes.is_some() {
-            self.arena.mark_tween_origin(primary);
-        }
+        let template_vars = template_declaration_vars(&self.arena, node, scopes);
+        self.arena.mark_tween_origin(primary);
         self.tweens.bindings.as_mut().unwrap().insert(
             primary,
             TweenBinding {
                 source: ScalarBox::from_child(Some(d2_rs_core::ir::clone_ast(&value))),
                 module_scopes,
+                template_vars,
             },
         );
     }
@@ -283,6 +292,7 @@ impl Compiler {
             let fraction = i as f64 / count as f64;
             let mut nodes = vec![(template, frame)];
             let mut dimensions = Vec::new();
+            let mut template_scope_cache: HashMap<NodeId, Option<Rc<[NodeId]>>> = HashMap::new();
             while let Some((original, sample)) = nodes.pop() {
                 if let Node::Scalar(_) = self.arena.node(original) {
                     let value = if let Some(change) = changes.values.get(&original) {
@@ -297,22 +307,53 @@ impl Compiler {
                         self.record_tween_offset(&value, offset);
                         Some(value)
                     } else if let Some(binding) = tween_binding(&self.arena, bindings, original) {
-                        if !self.reserve_variable(
+                        let restore = if let Some(decl) = binding.template_vars {
+                            let scopes = if let Some(cached) = template_scope_cache.get(&decl) {
+                                cached.clone()
+                            } else {
+                                let scopes = sampled_template_vars(
+                                    &self.arena,
+                                    step,
+                                    frame,
+                                    decl,
+                                    &outer_scopes,
+                                )
+                                .map(Rc::from);
+                                template_scope_cache.insert(decl, scopes.clone());
+                                scopes
+                            };
+                            if let Some(scopes) = scopes {
+                                // Replace the stack. The shape's own vars must
+                                // not shadow the template declaration.
+                                self.tweens.template_scopes.insert(sample, scopes);
+                                true
+                            } else {
+                                // Imported template: declaration is outside
+                                // this step. Keep the resolved text.
+                                false
+                            }
+                        } else {
+                            if let Some(scopes) = &binding.module_scopes {
+                                self.tweens.sample_scopes.insert(sample, scopes.clone());
+                            }
+                            true
+                        };
+                        if !restore {
+                            None
+                        } else if !self.reserve_variable(
                             source.as_ref(),
                             expansion::scalar_units(&binding.source),
                         ) {
                             break;
+                        } else {
+                            Some(ScalarBox::from_child(
+                                binding
+                                    .source
+                                    .unbox()
+                                    .as_ref()
+                                    .map(d2_rs_core::ir::clone_ast),
+                            ))
                         }
-                        if let Some(scopes) = &binding.module_scopes {
-                            self.tweens.sample_scopes.insert(sample, scopes.clone());
-                        }
-                        Some(ScalarBox::from_child(
-                            binding
-                                .source
-                                .unbox()
-                                .as_ref()
-                                .map(d2_rs_core::ir::clone_ast),
-                        ))
                     } else {
                         None
                     };
@@ -367,6 +408,7 @@ impl Compiler {
             }
             self.compile_substitutions(frame, outer_scopes.clone());
             self.tweens.sample_scopes.clear();
+            self.tweens.template_scopes.clear();
             if !self.stopped() && self.errors.is_empty() {
                 self.reserve_variable_aliases(frame);
             }
@@ -377,6 +419,7 @@ impl Compiler {
             frames.push(frame);
         }
         self.tweens.sample_scopes.clear();
+        self.tweens.template_scopes.clear();
         self.variable_expansion = endpoint_budget;
         if frames.len() as u64 == count {
             self.tweens.steps.insert(
@@ -415,6 +458,121 @@ fn tween_binding<'a>(
     scalar: NodeId,
 ) -> Option<&'a TweenBinding> {
     bindings.get(&arena.tween_origin(scalar).unwrap_or(scalar))
+}
+fn template_declaration_vars(arena: &Arena, node: NodeId, scopes: &[NodeId]) -> Option<NodeId> {
+    // d2ir saveTweenBinding: ParentField(node) whose parent is a var container.
+    let owner = arena.parent_field(node)?;
+    let parent = arena.parent(owner)?;
+    if arena.is_var(parent) {
+        scopes.first().copied()
+    } else {
+        None
+    }
+}
+
+enum TemplatePath {
+    Field(ast::StringBox),
+    Edge(usize),
+}
+
+/// Locate a template declaration inside the sampled step and return the scopes
+/// that resolve its expressions. Nil means the declaration is outside the step
+/// (an imported template already resolved in its module).
+/// d2ir sampledTemplateVars.
+fn sampled_template_vars(
+    arena: &Arena,
+    step: NodeId,
+    frame: NodeId,
+    declaration: NodeId,
+    outer: &[NodeId],
+) -> Option<Vec<NodeId>> {
+    let mut path = Vec::new();
+    let mut current = Some(declaration);
+    while let Some(map) = current {
+        if arena.board_kind(map) == "step" {
+            break;
+        }
+        let owner = arena.parent(map)?;
+        match arena.node(owner) {
+            Node::Field(field) => {
+                if field.name.unbox().is_none() {
+                    return None;
+                }
+                path.push(TemplatePath::Field(field.name.clone()));
+            }
+            Node::Edge(_) => {
+                let parent = arena.parent(owner)?;
+                let index = map_edges(arena, parent)
+                    .iter()
+                    .position(|edge| *edge == owner)?;
+                path.push(TemplatePath::Edge(index));
+            }
+            _ => return None,
+        }
+        current = arena.parent_map(map);
+    }
+    let found = current?;
+    // template.Parent() in Go is the sampled step's parent. An imported
+    // declaration's step is a different board.
+    if arena.parent(found) != arena.parent(step) {
+        return None;
+    }
+    let mut located = frame;
+    for part in path.iter().rev() {
+        located = match part {
+            TemplatePath::Field(name) => {
+                let field = arena.get_field(located, std::slice::from_ref(name))?;
+                arena.map(field)?
+            }
+            TemplatePath::Edge(index) => {
+                let edge = *map_edges(arena, located).get(*index)?;
+                arena.map(edge)?
+            }
+        };
+    }
+    // Go's frame is detached, so tweenVarScopes stops at the frame root.
+    let mut scopes = frame_var_scopes(arena, arena.parent_map(located), frame);
+    scopes.extend_from_slice(outer);
+    Some(scopes)
+}
+
+fn map_edges(arena: &Arena, map: NodeId) -> &[NodeId] {
+    match arena.node(map) {
+        Node::Map(map) => map.edges.as_deref().unwrap_or_default(),
+        _ => &[],
+    }
+}
+
+fn frame_var_scopes(arena: &Arena, mut map: Option<NodeId>, frame: NodeId) -> Vec<NodeId> {
+    let mut scopes = Vec::new();
+    while let Some(current) = map {
+        if !in_frame(arena, current, frame) {
+            break;
+        }
+        if let Some(vars) = arena
+            .get_field_unquoted(current, &["vars"])
+            .and_then(|id| arena.map(id))
+        {
+            scopes.push(vars);
+        }
+        if current == frame {
+            break;
+        }
+        map = arena.parent_map(current);
+    }
+    scopes
+}
+
+fn in_frame(arena: &Arena, mut id: NodeId, frame: NodeId) -> bool {
+    loop {
+        if id == frame {
+            return true;
+        }
+        match arena.parent(id) {
+            Some(parent) => id = parent,
+            None => return false,
+        }
+    }
 }
 
 fn fields(arena: &Arena, map: NodeId) -> &[NodeId] {
@@ -1084,5 +1242,153 @@ fn general_15(value: f64) -> String {
     } else {
         let digits = mantissa.trim_end_matches('0').trim_end_matches('.');
         format!("{digits}e{exponent:+03}")
+    }
+}
+
+#[cfg(test)]
+mod template_scope_tests {
+    use super::super::{
+        CompileLimits, CompileOptions, SourceAnimation, compile_ir_with_source_animation,
+    };
+    use d2_rs_core::{ast::Shared, ir::Node};
+
+    fn compile(
+        source: &str,
+        opener: Option<crate::compiler::ImportOpener>,
+    ) -> (crate::compiler::Compiler, d2_rs_core::ir::NodeId) {
+        let parsed = crate::parse("input.d2", source.as_bytes(), None);
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let (compiler, root) = compile_ir_with_source_animation(
+            Shared::new(parsed.map),
+            CompileOptions {
+                import_opener: opener,
+                ..Default::default()
+            },
+            CompileLimits::default(),
+            None,
+            None,
+            Some(SourceAnimation {
+                enabled: Some(true),
+                duration_ms: Some(80),
+            }),
+        )
+        .unwrap();
+        assert!(
+            compiler.errors.is_empty(),
+            "{}",
+            compiler
+                .errors
+                .iter()
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        (compiler, root)
+    }
+
+    fn text(
+        compiler: &crate::compiler::Compiler,
+        map: d2_rs_core::ir::NodeId,
+        path: &[&str],
+    ) -> String {
+        let field = compiler
+            .arena
+            .get_field_unquoted(map, path)
+            .unwrap_or_else(|| panic!("missing {}", path.join(".")));
+        let primary = compiler.arena.primary(field).expect("primary");
+        let Node::Scalar(scalar) = compiler.arena.node(primary) else {
+            panic!("not a scalar");
+        };
+        scalar.value.scalar_string()
+    }
+
+    fn step(
+        compiler: &crate::compiler::Compiler,
+        root: d2_rs_core::ir::NodeId,
+        name: &str,
+    ) -> d2_rs_core::ir::NodeId {
+        let steps = compiler
+            .arena
+            .map(
+                compiler
+                    .arena
+                    .get_field_unquoted(root, &["steps"])
+                    .expect("steps"),
+            )
+            .unwrap();
+        compiler
+            .arena
+            .map(compiler.arena.get_field_unquoted(steps, &[name]).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn template_declaration_scope_ignores_the_shape_vars() {
+        // d2ir/tween_test.go TestTweenTemplateDeclarationScope.
+        let source = "
+vars.global: 10
+vars.card: {
+  vars.progress: 0
+  meter: \"${progress} of ${global}\"
+  note: |md ${progress} of ${global} |
+}
+panel: ${card}
+inline: {vars.progress: 0; meter: ${progress}}
+steps.next: {panel.vars.progress: 4; panel.vars.global: 100; inline.vars.progress: 4; vars.global: 14}
+";
+        let (compiler, root) = compile(source, None);
+        let step = step(&compiler, root, "next");
+        let tween = compiler.step_tween(step).expect("step samples");
+        assert_eq!(tween.frames.len(), 2);
+        let boards = [root, tween.frames[0], tween.frames[1], step];
+        for (i, board) in boards.into_iter().enumerate() {
+            let want = ["0 of 10", "0 of 10", "0 of 12", "0 of 14"][i];
+            for name in ["meter", "note"] {
+                assert_eq!(
+                    text(&compiler, board, &["panel", name]),
+                    want,
+                    "frame {i} panel.{name}"
+                );
+            }
+            assert_eq!(
+                text(&compiler, board, &["inline", "meter"]),
+                ["0", "0", "2", "4"][i],
+                "frame {i} inline.meter"
+            );
+        }
+    }
+
+    #[test]
+    fn imported_template_keeps_its_resolved_text() {
+        // d2ir/tween_test.go TestTweenInheritedImportedTemplateRetainsItsValue.
+        let source = "vars.x: 1\nsteps: {one: @lib.steps.one; two: {vars.n: 4; live: \"${n}\"}}";
+        let lib = "vars.x: 8\nsteps.one: {vars: {n: 2; card: {meter: \"${n} ${x}\"; note: |md ${n} ${x} | }}; panel: ${card}}";
+        let (compiler, root) = compile(
+            source,
+            Some(Box::new(move |path| {
+                assert_eq!(path, "lib.d2");
+                Ok(Box::new(std::io::Cursor::new(lib.as_bytes().to_vec())))
+            })),
+        );
+        let step = step(&compiler, root, "two");
+        let tween = compiler.step_tween(step).expect("step samples");
+        assert_eq!(tween.frames.len(), 2);
+        for (i, board) in [tween.frames[0], tween.frames[1], step]
+            .into_iter()
+            .enumerate()
+        {
+            for name in ["meter", "note"] {
+                assert_eq!(
+                    text(&compiler, board, &["panel", name]),
+                    "2 8",
+                    "frame {i} {name}"
+                );
+            }
+            assert_eq!(
+                text(&compiler, board, &["live"]),
+                ["2", "3", "4"][i],
+                "frame {i} live"
+            );
+        }
     }
 }

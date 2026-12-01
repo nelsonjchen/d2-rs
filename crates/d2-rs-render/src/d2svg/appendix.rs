@@ -245,7 +245,7 @@ fn append_to_frame(
     static PREFIX: OnceLock<Regex> = OnceLock::new();
     static DIMENSION: OnceLock<Regex> = OnceLock::new();
     let prefix = PREFIX
-        .get_or_init(|| Regex::new(r"^<g [^>]*>(?:<rect [^>]* />)*").unwrap())
+        .get_or_init(|| Regex::new(r"^<g [^>]*>(?:<rect [^>]*/>)*").unwrap())
         .find(svg)?
         .as_str();
     let end = svg.rfind("</g>")?;

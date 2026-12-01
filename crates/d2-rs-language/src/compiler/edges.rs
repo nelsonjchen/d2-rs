@@ -71,9 +71,11 @@ impl Compiler {
                 return;
             }
             let map = self.open_field_map(field);
+            let begun = self.begin_dotted_board_edges(scope, map);
             let mut context = context.read().clone();
             context.scope_map = Some(map);
-            self.compile_edges_inner(Shared::new(context))
+            self.compile_edges_inner(Shared::new(context));
+            self.end_dotted_board_edges(begun);
         }
     }
     fn compile_edges_inner(&mut self, mut context: Shared<RefContext>) {

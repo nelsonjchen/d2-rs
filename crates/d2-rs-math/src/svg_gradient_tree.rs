@@ -2,7 +2,7 @@
 // Source: D2 d2renderers/d2svgimport/gradient.go
 // validateGradientTree,compileGradientElement,compileGradientStop.
 use super::{
-    svg_declarations::{self, Rule},
+    svg_declarations::{self, Rule, TransformOriginRule},
     svg_gradient, svg_gradient_stop, svg_length,
     svg_primitive::{Paint, Stop},
     svg_stylesheet,
@@ -81,6 +81,7 @@ pub fn compile(
     source: &str,
     element: &mut Element,
     rules: &[Rule],
+    origins: &[TransformOriginRule],
     max_bytes: usize,
     max_functions: usize,
     used: &mut usize,
@@ -152,6 +153,7 @@ pub fn compile(
                 &element.attrs,
                 &element.class_set,
                 rules,
+                origins,
                 &mut mathjax,
                 cancel,
             )?;
@@ -248,7 +250,16 @@ mod tests {
             };
             let rules: Vec<Rule> = serde_json::from_value(row["rules"].clone()).unwrap();
             let mut used = 0;
-            let result = compile("math", &mut element, &rules, 10000, 100, &mut used, None);
+            let result = compile(
+                "math",
+                &mut element,
+                &rules,
+                &[],
+                10000,
+                100,
+                &mut used,
+                None,
+            );
             assert_eq!(
                 result.err().unwrap_or_default(),
                 row["error"].as_str().unwrap(),

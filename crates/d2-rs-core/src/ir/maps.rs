@@ -412,9 +412,10 @@ impl Arena {
         }
         None
     }
-    pub fn get_field_indexed(&mut self, mut map: NodeId, path: &[StringBox]) -> Option<NodeId> {
+    pub fn get_field_indexed(&mut self, mut map: NodeId, mut path: &[StringBox]) -> Option<NodeId> {
         while path.first().is_some_and(underscore) {
             map = self.parent_map(map)?;
+            path = &path[1..];
         }
         let (name, rest) = path.split_first()?;
         let field = if self.literal_field_name(map, name) {

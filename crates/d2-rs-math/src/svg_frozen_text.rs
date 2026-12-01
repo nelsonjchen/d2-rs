@@ -339,8 +339,14 @@ mod tests {
             )
             .and_then(|doc| {
                 let mut rules = Vec::new();
-                let mut elements =
-                    super::super::svg_compile::prepare("math", &doc, &mut rules, None)?;
+                let mut origins = Vec::new();
+                let mut elements = super::super::svg_compile::prepare(
+                    "math",
+                    &doc,
+                    &mut rules,
+                    &mut origins,
+                    None,
+                )?;
                 let mut states = (0..elements.len())
                     .map(|_| State::default())
                     .collect::<Vec<_>>();
@@ -358,6 +364,7 @@ mod tests {
                         index == 0,
                         rendering,
                         &rules,
+                        &origins,
                         10000,
                         100,
                         &mut work,

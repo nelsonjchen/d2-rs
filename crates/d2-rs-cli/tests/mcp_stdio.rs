@@ -543,3 +543,91 @@ fn mcp_render_replays_the_predecessor_step_layout() {
     };
     assert_eq!(label(3), label(2));
 }
+
+#[test]
+fn mcp_check_advertises_v0_10_1_warnings_and_the_guide_uses_source_spellings() {
+    let replies = transcript(
+        d2(),
+        initialize().into_iter().chain([
+            request(2, "tools/list", json!({})),
+            call(3, "guide", json!({"topic": "reference"})),
+            call(4, "guide", json!({})),
+            call(
+                5,
+                "check",
+                json!({"source":"x -> y","layout":"tala","warn":["unmatched-glob","overwritten-style"]}),
+            ),
+            call(6, "check", json!({"source":"x -> y","warn":["nope"]})),
+            call(7, "check", json!({"source":"x -> y","layout":"nope"})),
+            call(8, "check", json!({"source":"x -> y","warn":[1]})),
+        ]),
+    );
+    let instructions = replies[&1]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains(
+        "Use check for source errors and advisory warnings. For animated diagrams, use storyboard to see the timeline in one image and lint_motion to find pacing and continuity issues."
+    ));
+    let check = replies[&2]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "check")
+        .unwrap();
+    assert_eq!(
+        check["description"],
+        "Check D2 source without rendering. Returns errors and advisory warnings with source positions. Warnings include a rule code. Set fmt to true to also get the canonically formatted source."
+    );
+    assert_eq!(
+        check["inputSchema"]["properties"]["warn"]["items"]["enum"],
+        json!(["unmatched-glob", "overwritten-style"])
+    );
+    assert_eq!(
+        check["outputSchema"]["required"],
+        json!(["ok", "diagnostics", "warnings"])
+    );
+    assert!(
+        check["outputSchema"]["properties"]["diagnostics"]["items"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("UTF-8 byte columns")
+    );
+    let reference = replies[&3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(reference.contains(
+        "sql-table, image, sequence_diagram, sequence-diagram, sequence-diagram-checkpoint, edge-group, actor-group, actor, hierarchy"
+    ));
+    assert!(reference.contains("animated, annotation, bold"));
+    assert!(reference.contains("Set with `vars.d2-config.theme` or the render tool's `theme`."));
+    assert!(reference.contains(
+        "layout-engine, theme, dark-theme, sketch, pad, center, scale, animate-interval, animate-duration, animate-progress, animate-progress-color, force-appendix, theme-overrides, dark-theme-overrides, data"
+    ));
+    assert!(reference.contains(
+        "animated: `true` or `false`. Makes a shape float or animates the dashes on a connection"
+    ));
+    let core = replies[&4]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(core.contains("Call `check` to validate source without rendering."));
+    assert!(core.contains("{shape: stored-data}"));
+    assert!(core.contains("shape: sequence-diagram"));
+    assert!(core.contains("icon.style.animated: 2/s"));
+    assert!(core.contains("constraint: primary-key"));
+    let checked = &replies[&5]["result"];
+    assert_ne!(checked["isError"], true);
+    assert_eq!(checked["structuredContent"]["ok"], true);
+    assert_eq!(checked["structuredContent"]["warnings"], json!([]));
+    assert_eq!(checked["structuredContent"]["shapes"], 2);
+    assert_eq!(checked["structuredContent"]["connections"], 1);
+    assert_eq!(
+        replies[&6]["result"]["content"][0]["text"],
+        "validating \"arguments\": validating root: validating /properties/warn: validating /properties/warn/items: enum: nope does not equal any of: [unmatched-glob overwritten-style]"
+    );
+    assert_eq!(
+        replies[&7]["result"]["content"][0]["text"],
+        "validating \"arguments\": validating root: validating /properties/layout: enum: nope does not equal any of: [dagre elk tala]"
+    );
+    assert_eq!(
+        replies[&8]["result"]["content"][0]["text"],
+        "validating \"arguments\": validating root: validating /properties/warn: validating /properties/warn/items: type: 1 has type \"integer\", want \"string\""
+    );
+}

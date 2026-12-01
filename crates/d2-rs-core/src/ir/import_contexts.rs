@@ -13,6 +13,8 @@ pub struct GlobContext {
     pub context: Option<Shared<RefContext>>,
     pub applied_fields: Option<Shared<HashSet<Vec<u8>>>>,
     pub applied_edges: Option<Shared<HashSet<Vec<u8>>>>,
+    /// d2ir globContext.inGlobValue: set when the rule is authored inside another glob.
+    pub in_glob_value: bool,
 }
 #[derive(Debug)]
 pub struct ImportTemplate {

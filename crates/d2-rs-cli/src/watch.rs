@@ -22,6 +22,8 @@ const WATCH_JS: &[u8] = include_bytes!("watch_static/watch.js");
 const WATCH_CSS: &[u8] = include_bytes!("watch_static/watch.css");
 const FAVICON: &[u8] = include_bytes!("watch_static/favicon.ico");
 const ERROR_FAVICON: &[u8] = include_bytes!("watch_static/favicon-err.ico");
+/// net/http FileServer listing of d2cli/static, names sorted.
+const STATIC_LISTING: &str = "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n<a href=\"favicon-err.ico\">favicon-err.ico</a>\n<a href=\"favicon.ico\">favicon.ico</a>\n<a href=\"watch.css\">watch.css</a>\n<a href=\"watch.js\">watch.js</a>\n</pre>\n";
 const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const FILE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(32);
@@ -330,17 +332,10 @@ where
             if changed {
                 // d2cli/watch.go:296–309 sorts the burst's changed paths and
                 // identifies each dependency in the recompilation notice.
-                let cwd = std::env::current_dir().ok();
                 let changed_paths = current_snapshot
                     .iter()
                     .filter(|(path, state)| last_snapshot.get(*path) != Some(*state))
-                    .map(|(path, _)| {
-                        cwd.as_ref()
-                            .and_then(|cwd| path.strip_prefix(cwd).ok())
-                            .unwrap_or(path)
-                            .display()
-                            .to_string()
-                    })
+                    .map(|(path, _)| super::human_path(path))
                     .collect::<Vec<_>>()
                     .join(", ");
                 super::cli_log::command(
@@ -573,11 +568,31 @@ fn handle_connection(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let request_target = parts.next().unwrap_or("/");
-    let path = request_target.split('?').next().unwrap_or("/");
-    let headers = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
-        .collect::<BTreeMap<_, _>>();
+    let (path, query) = request_target
+        .split_once('?')
+        .unwrap_or((request_target, ""));
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "cookie" {
+            // net/http keeps every Cookie line. Request.Cookie walks them
+            // in order; a map of last-wins drops every line but the last.
+            headers
+                .entry(name)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str("; ");
+                    existing.push_str(value);
+                })
+                .or_insert_with(|| value.to_owned());
+        } else {
+            // Header.Get returns the first value.
+            headers.entry(name).or_insert_with(|| value.to_owned());
+        }
+    }
 
     if !access.authorize(&mut stream, request_target, &headers) {
         return;
@@ -595,29 +610,9 @@ fn handle_connection(
         websocket_connection(stream, headers, shared, cancellation);
         return;
     }
-    if path == "/static/watch.js" {
-        write_http_response(
-            &mut stream,
-            "200 OK",
-            "text/javascript; charset=utf-8",
-            WATCH_JS,
-        );
-        return;
-    }
-    if path == "/static/watch.css" {
-        write_http_response(&mut stream, "200 OK", "text/css; charset=utf-8", WATCH_CSS);
-        return;
-    }
-    if path == "/static/favicon.ico" {
-        write_http_response(&mut stream, "200 OK", "image/x-icon", FAVICON);
-        return;
-    }
-    if path == "/static/favicon-err.ico" {
-        write_http_response(&mut stream, "200 OK", "image/x-icon", ERROR_FAVICON);
-        return;
-    }
-    if path.starts_with("/static/") {
-        write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found");
+    // d2cli/watch.go registers FileServer on /static/. ServeMux redirects
+    // /static to /static/ before that handler; a miss is http.NotFound.
+    if serve_static(&mut stream, path, query) {
         return;
     }
 
@@ -949,6 +944,156 @@ fn html_escape_href(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+fn serve_static(stream: &mut TcpStream, path: &str, query: &str) -> bool {
+    if path != "/static" && !path.starts_with("/static/") {
+        return false;
+    }
+    // net/http.ServeMux cleanPath runs on the escaped path before FileServer.
+    // `/static/./watch.js` and `/static/foo/../watch.js` are 307s. Percent-encoded
+    // dots are not cleaned here; FileServer serves them after decoding.
+    let cleaned = http_clean_path(path);
+    if cleaned != path {
+        write_static_redirect(stream, &append_raw_query(&cleaned, query));
+        return true;
+    }
+    if path == "/static" {
+        let location = if query.is_empty() {
+            "/static/".to_owned()
+        } else {
+            format!("/static/?{query}")
+        };
+        write_static_redirect(stream, &location);
+        return true;
+    }
+    let Some(name) = path.strip_prefix("/static/") else {
+        return false;
+    };
+    if name.is_empty() {
+        write_static_listing(stream);
+        return true;
+    }
+    // StripPrefix then path.Clean on the decoded URL path, matching FileServer.
+    let decoded = decoded_request_path(path);
+    let lookup = static_lookup_name(decoded.as_deref().unwrap_or(path));
+    if decoded.as_deref().unwrap_or(path).ends_with('/') && static_asset(&lookup).is_some() {
+        // http.localRedirect refuses an escaped slash, then 301s to ../base.
+        if path.contains("%2f") || path.contains("%2F") {
+            write_static_not_found(stream);
+            return true;
+        }
+        let base = lookup.rsplit('/').next().unwrap_or(lookup.as_str());
+        write_local_redirect(stream, &append_raw_query(&format!("../{base}"), query));
+        return true;
+    }
+    if let Some((content_type, body)) = static_asset(&lookup) {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body);
+    } else {
+        write_static_not_found(stream);
+    }
+    true
+}
+
+fn static_asset(name: &str) -> Option<(&'static str, &'static [u8])> {
+    match name {
+        "watch.js" => Some(("text/javascript; charset=utf-8", WATCH_JS)),
+        "watch.css" => Some(("text/css; charset=utf-8", WATCH_CSS)),
+        "favicon.ico" => Some(("image/vnd.microsoft.icon", FAVICON)),
+        "favicon-err.ico" => Some(("image/vnd.microsoft.icon", ERROR_FAVICON)),
+        _ => None,
+    }
+}
+
+fn decoded_request_path(path: &str) -> Option<String> {
+    String::from_utf8(url_unescape(path, false)?).ok()
+}
+
+fn static_lookup_name(decoded_path: &str) -> String {
+    let stripped = decoded_path.strip_prefix("/static").unwrap_or(decoded_path);
+    let cleaned = http_clean_path(if stripped.is_empty() { "/" } else { stripped });
+    cleaned
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+/// path.Clean for an absolute URL path. Collapses `.` and `..`, keeps a trailing slash.
+fn http_clean_path(path: &str) -> String {
+    let trailing = path.len() > 1 && path.ends_with('/');
+    let mut stack = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        return "/".to_owned();
+    }
+    let mut out = format!("/{}", stack.join("/"));
+    if trailing {
+        out.push('/');
+    }
+    out
+}
+
+fn append_raw_query(path: &str, query: &str) -> String {
+    if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+fn write_static_listing(stream: &mut TcpStream) {
+    let body = STATIC_LISTING.as_bytes();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn write_static_not_found(stream: &mut TcpStream) {
+    let body = b"404 page not found\n";
+    let header = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn write_local_redirect(stream: &mut TcpStream, location: &str) {
+    // http.localRedirect: 301, relative Location, empty body, no Content-Type.
+    let header = format!(
+        "HTTP/1.1 301 Moved Permanently\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+    );
+    let _ = stream.write_all(header.as_bytes());
+}
+
+fn write_static_redirect(stream: &mut TcpStream, location: &str) {
+    // http.Redirect GET body: the href is HTML-escaped, then Fprintln adds a newline.
+    let body = format!(
+        "<a href=\"{}\">Temporary Redirect</a>.\n\n",
+        html_escape_href(location)
+    );
+    let header = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nContent-Type: text/html; charset=utf-8\r\nLocation: {location}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+
 fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
@@ -983,19 +1128,11 @@ fn websocket_accept(key: &str) -> String {
 }
 
 fn preview_page(title: &str) -> String {
+    // d2cli/watch.go handleRoot writes filepath.Base with %s and no escaping.
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n\t<meta charset=\"UTF-8\">\n\t<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n\t<title>{}</title>\n\t<script src=\"/static/watch.js\"></script>\n\t<link rel=\"stylesheet\" href=\"/static/watch.css\">\n\t<link id=\"favicon\" rel=\"icon\" href=\"/static/favicon.ico\">\n</head>\n<body data-d2-dev-mode=false>\n\t<div id=\"d2-err\" style=\"display: none\"></div>\n\t<div id=\"d2-svg-container\"></div>\n</body>\n</html>",
-        escape_html(title)
+        title
     )
-}
-
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 fn board_target_for_path(path: &str) -> String {
@@ -1336,6 +1473,9 @@ fn is_value_flag(flag: &str) -> bool {
             | "--font-bold"
             | "--font-semibold"
             | "--font-mono"
+            | "--video-size"
+            | "--video-quality"
+            | "--video-duration"
             | "--font-mono-bold"
             | "--font-mono-italic"
             | "--font-mono-semibold"
@@ -1488,10 +1628,133 @@ mod tests {
     }
 
     #[test]
-    fn preview_page_escapes_the_input_title() {
+    fn preview_page_writes_the_filename_unescaped() {
+        // d2cli/watch.go handleRoot uses %s, not HTML escaping.
         let page = preview_page("<diagram & friends>.d2");
-        assert!(page.contains("&lt;diagram &amp; friends&gt;.d2"));
-        assert!(!page.contains("<diagram & friends>"));
+        assert!(page.contains("<title><diagram & friends>.d2</title>"));
+        assert!(!page.contains("&lt;"));
+    }
+
+    #[test]
+    fn static_subtree_matches_the_go_file_server() {
+        let access = WatchAccess::new(1234).unwrap();
+        let token = access.token.clone();
+        let redirect = watch_request(
+            access,
+            &format!("GET /static?x=1 HTTP/1.1\r\nCookie: d2-watch-1234={token}\r\n\r\n"),
+        );
+        assert!(
+            redirect.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"),
+            "{redirect}"
+        );
+        assert!(
+            redirect.contains("\r\nLocation: /static/?x=1\r\n"),
+            "{redirect}"
+        );
+        assert!(redirect.ends_with("<a href=\"/static/?x=1\">Temporary Redirect</a>.\n\n"));
+        assert!(!redirect.contains("d2-svg-container"));
+
+        let access = WatchAccess::new(1234).unwrap();
+        let token = access.token.clone();
+        let listing = watch_request(
+            access,
+            &format!("GET /static/ HTTP/1.1\r\nCookie: d2-watch-1234={token}\r\n\r\n"),
+        );
+        assert!(listing.starts_with("HTTP/1.1 200 OK\r\n"), "{listing}");
+        assert!(listing.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(listing.ends_with(STATIC_LISTING));
+        assert!(!listing.contains("Connection: close"));
+
+        let access = WatchAccess::new(1234).unwrap();
+        let token = access.token.clone();
+        let missing = watch_request(
+            access,
+            &format!("GET /static/missing HTTP/1.1\r\nCookie: d2-watch-1234={token}\r\n\r\n"),
+        );
+        assert!(
+            missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{missing}"
+        );
+        assert!(missing.contains("Content-Type: text/plain; charset=utf-8"));
+        assert!(missing.contains("X-Content-Type-Options: nosniff"));
+        assert!(missing.ends_with("404 page not found\n"));
+        assert!(!missing.contains("Connection: close"));
+
+        let access = WatchAccess::new(1234).unwrap();
+        let token = access.token.clone();
+        let script = watch_request(
+            access,
+            &format!("GET /static/watch.js HTTP/1.1\r\nCookie: d2-watch-1234={token}\r\n\r\n"),
+        );
+        assert!(script.starts_with("HTTP/1.1 200 OK\r\n"), "{script}");
+        assert!(script.contains("Accept-Ranges: bytes"));
+        assert!(script.contains("Content-Type: text/javascript; charset=utf-8"));
+        assert!(!script.contains("Connection: close"));
+        assert!(!script.contains("X-Content-Type-Options"));
+        assert!(script.ends_with("\n"));
+    }
+    #[test]
+    fn static_cleaned_paths_match_the_go_file_server() {
+        let access = WatchAccess::new(1234).unwrap();
+        let token = access.token.clone();
+        let dotted = watch_request(
+            access,
+            &format!("GET /static/./watch.js HTTP/1.1\r\nCookie: d2-watch-1234={token}\r\n\r\n"),
+        );
+        assert!(
+            dotted.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"),
+            "{dotted}"
+        );
+        assert!(
+            dotted.contains("\r\nLocation: /static/watch.js\r\n"),
+            "{dotted}"
+        );
+        assert!(dotted.ends_with("<a href=\"/static/watch.js\">Temporary Redirect</a>.\n\n"));
+
+        let access = WatchAccess::new(1234).unwrap();
+        let token = access.token.clone();
+        let parent = watch_request(
+            access,
+            &format!(
+                "GET /static/foo/../watch.js HTTP/1.1\r\nCookie: d2-watch-1234={token}\r\n\r\n"
+            ),
+        );
+        assert!(
+            parent.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"),
+            "{parent}"
+        );
+        assert!(
+            parent.contains("\r\nLocation: /static/watch.js\r\n"),
+            "{parent}"
+        );
+
+        let access = WatchAccess::new(1234).unwrap();
+        let token = access.token.clone();
+        let slash = watch_request(
+            access,
+            &format!("GET /static/watch.js/ HTTP/1.1\r\nCookie: d2-watch-1234={token}\r\n\r\n"),
+        );
+        assert!(
+            slash.starts_with("HTTP/1.1 301 Moved Permanently\r\n"),
+            "{slash}"
+        );
+        assert!(slash.contains("\r\nLocation: ../watch.js\r\n"), "{slash}");
+        assert!(slash.contains("\r\nContent-Length: 0\r\n"), "{slash}");
+        assert!(!slash.contains("Content-Type"), "{slash}");
+        assert!(slash.ends_with("\r\n\r\n"), "{slash}");
+
+        let access = WatchAccess::new(1234).unwrap();
+        let token = access.token.clone();
+        let encoded = watch_request(
+            access,
+            &format!(
+                "GET /static/%2e%2e/watch.js HTTP/1.1\r\nCookie: d2-watch-1234={token}\r\n\r\n"
+            ),
+        );
+        assert!(encoded.starts_with("HTTP/1.1 200 OK\r\n"), "{encoded}");
+        assert!(encoded.contains("Content-Type: text/javascript; charset=utf-8"));
+        assert!(encoded.ends_with("\n"));
+        assert!(encoded.contains("function init"));
     }
 
     #[test]

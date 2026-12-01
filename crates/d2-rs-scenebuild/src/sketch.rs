@@ -6,6 +6,7 @@
 //! which already depends on rough-go's generator; reversing that edge cycles.
 
 use d2_rs_render::sketch_fill::{PencilFill, SketchFillTransition};
+use d2_rs_render::sketch_rounded_rect_path;
 use d2_rs_scene::{
     BlendMode, Box as SceneBox, Clip, Ellipse, FillRule, LineCap, LineJoin, Matrix, Node, Nrgba,
     Paint, PaintUnits, Path, PathCommand, PathCommandKind, PatternPaint, Point, Primitive, Rect,
@@ -245,6 +246,31 @@ fn shape_options(stroke: Option<&Stroke>) -> Options {
         seed: Some(1.0),
         stroke_line_dash: stroke.and_then(|s| s.dashes.clone()),
         stroke_line_dash_offset: Some(stroke.map_or(0.0, |s| s.dash_offset)),
+        ..Default::default()
+    }
+}
+
+/// sketch.go `Rectangle`. A non-positive radius stays a rough rectangle so
+/// existing path coordinates do not move.
+fn sketch_rectangle(width: f64, height: f64, border_radius: i64, options: &Options) -> Drawable {
+    let mut g = generator();
+    if border_radius <= 0 {
+        g.rectangle(0.0, 0.0, width, height, Some(options))
+    } else {
+        g.path(
+            &sketch_rounded_rect_path(width, height, border_radius as f64),
+            Some(options),
+        )
+    }
+}
+
+/// sketch_shapes.go `sketchOverlayRect`.
+fn sketch_overlay_rect(s: &Shape, b: SceneBox) -> Rect {
+    let radius = clamp_border_radius(s.border_radius as f64, b.width, b.height);
+    Rect {
+        r#box: b,
+        radius_x: radius,
+        radius_y: radius,
         ..Default::default()
     }
 }
@@ -671,8 +697,16 @@ impl Builder<'_> {
                     ..Default::default()
                 })];
             }
-            SHAPE_RECTANGLE | SHAPE_SQUARE | SHAPE_SEQUENCE_DIAGRAM | SHAPE_HIERARCHY | "" => {
-                let drawable = generator().rectangle(0.0, 0.0, width, height, Some(&options));
+            SHAPE_RECTANGLE
+            | SHAPE_SQUARE
+            | SHAPE_SEQUENCE_DIAGRAM
+            | "sequence-diagram"
+            | "edge-group"
+            | "actor-group"
+            | "actor"
+            | SHAPE_HIERARCHY
+            | "" => {
+                let drawable = sketch_rectangle(width, height, s.border_radius, &options);
                 nodes = self.compile_shape_drawable(
                     s,
                     &object,
@@ -680,10 +714,7 @@ impl Builder<'_> {
                     &drawable,
                     Matrix::translate(b.x, b.y),
                 )?;
-                overlays = vec![Primitive::Rect(Rect {
-                    r#box: b,
-                    ..Default::default()
-                })];
+                overlays = vec![Primitive::Rect(sketch_overlay_rect(s, b))];
             }
             _ => {
                 let paths = target_geometry(s).get_path_commands().unwrap_or_default();
@@ -939,10 +970,7 @@ impl Builder<'_> {
                 ..Default::default()
             })
         } else {
-            Primitive::Rect(Rect {
-                r#box: b,
-                ..Default::default()
-            })
+            Primitive::Rect(sketch_overlay_rect(s, b))
         };
         nodes.extend(self.build_sketch_streak_overlays(
             s,

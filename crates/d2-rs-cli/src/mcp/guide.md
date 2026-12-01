@@ -8,6 +8,12 @@ D2 turns text into diagrams. It is built for software diagrams: architecture, se
 2. Call `render` and look at the image.
 3. If it failed, fix the reported lines and render again. If it rendered, check that nothing overlaps, that the text is readable, and that the flow reads in the direction you intended.
 
+Call `check` to validate source without rendering. Its `diagnostics` array includes compile errors and the default source warnings from `d2 validate`. Warnings have a stable `code` and can appear alongside an error. A diagram with warnings alone still returns `ok: true`. Lines and UTF-8 byte columns start at one, and the end position is exclusive.
+
+Pass `"warn": ["unmatched-glob", "overwritten-style"]` to add checks for style selectors that match nothing and literal style assignments replaced by the next assignment. Either rule can be enabled on its own. An optional `layout` argument (`dagre`, `elk`, or `tala`) overrides the diagram’s layout engine for warning checks on that call.
+
+For animated diagrams, call `storyboard` to see the boards in playback order, with a timestamp under each frame. Call `lint_motion` to find changes that are hard to follow. Edit the reported step and review the new storyboard.
+
 ## House style
 
 Follow these five rules and most mistakes cannot happen.
@@ -75,7 +81,7 @@ topic: "order-events" {shape: queue}
 user: "Customer" {shape: person}
 stripe: "Stripe" {shape: cloud}
 gateway: "API gateway" {shape: hexagon}
-bucket: "Invoices bucket" {shape: stored_data}
+bucket: "Invoices bucket" {shape: stored-data}
 decision: "In stock?" {shape: diamond}
 ```
 
@@ -115,6 +121,34 @@ db: "DB" {shape: cylinder}
 api -> db: "async" {
   style.stroke-dash: 4
   style.animated: true
+}
+```
+
+On a connection, `icon.style.animated: 2/s` launches two icons each second.
+Set `icon.style.animated: 200ms` to loop one icon with a fixed trip time of
+200 milliseconds, or use `true` to loop it at the default travel speed.
+A step can set the rate to `0/s`
+to let the stream drain. Set `icon.shape` to `circle` (the default), `square`,
+`triangle`, or `diamond`. Each uses the wire's stroke color. Set `icon` to an
+image path to use your own artwork.
+Choose what one icon represents for your diagram, for example a batch of 100
+requests. D2 caps the displayed rate so a steady stream has at most 64 icons in flight.
+On a wire with a two-second trip, `32/s` and higher rates all show 32
+departures per second.
+
+For a single-board GIF, omit `animate-interval` to let D2 derive the loop
+from the animation. A stream at `0.25/s` needs a four-second loop. If you
+specify an interval, the full exported loop must cover at least one departure
+period for each positive rate and one full trip for each fixed duration.
+Individual steps can be shorter. If several
+streams have no common loop within the GIF frame limit, choose an explicit
+duration that covers the slowest stream. SVG can play continuously when even
+one departure period exceeds the GIF limit.
+
+```d2
+relay -> broker: OrderPlaced {
+  icon: ./envelope.svg
+  icon.style.animated: 2/s
 }
 ```
 
@@ -184,10 +218,15 @@ regions: "Regions" {
 
 ## Sequence diagrams
 
+Use `shape: sequence-diagram` for new diagrams. The deprecated
+`shape: sequence_diagram` still uses the original sequence rules until the
+planned D2 1.0 cutover. When migrating an implicit message group to v2, give
+it `shape: edge-group`.
+
 The order of the lines is the order of the messages. Declare the actors first to fix their order from left to right.
 
 ```d2
-shape: sequence_diagram
+shape: sequence-diagram
 client: "Web client"
 api: "API"
 db: "Orders DB"
@@ -198,10 +237,18 @@ db -> api: "ok"
 api -> client: "201 Created"
 ```
 
-An activation span is a name under the actor. A group is a container holding messages.
+Place `checkpoint: {shape: sequence-diagram-checkpoint}` between messages to repeat every participant header on one row.
+
+For a folded note that occupies a row on the API lifeline, write
+`api.memo: Cache hit {shape: page}`. For a comment that follows a specific
+message, write `client -> api: Read {annotation: Cache hit}`. The annotation
+is placed automatically. Set `annotation.near` to `center-left` or
+`center-right` on that message to choose a side.
+
+An activation span is a name under the actor. Use `shape: edge-group` to group messages.
 
 ```d2
-shape: sequence_diagram
+shape: sequence-diagram
 client: "Web client"
 api: "API"
 db: "Orders DB"
@@ -211,6 +258,7 @@ api.handle -> db: "insert"
 db -> api.handle: "ok"
 
 retry: "if the insert fails" {
+  shape: edge-group
   api.handle -> db: "insert again"
 }
 api.handle -> client: "201 Created"
@@ -220,14 +268,14 @@ api.handle -> client: "201 Created"
 
 ```d2
 orders: {
-  shape: sql_table
-  id: int {constraint: primary_key}
-  customer_id: int {constraint: foreign_key}
+  shape: sql-table
+  id: int {constraint: primary-key}
+  customer_id: int {constraint: foreign-key}
   total: decimal
 }
 customers: {
-  shape: sql_table
-  id: int {constraint: primary_key}
+  shape: sql-table
+  id: int {constraint: primary-key}
   email: varchar
 }
 orders.customer_id -> customers.id

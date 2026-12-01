@@ -331,6 +331,9 @@ pub(super) fn compile(
 }
 
 pub(super) fn check(files: &ImageLocalFiles, args: &Value) -> Value {
+    // mcp_check.go enables CheckSourceWarnings and EnableWarning. This compiler
+    // has no warning catalog, so a schema-valid warn or layout is accepted and
+    // warnings stay empty. Do not reimplement the rules here.
     let source = match resolve(files, args) {
         Ok(source) => source,
         Err(error) => return failure(error),

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! d2ir.validateConfigs and the pinned d2themescatalog.Find membership boundary.
 use super::{Compiler, edge_creation::error};
+use d2_rs_core::ast::Node as _;
 use d2_rs_core::{ast::ByteString, ir::*, theme};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -106,14 +107,45 @@ pub(super) const D2_NAMED_COLORS: &str = concat!(
     "steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen",
 );
 
-fn valid_theme_color(value: &str) -> bool {
-    let is_hex = value.strip_prefix('#').is_some_and(|digits| {
+fn is_color_hex(value: &str) -> bool {
+    value.strip_prefix('#').is_some_and(|digits| {
         matches!(digits.len(), 3 | 6) && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-    });
-    is_hex
+    })
+}
+
+fn valid_theme_color(value: &str) -> bool {
+    is_color_hex(value)
         || D2_NAMED_COLORS
             .split_whitespace()
             .any(|name| name.eq_ignore_ascii_case(value))
+}
+
+/// d2target.ValidateAnimateProgressColor. Empty is valid there; the config
+/// arm rejects an empty value before calling this.
+fn validate_animate_progress_color(paint: &str) -> Result<(), String> {
+    if is_color_hex(paint) {
+        return Ok(());
+    }
+    let name = paint.to_ascii_lowercase();
+    if name != "transparent"
+        && name != "currentcolor"
+        && D2_NAMED_COLORS
+            .split_whitespace()
+            .any(|known| known == name)
+    {
+        return Ok(());
+    }
+    let quoted = crate::parser::quote_input(paint.as_bytes());
+    Err(format!(
+        "expected an opaque named color or a hex color (#RGB or #RRGGBB), got {quoted}"
+    ))
+}
+
+fn root_playback_setting(name: &str) -> bool {
+    matches!(
+        name,
+        "animate-interval" | "animate-duration" | "animate-progress" | "animate-progress-color"
+    )
 }
 
 fn resolve_theme_id(value: &str) -> Result<i64, String> {
@@ -148,6 +180,12 @@ pub struct DiagramConfig {
     /// Step transition duration in whole milliseconds, from the diagram root.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animate_duration: Option<i64>,
+    /// Whether the playback progress track is enabled in source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_progress: Option<bool>,
+    /// Solid color for the playback progress track, from the diagram root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_progress_color: Option<String>,
     /// A positive rendering scale. Automatic sizing leaves this unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
@@ -297,6 +335,48 @@ fn config_field(compiler: &Compiler, config: NodeId, name: &str) -> Option<NodeI
         .get_field(config, &[d2_rs_core::ast::raw_string_box(name, true)])
 }
 
+/// d2ir.LatestPrimary: the later primary wins; a field with no primary loses.
+fn latest_primary(arena: &Arena, left: Option<NodeId>, right: Option<NodeId>) -> Option<NodeId> {
+    let order = |id: NodeId| -> Option<FieldOrder> {
+        match arena.node(arena.primary(id)?) {
+            Node::Scalar(scalar) => Some(scalar.order.clone()),
+            _ => None,
+        }
+    };
+    match (
+        left.filter(|id| arena.primary(*id).is_some()),
+        right.filter(|id| arena.primary(*id).is_some()),
+    ) {
+        (None, other) | (other, None) => other,
+        (Some(left), Some(right)) => {
+            let left_order = order(left)?;
+            let right_order = order(right)?;
+            if left_order.before(&right_order) {
+                Some(right)
+            } else {
+                Some(left)
+            }
+        }
+    }
+}
+
+fn latest_config_text(
+    compiler: &Compiler,
+    config: NodeId,
+    left: &str,
+    right: &str,
+) -> Option<String> {
+    let chosen = latest_primary(
+        &compiler.arena,
+        config_field(compiler, config, left),
+        config_field(compiler, config, right),
+    )?;
+    compiler
+        .arena
+        .primary(chosen)
+        .and_then(|node| scalar_text(compiler, node))
+}
+
 fn override_map(
     compiler: &Compiler,
     config: NodeId,
@@ -349,6 +429,8 @@ pub fn extract_config(compiler: &Compiler, root: NodeId) -> Option<DiagramConfig
     output.animate_duration = text("animate-duration")
         .as_deref()
         .and_then(animation_milliseconds);
+    output.animate_progress = text("animate-progress").and_then(|value| bool_value(&value));
+    output.animate_progress_color = text("animate-progress-color");
     output.scale = text("scale")
         .as_deref()
         .and_then(d2_rs_core::parse_d2_float)
@@ -356,8 +438,10 @@ pub fn extract_config(compiler: &Compiler, root: NodeId) -> Option<DiagramConfig
     output.force_appendix = text("force-appendix").as_deref().and_then(bool_value);
     output.sketch = text("sketch").and_then(|value| bool_value(&value));
     output.center = text("center").and_then(|value| bool_value(&value));
-    output.theme_id = text("theme-id").and_then(|value| resolve_theme_id(&value).ok());
-    output.dark_theme_id = text("dark-theme-id").and_then(|value| resolve_theme_id(&value).ok());
+    output.theme_id = latest_config_text(compiler, config, "theme", "theme-id")
+        .and_then(|value| resolve_theme_id(&value).ok());
+    output.dark_theme_id = latest_config_text(compiler, config, "dark-theme", "dark-theme-id")
+        .and_then(|value| resolve_theme_id(&value).ok());
     output.pad = text("pad").and_then(|value| value.parse().ok());
     output.layout_engine = text("layout-engine");
     if let Some(field) = config_field(compiler, config, "data")
@@ -460,6 +544,7 @@ impl Compiler {
             let name = ByteString::from(f.name.scalar_bytes())
                 .to_text()
                 .into_owned();
+            let field_name = f.name.clone();
             let has_composite = f.composite.is_some();
             let mut value = String::new();
             let map_property = matches!(
@@ -477,28 +562,41 @@ impl Compiler {
                 self.config_error(field, format!("\"{name}\" needs a value"));
                 continue;
             }
+            if root_playback_setting(&name)
+                && !self.arena.root(board)
+                && !self
+                    .arena
+                    .last_ref(field)
+                    .and_then(|reference| reference.context())
+                    .is_some_and(|context| context.read().imported_playback_root)
+            {
+                let path = [
+                    d2_rs_core::ast::raw_string_box("vars", true),
+                    config_name.clone(),
+                    field_name,
+                ];
+                let root = self.arena.root_map(board);
+                let local = self
+                    .arena
+                    .last_ref(field)
+                    .and_then(|reference| reference.ast());
+                let inherited = self
+                    .arena
+                    .get_field_indexed(root, &path)
+                    .and_then(|global| self.arena.last_ref(global))
+                    .and_then(|reference| reference.ast())
+                    .zip(local)
+                    .is_some_and(|(global, local)| global.ptr_eq(&local));
+                if !inherited {
+                    self.config_error(
+                        field,
+                        format!("\"{name}\" can only be set in the diagram's root vars.d2-config"),
+                    );
+                    continue;
+                }
+            }
             match name.as_str() {
                 "animate-duration" => {
-                    if !self.arena.root(board) {
-                        let path = [
-                            d2_rs_core::ast::raw_string_box("vars", true),
-                            config_name.clone(),
-                            f.name.clone(),
-                        ];
-                        let root = self.arena.root_map(board);
-                        let local = self.arena.last_ref(field).and_then(|r| r.ast());
-                        let inherited = self
-                            .arena
-                            .get_field_indexed(root, &path)
-                            .and_then(|global| self.arena.last_ref(global))
-                            .and_then(|r| r.ast())
-                            .zip(local)
-                            .is_some_and(|(global, local)| global.ptr_eq(&local));
-                        if !inherited {
-                            self.config_error(field, "\"animate-duration\" can only be set in the diagram's root vars.d2-config".into());
-                            continue;
-                        }
-                    }
                     if has_composite
                         || animation_milliseconds(&value)
                             .is_none_or(|duration| duration > MAX_TWEEN_DURATION_MS)
@@ -513,6 +611,16 @@ impl Compiler {
                         self.config_error(field, format!("expected a non-negative whole number of milliseconds or a duration in whole milliseconds for \"animate-interval\", got {value}"));
                     }
                 }
+                "animate-progress-color" => {
+                    if value.is_empty() || has_composite {
+                        self.config_error(
+                            field,
+                            "\"animate-progress-color\" needs a single color".into(),
+                        );
+                    } else if let Err(error) = validate_animate_progress_color(&value) {
+                        self.config_error(field, format!("\"animate-progress-color\": {error}"));
+                    }
+                }
                 "scale" => {
                     if has_composite
                         || d2_rs_core::parse_d2_float(&value).is_none_or(|scale| {
@@ -523,8 +631,11 @@ impl Compiler {
                         self.config_error(field, format!("expected a finite positive scale or -1 for automatic sizing, got {value}"));
                     }
                 }
-                "sketch" | "center" | "force-appendix" => {
-                    if bool_value(&value).is_none() || (name == "force-appendix" && has_composite) {
+                "sketch" | "center" | "force-appendix" | "animate-progress" => {
+                    if bool_value(&value).is_none()
+                        || ((name == "force-appendix" || name == "animate-progress")
+                            && has_composite)
+                    {
                         self.config_error(
                             field,
                             format!("expected a boolean for \"{name}\", got \"{value}\""),
@@ -536,9 +647,22 @@ impl Compiler {
                         self.config_error(field, format!("\"{name}\" needs a map"));
                     }
                 }
+                "theme" | "dark-theme" => {
+                    if let Err(error) = resolve_theme_id(&value) {
+                        self.config_error(field, format!("{name}: {error}"));
+                    }
+                }
                 "theme-id" | "dark-theme-id" => {
                     if let Err(error) = resolve_theme_id(&value) {
                         self.config_error(field, format!("{name}: {error}"));
+                        continue;
+                    }
+                    let replacement = name.trim_end_matches("-id");
+                    let message = format!(
+                        "config key \"{name}\" is deprecated and will be removed in D2 1.0. Use \"{replacement}\" instead."
+                    );
+                    if let Some(range) = config_key_range(self, field) {
+                        self.push_source_warning("deprecated-config-key", range, message);
                     }
                 }
                 "pad" => {
@@ -554,8 +678,82 @@ impl Compiler {
             }
         }
     }
+    /// d2ir.markImportedPlaybackRoot. A standalone file imported as a board
+    /// keeps its root playback declarations; a new assignment at the import
+    /// site does not.
+    pub(super) fn mark_imported_playback_root(&mut self, importer: NodeId, node: NodeId) {
+        if self.arena.board_kind(importer).is_empty() {
+            return;
+        }
+        let root = match self.arena.node(node) {
+            Node::Map(_) => node,
+            Node::Field(_) => {
+                if self.arena.parent(node).is_none() || self.arena.board_kind(node).is_empty() {
+                    return;
+                }
+                let Some(parent_map) = self.arena.parent_map(node) else {
+                    return;
+                };
+                self.arena.root_map(parent_map)
+            }
+            _ => return,
+        };
+        let Some(config) = self.arena.get_field_indexed(
+            root,
+            &[
+                d2_rs_core::ast::raw_string_box("vars", true),
+                d2_rs_core::ast::raw_string_box("d2-config", true),
+            ],
+        ) else {
+            return;
+        };
+        let Some(config_map) = self.arena.map(config) else {
+            return;
+        };
+        let fields = match self.arena.node(config_map) {
+            Node::Map(map) => map.fields.clone().unwrap_or_default(),
+            _ => return,
+        };
+        for field in fields {
+            let Node::Field(node) = self.arena.node(field) else {
+                continue;
+            };
+            if node.name.unbox().is_none() {
+                continue;
+            }
+            let name = ByteString::from(node.name.scalar_bytes())
+                .to_text()
+                .into_owned();
+            if !root_playback_setting(&name) {
+                continue;
+            }
+            let Some(context) = self
+                .arena
+                .last_ref(field)
+                .and_then(|reference| reference.context())
+            else {
+                continue;
+            };
+            context.write().imported_playback_root = true;
+        }
+    }
+
     fn config_error(&mut self, node: NodeId, message: String) {
         let ast = self.arena.last_ref(node).unwrap().ast().unwrap();
         self.errors.push(error(&ast, message));
     }
+}
+
+fn config_key_range(compiler: &Compiler, field: NodeId) -> Option<d2_rs_core::ast::Range> {
+    let Node::Field(node) = compiler.arena.node(field) else {
+        return None;
+    };
+    if let Some(unquoted) = &node.name.unquoted_string {
+        return Some(unquoted.read().range.clone());
+    }
+    compiler
+        .arena
+        .last_ref(field)
+        .and_then(|reference| reference.ast())
+        .map(|node| node.range())
 }

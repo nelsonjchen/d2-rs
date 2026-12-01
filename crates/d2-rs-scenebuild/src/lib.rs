@@ -781,21 +781,32 @@ impl<'a> Builder<'a> {
             legend::expand_view_box(legend_layout.as_ref(), left, top, width, height, pad)?;
 
         let root_shape = &self.diagram.root;
-        let root_fill = self.paint(&root_shape.fill, "root fill")?;
-        let root_stroke = self.stroke(
-            &root_shape.stroke,
-            root_shape.rendered_stroke_width(),
-            root_shape.stroke_dash,
-            LineCap::BUTT,
-            LineJoin::MITER,
-            "root stroke",
-        )?;
         let stroke_padding = (root_shape.rendered_stroke_width() / 2.0).ceil() as i64;
         let Some((background_left, background_top, background_width, background_height)) =
             expand_dimensions(left, top, width, height, stroke_padding)
         else {
             return Err(invalid_padding_error(pad));
         };
+        let root_fill = self.paint(
+            &color::gradient_for_box(
+                &root_shape.fill,
+                background_width as f64,
+                background_height as f64,
+            ),
+            "root fill",
+        )?;
+        let root_stroke = self.stroke(
+            &color::gradient_for_box(
+                &root_shape.stroke,
+                background_width as f64,
+                background_height as f64,
+            ),
+            root_shape.rendered_stroke_width(),
+            root_shape.stroke_dash,
+            LineCap::BUTT,
+            LineJoin::MITER,
+            "root stroke",
+        )?;
         match expand_dimensions(
             background_left,
             background_top,
@@ -1071,6 +1082,9 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn build_shape(&mut self, s: &Shape) -> Result<Node> {
+        let mut resolved = s.clone();
+        color::resolve_shape_gradients(&mut resolved);
+        let s = &resolved;
         let (fill_value, stroke_value) = if s.type_ == SHAPE_SQL_TABLE || s.type_ == SHAPE_CLASS {
             (s.stroke.clone(), s.fill.clone())
         } else {

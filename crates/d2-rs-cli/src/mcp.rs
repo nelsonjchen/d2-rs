@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Native D2 v0.10.0 MCP entry point (d2cli/mcp.go and mcp_transport.go).
+//! Native D2 v0.10.1 MCP entry point (d2cli/mcp.go and mcp_transport.go).
 use super::{CommandError, command_line};
 use d2_rs_core::CancellationToken;
 use d2_rs_lib::{D2Error, prepare_go_json_input};
@@ -31,7 +31,7 @@ const VERSIONS: [&str; 5] = [
     "2024-11-05",
 ];
 const INSTRUCTIONS: &str = r#"D2 turns text into diagrams: software architecture, sequence, entity-relationship and class diagrams. It is not for charts, Gantt charts or mind maps.
-Workflow: call guide once per conversation, write D2, call render, look at the image, fix and render again.
+Workflow: call guide once per conversation, write D2, call render, look at the image, fix and render again. Use check for source errors and advisory warnings. For animated diagrams, use storyboard to see the timeline in one image and lint_motion to find pacing and continuity issues.
 Use plain identifiers for names and quoted strings for labels, for example api: "API gateway".
 Pass layout "tala" for architecture diagrams with nested containers."#;
 
@@ -859,6 +859,50 @@ fn validate_args(args: &Value, schema: &Value) -> Result<(), String> {
             return Err(format!(
                 "{prefix} validating /properties/{name}: enum: {value} does not equal any of: [{options}]"
             ));
+        }
+        if actual == "array" {
+            if let Some(items) = shape.get("items") {
+                let want = items["type"].as_str().unwrap();
+                for item in value.as_array().unwrap() {
+                    let item_type = match item {
+                        Value::Null => "null",
+                        Value::Bool(_) => "boolean",
+                        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+                        Value::Number(n) if n.as_f64().is_some_and(|value| value.fract() == 0.) => {
+                            "integer"
+                        }
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        Value::Array(_) => "array",
+                        Value::Object(_) => "object",
+                    };
+                    if item_type != want {
+                        let display = if item.is_null() {
+                            "<invalid reflect.Value>".into()
+                        } else {
+                            item.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| item.to_string())
+                        };
+                        return Err(format!(
+                            "{prefix} validating /properties/{name}: validating /properties/{name}/items: type: {display} has type \"{item_type}\", want \"{want}\""
+                        ));
+                    }
+                    if let Some(options) = items["enum"].as_array()
+                        && !options.contains(item)
+                    {
+                        let options = options
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let shown = item.as_str().unwrap();
+                        return Err(format!(
+                            "{prefix} validating /properties/{name}: validating /properties/{name}/items: enum: {shown} does not equal any of: [{options}]"
+                        ));
+                    }
+                }
+            }
         }
     }
     let extra = args

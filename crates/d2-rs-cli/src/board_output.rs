@@ -50,7 +50,10 @@ pub(crate) fn board_output_component(name: impl AsRef<[u8]>) -> String {
 }
 
 fn is_reserved_component(name: &str) -> bool {
-    let lower = name.to_lowercase();
+    // strings.ToLower is unicode.ToLower, one rune in and one rune out.
+    // str::to_lowercase maps İ (U+0130) to i + combining dot, so İndex
+    // would miss the reserved word "index".
+    let lower = d2_rs_core::ir::go_lowercase_text(name);
     lower.starts_with(ESCAPED_BOARD_OUTPUT_PREFIX)
         || matches!(lower.as_str(), "index" | "layers" | "scenarios" | "steps")
         || lower == BOARD_OUTPUT_MANIFEST_NAME
@@ -603,6 +606,20 @@ impl BoardOutputWorkspace {
         manifest.directories = directories.iter().map(|rel| slash(rel)).collect();
         manifest.files.sort();
         manifest.directories.sort();
+        // d2cli/board_output_publish.go buildManifest: path count, then the
+        // encoded size, both before the manifest file is staged.
+        if manifest.files.len() + manifest.directories.len() > 100_000 {
+            return Err(
+                "validate generated board output manifest: board output manifest exceeds 100000 paths"
+                    .to_owned(),
+            );
+        }
+        let encoded = manifest.encode();
+        if encoded.len() > MAX_BOARD_OUTPUT_MANIFEST_BYTES as usize {
+            return Err(format!(
+                "write board output manifest: board output manifest exceeds {MAX_BOARD_OUTPUT_MANIFEST_BYTES} bytes"
+            ));
+        }
         let manifest_source = stage.join(BOARD_OUTPUT_MANIFEST_NAME);
         // d2cli/board_output_publish.go writeBoardOutputManifest creates
         // the staged manifest exclusively with 0644, before publication.
@@ -616,7 +633,7 @@ impl BoardOutputWorkspace {
         let mut manifest_file = options
             .open(&manifest_source)
             .map_err(|error| format!("create board output manifest: {error}"))?;
-        std::io::Write::write_all(&mut manifest_file, &manifest.encode())
+        std::io::Write::write_all(&mut manifest_file, &encoded)
             .map_err(|error| format!("write board output manifest: {error}"))?;
         drop(manifest_file);
 

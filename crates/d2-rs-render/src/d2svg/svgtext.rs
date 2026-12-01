@@ -3,6 +3,12 @@
 
 /// svg.ScaledDimensions for an SVG with an explicit display size.
 pub(crate) fn scaled_dimensions(width: i64, height: i64, scale: f64) -> Result<String, String> {
+    let (width, height) = scaled_size(width, height, scale)?;
+    Ok(format!(r#" width="{width}" height="{height}""#))
+}
+
+/// svg.ScaledSize: outer SVG pixel dimensions at an explicit export scale.
+pub(crate) fn scaled_size(width: i64, height: i64, scale: f64) -> Result<(i64, i64), String> {
     const LIMIT: f64 = -(i64::MIN as f64);
     let width = (scale * width as f64).ceil();
     let height = (scale * height as f64).ceil();
@@ -12,10 +18,7 @@ pub(crate) fn scaled_dimensions(width: i64, height: i64, scale: f64) -> Result<S
             super::geo::go_format_v(scale)
         ));
     }
-    Ok(format!(
-        r#" width="{}" height="{}""#,
-        width as i64, height as i64
-    ))
+    Ok((width as i64, height as i64))
 }
 
 /// svg.FormatFloat: integral values print as integers (`-0` for negative

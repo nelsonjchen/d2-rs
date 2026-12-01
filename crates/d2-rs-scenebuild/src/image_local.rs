@@ -262,8 +262,22 @@ fn io_detail(e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => "no such file or directory".into(),
         std::io::ErrorKind::PermissionDenied => "permission denied".into(),
+        // Go's ELOOP text. ErrorKind::FilesystemLoop is still unstable, and
+        // Rust's Display appends "(os error N)".
+        _ if is_eloop(e) => "too many levels of symbolic links".into(),
         _ => e.to_string(),
     }
+}
+
+#[cfg(unix)]
+fn is_eloop(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ELOOP)
+}
+
+// libc is a unix-only dependency; wasm32 has no ELOOP errno.
+#[cfg(all(not(unix), not(windows)))]
+fn is_eloop(_: &std::io::Error) -> bool {
+    false
 }
 
 // filepath.Clean preserves leading parent components in relative names.

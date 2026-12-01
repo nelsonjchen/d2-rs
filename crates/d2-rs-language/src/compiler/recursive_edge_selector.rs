@@ -2,10 +2,7 @@
 //! d2ir/recursive_edge_selector.go: select real connections, with bounded planning.
 use super::Compiler;
 use d2_rs_core::{
-    ast::{
-        self, Shared,
-        keywords::{BOARD_KEYWORDS, is_reserved_keyword},
-    },
+    ast::{self, Shared, keywords::BOARD_KEYWORDS},
     ir::*,
 };
 use std::collections::HashMap;
@@ -46,17 +43,18 @@ fn skip_field(arena: &Arena, field: NodeId, triple: bool) -> bool {
     let Node::Field(f) = arena.node(field) else {
         return true;
     };
+    // d2ast.Keyword: unquoted reserved names, case-folded (`Layers`).
     if f.name.unbox().is_none() {
         return true;
     }
-    let name = f.name.scalar_string();
-    f.name.unquoted_string.is_some()
-        && is_reserved_keyword(&name)
-        && if triple {
-            !BOARD_KEYWORDS.contains(&name.as_str())
-        } else {
-            BOARD_KEYWORDS.contains(&name.as_str()) || name == "classes" || name == "vars"
-        }
+    let Some(name) = super::keyword(&f.name) else {
+        return false;
+    };
+    if triple {
+        !BOARD_KEYWORDS.contains(&name)
+    } else {
+        BOARD_KEYWORDS.contains(&name) || name == "classes" || name == "vars"
+    }
 }
 impl Compiler {
     fn recursive_glob_contains(&self, map: NodeId, field: Option<NodeId>, triple: bool) -> bool {
@@ -66,7 +64,7 @@ impl Compiler {
         };
         if f.name.unbox().is_none()
             || !self.arena.board_kind(field).is_empty()
-            || (f.name.unquoted_string.is_some() && is_reserved_keyword(&f.name.scalar_string()))
+            || super::keyword(&f.name).is_some()
         {
             return false;
         }
@@ -154,8 +152,7 @@ impl Compiler {
                     };
                     if f.name.unbox().is_some()
                         && self.arena.board_kind(field).is_empty()
-                        && !(f.name.unquoted_string.is_some()
-                            && is_reserved_keyword(&f.name.scalar_string()))
+                        && super::keyword(&f.name).is_none()
                     {
                         count += 1;
                     }

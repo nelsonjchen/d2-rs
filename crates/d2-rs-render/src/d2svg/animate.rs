@@ -133,22 +133,8 @@ pub(crate) fn wrap_timed(
     )
     .unwrap();
     if let Some(scale) = opts.scale {
-        let scaled_width = (scale * width as f64).ceil();
-        let scaled_height = (scale * height as f64).ceil();
-        let limit = i64::MAX as f64;
-        if !(scale > 0.
-            && (0. ..limit).contains(&scaled_width)
-            && (0. ..limit).contains(&scaled_height))
-        {
-            let scale = super::geo::go_format_v(scale);
-            return Err(format!("SVG scale {scale} produces invalid dimensions"));
-        }
-        write!(
-            buf,
-            r#" width="{}" height="{}""#,
-            scaled_width as i64, scaled_height as i64
-        )
-        .unwrap();
+        let (scaled_width, scaled_height) = super::svgtext::scaled_size(width, height, scale)?;
+        write!(buf, r#" width="{scaled_width}" height="{scaled_height}""#).unwrap();
     }
     write!(buf, r#"><svg class="d2-svg" width="{width}" height="{height}" viewBox="{left} {top} {width} {height}">"#).unwrap();
 
@@ -658,7 +644,7 @@ mod tests {
         // v0.10.0 SamplePencilFill draws the inverse 75% pass at this point
         // in an erase. The release's first stroke uses the settled band width.
         assert!(frames[1].contains(r#"d="M10.398134 -8L13.601866 -8L-6.398134 12"#));
-        assert!(frames[1].contains(r#"<rect width="80" height="40" fill="transparent" />"#));
+        assert!(frames[1].contains(r#"<rect width="80" height="40" fill="transparent"/>"#));
         assert!(frames[1].contains(r##"<use fill="#fecd86" href="#pencil-"##));
         assert!(frames[1].contains(r#"fill="url(#pencil-"#));
         assert!(!frames[0].contains("pencil-"));

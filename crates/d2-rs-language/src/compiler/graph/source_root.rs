@@ -27,6 +27,14 @@ pub(super) fn icon(
     prefix: &[&str],
 ) -> Result<Option<Value>, GraphCompileError> {
     let path: Vec<_> = prefix.iter().copied().chain(["icon"]).collect();
+    if let Some(source) = image_src_text(compiler, root, prefix) {
+        return match super::super::import_urls::graph_url_metadata(source.as_bytes()) {
+            Ok(value) => Ok(Some(value)),
+            // Validation already reported a bad shape.src. Do not invent a
+            // second icon diagnostic or a placeholder AST node.
+            Err(_) => Ok(None),
+        };
+    }
     let Some(source) = property_scalar_inherited(compiler, root, &path) else {
         return Ok(None);
     };
@@ -43,6 +51,34 @@ pub(super) fn icon(
                 ),
             )])
         })
+}
+
+fn image_src_text(compiler: &Compiler, node: IrNodeId, prefix: &[&str]) -> Option<String> {
+    image_plan(compiler, node, prefix).and_then(|plan| plan.src)
+}
+
+fn image_plan(compiler: &Compiler, node: IrNodeId, prefix: &[&str]) -> Option<ImageShapePlan> {
+    let map = object_map(compiler, node, prefix)?;
+    let classes = if prefix.is_empty() && matches!(compiler.arena.node(node), IrNode::Field(_)) {
+        class_maps(compiler, node)
+    } else {
+        let root = compiler
+            .graph_class_root
+            .unwrap_or_else(|| compiler.arena.root_map(map));
+        class_maps_at_root(compiler, map, root)
+    };
+    Some(image_shape_plan(compiler, map, &classes))
+}
+
+fn object_map(compiler: &Compiler, node: IrNodeId, prefix: &[&str]) -> Option<IrNodeId> {
+    let map = match compiler.arena.node(node) {
+        IrNode::Map(_) => node,
+        _ => compiler.arena.map(node)?,
+    };
+    if prefix.is_empty() {
+        return Some(map);
+    }
+    compiler.arena.map(compiler.graph_field(map, prefix)?)
 }
 
 /// Project attributes at an applied edge submap without copying the IR arena.
@@ -135,6 +171,14 @@ pub(super) fn object_at(
     }
     if let Some(url) = icon(compiler, root, prefix)? {
         attrs.insert("icon".into(), url);
+    }
+    if let Some(plan) = image_plan(compiler, root, prefix).filter(|plan| plan.image) {
+        if let Some(fit) = plan.fit {
+            attrs.insert("imageFit".into(), json!(fit));
+        }
+        if let Some(position) = plan.position {
+            attrs.insert("imagePosition".into(), json!(position));
+        }
     }
     let language = if prefix.is_empty() {
         field_language(compiler, root)

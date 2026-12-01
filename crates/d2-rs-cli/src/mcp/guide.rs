@@ -30,7 +30,10 @@ const STYLES: &[(&str, &str)] = &[
         "3d",
         "`true` or `false`, on squares, rectangles, and hexagons",
     ),
-    ("animated", "`true` or `false`, connections only"),
+    (
+        "animated",
+        "`true` or `false`. Makes a shape float or animates the dashes on a connection",
+    ),
     ("filled", "`true` or `false`, connections only"),
 ];
 
@@ -46,37 +49,43 @@ pub(super) fn guide(args: &Value) -> Value {
 }
 
 fn reference(version: &str) -> String {
-    use d2_rs_target::target::*;
     let mut guide = format!("# D2 reference (D2 {version})\n");
+    // d2target.Shapes. sequence_diagram stays beside sequence-diagram: it is
+    // not an alias. Target constants still use the compiled underscore names.
     list(
         &mut guide,
         "Shapes",
         &[
-            SHAPE_RECTANGLE,
-            SHAPE_SQUARE,
-            SHAPE_PAGE,
-            SHAPE_PARALLELOGRAM,
-            SHAPE_DOCUMENT,
-            SHAPE_CYLINDER,
-            SHAPE_QUEUE,
-            SHAPE_PACKAGE,
-            SHAPE_STEP,
-            SHAPE_CALLOUT,
-            SHAPE_STORED_DATA,
-            SHAPE_PERSON,
-            SHAPE_C4_PERSON,
-            SHAPE_DIAMOND,
-            SHAPE_OVAL,
-            SHAPE_CIRCLE,
-            SHAPE_HEXAGON,
-            SHAPE_CLOUD,
-            SHAPE_TEXT,
-            SHAPE_CODE,
-            SHAPE_CLASS,
-            SHAPE_SQL_TABLE,
-            SHAPE_IMAGE,
-            SHAPE_SEQUENCE_DIAGRAM,
-            SHAPE_HIERARCHY,
+            "rectangle",
+            "square",
+            "page",
+            "parallelogram",
+            "document",
+            "cylinder",
+            "queue",
+            "package",
+            "step",
+            "callout",
+            "stored-data",
+            "person",
+            "c4-person",
+            "diamond",
+            "oval",
+            "circle",
+            "hexagon",
+            "cloud",
+            "text",
+            "code",
+            "class",
+            "sql-table",
+            "image",
+            "sequence_diagram",
+            "sequence-diagram",
+            "sequence-diagram-checkpoint",
+            "edge-group",
+            "actor-group",
+            "actor",
+            "hierarchy",
         ],
     );
     list(
@@ -120,9 +129,7 @@ fn reference(version: &str) -> String {
         "Positions for `label.near` and `icon.near`",
         LABEL_POSITIONS,
     );
-    guide.push_str(
-        "\n## Themes\nSet with `vars.d2-config.theme-id` or the render tool's `theme`.\n",
-    );
+    guide.push_str("\n## Themes\nSet with `vars.d2-config.theme` or the render tool's `theme`.\n");
     for theme in theme::LIGHT_CATALOG.iter().chain(theme::DARK_CATALOG) {
         let _ = writeln!(guide, "{} {}", theme.id, theme.name);
     }
@@ -133,12 +140,13 @@ fn reference(version: &str) -> String {
         .chain(COMPOSITE_RESERVED_KEYWORDS)
         .chain(STYLE_KEYWORDS)
         .copied()
+        .chain(["annotation"])
         .collect();
     reserved.sort_unstable();
     reserved.dedup();
     guide.push_str(&reserved.join(", "));
     guide.push_str("\n\n## d2-config keys\nSet under `vars.d2-config`.\n");
-    guide.push_str("layout-engine, theme-id, dark-theme-id, sketch, pad, center, scale, animate-interval, animate-duration, force-appendix, theme-overrides, dark-theme-overrides, data\n");
+    guide.push_str("layout-engine, theme, dark-theme, sketch, pad, center, scale, animate-interval, animate-duration, animate-progress, animate-progress-color, force-appendix, theme-overrides, dark-theme-overrides, data\n");
     guide
 }
 

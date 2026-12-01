@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Sequence diagrams whose actors hold nested diagrams or message-less spans.
-//! Every expected value is taken from the pinned Go D2 (6a7b4837) CLI on
-//! arm64 for the same input.
+//! Every expected value is taken from the D2 v0.10.1 release CLI on arm64
+//! for the same input.
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
@@ -79,7 +79,10 @@ fn messageless_nested_span_height_is_nan_for_tala_routing() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
-        "err: failed to compile -: D2 object \"b\": height is outside the supported range: NaN\n"
+        concat!(
+            "warn: -:1:7: shape \"sequence_diagram\" uses the legacy sequence rules and will be removed in D2 1.0. To migrate, use \"sequence-diagram\" and mark message groups with \"shape: edge-group\".\n",
+            "err: failed to compile -: D2 object \"b\": height is outside the supported range: NaN\n"
+        )
     );
 }
 
@@ -90,8 +93,11 @@ fn messageless_nested_span_position_is_infinite() {
         assert_eq!(output.status.code(), Some(1), "{layout}");
         assert_eq!(
             String::from_utf8(output.stderr).unwrap(),
-            "err: failed to compile -: object \"a.b\" has invalid position with infinity \
-             value: x=206.000000, y=+Inf\n",
+            concat!(
+                "warn: -:1:7: shape \"sequence_diagram\" uses the legacy sequence rules and will be removed in D2 1.0. To migrate, use \"sequence-diagram\" and mark message groups with \"shape: edge-group\".\n",
+                "err: failed to compile -: object \"a.b\" has invalid position with infinity \
+                 value: x=206.000000, y=+Inf\n"
+            ),
             "{layout}"
         );
     }

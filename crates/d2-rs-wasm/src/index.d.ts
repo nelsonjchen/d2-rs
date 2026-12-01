@@ -18,6 +18,7 @@ export interface Runtime {
   compile_d2_target_json(source: string, optionsJson: string): string;
   compile_d2_public_target_json(source: string, optionsJson: string): string;
   compile_d2_public_request_json?(requestJson: string): string;
+  validate_d2_public_request_json(requestJson: string): string;
   prepare_d2_public_compile_request_json(requestJson: string): string;
   prepare_d2_public_svg_request_json(requestJson: string): string;
   render_d2_public_source_svg?(source: string, optionsJson: string): string | undefined;
@@ -158,6 +159,39 @@ export interface CompileRequest {
   fs: Record<string, string>;
   inputPath?: string;
   options?: CompileOptions;
+}
+
+export interface ValidationOptions {
+  /** Explicit layout engine for engine-specific source checks. */
+  layout?: CompileOptions["layout"];
+  /** Additional warnings to report alongside the defaults. */
+  warn?: ("unmatched-glob" | "overwritten-style")[];
+}
+
+export interface ValidationRequest {
+  fs: Record<string, string>;
+  inputPath?: string;
+  options?: ValidationOptions;
+}
+
+/** Source positions are one-based. Columns count UTF-16 code units. */
+export interface ValidationDiagnostic {
+  severity: "error" | "warning";
+  code?: string;
+  file?: string;
+  line?: number;
+  column?: number;
+  end_line?: number;
+  end_column?: number;
+  message: string;
+}
+
+export interface ValidationReport {
+  format_version: string;
+  valid: boolean;
+  error_count: number;
+  warning_count: number;
+  diagnostics: ValidationDiagnostic[];
 }
 
 /** Indexed source/target metadata returned by the Rust compile boundary. */
@@ -493,6 +527,8 @@ export class D2 {
   compile(input: string | CompileRequest, options?: CompileOptions): Promise<CompileResponse>;
   /** Formats one D2 source file without resolving imports or running layout. */
   format(source: string): Promise<string>;
+  /** Validates source and imports without layout or rendering. Columns are UTF-16. */
+  validate(input: string | ValidationRequest, options?: ValidationOptions): Promise<ValidationReport>;
   renderSVG(input: string | CompileRequest, options?: CompileOptions): Promise<string>;
   render(diagram: Diagram, options?: RenderOptions): Promise<string>;
   encode(script: string): Promise<string>;

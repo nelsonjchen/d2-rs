@@ -1,7 +1,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//! Pinned d2oracle/edit.go:937–1697, Delete and reference mutation helpers.
+//! Pinned d2oracle/edit.go Delete, including shape-field and shape-option deletion.
 use super::*;
 
 fn parts(path: &Shared<KeyPath>) -> Vec<Option<Shared<ast::StringBox>>> {
@@ -264,6 +264,376 @@ fn delete_obj_field(
     }
     Ok(deleted)
 }
+fn box_lower(slot: &Option<Shared<ast::StringBox>>) -> String {
+    slot.as_ref()
+        .map(|text| {
+            String::from_utf8_lossy(&ir::go_lowercase(&text.read().scalar_bytes())).into_owned()
+        })
+        .unwrap_or_default()
+}
+fn box_is_unquoted(text: &ast::StringBox) -> bool {
+    text.unquoted_string.is_some()
+}
+fn unquoted_keyword(slot: &Option<Shared<ast::StringBox>>, keyword: &str) -> bool {
+    slot.as_ref().is_some_and(|text| {
+        let text = text.read();
+        if !box_is_unquoted(&text) {
+            return false;
+        }
+        let bytes = text.scalar_bytes();
+        ir::equal_fold(&bytes, keyword.as_bytes())
+    })
+}
+/// d2oracle/edit.go isShapeOptionKey. Quoted `shape` and annotation-icon holders stay ordinary keys.
+fn is_shape_option_key(boxes: &[Option<Shared<ast::StringBox>>]) -> bool {
+    if boxes.len() < 2 || !unquoted_keyword(&boxes[boxes.len() - 2], "shape") {
+        return false;
+    }
+    if boxes.len() >= 3
+        && ["annotation", "icon", "source-arrowhead", "target-arrowhead"]
+            .iter()
+            .any(|keyword| unquoted_keyword(&boxes[boxes.len() - 3], keyword))
+    {
+        return false;
+    }
+    let Some(last) = boxes.last() else {
+        return false;
+    };
+    if last
+        .as_ref()
+        .is_none_or(|text| !box_is_unquoted(&text.read()))
+    {
+        return false;
+    }
+    matches!(
+        box_lower(last).as_str(),
+        "src" | "fit" | "position" | "primary-key" | "numbered" | "mirrored" | "branched"
+    )
+}
+fn canonical_shape(shape: &str) -> String {
+    match ir::go_lowercase_text(shape).as_str() {
+        "sql_table" => "sql-table".to_owned(),
+        "stored_data" => "stored-data".to_owned(),
+        other => other.to_owned(),
+    }
+}
+/// d2oracle/edit.go shapeOptionValidFor. Legacy `sequence_diagram` is not an alias.
+fn shape_option_valid_for(shape: &str, opt: &str) -> bool {
+    match canonical_shape(shape).as_str() {
+        "image" => matches!(opt, "src" | "fit" | "position"),
+        "sql-table" => opt == "primary-key",
+        "sequence-diagram" => matches!(opt, "numbered" | "mirrored"),
+        "edge-group" => opt == "branched",
+        _ => false,
+    }
+}
+fn ir_shape_value(arena: &ir::Arena, object: ir::NodeId) -> String {
+    let Some(map) = arena.map(object) else {
+        return "rectangle".to_owned();
+    };
+    let Some(field) = arena.get_field_unquoted(map, &["shape"]) else {
+        return "rectangle".to_owned();
+    };
+    let ir::Node::Field(field) = arena.node(field) else {
+        return "rectangle".to_owned();
+    };
+    let Some(primary) = field.primary else {
+        return "rectangle".to_owned();
+    };
+    let ir::Node::Scalar(scalar) = arena.node(primary) else {
+        return "rectangle".to_owned();
+    };
+    scalar.value.scalar_string()
+}
+fn null_value() -> ValueBox {
+    ValueBox::from_child(Some(Child::Null(Shared::new(ast::Null::default()))))
+}
+fn append_null(scope: &Shared<Map>, key: &Key) {
+    let mut key = key.clone();
+    key.value = null_value();
+    append(scope, key);
+}
+/// d2ir.Compile plus board lookup. Graph diagnostics stay in `compiler.errors`;
+/// only a failed IR compile is an error, matching hasBoardIRField.
+fn board_has_field(
+    ast: &Shared<Map>,
+    options: &MoveOptions,
+    path: &[&str],
+) -> Result<bool, String> {
+    if path.is_empty() {
+        return Ok(false);
+    }
+    let cloned = match ir::clone_ast(&Child::Map(ast.clone())) {
+        Child::Map(map) => map,
+        _ => return Err("clone did not produce a map".to_owned()),
+    };
+    let files = options.files.clone();
+    let opener: compiler::ImportOpener = Box::new(move |path| {
+        files
+            .get(path)
+            .cloned()
+            .map(|text| {
+                Box::new(std::io::Cursor::new(text)) as Box<dyn d2_rs_language::stream::ByteReader>
+            })
+            .ok_or_else(|| format!("open {path}: no such file or directory"))
+    });
+    let (mut compiler, root) = compiler::compile_ir_with_options(
+        cloned.clone(),
+        compiler::CompileOptions {
+            import_opener: Some(opener),
+            utf16_positions: false,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let Some((board_root, _)) = board(&mut compiler.arena, root, &cloned, &options.board_path)
+    else {
+        return Ok(false);
+    };
+    let Some(map) = compiler.arena.map(board_root) else {
+        return Ok(false);
+    };
+    Ok(compiler.arena.get_field_unquoted(map, path).is_some())
+}
+fn remaining_field_path<'a>(
+    target: &'a [Option<Shared<ast::StringBox>>],
+    prefix: &[Option<Shared<ast::StringBox>>],
+) -> Option<&'a [Option<Shared<ast::StringBox>>]> {
+    let n = target.len().min(prefix.len());
+    for (left, right) in prefix[..n].iter().zip(target[..n].iter()) {
+        let (Some(left), Some(right)) = (left, right) else {
+            return None;
+        };
+        let left = left.read();
+        let right = right.read();
+        if !box_is_unquoted(&left) || !box_is_unquoted(&right) {
+            return None;
+        }
+        let left_bytes = left.scalar_bytes();
+        let right_bytes = right.scalar_bytes();
+        if !ir::equal_fold(&left_bytes, &right_bytes) {
+            return None;
+        }
+    }
+    Some(&target[n..])
+}
+fn discard_unused_edit_map(key: &Shared<Key>, child: &Shared<Map>) {
+    let mut key = key.write();
+    if key.value.map.as_ref().is_some_and(|map| map.ptr_eq(child))
+        && map_nodes(&child.read()).is_empty()
+        && key.primary.unbox().is_some()
+    {
+        let primary = key.primary.unbox();
+        key.value = ValueBox::from_child(primary);
+        key.primary = ast::ScalarBox::default();
+    }
+}
+fn delete_map_field_path(map: &Shared<Map>, path: &[Option<Shared<ast::StringBox>>]) -> bool {
+    let nodes = map_nodes(&map.read());
+    let mut deleted = false;
+    for node in nodes.into_iter().rev() {
+        let Some(key) = node.map_key.clone() else {
+            continue;
+        };
+        let key_ref = key.read();
+        if key_ref.key.is_none()
+            || key_ref
+                .edges
+                .as_ref()
+                .is_some_and(|edges| !edges.is_empty())
+        {
+            continue;
+        }
+        let key_path = key_ref.key.clone();
+        let child = key_ref.value.map.clone();
+        drop(key_ref);
+        let Some(rest) =
+            remaining_field_path(path, &key_path.as_ref().map(parts).unwrap_or_default())
+        else {
+            continue;
+        };
+        if !rest.is_empty() {
+            let Some(child) = child else {
+                continue;
+            };
+            if !delete_map_field_path(&child, rest) {
+                continue;
+            }
+            deleted = true;
+            let empty = map_nodes(&child.read()).is_empty();
+            let has_primary = key.read().primary.unbox().is_some();
+            if empty && has_primary {
+                discard_unused_edit_map(&key, &child);
+                continue;
+            }
+            if !empty {
+                continue;
+            }
+        }
+        deleted |= remove(map, &key);
+    }
+    deleted
+}
+struct RemovedShapeRef {
+    scope: Shared<Map>,
+    index: usize,
+    node: MapNodeBox,
+    key: Shared<Key>,
+    path: Shared<KeyPath>,
+    path_index: usize,
+}
+fn insert_node(scope: &Shared<Map>, index: usize, node: MapNodeBox) {
+    let mut nodes = map_nodes(&scope.read());
+    let index = index.min(nodes.len());
+    nodes.insert(index, node);
+    scope.write().nodes = Some(nodes.into());
+}
+/// d2oracle/edit.go deleteObjField. A board root deletes on its own AST; an object
+/// walks writable references and restores a bare key when the object disappears.
+fn delete_obj_shape_field(
+    arena: &ir::Arena,
+    object: Option<ir::NodeId>,
+    base: &Shared<Map>,
+    field_path: &[Option<Shared<ast::StringBox>>],
+    ast: &Shared<Map>,
+    options: &MoveOptions,
+) -> Result<bool, String> {
+    let Some(object) = object else {
+        return Ok(delete_map_field_path(base, field_path));
+    };
+    let refs = match arena.node(object) {
+        ir::Node::Field(holder) => holder.references.clone().unwrap_or_default(),
+        _ => return Ok(false),
+    };
+    let mut deleted = false;
+    let mut removed = Vec::new();
+    for reference in refs {
+        let reference = reference.read();
+        if reference.in_edge() {
+            continue;
+        }
+        let Some(context) = reference.context.as_ref() else {
+            continue;
+        };
+        let context = context.read();
+        if context
+            .scope_ast
+            .as_ref()
+            .is_none_or(|scope| !scope.ptr_eq(base))
+        {
+            continue;
+        }
+        if context.scope_map.is_some_and(|id| arena.is_var(id)) {
+            continue;
+        }
+        let Some(key_path) = reference.key_path.clone() else {
+            continue;
+        };
+        if key_path.read().has_glob() || key_path.read().range.path != base.read().range.path {
+            continue;
+        }
+        let Some(map_key) = context.key.clone() else {
+            continue;
+        };
+        let Some(scope) = context.scope.clone() else {
+            continue;
+        };
+        let index = reference.key_path_index();
+        drop(context);
+        drop(reference);
+        let mut suffix = parts(&key_path);
+        if index + 1 > suffix.len() {
+            continue;
+        }
+        suffix.drain(..=index);
+        let Some(rest) = remaining_field_path(field_path, &suffix) else {
+            continue;
+        };
+        if !rest.is_empty() {
+            let child = map_key.read().value.map.clone();
+            if let Some(child) = child
+                && delete_map_field_path(&child, rest)
+            {
+                deleted = true;
+                if !suffix.is_empty()
+                    && map_nodes(&child.read()).is_empty()
+                    && map_key.read().primary.unbox().is_some()
+                {
+                    discard_unused_edit_map(&map_key, &child);
+                }
+            }
+            continue;
+        }
+        let nodes = map_nodes(&scope.read());
+        let Some(node_index) = nodes.iter().position(|node| {
+            node.map_key
+                .as_ref()
+                .is_some_and(|key| key.ptr_eq(&map_key))
+        }) else {
+            continue;
+        };
+        let node = nodes[node_index].clone();
+        if remove(&scope, &map_key) {
+            removed.push(RemovedShapeRef {
+                scope,
+                index: node_index,
+                node,
+                key: map_key,
+                path: key_path,
+                path_index: index,
+            });
+            deleted = true;
+        }
+    }
+    if let Some(first) = removed.first() {
+        let id = absolute_path(arena, object);
+        let id_refs: Vec<&str> = id.iter().map(String::as_str).collect();
+        if !board_has_field(ast, options, &id_refs)? {
+            insert_node(&first.scope, first.index, first.node.clone());
+            let mut key = first.key.write();
+            key.primary = ast::ScalarBox::default();
+            key.value = ValueBox::default();
+            drop(key);
+            let mut boxes = parts(&first.path);
+            boxes.truncate(first.path_index + 1);
+            first.path.write().path = Some(boxes.into());
+        }
+    }
+    Ok(deleted)
+}
+fn handle_shape_delete(
+    ast: &Shared<Map>,
+    compiler: &compiler::Compiler,
+    board_root: ir::NodeId,
+    base: &Shared<Map>,
+    key: &mut Key,
+    options: &MoveOptions,
+    object: Option<ir::NodeId>,
+    field_boxes: &[Option<Shared<ast::StringBox>>],
+) -> Result<(), String> {
+    if field_boxes.len() > 2 {
+        return Ok(());
+    }
+    let full: Vec<String> = names(&key.key);
+    let full_refs: Vec<&str> = full.iter().map(String::as_str).collect();
+    if field_boxes.len() == 2 {
+        let opt = box_lower(&field_boxes[1]);
+        let shape = ir_shape_value(&compiler.arena, object.unwrap_or(board_root));
+        if !shape_option_valid_for(&shape, &opt) {
+            return Ok(());
+        }
+        let deleted =
+            delete_obj_shape_field(&compiler.arena, object, base, field_boxes, ast, options)?;
+        if !deleted && board_has_field(ast, options, &full_refs)? {
+            append_null(base, key);
+        }
+        return Ok(());
+    }
+    delete_obj_shape_field(&compiler.arena, object, base, field_boxes, ast, options)?;
+    if board_has_field(ast, options, &full_refs)? {
+        append_null(base, key);
+    }
+    Ok(())
+}
 fn reserved(
     ast: &Shared<Map>,
     compiler: &compiler::Compiler,
@@ -279,7 +649,29 @@ fn reserved(
         key.key.clone()
     };
     let p = names(&target);
-    let Some(last) = p.last().filter(|s| is_reserved_keyword(s)) else {
+    let boxes = target.as_ref().map(parts).unwrap_or_default();
+    let shape_option = !is_edge && is_shape_option_key(&boxes);
+    let last_is_shape = boxes
+        .last()
+        .is_some_and(|slot| unquoted_keyword(slot, "shape"));
+    let quoted_shape = boxes.last().is_some_and(|slot| {
+        slot.as_ref().is_some_and(|text| {
+            let text = text.read();
+            if box_is_unquoted(&text) {
+                return false;
+            }
+            let bytes = text.scalar_bytes();
+            ir::equal_fold(&bytes, b"shape")
+        })
+    });
+    // Quoted `shape` is an ordinary object key. Go's Keyword() ignores it.
+    if quoted_shape && !shape_option {
+        return Ok(false);
+    }
+    let Some(last) = p
+        .last()
+        .filter(|part| shape_option || last_is_shape || is_reserved_keyword(part))
+    else {
         return Ok(false);
     };
     if is_edge {
@@ -311,6 +703,22 @@ fn reserved(
         let mut nested = false;
         let mut is_imported = false;
         for (i, part) in p.iter().enumerate() {
+            if boxes
+                .get(i)
+                .is_some_and(|slot| unquoted_keyword(slot, "shape"))
+            {
+                handle_shape_delete(
+                    ast,
+                    compiler,
+                    board_root,
+                    base,
+                    key,
+                    options,
+                    object,
+                    &boxes[i..],
+                )?;
+                break;
+            }
             if is_reserved_keyword(part) {
                 if part == "style" || ((part == "label" || part == "icon") && i + 1 < p.len()) {
                     nested = true;
@@ -511,7 +919,8 @@ pub(in crate::graph_edit) fn delete(
         return Ok(DeleteObjectResult { source, graph });
     }
     let wanted = names(&key.key);
-    let Some(mut object) = field(&compiler.arena, selected, &wanted) else {
+    let Some(mut object) = field_with_path(&compiler.arena, selected, &wanted, key.key.as_ref())
+    else {
         let (source, graph) = recompile(ast.read().clone(), options).map_err(fail)?;
         return Ok(DeleteObjectResult { source, graph });
     };
@@ -526,7 +935,7 @@ pub(in crate::graph_edit) fn delete(
             (compiler, root) = compile_with_options(ast.clone(), options).map_err(&fail)?;
             selected = root;
             base_ast = ast.clone();
-            object = field(&compiler.arena, selected, &wanted)
+            object = field_with_path(&compiler.arena, selected, &wanted, key.key.as_ref())
                 .ok_or_else(|| fail("object not found".into()))?;
         }
         let refs = references(&compiler.arena, object);

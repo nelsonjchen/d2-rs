@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! WebAssembly and JavaScript bindings for d2-rs: a Rust port of upstream D2's
-//! `d2js` package, covering compile, layout, render and source-editing calls.
+//! `d2js` package, covering compile, layout, render, validate and source-editing calls.
 //!
 //! The API takes and returns JSON strings, which keeps it portable across
 //! browsers, Node.js and bundlers and keeps 64-bit seeds exact. It needs no
@@ -234,6 +234,12 @@ pub fn compile_d2_public_target_json(source: &str, options_json: &str) -> Result
 pub fn compile_d2_public_request_json(request_json: &str) -> Result<String, JsValue> {
     compile_d2_public_request_json_impl(request_json)
         .map_err(|error| js_error(error.public_message()))
+}
+
+/// d2wasm.Validate: source diagnostics are report data; request failures throw.
+#[wasm_bindgen]
+pub fn validate_d2_public_request_json(request_json: &str) -> Result<String, JsValue> {
+    validate_d2_public_request_json_impl(request_json).map_err(js_error)
 }
 
 /// Decode the original CompileRequest JSON before source/option processing.
@@ -1917,6 +1923,178 @@ fn compile_d2_public_request_json_impl(request_json: &str) -> Result<String, Sou
         target,
     })
     .map_err(target_encoding_error)
+}
+
+/// d2js/d2wasm/functions.go Validate and d2compiler.Validate.
+/// Positions are UTF-16, matching the browser API. Warning names and layout
+/// engines are accepted here; the compiler does not emit the warning catalog yet.
+fn validate_d2_public_request_json_impl(request_json: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(request_json)
+        .map_err(|error| format!("invalid validation request: {error}"))?;
+    let Some(object) = value.as_object() else {
+        return Err("invalid validation request: expected an object".into());
+    };
+    let files = match object.get("fs") {
+        None | Some(serde_json::Value::Null) => {
+            return Err("missing 'fs' field in input JSON".into());
+        }
+        Some(serde_json::Value::Object(files)) => files,
+        Some(_) => return Err("invalid validation request: fs must be an object".into()),
+    };
+    let mut sources = HashMap::new();
+    for (path, source) in files {
+        let Some(source) = source.as_str() else {
+            return Err("invalid validation request: fs values must be strings".into());
+        };
+        sources.insert(path.clone(), source.to_owned());
+    }
+    let path = match object.get("inputPath") {
+        None | Some(serde_json::Value::Null) => "index".to_owned(),
+        Some(serde_json::Value::String(path)) => path.clone(),
+        Some(_) => return Err("invalid validation request: inputPath must be a string".into()),
+    };
+    let Some(source) = sources.get(&path) else {
+        return Err(format!("missing '{path}' file in input fs"));
+    };
+    let options = match object.get("options") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(options)) => Some(options),
+        Some(_) => return Err("invalid validation request: options must be an object".into()),
+    };
+    if let Some(layout) = options.and_then(|options| options.get("layout")) {
+        if !layout.is_null() {
+            let Some(layout) = layout.as_str() else {
+                return Err("invalid validation request: layout must be a string".into());
+            };
+            if !matches!(layout, "dagre" | "elk" | "tala") {
+                return Err(format!("layout option '{layout}' not recognized"));
+            }
+        }
+    }
+    if let Some(warn) = options.and_then(|options| options.get("warn")) {
+        if !warn.is_null() {
+            let Some(warn) = warn.as_array() else {
+                return Err("invalid validation request: warn must be an array".into());
+            };
+            for name in warn {
+                let Some(name) = name.as_str() else {
+                    return Err("invalid validation request: warn names must be strings".into());
+                };
+                if !matches!(name, "unmatched-glob" | "overwritten-style") {
+                    return Err(format!(
+                        "unknown opt-in warning {} (choose unmatched-glob or overwritten-style)",
+                        d2_rs_core::quote_go_bytes(name.as_bytes())
+                    ));
+                }
+            }
+        }
+    }
+    let parsed = parse(
+        path.clone(),
+        source.as_bytes(),
+        Some(ParseOptions {
+            utf16_positions: true,
+            errors: None,
+        }),
+    );
+    if let Some(error) = parsed.error {
+        if let Some(fault) = error.fault {
+            return Err(fault.to_string());
+        }
+        if let Some(errors) = error.errors.filter(|errors| !errors.is_empty()) {
+            return validation_report(&errors);
+        }
+    }
+    let (compiler, root) = compiler::compile_ir_with_options(
+        Shared::new(parsed.map),
+        compiler::CompileOptions {
+            import_opener: Some(memory_import_opener(&sources)),
+            utf16_positions: true,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    if !compiler.errors.is_empty() {
+        return validation_report(&compiler.errors);
+    }
+    match compiler.validate_graph_materialization(root) {
+        Ok(()) => validation_report(&[]),
+        Err(compiler::GraphCompileError::InvalidAttributes(errors)) => validation_report(&errors),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn validation_report(errors: &[d2_rs_core::ast::Error]) -> Result<String, String> {
+    let mut diagnostics: Vec<ValidationDiagnostic> = errors
+        .iter()
+        .map(|error| validation_diagnostic("error", error))
+        .collect();
+    diagnostics.sort_by(|left, right| {
+        left.file
+            .cmp(&right.file)
+            .then(left.line.cmp(&right.line))
+            .then(left.column.cmp(&right.column))
+            .then(left.code.cmp(&right.code))
+    });
+    serde_json::to_string(&ValidationReport {
+        format_version: "1.0",
+        valid: diagnostics.is_empty(),
+        error_count: diagnostics.len(),
+        warning_count: 0,
+        diagnostics,
+    })
+    .map_err(|error| error.to_string())
+}
+
+fn validation_diagnostic(
+    severity: &'static str,
+    error: &d2_rs_core::ast::Error,
+) -> ValidationDiagnostic {
+    let prefix = format!("{}: ", error.range);
+    ValidationDiagnostic {
+        severity,
+        code: String::new(),
+        file: error.range.path.clone(),
+        line: error.range.start.line + 1,
+        column: error.range.start.column + 1,
+        end_line: error.range.end.line + 1,
+        end_column: error.range.end.column + 1,
+        message: error
+            .message
+            .strip_prefix(&prefix)
+            .unwrap_or(&error.message)
+            .to_owned(),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ValidationReport {
+    format_version: &'static str,
+    valid: bool,
+    error_count: usize,
+    warning_count: usize,
+    diagnostics: Vec<ValidationDiagnostic>,
+}
+
+#[derive(serde::Serialize)]
+struct ValidationDiagnostic {
+    severity: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    file: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    line: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    column: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    end_line: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    end_column: i64,
+    message: String,
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 
 fn target_encoding_error(error: serde_json::Error) -> SourceCompileError {
@@ -6730,5 +6908,108 @@ mod public_compile_motion_tests {
             .map(|fields| fields["contentAspectRatio"].to_string())
             .collect();
         assert_eq!(ratios.len(), 1, "{ratios:?}");
+    }
+}
+
+#[cfg(test)]
+mod public_validate_tests {
+    use super::*;
+
+    fn report(request: serde_json::Value) -> Result<serde_json::Value, String> {
+        let json = validate_d2_public_request_json_impl(&request.to_string())?;
+        Ok(serde_json::from_str(&json).unwrap())
+    }
+
+    #[test]
+    fn validate_returns_utf16_source_diagnostics() {
+        assert_eq!(
+            validate_d2_public_request_json_impl(r#"{"fs":{"index":"x -> y"}}"#).unwrap(),
+            r#"{"format_version":"1.0","valid":true,"error_count":0,"warning_count":0,"diagnostics":[]}"#
+        );
+        // d2compiler.Validate with UTF16Pos. `🚀` is two UTF-16 units and four
+        // UTF-8 bytes, so the CLI column is 7 and this column is 5.
+        assert_eq!(
+            report(serde_json::json!({"fs": {"index": "🚀: {\n"}})).unwrap(),
+            serde_json::json!({
+                "format_version": "1.0",
+                "valid": false,
+                "error_count": 1,
+                "warning_count": 0,
+                "diagnostics": [{
+                    "severity": "error",
+                    "file": "index",
+                    "line": 1,
+                    "column": 5,
+                    "end_line": 2,
+                    "end_column": 1,
+                    "message": "maps must be terminated with }"
+                }]
+            })
+        );
+        // `🚀` shifts the CLI's UTF-8 column 21 down by two code units.
+        let opacity =
+            report(serde_json::json!({"fs": {"index": "🚀.style.opacity: 2\n"}})).unwrap();
+        assert_eq!(opacity["diagnostics"][0]["column"], 19);
+        assert_eq!(opacity["diagnostics"][0]["end_column"], 20);
+        assert_eq!(
+            opacity["diagnostics"][0]["message"],
+            "expected \"opacity\" to be a number between 0.0 and 1.0"
+        );
+        // `é` is one UTF-16 unit and two UTF-8 bytes: CLI column 22, here 21.
+        let cafe = report(serde_json::json!({"fs": {"index": "café.style.opacity: 2\n"}})).unwrap();
+        assert_eq!(cafe["diagnostics"][0]["column"], 21);
+        assert_eq!(cafe["diagnostics"][0]["end_column"], 22);
+    }
+
+    #[test]
+    fn validate_rejects_request_failures_and_resolves_memory_imports() {
+        assert_eq!(
+            validate_d2_public_request_json_impl("{}").unwrap_err(),
+            "missing 'fs' field in input JSON"
+        );
+        assert_eq!(
+            validate_d2_public_request_json_impl(r#"{"fs":{}}"#).unwrap_err(),
+            "missing 'index' file in input fs"
+        );
+        assert_eq!(
+            validate_d2_public_request_json_impl(
+                r#"{"fs":{"index":"a"},"options":{"layout":"missing"}}"#
+            )
+            .unwrap_err(),
+            "layout option 'missing' not recognized"
+        );
+        assert_eq!(
+            validate_d2_public_request_json_impl(
+                r#"{"fs":{"index":"a"},"options":{"warn":["missing"]}}"#
+            )
+            .unwrap_err(),
+            "unknown opt-in warning \"missing\" (choose unmatched-glob or overwritten-style)"
+        );
+        // Known names are accepted. The warning catalog is not emitted yet.
+        assert_eq!(
+            report(serde_json::json!({
+                "fs": {"index": "x -> y"},
+                "options": {"layout": "elk", "warn": ["unmatched-glob", "overwritten-style"]}
+            }))
+            .unwrap()["valid"],
+            true
+        );
+        assert_eq!(
+            report(serde_json::json!({
+                "fs": {
+                    "index": "...@shared\nx -> y\n",
+                    "shared.d2": "x.shape: circle\n"
+                }
+            }))
+            .unwrap()["valid"],
+            true
+        );
+        let missing =
+            report(serde_json::json!({"fs": {"index": "...@missing\nx -> y\n"}})).unwrap();
+        assert_eq!(missing["valid"], false);
+        assert_eq!(
+            missing["diagnostics"][0]["message"],
+            "failed to import \"missing.d2\": file does not exist"
+        );
     }
 }

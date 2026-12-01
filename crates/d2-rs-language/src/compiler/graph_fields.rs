@@ -69,6 +69,7 @@ fn property_slot(name: &str) -> Option<u32> {
         "animated" => 44,
         "filled" => 45,
         "elk-layer-constraint" => 46,
+        "annotation" => 47,
         _ => return None,
     })
 }

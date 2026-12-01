@@ -28,8 +28,9 @@ pub(super) fn bundle(
     let policy = local_files();
     let budget = Mutex::new(Budget::new(imgbundler::MAX_BUNDLED_BYTES));
     let load = |raw: &str| {
+        // imgbundler.resolveReplacement: html.UnescapeString, then ResolveReference.
         let href = imgbundler::decode_href(raw);
-        match raster_asset::resolve(&href, &base, &policy)? {
+        match raster_asset::resolve_reference(&href, &base, &policy)? {
             raster_asset::Outcome::Data(resolved) => {
                 let uri = compact_data_uri(resolved.mime, &resolved.bytes);
                 imgbundler::replacement(&uri, &mut budget.lock().unwrap())?;
@@ -169,6 +170,43 @@ mod tests {
         assert_eq!(
             out,
             format!("<svg><image href=\"{uri}\"/><image href=\"{uri}\"/></svg>").as_bytes()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reference_hrefs_unescape_local_paths_before_open() {
+        let root = std::env::temp_dir().join(format!("d2-imgbundler-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let data = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+        std::fs::write(root.join("my icon.svg"), data).unwrap();
+        let source = b"<svg><image href=\"./my%20icon.svg\"/></svg>";
+        let (out, errors) = bundle(
+            &[format!("--path={}", root.join("input.d2").display())],
+            false,
+            source,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let uri = compact_data_uri("image/svg+xml", data);
+        assert_eq!(
+            out,
+            format!("<svg><image href=\"{uri}\"/></svg>").as_bytes()
+        );
+        let (out, errors) = bundle(
+            &[format!("--path={}", root.join("input.d2").display())],
+            false,
+            b"<svg><image href=\"%2f%2fexample.com/photo.png\"/></svg>",
+        );
+        assert_eq!(
+            out,
+            b"<svg><image href=\"%2f%2fexample.com/photo.png\"/></svg>"
+        );
+        assert_eq!(
+            errors,
+            vec![(
+                "%2f%2fexample.com/photo.png".into(),
+                "imageasset: classify source \"%2f%2fexample.com/photo.png\": encoded network-path references are unsupported".into()
+            )]
         );
         std::fs::remove_dir_all(root).unwrap();
     }

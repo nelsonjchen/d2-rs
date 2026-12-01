@@ -513,6 +513,79 @@ impl GifBoard {
     }
 }
 
+/// One video board. Measurement and playback share the GIF scene builder but
+/// skip the GIF dimension check: video frames are bounded by the 4096×2304
+/// canvas, not by `gifMaxNormalizedPixels`.
+pub struct VideoBoard {
+    document: d2_rs_raster::SceneDocument,
+    frame: FrameOptions,
+}
+
+fn video_frame_options() -> FrameOptions {
+    FrameOptions {
+        scale: 1.0,
+        time: 0,
+        background: Some(d2_rs_raster::Nrgba::new(255, 255, 255, 255)),
+        max_width: 4096,
+        max_height: 2304,
+        max_pixels: 4096 * 2304,
+        max_nodes: 1_000_000,
+        max_depth: 1024,
+        max_path_commands: 10_000_000,
+        max_text_runes_per_run: 100_000,
+        max_font_faces_per_text: 64,
+        max_text_coverage_checks: 10_000_000,
+        max_text_shaping_runs: 100_000,
+        max_animation_tracks: 1_000_000,
+        max_animation_keyframes: 10_000_000,
+        max_assets: 4096,
+        max_asset_bytes: 512 << 20,
+        max_decoded_asset_bytes: 512 << 20,
+        max_import_depth: 1024,
+        max_offscreen_bytes: 512 << 20,
+        max_even_odd_clip_work: 250_000_000,
+        max_scanline_work: 4_000_000_000,
+        ..Default::default()
+    }
+}
+
+impl VideoBoard {
+    pub(super) fn plan(
+        graph: &Graph,
+        result: &LayoutResult,
+        labels: &BTreeMap<NodeId, String>,
+        styles: &BTreeMap<NodeId, SourceNodeStyle>,
+        options: &RenderOptions,
+        sketch: bool,
+    ) -> Result<Self, ExportError> {
+        let target = GifTarget::new(graph, result, labels, styles, options, sketch)?;
+        let resources = Resources::with_fonts(None)?;
+        let frame = video_frame_options();
+        let document =
+            build_target_document(target.0, options, sketch, 1, &frame, &resources, None)?;
+        Ok(Self { document, frame })
+    }
+
+    /// Unscaled view box from a scale-1 measurement pass.
+    pub fn view_size(&self) -> (f64, f64) {
+        (self.document.view_box.width, self.document.view_box.height)
+    }
+
+    /// Opaque RGBA rows at the scene's current scale.
+    pub fn render_rgba(&mut self) -> Result<(u32, u32, Vec<u8>), ExportError> {
+        let image = d2_rs_raster::render(&self.document, &self.frame)
+            .map_err(|error| ExportError::Render(format!("video frame: {error}")))?;
+        let width = image.width();
+        let height = image.rect.dy() as usize;
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        for row in 0..height {
+            let start = row * image.stride;
+            rgba.extend_from_slice(&image.pix[start..start + width * 4]);
+        }
+        Ok((width as u32, height as u32, rgba))
+    }
+}
+
 /// d2cli loadFonts registers --font-* faces as the "custom" and "customMono"
 /// families (d2fonts.AddFontFamily) and d2exporter.Export names them on the
 /// diagram, a mono theme still selecting SourceCodePro; d2scenebuild then

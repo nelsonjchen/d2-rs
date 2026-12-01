@@ -156,6 +156,15 @@ function formatSource(runtime, source) {
   );
 }
 
+// d2wasm.Validate. The worker receives the compileRequest envelope and returns
+// the report object; request failures throw, source errors stay in the report.
+function validateSource(runtime, input, options) {
+  const request = compileRequest(input, options);
+  return parseCompileResponse(
+    runtimeMethod(runtime, "validate_d2_public_request_json")(JSON.stringify(request)),
+  );
+}
+
 function parseCompileResponse(response) {
   try {
     return JSON.parse(response);
@@ -212,6 +221,7 @@ async function handleWorkerRequest(runtime, type, data, serializedTarget = false
       return { fs, inputPath, source, options, layout: target.layout, target };
     }
     case "format": return formatSource(runtime, data);
+    case "validate": return validateSource(runtime, data);
     case "renderSVG": return renderSource(runtime, data);
     case "render":
       return runtimeMethod(runtime, "render_d2_target_json")(
@@ -717,6 +727,8 @@ class D2 {
               return this._compile(runtime, data);
             case "format":
               return formatSource(runtime, data);
+            case "validate":
+              return validateSource(runtime, data);
             case "renderSVG":
               return renderSource(runtime, data);
             case "render":
@@ -871,6 +883,10 @@ class D2 {
 
   format(source) {
     return this.sendMessage("format", source);
+  }
+
+  validate(input, options = {}) {
+    return this.sendMessage("validate", compileRequest(input, options));
   }
 
   renderSVG(input, options = {}) {

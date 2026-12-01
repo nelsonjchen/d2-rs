@@ -594,8 +594,8 @@ pub(crate) fn constraint_abbr(column: &SqlColumn) -> String {
         .iter()
         .flatten()
         .map(|constraint| match constraint.as_str() {
-            "primary_key" => "PK",
-            "foreign_key" => "FK",
+            "primary_key" | "primary-key" => "PK",
+            "foreign_key" | "foreign-key" => "FK",
             "unique" => "UNQ",
             other => other,
         })

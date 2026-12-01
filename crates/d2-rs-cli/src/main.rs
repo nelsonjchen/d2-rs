@@ -56,6 +56,7 @@ mod subtree_output_tests;
 
 mod board_continuity;
 mod board_output;
+mod staged_output;
 use board_output::go_mkdir_all;
 mod cli_log;
 mod command_line;
@@ -72,6 +73,7 @@ mod mcp;
 mod pptx_properties;
 use pptx_properties::pptx_document_properties;
 mod raster_asset;
+mod video;
 mod watch;
 
 const DEFAULT_SEEDS: &[i64] = &[1, 2, 3];
@@ -706,6 +708,11 @@ fn local_asset_read_error(path: &Path, error: io::Error) -> String {
         io::ErrorKind::NotFound => "no such file or directory".to_owned(),
         io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
         io::ErrorKind::IsADirectory => "is a directory".to_owned(),
+        // Go's ELOOP text. ErrorKind::FilesystemLoop is still unstable, and
+        // Rust's Display appends "(os error N)".
+        _ if error.raw_os_error() == Some(libc::ELOOP) => {
+            "too many levels of symbolic links".to_owned()
+        }
         _ => error.to_string(),
     };
     #[cfg(windows)]
@@ -1302,6 +1309,24 @@ impl compiler::GraphMeasurer for FontGraphMeasurer {
     }
 
     fn measure_code_label_at_size(&self, label: &str, font_size: u32) -> Size {
+        // GetTextDimensions passes a nil mono family (d2graph.go shape and
+        // edge branches), so shape: code and edge code labels ignore
+        // --font-mono and always measure with bundled Source Code Pro.
+        let metrics = self.unicode_mono_font.measure_d2_code_label(
+            label,
+            f64::from(font_size),
+            &self.unicode_mono_font,
+        );
+        Size {
+            width: metrics.width.ceil(),
+            height: metrics.height,
+        }
+    }
+
+    fn measure_mono_family_code_label_at_size(&self, label: &str, font_size: u32) -> Size {
+        // GetTextDimensionsWithMono uses the caller mono family for a class
+        // header that has a language. Absent --font-mono, mono_font is
+        // already Source Code Pro.
         let metrics = self.mono_font.measure_d2_code_label(
             label,
             f64::from(font_size),
@@ -1332,8 +1357,9 @@ impl compiler::GraphMeasurer for FontGraphMeasurer {
         bold: bool,
         italic: bool,
     ) -> Size {
-        // d2graph.GetLabelSize maps style.font to the bundled D2 family;
-        // the custom mono family is used for code and Markdown instead.
+        // d2graph.GetLabelSize maps style.font to the bundled D2 family
+        // (Source Code Pro), not --font-mono. Markdown code spans are the
+        // labels that measure with that family.
         let font = if bold {
             &self.unicode_mono_bold_font
         } else if italic {
@@ -1753,12 +1779,24 @@ fn validate_source(input: &[u8], args: &[String]) -> Result<(), String> {
     if let Some(error) = parsed.error {
         return Err(error.to_string());
     }
-    // v0.9.0's `validate` command is a syntax/parse check. Compiler
-    // diagnostics (for example an unknown theme or an image without an
-    // icon) are raised by the document/layout path instead of this command.
-    // Keep the parsed map alive until this boundary so the check remains
-    // explicit without lowering or resolving imports.
-    let _ = (parsed.map, utf16_positions);
+    let (compiler, root) = compile_ir_with_native_imports(
+        Shared::new(parsed.map),
+        compiler::CompileOptions {
+            import_opener: Some(filesystem_import_opener()),
+            utf16_positions,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    emit_compile_warnings_with_code(&compiler);
+    if !compiler.errors.is_empty() {
+        return Err(compiler
+            .errors
+            .iter()
+            .map(|error| error.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n"));
+    }
+    validate_graph_compilation(&compiler, root)?;
     Ok(())
 }
 
@@ -2268,6 +2306,7 @@ fn compile_board_source_with_animation(
         animation,
     )
     .map_err(|error| error.to_string())?;
+    emit_compile_warnings(&compiler);
     if !compiler.errors.is_empty() {
         return Err(
             compiler::GraphCompileError::InvalidAttributes(compiler.errors.clone()).to_string(),
@@ -2275,6 +2314,43 @@ fn compile_board_source_with_animation(
     }
     validate_graph_compilation(&compiler, root)?;
     Ok((compiler, root))
+}
+fn emit_compile_warnings(compiler: &compiler::Compiler) {
+    emit_source_warnings(compiler, false);
+}
+
+fn emit_compile_warnings_with_code(compiler: &compiler::Compiler) {
+    emit_source_warnings(compiler, true);
+}
+
+// Warnings that overlap a reported source error are dropped, as in
+// d2compiler emitWarnings.
+fn visible_source_warnings(
+    compiler: &compiler::Compiler,
+) -> impl Iterator<Item = &compiler::SourceWarning> {
+    compiler.warnings.iter().filter(|warning| {
+        !compiler.errors.iter().any(|error| {
+            error.range.path == warning.range.path
+                && error.range.start.byte < warning.range.end.byte
+                && warning.range.start.byte < error.range.end.byte
+        })
+    })
+}
+
+fn emit_source_warnings(compiler: &compiler::Compiler, with_code: bool) {
+    for warning in visible_source_warnings(compiler) {
+        let location = if warning.range.path.is_empty() {
+            warning.range.start.to_string()
+        } else {
+            format!("{}:{}", warning.range.path, warning.range.start)
+        };
+        let message = if with_code {
+            format!("{location}: [{}] {}", warning.code, warning.message)
+        } else {
+            format!("{location}: {}", warning.message)
+        };
+        cli_log::command("warn", &message);
+    }
 }
 
 fn validate_graph_compilation(
@@ -4075,7 +4151,11 @@ impl GifSchedule {
 
 enum GifBoardFrames {
     Encoded(Vec<u8>),
-    Samples(Vec<Vec<u8>>),
+    Samples {
+        frames: Vec<Vec<u8>>,
+        still: bool,
+        matte: d2_rs_export::GifRasterMatte,
+    },
 }
 
 struct GifSourceBoard {
@@ -4194,15 +4274,18 @@ fn render_source_gif_frames(
         board.viewport_offset(bounds, render_options.scale.unwrap_or(1.0))
     });
     schedule.admit_canvas(viewports.record(index, origin, [width, height])?)?;
+    let matte = d2_rs_export::gif_board_matte(&graph, &render_options);
     if schedule.total_boards == 1 {
         return d2_rs_export::encode_planned_gif_board(
             board,
             d2_rs_export::has_animated_content(&graph, &styles),
             interval_ms,
+            Some(matte),
         )
         .map(GifBoardFrames::Encoded)
         .map_err(|error| error.to_string());
     }
+    let still = !d2_rs_export::has_animated_content(&graph, &styles);
     d2_rs_export::render_planned_gif_board(
         board,
         &graph,
@@ -4213,7 +4296,11 @@ fn render_source_gif_frames(
         sketch,
         interval_ms,
     )
-    .map(GifBoardFrames::Samples)
+    .map(|frames| GifBoardFrames::Samples {
+        frames,
+        still,
+        matte,
+    })
     .map_err(|error| error.to_string())
 }
 
@@ -4286,13 +4373,13 @@ fn log_atomic_write_failure(error: &str) {
     ));
 }
 
-// d2cli writeWithStatus and writePNGWithStatus publish private staged files.
-// PDF and PPTX instead use os.Create, retaining an existing destination's mode.
+// d2cli writeWithStatus publishes SVG, GIF, and text. PNG uses
+// staged_output::write_png_file. PDF and PPTX use os.Create.
 fn write_document_file(path: &Path, bytes: &[u8], format: ExportFormat) -> std::io::Result<()> {
     if !matches!(format, ExportFormat::Pdf | ExportFormat::Pptx) {
         match atomic_write_file(path, bytes) {
             Ok(()) => return Ok(()),
-            // PNG and GIF use their own staged writers without this log.
+            // GIF has no atomic-failure log. PNG does not reach this fallback.
             Err(error) if format == ExportFormat::Svg => log_atomic_write_failure(&error),
             Err(_) => {}
         }
@@ -4520,6 +4607,37 @@ fn check_paged_board_ids(targets: &[String], selected: &str) -> Result<(), Strin
     }
     Ok(())
 }
+/// paged.go indexPagedBoards and raster.go collectGIFBoards. `kind` is
+/// `paged` or `GIF`. The plan's `all_targets` is the preorder of descendants,
+/// including folder-only boards; the selected diagram is the walk root.
+fn check_raster_board_tree(plan: &SourceBoardPlan, root: &str, kind: &str) -> Result<(), String> {
+    let root_components = if root.is_empty() {
+        0
+    } else {
+        compiled_board_components(root).len()
+    };
+    let mut visited = 1usize;
+    for target in &plan.all_targets {
+        let depth = compiled_board_components(target)
+            .len()
+            .saturating_sub(root_components)
+            / 2;
+        if depth > 1_024 {
+            return Err(format!("{kind} board tree exceeds depth 1024"));
+        }
+        visited += 1;
+        if visited > 16_384 {
+            return Err(format!("{kind} board tree exceeds 16384 total nodes"));
+        }
+    }
+    if kind == "paged" {
+        let boards = plan.targets.len() + usize::from(plan.root_renderable);
+        if boards > 1_024 {
+            return Err("paged board count exceeds 1024".into());
+        }
+    }
+    Ok(())
+}
 
 // paged.go walks the selected diagram as "root". Its descendants retain
 // collection/name components, but ancestors outside that diagram disappear.
@@ -4678,14 +4796,15 @@ fn board_output_link(path: &str) -> String {
         .join("/")
 }
 
-/// net/url.PathEscape (encodePathSegment).
+/// net/url.PathEscape (encodePathSegment). Commas and semicolons are escaped;
+/// they separate path segments and are not in the unescaped set.
 fn url_path_escape(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         if byte.is_ascii_alphanumeric()
             || matches!(
                 byte,
-                b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b',' | b';' | b'=' | b':' | b'@'
+                b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b'=' | b':' | b'@'
             )
         {
             out.push(byte as char);
@@ -4761,6 +4880,58 @@ fn run_multiboard_document(
     output_written: &mut bool,
 ) -> Result<Vec<u8>, String> {
     let started = std::time::Instant::now();
+    // paged.go renderPDF/renderPPTX return the root board's raster SVG when
+    // wantPreview is set. Watch always sets that pointer. The file bytes stay
+    // on disk; the return value is the preview.
+    let paged_preview = |target: &str| -> Result<Vec<u8>, String> {
+        if preview_path.is_none() || !root_renderable {
+            return Ok(Vec::new());
+        }
+        let mut render_args = source_path_args(input_path);
+        render_args.push(format!("--ascii-mode={ascii_mode}"));
+        render_args.push(format!("--engine={layout}"));
+        if let Some(seeds) = seeds {
+            render_args.push(format!("--seeds={seeds}"));
+        }
+        if let Some(pad) = pad {
+            render_args.push(format!("--pad={pad}"));
+        }
+        if let Some(scale) = scale {
+            render_args.push(format!("--scale={scale}"));
+        }
+        if let Some(salt) = salt {
+            render_args.push(format!("--salt={salt}"));
+        }
+        render_args.push(format!("--bundle={bundle}"));
+        render_args.push(format!("--force-appendix={force_appendix}"));
+        if let Some(theme_id) = theme_id {
+            render_args.push(format!("--theme={theme_id}"));
+        }
+        if let Some(dark_theme_id) = dark_theme_id {
+            render_args.push(format!("--dark-theme={dark_theme_id}"));
+        }
+        if let Some(center) = center {
+            render_args.push(format!("--center={center}"));
+        }
+        if let Some(sketch) = sketch {
+            render_args.push(format!("--sketch={sketch}"));
+        }
+        if let Some(timeout) = timeout {
+            render_args.push(format!("--timeout={timeout}"));
+        }
+        render_args.extend(source_adapter_args.iter().cloned());
+        render_args.push(format!("--target={target}"));
+        let (_, svg) = render_source_format_with_preview(
+            input,
+            &render_args,
+            output_format,
+            None,
+            None,
+            true,
+            true,
+        )?;
+        Ok(svg.unwrap_or_default())
+    };
     let svg_animation = output_format == ExportFormat::Svg && animate_interval.is_some();
     // Animated SVG is one wrapper even when its frames come from multiple boards.
     if !svg_animation
@@ -4906,10 +5077,15 @@ fn run_multiboard_document(
             }
             other => other.to_string(),
         })?;
+        let watch_svg = paged_preview(animation_root_target)?;
         // d2cli compile logs success for these exports, stdout included.
         if requested_output.as_os_str() == "-" {
             log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
-            return Ok(packaged);
+            return Ok(if preview_path.is_some() {
+                watch_svg
+            } else {
+                packaged
+            });
         }
         if let Some(parent) = requested_output
             .parent()
@@ -4920,7 +5096,7 @@ fn run_multiboard_document(
         write_document_file(&requested_output, &packaged, output_format)
             .map_err(|error| format!("could not write {}: {error}", requested_output.display()))?;
         log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
-        return Ok(Vec::new());
+        return Ok(watch_svg);
     }
     if output_format == ExportFormat::Pdf {
         let mut page_fills = Vec::new();
@@ -5063,10 +5239,15 @@ fn run_multiboard_document(
             }
             other => other.to_string(),
         })?;
+        let watch_svg = paged_preview(animation_root_target)?;
         // d2cli compile logs success for these exports, stdout included.
         if requested_output.as_os_str() == "-" {
             log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
-            return Ok(packaged);
+            return Ok(if preview_path.is_some() {
+                watch_svg
+            } else {
+                packaged
+            });
         }
         if let Some(parent) = requested_output
             .parent()
@@ -5077,7 +5258,7 @@ fn run_multiboard_document(
         write_document_file(&requested_output, &packaged, output_format)
             .map_err(|error| format!("could not write {}: {error}", requested_output.display()))?;
         log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
-        return Ok(Vec::new());
+        return Ok(watch_svg);
     }
     // d2lib.compileInput samples post-layout step transitions whenever the
     // compiled animate-duration is positive and the export animates.
@@ -5324,6 +5505,8 @@ fn run_multiboard_document(
             .collect::<Result<Vec<_>, String>>()?;
         let mut exported = exported.into_iter();
         let mut prepared = prepared.into_iter();
+        let mut all_still = true;
+        let mut mattes = Vec::new();
         for (index, target) in targets.into_iter().enumerate() {
             let source = prepared
                 .next()
@@ -5344,15 +5527,40 @@ fn run_multiboard_document(
             .map_err(|error| scene_error(index, error))?;
             match samples {
                 GifBoardFrames::Encoded(bytes) => encoded = Some(bytes),
-                GifBoardFrames::Samples(samples) => board_frames.push(samples),
+                GifBoardFrames::Samples {
+                    frames,
+                    still,
+                    matte,
+                } => {
+                    all_still &= still && frames.len() == 1;
+                    board_frames.push(frames);
+                    mattes.push(matte);
+                }
             }
         }
         let packaged = encoded
             .map_or_else(
                 || {
-                    if let Some(offsets) =
-                        viewports.offsets(schedule.max_width, schedule.max_height)
-                    {
+                    let offsets = viewports.offsets(schedule.max_width, schedule.max_height);
+                    if all_still && !board_frames.is_empty() {
+                        let pngs = board_frames
+                            .iter()
+                            .map(|frames| frames[0].as_slice())
+                            .collect::<Vec<_>>();
+                        let placements = offsets.as_ref().map(|offsets| {
+                            (
+                                [schedule.max_width, schedule.max_height],
+                                offsets.as_slice(),
+                            )
+                        });
+                        return d2_rs_export::package_static_gif_boards(
+                            &pngs,
+                            interval,
+                            placements,
+                            Some(&mattes),
+                        );
+                    }
+                    if let Some(offsets) = offsets {
                         d2_rs_export::package_gif_samples_with_placements(
                             &board_frames,
                             interval,
@@ -5756,6 +5964,7 @@ fn run_document_with_stdout(
     // main.go:351-356: an unset flag and environment variable leave source
     // config (vars.d2-config.scale and force-appendix) in effect.
     let mut scale_explicit = go_env("SCALE").is_some();
+    let mut scale_flag = false;
     let mut force_appendix_explicit = go_env("D2_FORCE_APPENDIX").is_some();
     let mut salt = None;
     let mut theme_arg = None;
@@ -5778,6 +5987,13 @@ fn run_document_with_stdout(
             .transpose()?
             .unwrap_or(120),
     );
+    let mut timeout_explicit = go_env("D2_TIMEOUT").is_some();
+    let mut video_size = None;
+    let mut video_size_explicit = false;
+    let mut video_quality = "high".to_owned();
+    let mut video_quality_explicit = false;
+    let mut video_duration = None;
+    let mut video_duration_explicit = false;
     let mut target = None;
     let mut watch_preview = None;
     // d2cli/layout_tala.go registers tala-seeds with an empty environment key,
@@ -5929,6 +6145,7 @@ fn run_document_with_stdout(
                 .map_err(|error| format!("invalid scale value {value:?}: {error}"))?;
             scale = (parsed > 0.0).then_some(parsed);
             scale_explicit = true;
+            scale_flag = true;
         } else if argument == "--scale" {
             index += 1;
             let value = args
@@ -5939,6 +6156,7 @@ fn run_document_with_stdout(
                 .map_err(|error| format!("invalid scale value {value:?}: {error}"))?;
             scale = (parsed > 0.0).then_some(parsed);
             scale_explicit = true;
+            scale_flag = true;
         } else if let Some(value) = argument.strip_prefix("--salt=") {
             if value.is_empty() {
                 return Err("salt must not be empty".into());
@@ -6021,6 +6239,7 @@ fn run_document_with_stdout(
                 .parse::<i64>()
                 .map_err(|error| format!("invalid timeout value {value:?}: {error}"))?;
             timeout = Some(parsed);
+            timeout_explicit = true;
         } else if argument == "--timeout" {
             index += 1;
             let value = args
@@ -6030,6 +6249,41 @@ fn run_document_with_stdout(
                 .parse::<i64>()
                 .map_err(|error| format!("invalid timeout value {value:?}: {error}"))?;
             timeout = Some(parsed);
+            timeout_explicit = true;
+        } else if let Some(value) = argument.strip_prefix("--video-size=") {
+            video_size = Some(value.to_owned());
+            video_size_explicit = true;
+        } else if argument == "--video-size" {
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| "--video-size requires a value".to_owned())?;
+            video_size = Some(value.clone());
+            video_size_explicit = true;
+        } else if let Some(value) = argument.strip_prefix("--video-quality=") {
+            video_quality = value.to_owned();
+            video_quality_explicit = true;
+        } else if argument == "--video-quality" {
+            index += 1;
+            video_quality = args
+                .get(index)
+                .ok_or_else(|| "--video-quality requires a value".to_owned())?
+                .clone();
+            video_quality_explicit = true;
+        } else if let Some(value) = argument.strip_prefix("--video-duration=") {
+            video_duration = Some(video::parse_go_duration(value).map_err(|error| {
+                format!("invalid argument {value:?} for \"--video-duration\" flag: {error}")
+            })?);
+            video_duration_explicit = true;
+        } else if argument == "--video-duration" {
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| "--video-duration requires a value".to_owned())?;
+            video_duration = Some(video::parse_go_duration(value).map_err(|error| {
+                format!("invalid argument {value:?} for \"--video-duration\" flag: {error}")
+            })?);
+            video_duration_explicit = true;
         } else if let Some(value) = argument.strip_prefix("--target=") {
             target = Some(value.to_owned());
         } else if argument == "--target" {
@@ -6129,6 +6383,44 @@ fn run_document_with_stdout(
     } else {
         cli_export_extension(output_path.as_deref().unwrap_or(""))
     };
+    if video_duration_explicit && !output_format.is_video() {
+        return Err(command_line::usage(
+            "--video-duration requires MP4 or WebM output",
+        ));
+    }
+    if video_size_explicit && !output_format.is_video() {
+        return Err(command_line::usage(
+            "--video-size requires MP4 or WebM output",
+        ));
+    }
+    if video_quality_explicit && !output_format.is_video() {
+        return Err(command_line::usage(
+            "--video-quality requires MP4 or WebM output",
+        ));
+    }
+    if video_duration_explicit && video_duration.is_none_or(|duration| duration.is_zero()) {
+        return Err(command_line::usage("--video-duration must be positive"));
+    }
+    let parsed_video_size = if video_size_explicit {
+        Some(
+            video::parse_video_size(video_size.as_deref().unwrap_or(""))
+                .map_err(|error| command_line::usage(format!("--video-size: {error}")))?,
+        )
+    } else {
+        None
+    };
+    if parsed_video_size.is_some() && scale_flag && scale.is_some_and(|value| value > 0.0) {
+        return Err(command_line::usage(
+            "--scale and --video-size both set the video resolution; choose one",
+        ));
+    }
+    if video_quality_explicit
+        && !matches!(video_quality.as_str(), "low" | "medium" | "high" | "best")
+    {
+        return Err(command_line::usage(
+            "--video-quality must be low, medium, high, or best",
+        ));
+    }
     // d2cli.Run validates the resolved output format before reading source.
     use compiler::MAX_TWEEN_DURATION_MS;
     if raw_duration.is_some_and(|duration| !(0..=MAX_TWEEN_DURATION_MS).contains(&duration)) {
@@ -6183,6 +6475,9 @@ fn run_document_with_stdout(
         if d2_rs_language::parse_key(key.as_bytes()).is_err() {
             return Err(command_line::usage(format!("invalid target: {raw}")));
         }
+    }
+    if output_format.is_video() && !timeout_explicit {
+        timeout = Some(0);
     }
     let _deadline_scope = deadline::Scope::document(timeout.and_then(deadline::duration));
     let compile_started = std::time::Instant::now();
@@ -6388,6 +6683,12 @@ fn run_document_with_stdout(
                 "GIF export: animate-interval not specified, defaulting to 1000ms",
             );
         }
+        if output_format.is_video() && animate_interval.unwrap_or(0) == 0 {
+            cli_log::command_debug(&format!(
+                "{} export: defaulting animate-interval to 1000ms",
+                output_format.extension()
+            ));
+        }
         log_layout_engine();
         let preview_boards = watch_preview.is_some()
             && animate_interval.is_none()
@@ -6401,6 +6702,11 @@ fn run_document_with_stdout(
             && animate_interval.is_some())
             || output_format == ExportFormat::Gif
         {
+            target.as_deref().and_then(|value| value.strip_suffix(".*"))
+        } else {
+            None
+        };
+        let video_subtree = if output_format.is_video() {
             target.as_deref().and_then(|value| value.strip_suffix(".*"))
         } else {
             None
@@ -6425,13 +6731,16 @@ fn run_document_with_stdout(
             None
         };
         let mut hash_board_targets = None;
+        let mut video_boards = None;
         if package_all_boards
             || animation_subtree.is_some()
+            || video_subtree.is_some()
             || recursive_subtree.is_some()
             || paged_target.is_some()
         {
             let plan_target = recursive_subtree
                 .or(animation_subtree)
+                .or(video_subtree)
                 .or(paged_target.map(|value| value.strip_suffix(".*").unwrap_or(value)))
                 .unwrap_or("");
             let (full_plan, preview_target) = match compiled_source.take() {
@@ -6441,6 +6750,7 @@ fn run_document_with_stdout(
                 None => source_board_plan_for_target(&input, &input_path, plan_target),
             }?;
             let (animation_root, mut board_plan) = if animation_subtree.is_some()
+                || video_subtree.is_some()
                 || paged_target.is_some_and(|value| !value.is_empty())
             {
                 // Resolve shorthand/quoted names once through the compiler,
@@ -6449,6 +6759,11 @@ fn run_document_with_stdout(
             } else {
                 (String::new(), full_plan)
             };
+            if matches!(output_format, ExportFormat::Pdf | ExportFormat::Pptx) {
+                check_raster_board_tree(&board_plan, &animation_root, "paged")?;
+            } else if output_format == ExportFormat::Gif {
+                check_raster_board_tree(&board_plan, &animation_root, "GIF")?;
+            }
             if paged_target.is_some_and(|value| !value.ends_with(".*")) {
                 board_plan.targets.clear();
                 board_plan.all_targets.clear();
@@ -6476,6 +6791,9 @@ fn run_document_with_stdout(
                     ExportFormat::Gif => {
                         return Err("GIF animation requires at least one renderable board".into());
                     }
+                    ExportFormat::Mp4 | ExportFormat::Webm => {
+                        return Err("video export requires at least one renderable board".into());
+                    }
                     _ => {}
                 }
                 // d2cli/main.go still stages and publishes a document with
@@ -6485,7 +6803,11 @@ fn run_document_with_stdout(
                     && output_path != Some("-")
                     && !matches!(
                         output_format,
-                        ExportFormat::Pdf | ExportFormat::Pptx | ExportFormat::Gif
+                        ExportFormat::Pdf
+                            | ExportFormat::Pptx
+                            | ExportFormat::Gif
+                            | ExportFormat::Mp4
+                            | ExportFormat::Webm
                     )
                     && let Some(requested_output) = output_path
                         .map(PathBuf::from)
@@ -6498,19 +6820,28 @@ fn run_document_with_stdout(
                 }
                 return Ok(Vec::new());
             }
+            if output_format.is_video() {
+                let mut boards = Vec::new();
+                if board_plan.root_renderable {
+                    boards.push(animation_root.clone());
+                }
+                boards.extend(board_plan.targets.iter().cloned());
+                video_boards = Some(boards);
+            }
             // newPagedRenderer indexes the board tree before rendering.
             if matches!(output_format, ExportFormat::Pdf | ExportFormat::Pptx) {
                 check_paged_board_ids(&board_plan.targets, &animation_root)?;
             }
             // planBoardOutput uses every child board, including folder-only
             // steps that precede the root's first drawable object.
-            if !board_plan.all_targets.is_empty()
-                || recursive_subtree.is_some()
-                || matches!(output_format, ExportFormat::Pdf | ExportFormat::Pptx)
-                || (output_format == ExportFormat::Gif && animation_subtree.is_some())
-                || (output_format == ExportFormat::Svg
-                    && animate_interval.is_some()
-                    && (!board_plan.all_targets.is_empty() || animation_subtree.is_some()))
+            if !output_format.is_video()
+                && (!board_plan.all_targets.is_empty()
+                    || recursive_subtree.is_some()
+                    || matches!(output_format, ExportFormat::Pdf | ExportFormat::Pptx)
+                    || (output_format == ExportFormat::Gif && animation_subtree.is_some())
+                    || (output_format == ExportFormat::Svg
+                        && animate_interval.is_some()
+                        && (!board_plan.all_targets.is_empty() || animation_subtree.is_some())))
             {
                 return run_multiboard_document(
                     &input_path,
@@ -6540,7 +6871,10 @@ fn run_document_with_stdout(
                     &ascii_mode,
                     no_xml_tag,
                     omit_version,
-                    watch_preview.filter(|_| preview_boards),
+                    watch_preview.filter(|_| {
+                        preview_boards
+                            || matches!(output_format, ExportFormat::Pdf | ExportFormat::Pptx)
+                    }),
                     recursive_subtree.map(|_| preview_target.as_str()),
                     &mut partial_written,
                 );
@@ -6586,6 +6920,48 @@ fn run_document_with_stdout(
             render_args.push(format!("--target={target}"));
         }
         render_args.extend(source_adapter_args);
+        if output_format.is_video() {
+            let output = output_path
+                .map(PathBuf::from)
+                .or_else(|| default_output_path(&input_path))
+                .unwrap_or_else(|| PathBuf::from("-"));
+            let authored_scale = if parsed_video_size.is_some() {
+                1.0
+            } else {
+                scale.unwrap_or(1.0)
+            };
+            let boards = if let Some(targets) = video_boards {
+                let mut sets = Vec::new();
+                for board in targets {
+                    let mut args = render_args.clone();
+                    args.retain(|arg| !arg.starts_with("--target="));
+                    args.push(if board.is_empty() {
+                        "--target=*".to_owned()
+                    } else {
+                        format!("--target={board}")
+                    });
+                    sets.push(args);
+                }
+                sets
+            } else {
+                vec![render_args]
+            };
+            return video::export(
+                &input,
+                &boards,
+                output_format,
+                &video::VideoOptions {
+                    size: parsed_video_size,
+                    quality: video_quality,
+                    duration: video_duration,
+                    interval_ms: animate_interval
+                        .filter(|interval| *interval > 0)
+                        .unwrap_or(1000),
+                    authored_scale,
+                },
+                &output,
+            );
+        }
         if output_format == ExportFormat::Svg && animate_interval.is_none() {
             let destination = output_path
                 .map(PathBuf::from)
@@ -6775,8 +7151,21 @@ fn run_document_with_stdout(
                     if let Some(parent) = path.parent() {
                         go_mkdir_all(parent)?;
                     }
-                    write_document_file(&path, &file_bytes, output_format)
-                        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+                    if output_format == ExportFormat::Png {
+                        match staged_output::write_png_file(&path, &file_bytes) {
+                            Ok(()) => {}
+                            Err(error) => {
+                                if error.written {
+                                    partial_written = true;
+                                }
+                                return Err(error.message);
+                            }
+                        }
+                    } else {
+                        write_document_file(&path, &file_bytes, output_format).map_err(
+                            |error| format!("could not write {}: {error}", path.display()),
+                        )?;
+                    }
                 }
                 if !asset_failures.is_empty() {
                     partial_written = true;
@@ -7091,17 +7480,23 @@ fn go_read_path(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| local_asset_read_error(Path::new(path), error))
 }
 
-// The flag boundary normalizes explicit boolean values. The last occurrence
-// wins, and anything after the option terminator is a file name.
 fn format_flag(args: &[String], name: &str) -> Option<bool> {
+    last_flag_value(args, name).map(|value| value == "true")
+}
+
+fn last_flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    flag_values(args, name).last().copied()
+}
+
+fn flag_values<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
     args.iter()
         .take_while(|argument| *argument != "--")
         .filter_map(|argument| {
             let argument = argument.strip_prefix("--")?;
             let (key, value) = argument.split_once('=').unwrap_or((argument, "true"));
-            (key == name).then_some(value == "true")
+            (key == name).then_some(value)
         })
-        .last()
+        .collect()
 }
 
 // d2cli/fmt.go fmtCmd. Every positional after `fmt` is a path; flags were
@@ -7205,36 +7600,419 @@ fn run_fmt_paths(args: &[String]) -> Result<Vec<u8>, FmtError> {
     Ok(Vec::new())
 }
 
-// d2cli/validate.go validateCmd validates only its first path argument.
-// xdefer.Errorf(&err, "") prefixes the defining function's name.
-fn run_validate(args: &[String]) -> Result<Vec<u8>, String> {
-    run_validate_path(args)
-        .map_err(|error| format!("github.com/d2lang/d2/d2cli.validateCmd: {error}"))
+#[derive(serde::Serialize)]
+struct ValidationReport {
+    format_version: &'static str,
+    valid: bool,
+    error_count: usize,
+    warning_count: usize,
+    diagnostics: Vec<ValidationDiagnostic>,
 }
 
-fn run_validate_path(args: &[String]) -> Result<Vec<u8>, String> {
-    let paths = command_line::positional_arguments(args);
-    let Some(path) = paths.first() else {
-        return Err(command_line::usage("input argument required"));
+#[derive(serde::Serialize)]
+struct ValidationDiagnostic {
+    severity: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    file: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    line: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    column: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    end_line: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    end_column: i64,
+    message: String,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
+fn is_builtin_layout(name: &str) -> bool {
+    BUNDLED_LAYOUTS
+        .iter()
+        .any(|(builtin, _)| builtin.eq_ignore_ascii_case(name))
+}
+
+// d2compiler.Validate: parse, compile, and graph-stage source errors become
+// diagnostics. A parser fault or other non-source failure stays an error.
+fn collect_validation_errors(
+    path: &str,
+    input: &[u8],
+) -> Result<(Vec<d2_rs_core::ast::Error>, Vec<ValidationDiagnostic>), String> {
+    let parsed = parse(path, input, None);
+    if let Some(error) = parsed.error {
+        if let Some(fault) = error.fault {
+            return Err(fault.to_string());
+        }
+        if let Some(errors) = error.errors.filter(|errors| !errors.is_empty()) {
+            return Ok((errors, Vec::new()));
+        }
+    }
+    let (compiler, root) = compile_ir_with_native_imports(
+        Shared::new(parsed.map),
+        compiler::CompileOptions {
+            import_opener: Some(filesystem_import_opener()),
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    // d2compiler.Validate sets CheckSourceWarnings and collects the warnings
+    // that emitWarnings delivers. An IR compile error returns before
+    // emitWarnings runs, so it reports no warnings.
+    if !compiler.errors.is_empty() {
+        return Ok((compiler.errors, Vec::new()));
+    }
+    let warning_diagnostic = |warning: &compiler::SourceWarning| ValidationDiagnostic {
+        severity: "warning",
+        code: warning.code.clone(),
+        file: warning.range.path.clone(),
+        line: warning.range.start.line + 1,
+        column: warning.range.start.column + 1,
+        end_line: warning.range.end.line + 1,
+        end_column: warning.range.end.column + 1,
+        message: warning
+            .message
+            .strip_prefix(&format!("{}: ", warning.range))
+            .unwrap_or(&warning.message)
+            .to_owned(),
     };
+    match compiler.validate_graph_materialization(root) {
+        Ok(()) => Ok((
+            Vec::new(),
+            visible_source_warnings(&compiler)
+                .map(warning_diagnostic)
+                .collect(),
+        )),
+        Err(compiler::GraphCompileError::InvalidAttributes(errors)) => {
+            // emitWarnings with graph errors keeps only facts established by
+            // the compiled IR and authored literals, minus warnings whose
+            // source overlaps a graph error.
+            let warnings = compiler
+                .warnings
+                .iter()
+                .filter(|warning| {
+                    matches!(
+                        warning.code.as_str(),
+                        "contradictory-glob-filters"
+                            | "overwritten-style"
+                            | "deprecated-sequence-diagram"
+                            | "deprecated-shape-name"
+                            | "deprecated-constraint-name"
+                            | "deprecated-config-key"
+                    ) && !errors.iter().any(|error| {
+                        error.range.path == warning.range.path
+                            && error.range.start.byte < warning.range.end.byte
+                            && warning.range.start.byte < error.range.end.byte
+                    })
+                })
+                .map(warning_diagnostic)
+                .collect();
+            Ok((errors, warnings))
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn source_diagnostic(
+    severity: &'static str,
+    error: &d2_rs_core::ast::Error,
+) -> ValidationDiagnostic {
+    let prefix = format!("{}: ", error.range);
+    ValidationDiagnostic {
+        severity,
+        code: String::new(),
+        file: error.range.path.clone(),
+        line: error.range.start.line + 1,
+        column: error.range.start.column + 1,
+        end_line: error.range.end.line + 1,
+        end_column: error.range.end.column + 1,
+        message: error
+            .message
+            .strip_prefix(&prefix)
+            .unwrap_or(&error.message)
+            .to_owned(),
+    }
+}
+
+// encoding/json escapes &, <, >, U+2028 and U+2029, then Encoder.Encode adds a newline.
+fn go_json_bytes(value: &impl serde::Serialize) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'&' => out.extend_from_slice(br"\u0026"),
+            b'<' => out.extend_from_slice(br"\u003c"),
+            b'>' => out.extend_from_slice(br"\u003e"),
+            0xe2 if bytes.get(index..index + 3) == Some(&[0xe2, 0x80, 0xa8]) => {
+                out.extend_from_slice(br"\u2028");
+                index += 3;
+                continue;
+            }
+            0xe2 if bytes.get(index..index + 3) == Some(&[0xe2, 0x80, 0xa9]) => {
+                out.extend_from_slice(br"\u2029");
+                index += 3;
+                continue;
+            }
+            byte => out.push(byte),
+        }
+        index += 1;
+    }
+    out.push(b'\n');
+    Ok(out)
+}
+
+fn validation_exit(message: String) -> CommandError {
+    CommandError::Exit {
+        context: "validate",
+        code: 1,
+        message,
+    }
+}
+
+fn emit_validation(
+    input_path: &str,
+    report: &ValidationReport,
+    json_output: bool,
+    max_warnings: Option<i64>,
+) -> Result<Vec<u8>, CommandError> {
+    if json_output {
+        let bytes = go_json_bytes(report)?;
+        if !report.valid {
+            write_stdout(&bytes)?;
+            return Err(validation_exit(String::new()));
+        }
+        if max_warnings.is_some_and(|limit| report.warning_count as i64 > limit) {
+            write_stdout(&bytes)?;
+            return Err(validation_exit(format!(
+                "warning count {} exceeds --max-warnings {}",
+                report.warning_count,
+                max_warnings.unwrap()
+            )));
+        }
+        return Ok(bytes);
+    }
+    let mut source_errors = Vec::new();
+    for diagnostic in &report.diagnostics {
+        let location = format!(
+            "{}:{}:{}",
+            diagnostic.file, diagnostic.line, diagnostic.column
+        );
+        if diagnostic.severity == "warning" {
+            cli_log::command(
+                "warn",
+                &format!("{location}: [{}] {}", diagnostic.code, diagnostic.message),
+            );
+        } else {
+            source_errors.push(format!("{location}: {}", diagnostic.message));
+        }
+    }
+    if !report.valid {
+        return Err(source_errors.join("\n").into());
+    }
+    if let Some(limit) = max_warnings
+        && report.warning_count as i64 > limit
+    {
+        return Err(validation_exit(format!(
+            "warning count {} exceeds --max-warnings {limit}",
+            report.warning_count
+        )));
+    }
+    let display = if input_path == "-" {
+        "Input"
+    } else {
+        input_path
+    };
+    Ok(validation_success_message(display).into_bytes())
+}
+fn validation_success_message(path: &str) -> String {
+    format!("Success! [{path}] is valid D2.\n")
+}
+
+// d2cli validate case, then validate.go. Layout and warning-rule checks run
+// before the one-file requirement. Warnings stay empty until the compiler
+// grows CheckSourceWarnings.
+fn run_validate(args: &[String]) -> Result<Vec<u8>, CommandError> {
+    // d2cli.Run checks the resolved layout before validateCmd reads the file.
+    // An explicit flag wins; otherwise a nonempty D2_LAYOUT is the value.
+    if last_flag_value(args, "layout").is_some() || go_env("D2_LAYOUT").is_some() {
+        let layout = last_flag_value(args, "layout")
+            .map(str::to_owned)
+            .or_else(|| go_env("D2_LAYOUT"))
+            .unwrap_or_default();
+        if !is_builtin_layout(&layout) {
+            return Err(layout_not_found(&layout).into());
+        }
+    }
+    for rule in flag_values(args, "warn") {
+        if !matches!(rule, "unmatched-glob" | "overwritten-style") {
+            return Err(command_line::usage(format!(
+                "unknown opt-in warning {} (choose unmatched-glob or overwritten-style)",
+                d2_rs_core::quote_go_bytes(rule.as_bytes())
+            ))
+            .into());
+        }
+    }
+    let paths = command_line::positional_arguments(args);
+    if paths.len() != 1 {
+        return Err(command_line::usage("validate requires one input file or - for stdin").into());
+    }
+    let json_output = last_flag_value(args, "json") == Some("true");
+    let max_warnings =
+        last_flag_value(args, "max-warnings").and_then(|value| value.parse::<i64>().ok());
+    let path = &paths[0];
     let input_path = if path == "-" {
         path.clone()
     } else {
         go_abs_path(path)
     };
     let input = go_read_path(&input_path)?;
-    // validateCmd calls d2lib.Parse(ctx, input, nil): no source path.
-    run(&["validate".to_owned(), "--path=".to_owned()], &input)?;
-    let display_path = if input_path == "-" {
-        "Input".to_owned()
-    } else {
-        input_path
+    let (errors, warnings) = match collect_validation_errors(&input_path, &input) {
+        Ok(found) => found,
+        Err(error) => {
+            if json_output
+                && watch::active_cancellation_token()
+                    .and_then(|token| token.error())
+                    .is_none()
+            {
+                let report = ValidationReport {
+                    format_version: "1.0",
+                    valid: false,
+                    error_count: 1,
+                    warning_count: 0,
+                    diagnostics: vec![ValidationDiagnostic {
+                        severity: "error",
+                        code: String::new(),
+                        file: input_path,
+                        line: 0,
+                        column: 0,
+                        end_line: 0,
+                        end_column: 0,
+                        message: error,
+                    }],
+                };
+                return emit_validation(&report.diagnostics[0].file, &report, true, max_warnings);
+            }
+            return Err(error.into());
+        }
     };
-    Ok(validation_success_message(&display_path).into_bytes())
+    let mut diagnostics: Vec<_> = warnings
+        .into_iter()
+        .chain(errors.iter().map(|error| source_diagnostic("error", error)))
+        .collect();
+    diagnostics.sort_by(|left, right| {
+        left.file
+            .cmp(&right.file)
+            .then(left.line.cmp(&right.line))
+            .then(left.column.cmp(&right.column))
+            .then(left.code.cmp(&right.code))
+    });
+    let error_count = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == "error")
+        .count();
+    let report = ValidationReport {
+        format_version: "1.0",
+        valid: error_count == 0,
+        error_count,
+        warning_count: diagnostics.len() - error_count,
+        diagnostics,
+    };
+    emit_validation(&input_path, &report, json_output, max_warnings)
 }
 
-fn validation_success_message(path: &str) -> String {
-    format!("Success! [{path}] is valid D2.\n")
+fn go_ext(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rfind('.').map(|index| &name[index..]).unwrap_or("")
+}
+
+fn resolve_review_input(path: &str) -> String {
+    if path == "-" {
+        return path.to_owned();
+    }
+    let absolute = go_abs_path(path);
+    let candidate = Path::new(&absolute);
+    if candidate.is_dir() {
+        candidate.join("index.d2").to_string_lossy().into_owned()
+    } else {
+        absolute
+    }
+}
+
+// d2cli.motionReviewArgs, then the watch/target/scale/stdout-format gates.
+// A successful compile stops: planStoryboard and d2lint.Motion are not ported.
+fn run_motion_review(command: &str, args: &[String]) -> Result<Vec<u8>, CommandError> {
+    let positionals = command_line::positional_arguments(args);
+    let input = if command == "lint" {
+        if last_flag_value(args, "motion") != Some("true") || positionals.len() != 1 {
+            return Err(command_line::usage("usage: d2 lint --motion file.d2|-").into());
+        }
+        positionals[0].clone()
+    } else if positionals.is_empty() || positionals.len() > 2 {
+        return Err(command_line::usage("usage: d2 storyboard file.d2|- [board.png|-]").into());
+    } else if positionals.len() == 2 {
+        let output = &positionals[1];
+        if output != "-" && !go_ext(output).eq_ignore_ascii_case(".png") {
+            return Err(command_line::usage(
+                "storyboard output must be a .png file or - for stdout",
+            )
+            .into());
+        }
+        positionals[0].clone()
+    } else {
+        positionals[0].clone()
+    };
+    if watch::requested(args)? || last_flag_value(args, "target").is_some_and(|value| value != "*")
+    {
+        return Err(command_line::usage(format!(
+            "d2 {command} reviews the complete playback and does not take --watch or --target"
+        ))
+        .into());
+    }
+    if command == "storyboard" && last_flag_value(args, "scale").is_some() {
+        return Err(command_line::usage(
+            "storyboard fits each frame to a fixed-size panel; omit --scale",
+        )
+        .into());
+    }
+    if let Some(format) = last_flag_value(args, "stdout-format")
+        && (command != "storyboard" || !format.eq_ignore_ascii_case("png"))
+    {
+        return Err(
+            command_line::usage(format!("--stdout-format does not apply to d2 {command}")).into(),
+        );
+    }
+    if let Some(duration) = last_flag_value(args, "animate-duration")
+        .map(str::to_owned)
+        .or_else(|| go_env("D2_ANIMATE_DURATION"))
+        .and_then(|value| value.parse::<i64>().ok())
+        && !(0..=compiler::MAX_TWEEN_DURATION_MS).contains(&duration)
+    {
+        return Err(command_line::usage(format!(
+            "--animate-duration must be between 0 and {} milliseconds",
+            compiler::MAX_TWEEN_DURATION_MS
+        ))
+        .into());
+    }
+    let input_path = resolve_review_input(&input);
+    let bytes = go_read_path(&input_path)?;
+    match collect_validation_errors(&input_path, &bytes).map(|(errors, _)| errors) {
+        Ok(errors) if errors.is_empty() => Err(format!(
+            "{command} playback review is not available until the animation timeline renderer is ported"
+        )
+        .into()),
+        Ok(errors) => Err(errors
+            .iter()
+            .map(|error| error.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 // d2cli/help.go layoutCmd, shortLayoutHelp, longLayoutHelp and
@@ -7283,6 +8061,9 @@ fn run_layout_command(args: &[String]) -> Result<Vec<u8>, String> {
         )
         .into_bytes());
     };
+    // d2cli/help.go longLayoutHelp: strings.ToLower before isBuiltinLayout,
+    // and the printed name is that lowercase form.
+    let layout = layout.to_lowercase();
     let long_help = match layout.as_str() {
         "dagre" => format!(
             "dagre is a directed graph layout algorithm implemented natively in Go by Dagro.\nSee https://d2lang.com/tour/dagre for more.\n\nDagro implements the Dagre 3.1.1 layout surface used by D2: https://github.com/d2lang/dagro.\n\nSet dagre-nodesep and dagre-edgesep in vars.d2-config.data to specify spacing in pixels.\nDiagram data takes precedence over the corresponding command-line flags.\n\nFlags correspond to ones found at https://github.com/dagrejs/dagre/wiki.\n\nFlags:\n{}\n",
@@ -7296,7 +8077,7 @@ fn run_layout_command(args: &[String]) -> Result<Vec<u8>, String> {
             "TALA is D2's native layout and edge-routing engine for software architecture diagrams.\n\nDiagram data under tala-seeds takes precedence over the command-line flag.\n\nFlags:\n{}\n",
             command_line::layout_flags("tala")
         ),
-        _ => return Err(layout_not_found(layout)),
+        _ => return Err(layout_not_found(&layout)),
     };
     Ok(format!("{layout} (built-in):\n\n{long_help}").into_bytes())
 }
@@ -7311,8 +8092,10 @@ fn cli_stdout_format(value: &str) -> Result<ExportFormat, String> {
         "pdf" => Ok(ExportFormat::Pdf),
         "pptx" => Ok(ExportFormat::Pptx),
         "gif" => Ok(ExportFormat::Gif),
+        "mp4" => Ok(ExportFormat::Mp4),
+        "webm" => Ok(ExportFormat::Webm),
         _ => Err(command_line::usage(format!(
-            "{value} is not a supported format. Supported formats are: [png svg ascii txt pdf pptx gif]"
+            "{value} is not a supported format. Supported formats are: [png svg ascii txt pdf pptx gif mp4 webm]"
         ))),
     }
 }
@@ -7324,6 +8107,8 @@ fn cli_export_extension(path: &str) -> ExportFormat {
     match extension.map(|(_, extension)| extension) {
         Some("png") => ExportFormat::Png,
         Some("gif") => ExportFormat::Gif,
+        Some("mp4") => ExportFormat::Mp4,
+        Some("webm") => ExportFormat::Webm,
         Some("pdf") => ExportFormat::Pdf,
         Some("pptx") => ExportFormat::Pptx,
         Some("txt") => ExportFormat::Ascii,
@@ -7353,14 +8138,16 @@ fn validate_animate_interval(
         return Ok(None);
     }
     let extension = match format {
-        ExportFormat::Svg | ExportFormat::Gif => return Ok(Some(interval as u64)),
+        ExportFormat::Svg | ExportFormat::Gif | ExportFormat::Mp4 | ExportFormat::Webm => {
+            return Ok(Some(interval as u64));
+        }
         ExportFormat::Png => ".png",
         ExportFormat::Pdf => ".pdf",
         ExportFormat::Pptx => ".pptx",
         ExportFormat::Ascii => ".txt",
     };
     Err(command_line::usage(format!(
-        "--animate-interval can only be used when exporting to SVG or GIF.\nYou provided: {extension}"
+        "--animate-interval can only be used when exporting to SVG, GIF, MP4, or WebM.\nYou provided: {extension}"
     )))
 }
 
@@ -7621,7 +8408,7 @@ fn dispatch_without_version(args: &[String]) -> Result<Vec<u8>, CommandError> {
             .position(|argument| !argument.starts_with("--"))
         && matches!(
             args[index].as_str(),
-            "layout" | "themes" | "fmt" | "play" | "validate" | "version"
+            "layout" | "themes" | "fmt" | "play" | "validate" | "version" | "storyboard" | "lint"
         )
     {
         let command = args.remove(index);
@@ -7643,7 +8430,8 @@ fn dispatch_without_version(args: &[String]) -> Result<Vec<u8>, CommandError> {
     }
     let result = match command {
         "fmt" => return run_fmt(&args[1..]),
-        "validate" => run_validate(&args[1..]),
+        "validate" => return run_validate(&args[1..]),
+        command @ ("storyboard" | "lint") => return run_motion_review(command, &args[1..]),
         "themes" => run_themes(&args[1..]),
         "play" => run_play(&args[1..]),
         "layout"
@@ -7911,7 +8699,7 @@ mod tests {
             assert_eq!(
                 error,
                 format!(
-                    "bad usage: --animate-interval can only be used when exporting to SVG or GIF.\nYou provided: .{extension}\nRun with --help to see usage."
+                    "bad usage: --animate-interval can only be used when exporting to SVG, GIF, MP4, or WebM.\nYou provided: .{extension}\nRun with --help to see usage."
                 )
             );
         }
@@ -7922,10 +8710,10 @@ mod tests {
             "-".into(),
         ])
         .unwrap_err();
-        // Released v0.10.0 validates the format override for stdout too.
+        // d2cli/main.go validateAnimateInterval, v0.10.1.
         assert_eq!(
             error,
-            "bad usage: --animate-interval can only be used when exporting to SVG or GIF.\nYou provided: .png\nRun with --help to see usage."
+            "bad usage: --animate-interval can only be used when exporting to SVG, GIF, MP4, or WebM.\nYou provided: .png\nRun with --help to see usage."
         );
         for format in ["svg", "gif"] {
             let error = run_document(&[
@@ -7940,6 +8728,95 @@ mod tests {
                 "bad usage: --animate-interval must be non-negative\nRun with --help to see usage."
             );
         }
+    }
+
+    #[test]
+    fn video_flags_are_validated_before_source_read() {
+        let error = run_document(&[
+            "--video-duration=1s".into(),
+            "missing-video-input.d2".into(),
+            "out.svg".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("--video-duration requires MP4 or WebM output"));
+        let error = run_document(&[
+            "--video-size=1080p".into(),
+            "missing-video-input.d2".into(),
+            "out.mp4".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("--video-size: expected WIDTHxHEIGHT"));
+        let error = run_document(&[
+            "--scale=2".into(),
+            "--video-size=1920x1080".into(),
+            "missing-video-input.d2".into(),
+            "out.mp4".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("--scale and --video-size both set the video resolution"));
+        let error = run_document(&[
+            "--video-quality=ultra".into(),
+            "missing-video-input.d2".into(),
+            "out.webm".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("--video-quality must be low, medium, high, or best"));
+        let error = run_document(&[
+            "--video-duration=0s".into(),
+            "missing-video-input.d2".into(),
+            "out.mp4".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("--video-duration must be positive"));
+        let error = run_document(&[
+            "--video-duration=1x".into(),
+            "missing-video-input.d2".into(),
+            "out.mp4".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("unknown unit"));
+    }
+
+    #[test]
+    fn video_export_reaches_the_encoder_without_clobbering_the_destination() {
+        let directory = std::env::temp_dir().join(format!(
+            "d2-rs-video-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("in.d2");
+        let output = directory.join("out.mp4");
+        std::fs::write(&output, b"keep").unwrap();
+        for input in ["a -> b\n", "a\nsteps: {\n  next: { b }\n}\n"] {
+            std::fs::write(&source, input).unwrap();
+            let result = run_document(&[
+                source.to_string_lossy().into_owned(),
+                output.to_string_lossy().into_owned(),
+            ]);
+            match result {
+                Err(error) => {
+                    assert!(
+                        error.contains("FFmpeg 5.1"),
+                        "{input:?} reached the encoder with {error}"
+                    );
+                    assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+                }
+                Ok(bytes) => {
+                    assert!(bytes.is_empty());
+                    let encoded = std::fs::read(&output).unwrap();
+                    assert!(
+                        encoded.windows(4).any(|chunk| chunk == b"ftyp"),
+                        "{input:?}"
+                    );
+                    std::fs::write(&output, b"keep").unwrap();
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
@@ -9986,7 +10863,7 @@ layers: {
         for input in [b"".as_slice(), b"shape: sequence_diagram\n".as_slice()] {
             std::fs::write(&source, input).unwrap();
             for engine in ["tala", "dagre", "elk"] {
-                for extension in ["svg", "png", "pdf", "pptx", "gif"] {
+                for extension in ["svg", "png", "pdf", "pptx", "gif", "mp4", "webm"] {
                     let output = directory.join(format!("{engine}.{extension}"));
                     let args = vec![
                         format!("--layout={engine}"),
@@ -10000,6 +10877,9 @@ layers: {
                             Some("paged export requires at least one renderable board")
                         }
                         "gif" => Some("GIF animation requires at least one renderable board"),
+                        "mp4" | "webm" => {
+                            Some("video export requires at least one renderable board")
+                        }
                         _ => None,
                     };
                     if let Some(expected_error) = expected_error {
@@ -10237,6 +11117,41 @@ layers: {
         std::fs::remove_file(input_path).unwrap();
         std::fs::remove_dir_all(output_dir).unwrap();
     }
+    #[test]
+    fn watch_preview_returns_root_svg_for_pdf_and_pptx() {
+        let input_path =
+            std::env::temp_dir().join(format!("d2-rs-watch-pdf-{}.d2", std::process::id()));
+        std::fs::write(&input_path, b"x -> y\n").unwrap();
+        for extension in ["pdf", "pptx"] {
+            let output_path = input_path.with_extension(extension);
+            let preview = run_document(&[
+                input_path.to_string_lossy().into_owned(),
+                output_path.to_string_lossy().into_owned(),
+                "--watch-preview=".into(),
+            ])
+            .unwrap_or_else(|error| panic!("{extension}: {error}"));
+            let text = String::from_utf8(preview).unwrap();
+            assert!(
+                text.contains("<svg"),
+                "{extension} preview is not SVG: {}",
+                text.chars().take(80).collect::<String>()
+            );
+            assert!(
+                text.contains(">x<"),
+                "{extension} preview dropped the root label"
+            );
+            assert!(output_path.is_file(), "{extension} file was not written");
+            let bytes = std::fs::read(&output_path).unwrap();
+            assert!(bytes.len() > 64, "{extension} file is empty");
+            assert_ne!(
+                &bytes[..4],
+                text.as_bytes().get(..4).unwrap_or(b""),
+                "{extension} returned the file bytes instead of the preview"
+            );
+            std::fs::remove_file(&output_path).unwrap();
+        }
+        std::fs::remove_file(&input_path).unwrap();
+    }
 
     #[test]
     fn document_command_omits_nested_folder_only_boards() {
@@ -10431,9 +11346,16 @@ layers: {
 
     #[test]
     fn static_gif_uses_interval_samples_delays_and_single_frame_loop_policy() {
-        // Pinned e2etests-cli/one-layer-gif and d2cli/raster.go apply the
-        // same sample schedule whether or not the scene contains animation.
-        for (interval, expected) in [(10, vec![1]), (250, vec![3, 3, 3, 3, 3, 3, 3, 4])] {
+        // v0.10.1 raster.go keeps a still board as one GCE hold, then
+        // gif_progress.go splitProgressHolds. 10ms and 250ms coincide with
+        // the old 30fps delays; 1000ms is 33 frames, not 30.
+        let mut thousand = vec![3_u16; 32];
+        thousand.push(4);
+        for (interval, expected) in [
+            (10_u64, vec![1]),
+            (250, vec![3, 3, 3, 3, 3, 3, 3, 4]),
+            (1000, thousand),
+        ] {
             let bytes = render_source_animated_gif(b"x", &[], interval).unwrap();
             let loops = bytes.windows(11).any(|window| window == b"NETSCAPE2.0");
             assert_eq!(loops, expected.len() > 1);
@@ -11939,14 +12861,15 @@ layers: {
     }
 
     #[test]
-    fn validate_matches_d2_parse_only_boundary() {
-        assert!(
-            run(
-                &["validate".into()],
-                b"vars: {d2-config: {theme-id: 999}}; a: b\n",
-            )
-            .is_ok()
-        );
+    fn validate_reports_compiler_diagnostics() {
+        // v0.10.1 validate compiles. A bad theme-id is an error; the
+        // deprecation warning is suppressed because it overlaps that error.
+        let error = run(
+            &["validate".into()],
+            b"vars: {d2-config: {theme-id: 999}}; a: b\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("999 is not a valid theme ID"), "{error}");
         assert!(run(&["validate".into()], b"grid-columns: 1\ncell -> cell\n").is_ok());
     }
 
@@ -11954,7 +12877,7 @@ layers: {
     fn image_shapes_require_an_icon_like_d2() {
         let error = run(&["render-svg".into()], b"a: {shape: image}\n").unwrap_err();
         assert!(
-            error.contains("image shape must include an \"icon\" field"),
+            error.contains("image shape requires \"shape.src\" or \"icon\""),
             "{error}"
         );
     }
@@ -12103,6 +13026,46 @@ mod intrinsic_math_measure_contract {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod font_mono_code_label_contract {
+    use super::*;
+    use compiler::GraphMeasurer;
+
+    #[test]
+    fn code_labels_ignore_font_mono_and_class_headers_use_it() {
+        let sans = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../d2-rs-text/assets/SourceSansPro-Regular.ttf"
+        );
+        let custom = load_graph_measurer_with_paths(&FontPaths {
+            mono: Some(sans.to_owned()),
+            ..FontPaths::default()
+        })
+        .expect("custom mono measurer")
+        .expect("fonts loaded");
+        let bundled = load_graph_measurer_with_paths(&FontPaths::default())
+            .expect("bundled measurer")
+            .expect("fonts loaded");
+        for label in ["iiiiii WWWWWW", "cafe 日本語 WWW"] {
+            assert_eq!(
+                custom.measure_code_label_at_size(label, 16),
+                bundled.measure_code_label_at_size(label, 16),
+                "shape: code and edge code labels ignore --font-mono"
+            );
+            assert_ne!(
+                custom.measure_mono_family_code_label_at_size(label, 16),
+                custom.measure_code_label_at_size(label, 16),
+                "a class header with a language uses --font-mono"
+            );
+        }
+        assert_ne!(
+            custom.measure_markdown_label_at_size("`iiiiii WWWWWW`", 16),
+            bundled.measure_markdown_label_at_size("`iiiiii WWWWWW`", 16),
+            "markdown code spans still use --font-mono"
+        );
     }
 }
 

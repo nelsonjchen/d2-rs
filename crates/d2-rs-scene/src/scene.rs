@@ -184,7 +184,7 @@ crate::go_enum!(AspectAlign {
     NONE = 0, X_MIN_Y_MIN = 1, X_MID_Y_MIN = 2, X_MAX_Y_MIN = 3, X_MIN_Y_MID = 4,
     X_MID_Y_MID = 5, X_MAX_Y_MID = 6, X_MIN_Y_MAX = 7, X_MID_Y_MAX = 8, X_MAX_Y_MAX = 9
 });
-crate::go_enum!(AspectFit { MEET = 0, SLICE = 1 });
+crate::go_enum!(AspectFit { MEET = 0, SLICE = 1, NATIVE = 2, SCALE_DOWN = 3 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -354,6 +354,10 @@ pub struct Track {
     pub delay: i64,
     pub duration: i64,
     pub repeat: bool,
+    /// Advances the track by this duration when playback starts. Staggered
+    /// copies share immutable keyframes and the same clock. Zero preserves
+    /// the pre-v0.10.1 first-keyframe hold.
+    pub phase: i64,
     pub keyframes: Option<Vec<Keyframe>>,
 }
 

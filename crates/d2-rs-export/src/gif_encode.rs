@@ -295,7 +295,7 @@ impl<W: Write> GoBufWriter<W> {
     }
 }
 
-fn lzw(pixels: &[u8], literal_width: u8) -> Vec<u8> {
+pub(crate) fn lzw(pixels: &[u8], literal_width: u8) -> Vec<u8> {
     let clear = 1_u32 << literal_width;
     let mut width = literal_width + 1;
     let mut hi = clear + 1;

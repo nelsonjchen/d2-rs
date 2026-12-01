@@ -496,7 +496,10 @@ impl PreparedGradient {
 
 pub fn spread_parameter(mut value: f64, spread: SpreadMethod) -> f64 {
     match spread {
-        SpreadMethod::PAD => go_max(0.0, go_min(1.0, value)),
+        // Stop interpolation pads with the terminal colors. Preserve values
+        // outside [0, 1] so coincident stops at zero retain their left edge.
+        // d2raster/gradient.go spreadParameter, SpreadPad.
+        SpreadMethod::PAD => value,
         SpreadMethod::REFLECT => {
             if value > -2.0 && value < 2.0 {
                 if value < 0.0 {
@@ -1383,4 +1386,18 @@ fn wrapped_pattern_coordinate_from_origin_mod(
         }
     }
     Some(wrapped)
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::{SpreadMethod, spread_parameter};
+
+    #[test]
+    fn pad_spread_keeps_out_of_range_parameters() {
+        // d2raster/gradient_test.go TestSpreadMethodsCoverPositiveAndNegativePeriods.
+        assert_eq!(spread_parameter(-2.25, SpreadMethod::PAD), -2.25);
+        assert_eq!(spread_parameter(1.25, SpreadMethod::PAD), 1.25);
+        assert_eq!(spread_parameter(-2.25, SpreadMethod::REPEAT), 0.75);
+        assert_eq!(spread_parameter(2.25, SpreadMethod::REPEAT), 0.25);
+    }
 }

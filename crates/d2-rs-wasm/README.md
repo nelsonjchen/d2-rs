@@ -139,6 +139,7 @@ The `D2` class (see `src/index.d.ts` for the full types):
 |---|---|
 | `compile(input: string \| CompileRequest, options?: CompileOptions)` | `Promise<CompileResponse>` |
 | `format(source: string)` | `Promise<string>` containing formatted D2 source |
+| `validate(input: string \| ValidationRequest, options?: ValidationOptions)` | `Promise<ValidationReport>`: source errors and warnings, no layout |
 | `renderSVG(input: string \| CompileRequest, options?: CompileOptions)` | `Promise<string>` containing SVG |
 | `render(diagram: Diagram, options?: RenderOptions)` | `Promise<string>` (SVG, or text for ASCII) |
 | `encode(script: string)` / `decode(encoded: string)` | `Promise<string>`: D2 playground URL encoding |

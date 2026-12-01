@@ -147,18 +147,25 @@ pub(super) fn resolve_board_parts(
 /// already overlaid maps, or fields without maps, preserving the inheritance
 /// and glob replay decisions of an explicit target.
 pub fn board_targets(compiler: &Compiler, root: NodeId) -> Vec<(String, NodeId)> {
-    collect_board_targets(compiler, root, false)
+    collect_board_targets(compiler, root, false, true)
 }
 
 /// Go CLI rendering visits layers, scenarios and steps before their parent.
 pub fn board_targets_postorder(compiler: &Compiler, root: NodeId) -> Vec<(String, NodeId)> {
-    collect_board_targets(compiler, root, true)
+    collect_board_targets(compiler, root, true, true)
+}
+
+/// MCP board lists print d2format.Format(MakeKeyPath). Reserved components
+/// are lowercased. File paths keep the authored spelling via board_targets.
+pub fn board_target_labels(compiler: &Compiler, root: NodeId) -> Vec<(String, NodeId)> {
+    collect_board_targets(compiler, root, false, false)
 }
 
 fn collect_board_targets(
     compiler: &Compiler,
     root: NodeId,
     postorder: bool,
+    preserve_authored_case: bool,
 ) -> Vec<(String, NodeId)> {
     fn visit(
         compiler: &Compiler,
@@ -166,6 +173,7 @@ fn collect_board_targets(
         prefix: Option<&str>,
         output: &mut Vec<(String, NodeId)>,
         postorder: bool,
+        preserve_authored_case: bool,
     ) {
         let mut fields = match compiler.arena.node(map) {
             Node::Map(map) => map.fields.clone().unwrap_or_default(),
@@ -217,7 +225,10 @@ fn collect_board_targets(
                 let raw = board_field.name.scalar_bytes();
                 let formatted =
                     crate::format::format_key_path(std::slice::from_ref(&board_field.name));
-                if formatted != raw && formatted.eq_ignore_ascii_case(&raw) {
+                if preserve_authored_case
+                    && formatted != raw
+                    && formatted.eq_ignore_ascii_case(&raw)
+                {
                     suffix.extend(raw);
                 } else {
                     suffix.extend(formatted);
@@ -230,7 +241,14 @@ fn collect_board_targets(
                 if !postorder {
                     output.push((path.clone(), board_map));
                 }
-                visit(compiler, board_map, Some(&path), output, postorder);
+                visit(
+                    compiler,
+                    board_map,
+                    Some(&path),
+                    output,
+                    postorder,
+                    preserve_authored_case,
+                );
                 if postorder {
                     output.push((path, board_map));
                 }
@@ -239,7 +257,14 @@ fn collect_board_targets(
     }
 
     let mut output = Vec::new();
-    visit(compiler, root, None, &mut output, postorder);
+    visit(
+        compiler,
+        root,
+        None,
+        &mut output,
+        postorder,
+        preserve_authored_case,
+    );
     output
 }
 
@@ -287,26 +312,13 @@ impl Compiler {
             return false;
         }
         let key = declaration.key.as_ref().unwrap().read();
-        if key.has_triple_glob() || key.edges.as_ref().is_some_and(|edges| !edges.is_empty()) {
+        // d2ir boardGlob: a board-group glob is copied into the child only
+        // when it recurses (`**`) or connectsInBoards. Edge globs such as
+        // `foo.* -> bar.*` select the boards themselves.
+        if key.has_triple_glob() {
             return false;
         }
-        let path = key.key.as_ref().unwrap().read();
-        let first = path.path.as_ref().unwrap().get(0).unwrap();
-        // A direct group glob targets the boards. Only ** keeps walking
-        // through the board's objects when scoped to the board itself.
-        !first
-            .read()
-            .as_ref()
-            .and_then(|s| s.read().unquoted_string.clone())
-            .is_some_and(|s| {
-                s.read().pattern.as_ref().is_some_and(|parts| {
-                    parts.len() == 3
-                        && parts
-                            .iter()
-                            .zip([b"*".as_slice(), b"", b"*"])
-                            .all(|(part, expected)| part.read().as_ref() == expected)
-                })
-            })
+        !recurses_into_boards(&key) && !Self::connects_in_boards(&key)
     }
 
     // A single endpoint other than ** would select a board in a group map.
@@ -868,6 +880,49 @@ impl Compiler {
             self.overlay_classes(layer);
         }
     }
+}
+fn path_starts_with_double_glob(path: &ast::Shared<ast::KeyPath>) -> bool {
+    let path = path.read();
+    let Some(segments) = &path.path else {
+        return false;
+    };
+    let Some(segment) = segments.get(0) else {
+        return false;
+    };
+    let segment = segment.read();
+    let Some(first) = segment.as_ref() else {
+        return false;
+    };
+    let first = first.read();
+    let Some(unquoted) = &first.unquoted_string else {
+        return false;
+    };
+    unquoted.read().pattern.as_ref().is_some_and(|parts| {
+        parts.len() == 3
+            && parts
+                .iter()
+                .zip([b"*".as_slice(), b"", b"*"])
+                .all(|(part, expected)| part.read().as_ref() == expected)
+    })
+}
+/// d2ir recursesIntoBoards: `**` on a path, or on both ends of every edge.
+fn recurses_into_boards(key: &ast::Key) -> bool {
+    if let Some(path) = &key.key {
+        return path_starts_with_double_glob(path);
+    }
+    let Some(edges) = &key.edges else {
+        return false;
+    };
+    !edges.is_empty()
+        && edges.iter().all(|slot| {
+            let slot = slot.read();
+            let Some(edge) = slot.as_ref() else {
+                return false;
+            };
+            let edge = edge.read();
+            edge.src.as_ref().is_some_and(path_starts_with_double_glob)
+                && edge.dst.as_ref().is_some_and(path_starts_with_double_glob)
+        })
 }
 
 #[cfg(test)]

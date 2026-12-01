@@ -33,6 +33,7 @@ pub(super) struct StringContext {
     pub in_key: bool,
     pub in_array: bool,
     pub before_edge: bool,
+    pub link: bool,
 }
 
 impl<R: RuneReader> Parser<R> {
@@ -388,7 +389,7 @@ impl<R: RuneReader> Parser<R> {
             ..Default::default()
         })
     }
-    fn parse_unquoted_string_in(&mut self, context: StringContext) -> Option<UnquotedString> {
+    fn parse_unquoted_string_in(&mut self, mut context: StringContext) -> Option<UnquotedString> {
         let start = self.position;
         let mut last_non_space = start;
         let mut decoded = String::new();
@@ -440,17 +441,41 @@ impl<R: RuneReader> Parser<R> {
                 break;
             }
             if r == '#' {
-                if context.in_key || context.in_array || self.position != start {
+                // d2parser/parse.go:1309. A link value keeps '#' when the
+                // decoded prefix is an HTTP(S) URL and the hash is not a comment.
+                let mut consumed_link_hash = false;
+                if context.link && values.is_empty() && is_http_link_prefix(&decoded) {
+                    context.link = false;
+                    let peeked = self.peek();
+                    let space = peeked.is_some_and(|next| is_space(next) && next != '\n');
+                    let mut next = peeked;
+                    while next.is_some_and(|ch| is_space(ch) && ch != '\n') {
+                        next = self.peek();
+                    }
+                    let eof = next.is_none();
                     self.rewind();
-                    break;
+                    if !space || eof || matches!(next, Some('\n' | '#')) {
+                        self.peek();
+                        consumed_link_hash = true;
+                    } else {
+                        break;
+                    }
                 }
-                let next = self.peek();
-                self.rewind();
-                if next.is_none_or(|next| is_space(next) || matches!(next, '#' | ';' | '{' | '}')) {
-                    break;
+                if !consumed_link_hash {
+                    if context.in_key || context.in_array || self.position != start {
+                        self.rewind();
+                        break;
+                    }
+                    let next = self.peek();
+                    self.rewind();
+                    if next
+                        .is_none_or(|next| is_space(next) || matches!(next, '#' | ';' | '{' | '}'))
+                    {
+                        break;
+                    }
+                    hash_prefixed = true;
+                    self.peek();
                 }
-                hash_prefixed = true;
-                self.peek();
             }
             if context.in_key {
                 if matches!(r, ':' | '.') {
@@ -613,5 +638,31 @@ impl<R: RuneReader> Parser<R> {
             return !self.ends_edge_group();
         }
         next.is_some_and(|r| !matches!(r, '\n' | ';' | '#' | '{' | '}' | ':' | '.' | '(' | '@'))
+    }
+}
+
+/// `d2parser/parse.go` `isHTTPLinkPrefix`. A fragment stays in the value only
+/// when the decoded prefix is a contiguous HTTP(S) URL with a hostname.
+fn is_http_link_prefix(value: &str) -> bool {
+    if value.chars().any(|ch| ch == '#' || is_space(ch)) {
+        return false;
+    }
+    let Ok(parsed) = crate::compiler::import_urls::parse(value.as_bytes(), false) else {
+        return false;
+    };
+    (parsed.scheme == b"http" || parsed.scheme == b"https") && !hostname(&parsed.host).is_empty()
+}
+
+fn hostname(host: &[u8]) -> &[u8] {
+    if host.first() == Some(&b'[') {
+        return host
+            .iter()
+            .position(|byte| *byte == b']')
+            .map(|end| &host[1..end])
+            .unwrap_or(&[]);
+    }
+    match host.iter().rposition(|byte| *byte == b':') {
+        Some(index) => &host[..index],
+        None => host,
     }
 }

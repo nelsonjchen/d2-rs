@@ -455,6 +455,7 @@ fn shape_effect_track(
         delay: 0,
         duration: ANIMATED_SHAPE_DURATION,
         repeat: true,
+        phase: 0,
         keyframes: Some(vec![
             Keyframe {
                 offset: 0.0,

@@ -135,7 +135,12 @@ impl<R: RuneReader> Parser<R> {
                 return;
             }
         }
-        key.value = self.parse_value();
+        let (value_scope, link) = self.key_scope.assignment(key);
+        let parent = std::mem::replace(&mut self.key_scope, value_scope);
+        key.value = self.parse_value_in(StringContext {
+            link,
+            ..Default::default()
+        });
         if key.value.unbox().is_none() {
             self.error(
                 self.position.subtract(':', self.utf16_positions),
@@ -148,6 +153,7 @@ impl<R: RuneReader> Parser<R> {
             let (r, newlines) = self.peek_not_space();
             if newlines > 0 || r != Some('{') {
                 self.rewind();
+                self.key_scope = parent;
                 return;
             }
             self.commit();
@@ -155,6 +161,7 @@ impl<R: RuneReader> Parser<R> {
             key.primary = scalar;
             key.value = self.parse_value();
         }
+        self.key_scope = parent;
     }
     fn parse_edge_group(&mut self, key: &mut Key) {
         let group_start = self.position.subtract('(', self.utf16_positions);

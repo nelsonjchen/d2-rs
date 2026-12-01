@@ -243,3 +243,164 @@ pub fn trusted_fragment(value: impl AsRef<[u8]>) -> Fragment {
     );
     Fragment(value.into())
 }
+
+/// lib/svg.FittedImageAttribute.
+pub const FITTED_IMAGE_ATTRIBUTE: &str = "data-d2-image-fit";
+
+/// lib/svg.ImageReferencePattern. Source attributes of SVG images and of
+/// images emitted for fitted D2 shapes when dimensions are not known at
+/// render time.
+pub const IMAGE_REFERENCE_PATTERN: &str =
+    r#"(?:<image href|<img data-d2-image-fit="" src)="([^"]+)""#;
+
+const SVG_NAMESPACE: &[u8] = b"http://www.w3.org/2000/svg";
+
+/// lib/svg.IntrinsicSize. Root viewport of an SVG, without parsing its
+/// drawing. Missing absolute dimensions use the viewBox proportions, or the
+/// viewBox dimensions when both are absent. Only the first 64 KiB are read.
+pub fn intrinsic_size(data: &[u8]) -> Option<(f64, f64)> {
+    let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    let limited = &data[..data.len().min(64 << 10)];
+    let text = std::str::from_utf8(limited).ok()?;
+    let mut reader = quick_xml::NsReader::from_str(text);
+    loop {
+        let Ok((ns, event)) = reader.read_resolved_event() else {
+            return None;
+        };
+        let start = match event {
+            quick_xml::events::Event::Start(start) | quick_xml::events::Event::Empty(start) => {
+                start
+            }
+            quick_xml::events::Event::Eof => return None,
+            _ => continue,
+        };
+        if start.local_name().as_ref() != b"svg" {
+            return None;
+        }
+        match ns {
+            quick_xml::name::ResolveResult::Unbound => {}
+            quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == SVG_NAMESPACE => {}
+            _ => return None,
+        }
+        let (mut width, mut height) = (0.0, 0.0);
+        let (mut view_width, mut view_height) = (0.0, 0.0);
+        for attr in start.attributes() {
+            let Ok(attr) = attr else {
+                return None;
+            };
+            let (namespace, local) = reader.resolve_attribute(attr.key);
+            if !matches!(namespace, quick_xml::name::ResolveResult::Unbound) {
+                continue;
+            }
+            let Ok(value) = attr.decode_and_unescape_value(reader.decoder()) else {
+                return None;
+            };
+            match local.as_ref() {
+                b"width" => width = positive_length(&value),
+                b"height" => height = positive_length(&value),
+                b"viewBox" => {
+                    let fields: Vec<&str> = value
+                        .split([',', ' ', '\t', '\r', '\n'])
+                        .filter(|field| !field.is_empty())
+                        .collect();
+                    if fields.len() == 4 {
+                        view_width = positive_length(fields[2]);
+                        view_height = positive_length(fields[3]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if view_width > 0.0 && view_height > 0.0 {
+            if width == 0.0 && height == 0.0 {
+                (width, height) = (view_width, view_height);
+            } else if width == 0.0 {
+                width = height * (view_width / view_height);
+            } else if height == 0.0 {
+                height = width * (view_height / view_width);
+            }
+        }
+        return (width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite())
+            .then_some((width, height));
+    }
+}
+
+/// positiveLength: TrimSpace, drop one trailing `px`, strconv.ParseFloat.
+/// Go accepts digit separators (`1_0` is 10). A space before `%` or `px` fails.
+fn positive_length(s: &str) -> f64 {
+    let trimmed = s.trim();
+    let number = trimmed.strip_suffix("px").unwrap_or(trimmed);
+    match d2_rs_core::parse_d2_float(number) {
+        Some(value) if value > 0.0 && value.is_finite() => value,
+        _ => 0.0,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intrinsic_size_matches_v0_10_1() {
+        // lib/svg/intrinsic_size.go. Lengths use strconv.ParseFloat, so
+        // `1_0` is 10 and a space before the unit fails.
+        let cases = [
+            (
+                r#"<svg width="100" height="40"></svg>"#,
+                Some((100.0, 40.0)),
+            ),
+            (
+                r#"<svg width="100px" height="40px"></svg>"#,
+                Some((100.0, 40.0)),
+            ),
+            (r#"<svg viewBox="0 0 200 100"></svg>"#, Some((200.0, 100.0))),
+            (
+                r#"<svg width="100" viewBox="0 0 200 100"></svg>"#,
+                Some((100.0, 50.0)),
+            ),
+            (
+                r#"<svg height="40" viewBox="0 0 200 100"></svg>"#,
+                Some((80.0, 40.0)),
+            ),
+            (r#"<svg></svg>"#, None),
+            (r#"<!-- c --><svg width="8" height="9"/>"#, Some((8.0, 9.0))),
+            ("\u{feff}<svg width=\"3\" height=\"4\"/>", Some((3.0, 4.0))),
+            (r#"<svg width="0" height="4"/>"#, None),
+            (
+                r#"<svg width="10" height="10" viewBox="0 0 0 10"/>"#,
+                Some((10.0, 10.0)),
+            ),
+            (r#"<notsvg width="1" height="1"/>"#, None),
+            (r#"<svg width="10em" height="10"/>"#, None),
+            (r#"<svg width="12.5" height="7.25"/>"#, Some((12.5, 7.25))),
+            (r#"<svg width="1_0" height="2_0px"/>"#, Some((10.0, 20.0))),
+            (r#"<svg width="  12px  " height="3"/>"#, Some((12.0, 3.0))),
+            (r#"<svg width="10 %" height="4"/>"#, None),
+        ];
+        for (svg, want) in cases {
+            assert_eq!(intrinsic_size(svg.as_bytes()), want, "{svg}");
+        }
+        let buried = format!("{}<svg width=\"5\" height=\"6\"/>", " ".repeat(70 << 10));
+        assert_eq!(intrinsic_size(buried.as_bytes()), None);
+    }
+
+    #[test]
+    fn image_reference_pattern_matches_go() {
+        assert_eq!(
+            IMAGE_REFERENCE_PATTERN,
+            r#"(?:<image href|<img data-d2-image-fit="" src)="([^"]+)""#
+        );
+        let pattern = regex::Regex::new(IMAGE_REFERENCE_PATTERN).unwrap();
+        let href = r#"<image href="icon.png" width="1"/>"#;
+        assert_eq!(
+            pattern.captures(href).unwrap().get(1).unwrap().as_str(),
+            "icon.png"
+        );
+        let fitted = r#"<img data-d2-image-fit="" src="x.svg" alt=""/>"#;
+        assert_eq!(
+            pattern.captures(fitted).unwrap().get(1).unwrap().as_str(),
+            "x.svg"
+        );
+        assert!(pattern.captures(r#"<img src="x.svg"/>"#).is_none());
+        assert!(pattern.captures(r#"<image href='icon.png'/>"#).is_none());
+    }
+}
