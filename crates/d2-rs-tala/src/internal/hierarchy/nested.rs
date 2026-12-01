@@ -77,7 +77,10 @@ pub(super) fn nested_candidate_blocked(graph: &super::ArenaGraph) -> bool {
 
 /// Place contracted sibling blocks. A `false` result leaves `graph` mutated
 /// only on the caller's clone; the candidate builder discards that clone.
-pub(super) fn place_nested(graph: &mut super::ArenaGraph) -> Result<bool, Error> {
+pub(super) fn place_nested(
+    graph: &mut super::ArenaGraph,
+    headers: &mut Vec<NodeId>,
+) -> Result<bool, Error> {
     let context = Background;
     let mut guard = WorkGuard::new(Some(&context), "Nested hierarchy", 1_000_000_000)?;
     let mut changed = false;
@@ -94,6 +97,7 @@ pub(super) fn place_nested(graph: &mut super::ArenaGraph) -> Result<bool, Error>
         &mut guard,
         &mut changed,
         &mut next_hierarchy_id,
+        headers,
     )?;
     Ok(changed && ok)
 }
@@ -109,6 +113,7 @@ fn visit(
     guard: &mut WorkGuard<'_>,
     changed: &mut bool,
     next_hierarchy_id: &mut usize,
+    headers: &mut Vec<NodeId>,
 ) -> Result<bool, Error> {
     if let Some(own) = direction_of(graph, parent) {
         dir = own;
@@ -137,7 +142,7 @@ fn visit(
                 graph.remove_hierarchy_member(member);
             }
         }
-        let ok = scope(graph, parent, dir, guard, next_hierarchy_id)?;
+        let ok = scope(graph, parent, dir, guard, next_hierarchy_id, headers)?;
         if !ok {
             return Ok(false);
         }
@@ -158,7 +163,15 @@ fn visit(
     }
     for &child in &children {
         if graph.nodes[child.0 as usize].is_container
-            && !visit(graph, Some(child), dir, guard, changed, next_hierarchy_id)?
+            && !visit(
+                graph,
+                Some(child),
+                dir,
+                guard,
+                changed,
+                next_hierarchy_id,
+                headers,
+            )?
         {
             return Ok(false);
         }
@@ -172,6 +185,7 @@ fn scope(
     mut dir: Direction,
     guard: &mut WorkGuard<'_>,
     next_hierarchy_id: &mut usize,
+    headers: &mut Vec<NodeId>,
 ) -> Result<bool, Error> {
     if let Some(own) = direction_of(graph, parent) {
         dir = own;
@@ -188,7 +202,7 @@ fn scope(
     for &child in &children {
         guard.step()?;
         if graph.nodes[child.0 as usize].is_container
-            && !scope(graph, Some(child), dir, guard, next_hierarchy_id)?
+            && !scope(graph, Some(child), dir, guard, next_hierarchy_id, headers)?
         {
             return Ok(false);
         }
@@ -289,6 +303,9 @@ fn scope(
         if graph.nodes[parent.0 as usize].label_size.is_some()
             && !graph.nodes[parent.0 as usize].label_position_fixed
         {
+            if !headers.contains(&parent) {
+                headers.push(parent);
+            }
             previous = Some(graph.nodes[parent.0 as usize].label_position);
             graph.nodes[parent.0 as usize].label_position = LabelPosition::InsideTopCenter;
         }

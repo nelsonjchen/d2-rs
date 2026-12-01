@@ -547,6 +547,38 @@ fn route_obstacles(
     shortcut::label_boxes(graph, guard, true).map(Some)
 }
 
+/// Label inventory for `chooseNestedHeader`, or `None` when the clearance
+/// model cannot describe the drawing.
+pub(super) fn nested_header_model(graph: &ArenaGraph) -> Option<Vec<Rect>> {
+    let budget = RouteStageWork::new(MAX_ROUTE_STAGE_WORK_UNITS);
+    let guard =
+        RouteAtomicGuard::new(Some(&RuntimeRouteContext), "Nested headers", &budget).ok()?;
+    route_obstacles(graph, &guard).ok().flatten()
+}
+
+/// `fanObstacles.clear` for a trial title slot.
+pub(super) fn nested_slot_clear(
+    graph: &ArenaGraph,
+    labels: &[Rect],
+    region: Rect,
+    owner: NodeId,
+) -> bool {
+    let budget = RouteStageWork::new(MAX_ROUTE_STAGE_WORK_UNITS);
+    let Ok(guard) = RouteAtomicGuard::new(Some(&RuntimeRouteContext), "Nested headers", &budget)
+    else {
+        return false;
+    };
+    let edges = edges(graph);
+    let env = Env {
+        graph,
+        nodes: graph.node_order.as_slice(),
+        edges: &edges,
+        labels,
+        guard: &guard,
+    };
+    env.clear(region, owner, None, &[]).unwrap_or(false)
+}
+
 fn run_stage(
     graph: &mut ArenaGraph,
     location: &'static str,

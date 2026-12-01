@@ -37,23 +37,51 @@ fn token_lines(language: &str, label: &str) -> Result<Vec<Vec<code::Token>>, Str
     Ok(code::split_lines(tokens))
 }
 
-/// code.go escapeCodeText. Spaces and tabs become U+00A0 so indentation
-/// survives XML parsing; quotes stay literal; C0 and U+FFFE/U+FFFF become U+FFFD.
-fn svg_escape(text: &str) -> String {
+/// code.go escapeCodeText. Walks bytes, matching utf8.DecodeRune: spaces and
+/// tabs become U+00A0, quotes and CR/LF stay literal, and each C0 control,
+/// U+FFFE, U+FFFF, or invalid UTF-8 byte becomes one U+FFFD.
+fn escape_code_text(text: &[u8]) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            ' ' => out.push('\u{00a0}'),
-            '\t' => out.push_str("\u{00a0}\u{00a0}\u{00a0}\u{00a0}"),
-            '\n' | '\r' => out.push(c),
-            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => out.push('\u{FFFD}'),
-            c => out.push(c),
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        if c < 0x80 {
+            match c {
+                b'&' => out.push_str("&amp;"),
+                b'<' => out.push_str("&lt;"),
+                b'>' => out.push_str("&gt;"),
+                b' ' => out.push('\u{00a0}'),
+                b'\t' => out.push_str("\u{00a0}\u{00a0}\u{00a0}\u{00a0}"),
+                b'\n' | b'\r' => out.push(c as char),
+                0x00..=0x1f => out.push('\u{FFFD}'),
+                _ => out.push(c as char),
+            }
+            i += 1;
+            continue;
         }
+        let (rune, width) = decode_xml_rune(&text[i..]);
+        if (rune == 0xFFFD && width == 1) || rune == 0xFFFE || rune == 0xFFFF {
+            out.push('\u{FFFD}');
+        } else {
+            out.push_str(std::str::from_utf8(&text[i..i + width]).unwrap());
+        }
+        i += width;
     }
     out
+}
+
+/// utf8.DecodeRune: a valid sequence returns its scalar and width; an invalid
+/// leading byte returns (U+FFFD, 1).
+fn decode_xml_rune(bytes: &[u8]) -> (u32, usize) {
+    let valid = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) if err.valid_up_to() > 0 => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap()
+        }
+        Err(_) => return (0xFFFD, 1),
+    };
+    let scalar = valid.chars().next().unwrap();
+    (scalar as u32, scalar.len_utf8())
 }
 
 /// code.go styleAttr.
@@ -115,7 +143,7 @@ fn write_lines(
         )
         .unwrap();
         for token in tokens {
-            let text = svg_escape(&token.value);
+            let text = escape_code_text(token.value.as_bytes());
             let attr = style_attr(styles, token.kind);
             if attr.is_empty() {
                 w.push_str(&text);
@@ -275,10 +303,13 @@ mod tests {
         );
         assert_eq!(style_attr(&styles, "Punctuation"), "");
         assert_eq!(
-            svg_escape("a <b>\t&\"c\""),
+            escape_code_text(b"a <b>\t&\"c\""),
             "a\u{00a0}&lt;b&gt;\u{00a0}\u{00a0}\u{00a0}\u{00a0}&amp;\"c\""
         );
-        assert_eq!(svg_escape("]]>\u{1}\u{fffe}"), "]]&gt;\u{fffd}\u{fffd}");
+        assert_eq!(
+            escape_code_text("]]>\u{1}\u{fffe}".as_bytes()),
+            "]]&gt;\u{fffd}\u{fffd}"
+        );
     }
 
     #[test]
@@ -286,5 +317,85 @@ mod tests {
         let lines = token_lines("d2", "x: {\r\n  y\n}").unwrap();
         assert_eq!(lines.len(), 3);
         assert!(lines.iter().flatten().all(|t| t.kind == "Text"));
+    }
+
+    #[test]
+    fn escape_code_text_matches_v0_10_1_vectors() {
+        // code_escaping_test.go TestEscapeCodeText.
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("empty", b"", ""),
+            (
+                "plain_ascii",
+                b"func main(){\"hello\" 'x'}",
+                "func\u{00a0}main(){\"hello\"\u{00a0}'x'}",
+            ),
+            (
+                "no_replacements_ascii",
+                b"identifier_123\"quote\"'apos'",
+                "identifier_123\"quote\"'apos'",
+            ),
+            (
+                "indentation_spaces_and_tabs",
+                b"\t  x := 1",
+                "\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}x\u{00a0}:=\u{00a0}1",
+            ),
+            (
+                "valid_xml_whitespace",
+                b"a\nb\rc\r\n\td",
+                "a\nb\rc\r\n\u{00a0}\u{00a0}\u{00a0}\u{00a0}d",
+            ),
+            (
+                "xml_entities_and_cdata_end",
+                b"a & b < c > d ]]> \"e\" 'f'",
+                "a\u{00a0}&amp;\u{00a0}b\u{00a0}&lt;\u{00a0}c\u{00a0}&gt;\u{00a0}d\u{00a0}]]&gt;\u{00a0}\"e\"\u{00a0}'f'",
+            ),
+            (
+                "non_ascii_utf8_and_xml_boundaries",
+                "é Ω 日本語 😀 \u{7f} \u{80} \u{a0} \u{D7FF} \u{E000} \u{FFFD} \u{10000} \u{10FFFF}"
+                    .as_bytes(),
+                "é\u{00a0}Ω\u{00a0}日本語\u{00a0}😀\u{00a0}\u{7f}\u{00a0}\u{80}\u{00a0}\u{a0}\u{00a0}\u{D7FF}\u{00a0}\u{E000}\u{00a0}\u{FFFD}\u{00a0}\u{10000}\u{00a0}\u{10FFFF}",
+            ),
+            (
+                "control_chars",
+                b"a\x00b\x07c\x08d\x0be\x0cf\x1b[31mred\x1b[0mg\x1fh",
+                "a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\u{FFFD}[31mred\u{FFFD}[0mg\u{FFFD}h",
+            ),
+            (
+                "xml_disallowed_noncharacters",
+                "start\u{FFFE}mid\u{FFFF}end".as_bytes(),
+                "start\u{FFFD}mid\u{FFFD}end",
+            ),
+            (
+                "utf8_encoded_surrogates_and_invalid_utf8",
+                b"a\xed\xa0\x80b\xed\xbf\xbfc\xc0\x80d\xe2\x82e\x80\xfff",
+                "a\u{FFFD}\u{FFFD}\u{FFFD}b\u{FFFD}\u{FFFD}\u{FFFD}c\u{FFFD}\u{FFFD}d\u{FFFD}\u{FFFD}e\u{FFFD}\u{FFFD}f",
+            ),
+            ("single_char_tokens", b"\x1b", "\u{FFFD}"),
+            ("single_nonchar_token", "\u{FFFE}".as_bytes(), "\u{FFFD}"),
+            ("single_invalid_byte_token", b"\xff", "\u{FFFD}"),
+            (
+                "mixed_edges",
+                "\u{0}\t<&> é\u{FFFF}\u{7}".as_bytes(),
+                "\u{FFFD}\u{00a0}\u{00a0}\u{00a0}\u{00a0}&lt;&amp;&gt;\u{00a0}é\u{FFFD}\u{FFFD}",
+            ),
+        ];
+        for (name, input, want) in cases {
+            assert_eq!(escape_code_text(input), *want, "{name}");
+            assert!(std::str::from_utf8(escape_code_text(input).as_bytes()).is_ok());
+        }
+        for byte in 0u8..=255 {
+            let input = [byte];
+            let want = match byte {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b' ' => "\u{00a0}",
+                b'\t' => "\u{00a0}\u{00a0}\u{00a0}\u{00a0}",
+                b'\n' | b'\r' => std::str::from_utf8(&input).unwrap(),
+                b if !(0x20..0x80).contains(&b) => "\u{FFFD}",
+                _ => std::str::from_utf8(&input).unwrap(),
+            };
+            assert_eq!(escape_code_text(&input), want, "byte {byte:#04x}");
+        }
     }
 }

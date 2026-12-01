@@ -3,10 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //! Nested channel routing from routing/nested_channels.go.
 //!
-//! `route_nested_channels` is `RouteNestedChannels` with `alignPorts == false`.
-//! A clearance failure leaves that boundary's existing routes in place, matching
-//! Go's early `return nil`. `align_nested_straight_shafts` is the overlap-only
-//! subset still used where port alignment is not yet ported.
+//! `route_nested_channels` is `RouteNestedChannels`. A clearance failure leaves
+//! that boundary's existing routes in place, matching Go's early `return nil`.
+//! A shared-face channel that hits a movable title tries to relocate it; if any
+//! title cannot move, that boundary keeps its original routes.
 
 use super::paint::standard_stroke;
 use super::simplify::orthogonal_segment_enters_node;
@@ -35,22 +35,7 @@ struct Track {
     from_slot: [f64; 2],
     to_slot: [f64; 2],
     channel: f64,
-}
-
-/// `RouteNestedChannels` with `alignPorts == false`, installing only groups
-/// whose overlap is a straight shaft. A failed clearance check leaves the
-/// group's existing routes in place, matching Go's early `return nil`.
-pub(in crate::internal) fn align_nested_straight_shafts(graph: &mut ArenaGraph) {
-    for tracks in select_tracks(graph) {
-        let Some(routes) = straight_routes(graph, &tracks) else {
-            continue;
-        };
-        for (edge, points) in routes {
-            graph.edge_records[edge]
-                .route
-                .replace(RoutePoints::literal(&points));
-        }
-    }
+    shared_face: bool,
 }
 
 fn select_tracks(graph: &ArenaGraph) -> Vec<Vec<Track>> {
@@ -121,75 +106,48 @@ fn select_tracks(graph: &ArenaGraph) -> Vec<Vec<Track>> {
             from_slot: [0.0, 0.0],
             to_slot: [0.0, 0.0],
             channel: 0.0,
+            shared_face: false,
         });
     }
     groups.retain(|group| !group.is_empty());
     groups
 }
 
-fn straight_routes(graph: &ArenaGraph, tracks: &[Track]) -> Option<Vec<(usize, Vec<Point>)>> {
-    let mut tracks = tracks.to_vec();
-    assign_ports(graph, &mut tracks, true);
-    assign_ports(graph, &mut tracks, false);
-    for track in &mut tracks {
-        let lo = track.from_slot[0].max(track.to_slot[0]);
-        let hi = track.from_slot[1].min(track.to_slot[1]);
-        if lo <= hi {
-            let y = hi.min(lo.max((track.from_port.y + track.to_port.y) / 2.0));
-            track.from_port.y = y;
-            track.to_port.y = y;
-        }
-    }
-    if tracks
-        .iter()
-        .any(|track| track.from_port.y != track.to_port.y)
-    {
-        return None;
-    }
-    let mut low = f64::NEG_INFINITY;
-    let mut high = f64::INFINITY;
-    for track in &tracks {
-        low = low.max(track.start.x);
-        high = high.min(track.end.x);
-    }
-    if high - low < 2.0 * MIN_PORT_CLEARANCE {
-        return None;
-    }
-    let routes = tracks
-        .iter()
-        .map(|track| {
-            let mut points = vec![
-                from_flow(track.from_port, track.dir),
-                from_flow(track.to_port, track.dir),
-            ];
-            if graph.edge_records[track.edge].from != track.from {
-                points.reverse();
-            }
-            (track.edge, points)
-        })
-        .collect::<Vec<_>>();
-    if !routes_clear(graph, tracks.as_slice(), &routes) {
-        return None;
-    }
-    Some(routes)
-}
-
-/// `RouteNestedChannels` with `alignPorts == false`, including channel bends
-/// when the source and target slots do not overlap.
-pub(in crate::internal) fn route_nested_channels(graph: &mut ArenaGraph) {
+/// `RouteNestedChannels`. A clearance failure leaves that boundary's existing
+/// routes in place. Shared-face title hits are relocated when a top slot is clear.
+pub(in crate::internal) fn route_nested_channels(
+    graph: &mut ArenaGraph,
+    align_ports: bool,
+    frames: &[NodeId],
+) {
+    let mut labels = label_obstacles(graph, frames);
     for tracks in select_tracks(graph) {
-        let Some(routes) = channel_routes(graph, &tracks) else {
+        let Some((routes, blocked)) = channel_routes(graph, &tracks, align_ports, &labels) else {
             continue;
         };
-        for (edge, points) in routes {
-            graph.edge_records[edge]
+        let previous = routes
+            .iter()
+            .map(|(edge, _)| (*edge, graph.edge_records[*edge].route.clone()))
+            .collect::<Vec<_>>();
+        for (edge, points) in &routes {
+            graph.edge_records[*edge]
                 .route
-                .replace(RoutePoints::literal(&points));
+                .replace(RoutePoints::literal(points));
+        }
+        if !commit_titles(graph, &blocked, &mut labels) {
+            for (edge, route) in previous {
+                graph.edge_records[edge].route = route;
+            }
         }
     }
 }
 
-fn channel_routes(graph: &ArenaGraph, tracks: &[Track]) -> Option<Vec<(usize, Vec<Point>)>> {
+fn channel_routes(
+    graph: &ArenaGraph,
+    tracks: &[Track],
+    align_ports: bool,
+    labels: &[(Rect, Option<NodeId>)],
+) -> Option<(Vec<(usize, Vec<Point>)>, Vec<usize>)> {
     let mut tracks = tracks.to_vec();
     assign_ports(graph, &mut tracks, true);
     assign_ports(graph, &mut tracks, false);
@@ -201,6 +159,9 @@ fn channel_routes(graph: &ArenaGraph, tracks: &[Track]) -> Option<Vec<(usize, Ve
             track.from_port.y = y;
             track.to_port.y = y;
         }
+    }
+    if align_ports {
+        align_nested_ports(graph, &mut tracks);
     }
     let mut low = f64::NEG_INFINITY;
     let mut high = f64::INFINITY;
@@ -251,10 +212,8 @@ fn channel_routes(graph: &ArenaGraph, tracks: &[Track]) -> Option<Vec<(usize, Ve
             (track.edge, points)
         })
         .collect::<Vec<_>>();
-    if !polylines_clear(graph, &tracks, &routes) {
-        return None;
-    }
-    Some(routes)
+    let blocked = polylines_clear(graph, &tracks, &routes, labels)?;
+    Some((routes, blocked))
 }
 
 fn reduce_channel_crossings(tracks: &mut [Track]) {
@@ -337,12 +296,17 @@ fn compact_channels(tracks: &mut [Track], low: f64, high: f64) -> bool {
     true
 }
 
-fn polylines_clear(graph: &ArenaGraph, tracks: &[Track], routes: &[(usize, Vec<Point>)]) -> bool {
+fn polylines_clear(
+    graph: &ArenaGraph,
+    tracks: &[Track],
+    routes: &[(usize, Vec<Point>)],
+    labels: &[(Rect, Option<NodeId>)],
+) -> Option<Vec<usize>> {
     let planned = tracks.iter().map(|track| track.edge).collect::<Vec<_>>();
     let mut markers = Vec::new();
     for (track, (_, points)) in tracks.iter().zip(routes) {
         if points.len() < 2 {
-            return false;
+            return None;
         }
         for node in [track.from, track.to] {
             let at_start = graph.edge_records[track.edge].from == node;
@@ -354,12 +318,12 @@ fn polylines_clear(graph: &ArenaGraph, tracks: &[Track], routes: &[(usize, Vec<P
             match marker_box(&graph.edge_records[track.edge], node, tip, next) {
                 Ok(Some(marker)) => {
                     if markers.iter().any(|other| marker.overlaps(*other)) {
-                        return false;
+                        return None;
                     }
                     markers.push(marker);
                 }
                 Ok(None) => {}
-                Err(()) => return false,
+                Err(()) => return None,
             }
             for other in graph.nodes[node.0 as usize].edges.read() {
                 let other_index = other.0 as usize;
@@ -381,12 +345,12 @@ fn polylines_clear(graph: &ArenaGraph, tracks: &[Track], routes: &[(usize, Vec<P
                 let dx = tip.x - port.x;
                 let dy = tip.y - port.y;
                 if (dx * dx + dy * dy).sqrt() < MIN_PORT_CLEARANCE / 2.0 {
-                    return false;
+                    return None;
                 }
             }
         }
     }
-    let labels = label_obstacles(graph);
+    let mut blocked = Vec::new();
     for (track, (_, points)) in tracks.iter().zip(routes) {
         for index in 0..graph.nodes.len() {
             let obstacle = NodeId(index as u32);
@@ -403,19 +367,25 @@ fn polylines_clear(graph: &ArenaGraph, tracks: &[Track], routes: &[(usize, Vec<P
                 .windows(2)
                 .any(|segment| orthogonal_segment_enters_node(rect, segment[0], segment[1]))
             {
-                return false;
+                return None;
             }
         }
-        for label in &labels {
+        for (index, (label, owner)) in labels.iter().enumerate() {
             if points
                 .windows(2)
                 .any(|segment| orthogonal_segment_enters_node(*label, segment[0], segment[1]))
             {
-                return false;
+                if owner.is_some() && track.shared_face {
+                    if !blocked.contains(&index) {
+                        blocked.push(index);
+                    }
+                    continue;
+                }
+                return None;
             }
         }
     }
-    true
+    Some(blocked)
 }
 
 fn assign_ports(graph: &ArenaGraph, tracks: &mut [Track], outgoing: bool) {
@@ -439,6 +409,11 @@ fn assign_ports(graph: &ArenaGraph, tracks: &mut [Track], outgoing: bool) {
             left.partial_cmp(&right)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        if group.len() > 1 {
+            for &index in &group {
+                tracks[index].shared_face = true;
+            }
+        }
         let Some(origin_size) = node_box(graph, node) else {
             continue;
         };
@@ -501,77 +476,7 @@ fn opposite_center(graph: &ArenaGraph, track: &Track, outgoing: bool) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn routes_clear(graph: &ArenaGraph, tracks: &[Track], routes: &[(usize, Vec<Point>)]) -> bool {
-    let planned = tracks.iter().map(|track| track.edge).collect::<Vec<_>>();
-    let mut markers = Vec::new();
-    for (track, (_, points)) in tracks.iter().zip(routes) {
-        for node in [track.from, track.to] {
-            let (tip, next) = if graph.edge_records[track.edge].from == node {
-                (points[0], points[1])
-            } else {
-                (points[1], points[0])
-            };
-            match marker_box(&graph.edge_records[track.edge], node, tip, next) {
-                Ok(Some(marker)) => {
-                    if markers.iter().any(|other| marker.overlaps(*other)) {
-                        return false;
-                    }
-                    markers.push(marker);
-                }
-                Ok(None) => {}
-                Err(()) => return false,
-            }
-            for other in graph.nodes[node.0 as usize].edges.read() {
-                let other_index = other.0 as usize;
-                if planned.contains(&other_index) {
-                    continue;
-                }
-                let other_edge = &graph.edge_records[other_index];
-                let existing = other_edge.route.read();
-                if existing.len() < 2 {
-                    continue;
-                }
-                let port = if other_edge.from == node {
-                    existing[0]
-                } else if other_edge.to == node {
-                    existing[existing.len() - 1]
-                } else {
-                    continue;
-                };
-                let dx = tip.x - port.x;
-                let dy = tip.y - port.y;
-                if (dx * dx + dy * dy).sqrt() < MIN_PORT_CLEARANCE / 2.0 {
-                    return false;
-                }
-            }
-        }
-    }
-    let labels = label_obstacles(graph);
-    for (track, (_, points)) in tracks.iter().zip(routes) {
-        for index in 0..graph.nodes.len() {
-            let obstacle = NodeId(index as u32);
-            if graph.is_descendant_of_scope(track.from, Some(obstacle))
-                || graph.is_descendant_of_scope(track.to, Some(obstacle))
-            {
-                continue;
-            }
-            let Some((origin, size)) = node_box(graph, obstacle) else {
-                continue;
-            };
-            if orthogonal_segment_enters_node(Rect { origin, size }, points[0], points[1]) {
-                return false;
-            }
-        }
-        for label in &labels {
-            if orthogonal_segment_enters_node(*label, points[0], points[1]) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn label_obstacles(graph: &ArenaGraph) -> Vec<Rect> {
+fn label_obstacles(graph: &ArenaGraph, frames: &[NodeId]) -> Vec<(Rect, Option<NodeId>)> {
     let mut boxes = Vec::new();
     for (index, node) in graph.nodes.iter().enumerate() {
         if node.is_invisible {
@@ -581,13 +486,48 @@ fn label_obstacles(graph: &ArenaGraph) -> Vec<Rect> {
         if node.label_position != LabelPosition::Unset
             && let Some(rect) = labels::positioned_node_label_rect(graph, id)
         {
-            boxes.push(rect);
+            let owner = (node.is_container && !node.label_position_fixed && frames.contains(&id))
+                .then_some(id);
+            boxes.push((rect, owner));
         }
         if node.has_icon
             && node.shape != ShapeKind::Image
             && let Some(rect) = labels::positioned_icon_label_rect(graph, id)
         {
-            boxes.push(rect);
+            boxes.push((rect, None));
+        }
+    }
+    for edge in graph.edge_order.read() {
+        let record = &graph.edge_records[edge.0 as usize];
+        if record.is_invisible() || record.route.len() < 2 {
+            continue;
+        }
+        if let Some(label) = &record.label
+            && label.position != LabelPosition::Unset
+            && let Some(mut rect) = labels::label_rect(record, label.position, label.percentage)
+        {
+            let (pad_x, pad_y) = if record
+                .style
+                .fill
+                .as_ref()
+                .is_some_and(|fill| !fill.is_empty())
+            {
+                (4.0, 3.0)
+            } else {
+                (2.0, 0.0)
+            };
+            rect.origin.x -= pad_x;
+            rect.origin.y -= pad_y;
+            rect.size.width += 2.0 * pad_x;
+            rect.size.height += 2.0 * pad_y;
+            boxes.push((rect, None));
+        }
+        for target in [false, true] {
+            if let Some(rect) =
+                labels::arrowhead_label_rect_for_route(record, &record.route.read(), target)
+            {
+                boxes.push((rect, None));
+            }
         }
     }
     boxes
@@ -783,4 +723,286 @@ fn automatic_fan_face(graph: &ArenaGraph, node: NodeId) -> bool {
             node.shape,
             ShapeKind::Rectangle | ShapeKind::Square | ShapeKind::RealSquare
         )
+}
+
+struct AlignSlot {
+    track: usize,
+    outgoing: bool,
+    y: f64,
+    lo: f64,
+    hi: f64,
+    fixed: bool,
+}
+
+fn align_nested_ports(graph: &ArenaGraph, tracks: &mut [Track]) {
+    struct Pair {
+        from: usize,
+        to: usize,
+        row_from: usize,
+        row_to: usize,
+        distance: f64,
+    }
+    if tracks.is_empty() {
+        return;
+    }
+    let mut slots = Vec::new();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut pairs = (0..tracks.len())
+        .map(|_| Pair {
+            from: 0,
+            to: 0,
+            row_from: 0,
+            row_to: 0,
+            distance: 0.0,
+        })
+        .collect::<Vec<_>>();
+    for side in 0..2 {
+        let outgoing = side == 0;
+        let mut owners: Vec<(NodeId, usize)> = Vec::new();
+        for (index, track) in tracks.iter().enumerate() {
+            let node = if outgoing { track.from } else { track.to };
+            let y = if outgoing {
+                track.from_port.y
+            } else {
+                track.to_port.y
+            };
+            let (mut lo, mut hi) = face_span(graph, track, node, outgoing);
+            let fixed = track.from_port.y == track.to_port.y;
+            if fixed {
+                lo = y;
+                hi = y;
+            }
+            let row = if let Some((_, row)) = owners.iter().find(|(id, _)| *id == node) {
+                *row
+            } else {
+                let row = rows.len();
+                rows.push(Vec::new());
+                owners.push((node, row));
+                row
+            };
+            let slot = slots.len();
+            slots.push(AlignSlot {
+                track: index,
+                outgoing,
+                y,
+                lo,
+                hi,
+                fixed,
+            });
+            rows[row].push(slot);
+            if outgoing {
+                pairs[index].from = slot;
+                pairs[index].row_from = row;
+            } else {
+                pairs[index].to = slot;
+                pairs[index].row_to = row;
+                pairs[index].distance = (track.from_port.y - track.to_port.y).abs();
+            }
+        }
+        for (_, row) in owners {
+            rows[row].sort_by(|&left, &right| {
+                slots[left]
+                    .y
+                    .partial_cmp(&slots[right].y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for &slot in &rows[row] {
+                if !slots[slot].fixed {
+                    slots[slot].lo += MIN_PORT_CLEARANCE / 2.0;
+                    slots[slot].hi -= MIN_PORT_CLEARANCE / 2.0;
+                }
+            }
+        }
+    }
+    for row in &rows {
+        if !tighten_slots(&mut slots, row) {
+            return;
+        }
+    }
+    pairs.sort_by(|left, right| {
+        left.distance
+            .partial_cmp(&right.distance)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut changed = false;
+    for pair in &pairs {
+        if slots[pair.from].fixed {
+            continue;
+        }
+        let lo = slots[pair.from].lo.max(slots[pair.to].lo);
+        let hi = slots[pair.from].hi.min(slots[pair.to].hi);
+        if lo > hi {
+            continue;
+        }
+        let val = lo.max(hi.min((slots[pair.from].y + slots[pair.to].y) / 2.0));
+        for slot in [pair.from, pair.to] {
+            slots[slot].lo = val;
+            slots[slot].hi = val;
+        }
+        let _ = tighten_slots(&mut slots, &rows[pair.row_from]);
+        let _ = tighten_slots(&mut slots, &rows[pair.row_to]);
+        changed = true;
+    }
+    if !changed {
+        return;
+    }
+    for row in &rows {
+        let mut previous = f64::NEG_INFINITY;
+        for &slot in row {
+            let next = slots[slot]
+                .lo
+                .max(previous + FAN_MARKER_PITCH)
+                .max(slots[slot].y.min(slots[slot].hi));
+            slots[slot].y = next;
+            previous = next;
+        }
+    }
+    for slot in &slots {
+        if slot.outgoing {
+            tracks[slot.track].from_port.y = slot.y;
+        } else {
+            tracks[slot.track].to_port.y = slot.y;
+        }
+    }
+}
+
+fn tighten_slots(slots: &mut [AlignSlot], row: &[usize]) -> bool {
+    for i in 1..row.len() {
+        slots[row[i]].lo = slots[row[i]]
+            .lo
+            .max(slots[row[i - 1]].lo + FAN_MARKER_PITCH);
+    }
+    for i in (0..row.len().saturating_sub(1)).rev() {
+        slots[row[i]].hi = slots[row[i]]
+            .hi
+            .min(slots[row[i + 1]].hi - FAN_MARKER_PITCH);
+    }
+    row.iter().all(|&slot| slots[slot].lo <= slots[slot].hi)
+}
+
+fn face_span(graph: &ArenaGraph, track: &Track, node: NodeId, outgoing: bool) -> (f64, f64) {
+    let Some((origin, size)) = node_box(graph, node) else {
+        let y = if outgoing {
+            track.from_port.y
+        } else {
+            track.to_port.y
+        };
+        return (y, y);
+    };
+    (
+        face(origin, size, track.dir, outgoing, 0.0).y,
+        face(origin, size, track.dir, outgoing, 1.0).y,
+    )
+}
+
+fn commit_titles(
+    graph: &mut ArenaGraph,
+    blocked: &[usize],
+    labels: &mut [(Rect, Option<NodeId>)],
+) -> bool {
+    if blocked.is_empty() {
+        return true;
+    }
+    let Some(mut inventory) = super::selected_routes::nested_header_model(graph) else {
+        return false;
+    };
+    let mut order = blocked.to_vec();
+    order.sort_unstable();
+    order.dedup();
+    let mut moves = Vec::new();
+    for index in order {
+        let Some(node) = labels[index].1 else {
+            return false;
+        };
+        match choose_header(graph, &mut inventory, node) {
+            Some(pos) if pos != LabelPosition::Unset => moves.push((index, node, pos)),
+            _ => return false,
+        }
+    }
+    for (index, node, pos) in moves {
+        if let Some(rect) = labels::node_label_rect_at(graph, node, pos) {
+            labels[index].0 = rect;
+        }
+        graph.nodes[node.0 as usize].label_position = pos;
+    }
+    true
+}
+
+fn choose_header(
+    graph: &ArenaGraph,
+    inventory: &mut Vec<Rect>,
+    node: NodeId,
+) -> Option<LabelPosition> {
+    let value = &graph.nodes[node.0 as usize];
+    let _size = value.label_size?;
+    let Some(old) = labels::node_label_rect_at(graph, node, value.label_position) else {
+        return Some(LabelPosition::Unset);
+    };
+    let Some(index) = inventory.iter().position(|rect| same_box(*rect, old)) else {
+        return Some(LabelPosition::Unset);
+    };
+    inventory.swap_remove(index);
+    let mut chosen = old;
+    let mut position = LabelPosition::Unset;
+    for pos in [
+        LabelPosition::InsideTopCenter,
+        LabelPosition::InsideTopLeft,
+        LabelPosition::InsideTopRight,
+    ] {
+        let Some(trial) = labels::node_label_rect_at(graph, node, pos) else {
+            continue;
+        };
+        if super::selected_routes::nested_slot_clear(graph, inventory, trial, node) {
+            position = pos;
+            chosen = trial;
+            break;
+        }
+    }
+    inventory.push(chosen);
+    Some(position)
+}
+
+fn same_box(left: Rect, right: Rect) -> bool {
+    left.origin.x == right.origin.x
+        && left.origin.y == right.origin.y
+        && left.size.width == right.size.width
+        && left.size.height == right.size.height
+}
+
+fn top_header(position: LabelPosition) -> bool {
+    matches!(
+        position,
+        LabelPosition::InsideTopCenter
+            | LabelPosition::InsideTopLeft
+            | LabelPosition::InsideTopRight
+    )
+}
+
+/// `PreferNestedHeaders`. Frames whose titles already sit on the top band are left alone.
+pub(in crate::internal) fn prefer_nested_headers(graph: &mut ArenaGraph, frames: &[NodeId]) {
+    let needs_move = graph.nodes.iter().enumerate().any(|(index, node)| {
+        frames.contains(&NodeId(index as u32))
+            && node.label_size.is_some()
+            && !top_header(node.label_position)
+    });
+    if !needs_move {
+        return;
+    }
+    let Some(mut inventory) = super::selected_routes::nested_header_model(graph) else {
+        return;
+    };
+    for index in 0..graph.nodes.len() {
+        let id = NodeId(index as u32);
+        if !frames.contains(&id)
+            || graph.nodes[index].label_size.is_none()
+            || top_header(graph.nodes[index].label_position)
+        {
+            continue;
+        }
+        if let Some(pos) = choose_header(graph, &mut inventory, id)
+            && pos != LabelPosition::Unset
+        {
+            graph.nodes[index].label_position = pos;
+        }
+    }
 }

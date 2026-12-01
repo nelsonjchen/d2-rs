@@ -793,6 +793,16 @@ pub(crate) fn positioned_node_label_rect(graph: &ArenaGraph, node: NodeId) -> Op
     node_label_rect(graph, node, value.label_position, value.label_size?)
 }
 
+/// `Node.LabelTopLeft` for a trial position, using the node's measured label size.
+pub(crate) fn node_label_rect_at(
+    graph: &ArenaGraph,
+    node: NodeId,
+    position: LabelPosition,
+) -> Option<Rect> {
+    let size = graph.nodes[node.0 as usize].label_size?;
+    node_label_rect(graph, node, position, size)
+}
+
 pub(crate) fn positioned_icon_label_rect(graph: &ArenaGraph, node: NodeId) -> Option<Rect> {
     let value = &graph.nodes[node.0 as usize];
     let position = value.icon_position?;

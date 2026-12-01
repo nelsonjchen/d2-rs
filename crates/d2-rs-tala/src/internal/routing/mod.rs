@@ -311,8 +311,7 @@ pub(super) use cluster_branching::{
 pub(super) use crosshatch::crosshatch_with_budget;
 pub(super) use dejitter::dejitter;
 pub(super) use hierarchy::top_down_left_right_edge_order;
-pub(in crate::internal) use nested_channels::align_nested_straight_shafts;
-pub(in crate::internal) use nested_channels::route_nested_channels;
+pub(in crate::internal) use nested_channels::{prefer_nested_headers, route_nested_channels};
 pub(super) use nudge::nudge_edge_channels_with_budget;
 pub(super) use ordinary_fan_lanes::{refine_fan_lanes, supports_route_refinements};
 pub(super) use route_search_guard::{

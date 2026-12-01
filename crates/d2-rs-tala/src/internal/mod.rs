@@ -494,6 +494,8 @@ mod route_owner_probe;
 mod transaction_container_refit;
 #[path = "placement/trial_geometry.rs"]
 mod trial_geometry;
+#[path = "hierarchy/visibility.rs"]
+mod visibility;
 use loop_offsets::*;
 #[path = "engine/compound_routes.rs"]
 mod compound_routes;

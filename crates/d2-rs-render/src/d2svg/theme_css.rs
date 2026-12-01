@@ -277,7 +277,12 @@ fn theme_rule_whitespace(c: u8) -> bool {
 }
 
 pub(crate) fn is_theme_class(class: &str) -> bool {
-    is_content_class(class) || is_palette_class(class)
+    // theme.go isThemeClass. Fill-pattern classes such as `paper-overlay`
+    // are theme classes; the font scan records them for usedFillPatterns.
+    class.ends_with("-overlay")
+        || class == "blend"
+        || is_content_class(class)
+        || is_palette_class(class)
 }
 
 fn is_content_class(class: &str) -> bool {

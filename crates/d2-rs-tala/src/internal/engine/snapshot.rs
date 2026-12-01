@@ -2237,6 +2237,84 @@ fn build_centered_branches(incumbent: &ArenaGraph) -> Result<Option<ArenaGraph>,
     }
     Ok(Some(trial))
 }
+/// visibility.go considerHierarchyVisibility.
+fn build_hierarchy_visibility(
+    input: &Graph,
+    incumbent: &SeedCandidate<SeedLayout>,
+) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
+    let Some(corners) = visibility::visibility_corners(input) else {
+        return Ok(None);
+    };
+    let context = gap_guard::ActiveContext::new();
+    let Some(mut trial) =
+        visibility::straight_visibility(&incumbent.value.graph, input, &corners, &context)
+            .map_err(visibility_layout_error)?
+    else {
+        return Ok(None);
+    };
+    let labels = trial
+        .edge_records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, edge)| edge.label.as_ref().map(|_| index))
+        .collect::<Vec<_>>();
+    for index in &labels {
+        if incumbent.value.graph.edge_records[*index].label_position_fixed {
+            trial.edge_records[*index].label_position_fixed = true;
+        }
+    }
+    if !labels.is_empty() {
+        labels::place_new_edge_labels(&mut trial, &labels, &context)
+            .map_err(visibility_layout_error)?;
+    }
+    let inspect = |graph: &ArenaGraph| {
+        quality::inspect_owner(graph, OwnerGraphId(0), &context)
+            .map_err(|error| LayoutError::EngineValidation(error.to_string()))
+    };
+    let after = inspect(&trial)?;
+    if after.hidden_terminals != 0
+        || after.text_occlusions != 0
+        || after.route_obstructions != 0
+        || after.node_overlaps != 0
+        || after.interior_crossings != 0
+    {
+        return Ok(None);
+    }
+    let before = inspect(&incumbent.value.graph)?;
+    if after.route_length > before.route_length {
+        return Ok(None);
+    }
+    let mut result = incumbent.value.result.clone();
+    let score = refresh_seed_layout_result(input, incumbent.seed, &trial, &mut result)?;
+    if score.area > incumbent.score.area {
+        return Ok(None);
+    }
+    Ok(Some(SeedCandidate {
+        index: incumbent.index,
+        seed: incumbent.seed,
+        score,
+        value: SeedLayout {
+            result,
+            graph: trial,
+            orientation: incumbent.value.orientation,
+        },
+    }))
+}
+
+fn visibility_layout_error(error: limits::Error) -> LayoutError {
+    match error {
+        limits::Error::Context {
+            cause: limits::ContextError::Cancelled,
+            ..
+        } => LayoutError::Cancelled,
+        limits::Error::Context {
+            cause: limits::ContextError::DeadlineExceeded,
+            ..
+        } => LayoutError::DeadlineExceeded,
+        limits::Error::SeedInvariant(_) => LayoutError::SeedInvariant,
+        error => LayoutError::EngineValidation(error.to_string()),
+    }
+}
 
 fn build_compact_hierarchy_candidate(
     input: &std::sync::Arc<Graph>,
@@ -2785,7 +2863,8 @@ fn build_nested_hierarchy_candidate(
         super::nested::nested_forward_edges(&incumbent.value.graph);
     let mut candidate = incumbent.value.graph.clone();
     candidate.detach_hierarchy_storage();
-    if !super::nested::place_nested(&mut candidate)
+    let mut headers = Vec::new();
+    if !super::nested::place_nested(&mut candidate, &mut headers)
         .map_err(|error| LayoutError::EngineValidation(error.to_string()))?
     {
         return Ok(None);
@@ -2852,7 +2931,8 @@ fn build_nested_hierarchy_candidate(
     {
         pipeline.graph.normalize_seed()?;
     }
-    routing::route_nested_channels(&mut pipeline.graph);
+    routing::route_nested_channels(&mut pipeline.graph, false, &headers);
+    routing::prefer_nested_headers(&mut pipeline.graph, &headers);
     if pipeline
         .graph
         .nodes
@@ -2994,6 +3074,15 @@ fn placed_parallel_band(
 ) -> Result<Option<ArenaGraph>, LayoutError> {
     let mut candidate = original.clone();
     candidate.detach_hierarchy_storage();
+    let headers = candidate
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            (node.is_container && node.label_size.is_some() && !node.label_position_fixed)
+                .then_some(NodeId(index as u32))
+        })
+        .collect::<Vec<_>>();
     let placed = super::parallel_bands::place_parallel_bands(&mut candidate, grow)
         .map_err(|error| LayoutError::EngineValidation(error.to_string()))?;
     if !placed {
@@ -3031,7 +3120,8 @@ fn placed_parallel_band(
     {
         pipeline.graph.normalize_seed()?;
     }
-    routing::align_nested_straight_shafts(&mut pipeline.graph);
+    routing::route_nested_channels(&mut pipeline.graph, true, &headers);
+    routing::prefer_nested_headers(&mut pipeline.graph, &headers);
     pipeline.graph.normalize_seed()?;
     Ok(Some(pipeline.graph))
 }
@@ -3503,6 +3593,13 @@ fn finish_selected_layout(
                 *route = edge.route.read().clone();
             }
         }
+    }
+    // selected_routes.go: visibility runs before sibling fans, including when
+    // the board is not a whole layout. A rejected trial leaves the incumbent.
+    if let Some(candidate) = consider_optional_proposal(cancellation, || {
+        with_cancellation(cancellation, || build_hierarchy_visibility(input, winner))
+    })? {
+        *winner = candidate;
     }
     let sibling_fans = refine_routes
         && consider_optional_proposal(cancellation, || {

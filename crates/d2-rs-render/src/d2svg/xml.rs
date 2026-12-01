@@ -31,128 +31,217 @@ pub(crate) enum Token {
     Directive,
 }
 
-/// Tokenizes a complete document; `None` is any decoder error before EOF.
+/// Tokenizes a complete document; `None` is any decoder error before clean EOF.
 pub(crate) fn tokens(source: &str) -> Option<Vec<Token>> {
+    let mut decoder = Decoder::new(source);
     let mut out = Vec::new();
-    let mut stack: Vec<(String, HashMap<String, String>)> = Vec::new();
-    let bytes = source.as_bytes();
-    let mut i = 0;
-    let mut text = String::new();
-    let flush = |text: &mut String, out: &mut Vec<Token>| {
-        if !text.is_empty() {
-            out.push(Token::CharData(std::mem::take(text)));
+    loop {
+        match decoder.token() {
+            Ok(Some(token)) => out.push(token),
+            Ok(None) => return Some(out),
+            Err(()) => return None,
         }
-    };
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            let end = source[i..].find('<').map_or(bytes.len(), |n| n + i);
-            text.push_str(&unescape(&source[i..end])?);
-            i = end;
-            continue;
+    }
+}
+
+/// encoding/xml Decoder, for a fragment of sibling elements. `token` returns
+/// `Ok(None)` at clean EOF and `Err(())` on a syntax error or an unclosed stack.
+pub(crate) struct Decoder<'a> {
+    source: &'a str,
+    i: usize,
+    stack: Vec<(String, HashMap<String, String>)>,
+    pending: Option<Token>,
+    text: String,
+    eof: bool,
+    err: bool,
+}
+
+impl<'a> Decoder<'a> {
+    pub(crate) fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            i: 0,
+            stack: Vec::new(),
+            pending: None,
+            text: String::new(),
+            eof: false,
+            err: false,
         }
-        let rest = &source[i..];
-        if let Some(after) = rest.strip_prefix("<![CDATA[") {
-            let end = after.find("]]>")?;
-            check_chars(&after[..end])?;
-            text.push_str(&after[..end]);
-            i += 9 + end + 3;
-            continue;
+    }
+
+    pub(crate) fn token(&mut self) -> Result<Option<Token>, ()> {
+        if self.err {
+            return Err(());
         }
-        flush(&mut text, &mut out);
+        if let Some(token) = self.pending.take() {
+            return Ok(Some(token));
+        }
+        if self.eof {
+            return Ok(None);
+        }
+        let bytes = self.source.as_bytes();
+        loop {
+            if self.i >= bytes.len() {
+                if !self.text.is_empty() {
+                    return Ok(Some(Token::CharData(std::mem::take(&mut self.text))));
+                }
+                self.eof = true;
+                if !self.stack.is_empty() {
+                    return self.fail();
+                }
+                return Ok(None);
+            }
+            if bytes[self.i] != b'<' {
+                let end = self.source[self.i..]
+                    .find('<')
+                    .map_or(bytes.len(), |n| n + self.i);
+                let Some(text) = unescape(&self.source[self.i..end]) else {
+                    return self.fail();
+                };
+                self.text.push_str(&text);
+                self.i = end;
+                continue;
+            }
+            let rest = &self.source[self.i..];
+            if let Some(after) = rest.strip_prefix("<![CDATA[") {
+                let Some(end) = after.find("]]>") else {
+                    return self.fail();
+                };
+                if check_chars(&after[..end]).is_none() {
+                    return self.fail();
+                }
+                self.text.push_str(&after[..end]);
+                self.i += 9 + end + 3;
+                continue;
+            }
+            if !self.text.is_empty() {
+                return Ok(Some(Token::CharData(std::mem::take(&mut self.text))));
+            }
+            return self.parse_markup();
+        }
+    }
+
+    fn fail(&mut self) -> Result<Option<Token>, ()> {
+        self.err = true;
+        Err(())
+    }
+
+    fn parse_markup(&mut self) -> Result<Option<Token>, ()> {
+        let bytes = self.source.as_bytes();
+        let rest = &self.source[self.i..];
         if let Some(after) = rest.strip_prefix("<!--") {
-            let end = after.find("-->")?;
-            out.push(Token::Comment);
-            i += 4 + end + 3;
-            continue;
+            let Some(end) = after.find("-->") else {
+                return self.fail();
+            };
+            self.i += 4 + end + 3;
+            return Ok(Some(Token::Comment));
         }
         if let Some(after) = rest.strip_prefix("<?") {
-            let end = after.find("?>")?;
-            out.push(Token::ProcInst);
-            i += 2 + end + 2;
-            continue;
+            let Some(end) = after.find("?>") else {
+                return self.fail();
+            };
+            self.i += 2 + end + 2;
+            return Ok(Some(Token::ProcInst));
         }
         if rest.starts_with("<!") {
-            let end = rest.find('>')?;
-            out.push(Token::Directive);
-            i += end + 1;
-            continue;
+            let Some(end) = rest.find('>') else {
+                return self.fail();
+            };
+            self.i += end + 1;
+            return Ok(Some(Token::Directive));
         }
         if let Some(after) = rest.strip_prefix("</") {
-            let end = after.find('>')?;
+            let Some(end) = after.find('>') else {
+                return self.fail();
+            };
             let raw = after[..end].trim_end();
-            let (open, namespaces) = stack.pop()?;
+            let Some((open, namespaces)) = self.stack.pop() else {
+                return self.fail();
+            };
             if open != raw {
-                return None;
+                return self.fail();
             }
-            out.push(Token::End {
+            self.i += 2 + end + 1;
+            return Ok(Some(Token::End {
                 name: translate(raw, &namespaces, true),
-            });
-            i += 2 + end + 1;
-            continue;
+            }));
         }
-        let mut j = i + 1;
+        let mut j = self.i + 1;
         let name_start = j;
         while j < bytes.len() && is_name_byte(bytes[j]) {
             j += 1;
         }
         if j == name_start {
-            return None;
+            return self.fail();
         }
-        let raw_name = &source[name_start..j];
+        let raw_name = &self.source[name_start..j];
         let mut raw_attrs = Vec::new();
         let self_closing;
         loop {
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            match bytes.get(j)? {
-                b'>' => {
+            match bytes.get(j) {
+                Some(b'>') => {
                     self_closing = false;
                     j += 1;
                     break;
                 }
-                b'/' => {
+                Some(b'/') => {
                     if bytes.get(j + 1) != Some(&b'>') {
-                        return None;
+                        return self.fail();
                     }
                     self_closing = true;
                     j += 2;
                     break;
                 }
-                _ => {}
+                Some(_) => {}
+                None => return self.fail(),
             }
             let attr_start = j;
             while j < bytes.len() && is_name_byte(bytes[j]) {
                 j += 1;
             }
             if j == attr_start {
-                return None;
+                return self.fail();
             }
-            let attr_name = &source[attr_start..j];
+            let attr_name = &self.source[attr_start..j];
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
             if bytes.get(j) != Some(&b'=') {
-                return None;
+                return self.fail();
             }
             j += 1;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            let quote = *bytes.get(j)?;
+            let Some(quote) = bytes.get(j).copied() else {
+                return self.fail();
+            };
             if quote != b'"' && quote != b'\'' {
-                return None;
+                return self.fail();
             }
             let value_start = j + 1;
-            let value_end = source[value_start..].find(quote as char)? + value_start;
-            let raw = &source[value_start..value_end];
+            let Some(rel) = self.source[value_start..].find(quote as char) else {
+                return self.fail();
+            };
+            let value_end = rel + value_start;
+            let raw = &self.source[value_start..value_end];
             if raw.contains('<') {
-                return None;
+                return self.fail();
             }
-            raw_attrs.push((attr_name, unescape(raw)?));
+            let Some(value) = unescape(raw) else {
+                return self.fail();
+            };
+            raw_attrs.push((attr_name, value));
             j = value_end + 1;
         }
-        let mut namespaces = stack.last().map(|(_, ns)| ns.clone()).unwrap_or_default();
+        let mut namespaces = self
+            .stack
+            .last()
+            .map(|(_, ns)| ns.clone())
+            .unwrap_or_default();
         for (name, value) in &raw_attrs {
             if *name == "xmlns" {
                 namespaces.insert(String::new(), value.clone());
@@ -168,22 +257,18 @@ pub(crate) fn tokens(source: &str) -> Option<Vec<Token>> {
                 value,
             })
             .collect();
-        out.push(Token::Start {
+        let start = Token::Start {
             name: name.clone(),
             attrs,
-        });
+        };
         if self_closing {
-            out.push(Token::End { name });
+            self.pending = Some(Token::End { name });
         } else {
-            stack.push((raw_name.to_owned(), namespaces));
+            self.stack.push((raw_name.to_owned(), namespaces));
         }
-        i = j;
+        self.i = j;
+        Ok(Some(start))
     }
-    flush(&mut text, &mut out);
-    if !stack.is_empty() {
-        return None;
-    }
-    Some(out)
 }
 
 /// encoding/xml Decoder.translate.

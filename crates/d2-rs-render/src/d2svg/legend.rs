@@ -6,11 +6,11 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use super::classtable::html_escape;
 use super::element::{ThemableElement, Theme};
 use super::markdown::MarkdownRenderer;
 use super::render::{draw_connection, draw_shape, hash};
-use super::svgtext::format_float;
+use super::svgtext::{escape_text, format_float};
+
 use crate::target::{TargetConnection, TargetDiagram};
 
 pub(crate) const LEGEND_PADDING: i64 = 20;
@@ -186,7 +186,7 @@ pub(crate) fn render_legend(
         legend_x + LEGEND_PADDING,
         legend_y + LEGEND_PADDING + LEGEND_FONT_SIZE,
         LEGEND_FONT_SIZE + 2,
-        html_escape(label)
+        escape_text(label)
     )
     .unwrap();
     let mut current_y = legend_y + LEGEND_PADDING * 2 + LEGEND_FONT_SIZE;
@@ -206,6 +206,7 @@ pub(crate) fn render_legend(
         icon.height = LEGEND_ICON_SIZE * 5;
         icon.label.clear();
         let (mut shape_buf, mut appendix) = (String::new(), String::new());
+        super::render::define_shape_gradients(&mut shape_buf, defined, &icon);
         draw_shape(
             &mut shape_buf,
             &mut appendix,
@@ -235,7 +236,7 @@ pub(crate) fn render_legend(
             buf,
             r#"<text class="text" x="{}" y="{text_y}" style="font-size: {LEGEND_FONT_SIZE}px;">{}</text>"#,
             icon_x + LEGEND_ICON_SIZE + LEGEND_PADDING,
-            html_escape(&s.label)
+            escape_text(&s.label)
         )
         .unwrap();
         current_y += row_height + LEGEND_ITEM_SPACING;
@@ -264,7 +265,7 @@ pub(crate) fn render_legend(
             buf,
             r#"<text class="text" x="{}" y="{text_y}" style="font-size: {LEGEND_FONT_SIZE}px;">{}</text>"#,
             icon_x + LEGEND_ICON_SIZE + LEGEND_PADDING,
-            html_escape(&c.label)
+            escape_text(&c.label)
         )
         .unwrap();
         current_y += row_height + LEGEND_ITEM_SPACING;

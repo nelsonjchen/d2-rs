@@ -727,3 +727,124 @@ fn dense_network_recomputes_the_lattice_after_cluster_placement() {
         );
     }
 }
+
+#[test]
+fn hierarchy_visibility_straightens_a_flat_rank() {
+    // v0.10.1 hierarchy/visibility.go StraightVisibility, seed 1, arm64.
+    // The middle rank grows to the measured label width and the three wires
+    // drop their bends. `.reference/bin/d2-v0.10.1-release --layout=tala
+    // --tala-seeds 1`.
+    let svg = render_tala_seed(
+        "shape: hierarchy\ndirection: down\na -> b -> c\nb -> d\n",
+        "1",
+    );
+    let document = roxmltree::Document::parse(&svg).unwrap();
+    assert_eq!(
+        document.root_element().attribute("viewBox"),
+        Some("0 0 329 520")
+    );
+    assert_eq!(
+        shape_rects(&document),
+        [
+            ["37", "0", "53", "66"],
+            ["11", "126", "105", "66"],
+            ["74", "252", "53", "66"],
+            ["0", "252", "54", "66"],
+        ]
+    );
+    assert_eq!(
+        connection_paths(&document),
+        [
+            "M 63 68 L 63 122",
+            "M 100 194 L 100 248",
+            "M 27 194 L 27 248",
+        ]
+    );
+}
+
+#[test]
+fn hierarchy_visibility_follows_a_horizontal_flow() {
+    // Same witness, direction right. The cross axis is height, so the middle
+    // rank grows downward and the wires stay horizontal.
+    let svg = render_tala_seed(
+        "shape: hierarchy\ndirection: right\na -> b -> c\nb -> d\n",
+        "1",
+    );
+    let document = roxmltree::Document::parse(&svg).unwrap();
+    assert_eq!(
+        document.root_element().attribute("viewBox"),
+        Some("0 0 482 354")
+    );
+    assert_eq!(
+        shape_rects(&document),
+        [
+            ["0", "43", "53", "66"],
+            ["113", "17", "53", "118"],
+            ["226", "86", "53", "66"],
+            ["226", "0", "54", "66"],
+        ]
+    );
+    assert_eq!(
+        connection_paths(&document),
+        [
+            "M 55 76 L 109 76",
+            "M 168 119 L 222 119",
+            "M 168 33 L 222 33"
+        ]
+    );
+}
+
+#[test]
+fn hierarchy_visibility_keeps_the_incumbent_when_area_grows() {
+    // direction left produces a straight trial whose area exceeds the
+    // incumbent, so considerHierarchyVisibility discards it. The bent
+    // incumbent routes are the v0.10.1 release output.
+    let svg = render_tala_seed(
+        "shape: hierarchy\ndirection: left\na -> b -> c\nb -> d\n",
+        "1",
+    );
+    let document = roxmltree::Document::parse(&svg).unwrap();
+    assert_eq!(
+        document.root_element().attribute("viewBox"),
+        Some("0 0 481 354")
+    );
+    assert_eq!(
+        shape_rects(&document),
+        [
+            ["226", "43", "53", "66"],
+            ["113", "43", "53", "66"],
+            ["0", "86", "53", "66"],
+            ["0", "0", "54", "66"],
+        ]
+    );
+    assert_eq!(
+        connection_paths(&document),
+        [
+            "M 224 76 L 170 76",
+            "M 139.5 111 L 139.5 119 S 139.5 129 129.5 129 L 57 129",
+            "M 139.5 41 L 139.5 33 S 139.5 23 129.5 23 L 58 23",
+        ]
+    );
+}
+
+fn shape_rects<'a>(document: &'a roxmltree::Document<'a>) -> Vec<[&'a str; 4]> {
+    document
+        .descendants()
+        .filter(|node| node.attribute("class") == Some("shape"))
+        .flat_map(|node| node.children().filter(|child| child.has_tag_name("rect")))
+        .map(|node| ["x", "y", "width", "height"].map(|key| node.attribute(key).unwrap()))
+        .collect()
+}
+
+fn connection_paths<'a>(document: &'a roxmltree::Document<'a>) -> Vec<&'a str> {
+    document
+        .descendants()
+        .filter(|node| {
+            node.has_tag_name("path")
+                && node
+                    .attribute("class")
+                    .is_some_and(|class| class.starts_with("connection"))
+        })
+        .map(|node| node.attribute("d").unwrap())
+        .collect()
+}

@@ -30,8 +30,6 @@ pub(crate) const DEFAULT_PADDING: i64 = 100;
 pub(crate) const BASE_STYLESHEET: &str = include_str!("assets/style.css");
 const DOTS: &str = include_str!("assets/dots.txt");
 const LINES: &str = include_str!("assets/lines.txt");
-/// d2ast.FillPatterns, in declaration order. `none` emits a rule and no def.
-const FILL_PATTERNS: [&str; 5] = ["none", "dots", "lines", "grain", "paper"];
 
 /// d2svg.RenderOpts.
 #[derive(Clone, Debug, Default)]
@@ -369,15 +367,34 @@ pub(crate) fn render_validated(
         &wire_segments,
         &edge_blocked,
     );
+    let (left, top, w, h) = {
+        let mut dims = dimensions(diagram, pad, tl, br)?;
+        super::legend::expand_dimensions_for_legend(diagram, pad, tl, br, &mut dims, true)?;
+        dims
+    };
+    if w < 0 || h < 0 {
+        return Err(invalid_padding_error(pad));
+    }
+    let crossing_viewport = super::crossing::Viewport {
+        left,
+        top,
+        width: w,
+        height: h,
+    };
+    let crossing_effects = super::crossing::plan_crossings(
+        crossing_viewport,
+        &isolated_diagram_hash,
+        &crossings,
+        connections,
+        shapes,
+        !opts.master_id.is_empty(),
+    );
     for object in &objects {
         let label_mask = match object {
             Object::Connection(index, c) => draw_connection(
                 &mut buf,
                 &isolated_diagram_hash,
-                crossings
-                    .get(*index)
-                    .filter(|gaps| !gaps.is_empty())
-                    .map(|_| *index),
+                crossing_effects.get(*index).and_then(Option::as_ref),
                 c,
                 &mut defined,
                 &id_to_shape,
@@ -426,14 +443,6 @@ pub(crate) fn render_validated(
         buf += &legend_buf;
     }
 
-    let (left, top, w, h) = {
-        let mut dims = dimensions(diagram, pad, tl, br)?;
-        super::legend::expand_dimensions_for_legend(diagram, pad, tl, br, &mut dims, true)?;
-        dims
-    };
-    if w < 0 || h < 0 {
-        return Err(invalid_padding_error(pad));
-    }
     // Border labels and legend connections can reference the mask on an
     // otherwise edgeless board.
     if !connections.is_empty() || buf.contains(&format!("url(#{isolated_diagram_hash})")) {
@@ -447,27 +456,7 @@ pub(crate) fn render_validated(
         }
         buf.push_str("</mask>");
     }
-    for (index, gaps) in crossings
-        .iter()
-        .enumerate()
-        .filter(|(_, gaps)| !gaps.is_empty())
-    {
-        write!(
-            buf,
-            r#"<mask id="crossings-{isolated_diagram_hash}-{index}" maskUnits="userSpaceOnUse" x="{left}" y="{top}" width="{w}" height="{h}"><rect x="{left}" y="{top}" width="{w}" height="{h}" fill="white"/>"#
-        ).unwrap();
-        for gap in gaps {
-            write!(
-                buf,
-                r#"<circle cx="{}" cy="{}" r="{}" fill="black"/>"#,
-                format_float(gap.center.x),
-                format_float(gap.center.y),
-                format_float(gap.radius),
-            )
-            .unwrap();
-        }
-        buf.push_str("</mask>");
-    }
+    super::crossing::write_crossings(&mut buf, &crossing_effects, &crossings, crossing_viewport);
 
     let mut theme_stylesheet = String::new();
     if opts.master_id.is_empty() {
@@ -539,8 +528,10 @@ pub(crate) fn render_validated(
     let mut upper = String::new();
     let compact = super::stylesheet::uses_default_stylesheet();
     let mut style_start = 0usize;
+    let mut pattern_classes: Option<BTreeSet<String>> = None;
     if opts.master_id.is_empty() {
         let (corpora, classes) = super::fonts::collect_font_corpora_and_classes(&buf);
+        pattern_classes.clone_from(&classes);
         let mut corpora = corpora;
         if shapes
             .iter()
@@ -578,9 +569,10 @@ pub(crate) fn render_validated(
     }
 
     let mut pattern_defs = String::new();
-    for pattern in FILL_PATTERNS {
-        if buf.contains(&format!("{pattern}-overlay"))
-            || root.fill_pattern_str().eq_ignore_ascii_case(pattern)
+    let used_patterns =
+        super::fill_patterns::used_fill_patterns(&buf, &diagram_hash, pattern_classes.as_ref());
+    for pattern in super::fill_patterns::FILL_PATTERNS {
+        if used_patterns.contains(pattern) || root.fill_pattern_str().eq_ignore_ascii_case(pattern)
         {
             if pattern_defs.is_empty() {
                 if !compact {
@@ -1266,6 +1258,29 @@ fn open_motion_viewport(w: &mut String, clip: &TargetMotionBox) {
     ).unwrap();
 }
 
+/// d2svg.defineShapeGradients. Legend icons are resized copies and are not
+/// in the diagram shape list, so Render's gradient pre-pass never defines them.
+pub(super) fn define_shape_gradients(
+    out: &mut String,
+    defined: &mut BTreeSet<String>,
+    shape: &TargetShape,
+) {
+    let resolved = with_shape_gradient_angles(shape);
+    let shape = resolved.as_ref();
+    for value in [
+        shape.fill.as_str(),
+        shape.stroke.as_str(),
+        shape.color.as_str(),
+        shape.label_fill.as_deref().unwrap_or(""),
+    ] {
+        if color::is_gradient(value)
+            && let Some(gradient) = color::parse_gradient(value)
+        {
+            define_gradient(out, defined, &gradient);
+        }
+    }
+}
+
 fn with_shape_gradient_angles(s: &TargetShape) -> Cow<'_, TargetShape> {
     let (w, h) = (s.width as f64, s.height as f64);
     let (lw, lh) = (s.label_width as f64, s.label_height as f64);
@@ -1338,7 +1353,7 @@ fn with_connection_gradient_angles(c: &TargetConnection) -> Cow<'_, TargetConnec
 pub(crate) fn draw_connection(
     w: &mut String,
     diagram_hash: &str,
-    crossing_index: Option<usize>,
+    crossing: Option<&super::crossing::CrossingEffect>,
     c: &TargetConnection,
     defined: &mut BTreeSet<String>,
     id_to_shape: &std::collections::HashMap<&str, &TargetShape>,
@@ -1521,14 +1536,22 @@ pub(crate) fn draw_connection(
             );
         }
     }
-    if let Some(index) = crossing_index {
-        write!(w, r#"<g mask="url(#crossings-{diagram_hash}-{index})">"#).unwrap();
+    let crossing = crossing.filter(|effect| !effect.id.is_empty());
+    let replaces_board = crossing.is_some_and(|effect| effect.replaces_empty_mask);
+    let wrap_crossing =
+        crossing.is_some_and(|effect| sketch || (effect.mask && !effect.replaces_empty_mask));
+    if let Some(effect) = crossing.filter(|_| wrap_crossing) {
+        let name = if effect.mask { "mask" } else { "clip-path" };
+        write!(w, r#"<g {name}="url(#{})">"#, effect.id).unwrap();
     }
-    let mask = if board_mask {
-        format!(r#"mask="url(#{diagram_hash})""#)
-    } else {
-        String::new()
-    };
+    let mut path_attrs = String::new();
+    if board_mask && !replaces_board {
+        write!(path_attrs, r#"mask="url(#{diagram_hash})" "#).unwrap();
+    }
+    if let Some(effect) = crossing.filter(|_| !wrap_crossing) {
+        let name = if effect.mask { "mask" } else { "clip-path" };
+        write!(path_attrs, r#"{name}="url(#{})" "#, effect.id).unwrap();
+    }
     let animated_class = if c.animated {
         " animated-connection"
     } else {
@@ -1547,10 +1570,10 @@ pub(crate) fn draw_connection(
         attributes
     };
     if sketch {
-        let attributes = if mask.is_empty() {
+        let attributes = if path_attrs.is_empty() {
             Vec::new()
         } else {
-            super::markup::parse_attributes(&mask)?
+            super::markup::parse_attributes(&path_attrs)?
         };
         w.push_str(&super::sketch::connection_with_paint(
             c,
@@ -1576,7 +1599,7 @@ pub(crate) fn draw_connection(
         el1.stroke = stroke.to_owned();
         el1.class_name = format!("connection{animated_class}");
         el1.style = c.css_style() + "animation-direction: reverse;";
-        el1.attributes = with_hidden_shaft(format!("{marker_start}{mask}"));
+        el1.attributes = with_hidden_shaft(format!("{marker_start}{path_attrs}"));
         w.push_str(&el1.render());
         let mut el2 = ThemableElement::new("path", theme);
         el2.d = path2;
@@ -1584,7 +1607,7 @@ pub(crate) fn draw_connection(
         el2.stroke = stroke.to_owned();
         el2.class_name = format!("connection{animated_class}");
         el2.style = c.css_style();
-        el2.attributes = with_hidden_shaft(format!("{marker_end}{mask}"));
+        el2.attributes = with_hidden_shaft(format!("{marker_end}{path_attrs}"));
         w.push_str(&el2.render());
     } else {
         let mut el = ThemableElement::new("path", theme);
@@ -1593,10 +1616,10 @@ pub(crate) fn draw_connection(
         el.stroke = stroke.to_owned();
         el.class_name = format!("connection{animated_class}");
         el.style = c.css_style();
-        el.attributes = with_hidden_shaft(format!("{marker_start}{marker_end}{mask}"));
+        el.attributes = with_hidden_shaft(format!("{marker_start}{marker_end}{path_attrs}"));
         w.push_str(&el.render());
     }
-    if crossing_index.is_some() {
+    if wrap_crossing {
         w.push_str("</g>");
     }
     let motion_caption = c.motion_label.as_ref().filter(|_| !c.label.is_empty());

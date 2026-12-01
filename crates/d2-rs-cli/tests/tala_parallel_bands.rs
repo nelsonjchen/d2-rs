@@ -144,12 +144,13 @@ fn assert_shared_frames(document: &roxmltree::Document<'_>) {
 
 #[test]
 fn independent_merge_shares_one_band_and_grows_the_receiver() {
-    // v0.10.1 does not grow g3.p1 on this witness: the shared band is kept,
-    // and the receiver stays 120x120. Box from the v0.10.1 release CLI.
+    // v0.10.1 grows g3.p1 so the shared face straightens its incident routes.
+    // Box from `.reference/bin/d2-v0.10.1-release` (`d2 --version` = v0.10.1)
+    // on this arm64 host: x=60 y=169 width=120 height=160.
     let svg = render(WORKFLOW);
     let document = roxmltree::Document::parse(&svg).unwrap();
     assert_shared_frames(&document);
-    assert_eq!(shape_box(&document, "g3.p1"), (60, 189, 120, 120));
+    assert_eq!(shape_box(&document, "g3.p1"), (60, 169, 120, 160));
     let (straight, coincident) = straight_routes(&document);
     assert!(!coincident, "coincident arrivals");
     assert!(
