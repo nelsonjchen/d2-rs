@@ -27,8 +27,89 @@ struct Cameras {
     cameras: Vec<Camera>,
 }
 
+/// d2target.ScenarioPredecessors: the drawable board on screen just before
+/// each scenario. A folder consumes no time; one of its children may interrupt.
+struct ScenarioBases<'a> {
+    boards: Vec<&'a TargetDiagram>,
+    bases: HashMap<usize, usize>,
+}
+
+impl<'a> ScenarioBases<'a> {
+    fn from_root(root: &'a TargetDiagram) -> Self {
+        let mut boards = Vec::new();
+        fn collect<'b>(board: &'b TargetDiagram, boards: &mut Vec<&'b TargetDiagram>) {
+            boards.push(board);
+            for layer in board.layers() {
+                collect(layer, boards);
+            }
+            for scenario in board.scenarios() {
+                collect(scenario, boards);
+            }
+            for step in board.steps() {
+                collect(step, boards);
+            }
+        }
+        collect(root, &mut boards);
+        let index_of = boards
+            .iter()
+            .enumerate()
+            .map(|(index, board)| (*board as *const TargetDiagram, index))
+            .collect::<HashMap<_, _>>();
+        let mut bases = HashMap::new();
+        let mut last = None;
+        let mut last_parent = None;
+        fn visit(
+            board: &TargetDiagram,
+            scenario_parent: Option<usize>,
+            index_of: &HashMap<*const TargetDiagram, usize>,
+            last: &mut Option<usize>,
+            last_parent: &mut Option<usize>,
+            bases: &mut HashMap<usize, usize>,
+        ) {
+            if !board.is_folder_only() {
+                let index = index_of[&(board as *const TargetDiagram)];
+                if let Some(parent) = scenario_parent
+                    && (*last == Some(parent) || *last_parent == Some(parent))
+                    && let Some(previous) = *last
+                {
+                    bases.insert(index, previous);
+                }
+                *last = Some(index);
+                *last_parent = scenario_parent;
+            }
+            for layer in board.layers() {
+                visit(layer, None, index_of, last, last_parent, bases);
+            }
+            let parent = index_of[&(board as *const TargetDiagram)];
+            for scenario in board.scenarios() {
+                visit(scenario, Some(parent), index_of, last, last_parent, bases);
+            }
+            for step in board.steps() {
+                visit(step, None, index_of, last, last_parent, bases);
+            }
+        }
+        visit(
+            root,
+            None,
+            &index_of,
+            &mut last,
+            &mut last_parent,
+            &mut bases,
+        );
+        Self { boards, bases }
+    }
+
+    fn base(&self, scenario: &TargetDiagram) -> Option<&TargetDiagram> {
+        let index = self
+            .boards
+            .iter()
+            .position(|board| std::ptr::eq(*board, scenario))?;
+        self.bases.get(&index).map(|base| self.boards[*base])
+    }
+}
+
 impl Cameras {
-    fn new(root: &TargetDiagram) -> Self {
+    fn new(root: &TargetDiagram, tween_scenarios: bool) -> Self {
         let mut cameras = Self {
             groups: HashMap::new(),
             cameras: Vec::new(),
@@ -37,7 +118,8 @@ impl Cameras {
             let group = cameras.add_group(root);
             cameras.share(root, group);
         }
-        cameras.visit(root);
+        let bases = tween_scenarios.then(|| ScenarioBases::from_root(root));
+        cameras.visit(root, tween_scenarios, bases.as_ref());
         cameras
     }
 
@@ -66,19 +148,32 @@ impl Cameras {
         }
     }
 
-    fn visit(&mut self, board: &TargetDiagram) {
+    fn visit(
+        &mut self,
+        board: &TargetDiagram,
+        tween_scenarios: bool,
+        bases: Option<&ScenarioBases<'_>>,
+    ) {
         for layer in board.layers() {
-            self.visit(layer);
+            self.visit(layer, tween_scenarios, bases);
         }
+        // Paint-only scenarios in a grid sequence keep the same camera after a
+        // reflow. The flag is the parent's, as in gifViewports.
+        let grid_scenarios =
+            tween_scenarios && board.scenarios().any(TargetDiagram::has_grid_motion);
         for scenario in board.scenarios() {
-            self.link(board, scenario, false);
-            self.visit(scenario);
+            if !tween_scenarios {
+                self.link(board, scenario, false);
+            } else if let Some(base) = bases.and_then(|bases| bases.base(scenario)) {
+                self.link(base, scenario, grid_scenarios);
+            }
+            self.visit(scenario, tween_scenarios, bases);
         }
         let grid_steps = board.steps().any(TargetDiagram::has_grid_motion);
         let mut previous = board;
         for step in board.steps() {
             self.link(previous, step, grid_steps);
-            self.visit(step);
+            self.visit(step, tween_scenarios, bases);
             previous = step;
         }
     }
@@ -303,21 +398,30 @@ pub fn render_target_gif(
         Cow::Borrowed(options),
         sketch,
         interval_ms,
+        root.animate_duration().is_some_and(|duration| duration > 0),
         |_| Ok(()),
     )
 }
 
 /// Resolves source images after admitting the sampled frame schedule.
+/// `tween_scenarios` is d2cli's `layers.duration > 0`: scenario cameras follow
+/// ScenarioPredecessors instead of the parent board.
 pub fn render_target_gif_with_assets(
     root: &TargetDiagram,
     options: RenderOptions,
     sketch: bool,
     interval_ms: u64,
+    tween_scenarios: bool,
     load: impl FnOnce(&mut RenderOptions) -> Result<(), String>,
 ) -> Result<Vec<u8>, ExportError> {
-    render_target_gif_inner(root, Cow::Owned(options), sketch, interval_ms, |options| {
-        load(options.to_mut()).map_err(ExportError::Render)
-    })
+    render_target_gif_inner(
+        root,
+        Cow::Owned(options),
+        sketch,
+        interval_ms,
+        tween_scenarios,
+        |options| load(options.to_mut()).map_err(ExportError::Render),
+    )
 }
 
 /// The per-board frame ceiling applies before collecting boards or loading assets.
@@ -336,6 +440,7 @@ fn render_target_gif_inner(
     mut options: Cow<'_, RenderOptions>,
     sketch: bool,
     interval_ms: u64,
+    tween_scenarios: bool,
     load: impl FnOnce(&mut Cow<'_, RenderOptions>) -> Result<(), ExportError>,
 ) -> Result<Vec<u8>, ExportError> {
     if interval_ms == 0 {
@@ -354,7 +459,7 @@ fn render_target_gif_inner(
         .iter()
         .any(|board| board.has_grid_motion() || board.has_layout_continuity());
     let mut cameras = if has_shared_camera {
-        Cameras::new(root)
+        Cameras::new(root, tween_scenarios)
     } else {
         Cameras {
             groups: HashMap::new(),
@@ -574,5 +679,34 @@ mod tests {
             assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
             assert_eq!(&pixels[20 * 4..21 * 4], &[255, 255, 255, 255]);
         }
+    }
+
+    #[test]
+    fn duration_links_a_scenario_to_its_drawable_sibling_not_its_parent() {
+        // d2cli.gifViewports with tweenScenarios, and
+        // TestGIFScenarioCameraFollowsDrawableSibling. Root sits at x=0.
+        // First has no continuity, so it does not join the root. Second
+        // continues and must join first (x=300), not the root. A layer under
+        // second interrupts the chain, so third stays independent.
+        let root = target(json!({
+            "config": {"animateDuration": 80},
+            "shapes": [swatch("root", "#ff0000", 0)],
+            "scenarios": [
+                {"name": "first", "shapes": [swatch("b", "#ff0000", 300)]},
+                {
+                    "name": "second",
+                    "layoutContinuity": true,
+                    "shapes": [swatch("b", "#ff0000", 380)],
+                    "layers": [{"name": "child", "shapes": [swatch("c", "#0000ff", 0)]}]
+                },
+                {
+                    "name": "third",
+                    "layoutContinuity": true,
+                    "shapes": [swatch("b", "#ff0000", 900)]
+                }
+            ]
+        }));
+        let (width, _) = decode(&root, 1000);
+        assert_eq!(width, 100);
     }
 }

@@ -92,6 +92,7 @@ impl Compiler {
             }
         } else if !site.order.before(&composite_order) {
             self.arena.set_composite(field, Some(value));
+            self.note_warning_field(field);
         }
         if !site.order.before(&composite_order) {
             let Node::Field(f) = self.arena.node_mut(field) else {
@@ -115,6 +116,7 @@ impl Compiler {
             let at = self.insertion_index(map, site);
             return self.spread_merge_map(map, value_map, site, at);
         }
+        self.require_warning_walk();
         let copy = self.arena.copy(value_map, Some(edge));
         self.arena.nest_map_declaration_order(copy, &site.order);
         let Node::Edge(e) = self.arena.node_mut(edge) else {
@@ -157,6 +159,7 @@ impl Compiler {
         site: &SpreadSite,
         at: usize,
     ) -> bool {
+        self.require_warning_walk();
         if let Some(rules) = self.arena.edge_property_rules(overlay) {
             self.arena.merge_edge_rules(map, &rules, Some(&site.order));
         }
@@ -251,6 +254,7 @@ impl Compiler {
     }
     /// Go overlayFieldAt with a compiler-backed site.
     fn spread_overlay_field(&mut self, base: NodeId, overlay: NodeId, site: &SpreadSite) -> bool {
+        self.require_warning_walk();
         let Node::Field(of) = self.arena.node(overlay) else {
             unreachable!()
         };

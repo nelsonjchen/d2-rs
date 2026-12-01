@@ -3,7 +3,7 @@
 //! Go is measured by scripts/scene-scoreboard.py --tier scenebuild; these
 //! pin the individual contracts that parity depends on.
 
-use d2_rs_scene::{Matrix, Point, Primitive};
+use d2_rs_scene::{Matrix, Paint, PaintUnits, Point, Primitive};
 use d2_rs_target::Diagram;
 
 use crate::{LinkBudget, Options, build};
@@ -345,6 +345,11 @@ fn builtin_paper_pattern_matches_its_topology() {
             .len(),
         687
     );
+    let grain = crate::pattern_sources::shared_grain_pattern_source().expect("grain source");
+    assert_eq!(grain.png.len(), 19079);
+    assert_eq!(grain.pixel_width, 466);
+    assert_eq!(grain.pixel_height, 349);
+    assert_eq!(grain.decoded_bytes, 466 * 349 * 4);
 }
 
 #[test]
@@ -954,4 +959,342 @@ fn catalog_chained_clip_transforms_intersect() {
         ),
         (255, 255, 0, 0, 0)
     );
+}
+
+fn separator_ids(shape: serde_json::Value, sketch: bool) -> Vec<String> {
+    let d = diagram(serde_json::json!({"root": {}, "shapes": [shape]}));
+    let mut options = probe_options();
+    options.sketch = sketch;
+    options.sketch_budget = crate::SketchBudget {
+        max_operation_sets: 100,
+        max_operations: 1000,
+        max_path_commands: 1000,
+    };
+    let document = build(&d, &options).unwrap();
+    document.root.unwrap().children()[1]
+        .children()
+        .iter()
+        .map(|node| node.id.clone())
+        .filter(|id| id.contains("separator"))
+        .collect()
+}
+
+fn structured(kind: &str, stroke_width: i64, fill: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": "t",
+        "type": kind,
+        "pos": {"x": 10, "y": 20},
+        "width": 200,
+        "height": 72,
+        "opacity": 1,
+        "strokeWidth": stroke_width,
+        "fill": fill,
+        "stroke": "#fff",
+        "fontSize": 16
+    })
+}
+
+#[test]
+fn border_covers_the_bottom_divider() {
+    // d2themes.BorderCoversDivider via special_shapes.go. A default SQL
+    // stroke is 2px, the same width as the row divider, so the last line is
+    // the border. A class divider is 1px and is omitted only at that width.
+    let mut table = structured("sql_table", 2, "#000");
+    table["columns"] = serde_json::json!([
+        {"name": {"label": "id"}, "type": {"label": "int"}}
+    ]);
+    assert!(separator_ids(table.clone(), false).is_empty());
+    table["strokeWidth"] = 1.into();
+    assert_eq!(
+        separator_ids(table.clone(), false),
+        ["t:table-row:0:separator"]
+    );
+    table["strokeWidth"] = 2.into();
+    table["opacity"] = serde_json::json!(0.5);
+    assert_eq!(
+        separator_ids(table.clone(), false),
+        ["t:table-row:0:separator"]
+    );
+    table["opacity"] = 1.into();
+    assert!(
+        !separator_ids(table.clone(), true).is_empty(),
+        "sketch keeps the divider"
+    );
+    table["fill"] = "B1".into();
+    assert!(separator_ids(table, false).is_empty());
+
+    let mut class = structured("class", 1, "#111");
+    class["fields"] = serde_json::json!([{"name": "x", "type": "int"}]);
+    assert!(separator_ids(class.clone(), false).is_empty());
+    class["strokeWidth"] = 2.into();
+    assert_eq!(separator_ids(class.clone(), false), ["t:class-separator"]);
+    class["fields"] = serde_json::json!([]);
+    class["strokeWidth"] = 1.into();
+    assert_eq!(separator_ids(class, false), ["t:class-separator"]);
+
+    let mut gradient = structured(
+        "sql_table",
+        1,
+        "linear-gradient(to right, red 0%, #0000ff 100%)",
+    );
+    gradient["columns"] = serde_json::json!([
+        {"name": {"label": "id"}, "type": {"label": "int"}}
+    ]);
+    let d = diagram(serde_json::json!({"root": {}, "shapes": [gradient]}));
+    let document = build(&d, &probe_options()).unwrap();
+    let root = document.root.unwrap();
+    let separator = root.children()[1]
+        .children()
+        .iter()
+        .find(|node| node.id.contains("separator"))
+        .unwrap();
+    let Some(Primitive::Path(path)) = &separator.primitive else {
+        panic!("separator path");
+    };
+    let Some(Paint::LinearGradient(paint)) = &path.stroke.as_ref().unwrap().paint else {
+        panic!("gradient separator");
+    };
+    assert_eq!(paint.units, PaintUnits::USER_SPACE_ON_USE);
+    assert_eq!(
+        (
+            paint.transform.a,
+            paint.transform.d,
+            paint.transform.e,
+            paint.transform.f
+        ),
+        (200.0, 72.0, 10.0, 20.0)
+    );
+}
+
+#[test]
+fn sequence_v2_outlines_are_rounded_rects() {
+    // d2scenebuild/shape_effects.go buildOrdinaryShapeOutline. v0.10.1 draws
+    // sequence-diagram, edge-group, actor-group and actor as rectangles, so
+    // border radius reaches the raster primitive. A checkpoint stays a square
+    // path and must not grow rx.
+    for kind in ["sequence-diagram", "edge-group", "actor-group", "actor"] {
+        let mut shape = rectangle("a", 0, "");
+        shape["type"] = kind.into();
+        shape["width"] = 120.into();
+        shape["height"] = 40.into();
+        shape["borderRadius"] = 8.into();
+        let d = diagram(serde_json::json!({"root": {}, "shapes": [shape]}));
+        let document = build(&d, &probe_options()).unwrap();
+        let outline = &document.root.as_ref().unwrap().children()[1].children()[0];
+        let Some(Primitive::Rect(rect)) = &outline.primitive else {
+            panic!("{kind} outline is not a rect");
+        };
+        assert_eq!((rect.radius_x, rect.radius_y), (8.0, 8.0), "{kind}");
+    }
+    let mut checkpoint = rectangle("a", 0, "");
+    checkpoint["type"] = "sequence-diagram-checkpoint".into();
+    checkpoint["borderRadius"] = 8.into();
+    let d = diagram(serde_json::json!({"root": {}, "shapes": [checkpoint]}));
+    assert_eq!(
+        build(&d, &probe_options()).unwrap_err().to_string(),
+        "scene: shape \"a\" uses unsupported typed geometry for sequence-diagram-checkpoint"
+    );
+}
+
+fn appendix_row(document: &d2_rs_scene::Document) -> &d2_rs_scene::Node {
+    document
+        .root
+        .as_ref()
+        .expect("root")
+        .children()
+        .iter()
+        .find(|n| n.id == "appendix")
+        .and_then(|n| n.children().iter().find(|c| c.id == "appendix:row:1"))
+        .expect("appendix row")
+}
+
+#[test]
+fn appendix_rows_follow_a_board_pinned_off_world_origin() {
+    // appendix.go expandViewBox: left > 0 or left < -width sets rowX to the
+    // board's top-left so footnotes are not left at world X=0.
+    let mut pinned = rectangle("a", 9000, "x");
+    pinned["tooltip"] = "a long footnote that must stay with the board".into();
+    let document = build(
+        &diagram(serde_json::json!({"name": "", "root": {}, "shapes": [pinned]})),
+        &probe_options(),
+    )
+    .expect("build");
+    let row = appendix_row(&document);
+    assert!(
+        row.transform.e > 8000.0,
+        "rows stayed at world X=0 ({})",
+        row.transform.e
+    );
+    assert_eq!(row.transform.f, 0.0);
+    assert!(document.view_box.x > 8000.0);
+    assert!(
+        document.view_box.width > 300.0,
+        "view box did not widen for the shifted row ({})",
+        document.view_box.width
+    );
+
+    let mut crossing = rectangle("a", -20, "x");
+    crossing["tooltip"] = "footnote".into();
+    let document = build(
+        &diagram(serde_json::json!({"name": "", "root": {}, "shapes": [crossing]})),
+        &probe_options(),
+    )
+    .expect("build");
+    assert_eq!(appendix_row(&document).transform, Matrix::identity());
+
+    let mut left = rectangle("a", -800, "x");
+    left["width"] = 40.into();
+    left["tooltip"] = "footnote".into();
+    let document = build(
+        &diagram(serde_json::json!({"name": "", "root": {}, "shapes": [left]})),
+        &probe_options(),
+    )
+    .expect("build");
+    assert!(
+        appendix_row(&document).transform.e < -700.0,
+        "left-pinned rows stayed at world X=0"
+    );
+}
+
+#[test]
+fn multiline_label_gradient_shares_one_paint_box() {
+    use d2_rs_scene::{Font, LinearGradient};
+    let font = Font::default();
+    let fill = Paint::LinearGradient(LinearGradient {
+        start: Point::new(0.0, 0.0),
+        end: Point::new(1.0, 0.0),
+        ..Default::default()
+    });
+    let shared = Matrix::translate(10.0, 20.0).mul(Matrix::scale(80.0, 40.0));
+    let nodes = crate::labels::centered_text_runs(
+        "id",
+        "a\nb",
+        crate::golib::geo::Point::new(10.0, 20.0),
+        80,
+        40,
+        16,
+        &font,
+        Some(fill.clone()),
+        false,
+        None,
+    );
+    assert_eq!(nodes.len(), 2);
+    for node in &nodes {
+        let Some(Primitive::TextRun(run)) = &node.primitive else {
+            panic!("not a text run");
+        };
+        let Paint::LinearGradient(gradient) = run.fill.as_ref().expect("fill") else {
+            panic!("gradient was dropped");
+        };
+        assert_eq!(gradient.units, d2_rs_scene::PaintUnits::USER_SPACE_ON_USE);
+        assert_eq!(gradient.transform, shared);
+    }
+    let single = crate::labels::centered_text_runs(
+        "id",
+        "a",
+        crate::golib::geo::Point::new(10.0, 20.0),
+        80,
+        40,
+        16,
+        &font,
+        Some(fill),
+        false,
+        None,
+    );
+    let Some(Primitive::TextRun(run)) = &single[0].primitive else {
+        panic!("not a text run");
+    };
+    let Paint::LinearGradient(gradient) = run.fill.as_ref().expect("fill") else {
+        panic!("gradient was dropped");
+    };
+    assert_eq!(gradient.units, d2_rs_scene::PaintUnits::OBJECT_BOUNDING_BOX);
+    assert_eq!(gradient.transform, Matrix::default());
+}
+
+#[test]
+fn shape_and_markdown_gradients_share_the_label_box() {
+    let gradient = "linear-gradient(to right, red, blue)";
+    let mut plain = rectangle("plain", 0, "one\ntwo");
+    plain["color"] = gradient.into();
+    plain["labelWidth"] = 80.into();
+    plain["labelHeight"] = 40.into();
+    let mut single = rectangle("single", 120, "one");
+    single["color"] = gradient.into();
+    single["labelWidth"] = 40.into();
+    single["labelHeight"] = 21.into();
+    let mut md = rectangle("md", 240, "**one** and two");
+    md["language"] = "markdown".into();
+    md["color"] = gradient.into();
+    md["labelWidth"] = 90.into();
+    md["labelHeight"] = 24.into();
+    let d = diagram(serde_json::json!({
+        "name": "", "root": {}, "shapes": [plain, single, md], "connections": []
+    }));
+    let document = build(&d, &probe_options()).expect("build");
+    let root = document.root.as_ref().expect("root");
+    let shapes = d.shapes.as_ref().expect("shapes");
+    let plain_shape = shapes
+        .iter()
+        .find(|s| s.id == "plain")
+        .expect("plain shape");
+    let (_, top_left) = crate::labels::shape_label_placement(plain_shape);
+    let shared = Matrix::translate(top_left.x, top_left.y).mul(Matrix::scale(80.0, 40.0));
+    let plain_node = root
+        .children()
+        .iter()
+        .find(|n| n.id == "plain")
+        .expect("plain");
+    let runs: Vec<_> = plain_node
+        .children()
+        .iter()
+        .filter(|n| n.id.starts_with("plain:label:"))
+        .collect();
+    assert_eq!(runs.len(), 2);
+    for node in runs {
+        let Some(Primitive::TextRun(run)) = &node.primitive else {
+            panic!("not a text run");
+        };
+        let Paint::LinearGradient(gradient) = run.fill.as_ref().expect("fill") else {
+            panic!("gradient was dropped");
+        };
+        assert_eq!(gradient.units, PaintUnits::USER_SPACE_ON_USE);
+        assert_eq!(gradient.transform, shared);
+    }
+
+    let single_node = root
+        .children()
+        .iter()
+        .find(|n| n.id == "single")
+        .expect("single");
+    let single_run = single_node
+        .children()
+        .iter()
+        .find(|n| n.id == "single:label:0")
+        .expect("single label");
+    let Some(Primitive::TextRun(run)) = &single_run.primitive else {
+        panic!("not a text run");
+    };
+    let Paint::LinearGradient(gradient) = run.fill.as_ref().expect("fill") else {
+        panic!("gradient was dropped");
+    };
+    assert_eq!(gradient.units, PaintUnits::OBJECT_BOUNDING_BOX);
+
+    let md_node = root.children().iter().find(|n| n.id == "md").expect("md");
+    let local = Matrix::translate(0.0, 0.0).mul(Matrix::scale(90.0, 24.0));
+    let mut runs = 0;
+    fn walk(node: &d2_rs_scene::Node, local: &Matrix, runs: &mut i32) {
+        if let Some(Primitive::TextRun(run)) = &node.primitive {
+            let Paint::LinearGradient(gradient) = run.fill.as_ref().expect("markdown fill") else {
+                panic!("markdown gradient was dropped");
+            };
+            assert_eq!(gradient.units, PaintUnits::USER_SPACE_ON_USE);
+            assert_eq!(gradient.transform, *local);
+            *runs += 1;
+        }
+        for child in node.children() {
+            walk(child, local, runs);
+        }
+    }
+    walk(md_node, &local, &mut runs);
+    assert!(runs >= 2, "markdown label produced {runs} text runs");
 }

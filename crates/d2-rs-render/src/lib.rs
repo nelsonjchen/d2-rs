@@ -3287,6 +3287,11 @@ struct HashShape {
     label_position: Option<String>,
     #[serde(rename = "tooltipPosition", skip_serializing_if = "Option::is_none")]
     tooltip_position: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotation: Option<HashAnnotation>,
+    /// Lasso group used only while joining class and glob loops. Not exported.
+    #[serde(skip)]
+    annotation_group: String,
     #[serde(rename = "zIndex")]
     z_index: i64,
     level: i64,
@@ -3352,8 +3357,32 @@ struct HashConnection {
     icon_position: Option<String>,
     #[serde(rename = "iconBorderRadius", skip_serializing_if = "go_float_is_zero")]
     icon_border_radius: GoFloat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotation: Option<HashAnnotation>,
     #[serde(rename = "zIndex")]
     z_index: i64,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct HashAnnotation {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    label: String,
+    #[serde(rename = "labelWidth", skip_serializing_if = "i64_is_zero")]
+    label_width: i64,
+    #[serde(rename = "labelHeight", skip_serializing_if = "i64_is_zero")]
+    label_height: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    shape: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    position: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    stroke: String,
+    #[serde(rename = "fontColor", skip_serializing_if = "String::is_empty")]
+    font_color: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    members: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cues: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -3695,6 +3724,134 @@ fn target_hash_shape(
     target_hash_shape_for_stage(graph, result, labels, styles, id, TargetShapeStage::LaidOut)
 }
 
+fn hash_annotation(
+    annotation: &d2_rs_core::GraphAnnotation,
+    default_shape: &str,
+) -> Option<HashAnnotation> {
+    let label = annotation.markdown().to_owned();
+    let shape = annotation
+        .shape
+        .clone()
+        .filter(|shape| !shape.is_empty())
+        .unwrap_or_else(|| default_shape.to_owned());
+    if label.is_empty() && shape.is_empty() {
+        return None;
+    }
+    Some(HashAnnotation {
+        label,
+        label_width: annotation.label_width.unwrap_or(0),
+        label_height: annotation.label_height.unwrap_or(0),
+        shape,
+        position: annotation.position.clone().unwrap_or_default(),
+        stroke: annotation.stroke.clone().unwrap_or_default(),
+        font_color: annotation.font_color.clone().unwrap_or_default(),
+        cues: annotation.cues.clone(),
+        ..Default::default()
+    })
+}
+
+fn default_annotation_mark(graph: &Graph, id: NodeId, shape: ShapeKind) -> &'static str {
+    if graph.nodes().any(|(_, node)| node.parent == Some(id)) {
+        "brace"
+    } else if shape == ShapeKind::Text {
+        "underline"
+    } else {
+        "circle"
+    }
+}
+
+/// Joins lassos that share a class or glob, then marks shapes a caption names.
+fn finish_exported_annotations(graph: &Graph, shapes: &mut [HashShape], root: &mut HashShape) {
+    let mut owners: BTreeMap<String, usize> = BTreeMap::new();
+    let mut held = std::collections::HashSet::new();
+    for (index, shape) in shapes.iter().enumerate() {
+        let Some(mark) = &shape.annotation else {
+            continue;
+        };
+        if mark.shape != "lasso" {
+            continue;
+        }
+        held.insert(shape.id.clone());
+        if shape.annotation_group.is_empty() {
+            continue;
+        }
+        owners
+            .entry(shape.annotation_group.clone())
+            .or_insert(index);
+    }
+    let groups = shapes
+        .iter()
+        .map(|shape| shape.annotation_group.clone())
+        .collect::<Vec<_>>();
+    for (index, group) in groups.iter().enumerate() {
+        if group.is_empty() {
+            continue;
+        }
+        let Some(&owner) = owners.get(group) else {
+            continue;
+        };
+        if owner == index
+            || shapes[index]
+                .annotation
+                .as_ref()
+                .is_none_or(|mark| mark.shape != "lasso")
+        {
+            continue;
+        }
+        let id = shapes[index].id.clone();
+        let taken = shapes[index].annotation.take().expect("lasso");
+        let owner_mark = shapes[owner].annotation.as_mut().expect("lasso owner");
+        owner_mark.members.push(id);
+        if owner_mark.label.is_empty() {
+            owner_mark.label = taken.label;
+            owner_mark.label_width = taken.label_width;
+            owner_mark.label_height = taken.label_height;
+        }
+        if owner_mark.stroke.is_empty() {
+            owner_mark.stroke = taken.stroke;
+        }
+        if owner_mark.font_color.is_empty() {
+            owner_mark.font_color = taken.font_color;
+        }
+        if owner_mark.position.is_empty() {
+            owner_mark.position = taken.position;
+        }
+    }
+    let Some(caption) = root.annotation.as_ref() else {
+        return;
+    };
+    let cues = caption.cues.clone();
+    let pen = caption.stroke.clone();
+    for id in cues {
+        if held.contains(&id) {
+            continue;
+        }
+        let Some(shape) = shapes.iter_mut().find(|shape| shape.id == id) else {
+            continue;
+        };
+        if shape.annotation.is_some() {
+            continue;
+        }
+        let container = graph.nodes().any(|(node_id, node)| {
+            node.external_id == id
+                && graph
+                    .nodes()
+                    .any(|(_, child)| child.parent == Some(node_id))
+        });
+        let mark = if container {
+            "brace"
+        } else if shape.shape_type == "text" {
+            "underline"
+        } else {
+            "circle"
+        };
+        shape.annotation = Some(HashAnnotation {
+            shape: mark.to_owned(),
+            stroke: pen.clone(),
+            ..Default::default()
+        });
+    }
+}
 fn target_hash_shape_for_stage(
     graph: &Graph,
     result: &LayoutResult,
@@ -3976,6 +4133,14 @@ fn target_hash_shape_for_stage(
         tooltip_position: style
             .tooltip_position
             .filter(|position| !position.is_empty()),
+        annotation: graph.node_annotations.get(&id).and_then(|annotation| {
+            hash_annotation(annotation, default_annotation_mark(graph, id, node.shape))
+        }),
+        annotation_group: graph
+            .node_annotations
+            .get(&id)
+            .map(|annotation| annotation.group.clone())
+            .unwrap_or_default(),
         z_index: i64::from(sequence_shape_z_index(graph, id)),
         level: target_node_level(graph, id),
         target_accents: style.target_accents.or_else(|| {
@@ -4246,6 +4411,9 @@ fn target_hash_connection(
                 .to_owned()
         }),
         icon_border_radius: GoFloat(graph.edge_icon_border_radius(id)),
+        annotation: graph
+            .edge_annotation(id)
+            .and_then(|annotation| hash_annotation(annotation, "trace")),
         z_index: i64::from(sequence_connection_z_index(graph, edge)),
     })
 }
@@ -4347,6 +4515,7 @@ fn target_hash_lifelines(
                 animated: false,
                 tooltip: String::new(),
                 icon: None,
+                annotation: None,
                 z_index: 1,
             }
         })
@@ -4405,6 +4574,11 @@ fn target_hash_root(graph: &Graph, options: &RenderOptions) -> HashShape {
         label_fill: None,
         label_position: None,
         tooltip_position: None,
+        annotation: graph
+            .root_annotation
+            .as_ref()
+            .and_then(|annotation| hash_annotation(annotation, "")),
+        annotation_group: String::new(),
         z_index: 0,
         level: 0,
         target_accents: None,
@@ -4542,7 +4716,7 @@ pub fn target_hash_input_with_source_config(
     sketch: bool,
     source_render_config: SourceRenderConfig,
 ) -> Vec<u8> {
-    let shapes = target_node_ids(graph)
+    let mut shapes = target_node_ids(graph)
         .into_iter()
         .filter_map(|id| target_hash_shape(graph, result, labels, styles, id))
         .collect::<Vec<_>>();
@@ -4551,7 +4725,8 @@ pub fn target_hash_input_with_source_config(
         .filter_map(|(id, _)| target_hash_connection(graph, result, id))
         .collect::<Vec<_>>();
     connections.extend(target_hash_lifelines(graph, result, styles));
-    let root = target_hash_root(graph, options);
+    let mut root = target_hash_root(graph, options);
+    finish_exported_annotations(graph, &mut shapes, &mut root);
     let mut bytes = Vec::new();
     for value in [
         serde_json::to_vec(&shapes).unwrap_or_default(),
@@ -4699,7 +4874,7 @@ fn export_target_diagram_json(
         },
     };
     let mut explicit_default_stroke_widths = BTreeMap::new();
-    let shapes = target_node_ids(graph)
+    let mut shapes = target_node_ids(graph)
         .into_iter()
         .filter_map(|id| {
             let mut shape = target_hash_shape(graph, result, labels, styles, id)?;
@@ -4745,6 +4920,7 @@ fn export_target_diagram_json(
             &mut root.stroke_width_offset,
         );
     }
+    finish_exported_annotations(graph, &mut shapes, &mut root);
     let (font_family, mono_font_family) = target_font_families(graph, options, sketch)?;
     let mut diagram = serde_json::Map::new();
     diagram.insert("name".into(), Value::String(String::new()));

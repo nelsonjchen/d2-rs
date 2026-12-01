@@ -483,6 +483,7 @@ go_struct!(TargetMotionLabel{
 go_struct!(TargetShape{
     "id" => id: normal,
     "type" => shape_type: normal,
+    "sequencerole" => sequence_role: normal,
     "classes" => classes: normal,
     "motionscale" => motion_scale: normal,
     "motionclip" => motion_clip: normal,
@@ -545,6 +546,9 @@ go_struct!(TargetShape{
 
 go_struct!(TargetConnection{
     "id" => id: normal,
+    "sequencenumber" => sequence_number: normal,
+    "sequencenumberwidth" => sequence_number_width: normal,
+    "sequencerole" => sequence_role: normal,
     "motionclip" => motion_clip: normal,
     "motionlabel" => motion_label: normal,
     "motiontip" => motion_tip: normal,

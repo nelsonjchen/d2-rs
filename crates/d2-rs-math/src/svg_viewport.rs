@@ -68,7 +68,8 @@ pub fn aspect_matrix(
         );
     }
     let [align, fit] = aspect;
-    if align > 9 || fit > 1 {
+    // d2scene/aspect.go AspectRatioMatrix: Fit is valid through AspectScaleDown.
+    if align > 9 || fit > 3 {
         return Err(format!(
             "d2scene: invalid aspect-ratio policy align={align} fit={fit}"
         ));
@@ -81,12 +82,19 @@ pub fn aspect_matrix(
     let (dx, dy, sx, sy) = if align == 0 {
         (destination[0], destination[1], sx, sy)
     } else {
+        // Meet stores min(sx, sy). Slice replaces it with max. Native is 1.
+        // Scale-down is min(1, sx, sy): clamp the meet scale when it exceeds 1.
+        // d2scene/aspect.go AspectFit.UniformScale.
         let mut scale = sx;
         if sy < scale {
             scale = sy;
         }
         if fit == 1 {
             scale = if sy > sx { sy } else { sx };
+        } else if fit == 2 {
+            scale = 1.;
+        } else if fit == 3 && scale > 1. {
+            scale = 1.;
         }
         let ax = ((align - 1) % 3) as f64 * 0.5;
         let ay = ((align - 1) / 3) as f64 * 0.5;
@@ -218,6 +226,51 @@ pub fn compile(
         position,
     })
 }
+#[cfg(test)]
+mod scale_fit {
+    use super::aspect_matrix;
+
+    #[test]
+    fn native_and_scale_down_match_v0_10_1() {
+        // d2scene/aspect.go UniformScale. align 0 ignores fit, so the
+        // inventory row aspect [0, 2] is the independent scale of
+        // source [1.1, -0.3, 9.2, 3.7] into [2.1, -4.3, 31, 71].
+        let stretch =
+            aspect_matrix([1.1, -0.3, 9.2, 3.7], [2.1, -4.3, 31.0, 71.0], [0, 2]).unwrap();
+        let bits = stretch.map(|v| format!("{:016x}", v.to_bits()));
+        assert_eq!(
+            bits,
+            [
+                "400af4de9bd37a70",
+                "0000000000000000",
+                "0000000000000000",
+                "4033306eb3e45307",
+                "bff9b450239e0d5e",
+                "3ff74ee02c47f4f0",
+            ]
+        );
+        // Source 200x100 at (1, 2) into 50x80 at (10, 20), mid alignment.
+        // Native keeps scale 1. Scale-down and meet share 0.25.
+        let source = [1.0, 2.0, 200.0, 100.0];
+        let destination = [10.0, 20.0, 50.0, 80.0];
+        let native = aspect_matrix(source, destination, [5, 2]).unwrap();
+        assert_eq!(native, [1.0, 0.0, 0.0, 1.0, -66.0, 8.0]);
+        let down = aspect_matrix(source, destination, [5, 3]).unwrap();
+        let meet = aspect_matrix(source, destination, [5, 0]).unwrap();
+        assert_eq!(down, [0.25, 0.0, 0.0, 0.25, 9.75, 47.0]);
+        assert_eq!(down, meet);
+        // Source already fits one axis: scale-down stays at 1, meet shrinks.
+        let fitted =
+            aspect_matrix([0.0, 0.0, 50.0, 50.0], [0.0, 0.0, 200.0, 80.0], [1, 3]).unwrap();
+        assert_eq!(fitted, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let shrunk =
+            aspect_matrix([0.0, 0.0, 50.0, 50.0], [0.0, 0.0, 200.0, 80.0], [1, 0]).unwrap();
+        assert_eq!(shrunk, [1.6, 0.0, 0.0, 1.6, 0.0, 0.0]);
+        let err = aspect_matrix([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0, 4]).unwrap_err();
+        assert_eq!(err, "d2scene: invalid aspect-ratio policy align=0 fit=4");
+    }
+}
+
 #[cfg(all(test, feature = "oracle-fixtures"))]
 mod tests {
     use super::*;

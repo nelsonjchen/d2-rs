@@ -24,6 +24,25 @@ fn clamp_border_radius(radius: i64, b: &geo::Box) -> f64 {
 }
 
 /// d2svg.shareableSVGClasses.
+/// class.go / table.go header: Shape.IsSequenceHeader (actor or repeat) takes
+/// textClass of the shape's text style; class headers force the mono family.
+fn sequence_header_class(s: &TargetShape, force_mono: bool) -> Option<String> {
+    if s.sequence_role != "actor" && s.sequence_role != "repeat" {
+        return None;
+    }
+    let family = if force_mono {
+        "mono"
+    } else {
+        s.font_family.as_str()
+    };
+    Some(super::render::font_class(
+        family,
+        s.bold,
+        s.italic,
+        s.underline,
+    ))
+}
+
 fn shareable_svg_classes(s: &TargetShape) -> bool {
     for value in s.classes.iter() {
         for class in value.split_whitespace() {
@@ -125,7 +144,8 @@ pub(crate) fn visibility_token(visibility: &str) -> &'static str {
     }
 }
 
-/// SQLColumn.ConstraintAbbr.
+/// SQLColumn.ConstraintAbbr. Underscore spellings fold to the hyphenated names
+/// before the abbreviation, matching CanonicalSQLConstraint.
 pub(crate) fn constraint_abbr(column: &TargetSqlColumn) -> String {
     column
         .constraint
@@ -213,7 +233,7 @@ pub(crate) fn clip_path_for_border_radius(diagram_hash: &str, s: &TargetShape) -
         .unwrap();
         write!(out, "L {} {}", f(x), f(y + r)).unwrap();
     }
-    out.push_str(r#"Z" fill="none" /> </clipPath>"#);
+    out.push_str(r#"Z" fill="none"/></clipPath>"#);
     out
 }
 
@@ -274,6 +294,7 @@ pub(crate) fn draw_class(
     theme: Option<&Theme>,
     defined: &mut BTreeSet<String>,
     share_themes: &[Theme],
+    residual: Option<&super::shared_stroke::ResidualBorder>,
 ) -> Result<(), String> {
     let (fill, stroke) = (s.stroke.clone(), s.fill.clone());
     let mut el = ThemableElement::new("rect", theme);
@@ -289,7 +310,17 @@ pub(crate) fn draw_class(
         el.rx = s.border_radius as f64;
         el.ry = s.border_radius as f64;
     }
-    w.push_str(&el.render());
+    if let Some(residual) = residual {
+        w.push_str(&super::shared_stroke::paint_bordered_shape(
+            &el,
+            residual,
+            s,
+            diagram_hash,
+            theme,
+        ));
+    } else {
+        w.push_str(&el.render());
+    }
     let b = geo::Box::new(s.top_left(), s.width as f64, s.height as f64);
     let fields = s.fields.as_deref().unwrap_or(&[]);
     let methods = s.methods.as_deref().unwrap_or(&[]);
@@ -309,7 +340,7 @@ pub(crate) fn draw_class(
         text.x = tl.x + text_width / 2.;
         text.y = tl.y + font_size;
         text.fill = s.get_font_color();
-        text.class_name = "text-mono".into();
+        text.class_name = sequence_header_class(s, true).unwrap_or_else(|| "text-mono".into());
         text.style = format!("text-anchor:middle;font-size:{}px;", go_v(4. + font_size));
         text.content = super::render::render_text(&s.label, text.x, text_height);
         w.push_str(&text.render());
@@ -415,6 +446,7 @@ pub(crate) fn draw_table(
     theme: Option<&Theme>,
     defined: &mut BTreeSet<String>,
     share_themes: &[Theme],
+    residual: Option<&super::shared_stroke::ResidualBorder>,
 ) -> Result<(), String> {
     let mut rect = ThemableElement::new("rect", theme);
     rect.x = s.pos.x as f64;
@@ -430,7 +462,17 @@ pub(crate) fn draw_table(
         rect.rx = s.border_radius as f64;
         rect.ry = s.border_radius as f64;
     }
-    w.push_str(&rect.render());
+    if let Some(residual) = residual {
+        w.push_str(&super::shared_stroke::paint_bordered_shape(
+            &rect,
+            residual,
+            s,
+            diagram_hash,
+            theme,
+        ));
+    } else {
+        w.push_str(&rect.render());
+    }
     let b = geo::Box::new(s.top_left(), s.width as f64, s.height as f64);
     let radius = clamp_border_radius(s.border_radius, &b);
     let columns = s.columns.as_deref().unwrap_or(&[]);
@@ -452,7 +494,7 @@ pub(crate) fn draw_table(
         text.x = tl.x;
         text.y = tl.y + text_height * 3. / 4.;
         text.fill = s.get_font_color();
-        text.class_name = "text".into();
+        text.class_name = sequence_header_class(s, false).unwrap_or_else(|| "text".into());
         text.style = format!("text-anchor:start;font-size:{}px", go_v(4. + font_size));
         text.content = escape_text(&s.label);
         w.push_str(&text.render());
@@ -613,7 +655,7 @@ mod tests {
         }))
         .unwrap();
         let mut svg = String::new();
-        draw_table(&mut svg, "h", &shape, None, &mut BTreeSet::new(), &[]).unwrap();
+        draw_table(&mut svg, "h", &shape, None, &mut BTreeSet::new(), &[], None).unwrap();
         assert!(svg.contains(">PK<"), "{svg}");
         assert!(!svg.contains("PK\u{00B7}"), "{svg}");
         assert!(svg.contains("x2=\"148\""), "{svg}");

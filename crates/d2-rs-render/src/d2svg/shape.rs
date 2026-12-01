@@ -72,7 +72,13 @@ pub(crate) fn dsl_shape_to_shape_type(dsl: &str) -> &'static str {
         "class" => CLASS_TYPE,
         "sql_table" => TABLE_TYPE,
         "image" => IMAGE_TYPE,
-        "sequence_diagram" | "hierarchy" => SQUARE_TYPE,
+        "sequence_diagram"
+        | "sequence-diagram"
+        | "sequence-diagram-checkpoint"
+        | "edge-group"
+        | "actor-group"
+        | "actor"
+        | "hierarchy" => SQUARE_TYPE,
         _ => "",
     }
 }
@@ -1419,6 +1425,22 @@ mod tests {
         for shape_type in [SQUARE_TYPE, OVAL_TYPE, CIRCLE_TYPE, TEXT_TYPE, IMAGE_TYPE] {
             let s = new_shape(shape_type, geo::Box::new(Point::new(0.0, 0.0), 10.0, 10.0));
             assert!(s.get_path_commands().is_none(), "{shape_type}");
+        }
+    }
+
+    #[test]
+    fn sequence_v2_shapes_are_squares() {
+        // d2target.DSL_SHAPE_TO_SHAPE_TYPE at v0.10.1.
+        for kind in [
+            "sequence_diagram",
+            "sequence-diagram",
+            "sequence-diagram-checkpoint",
+            "edge-group",
+            "actor-group",
+            "actor",
+            "hierarchy",
+        ] {
+            assert_eq!(dsl_shape_to_shape_type(kind), SQUARE_TYPE, "{kind}");
         }
     }
 }

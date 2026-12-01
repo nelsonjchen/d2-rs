@@ -148,7 +148,7 @@ The `D2` class (see `src/index.d.ts` for the full types):
 
 `CompileRequest` is `{ fs: Record<string, string>, inputPath?: string, options?: CompileOptions }`.
 
-`version()` returns the pinned D2 compatibility version, `"v0.10.0"`.
+`version()` returns the pinned D2 compatibility version, `"v0.10.1"`.
 `jsVersion()` returns `"HEAD"`, matching d2js's default for a source build.
 Upstream d2js's release build injects its own npm version into that field.
 The installed d2-rs package version is recorded separately in `package.json`.
@@ -168,6 +168,11 @@ The installed d2-rs package version is recorded separately in `package.json`.
   `noXMLTag`;
 - `target` (a board path such as `layers.name`, or `*` for all boards) and
   `animateInterval` (milliseconds, for animated multi-board SVGs);
+- `animateProgress` and `animateProgressColor`: echoed on the compile
+  response. `animateProgress` is always present (`null` when unset); the
+  color is omitted when unset. A color that is not an opaque named color or
+  `#RGB` / `#RRGGBB` is rejected before compile. `transparent` and
+  `currentcolor` are rejected.
 - `ascii` and `asciiMode` (`"standard"` for plain characters instead of box
   glyphs);
 - `assetData`: a map from an icon or image path to base64 bytes, embedded

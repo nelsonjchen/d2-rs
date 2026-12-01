@@ -213,6 +213,9 @@ mod tests {
 }
 
 /// raster.go bundleRasterPreview: embed the native scene's immutable snapshot.
+/// The scan is svg.ImageReferencePattern: `<image href="..."` and fitted
+/// `<img data-d2-image-fit="" src="...">`. An empty capture is not a reference.
+/// A prefix with no closing quote ends the scan; a later quote cannot exist.
 /// Missing resources use the same SVG as the PNG, without retrying acquisition.
 pub(super) fn raster_preview(
     svg: &[u8],
@@ -240,7 +243,6 @@ pub(super) fn raster_preview_with_limit<'a>(
     image: impl Fn(&str) -> Result<(&'a str, &'a [u8]), String>,
 ) -> Result<Option<Vec<u8>>, String> {
     const MAX_SOURCE: usize = 32 << 20;
-    const PREFIX: &[u8] = b"<image href=\"";
     let context = || match watch::active_cancellation_token().and_then(|token| token.error()) {
         Some(error) => Err(error.to_string()),
         None => Ok(()),
@@ -260,16 +262,8 @@ pub(super) fn raster_preview_with_limit<'a>(
     let mut offset = 0;
     let mut count = 0;
     let mut output_bytes = svg.len();
-    while let Some(relative) = svg[offset..]
-        .windows(PREFIX.len())
-        .position(|s| s == PREFIX)
-    {
+    while let Some((start, end)) = next_image_reference(svg, offset) {
         context()?;
-        let start = offset + relative + PREFIX.len();
-        let Some(length) = svg[start..].iter().position(|b| *b == b'"') else {
-            break;
-        };
-        let end = start + length;
         offset = end + 1;
         count += 1;
         if count > 4096 {
@@ -284,13 +278,14 @@ pub(super) fn raster_preview_with_limit<'a>(
         }
         let source = imgbundler::decode_href(&raw);
         if !resources.contains_key(&source) {
-            let (mime, bytes) = image(&source)?;
+            let (mime, bytes) = load_preview_snapshot(&source, &image)?;
             let uri_bytes = 5 + mime.len() + 8 + bytes.len().div_ceil(3) * 4;
             if uri_bytes > max_output {
                 return Ok(None);
             }
             resources.insert(source.clone(), (mime, bytes, uri_bytes));
         }
+        let length = end - start;
         let Some(expanded) = output_bytes
             .checked_sub(length)
             .and_then(|n| n.checked_add(resources[&source].2))
@@ -322,6 +317,64 @@ pub(super) fn raster_preview_with_limit<'a>(
     result.extend_from_slice(&svg[copied..]);
     context()?;
     Ok(Some(result))
+}
+
+const IMAGE_HREF_PREFIX: &[u8] = b"<image href=\"";
+const FITTED_IMAGE_PREFIX: &[u8] = b"<img data-d2-image-fit=\"\" src=\"";
+
+/// Leftmost `svg.ImageReferencePattern` capture. Empty captures are skipped.
+/// No closing quote after a prefix means the remainder cannot match.
+fn next_image_reference(svg: &[u8], mut from: usize) -> Option<(usize, usize)> {
+    while from < svg.len() {
+        let image = find_prefix(svg, from, IMAGE_HREF_PREFIX);
+        let fitted = find_prefix(svg, from, FITTED_IMAGE_PREFIX);
+        let (prefix_at, prefix_len) = match (image, fitted) {
+            (Some(image_at), Some(fitted_at)) if image_at <= fitted_at => {
+                (image_at, IMAGE_HREF_PREFIX.len())
+            }
+            (Some(_), Some(fitted_at)) => (fitted_at, FITTED_IMAGE_PREFIX.len()),
+            (Some(image_at), None) => (image_at, IMAGE_HREF_PREFIX.len()),
+            (None, Some(fitted_at)) => (fitted_at, FITTED_IMAGE_PREFIX.len()),
+            (None, None) => return None,
+        };
+        let capture_start = prefix_at + prefix_len;
+        let Some(length) = svg[capture_start..].iter().position(|byte| *byte == b'"') else {
+            return None;
+        };
+        if length == 0 {
+            from = capture_start + 1;
+            continue;
+        }
+        return Some((capture_start, capture_start + length));
+    }
+    None
+}
+
+fn find_prefix(svg: &[u8], from: usize, prefix: &[u8]) -> Option<usize> {
+    svg[from..]
+        .windows(prefix.len())
+        .position(|window| window == prefix)
+        .map(|index| from + index)
+}
+
+/// HTML-unescaped href, then the scene snapshot. The snapshot is keyed by
+/// `icon.String()`; a local reference that does not hit is tried again after
+/// `PathUnescape`. HTTP and data URIs are not unescaped.
+fn load_preview_snapshot<'a>(
+    source: &str,
+    image: &impl Fn(&str) -> Result<(&'a str, &'a [u8]), String>,
+) -> Result<(&'a str, &'a [u8]), String> {
+    match image(source) {
+        Ok(found) => Ok(found),
+        Err(missing) => match raster_asset::preview_local_reference(source) {
+            raster_asset::PreviewLocal::Literal => Err(missing),
+            raster_asset::PreviewLocal::Decoded(path) => match image(&path) {
+                Ok(found) => Ok(found),
+                Err(_) => Err(missing),
+            },
+            raster_asset::PreviewLocal::EncodedNetwork(error) => Err(error),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +421,70 @@ mod raster_preview_tests {
             raster_preview(expanding.as_bytes(), &options)
                 .unwrap_err()
                 .contains("expanded output bytes")
+        );
+    }
+    #[test]
+    fn fitted_images_and_unescaped_local_paths_use_the_snapshot() {
+        let mut options = d2_rs_render::RenderOptions::default();
+        let png = b"png-bytes".to_vec();
+        options.asset_data.insert("fit.png".into(), png.clone());
+        options
+            .asset_data
+            .insert("./my icon.svg".into(), png.clone());
+        options
+            .asset_data
+            .insert("https://example.com/a%20b.png".into(), png.clone());
+        let source = concat!(
+            r#"<svg><img data-d2-image-fit="" src="fit.png"/>"#,
+            r#"<image href="./my%20icon.svg"/>"#,
+            r#"<image href="https://example.com/a%20b.png"/>"#,
+            r#"<img src="fit.png"/>"#,
+            r#"<image href="unterminated"#
+        );
+        let output =
+            String::from_utf8(raster_preview(source.as_bytes(), &options).unwrap()).unwrap();
+        let embedded = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        assert_eq!(output.matches(&embedded).count(), 3);
+        assert!(output.contains(r#"<img src="fit.png"/>"#));
+        assert!(!output.contains(r#"data-d2-image-fit="" src="fit.png""#));
+        assert!(output.contains(r#"<image href="unterminated"#));
+        assert!(!output.contains("./my%20icon.svg"));
+        assert!(!output.contains("https://example.com/a%20b.png"));
+
+        let empty = r#"<image href=""/>"#.repeat(5000);
+        assert!(raster_preview(empty.as_bytes(), &options).is_ok());
+
+        let encoded_network = raster_preview(
+            br#"<svg><image href="%2f%2fexample.com/photo.png"/></svg>"#,
+            &d2_rs_render::RenderOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            encoded_network,
+            "imageasset: classify source \"%2f%2fexample.com/photo.png\": encoded network-path references are unsupported"
+        );
+        let encoded_unc = raster_preview(
+            br#"<svg><image href="%5c%5cserver/share.svg"/></svg>"#,
+            &d2_rs_render::RenderOptions::default(),
+        )
+        .unwrap_err();
+        assert!(encoded_unc.contains("encoded network-path references are unsupported"));
+
+        let mut http_only = d2_rs_render::RenderOptions::default();
+        http_only
+            .asset_data
+            .insert("https://example.com/a b.png".into(), png);
+        let http_err = raster_preview(
+            br#"<svg><image href="https://example.com/a%20b.png"/></svg>"#,
+            &http_only,
+        )
+        .unwrap_err();
+        assert!(
+            http_err.contains("was not resolved"),
+            "HTTP percent-encoding must stay literal: {http_err}"
         );
     }
 }

@@ -246,6 +246,7 @@ impl Compiler {
             return None;
         }
         let copy = self.arena.copy(resolved, None);
+        self.require_warning_walk();
         let mut next = Some(first);
         while let Some(deletion) = next {
             if !self.apply_spread_deletion(copy, &deletion.path, source) {

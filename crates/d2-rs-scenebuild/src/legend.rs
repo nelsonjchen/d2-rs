@@ -526,7 +526,6 @@ impl Builder<'_> {
         let Some(layout) = layout else {
             return Ok(None);
         };
-        let shadow_fill = self.paint("#F7F7FA", "legend shadow fill")?;
         let panel_fill = self.paint("#ffffff", "legend panel fill")?;
         let border_paint = self.paint("#DEE1EB", "legend border")?;
         let text_paint = self.paint("#000000", "legend text")?;
@@ -545,24 +544,9 @@ impl Builder<'_> {
             height: layout.height as f64,
         };
         let mut legend = node("legend", None);
-        let mut shadow = node(
-            "legend:shadow",
-            Some(Primitive::Rect(Rect {
-                r#box: b,
-                radius_x: 4.0,
-                radius_y: 4.0,
-                fill: shadow_fill,
-                stroke: Some(border()),
-            })),
-        );
-        shadow.filters = Some(vec![Filter::DropShadow(DropShadow {
-            offset_x: 0.0,
-            offset_y: 2.0,
-            sigma_x: 3.0,
-            sigma_y: 3.0,
-            color: Nrgba::new(0, 0, 0, 26),
-        })]);
-        let panel = node(
+        // d2scenebuild/legend.go buildLegend. v0.10.1 drops the separate
+        // #F7F7FA shadow rect and filters the panel itself.
+        let mut panel = node(
             "legend:panel",
             Some(Primitive::Rect(Rect {
                 r#box: b,
@@ -572,7 +556,14 @@ impl Builder<'_> {
                 stroke: Some(border()),
             })),
         );
-        let mut children = vec![shadow, panel];
+        panel.filters = Some(vec![Filter::DropShadow(DropShadow {
+            offset_x: 0.0,
+            offset_y: 2.0,
+            sigma_x: 3.0,
+            sigma_y: 3.0,
+            color: Nrgba::new(0, 0, 0, 26),
+        })]);
+        let mut children = vec![panel];
         let legend_spec = self.diagram.legend.as_ref().expect("measured legend");
         let title = if legend_spec.label.is_empty() {
             "Legend"

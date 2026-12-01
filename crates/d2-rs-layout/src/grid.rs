@@ -2700,18 +2700,38 @@ fn route_grid_cells(
     // the other engines use d2grid.RouteEdges.
     let route = |graph: &Graph,
                  result: &mut LayoutResult,
-                 edges: &[(EdgeId, &d2_rs_core::Edge)]|
+                 edges: &[(EdgeId, &d2_rs_core::Edge)],
+                 origin: Point|
      -> Result<(), LayoutError> {
         if edges.is_empty() {
             return Ok(());
         }
         match router {
-            Some(router) => router(graph, result, scope, original_area.origin, edges),
-            None => routing::route_edges(graph, result, edges, original_area.origin, cancellation),
+            Some(router) => router(graph, result, scope, origin, edges),
+            None => routing::route_edges(graph, result, edges, origin, cancellation),
         }
     };
     let has_loops =
         placement.children.len() > 1 && edges.iter().any(|(_, edge)| edge.source == edge.target);
+    // d2grid routeCells routes and spaces while cells still sit at the cursor,
+    // then fitContainer applies TopLeft+padding in one shift (loops.go,
+    // layout.go). Spacing `far - near` and the residual fit delta in the
+    // already-padded frame each drop an ulp, so a .5 route renders as
+    // 132.498993. Move the loop path back to that cursor frame first; the
+    // fit below then adds the full destination once.
+    let mut frame_origin = original_area.origin;
+    if has_loops && frame_origin != Point::default() {
+        let back = Point {
+            x: -frame_origin.x,
+            y: -frame_origin.y,
+        };
+        let mut deltas = BTreeMap::new();
+        for &child in placement.children {
+            shift_subtree(graph, result, child, back, &mut deltas);
+        }
+        placement.area.origin = Point::default();
+        frame_origin = Point::default();
+    }
     if has_loops {
         let (loops, links): (Vec<_>, Vec<_>) = edges
             .iter()
@@ -2719,11 +2739,11 @@ fn route_grid_cells(
             .partition(|(_, edge)| edge.source == edge.target);
         // d2grid routeCells routes the loops alone, spaces them, then routes
         // the remaining links with the engine's selected router.
-        route(graph, result, &loops)?;
+        route(graph, result, &loops, frame_origin)?;
         reserve_loop_tracks(graph, result, &loops, &mut placement);
-        route(graph, result, &links)?;
+        route(graph, result, &links, frame_origin)?;
     } else if !edges.is_empty() {
-        route(graph, result, &edges)?;
+        route(graph, result, &edges, frame_origin)?;
     }
     if let Some(scope) = scope.filter(|_| placement.config.route_crossings) {
         match router {
@@ -2731,7 +2751,7 @@ fn route_grid_cells(
             Some(router) => {
                 let crossings = grid_crossings(graph, result, scope);
                 if !crossings.is_empty() {
-                    router(graph, result, Some(scope), original_area.origin, &crossings)?;
+                    router(graph, result, Some(scope), frame_origin, &crossings)?;
                 }
                 edges.extend(crossings);
             }
@@ -2739,14 +2759,14 @@ fn route_grid_cells(
                 graph,
                 result,
                 scope,
-                original_area.origin,
+                frame_origin,
                 cancellation,
             )?),
         }
     }
     let bounds = if scope.is_some() {
         edges.iter().fold(placement.area, |bounds, &(id, _)| {
-            routing::bounds(graph, result, id, bounds, original_area.origin)
+            routing::bounds(graph, result, id, bounds, frame_origin)
         })
     } else {
         placement.area

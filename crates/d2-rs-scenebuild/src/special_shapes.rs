@@ -2,10 +2,11 @@
 //! special_shapes.go: class and SQL table shapes.
 
 use d2_rs_scene::{
-    Box as SceneBox, Font, LineCap, LineJoin, Node, Paint, Path, PathCommand, Point, Primitive,
-    Rect, Stroke, TextAnchor, TextRun,
+    Box as SceneBox, Font, LineCap, LineJoin, Matrix, Node, Paint, PaintUnits, Path, PathCommand,
+    Point, Primitive, Rect, Stroke, TextAnchor, TextRun,
 };
 use d2_rs_target::Shape;
+use d2_rs_target::theme::Theme;
 
 use crate::Builder;
 use crate::golib::geo;
@@ -75,7 +76,7 @@ impl Builder<'_> {
                 header_box,
                 b,
                 radius,
-                header_fill,
+                header_fill.clone(),
             )),
         )];
         if !s.text.label.is_empty() {
@@ -159,31 +160,36 @@ impl Builder<'_> {
             ));
             row_box.y += row_height;
         }
-        let (mut separator_start, mut separator_end) = (row_box.x, row_box.x + row_box.width);
-        if radius != 0.0 && methods.is_empty() {
-            separator_start += radius;
-            separator_end -= radius;
-        }
-        let separator_paint =
-            self.paint(&s.fill, &format!("shape {} class separator", q(&s.id)))?;
-        nodes.push(node(
-            format!("{}:class-separator", s.id),
-            Some(Primitive::Path(Path {
-                commands: vec![
-                    PathCommand::move_to(separator_start, row_box.y),
-                    PathCommand::line_to(separator_end, row_box.y),
-                ],
-                stroke: Some(Stroke {
-                    paint: separator_paint,
-                    width: 1.0,
-                    cap: LineCap::BUTT,
-                    join: LineJoin::MITER,
-                    miter_limit: 4.0,
+        // class.go: a covering bottom border replaces the 1px field separator.
+        if self.options.sketch || !border_covers_divider(s, row_box.y, 1.0, &self.theme) {
+            let separator_paint = gradient_in_space(
+                header_fill,
+                Matrix::translate(b.x, b.y).mul(Matrix::scale(b.width, b.height)),
+            );
+            let (mut separator_start, mut separator_end) = (row_box.x, row_box.x + row_box.width);
+            if radius != 0.0 && methods.is_empty() {
+                separator_start += radius;
+                separator_end -= radius;
+            }
+            nodes.push(node(
+                format!("{}:class-separator", s.id),
+                Some(Primitive::Path(Path {
+                    commands: vec![
+                        PathCommand::move_to(separator_start, row_box.y),
+                        PathCommand::line_to(separator_end, row_box.y),
+                    ],
+                    stroke: Some(Stroke {
+                        paint: separator_paint,
+                        width: 1.0,
+                        cap: LineCap::BUTT,
+                        join: LineJoin::MITER,
+                        miter_limit: 4.0,
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        ));
+                })),
+            ));
+        }
         for (index, method) in methods.iter().enumerate() {
             nodes.extend(build_class_row_nodes(
                 &s.id,
@@ -222,6 +228,10 @@ impl Builder<'_> {
             height: row_height,
         };
         let header_fill = self.paint(&s.fill, &format!("shape {} table header", q(&s.id)))?;
+        let separator_paint = gradient_in_space(
+            header_fill.clone(),
+            Matrix::translate(b.x, b.y).mul(Matrix::scale(b.width, b.height)),
+        );
         let mut nodes = vec![node(
             format!("{}:table-header", s.id),
             Some(structured_header_primitive(
@@ -285,8 +295,6 @@ impl Builder<'_> {
             &s.secondary_accent_color,
             &format!("shape {} table constraint accent", q(&s.id)),
         )?;
-        let separator_paint =
-            self.paint(&s.fill, &format!("shape {} table separator", q(&s.id)))?;
         let mut row_box = SceneBox {
             x: b.x,
             y: b.y + row_height,
@@ -360,6 +368,10 @@ impl Builder<'_> {
             let (y, inset, last) =
                 sql_row_divider(s, columns.len(), index, row_box.y + row_height, radius);
             row_box.y = y;
+            // special_shapes.go: the 2px last divider sits on the border.
+            if last && !self.options.sketch && border_covers_divider(s, y, 2.0, &self.theme) {
+                break;
+            }
             let (line_start, line_end) = (row_box.x + inset, row_box.x + row_box.width - inset);
             nodes.push(node(
                 format!("{prefix}:separator"),
@@ -385,6 +397,64 @@ impl Builder<'_> {
         }
         Ok(nodes)
     }
+}
+
+/// labels.go gradientInSpace: one paint box for every primitive in the shape.
+fn gradient_in_space(paint: Option<Paint>, transform: Matrix) -> Option<Paint> {
+    match paint {
+        Some(Paint::LinearGradient(mut gradient)) => {
+            gradient.units = PaintUnits::USER_SPACE_ON_USE;
+            gradient.transform = transform;
+            Some(Paint::LinearGradient(gradient))
+        }
+        Some(Paint::RadialGradient(mut gradient)) => {
+            gradient.units = PaintUnits::USER_SPACE_ON_USE;
+            gradient.transform = transform;
+            Some(Paint::RadialGradient(gradient))
+        }
+        other => other,
+    }
+}
+
+/// d2themes.BorderCoversDivider. The compiler target has no MotionOffset;
+/// a nil offset is the static diagram, which is every scene this builder sees.
+fn border_covers_divider(s: &Shape, y: f64, width: f64, theme: &Theme) -> bool {
+    let rendered = s.stroke_width as f64 + s.stroke_width_offset;
+    if y != s.pos.y as f64 + s.height as f64
+        || width != rendered
+        || s.stroke_dash != 0.0
+        || s.opacity != 1.0
+        || s.row_reveal.is_some()
+        || s.animated
+        || s.motion_clip.is_some()
+        || s.motion_scale != 0.0
+        || (!s.fill_pattern.is_empty() && s.fill_pattern != "none")
+    {
+        return false;
+    }
+    // SVG can clamp an oversized x radius independently of the y radius.
+    if s.border_radius as f64 > (s.width as f64).min(s.height as f64) / 2.0 {
+        return false;
+    }
+    let fields = s.fields.as_deref().unwrap_or_default();
+    let methods = s.methods.as_deref().unwrap_or_default();
+    if s.type_ == SHAPE_CLASS && (fields.is_empty() || !methods.is_empty()) {
+        return false;
+    }
+    opaque_stroke_in(&s.fill, theme)
+}
+
+/// d2themes.OpaqueStrokeIn. The border stroke of a class or SQL table is Fill.
+/// Scenebuild always has one theme; an empty theme list cannot occur here.
+fn opaque_stroke_in(stroke: &str, theme: &Theme) -> bool {
+    if !d2_rs_target::theme::is_theme_color(stroke) {
+        return is_opaque_literal(stroke);
+    }
+    is_opaque_literal(&theme.resolve(stroke))
+}
+
+fn is_opaque_literal(raw: &str) -> bool {
+    d2_rs_math::svg_color::parse_result(raw).is_ok_and(|[_, _, _, alpha]| alpha == 1.0)
 }
 
 /// Shape.SQLRowVisibleHeight: the portion of a row below its stationary top.

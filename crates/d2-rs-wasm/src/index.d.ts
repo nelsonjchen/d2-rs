@@ -126,6 +126,28 @@ export const reconnect_edge_json: typeof reconnectEdgeJson;
 export const move_object_json: typeof moveObjectJson;
 export const js_version: typeof jsVersion;
 
+/** Replace color codes for a theme. Null leaves that code unchanged. */
+export interface ThemeOverrides {
+  n1?: string | null;
+  n2?: string | null;
+  n3?: string | null;
+  n4?: string | null;
+  n5?: string | null;
+  n6?: string | null;
+  n7?: string | null;
+  b1?: string | null;
+  b2?: string | null;
+  b3?: string | null;
+  b4?: string | null;
+  b5?: string | null;
+  b6?: string | null;
+  aa2?: string | null;
+  aa4?: string | null;
+  aa5?: string | null;
+  ab4?: string | null;
+  ab5?: string | null;
+}
+
 export interface RenderOptions {
   sketch?: boolean | null;
   themeID?: number | null;
@@ -136,12 +158,14 @@ export interface RenderOptions {
   forceAppendix?: boolean | null;
   target?: string | null;
   animateInterval?: number | null;
+  animateProgress?: boolean | null;
+  animateProgressColor?: string | null;
   salt?: string | null;
   noXMLTag?: boolean | null;
   ascii?: boolean | null;
   asciiMode?: string | null;
-  themeOverrides?: Record<string, string | null> | null;
-  darkThemeOverrides?: Record<string, string | null> | null;
+  themeOverrides?: ThemeOverrides | null;
+  darkThemeOverrides?: ThemeOverrides | null;
   assetData?: Record<string, string> | null;
 }
 
@@ -274,6 +298,8 @@ export interface CompiledGraphLegend {
 
 export interface CompiledGraph {
   legend?: CompiledGraphLegend;
+  /** Marks a layout input whose surrounding objects or edges were removed for a nested layout. */
+  isPartialLayout?: boolean;
   data?: Record<string, unknown>;
   /** Authored native edge diagnostics, excluding generated sequence lifelines. */
   native_edges?: CompiledGraphEdge[];
@@ -301,12 +327,15 @@ export interface CompiledRenderOptions {
   center: boolean;
   themeID: number;
   darkThemeID: number | null;
-  themeOverrides: Record<string, string | null> | null;
-  darkThemeOverrides: Record<string, string | null> | null;
+  themeOverrides: ThemeOverrides | null;
+  darkThemeOverrides: ThemeOverrides | null;
   scale: number | null;
   forceAppendix: boolean | null;
   target: string | null;
   animateInterval: number | null;
+  animateProgress: boolean | null;
+  /** Omitted when unset. A nonempty request color wins over source config. */
+  animateProgressColor?: string | null;
   salt: string | null;
   noXMLTag: boolean | null;
   ascii: boolean | null;
@@ -321,14 +350,46 @@ export interface CompileResponse {
   renderOptions: CompiledRenderOptions;
 }
 
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
+export interface Config
+  extends Pick<
+      RenderOptions,
+      | "animateProgress"
+      | "animateProgressColor"
+      | "animateInterval"
+      | "scale"
+      | "forceAppendix"
+      | "sketch"
+      | "themeID"
+      | "darkThemeID"
+      | "pad"
+      | "center"
+      | "themeOverrides"
+      | "darkThemeOverrides"
+    >,
+    Pick<CompileOptions, "animateDuration"> {
+  /** Layout engine configured in source (`vars.d2-config.layout-engine`). */
+  layoutEngine?: string | null;
+  /** User-defined configuration data embedded from `vars.d2-config.data`. */
+  data?: Record<string, JsonValue>;
+}
+
 export interface Diagram {
   fontFamily?: any; // d2fonts.FontFamily in the original SDK
+  monoFontFamily?: string;
   name: string;
   isFolderOnly: boolean;
   shapes: Shape[];
   connections: Connection[];
   root: Shape;
-  config?: RenderOptions & Pick<CompileOptions, "animateDuration">;
+  config?: Config;
   layers?: Array<Diagram | undefined>;
   scenarios?: Array<Diagram | undefined>;
   steps?: Array<Diagram | undefined>;
@@ -339,12 +400,15 @@ export interface Diagram {
   gridMotion?: boolean;
   layoutContinuity?: boolean;
   tweenDurationMS?: number;
+  /** A box the board's bounds always include. Shared by the boards of an annotated animation. */
+  canvas?: { x: number; y: number; width: number; height: number };
   description?: string;
   legend?: Legend;
   customFonts?: Partial<Record<"regular" | "italic" | "bold" | "semibold", string>>;
 }
 
 export interface Legend {
+  label?: string;
   shapes?: Shape[];
   connections?: Connection[];
 }
@@ -353,6 +417,85 @@ export interface Point {
   x: number;
   y: number;
 }
+
+export type ImageFit = "contain" | "cover" | "fill" | "none" | "scale-down";
+
+export type ImagePosition =
+  | "top-left"
+  | "top-center"
+  | "top-right"
+  | "center-left"
+  | "center"
+  | "center-center"
+  | "center-right"
+  | "bottom-left"
+  | "bottom-center"
+  | "bottom-right";
+
+/** JSON representation of an icon URL in compiled diagrams and graphs. */
+export interface IconURL {
+  Scheme?: string;
+  Opaque?: string;
+  User?: Record<string, never> | null;
+  Host?: string;
+  Path?: string;
+  RawPath?: string;
+  OmitHost?: boolean;
+  ForceQuery?: boolean;
+  RawQuery?: string;
+  Fragment?: string;
+  RawFragment?: string;
+}
+
+export type AnnotationShape =
+  | "circle"
+  | "box"
+  | "underline"
+  | "brace"
+  | "cross"
+  | "trace"
+  | "highlight"
+  | "arrow"
+  | "lasso";
+
+export interface Annotation {
+  /** Markdown. */
+  label?: string;
+  labelWidth?: number;
+  labelHeight?: number;
+  /** Absent on a board's caption. */
+  shape?: AnnotationShape;
+  position?: "top-center" | "center-left" | "center-right" | "bottom-center";
+  stroke?: string;
+  /** Color of the text alone. Absent, the text is written in the pen. */
+  fontColor?: string;
+  /** IDs of the other shapes a lasso holds. */
+  members?: string[];
+  /** IDs of the shapes a caption names, in reading order. */
+  cues?: string[];
+  /** Top center of a caption that an animation has pinned. */
+  anchor?: { x: number; y: number };
+  /** The visible part of the mark on a sampled frame, as fractions of its length. */
+  drawn?: [number, number];
+}
+
+export type Arrowhead =
+  | "none"
+  | "arrow"
+  | "unfilled-triangle"
+  | "triangle"
+  | "diamond"
+  | "filled-diamond"
+  | "circle"
+  | "filled-circle"
+  | "cross"
+  | "box"
+  | "filled-box"
+  | "line"
+  | "cf-one"
+  | "cf-many"
+  | "cf-one-required"
+  | "cf-many-required";
 
 export interface MotionClip extends Point {
   width: number;
@@ -367,6 +510,18 @@ export interface MarkdownStrike {
 }
 
 export interface ShapeBase {
+  /** Timeline role for an opt-in sequence diagram. */
+  sequenceRole?:
+    | "container"
+    | "actor"
+    | "group"
+    | "branch"
+    | "span"
+    | "note"
+    | "event"
+    | "repeat";
+  /** Add to pos for a continuous translation. A zero offset marks a whole-unit sample. */
+  motionOffset?: { x: number; y: number };
   motionClip?: MotionClip;
   motionLabelTopLeft?: Point;
   /** Authored body bounds for an anchored label during a node entrance. */
@@ -377,6 +532,7 @@ export interface ShapeBase {
   outlineProgress?: number;
   motionScale?: number;
   id: string;
+  classes?: string[];
   type: string;
   pos: Point;
   width: number;
@@ -398,9 +554,18 @@ export interface ShapeBase {
   "double-border": boolean;
   tooltip: string;
   link: string;
-  icon?: string;
+  prettyLink?: string;
+  icon?: IconURL | null;
+  iconBorderRadius?: number;
   iconPosition: string;
+  imageFit?: ImageFit;
+  imagePosition?: ImagePosition;
   labelPosition?: string;
+  tooltipPosition?: string;
+  /** A mark and note drawn over the shape for this board. On a diagram's root, its caption. */
+  annotation?: Annotation;
+  /** The previous board's annotation while a sampled frame erases it. */
+  leavingAnnotation?: Annotation;
   zIndex: number;
   level: number;
   blend: boolean;
@@ -426,14 +591,14 @@ export interface ClassField {
   name: string;
   type: string;
   visibility: string;
-  underline: boolean;
+  underline?: boolean;
 }
 
 export interface ClassMethod {
   name: string;
   return: string;
   visibility: string;
-  underline: boolean;
+  underline?: boolean;
 }
 
 export interface Class {
@@ -443,6 +608,9 @@ export interface Class {
 
 export interface SQLTable {
   columns: SQLColumn[] | null;
+  /** Zero-based column indices in composite primary key order. */
+  primaryKey?: number[];
+  primaryKeyLabelWidth?: number;
 }
 
 export interface Text {
@@ -451,6 +619,8 @@ export interface Text {
   fontFamily: string;
   language: string;
   color: string;
+  /** Selects an authored color over the syntax theme for code labels. */
+  codeFontColor?: boolean;
   italic: boolean;
   bold: boolean;
   underline: boolean;
@@ -472,41 +642,70 @@ export interface Shape extends ShapeBase {
   fields?: ClassField[];
   methods?: ClassMethod[];
   columns?: SQLColumn[];
+  /** Zero-based column indices in composite primary key order. */
+  primaryKey?: number[];
+  primaryKeyLabelWidth?: number;
 }
 
-export interface Connection {
+export interface Connection extends Text {
+  /** Ordinal of a numbered sequence message, starting at 1. */
+  sequenceNumber?: number;
+  /** Width reserved for the ordinal beside a rich label, in pixels. */
+  sequenceNumberWidth?: number;
+  sequenceRole?: "message" | "lifeline" | "divider";
   motionClip?: MotionClip;
   motionLabel?: Point & { opacity: number };
+  /** Free end of a partially drawn polyline connection. */
+  motionTip?: "source" | "destination";
   motionDashOffset?: number;
   id: string;
+  classes?: string[];
   src: string;
+  srcArrow: Arrowhead;
+  srcLabel?: Text;
   dst: string;
-  label: string;
-  labelWidth: number;
-  labelHeight: number;
-  route: Point[];
-  srcArrow: string;
-  dstArrow: string;
+  dstArrow: Arrowhead;
+  dstLabel?: Text;
   opacity: number;
   strokeDash: number;
   strokeWidth: number;
   /** Add to strokeWidth for the visible width of a sampled frame. */
   strokeWidthOffset?: number;
   stroke: string;
+  fill?: string;
+  borderRadius?: number;
   labelPosition: string;
   labelPercentage: number;
   link: string;
-  icon?: string;
-  iconPosition?: string;
+  prettyLink?: string;
+  route: Point[];
+  isCurve?: boolean;
   animated: boolean;
   tooltip: string;
+  icon?: IconURL | null;
+  iconShape?: "circle" | "square" | "triangle" | "diamond";
+  iconBorderRadius?: number;
+  iconAnimation?: {
+    /** Predecessor in the previous step when parallel connections are renumbered. */
+    previousID?: string;
+  } & (
+    | {
+        /** Departures per second. Zero stops departures. An empty object loops one icon at the default speed. */
+        rate?: number;
+        durationMs?: never;
+      }
+    | {
+        /** One icon repeatedly crosses the connection in this many milliseconds. */
+        durationMs: number;
+        rate?: never;
+      }
+  );
+  iconPosition?: string;
+  /** A mark and note drawn over the connection for this board. */
+  annotation?: Annotation;
+  /** The previous board's annotation while a sampled frame erases it. */
+  leavingAnnotation?: Annotation;
   zIndex: number;
-  isCurve: boolean;
-  underlineProgress?: number;
-  markdownStrike?: MarkdownStrike;
-  srcLabel?: TextLabel;
-  dstLabel?: TextLabel;
-  prettyLink?: string;
 }
 
 export interface TextLabel {

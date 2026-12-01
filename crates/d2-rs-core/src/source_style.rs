@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Typed source-target styles shared by compiler and renderers.
 use crate::{Size, ast};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Original d2target.Text defaults in an SQL column. Row font/face are
 /// measurement inputs, not exported text styles; only label dimensions change.
@@ -65,6 +65,10 @@ impl SourceTargetAccents {
 /// Layout does not consult these values; they belong to the later scene/target
 /// stages and are kept beside the measured graph until those stages are
 /// translated.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct SourceNodeStyle {
     pub fill: Option<String>,
@@ -147,4 +151,56 @@ pub struct SourceNodeStyle {
     pub image_fit: Option<String>,
     /// Image-shape anchor, present only while the resolved shape is `image`.
     pub image_position: Option<String>,
+    /// Sequence-diagram and edge-group shape flags. Absent unless the
+    /// resolved shape accepted that option, so ordinary styles stay unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sequence_numbered: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sequence_mirrored: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sequence_branched: bool,
+}
+
+/// A mark and note compiled onto a shape, connection, or board caption.
+///
+/// Layout ignores it. Target export turns it into `d2target.Annotation`,
+/// including the default mark and lasso membership that export computes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GraphAnnotation {
+    /// Authored Markdown. Empty when the author named only a mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Caption with cue links replaced by emphasis. Empty means paint `label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_width: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_height: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_color: Option<String>,
+    /// Class or glob that gave several shapes one lasso. Empty holds this shape alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// Absolute IDs a board caption names, in reading order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cues: Vec<String>,
+}
+
+impl GraphAnnotation {
+    /// Text the annotation paints. A rewritten caption wins over the authored note.
+    #[must_use]
+    pub fn markdown(&self) -> &str {
+        self.text
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .or(self.label.as_deref())
+            .unwrap_or("")
+    }
 }

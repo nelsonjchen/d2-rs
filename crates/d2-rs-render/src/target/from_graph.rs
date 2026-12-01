@@ -41,11 +41,26 @@ fn text(value: SourceSqlText) -> TargetText {
     }
 }
 
+fn annotation(value: crate::HashAnnotation) -> TargetAnnotation {
+    TargetAnnotation {
+        label: value.label,
+        label_width: value.label_width,
+        label_height: value.label_height,
+        shape: value.shape,
+        position: value.position,
+        stroke: value.stroke,
+        font_color: value.font_color,
+        members: value.members.into(),
+        cues: value.cues.into(),
+    }
+}
+
 fn shape(value: crate::HashShape) -> TargetShape {
     let accents = value.target_accents.unwrap_or_default();
     TargetShape {
         id: value.id,
         shape_type: value.shape_type,
+        sequence_role: String::new(),
         classes: if value.classes.is_empty() {
             GoSlice::default()
         } else {
@@ -144,6 +159,7 @@ fn shape(value: crate::HashShape) -> TargetShape {
         label_fill: value.label_fill,
         label_position: value.label_position,
         tooltip_position: value.tooltip_position,
+        annotation: value.annotation.map(annotation),
         z_index: value.z_index,
         level: value.level,
         primary_accent_color: accents.primary_accent_color,
@@ -212,6 +228,7 @@ fn connection(value: crate::HashConnection) -> TargetConnection {
         icon: value.icon.map(url),
         icon_position: value.icon_position,
         icon_border_radius: float(value.icon_border_radius),
+        annotation: value.annotation.map(annotation),
         z_index: value.z_index,
         ..Default::default()
     }
@@ -238,7 +255,7 @@ pub(crate) fn export(
         },
     };
     let mut explicit_default_stroke_widths = BTreeMap::new();
-    let shapes = crate::target_node_ids(graph)
+    let mut shapes = crate::target_node_ids(graph)
         .into_iter()
         .filter_map(|id| {
             let exported = crate::target_hash_shape(graph, result, labels, styles, id)?;
@@ -247,20 +264,19 @@ pub(crate) fn export(
             {
                 explicit_default_stroke_widths.insert(exported.id.clone(), true);
             }
-            Some(shape(exported))
+            Some(exported)
         })
         .collect::<Vec<_>>();
     let mut connections = graph
         .edges()
         .filter_map(|(id, _)| crate::target_hash_connection(graph, result, id))
-        .map(connection)
         .collect::<Vec<_>>();
-    connections.extend(
-        crate::target_hash_lifelines(graph, result, styles)
-            .into_iter()
-            .map(connection),
-    );
-    let root = shape(crate::target_hash_root(graph, options));
+    connections.extend(crate::target_hash_lifelines(graph, result, styles));
+    let mut root = crate::target_hash_root(graph, options);
+    crate::finish_exported_annotations(graph, &mut shapes, &mut root);
+    let shapes = shapes.into_iter().map(shape).collect::<Vec<_>>();
+    let connections = connections.into_iter().map(connection).collect::<Vec<_>>();
+    let root = shape(root);
     let config = if options.include_config_in_hash {
         // Config data intentionally retains encoding/json's untyped float64
         // interpretation. It is one small record, outside the bulk shape path.

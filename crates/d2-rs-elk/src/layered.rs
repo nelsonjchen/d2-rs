@@ -617,6 +617,11 @@ pub struct LayeredArena {
     /// Source self-loop preprocessing hides these ports/edges through P3.
     hidden_loop_ports: BTreeMap<LNodeId, Vec<LPortId>>,
     hidden_loop_edges: BTreeSet<LEdgeId>,
+    /// HyperLoop discovery order from `Holder.initialize`'s NodeOutgoingEdges
+    /// walk (`loops/model.go`). Zero-weight cycle breaking and per-side
+    /// compaction consume this order. Edge-id order assigns the outer slot to
+    /// the wrong loop when a later edge's source port precedes it.
+    self_loop_hyper_order: BTreeMap<LNodeId, Vec<LEdgeId>>,
     /// RoutingDirector's choice while self-loop adjacency is still hidden.
     /// SelfLoopPostprocessor later restores that adjacency, but the source
     /// keeps each HyperLoop's selected boundary ports unchanged.
@@ -2499,9 +2504,52 @@ pub(crate) fn restore_pure_loop_port_areas_for_graph(arena: &mut LayeredArena, g
     restore_pure_loop_port_areas_impl(arena, Some(graph));
 }
 
+/// NodeOutgoingEdges order of each node's self-loops. That is HyperLoop
+/// order when loops do not share ports (`loops/model.go` initialize).
+fn capture_self_loop_hyper_order(arena: &mut LayeredArena) {
+    for node_id in 0..arena.nodes.len() as LNodeId {
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        for port_id in arena.nodes[node_id as usize].ports.clone() {
+            for edge_id in arena.ports[port_id as usize].outgoing_edges.clone() {
+                let edge = &arena.edges[edge_id as usize];
+                if edge.active
+                    && edge.source == node_id
+                    && edge.target == node_id
+                    && seen.insert(edge_id)
+                {
+                    order.push(edge_id);
+                }
+            }
+        }
+        if !order.is_empty() {
+            arena.self_loop_hyper_order.insert(node_id, order);
+        }
+    }
+}
+
+fn self_loop_ids_in_hyper_order(
+    arena: &LayeredArena,
+    node_id: LNodeId,
+    ids: impl IntoIterator<Item = LEdgeId>,
+) -> Vec<LEdgeId> {
+    let mut ids = ids.into_iter().collect::<Vec<_>>();
+    let Some(order) = arena.self_loop_hyper_order.get(&node_id) else {
+        return ids;
+    };
+    ids.sort_by_key(|id| {
+        order
+            .iter()
+            .position(|edge| edge == id)
+            .unwrap_or(usize::MAX)
+    });
+    ids
+}
+
 /// SelfLoopPreprocessor detaches loop edges and freely orderable pure loop
 /// ports before P1-P3. Preserve their arena identity for node-local routing.
 pub(crate) fn hide_self_loops_for_ordering(arena: &mut LayeredArena) {
+    capture_self_loop_hyper_order(arena);
     // Hiding a node's loops edits only port adjacency, never an edge's
     // endpoints or activity, so every node's loops can be grouped up front.
     let mut loops_by_node = active_self_loops_by_node(arena);
@@ -2568,11 +2616,14 @@ fn restore_self_loop_ordering_state(arena: &mut LayeredArena, graph: LGraphId) {
         let hidden = arena.hidden_loop_ports.remove(&node).unwrap();
         let mut areas: [[Vec<LPortId>; 3]; 5] =
             std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
-        for edge in arena
-            .edges
-            .iter()
-            .filter(|edge| edge.active && edge.source == node && edge.target == node)
-        {
+        for edge_id in self_loop_ids_in_hyper_order(
+            arena,
+            node,
+            arena.edges.iter().enumerate().filter_map(|(id, edge)| {
+                (edge.active && edge.source == node && edge.target == node).then_some(id as LEdgeId)
+            }),
+        ) {
+            let edge = &arena.edges[edge_id as usize];
             let (Some(source), Some(target)) = (edge.source_port, edge.target_port) else {
                 continue;
             };
@@ -2771,12 +2822,12 @@ fn restore_pure_loop_port_areas_impl(arena: &mut LayeredArena, graph: Option<LGr
         }
         let mut areas: [[Vec<LPortId>; 3]; 5] =
             std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
-        for edge in loops_by_node
-            .get(&node_id)
-            .into_iter()
-            .flatten()
-            .map(|edge_id| &arena.edges[*edge_id as usize])
-        {
+        for edge_id in self_loop_ids_in_hyper_order(
+            arena,
+            node_id,
+            loops_by_node.get(&node_id).into_iter().flatten().copied(),
+        ) {
+            let edge = &arena.edges[edge_id as usize];
             let (Some(source), Some(target)) = (edge.source_port, edge.target_port) else {
                 continue;
             };
@@ -2865,24 +2916,30 @@ pub fn self_loop_compacted_slots(
         if indexes.is_empty() {
             // slot_assigner.go shiftSide: a side without ports numbers the
             // loops passing it in raw-slot order.
-            let mut passing = raw
-                .keys()
-                .copied()
-                .filter(|id| {
+            let mut passing = self_loop_ids_in_hyper_order(
+                arena,
+                node_id,
+                raw.keys().copied().filter(|id| {
                     self_loop_occupied_sides(arena, *id).is_some_and(|sides| sides[side as usize])
-                })
-                .collect::<Vec<_>>();
+                }),
+            );
             passing.stable_sort_by_key(|id| raw[id]);
             for (slot, id) in passing.into_iter().enumerate() {
                 result.get_mut(&id)?[side as usize] = Some(slot);
             }
             continue;
         }
-        let mut loops = raw
-            .keys()
-            .copied()
-            .filter(|id| indexes.iter().any(|i| activities[id][*i]))
-            .collect::<Vec<_>>();
+        let mut loops = self_loop_ids_in_hyper_order(
+            arena,
+            node_id,
+            raw.keys().copied().filter(|id| {
+                // slot_assigner.go shiftSide includes every loop that
+                // occupies the side, even when its port activity misses
+                // this side's ports. Those loops still receive a slot;
+                // they only leave nextFree unchanged.
+                self_loop_occupied_sides(arena, *id).is_some_and(|sides| sides[side as usize])
+            }),
+        );
         loops.stable_sort_by_key(|id| raw[id]);
         let mut label_slots = BTreeMap::new();
         for id in loops {
@@ -2928,7 +2985,9 @@ pub fn self_loop_raw_slots(
         .filter(|(_, edge)| edge.active && edge.source == node_id && edge.target == node_id)
         .map(|(id, _)| (id as LEdgeId, 0usize))
         .collect::<BTreeMap<_, _>>();
-    let ids = slots.keys().copied().collect::<Vec<_>>();
+    // BreakNonCriticalCycles marks sinks in segment order, which is HyperLoop
+    // order, not edge-id order (`slot_assigner.go` createCrossingGraph).
+    let ids = self_loop_ids_in_hyper_order(arena, node_id, slots.keys().copied());
     let indexed = dependencies
         .iter()
         .map(|(source, target, weight)| {
@@ -2955,9 +3014,10 @@ pub fn self_loop_raw_slots(
     for (source, _, _) in &dependencies {
         *outgoing.get_mut(source)? += 1;
     }
-    let mut queue = outgoing
+    let mut queue = ids
         .iter()
-        .filter_map(|(id, count)| (*count == 0).then_some(*id))
+        .copied()
+        .filter(|id| outgoing[id] == 0)
         .collect::<Vec<_>>();
     let mut next = 0;
     while next < queue.len() {
@@ -5749,9 +5809,56 @@ fn hidden_node_layer_constraints(
         .collect()
 }
 
+fn reassign_node_layer(arena: &mut LayeredArena, node: LNodeId, layer: Option<LayerId>) {
+    if let Some(old) = arena.nodes[node as usize].layer {
+        arena.layers[old as usize].nodes.retain(|id| *id != node);
+    }
+    arena.nodes[node as usize].layer = layer;
+    if let Some(layer) = layer {
+        arena.layers[layer as usize].nodes.push(node);
+    }
+}
+
+/// elk-go `ensureNoIncomingLayerConstraintEdges` /
+/// `ensureNoOutgoingLayerConstraintEdges`
+/// (`layer_constraint_postprocessor.go:186-211`). A non-label edge in the
+/// constrained direction means this node cannot join the boundary layer.
+///
+/// Separate-port dummies are still detached when elk-go runs this check:
+/// `SetEdgeSource` / `SetEdgeTarget(nil)` has removed those edges from the
+/// opposite port list, and `restoreHiddenLayerConstraintNodes` runs only
+/// after the walk. Rust reactivates the same edges before the move so a
+/// failed rank assignment cannot leave them detached, so the check must
+/// ignore an endpoint that is still in `hidden`.
+fn layer_constraint_boundary_blocked(
+    arena: &LayeredArena,
+    node: LNodeId,
+    incoming: bool,
+    hidden: &BTreeSet<LNodeId>,
+) -> bool {
+    let edges = if incoming {
+        arena.node_incoming_edges(node)
+    } else {
+        arena.node_outgoing_edges(node)
+    };
+    edges.into_iter().any(|edge_id| {
+        let edge = &arena.edges[edge_id as usize];
+        let other = if incoming { edge.source } else { edge.target };
+        if hidden.contains(&other) {
+            return false;
+        }
+        arena.nodes[other as usize].node_type != LayeredNodeType::Label
+    })
+}
+
 /// Source LayerConstraintPostprocessor (`layer_constraint_postprocessor.go:14–131`),
 /// before hidden nodes are restored. SetNodeLayer always re-appends, so a
 /// FIRST node already in the first layer still moves behind its neighbors.
+///
+/// A blocked boundary move returns an error from the postprocessor. elk-go's
+/// `runIntermediate` discards it, so nodes already moved stay moved and the
+/// rest of the walk, including the empty-layer filter and label-layer insert,
+/// does not run.
 fn move_first_and_last_layer_constraint_nodes(
     arena: &mut LayeredArena,
     graph_id: LGraphId,
@@ -5763,16 +5870,8 @@ fn move_first_and_last_layer_constraint_nodes(
         return;
     };
     let mut label_layers: [Vec<LNodeId>; 2] = Default::default();
-    let move_node = |arena: &mut LayeredArena, node: LNodeId, layer: Option<LayerId>| {
-        if let Some(old) = arena.nodes[node as usize].layer {
-            arena.layers[old as usize].nodes.retain(|id| *id != node);
-        }
-        arena.nodes[node as usize].layer = layer;
-        if let Some(layer) = layer {
-            arena.layers[layer as usize].nodes.push(node);
-        }
-    };
-    for layer_id in &layers {
+    let mut aborted = false;
+    'layers: for layer_id in &layers {
         for node in arena.layers[*layer_id as usize].nodes.clone() {
             let constraint = match arena.nodes[node as usize].layer_constraint {
                 NodeLayerConstraint::None => derived
@@ -5786,7 +5885,11 @@ fn move_first_and_last_layer_constraint_nodes(
                 NodeLayerConstraint::Last => (last_layer, false, 1),
                 _ => continue,
             };
-            move_node(arena, node, Some(target));
+            if layer_constraint_boundary_blocked(arena, node, incoming, hidden) {
+                aborted = true;
+                break 'layers;
+            }
+            reassign_node_layer(arena, node, Some(target));
             // moveAdjacentLabelDummies; hidden edges are still detached in elk-go.
             let labels = arena
                 .edges
@@ -5806,11 +5909,31 @@ fn move_first_and_last_layer_constraint_nodes(
                 })
                 .collect::<Vec<_>>();
             for label in labels {
-                move_node(arena, label, None);
+                reassign_node_layer(arena, label, None);
                 label_layers[slot].retain(|id| *id != label);
                 label_layers[slot].push(label);
             }
         }
+    }
+    if aborted {
+        // Label dummies already moved sit on AddLayer layers that Process
+        // never appends to graph.Layers when the walk returns an error.
+        for nodes in label_layers {
+            if nodes.is_empty() {
+                continue;
+            }
+            let layer_id = arena.layers.len() as LayerId;
+            for node in &nodes {
+                arena.nodes[*node as usize].layer = Some(layer_id);
+            }
+            arena.layers.push(Layer {
+                graph: graph_id,
+                nodes,
+                height: 0.0,
+                width: 0.0,
+            });
+        }
+        return;
     }
     let mut kept = layers
         .into_iter()
@@ -17833,6 +17956,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0, 1]
         );
+    }
+    #[test]
+    fn loop_raw_slots_follow_hyperloop_order_not_edge_id() {
+        let elk = graph(vec![node("a")], vec![("a", "a"); 2]);
+        let (mut arena, root) = LayeredArena::from_elk_graph(&elk).unwrap();
+        materialize_implicit_ports(&mut arena, root).unwrap();
+        arena.nodes[0].ports = vec![0, 2, 1, 3];
+        // Same zero-weight pair as the edge-id test. HyperLoop order is the
+        // reverse of edge ids: NodeOutgoingEdges visits the later edge's
+        // source port first, as a SQL table does when column ports precede
+        // a table self-loop's source.
+        arena.self_loop_hyper_order.insert(0, vec![1, 0]);
+        assert_eq!(
+            super::self_loop_raw_slots(&arena, 0)
+                .unwrap()
+                .into_values()
+                .collect::<Vec<_>>(),
+            vec![1, 0]
+        );
+    }
+    #[test]
+    fn self_loop_hyper_order_follows_port_list_not_edge_id() {
+        let elk = graph(vec![node("a")], vec![("a", "a"); 2]);
+        let (mut arena, root) = LayeredArena::from_elk_graph(&elk).unwrap();
+        materialize_implicit_ports(&mut arena, root).unwrap();
+        let sources = arena
+            .edges
+            .iter()
+            .map(|edge| edge.source_port.expect("materialized source"))
+            .collect::<Vec<_>>();
+        arena.nodes[0].ports = vec![sources[1], sources[0]];
+        super::capture_self_loop_hyper_order(&mut arena);
+        assert_eq!(arena.self_loop_hyper_order[&0], vec![1, 0]);
     }
 
     #[test]

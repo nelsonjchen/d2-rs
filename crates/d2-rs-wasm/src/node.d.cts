@@ -48,6 +48,15 @@ declare namespace d2rs {
   export type CompiledGraphReference = Api.CompiledGraphReference;
   export type CompiledGraphLegend = Api.CompiledGraphLegend;
   export type Diagram = Api.Diagram;
+  export type ThemeOverrides = Api.ThemeOverrides;
+  export type Config = Api.Config;
+  export type JsonValue = Api.JsonValue;
+  export type ImageFit = Api.ImageFit;
+  export type ImagePosition = Api.ImagePosition;
+  export type IconURL = Api.IconURL;
+  export type AnnotationShape = Api.AnnotationShape;
+  export type Annotation = Api.Annotation;
+  export type Arrowhead = Api.Arrowhead;
   export type Legend = Api.Legend;
   export type Point = Api.Point;
   export type ShapeBase = Api.ShapeBase;

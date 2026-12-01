@@ -40,7 +40,8 @@ pub struct EdgeReference {
 #[derive(Clone, Debug, Default)]
 pub struct Scalar {
     pub value: ScalarBox,
-    /// Occurrence that supplied this primary value.
+    /// d2ir.Scalar.BoardLinkSource: the link text before compileLink rewrote it.
+    pub board_link_source: Option<String>,
     pub order: super::FieldOrder,
     /// Go Scalar.markdown: shared read-only by IR copies.
     pub markdown: Option<std::rc::Rc<MarkdownBinding>>,

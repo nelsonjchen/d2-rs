@@ -861,6 +861,7 @@ impl Compiler {
                         return;
                     }
                     let base = self.arena.copy(classes, Some(layer));
+                    self.require_warning_walk();
                     if !self.reserve_variable_copy(&source, existing) {
                         return;
                     }
@@ -875,6 +876,7 @@ impl Compiler {
                     return;
                 }
                 let copy = self.arena.copy(classes, Some(layer));
+                self.require_warning_walk();
                 self.arena.append_field(layer, copy)
             }
             self.overlay_classes(layer);
@@ -923,6 +925,216 @@ fn recurses_into_boards(key: &ast::Key) -> bool {
             edge.src.as_ref().is_some_and(path_starts_with_double_glob)
                 && edge.dst.as_ref().is_some_and(path_starts_with_double_glob)
         })
+}
+/// d2compiler.boardLinkSyntax. Dotted board namespaces, `root`, and `_` are
+/// checked; a URI that merely starts with that text is left alone.
+pub(super) fn board_link_syntax(value: &[u8]) -> Result<(), String> {
+    let text = String::from_utf8_lossy(value);
+    let Some((head, _)) = text.split_once('.') else {
+        return Ok(());
+    };
+    let head = head.trim();
+    let board = matches!(
+        head.to_ascii_lowercase().as_str(),
+        "layers" | "scenarios" | "steps"
+    );
+    if !board && head != "root" && head != "_" {
+        return Ok(());
+    }
+    let parsed = crate::parse_key(value);
+    if parsed.is_ok() || text.chars().any(char::is_whitespace) {
+        return parsed.map(|_| ()).map_err(|err| err.to_string());
+    }
+    let unescaped = super::import_urls::html_unescape(value);
+    if let Ok(url) = super::import_urls::parse(&unescaped, false)
+        && (!url.scheme.is_empty() || value.iter().any(|byte| matches!(byte, b'/' | b'?' | b'#')))
+    {
+        return Ok(());
+    }
+    Err(parsed.unwrap_err().to_string())
+}
+pub(super) enum BoardLinkDecision {
+    Keep(String),
+    DropSilent,
+    DropWarn { source: String },
+}
+/// d2compiler.resolveBoardLink. `source` is set only for links compileLink rewrote.
+pub(super) fn resolve_board_link(
+    compiler: &Compiler,
+    owner: NodeId,
+    board_kind: &str,
+    value: &str,
+    source: Option<&str>,
+    connection: bool,
+) -> BoardLinkDecision {
+    let Some(source) = source else {
+        if connection || board_kind.is_empty() {
+            return BoardLinkDecision::Keep(value.to_owned());
+        }
+        let Ok(key) = crate::parse_key(value.as_bytes()) else {
+            return BoardLinkDecision::Keep(value.to_owned());
+        };
+        let Some(name) = single_unquoted_component(&key) else {
+            return BoardLinkDecision::Keep(value.to_owned());
+        };
+        let Some(parent) = parent_board_map(compiler, owner) else {
+            return BoardLinkDecision::Keep(value.to_owned());
+        };
+        if lookup_link_board(compiler, parent, &[board_kind.to_owned(), name]).is_none() {
+            return BoardLinkDecision::Keep(value.to_owned());
+        }
+        return BoardLinkDecision::DropWarn {
+            source: value.to_owned(),
+        };
+    };
+    if let Ok(key) = crate::parse_key(value.as_bytes())
+        && key
+            .string_ida()
+            .as_ref()
+            .is_some_and(|parts| parts.first().map(String::as_str) == Some("root"))
+    {
+        let rest = key.string_ida().unwrap_or_default();
+        let rest = rest.get(1..).unwrap_or(&[]);
+        if let Some(target) = lookup_link_board(compiler, document_root_map(compiler, owner), rest)
+        {
+            if target == owner {
+                return BoardLinkDecision::DropSilent;
+            }
+            return BoardLinkDecision::Keep(value.to_owned());
+        }
+    }
+    if !source.starts_with("_.")
+        && source
+            .bytes()
+            .any(|byte| matches!(byte, b'/' | b'?' | b'#'))
+        && !source.bytes().any(|byte| matches!(byte, b'"' | b'\''))
+    {
+        let unescaped = super::import_urls::html_unescape(source.as_bytes());
+        if let Ok(url) = super::import_urls::parse(&unescaped, false)
+            && url.scheme.is_empty()
+            && url.host.is_empty()
+            && !d2_rs_text::markdown::link_safety::is_dangerous_link(source.as_bytes())
+        {
+            return BoardLinkDecision::Keep(source.to_owned());
+        }
+    }
+    BoardLinkDecision::DropWarn {
+        source: source.to_owned(),
+    }
+}
+pub(super) fn unresolved_board_link_message(
+    source: &str,
+    board_kind: &str,
+    from: Option<&str>,
+) -> String {
+    let mut message = format!(
+        "board link {} has no matching board",
+        crate::parser::quote_input(source.as_bytes())
+    );
+    if let Some(expression) = from
+        && expression.contains("${")
+        && expression != source
+    {
+        message.push_str(" (from ");
+        message.push_str(expression);
+        message.push(')');
+    }
+    if !board_kind.is_empty() {
+        let name = source.strip_prefix("_.").unwrap_or(source);
+        if !name.contains('.') && name != "_" {
+            message.push_str(&format!("; use _.{board_kind}.{name} for a sibling board"));
+        }
+    }
+    message.push_str(&format!("; use ./{source} for a relative file"));
+    message
+}
+pub(super) fn board_collection_kind(arena: &Arena, board: NodeId) -> &'static str {
+    if arena.root(board) {
+        return "";
+    }
+    let Some(field) = arena.parent_field(board) else {
+        return "";
+    };
+    let Some(collection) = arena.parent_map(field) else {
+        return "";
+    };
+    let Some(collection_field) = arena.parent_field(collection) else {
+        return "";
+    };
+    let Node::Field(field) = arena.node(collection_field) else {
+        return "";
+    };
+    if field.name.unquoted_string.is_none() {
+        return "";
+    }
+    match go_lowercase(&field.name.scalar_bytes()).as_slice() {
+        b"layers" => "layers",
+        b"scenarios" => "scenarios",
+        b"steps" => "steps",
+        _ => "",
+    }
+}
+fn single_unquoted_component(key: &ast::KeyPath) -> Option<String> {
+    let path = key.path.as_ref()?;
+    if path.len() != 1 {
+        return None;
+    }
+    let slot = path.get(0)?;
+    let slot = slot.read();
+    let boxed = slot.as_ref()?;
+    let string = boxed.read();
+    string.unquoted_string.as_ref()?;
+    Some(string.scalar_string())
+}
+fn parent_board_map(compiler: &Compiler, board: NodeId) -> Option<NodeId> {
+    if compiler.arena.root(board) {
+        return None;
+    }
+    let field = compiler.arena.parent_field(board)?;
+    let collection = compiler.arena.parent_map(field)?;
+    let collection_field = compiler.arena.parent_field(collection)?;
+    compiler.arena.parent_map(collection_field)
+}
+fn document_root_map(compiler: &Compiler, mut board: NodeId) -> NodeId {
+    while !compiler.arena.root(board) {
+        match compiler.arena.parent_map(board) {
+            Some(parent) => board = parent,
+            None => break,
+        }
+    }
+    board
+}
+fn lookup_link_board(compiler: &Compiler, mut board: NodeId, path: &[String]) -> Option<NodeId> {
+    let mut rest = path;
+    while rest.len() >= 2 {
+        let keyword = rest[0].to_ascii_lowercase();
+        if !matches!(keyword.as_str(), "layers" | "scenarios" | "steps") {
+            return None;
+        }
+        let container = unquoted_named_field(compiler, board, keyword.as_bytes())?;
+        let container_map = compiler.arena.map(container)?;
+        let Node::Map(map) = compiler.arena.node(container_map) else {
+            return None;
+        };
+        let name = &rest[1];
+        let child = map.fields.iter().flatten().copied().find(|&id| {
+            matches!(compiler.arena.node(id), Node::Field(field) if field.name.scalar_string() == *name)
+        })?;
+        board = compiler.arena.map(child).unwrap_or(child);
+        rest = &rest[2..];
+    }
+    rest.is_empty().then_some(board)
+}
+fn unquoted_named_field(compiler: &Compiler, map: NodeId, name: &[u8]) -> Option<NodeId> {
+    let Node::Map(node) = compiler.arena.node(map) else {
+        return None;
+    };
+    node.fields.iter().flatten().copied().find(|&id| {
+        let Node::Field(field) = compiler.arena.node(id) else {
+            return false;
+        };
+        field.name.unquoted_string.is_some() && go_lowercase(&field.name.scalar_bytes()) == name
+    })
 }
 
 #[cfg(test)]

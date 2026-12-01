@@ -109,6 +109,8 @@ pub(crate) struct TargetShape {
     id: String,
     #[serde(rename = "type")]
     shape_type: String,
+    #[serde(rename = "sequenceRole", skip_serializing_if = "String::is_empty")]
+    sequence_role: String,
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     classes: GoSlice<String>,
     #[serde(rename = "motionScale", skip_serializing_if = "go_float_is_zero")]
@@ -200,6 +202,8 @@ pub(crate) struct TargetShape {
     label_position: Option<String>,
     #[serde(rename = "tooltipPosition", skip_serializing_if = "empty_string")]
     tooltip_position: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotation: Option<TargetAnnotation>,
     #[serde(rename = "zIndex")]
     z_index: i64,
     level: i64,
@@ -224,6 +228,12 @@ pub(crate) struct TargetShape {
 #[serde(default)]
 pub(crate) struct TargetConnection {
     id: String,
+    #[serde(rename = "sequenceNumber", skip_serializing_if = "is_zero_int")]
+    sequence_number: i64,
+    #[serde(rename = "sequenceNumberWidth", skip_serializing_if = "is_zero_int")]
+    sequence_number_width: i64,
+    #[serde(rename = "sequenceRole", skip_serializing_if = "String::is_empty")]
+    sequence_role: String,
     #[serde(rename = "motionClip", skip_serializing_if = "Option::is_none")]
     motion_clip: Option<Box<TargetMotionBox>>,
     #[serde(rename = "motionLabel", skip_serializing_if = "Option::is_none")]
@@ -295,8 +305,33 @@ pub(crate) struct TargetConnection {
     icon_position: Option<String>,
     #[serde(rename = "iconBorderRadius", skip_serializing_if = "go_float_is_zero")]
     icon_border_radius: GoFloat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotation: Option<TargetAnnotation>,
     #[serde(rename = "zIndex")]
     z_index: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct TargetAnnotation {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    label: String,
+    #[serde(rename = "labelWidth", skip_serializing_if = "i64_is_zero")]
+    label_width: i64,
+    #[serde(rename = "labelHeight", skip_serializing_if = "i64_is_zero")]
+    label_height: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    shape: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    position: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    stroke: String,
+    #[serde(rename = "fontColor", skip_serializing_if = "String::is_empty")]
+    font_color: String,
+    #[serde(skip_serializing_if = "GoSlice::is_empty")]
+    members: GoSlice<String>,
+    #[serde(skip_serializing_if = "GoSlice::is_empty")]
+    cues: GoSlice<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -810,6 +845,13 @@ impl TargetDiagram {
         config.animate_duration.filter(|duration| *duration > 0)
     }
 
+    /// Root `config.animateDuration`, when the exported diagram kept it.
+    pub fn animate_duration(&self) -> Option<i64> {
+        self.config
+            .as_ref()
+            .and_then(|config| config.animate_duration)
+    }
+
     /// The child boards of one wrapper (`layers`, `scenarios` or `steps`),
     /// in order and including nil entries.
     pub fn wrapper_boards(&self, wrapper: &str) -> &[Option<TargetDiagram>] {
@@ -872,6 +914,33 @@ impl TargetDiagram {
     ) -> Result<Vec<u8>, String> {
         let svg = d2svg::render_wasm(self, options, sketch, no_xml_tag, interval_ms, descendants)?;
         Ok(bundle_svg_images(&svg, &options.asset_data))
+    }
+
+    /// d2target.Shape.LabelTopLeft for a declaration-order shape.
+    /// Sequence captions use this instead of centering on the text grid.
+    pub fn shape_label_top_left(&self, index: usize) -> Option<(f64, f64)> {
+        let shape = self.shapes.as_deref()?.get(index)?;
+        let position = d2svg::label::Position::from_string(shape.label_position_str());
+        let outline = shape.geometry();
+        let bounds = if position.is_outside() || position.is_border() {
+            shape.outer_label_box(outline.get_box())
+        } else {
+            outline.get_inner_box()
+        };
+        let point = shape.label_top_left(position, &bounds);
+        Some((point.x, point.y))
+    }
+
+    /// d2target.Connection.GetLabelTopLeft when no icon is in flight.
+    /// Icon-animation clearance is not on this target yet.
+    pub fn connection_label_top_left(&self, index: usize) -> Option<(f64, f64)> {
+        let connection = self.connections.as_deref()?.get(index)?;
+        if let Some(label) = &connection.motion_label {
+            return Some((label.x as f64, label.y as f64));
+        }
+        connection
+            .try_get_label_top_left(&connection.route_points())
+            .map(|point| (point.x, point.y))
     }
 }
 

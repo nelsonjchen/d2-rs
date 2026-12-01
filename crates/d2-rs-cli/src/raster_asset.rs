@@ -373,6 +373,35 @@ fn hex_nibble(byte: u8) -> u8 {
     }
 }
 
+/// Watch-preview lookup after `html.UnescapeString`. HTTP and data URIs stay
+/// literal (`classifySource` returns before `PathUnescape`). A local reference
+/// decodes path escapes; `//` or `\\` after that decode is the encoded
+/// network-path error, not a snapshot miss.
+pub(super) enum PreviewLocal {
+    Literal,
+    Decoded(String),
+    EncodedNetwork(String),
+}
+
+pub(super) fn preview_local_reference(source: &str) -> PreviewLocal {
+    if has_http_asset_scheme(source)
+        || source
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return PreviewLocal::Literal;
+    }
+    match reference_local_path(source) {
+        ReferencePath::Raw => PreviewLocal::Literal,
+        ReferencePath::Decoded(path) => PreviewLocal::Decoded(path),
+        ReferencePath::EncodedNetwork => PreviewLocal::EncodedNetwork(source_error(
+            "classify source",
+            &display_source(source),
+            "encoded network-path references are unsupported",
+        )),
+    }
+}
+
 /// imageasset.New: BaseDir is filepath.Abs(filepath.Dir(inputPath)), or the
 /// working directory for stdin.
 pub(super) fn resolver_base(source_args: &[String]) -> PathBuf {

@@ -184,12 +184,16 @@ fn compute_rough_path_data(g: &Generator, drawable: &Drawable) -> Vec<String> {
         .collect()
 }
 
-/// sketch.go `compactPathData` (v0.10.1). Six fractional digits, trailing
-/// zeros dropped, a leading `0` before the decimal dropped, then the rough.js
-/// separators that a sign or command already delimits.
+/// sketch.go `compactPathData`: six fractional digits, trailing zeros and a
+/// trailing dot trimmed, a leading `0` before the decimal dropped, then
+/// command and sign separators collapsed. Rough emits only M, L and C.
 fn compact_path_data(path_data: &str) -> String {
+    compact_path_separators(&compact_path_floats(path_data))
+}
+
+fn compact_path_floats(path_data: &str) -> String {
     let bytes = path_data.as_bytes();
-    let mut data = String::with_capacity(path_data.len());
+    let mut out = String::with_capacity(path_data.len());
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -197,39 +201,68 @@ fn compact_path_data(path_data: &str) -> String {
             while i < bytes.len() && !bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            data.push_str(&path_data[start..i]);
+            out.push_str(&path_data[start..i]);
             continue;
         }
         let start = i;
+        i += 1;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
         if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-            let mut end = i + 1;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
+            i += 2;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
             }
-            // `.` is at `i`; keep at most six fractional digits, then trim.
-            let mut number = &path_data[start..(i + 7).min(end)];
-            number = number.trim_end_matches('0').trim_end_matches('.');
-            if let Some(rest) = number.strip_prefix("0.") {
-                data.push('.');
-                data.push_str(rest);
-            } else {
-                data.push_str(number);
-            }
-            i = end;
+            out.push_str(&compact_float_token(&path_data[start..i]));
+            continue;
+        }
+        out.push_str(&path_data[start..i]);
+    }
+    out
+}
+
+/// `floatRE` replacement: `number[:dot+7]`, trim trailing zeros and the dot,
+/// then drop a leading `0` before the decimal.
+fn compact_float_token(number: &str) -> String {
+    let dot = number.find('.').unwrap_or(number.len());
+    let end = (dot + 7).min(number.len());
+    let trimmed = number[..end].trim_end_matches('0').trim_end_matches('.');
+    if let Some(rest) = trimmed.strip_prefix("0.") {
+        return format!(".{rest}");
+    }
+    trimmed.to_owned()
+}
+
+/// `pathSeparators`: one left-to-right pass. The first listed pattern wins,
+/// and replacement text is not scanned again.
+fn compact_path_separators(data: &str) -> String {
+    const PATTERNS: &[(&str, &str)] = &[
+        (", -", "-"),
+        (", ", " "),
+        (" -", "-"),
+        (" M", "M"),
+        (" L", "L"),
+        (" C", "C"),
+    ];
+    let mut out = String::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        let rest = &data[i..];
+        if let Some((old, new)) = PATTERNS
+            .iter()
+            .copied()
+            .find(|(old, _)| rest.starts_with(old))
+        {
+            out.push_str(new);
+            i += old.len();
         } else {
-            data.push_str(&path_data[start..i]);
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
-    // strings.NewReplacer order: ", -", ", ", " -", " M", " L", " C".
-    data.replace(", -", "-")
-        .replace(", ", " ")
-        .replace(" -", "-")
-        .replace(" M", "M")
-        .replace(" L", "L")
-        .replace(" C", "C")
+    out
 }
 
 /// d2themes.ClampBorderRadius. Positive radii only reach the path helper.
@@ -1135,6 +1168,7 @@ mod tests {
         ] {
             assert_eq!(compact_path_data(input), want, "{input}");
         }
+        assert_eq!(compact_path_data("M1. 2.x .5"), "M1. 2.x .5");
     }
 
     #[test]
@@ -1196,5 +1230,81 @@ mod tests {
         assert!(svg.contains("PK\u{00B7}1"), "{svg}");
         assert!(svg.contains("PK\u{00B7}2"), "{svg}");
         assert!(!svg.contains("PK\u{00B7}3"), "{svg}");
+    }
+
+    #[test]
+    fn sequence_v2_rectangles_keep_border_radius() {
+        // d2svg.drawShape routes these types through the rectangle arm, so a
+        // sketch overlay and a static rect both keep rx. A checkpoint stays a
+        // square path and must not grow an rx rect.
+        use super::super::markdown::MarkdownRenderer;
+        use super::super::render::draw_shape;
+
+        let shape = |kind: &str| -> crate::target::TargetShape {
+            serde_json::from_value(serde_json::json!({
+                "type": kind,
+                "width": 120,
+                "height": 40,
+                "borderRadius": 8,
+                "fill": "#fff",
+                "stroke": "#000",
+                "opacity": 1
+            }))
+            .unwrap()
+        };
+        let mut markdown = MarkdownRenderer::new(None, None, None);
+        for kind in ["sequence-diagram", "edge-group", "actor-group", "actor"] {
+            let shape = shape(kind);
+            for sketch in [true, false] {
+                let mut body = String::new();
+                let mut appendix = String::new();
+                let mut defined = std::collections::BTreeSet::new();
+                draw_shape(
+                    &mut body,
+                    &mut appendix,
+                    "h",
+                    "h",
+                    &shape,
+                    sketch,
+                    None,
+                    &mut markdown,
+                    &mut defined,
+                    &[],
+                    false,
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                assert!(
+                    body.contains("<rect") && body.contains("rx=\""),
+                    "{kind} sketch={sketch}: {body}"
+                );
+            }
+        }
+        let mut body = String::new();
+        let mut appendix = String::new();
+        let mut defined = std::collections::BTreeSet::new();
+        draw_shape(
+            &mut body,
+            &mut appendix,
+            "h",
+            "h",
+            &shape("sequence-diagram-checkpoint"),
+            false,
+            None,
+            &mut markdown,
+            &mut defined,
+            &[],
+            false,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !body.contains("<rect"),
+            "checkpoint must stay a square path: {body}"
+        );
     }
 }

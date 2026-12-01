@@ -419,67 +419,274 @@ fn has_sequence_ancestor(compiler: &Compiler, field: IrNodeId) -> bool {
     false
 }
 
-/// Apply D2 v0.9.0's object-link validation before exposing links to the
-/// target. Remote links survive; local links survive only when they resolve
-/// to a different, existing board. Other relative keys are cleared by
-/// `validateBoardLinks` during upstream compilation.
+/// d2compiler.resolveBoardLink. Remote and restored file links are kept.
+/// A board path is kept only when it names a different board; a bare sibling
+/// name is kept unless that board exists.
 fn node_link_after_board_validation(
     compiler: &Compiler,
     root: IrNodeId,
     field: IrNodeId,
 ) -> Option<String> {
-    let value = property_text_inherited(compiler, field, &["link"])?;
-    if super::import_urls::is_remote(value.as_bytes()) {
-        return Some(value);
+    resolved_link(compiler, root, field, false)
+}
+fn link_primary(compiler: &Compiler, node: IrNodeId) -> Option<IrNodeId> {
+    if let Some(resolved) =
+        compiler.graph_scalar_inherited(node, &["link"], || class_maps(compiler, node))
+    {
+        return resolved;
     }
-    let Ok(key) = crate::parse_key(value.as_bytes()) else {
-        // The Go compiler leaves a link alone when ParseKey rejects it.
-        return Some(value);
-    };
-    let Some(parts) = key.string_ida() else {
-        return Some(value);
-    };
-    if parts.first().map(String::as_str) != Some("root") {
+    let direct = compiler.arena.map(node).and_then(|map| {
+        compiler
+            .graph_field(map, &["link"])
+            .and_then(|field| compiler.arena.primary(field))
+    });
+    if direct.is_some() {
+        return direct;
+    }
+    class_maps(compiler, node)
+        .iter()
+        .rev()
+        .copied()
+        .find_map(|map| {
+            compiler
+                .graph_field(map, &["link"])
+                .and_then(|field| compiler.arena.primary(field))
+        })
+}
+fn resolved_link(
+    compiler: &Compiler,
+    board: IrNodeId,
+    node: IrNodeId,
+    connection: bool,
+) -> Option<String> {
+    let primary = link_primary(compiler, node)?;
+    let IrNode::Scalar(scalar) = compiler.arena.node(primary) else {
         return None;
-    }
-    let mut document_root = root;
-    while !compiler.arena.root(document_root) {
-        let Some(parent) = compiler.arena.parent_map(document_root) else {
-            break;
-        };
-        document_root = parent;
-    }
-    // hasBoard walks the link's IDA by ScalarString, so a board named WIDTH
-    // stays WIDTH rather than the formatter's folded `width`.
-    match super::boards::resolve_board_parts(compiler, document_root, &parts[1..]) {
-        Some(_) if parts != go_graph_ida(compiler, document_root, root) => Some(value),
-        _ => None,
+    };
+    let value = scalar.value.scalar_string();
+    let source = scalar.board_link_source.as_deref();
+    let kind = super::boards::board_collection_kind(&compiler.arena, board);
+    match super::boards::resolve_board_link(compiler, board, kind, &value, source, connection) {
+        super::boards::BoardLinkDecision::Keep(text) => Some(text),
+        super::boards::BoardLinkDecision::DropSilent
+        | super::boards::BoardLinkDecision::DropWarn { .. } => None,
     }
 }
-
-/// d2graph.Graph.IDA (d2graph.go:94–151), which validateBoardLinks compares
-/// against a link's StringIDA to drop self links. It joins `root`, only the
-/// innermost board collection name, then every board name from the top: for
-/// `layers.x.steps.next` it is `root.steps.x.next`. Nested self links
-/// therefore survive, as they do upstream.
-fn go_graph_ida(compiler: &Compiler, document_root: IrNodeId, board: IrNodeId) -> Vec<String> {
-    let Some(target) = super::boards::board_targets(compiler, document_root)
-        .into_iter()
-        .find_map(|(target, node)| (node == board).then_some(target))
-        .filter(|target| !target.is_empty())
-    else {
-        return vec!["root".to_owned()];
-    };
-    let components = crate::parse_key(target.as_bytes())
-        .ok()
-        .and_then(|key| key.string_ida())
-        .unwrap_or_default();
-    let mut ida = vec!["root".to_owned()];
-    if components.len() >= 2 {
-        ida.push(components[components.len() - 2].clone());
+pub(super) struct BoardLinkWarning {
+    pub range: ast::Range,
+    pub message: String,
+    /// False for globs, class applications, and keys written inside a glob value.
+    /// `d2 validate` (CheckSourceWarnings) keeps only direct authored links.
+    pub authored: bool,
+}
+/// d2compiler.validateBoardLinks findings. Last write at a range wins, matching
+/// Go's findings map. Inherited copies therefore keep the descendant board's text.
+pub(super) fn board_link_warnings(compiler: &Compiler, root: IrNodeId) -> Vec<BoardLinkWarning> {
+    let _session = compiler.graph_field_session();
+    let mut found = Vec::new();
+    let mut boards = vec![root];
+    while let Some(board) = boards.pop() {
+        warn_board_objects(compiler, board, &mut found);
+        if let Some(legend) = legend_link_map(compiler, board) {
+            warn_object_map(compiler, board, legend, false, &mut found);
+        }
+        for kind in ["steps", "scenarios", "layers"] {
+            let Some(container) = unquoted_keyword_field(compiler, board, kind) else {
+                continue;
+            };
+            let Some(container_map) = compiler.arena.map(container) else {
+                continue;
+            };
+            let IrNode::Map(node) = compiler.arena.node(container_map) else {
+                continue;
+            };
+            let mut children = node.fields.clone().unwrap_or_default();
+            children.reverse();
+            for child in children {
+                if let Some(child_map) = compiler.arena.map(child) {
+                    boards.push(child_map);
+                }
+            }
+        }
     }
-    ida.extend(components.iter().skip(1).step_by(2).cloned());
-    ida
+    let mut last = HashMap::new();
+    let mut out = Vec::new();
+    for warning in found {
+        let key = (
+            warning.range.path.clone(),
+            warning.range.start.byte,
+            warning.range.end.byte,
+        );
+        if let Some(index) = last.get(&key).copied() {
+            out[index] = warning;
+        } else {
+            last.insert(key, out.len());
+            out.push(warning);
+        }
+    }
+    out
+}
+fn warn_board_objects(compiler: &Compiler, board: IrNodeId, found: &mut Vec<BoardLinkWarning>) {
+    warn_object_map(compiler, board, board, true, found);
+}
+fn warn_object_map(
+    compiler: &Compiler,
+    board: IrNodeId,
+    map: IrNodeId,
+    at_board_root: bool,
+    found: &mut Vec<BoardLinkWarning>,
+) {
+    let mut pending = vec![(map, at_board_root)];
+    while let Some((map, at_root)) = pending.pop() {
+        let IrNode::Map(node) = compiler.arena.node(map) else {
+            continue;
+        };
+        let fields = node.fields.clone().unwrap_or_default();
+        let edges = node.edges.clone().unwrap_or_default();
+        let mut children = Vec::new();
+        for field in fields {
+            if at_root && is_board_namespace_field(compiler, field) {
+                continue;
+            }
+            if is_metadata_field(compiler, field) {
+                continue;
+            }
+            consider_board_link(compiler, board, field, false, found);
+            if let Some(child) = compiler.arena.map(field) {
+                children.push(child);
+            }
+        }
+        for edge in edges {
+            consider_board_link(compiler, board, edge, true, found);
+            if let Some(child) = compiler.arena.map(edge) {
+                children.push(child);
+            }
+        }
+        pending.extend(children.into_iter().rev().map(|child| (child, false)));
+    }
+}
+fn consider_board_link(
+    compiler: &Compiler,
+    board: IrNodeId,
+    node: IrNodeId,
+    connection: bool,
+    found: &mut Vec<BoardLinkWarning>,
+) {
+    let Some(primary) = link_primary(compiler, node) else {
+        return;
+    };
+    let (value, source) = match compiler.arena.node(primary) {
+        IrNode::Scalar(scalar) => (
+            scalar.value.scalar_string(),
+            scalar.board_link_source.clone(),
+        ),
+        _ => return,
+    };
+    let kind = super::boards::board_collection_kind(&compiler.arena, board);
+    let super::boards::BoardLinkDecision::DropWarn { source } = super::boards::resolve_board_link(
+        compiler,
+        board,
+        kind,
+        &value,
+        source.as_deref(),
+        connection,
+    ) else {
+        return;
+    };
+    let Some(key) = compiler.arena.last_primary_key(primary) else {
+        return;
+    };
+    let authored = board_link_is_direct(compiler, node, primary, &key);
+    let (range, from) = {
+        let key = key.read();
+        let from = key
+            .value
+            .scalar_box()
+            .unbox()
+            .map(|child| String::from_utf8_lossy(&format::format(&child)).into_owned());
+        (key.range.clone(), from)
+    };
+    found.push(BoardLinkWarning {
+        range,
+        message: super::boards::unresolved_board_link_message(&source, kind, from.as_deref()),
+        authored,
+    });
+}
+fn board_link_is_direct(
+    compiler: &Compiler,
+    node: IrNodeId,
+    primary: IrNodeId,
+    key: &ast::Shared<ast::Key>,
+) -> bool {
+    if key.read().has_glob() {
+        return false;
+    }
+    let direct = compiler.arena.map(node).and_then(|map| {
+        compiler
+            .graph_field(map, &["link"])
+            .and_then(|field| compiler.arena.primary(field))
+    });
+    if direct != Some(primary) {
+        return false;
+    }
+    !link_from_glob(compiler, node)
+}
+fn link_from_glob(compiler: &Compiler, node: IrNodeId) -> bool {
+    if let IrNode::Edge(edge) = compiler.arena.node(node)
+        && edge.references.as_ref().is_some_and(|refs| {
+            refs.iter()
+                .any(|reference| reference.read().due_to_glob || reference.read().due_to_lazy_glob)
+        })
+    {
+        return true;
+    }
+    let Some(map) = compiler.arena.map(node) else {
+        return false;
+    };
+    let Some(field) = compiler.graph_field(map, &["link"]) else {
+        return false;
+    };
+    let IrNode::Field(holder) = compiler.arena.node(field) else {
+        return false;
+    };
+    holder.references.as_ref().is_some_and(|refs| {
+        refs.iter()
+            .any(|reference| reference.read().due_to_glob || reference.read().due_to_lazy_glob)
+    })
+}
+fn is_board_namespace_field(compiler: &Compiler, field: IrNodeId) -> bool {
+    let IrNode::Field(node) = compiler.arena.node(field) else {
+        return false;
+    };
+    matches!(
+        super::keyword(&node.name),
+        Some("layers" | "scenarios" | "steps" | "vars" | "classes")
+    )
+}
+fn unquoted_keyword_field(compiler: &Compiler, map: IrNodeId, name: &str) -> Option<IrNodeId> {
+    let IrNode::Map(node) = compiler.arena.node(map) else {
+        return None;
+    };
+    node.fields
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|&id| {
+            let IrNode::Field(field) = compiler.arena.node(id) else {
+                return false;
+            };
+            super::keyword(&field.name) == Some(name)
+        })
+}
+fn legend_link_map(compiler: &Compiler, board: IrNodeId) -> Option<IrNodeId> {
+    let vars = compiler
+        .arena
+        .get_field(board, &[ast::raw_string_box("vars", true)])?;
+    let vars_map = compiler.arena.map(vars)?;
+    let field = compiler
+        .arena
+        .get_field(vars_map, &[ast::raw_string_box("d2-legend", true)])?;
+    compiler.arena.map(field)
 }
 
 /// Return the display text pinned D2 derives for a link.
@@ -1352,6 +1559,160 @@ pub(super) fn image_shape_plan(
     }
 }
 
+/// Sequence-diagram and edge-group options that survive class inheritance
+/// and shape changes. The walk matches `image_shape_plan`: Go accumulates
+/// shape fields in `compileMapFields`, and a primary-order cutoff stands in
+/// for `ShapeOptionsAfterPrimary`.
+pub(super) struct SequenceShapePlan {
+    pub kind: Option<&'static str>,
+    pub shape: String,
+    pub fields: Vec<ImageShapeField>,
+}
+
+pub(super) fn sequence_shape_plan(
+    compiler: &Compiler,
+    map: IrNodeId,
+    classes: &[IrNodeId],
+) -> SequenceShapePlan {
+    let mut shape = String::new();
+    let mut fields = Vec::new();
+    for scope in classes.iter().copied().chain(std::iter::once(map)) {
+        let Some(field) = compiler.graph_field(scope, &["shape"]) else {
+            continue;
+        };
+        if !shape_field_is_map(compiler, field) {
+            if let Some(next) = shape_field_primary(compiler, field) {
+                if !shape.is_empty() && next != shape {
+                    fields.clear();
+                }
+                shape = next;
+            }
+            continue;
+        }
+        let next = shape_field_primary(compiler, field);
+        let changed = next
+            .as_ref()
+            .is_some_and(|next| !shape.is_empty() && next != &shape);
+        if let Some(next) = next {
+            if changed {
+                fields.clear();
+            }
+            shape = next;
+        }
+        if shape != "sequence-diagram" && shape != "edge-group" {
+            continue;
+        }
+        let cutoff = if changed {
+            shape_change_cutoff(compiler, field).or_else(|| shape_primary_order(compiler, field))
+        } else {
+            shape_change_cutoff(compiler, field)
+        };
+        fields.push(filter_shape_field(compiler, field, cutoff.as_ref()));
+    }
+    let kind = match shape.as_str() {
+        "sequence-diagram" => Some("sequence-diagram"),
+        "edge-group" => Some("edge-group"),
+        _ => None,
+    };
+    SequenceShapePlan {
+        kind,
+        shape,
+        fields,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SequenceShapeFlags {
+    pub numbered: bool,
+    pub mirrored: bool,
+    pub branched: bool,
+}
+
+pub(super) fn sequence_shape_flags(compiler: &Compiler, field: IrNodeId) -> SequenceShapeFlags {
+    let Some(map) = compiler.arena.map(field) else {
+        return SequenceShapeFlags::default();
+    };
+    let classes = class_maps(compiler, field);
+    flags_from_plan(compiler, &sequence_shape_plan(compiler, map, &classes))
+}
+
+pub(super) fn map_object_shape(compiler: &Compiler, map: IrNodeId, board: IrNodeId) -> String {
+    let classes = class_maps_at_root(compiler, map, board);
+    sequence_shape_plan(compiler, map, &classes).shape
+}
+
+pub(super) fn sequence_map_flags(
+    compiler: &Compiler,
+    map: IrNodeId,
+    board: IrNodeId,
+) -> SequenceShapeFlags {
+    let classes = class_maps_at_root(compiler, map, board);
+    flags_from_plan(compiler, &sequence_shape_plan(compiler, map, &classes))
+}
+
+pub(super) fn shape_field_branched(compiler: &Compiler, shape_field: IrNodeId) -> bool {
+    let Some(map) = compiler.arena.parent_map(shape_field) else {
+        return false;
+    };
+    let classes = compiler
+        .arena
+        .parent_field(shape_field)
+        .map(|field| class_maps(compiler, field))
+        .unwrap_or_default();
+    flags_from_plan(compiler, &sequence_shape_plan(compiler, map, &classes)).branched
+}
+
+fn flags_from_plan(compiler: &Compiler, plan: &SequenceShapePlan) -> SequenceShapeFlags {
+    let Some(kind) = plan.kind else {
+        return SequenceShapeFlags::default();
+    };
+    let mut flags = SequenceShapeFlags::default();
+    for shape_field in &plan.fields {
+        if !shape_field.edges.is_empty() {
+            continue;
+        }
+        for option in &shape_field.options {
+            let Some(name) = sequence_option_name(compiler, *option) else {
+                continue;
+            };
+            let value = sequence_option_is_true(compiler, *option);
+            match (kind, name.as_str()) {
+                ("sequence-diagram", "numbered") => flags.numbered = value,
+                ("sequence-diagram", "mirrored") => flags.mirrored = value,
+                ("edge-group", "branched") => flags.branched = value,
+                _ => {}
+            }
+        }
+    }
+    flags
+}
+
+fn sequence_option_name(compiler: &Compiler, field: IrNodeId) -> Option<String> {
+    let IrNode::Field(node) = compiler.arena.node(field) else {
+        return None;
+    };
+    String::from_utf8(d2_rs_core::ir::go_lowercase(
+        node.name.scalar_string().as_bytes(),
+    ))
+    .ok()
+}
+
+fn sequence_option_is_true(compiler: &Compiler, field: IrNodeId) -> bool {
+    let IrNode::Field(holder) = compiler.arena.node(field) else {
+        return false;
+    };
+    if holder.composite.is_some() {
+        return false;
+    }
+    let Some(primary) = holder.primary else {
+        return false;
+    };
+    let IrNode::Scalar(scalar) = compiler.arena.node(primary) else {
+        return false;
+    };
+    scalar.value.null.is_none() && scalar.value.scalar_string() == "true"
+}
+
 fn image_shape_src(compiler: &Compiler, field: IrNodeId) -> Option<String> {
     let map = compiler.arena.map(field)?;
     image_shape_plan(compiler, map, &class_maps(compiler, field)).src
@@ -1751,6 +2112,85 @@ mod arrowhead_graph_tests {
     }
 
     #[test]
+    fn sequence_shape_flags_follow_class_inheritance_and_shape_changes() {
+        // Pinned d2compiler/shape_options_override_test.go
+        // TestShapeSameTypeMergePreserved, and d2 v0.10.1 Compile:
+        // `numbered: null` deletes the field, so it does not clear a class
+        // flag; `numbered: false` does.
+        let cases = [
+            (
+                "x: {shape: sequence-diagram {numbered: true; mirrored: false}}\n",
+                true,
+                false,
+                false,
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram {numbered: true}}}\nx: {class: seq}\n",
+                true,
+                false,
+                false,
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram {numbered: true}}}\nx: {class: seq; shape: circle}\n",
+                false,
+                false,
+                false,
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram {numbered: true}}}\nx: {class: seq; shape: sequence-diagram {numbered: null; mirrored: true}}\n",
+                true,
+                true,
+                false,
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram {numbered: true}}}\nx: {class: seq; shape: sequence-diagram {mirrored: true}}\n",
+                true,
+                true,
+                false,
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram {numbered: true}}}\nx: {class: seq; shape: sequence-diagram {numbered: false}}\n",
+                false,
+                false,
+                false,
+            ),
+            (
+                "x: {shape: sequence-diagram {numbered: true; numbered: null}}\n",
+                false,
+                false,
+                false,
+            ),
+            (
+                "shape: sequence-diagram\nx: {shape: edge-group {branched: true}}\n",
+                false,
+                false,
+                true,
+            ),
+        ];
+        for (source, numbered, mirrored, branched) in cases {
+            let parsed = parse("validation.d2", source.as_bytes(), None);
+            assert!(parsed.error.is_none(), "{source}: {:?}", parsed.error);
+            let (compiler, root) = compile_ir(Shared::new(parsed.map)).unwrap();
+            let (graph, _, styles) = super::lower_graph_with_measurer_and_labels(
+                &compiler,
+                root,
+                &super::FallbackMeasurer,
+            )
+            .unwrap_or_else(|err| panic!("{source}: {err}"));
+            let (id, _) = graph
+                .nodes()
+                .find(|(_, node)| node.external_id == "x")
+                .unwrap_or_else(|| panic!("missing x in {source}"));
+            let style = styles
+                .get(&id)
+                .unwrap_or_else(|| panic!("missing style for {source}"));
+            assert_eq!(style.sequence_numbered, numbered, "{source}");
+            assert_eq!(style.sequence_mirrored, mirrored, "{source}");
+            assert_eq!(style.sequence_branched, branched, "{source}");
+        }
+    }
+
+    #[test]
     fn native_graph_allocates_adapter_ids_for_scopes_repeats_and_collisions() {
         let parsed = parse(
             "identity.d2",
@@ -2077,15 +2517,27 @@ mod inherited_link_tooltip_tests {
     }
 
     #[test]
-    fn nested_board_self_links_survive_like_go_graph_ida() {
-        // Reduced from upstream d2svg appendix `internal-links`. Go compares
-        // a link with Graph.IDA, which is `root.steps.x.next` for this step,
-        // so the step's own `root.layers.x.steps.next` link is kept.
+    fn nested_board_self_links_are_dropped_on_the_target_board() {
+        // d2compiler.resolveBoardLink drops a link whose target is the board
+        // being compiled. The parent layer keeps it; the step does not.
         let source = b"layers: {x: {next.link: steps.next; steps: {next: {hi}}}}\n";
         let parsed = parse("nested-self-link.d2", source, None);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
         let (compiler, root) = compile_ir(Shared::new(parsed.map)).unwrap();
         assert!(compiler.errors.is_empty(), "{:?}", compiler.errors);
+        let layer = crate::compiler::resolve_board_target(&compiler, root, "layers.x")
+            .expect("layer exists");
+        let (layer_graph, _, layer_styles) =
+            lower_graph_with_measurer_and_labels_theme(&compiler, layer, &fixed_measurement, false)
+                .unwrap();
+        let (layer_next, _) = layer_graph
+            .nodes()
+            .find(|(_, node)| node.external_id == "next")
+            .expect("layer link source is lowered");
+        assert_eq!(
+            layer_styles[&layer_next].link.as_deref(),
+            Some("root.layers.x.steps.next")
+        );
         let step = crate::compiler::resolve_board_target(&compiler, root, "layers.x.steps.next")
             .expect("step exists");
         let (graph, _, styles) =
@@ -2095,10 +2547,7 @@ mod inherited_link_tooltip_tests {
             .nodes()
             .find(|(_, node)| node.external_id == "next")
             .expect("inherited link source is lowered");
-        assert_eq!(
-            styles[&next_id].link.as_deref(),
-            Some("root.layers.x.steps.next")
-        );
+        assert_eq!(styles[&next_id].link, None);
     }
 }
 
@@ -5289,6 +5738,9 @@ fn lower_graph_in_class_context(
         if root_style != d2_rs_core::RootStyle::default() {
             graph.root_style = Some(root_style);
         }
+        if let Some(compiled) = super::annotation::compile_annotation(compiler, root, false) {
+            graph.root_annotation = Some(compiled.annotation);
+        }
     }
 
     let mut labels = BTreeMap::new();
@@ -5770,6 +6222,7 @@ fn lower_graph_in_class_context(
             };
             let (image_icon, image_fit, image_position) =
                 resolved_image_presentation(compiler, field);
+            let sequence_flags = sequence_shape_flags(compiler, field);
             styles.insert(
                 graph_id,
                 SourceNodeStyle {
@@ -5902,6 +6355,9 @@ fn lower_graph_in_class_context(
                     image_fit,
                     image_position,
                     icon_border_radius: source_icon_border_radius(compiler, field),
+                    sequence_numbered: sequence_flags.numbered,
+                    sequence_mirrored: sequence_flags.mirrored,
+                    sequence_branched: sequence_flags.branched,
                 },
             );
             let style = &styles[&graph_id];
@@ -5933,6 +6389,11 @@ fn lower_graph_in_class_context(
             graph_id,
             retain_source_projection,
         );
+        if let Some(map) = compiler.arena.map(field) {
+            if let Some(compiled) = super::annotation::compile_annotation(compiler, map, false) {
+                graph.node_annotations.insert(graph_id, compiled.annotation);
+            }
+        }
         if shape.as_deref() == Some("sequence_diagram") {
             graph.set_sequence_diagram(graph_id, true);
         }
@@ -6327,14 +6788,17 @@ fn lower_graph_in_class_context(
             graph.sequence_edge_lines.insert(graph_edge, line);
         }
         validation_edges[validation_index] = Some((edge, graph_edge));
-        graph.set_edge_link(
-            graph_edge,
-            property_text_inherited(compiler, edge, &["link"]),
-        );
+        let edge_link = resolved_link(compiler, root, edge, true);
+        graph.set_edge_link(graph_edge, edge_link.clone());
         graph.set_edge_tooltip(
             graph_edge,
             property_text_inherited(compiler, edge, &["tooltip"]),
         );
+        if let Some(map) = compiler.arena.map(edge) {
+            if let Some(compiled) = super::annotation::compile_annotation(compiler, map, true) {
+                graph.set_edge_annotation(graph_edge, Some(compiled.annotation));
+            }
+        }
         graph.set_edge_icon(
             graph_edge,
             property_text(compiler, edge, &["icon"]),
@@ -6536,7 +7000,7 @@ fn lower_graph_in_class_context(
             .as_ref()
             .or(primary_label_scalar.as_ref())
             .map(scalar_text)
-            .or_else(|| property_text_inherited(compiler, edge, &["link"]));
+            .or_else(|| edge_link.clone());
         if let Some(text) = edge_label_text.map(|text| {
             transform_with_theme(
                 text,
@@ -6893,8 +7357,72 @@ fn lower_graph_in_class_context(
     if legend_board.is_none() {
         graph.legend = lower_legend(compiler, root)?;
     }
+    finish_annotations(&mut graph, measurer);
     compiler.graph_check()?;
     Ok((graph, labels, styles))
+}
+
+fn finish_annotations(graph: &mut Graph, measurer: &dyn GraphMeasurer) {
+    if let Some(label) = graph
+        .root_annotation
+        .as_ref()
+        .and_then(|annotation| annotation.label.clone())
+    {
+        if let Some((text, cues)) = super::annotation::resolve_caption_cues(&label, |destination| {
+            caption_object_id(graph, destination)
+        }) {
+            if let Some(annotation) = graph.root_annotation.as_mut() {
+                annotation.text = Some(text);
+                annotation.cues = cues;
+            }
+        }
+    }
+    if let Some(annotation) = graph.root_annotation.as_mut() {
+        measure_annotation(annotation, 24, measurer);
+    }
+    let node_ids = graph.node_annotations.keys().copied().collect::<Vec<_>>();
+    for id in node_ids {
+        if let Some(annotation) = graph.node_annotations.get_mut(&id) {
+            measure_annotation(annotation, 16, measurer);
+        }
+    }
+    for annotation in graph.edge_annotations.iter_mut().flatten() {
+        measure_annotation(annotation, 16, measurer);
+    }
+}
+
+fn measure_annotation(
+    annotation: &mut d2_rs_core::GraphAnnotation,
+    font_size: u32,
+    measurer: &dyn GraphMeasurer,
+) {
+    let text = annotation.markdown().to_owned();
+    if text.is_empty() {
+        return;
+    }
+    let size = measurer.measure_markdown_label_at_size(&text, font_size);
+    if size.width.is_finite() && size.height.is_finite() {
+        annotation.label_width = Some(size.width.round() as i64);
+        annotation.label_height = Some(size.height.round() as i64);
+    }
+}
+
+fn caption_object_id(graph: &Graph, destination: &str) -> Option<String> {
+    let key = crate::parse_key(destination.as_bytes()).ok()?;
+    let parts = key
+        .path
+        .iter()
+        .flat_map(d2_rs_core::ast::SharedSlice::iter)
+        .filter_map(|slot| slot.read().as_ref().map(|part| part.read().scalar_string()))
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return None;
+    }
+    let plain = parts.join(".");
+    graph.nodes().find_map(|(_, node)| {
+        (node.external_id == plain || node.external_id == destination)
+            .then(|| node.external_id.clone())
+    })
 }
 
 fn edge_reference_position(compiler: &Compiler, edge: IrNodeId) -> Option<ast::Position> {
@@ -6987,22 +7515,30 @@ mod authored_geometry_handoff_contract {
 
     #[test]
     fn rejected_board_links_are_absent_from_compiler_records() {
-        // Reduced from TestCompile/link-board-not-found-1. The same source
-        // validation clears links back to the object's own board.
-        for source in ["x.link: layers.missing", "x.link: root", "x.link: relative"] {
+        // Reduced from TestCompile/link-board-not-found-1. Root self-links and
+        // missing board paths are cleared. A bare relative file is kept.
+        for source in ["x.link: layers.missing", "x.link: root"] {
             let parsed = parse("link-record.d2", source.as_bytes(), None);
             let (compiler, root) = compile_ir(Shared::new(parsed.map)).unwrap();
             let (graph, _, styles) =
                 lower_graph_with_measurer_and_labels(&compiler, root, &|_: &str| Size::default())
                     .unwrap();
             let id = graph.nodes().next().unwrap().0;
-            assert!(styles[&id].link.is_none());
+            assert!(styles[&id].link.is_none(), "{source}");
             assert!(
                 graph.source_metadata.as_ref().unwrap().objects[&id].value["attributes"]
                     .get("link")
-                    .is_none()
+                    .is_none(),
+                "{source}"
             );
         }
+        let parsed = parse("link-record.d2", b"x.link: relative", None);
+        let (compiler, root) = compile_ir(Shared::new(parsed.map)).unwrap();
+        let (graph, _, styles) =
+            lower_graph_with_measurer_and_labels(&compiler, root, &|_: &str| Size::default())
+                .unwrap();
+        let id = graph.nodes().next().unwrap().0;
+        assert_eq!(styles[&id].link.as_deref(), Some("relative"));
         let parsed = parse("link-record.d2", b"x.link: https://example.com", None);
         let (compiler, root) = compile_ir(Shared::new(parsed.map)).unwrap();
         let graph = lower_graph(&compiler, root).unwrap();

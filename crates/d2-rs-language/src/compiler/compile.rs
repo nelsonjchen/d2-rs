@@ -452,6 +452,7 @@ impl Compiler {
             Node::Edge(e) => e.primary = Some(scalar),
             _ => unreachable!(),
         }
+        self.note_warning_field(field);
         if !self.is_shape_option_field(field)
             || old_order.is_some_and(|previous| order.before(&previous))
         {
@@ -690,12 +691,15 @@ impl Compiler {
                 .insert(Some(field), Node::Array(Array::default()));
             self.compile_array(id, array, context.read().scope_ast.clone().unwrap());
             let order = self.assignment_order();
-            let Node::Field(f) = self.arena.node_mut(field) else {
-                unreachable!()
-            };
-            f.composite = Some(id);
-            f.composite_order = order.clone();
-            f.map_reset = order;
+            {
+                let Node::Field(f) = self.arena.node_mut(field) else {
+                    unreachable!()
+                };
+                f.composite = Some(id);
+                f.composite_order = order.clone();
+                f.map_reset = order;
+            }
+            self.note_warning_field(field);
         } else if let Some(map) = value.map {
             let order = self.assignment_order();
             let Node::Field(f) = self.arena.node_mut(field) else {
@@ -733,7 +737,7 @@ impl Compiler {
             if f.name.unquoted_string.is_some()
                 && d2_rs_core::ir::go_lowercase(&f.name.scalar_bytes()) == b"link"
             {
-                self.compile_link(field, &context)
+                self.compile_link(field, context.read().scope_map.unwrap());
             }
         }
     }
@@ -895,46 +899,68 @@ impl Compiler {
     }
 }
 impl Compiler {
-    fn compile_link(&mut self, field: NodeId, context: &Shared<RefContext>) {
-        let value = context
-            .read()
-            .key
-            .as_ref()
-            .unwrap()
-            .read()
-            .value
-            .scalar_box()
-            .scalar_bytes();
-        let Ok(link) = crate::parse_key(&value) else {
+    pub(super) fn compile_resolved_link(&mut self, node: NodeId) {
+        let Node::Field(field) = self.arena.node(node) else {
             return;
         };
-        let mut scope =
-            crate::ir::ida(&self.arena, context.read().scope_map.unwrap()).unwrap_or_default();
-        let mut link = link.ida().unwrap_or_default();
-        if scope.is_empty() || link.is_empty() {
+        if field.name.unquoted_string.is_none()
+            || d2_rs_core::ir::go_lowercase(&field.name.scalar_bytes()) != b"link"
+        {
             return;
         }
-        let bytes = |p: &Option<ast::Child>| ast::ScalarBox::from_child(p.clone()).scalar_bytes();
-        let unquoted = |p: &Option<ast::Child>| matches!(p, Some(ast::Child::Unquoted(_)));
-        let board = |p: &Option<ast::Child>| {
-            [b"layers".as_slice(), b"scenarios", b"steps"]
-                .iter()
-                .any(|b| equal_fold(&bytes(p), b))
+        let scope = field
+            .references
+            .as_ref()
+            .and_then(|references| references.last())
+            .and_then(|reference| reference.read().context.as_ref().cloned())
+            .and_then(|context| context.read().scope_map)
+            .unwrap_or_else(|| self.arena.root_map(node));
+        self.compile_link(node, scope);
+    }
+    fn compile_link(&mut self, field: NodeId, scope_map: NodeId) {
+        let Some(primary) = self.arena.primary(field) else {
+            return;
         };
-        if !unquoted(&link[0]) || (!board(&link[0]) && bytes(&link[0]) != b"_") {
+        let (bytes, source) = {
+            let Node::Scalar(scalar) = self.arena.node(primary) else {
+                return;
+            };
+            if super::substitutions::scalar_has_substitution(&scalar.value) {
+                return;
+            }
+            (scalar.value.scalar_bytes(), scalar.value.scalar_string())
+        };
+        let Ok(link) = crate::parse_key(&bytes) else {
+            return;
+        };
+        let mut scope = crate::ir::ida(&self.arena, scope_map).unwrap_or_default();
+        let mut link = link.ida().unwrap_or_default();
+        if scope.is_empty() || link.is_empty() || !unquoted_part(&link[0]) {
+            return;
+        }
+        let head = part_bytes(&link[0]);
+        if head == b"root" {
+            // root.html is a file. root and root.layers.html address a board.
+            let explicit = link.len() == 1 || link.get(1).is_some_and(board_keyword_part);
+            if explicit {
+                self.rewrite_board_link(primary, source, &link);
+            }
+            return;
+        }
+        if !board_keyword_part(&link[0]) && head != b"_" {
             return;
         }
         for i in (1..scope.len()).rev() {
-            if unquoted(&scope[i - 1]) && board(&scope[i - 1]) {
+            if board_keyword_part(&scope[i - 1]) {
                 scope.truncate(i + 1);
                 break;
             }
-            if unquoted(&scope[i - 1]) && bytes(&scope[i - 1]) == b"root" {
+            if unquoted_part(&scope[i - 1]) && part_bytes(&scope[i - 1]) == b"root" {
                 scope.truncate(i);
                 break;
             }
         }
-        while !link.is_empty() && unquoted(&link[0]) && bytes(&link[0]) == b"_" {
+        while !link.is_empty() && unquoted_part(&link[0]) && part_bytes(&link[0]) == b"_" {
             if scope.len() < 2 {
                 break;
             }
@@ -944,18 +970,36 @@ impl Compiler {
         if scope.is_empty() {
             scope.push(Some(ast::Child::Unquoted(Shared::new(
                 ast::UnquotedString::flat("root"),
-            ))))
+            ))));
         }
         scope.extend(link);
-        let value = format_board_path(&scope);
-        let scalar = self.arena.primary(field).unwrap();
-        let Node::Scalar(s) = self.arena.node_mut(scalar) else {
+        self.rewrite_board_link(primary, source, &scope);
+    }
+    fn rewrite_board_link(&mut self, primary: NodeId, source: String, path: &[Option<ast::Child>]) {
+        let value = format_board_path(path);
+        let Node::Scalar(scalar) = self.arena.node_mut(primary) else {
             unreachable!()
         };
-        s.value = ast::ScalarBox::from_child(Some(ast::Child::Unquoted(Shared::new(
+        scalar.board_link_source = Some(source);
+        scalar.value = ast::ScalarBox::from_child(Some(ast::Child::Unquoted(Shared::new(
             ast::UnquotedString::flat(value),
         ))));
     }
+}
+fn unquoted_part(part: &Option<ast::Child>) -> bool {
+    matches!(part, Some(ast::Child::Unquoted(_)))
+}
+fn part_bytes(part: &Option<ast::Child>) -> Vec<u8> {
+    ast::ScalarBox::from_child(part.clone()).scalar_bytes()
+}
+fn board_keyword_part(part: &Option<ast::Child>) -> bool {
+    if !unquoted_part(part) {
+        return false;
+    }
+    matches!(
+        go_lowercase(&part_bytes(part)).as_slice(),
+        b"layers" | b"scenarios" | b"steps"
+    )
 }
 
 /// d2ir formatBoardPath: `root` and leading underscores locate the board

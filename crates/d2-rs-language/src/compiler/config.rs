@@ -120,10 +120,10 @@ fn valid_theme_color(value: &str) -> bool {
             .any(|name| name.eq_ignore_ascii_case(value))
 }
 
-/// d2target.ValidateAnimateProgressColor. Empty is valid there; the config
-/// arm rejects an empty value before calling this.
-fn validate_animate_progress_color(paint: &str) -> Result<(), String> {
-    if is_color_hex(paint) {
+/// d2target.ValidateAnimateProgressColor. Empty is unset. `transparent` and
+/// `currentcolor` are theme colors, not opaque progress paints.
+pub fn validate_animate_progress_color(paint: &str) -> Result<(), String> {
+    if paint.is_empty() || is_color_hex(paint) {
         return Ok(());
     }
     let name = paint.to_ascii_lowercase();
@@ -756,4 +756,30 @@ fn config_key_range(compiler: &Compiler, field: NodeId) -> Option<d2_rs_core::as
         .last_ref(field)
         .and_then(|reference| reference.ast())
         .map(|node| node.range())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animate_progress_color_matches_d2target_validation() {
+        for paint in ["", "#abc", "#AABBCC", "Red", "darkgray"] {
+            assert_eq!(validate_animate_progress_color(paint), Ok(()), "{paint}");
+        }
+        assert_eq!(
+            validate_animate_progress_color("transparent").unwrap_err(),
+            "expected an opaque named color or a hex color (#RGB or #RRGGBB), got \"transparent\""
+        );
+        assert_eq!(
+            validate_animate_progress_color("currentcolor").unwrap_err(),
+            "expected an opaque named color or a hex color (#RGB or #RRGGBB), got \"currentcolor\""
+        );
+        assert_eq!(
+            validate_animate_progress_color("a\"b").unwrap_err(),
+            "expected an opaque named color or a hex color (#RGB or #RRGGBB), got \"a\\\"b\""
+        );
+        assert!(validate_animate_progress_color("#abcd").is_err());
+        assert!(validate_animate_progress_color("nope").is_err());
+    }
 }

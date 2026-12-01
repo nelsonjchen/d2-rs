@@ -653,7 +653,7 @@ if (JSON.parse(runtime.getParentID()).error?.message !== "missing id argument" |
     JSON.parse(runtime.decode()).error?.message !== "missing script argument") {
   throw new Error("legacy helper missing-argument messages diverged from v0.9.0");
 }
-if (runtime.version() !== "v0.10.0" || runtime.jsVersion() !== "HEAD") {
+if (runtime.version() !== "v0.10.1" || runtime.jsVersion() !== "HEAD") {
   throw new Error("version exports did not report pinned compatibility versions");
 }
 

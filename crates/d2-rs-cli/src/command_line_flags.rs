@@ -152,6 +152,28 @@ vec![
         default_env: "".into(),
     },
     Flag {
+        kind: "Bool".into(),
+        env: "D2_ANIMATE_PROGRESS".into(),
+        name: "animate-progress".into(),
+        short: "".into(),
+        // main.go overwrites DefValue when the environment variable is unset.
+        // pflag help prints that string, not the false registration default.
+        default: "on with a positive animate-interval".into(),
+        usage: "show playback progress along the bottom of animated SVG, GIF, MP4, and WebM exports. Also configurable through vars.d2-config.animate-progress.".into(),
+        hidden: false,
+        default_env: "".into(),
+    },
+    Flag {
+        kind: "String".into(),
+        env: "D2_ANIMATE_PROGRESS_COLOR".into(),
+        name: "animate-progress-color".into(),
+        short: "".into(),
+        default: "".into(),
+        usage: "fill color for elapsed playback time (an opaque named color, #RGB, or #RRGGBB). Defaults to the inverse background color, with a black or white fallback for contrast. Also configurable through vars.d2-config.animate-progress-color.".into(),
+        hidden: false,
+        default_env: "".into(),
+    },
+    Flag {
         kind: "Int64".into(),
         env: "D2_TIMEOUT".into(),
         name: "timeout".into(),

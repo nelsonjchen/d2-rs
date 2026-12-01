@@ -183,9 +183,15 @@ impl Builder<'_> {
                     stroke,
                 })),
             )),
-            SHAPE_RECTANGLE | SHAPE_SQUARE | SHAPE_SEQUENCE_DIAGRAM | SHAPE_HIERARCHY | ""
-                if drawing_outline(s) =>
-            {
+            SHAPE_RECTANGLE
+            | SHAPE_SQUARE
+            | SHAPE_SEQUENCE_DIAGRAM
+            | "sequence-diagram"
+            | "edge-group"
+            | "actor-group"
+            | "actor"
+            | SHAPE_HIERARCHY
+            | "" if drawing_outline(s) => {
                 nodes.push(node(
                     "",
                     Some(Primitive::Rect(Rect {
@@ -208,7 +214,15 @@ impl Builder<'_> {
                     ));
                 }
             }
-            SHAPE_RECTANGLE | SHAPE_SQUARE | SHAPE_SEQUENCE_DIAGRAM | SHAPE_HIERARCHY | "" => {
+            SHAPE_RECTANGLE
+            | SHAPE_SQUARE
+            | SHAPE_SEQUENCE_DIAGRAM
+            | "sequence-diagram"
+            | "edge-group"
+            | "actor-group"
+            | "actor"
+            | SHAPE_HIERARCHY
+            | "" => {
                 let radius = clamp_border_radius(s.border_radius as f64, b.width, b.height);
                 nodes.push(node(
                     "",

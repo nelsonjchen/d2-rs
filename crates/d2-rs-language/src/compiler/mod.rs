@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Compiler internals translated from pinned d2ir. The complete Compile entry
 //! point remains incomplete; fields, edges, boards and lazy replay are connected.
+mod annotation;
 mod arrays;
 mod arrowhead_validation;
 mod boards;
@@ -32,6 +33,7 @@ mod master_internal;
 mod near_validation;
 mod recursive_edge_selector;
 mod scheduler;
+mod sequence_diagrams;
 mod source_graph;
 mod source_warnings;
 pub use source_warnings::SourceWarning;
@@ -59,7 +61,9 @@ pub use compile::{
     compile_ir_with_context, compile_ir_with_import_resolver, compile_ir_with_imports,
     compile_ir_with_limits, compile_ir_with_options, compile_ir_with_source_animation,
 };
-pub use config::{DiagramConfig, extract_config, extract_config_checked};
+pub use config::{
+    DiagramConfig, extract_config, extract_config_checked, validate_animate_progress_color,
+};
 use d2_rs_core::{ast::Shared, ir::*};
 pub use fields::{FieldQuery, FieldQueryResult};
 pub use graph::{
@@ -174,6 +178,13 @@ pub struct Compiler {
     replaying_spread_globs: bool,
     field_order: u64,
     shape_changes: Vec<(NodeId, NodeId, NodeId, FieldOrder)>,
+    // Shape, constraint, and link fields noted during compile. Ordinary
+    // diagrams never walk the IR again to rediscover them. Imports and
+    // spreads copy nodes without that note, so they keep the full walk.
+    warning_shape_fields: Vec<NodeId>,
+    warning_constraint_fields: Vec<NodeId>,
+    saw_link_field: bool,
+    warning_walk_needed: bool,
     // Go hasEdgePropertyGlob and spreadRuleCopies (d2ir/spread_edge_rules.go).
     has_edge_property_glob: bool,
     spread_rule_copies: HashMap<(NodeId, GlobId), GlobId>,

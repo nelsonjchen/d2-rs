@@ -4,7 +4,7 @@ use d2_rs_language::compiler::DiagramConfig;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-pub(super) const FIELDS: [&str; 15] = [
+pub(super) const FIELDS: [&str; 17] = [
     "pad",
     "sketch",
     "center",
@@ -16,6 +16,11 @@ pub(super) const FIELDS: [&str; 15] = [
     "forceAppendix",
     "target",
     "animateInterval",
+    // d2js RenderOptions order. The boolean is always present (nil -> null).
+    // The color is omitempty. Source fill waits until the compiler accepts
+    // animate-progress; applyConfigs only copies a set config pointer.
+    "animateProgress",
+    "animateProgressColor",
     "salt",
     "noXMLTag",
     "ascii",
@@ -51,12 +56,25 @@ fn overrides(supplied: Option<&Value>, source: Option<&BTreeMap<String, String>>
     .into()
 }
 
+fn nonempty_progress_color(value: Option<&Value>) -> Option<Value> {
+    value
+        .and_then(Value::as_str)
+        .filter(|color| !color.is_empty())
+        .map(|color| Value::String(color.to_owned()))
+}
+
 pub(super) fn project(
     options: &Map<String, Value>,
     config: Option<&DiagramConfig>,
 ) -> Map<String, Value> {
     let mut output = Map::with_capacity(FIELDS.len());
     for field in FIELDS {
+        if field == "animateProgressColor" {
+            if let Some(color) = nonempty_progress_color(options.get(field)) {
+                output.insert(field.to_owned(), color);
+            }
+            continue;
+        }
         let requested = options.get(field);
         let value = match field {
             "themeOverrides" => overrides(requested, config.map(|config| &config.theme_overrides)),
@@ -100,11 +118,13 @@ fn project_with_defaults(
 ) -> Map<String, Value> {
     let mut output: Map<String, Value> = FIELDS
         .into_iter()
-        .map(|key| {
-            (
-                key.to_owned(),
-                options.get(key).cloned().unwrap_or(Value::Null),
-            )
+        .filter_map(|key| {
+            let value = options.get(key).cloned().unwrap_or(Value::Null);
+            // Map::remove is swap_remove and would reorder the tail.
+            if key == "animateProgressColor" && nonempty_progress_color(Some(&value)).is_none() {
+                return None;
+            }
+            Some((key.to_owned(), value))
         })
         .collect();
     // Compile forwards only these render values to d2lib. Configuration fills

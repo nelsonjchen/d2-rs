@@ -345,6 +345,30 @@ pub(crate) fn render_validated(
         inline_theme,
     );
     markdown.set_custom_fonts(&opts.custom_fonts);
+    let mut wire_segments = Vec::new();
+    let mut edge_blocked = Vec::new();
+    if !share_themes.is_empty() {
+        edge_blocked = crossings.iter().map(|gaps| !gaps.is_empty()).collect();
+        for connection in connections {
+            let mut segments = Vec::new();
+            if connection
+                .route
+                .as_ref()
+                .is_some_and(|route| route.len() >= 2)
+            {
+                let path = connection_path(connection, &id_to_shape);
+                super::shared_stroke::collect_wire_segments(&path, &mut segments);
+            }
+            wire_segments.push(segments);
+        }
+    }
+    let (border_plans, border_owned) = super::shared_stroke::shape_border_plans(
+        shapes,
+        connections,
+        &share_themes,
+        &wire_segments,
+        &edge_blocked,
+    );
     for object in &objects {
         let label_mask = match object {
             Object::Connection(index, c) => draw_connection(
@@ -361,19 +385,28 @@ pub(crate) fn render_validated(
                 inline_theme,
                 &mut markdown,
                 opts.master_id.is_empty(),
+                true,
+                border_owned.get(*index).copied().unwrap_or(false),
             )?,
-            Object::Shape(s) => draw_shape(
-                &mut buf,
-                &mut appendix_buf,
-                &diagram_hash,
-                &isolated_diagram_hash,
-                s,
-                sketch,
-                inline_theme,
-                &mut markdown,
-                &mut defined,
-                &share_themes,
-            )?,
+            Object::Shape(s) => {
+                let plan = border_plans.get(s.id.as_str());
+                draw_shape(
+                    &mut buf,
+                    &mut appendix_buf,
+                    &diagram_hash,
+                    &isolated_diagram_hash,
+                    s,
+                    sketch,
+                    inline_theme,
+                    &mut markdown,
+                    &mut defined,
+                    &share_themes,
+                    plan.is_some_and(|plan| plan.hide),
+                    plan.and_then(|plan| plan.region.as_ref()),
+                    plan.and_then(|plan| plan.residual.as_ref()),
+                    plan.map(|plan| plan.contours.as_slice()).unwrap_or(&[]),
+                )?
+            }
         };
         if !label_mask.is_empty() {
             label_masks.push(label_mask);
@@ -1202,7 +1235,7 @@ fn base64_class(id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE.encode(escape_text(id))
 }
 
-fn font_class(family: &str, bold: bool, italic: bool, underline: bool) -> String {
+pub(super) fn font_class(family: &str, bold: bool, italic: bool, underline: bool) -> String {
     let mut class = if family == "mono" {
         "text-mono".to_owned()
     } else {
@@ -1313,6 +1346,8 @@ pub(crate) fn draw_connection(
     theme: Option<&Theme>,
     markdown: &mut super::markdown::MarkdownRenderer<'_>,
     compact_markers: bool,
+    board_mask: bool,
+    hide_shaft: bool,
 ) -> Result<String, String> {
     let resolved = with_connection_gradient_angles(c);
     let c = resolved.as_ref();
@@ -1489,15 +1524,34 @@ pub(crate) fn draw_connection(
     if let Some(index) = crossing_index {
         write!(w, r#"<g mask="url(#crossings-{diagram_hash}-{index})">"#).unwrap();
     }
-    let mask = format!(r#"mask="url(#{diagram_hash})""#);
+    let mask = if board_mask {
+        format!(r#"mask="url(#{diagram_hash})""#)
+    } else {
+        String::new()
+    };
     let animated_class = if c.animated {
         " animated-connection"
     } else {
         ""
     };
     let both_or_neither = (c.dst_arrow == "none") == (c.src_arrow == "none");
+    // Go appends marker attributes, then pathAttrs. stroke-opacity is the last
+    // pathAttr, so it follows the markers and the board mask.
+    let with_hidden_shaft = |mut attributes: String| {
+        if hide_shaft {
+            if !attributes.is_empty() && !attributes.ends_with(' ') {
+                attributes.push(' ');
+            }
+            attributes.push_str(r#"stroke-opacity="0""#);
+        }
+        attributes
+    };
     if sketch {
-        let attributes = super::markup::parse_attributes(&mask)?;
+        let attributes = if mask.is_empty() {
+            Vec::new()
+        } else {
+            super::markup::parse_attributes(&mask)?
+        };
         w.push_str(&super::sketch::connection_with_paint(
             c,
             &path,
@@ -1522,7 +1576,7 @@ pub(crate) fn draw_connection(
         el1.stroke = stroke.to_owned();
         el1.class_name = format!("connection{animated_class}");
         el1.style = c.css_style() + "animation-direction: reverse;";
-        el1.attributes = format!("{marker_start}{mask}");
+        el1.attributes = with_hidden_shaft(format!("{marker_start}{mask}"));
         w.push_str(&el1.render());
         let mut el2 = ThemableElement::new("path", theme);
         el2.d = path2;
@@ -1530,7 +1584,7 @@ pub(crate) fn draw_connection(
         el2.stroke = stroke.to_owned();
         el2.class_name = format!("connection{animated_class}");
         el2.style = c.css_style();
-        el2.attributes = format!("{marker_end}{mask}");
+        el2.attributes = with_hidden_shaft(format!("{marker_end}{mask}"));
         w.push_str(&el2.render());
     } else {
         let mut el = ThemableElement::new("path", theme);
@@ -1539,7 +1593,7 @@ pub(crate) fn draw_connection(
         el.stroke = stroke.to_owned();
         el.class_name = format!("connection{animated_class}");
         el.style = c.css_style();
-        el.attributes = format!("{marker_start}{marker_end}{mask}");
+        el.attributes = with_hidden_shaft(format!("{marker_start}{marker_end}{mask}"));
         w.push_str(&el.render());
     }
     if crossing_index.is_some() {
@@ -1904,6 +1958,10 @@ pub(crate) fn draw_shape(
     markdown: &mut super::markdown::MarkdownRenderer<'_>,
     defined: &mut BTreeSet<String>,
     share_themes: &[Theme],
+    hide_stroke: bool,
+    region: Option<&super::shared_stroke::RectRegion>,
+    residual: Option<&super::shared_stroke::ResidualBorder>,
+    contours: &[Option<super::shared_stroke::ResidualBorder>],
 ) -> Result<String, String> {
     let resolved = with_shape_gradient_angles(s);
     let s = resolved.as_ref();
@@ -1990,9 +2048,25 @@ pub(crate) fn draw_shape(
                     super::sketch::table(s)?
                 });
             } else if s.shape_type == "class" {
-                super::classtable::draw_class(w, resource_hash, s, theme, defined, share_themes)?;
+                super::classtable::draw_class(
+                    w,
+                    resource_hash,
+                    s,
+                    theme,
+                    defined,
+                    share_themes,
+                    residual,
+                )?;
             } else {
-                super::classtable::draw_table(w, resource_hash, s, theme, defined, share_themes)?;
+                super::classtable::draw_table(
+                    w,
+                    resource_hash,
+                    s,
+                    theme,
+                    defined,
+                    share_themes,
+                    residual,
+                )?;
             }
             add_appendix_items(appendix, diagram_hash, s, sh.as_ref(), markdown)?;
             w.push_str("</g>");
@@ -2057,6 +2131,24 @@ pub(crate) fn draw_shape(
                 }
                 if sketch {
                     w.push_str(&super::sketch::oval(s, resource_hash)?);
+                } else if let Some(residual) = residual {
+                    let mut el = ThemableElement::new("ellipse", theme);
+                    el.rx = width / 2.;
+                    el.ry = height / 2.;
+                    el.cx = tl.x + el.rx;
+                    el.cy = tl.y + el.ry;
+                    el.fill.clone_from(&fill);
+                    el.stroke.clone_from(&stroke);
+                    el.fill_pattern = fill_pattern.to_owned();
+                    el.class_name = "shape".into();
+                    el.style.clone_from(&style);
+                    w.push_str(&super::shared_stroke::paint_bordered_shape(
+                        &el,
+                        residual,
+                        s,
+                        resource_hash,
+                        theme,
+                    ));
                 } else {
                     w.push_str(&render_oval(
                         tl,
@@ -2071,7 +2163,8 @@ pub(crate) fn draw_shape(
                 }
             }
         }
-        "rectangle" | "sequence_diagram" | "hierarchy" | "" => {
+        "rectangle" | "sequence_diagram" | "sequence-diagram" | "edge-group" | "actor-group"
+        | "actor" | "hierarchy" | "" => {
             let border_radius = if s.border_radius != 0 {
                 s.border_radius as f64
             } else {
@@ -2096,8 +2189,8 @@ pub(crate) fn draw_shape(
                     let mut contour = ThemableElement::new("path", theme);
                     contour.d = d;
                     contour.fill = "none".into();
-                    contour.stroke = stroke;
-                    contour.style = style;
+                    contour.stroke.clone_from(&stroke);
+                    contour.style.clone_from(&style);
                     w.push_str(&contour.render());
                 }
             } else if s.three_dee {
@@ -2126,10 +2219,24 @@ pub(crate) fn draw_shape(
                         w.push_str(&super::sketch::rect(s, resource_hash)?);
                     } else {
                         let mut el = rect(x, y, width, height, &fill, fill_pattern);
-                        if border_label {
-                            el.set_mask_url(resource_hash);
+                        if let Some(residual) = residual {
+                            w.push_str(&super::shared_stroke::paint_bordered_shape(
+                                &el,
+                                residual,
+                                s,
+                                resource_hash,
+                                theme,
+                            ));
+                        } else {
+                            if hide_stroke {
+                                el.fill_pattern.clear();
+                                el.add_attributes([super::markup::attr("stroke-opacity", "0")]);
+                            }
+                            if border_label {
+                                el.set_mask_url(resource_hash);
+                            }
+                            w.push_str(&el.render());
                         }
-                        w.push_str(&el.render());
                     }
                 } else {
                     if s.multiple {
@@ -2198,9 +2305,23 @@ pub(crate) fn draw_shape(
                 if border_label && s.shape_type != "hexagon" {
                     el.set_mask_url(resource_hash);
                 }
-                for d in sh.get_svg_path_data() {
-                    el.d = d;
-                    w.push_str(&el.render());
+                let paths = sh.get_svg_path_data();
+                for (index, d) in paths.iter().enumerate() {
+                    el.d.clone_from(d);
+                    let border = if index == 0 {
+                        residual
+                    } else {
+                        contours.get(index).and_then(|item| item.as_ref())
+                    };
+                    if let Some(border) = border {
+                        // Custom contours pass a nil rect, so this is the path
+                        // fallback. Scope is unused unless cuts are present.
+                        w.push_str(&super::shared_stroke::paint_bordered_shape(
+                            &el, border, s, "", theme,
+                        ));
+                    } else {
+                        w.push_str(&el.render());
+                    }
                 }
             }
         }
@@ -2312,6 +2433,15 @@ pub(crate) fn draw_shape(
     }
     add_appendix_items(appendix, diagram_hash, s, sh.as_ref(), markdown)?;
     w.push_str(&closing_tag);
+    if let Some(region) = region {
+        w.push_str(&super::shared_stroke::render_region(
+            region,
+            &stroke,
+            &style,
+            s.classes.iter().map(String::as_str),
+            theme,
+        ));
+    }
     Ok(label_mask)
 }
 

@@ -619,7 +619,7 @@ remote: { link: https://example.com/path }
             .expect("fixture node");
         &styles[&id]
     };
-    assert_eq!(style_for("plain").link, None);
+    assert_eq!(style_for("plain").link.as_deref(), Some("example.com"));
     assert_eq!(style_for("plain").tooltip.as_deref(), Some("hint"));
     assert_eq!(
         style_for("remote").link.as_deref(),
@@ -668,10 +668,13 @@ layers: {detail: {b}}
     assert_eq!(node("a").1.size.width, 119.0);
     assert_eq!(node("inherited").1.size.width, 119.0);
     assert_eq!(node("fixed").1.size.width, 123.0);
-    assert_eq!(node("unresolved").1.size.width, 55.0);
+    assert_eq!(node("unresolved").1.size.width, 119.0);
     assert_eq!(node("single").1.size.width, 55.0);
     assert!(styles[&node("a").0].link.is_some());
-    assert!(styles[&node("unresolved").0].link.is_none());
+    assert_eq!(
+        styles[&node("unresolved").0].link.as_deref(),
+        Some("missing")
+    );
 }
 
 #[test]

@@ -248,6 +248,7 @@ impl Compiler {
         let Some(imported) = self.import_node(import.clone(), field) else {
             return;
         };
+        self.require_warning_walk();
         self.set_import_ast(imported, import.clone());
         // Go: a field import supplies defaults. Existing fields are restored
         // below; earlier variable spreads have not materialized theirs yet.
@@ -346,6 +347,7 @@ impl Compiler {
         let Some(imported) = self.import_node(import.clone(), dst) else {
             return;
         };
+        self.require_warning_walk();
         let Some(map) = self.arena.map(imported) else {
             self.errors.push(error(
                 &ast::Child::Import(import),
@@ -385,12 +387,18 @@ impl Compiler {
             }
         }
         for kind in ["scenarios", "steps"] {
-            if let Some(board) = self
+            if let Some(group) = self
                 .arena
                 .get_field_indexed(map, &[ast::raw_string_box(kind, true)])
                 .and_then(|f| self.arena.map(f))
             {
-                let Node::Map(m) = self.arena.node(board) else {
+                // Only an actual board group inherits the destination. An
+                // imported shape may have ordinary children named scenarios
+                // or steps (d2ir/compile.go).
+                if !self.is_board_group(group) {
+                    continue;
+                }
+                let Node::Map(m) = self.arena.node(group) else {
                     unreachable!()
                 };
                 let fields = m.fields.clone().unwrap_or_default();

@@ -35,7 +35,10 @@ pub const SIMPLE_RESERVED_KEYWORDS: &[&str] = &[
 pub const RESERVED_KEYWORD_HOLDERS: &[&str] = &["style"];
 
 /// Pinned upstream composite reserved keywords.
+/// `shape` is included so `a.shape.foo` survives IR and is rejected by
+/// graph-stage `invalidShapeOptions`, matching d2ast/keywords.go.
 pub const COMPOSITE_RESERVED_KEYWORDS: &[&str] = &[
+    "shape",
     "source-arrowhead",
     "target-arrowhead",
     "classes",
@@ -223,6 +226,9 @@ mod tests {
         }
         assert!(is_reserved_keyword("stroke"));
         assert!(!COMPOSITE_RESERVED_KEYWORDS.contains(&"stroke"));
+        // d2ast/keywords.go CompositeReservedKeywords includes shape.
+        assert!(COMPOSITE_RESERVED_KEYWORDS.contains(&"shape"));
+        assert!(is_reserved_keyword("shape"));
         assert!(!is_reserved_keyword("Stroke"));
         assert!(!is_reserved_keyword("custom"));
     }

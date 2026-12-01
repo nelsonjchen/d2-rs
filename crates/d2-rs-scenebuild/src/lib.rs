@@ -999,9 +999,9 @@ impl<'a> Builder<'a> {
             }
         }
 
-        let appendix_layout = self.measure_appendix(diagram_tl, diagram_br)?;
+        let mut appendix_layout = self.measure_appendix(diagram_tl, diagram_br)?;
         (left, top, width, height) =
-            appendix::expand_view_box(appendix_layout.as_ref(), left, top, width, height)?;
+            appendix::expand_view_box(appendix_layout.as_mut(), left, top, width, height)?;
         if appendix_layout.is_some() {
             // appendix.Append rewrites only the first rendered background
             // rectangle's width and height.
@@ -1221,8 +1221,18 @@ impl<'a> Builder<'a> {
         let font = self
             .font(&s.text)
             .map_err(|e| Error(format!("scene: shape {}: {e}", q(&s.id))))?;
-        let fill = self.paint(&s.font_color(), &format!("shape {} label color", q(&s.id)))?;
+        let mut fill = self.paint(&s.font_color(), &format!("shape {} label color", q(&s.id)))?;
         let lines: Vec<&str> = s.text.label.split('\n').collect();
+        if lines.len() > 1 {
+            // build.go buildShapeText: every line shares the caption box.
+            fill = labels::label_gradient(
+                fill,
+                top_left.x,
+                top_left.y,
+                s.text.label_width,
+                s.text.label_height,
+            );
+        }
         let mut nodes = Vec::with_capacity(lines.len() + 1);
         if !s.text.label_fill.is_empty() {
             let label_fill = self.paint(

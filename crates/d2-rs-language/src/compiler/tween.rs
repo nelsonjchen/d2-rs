@@ -289,6 +289,7 @@ impl Compiler {
                 }
             }
             let frame = self.arena.copy(template, owner);
+            self.require_warning_walk();
             let fraction = i as f64 / count as f64;
             let mut nodes = vec![(template, frame)];
             let mut dimensions = Vec::new();

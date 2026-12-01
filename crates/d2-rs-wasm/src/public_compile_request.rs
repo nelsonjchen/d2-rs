@@ -193,6 +193,24 @@ impl<'de, const COMPILE: bool> Visitor<'de> for Options<COMPILE> {
                 "themeid" => ("themeID", decode_i64(&mut map)?),
                 "darkthemeid" => ("darkThemeID", decode_i64(&mut map)?),
                 "animateinterval" => ("animateInterval", decode_i64(&mut map)?),
+                "animateprogress" => (
+                    "animateProgress",
+                    serde_json::to_value(map.next_value::<Option<bool>>()?).unwrap(),
+                ),
+                "animateprogresscolor" => {
+                    // CompileOptions.AnimateProgressColor is a string, not a
+                    // pointer. encoding/json rejects null and non-strings.
+                    let raw = map.next_value::<&RawValue>()?;
+                    let text = raw.get();
+                    if !text.starts_with('"') {
+                        return Err(serde::de::Error::custom(
+                            "animateProgressColor must be a string",
+                        ));
+                    }
+                    let value: String =
+                        serde_json::from_str(text).map_err(serde::de::Error::custom)?;
+                    ("animateProgressColor", Value::String(value))
+                }
                 "scale" => (
                     "scale",
                     serde_json::to_value(map.next_value::<Option<f64>>()?).unwrap(),
@@ -503,6 +521,10 @@ pub(super) fn prepare_request(json: &str, svg: bool) -> Result<PreparedRequest, 
         fonts,
     } = request.options;
     options.retain(|_, value| !value.is_null());
+    if let Some(color) = options.get("animateProgressColor").and_then(Value::as_str) {
+        d2_rs_language::compiler::validate_animate_progress_color(color)
+            .map_err(|error| format!("animateProgressColor: {error}"))?;
+    }
     validate_interval(options.get("animateInterval"))?;
     if options
         .get("animateDuration")
@@ -810,5 +832,68 @@ mod tests {
             "animateInterval must be non-negative and fit in the supported range"
         );
         assert!(super::validate_interval(Some(&json!(-1))).is_err());
+    }
+
+    #[test]
+    fn animate_progress_color_is_validated_before_compile() {
+        let request = |color: &str| {
+            format!(r#"{{"fs":{{"index":"x"}},"options":{{"animateProgressColor":{color}}}}}"#)
+        };
+        let error = |color: &str| match prepare_request(&request(color), false) {
+            Err(error) => error,
+            Ok(_) => panic!("{color} should be rejected"),
+        };
+        assert_eq!(error("null"), "invalid JSON input");
+        assert_eq!(
+            error("\"transparent\""),
+            "animateProgressColor: expected an opaque named color or a hex color (#RGB or #RRGGBB), got \"transparent\""
+        );
+        assert_eq!(
+            error("\"currentcolor\""),
+            "animateProgressColor: expected an opaque named color or a hex color (#RGB or #RRGGBB), got \"currentcolor\""
+        );
+        assert_eq!(
+            match prepare_request(
+                r#"{"fs":{"index":"x"},"options":{"animateProgressColor":"transparent","animateInterval":-1}}"#,
+                false,
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("color should be rejected before the interval"),
+            },
+            error("\"transparent\"")
+        );
+        let accepted = prepare_request(&request("\"#abc\""), false).unwrap();
+        assert_eq!(
+            accepted
+                .options
+                .get("animateProgressColor")
+                .and_then(Value::as_str),
+            Some("#abc")
+        );
+        let accepted = prepare_request(&request("\"Red\""), false).unwrap();
+        assert_eq!(
+            accepted
+                .options
+                .get("animateProgressColor")
+                .and_then(Value::as_str),
+            Some("Red")
+        );
+        let accepted = prepare_request(&request("\"\""), false).unwrap();
+        assert_eq!(
+            accepted
+                .options
+                .get("animateProgressColor")
+                .and_then(Value::as_str),
+            Some("")
+        );
+        let accepted = prepare_request(
+            r#"{"fs":{"index":"x"},"options":{"animateProgress":false}}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            accepted.options.get("animateProgress"),
+            Some(&Value::Bool(false))
+        );
     }
 }

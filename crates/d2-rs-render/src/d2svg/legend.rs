@@ -156,24 +156,25 @@ pub(crate) fn render_legend(
     let legend_width = LEGEND_PADDING * 2 + LEGEND_ICON_SIZE + LEGEND_PADDING + max_label_width;
     let legend_x = br.0 + LEGEND_CORNER_PADDING;
     let legend_y = (br.1 - total_height).max(tl.1);
-    for (fill, style) in [
-        (
-            "#F7F7FA",
-            "stroke-width: 1px; filter: drop-shadow(0px 2px 3px rgba(0, 0, 0, 0.1))",
-        ),
-        ("#ffffff", "stroke-width: 1px"),
-    ] {
-        let mut el = ThemableElement::new("rect", theme);
-        el.fill = fill.into();
-        el.stroke = "#DEE1EB".into();
-        el.style = style.into();
-        el.x = legend_x as f64;
-        el.y = legend_y as f64;
-        el.width = legend_width as f64;
-        el.height = total_height as f64;
-        el.rx = 4.0;
+    // d2svg.go renderLegend: the default stylesheet paints one white panel
+    // with the drop shadow; a custom stylesheet gets the separate #F7F7FA
+    // shadow panel under a plain white one.
+    let mut el = ThemableElement::new("rect", theme);
+    el.fill = "#ffffff".into();
+    el.stroke = "#DEE1EB".into();
+    el.style = "stroke-width: 1px; filter: drop-shadow(0px 2px 3px rgba(0, 0, 0, 0.1))".into();
+    el.x = legend_x as f64;
+    el.y = legend_y as f64;
+    el.width = legend_width as f64;
+    el.height = total_height as f64;
+    el.rx = 4.0;
+    if !super::stylesheet::uses_default_stylesheet() {
+        el.fill = "#F7F7FA".into();
         buf.push_str(&el.render());
+        el.fill = "#ffffff".into();
+        el.style = "stroke-width: 1px".into();
     }
+    buf.push_str(&el.render());
     let label = if legend.label.is_empty() {
         "Legend"
     } else {
@@ -216,6 +217,10 @@ pub(crate) fn render_legend(
             &mut MarkdownRenderer::new(None, None, theme),
             defined,
             share_themes,
+            false,
+            None,
+            None,
+            &[],
         )?;
         write!(
             buf,
@@ -315,6 +320,8 @@ fn legend_connection_icon(
         false,
         theme,
         &mut MarkdownRenderer::new(None, None, theme),
+        false,
+        false,
         false,
     )?;
     Ok(format!(

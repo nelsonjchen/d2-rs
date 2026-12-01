@@ -64,15 +64,14 @@ impl Compiler {
         dir: &[u8],
     ) {
         let board = self.arena.board_kind(map);
-        // Keep this path mutable across sibling fields: upstream underscore
-        // traversal shortens the shared local variable for subsequent links.
-        let mut import_path = import_field
+        let import_base = import_field
             .and_then(|f| crate::ir::ida(&self.arena, f))
             .unwrap_or_default();
         let Node::Map(m) = self.arena.node(map) else {
             unreachable!()
         };
         let fields = m.fields.clone().unwrap_or_default();
+        let edges = m.edges.clone().unwrap_or_default();
         for field in fields {
             let Node::Field(f) = self.arena.node(field) else {
                 unreachable!()
@@ -84,20 +83,25 @@ impl Compiler {
             let unquoted = f.name.unquoted_string.is_some();
             if unquoted && d2_rs_core::ir::go_lowercase(&name) == b"link" {
                 if !board.is_empty() {
-                    self.errors.push(error(&self.arena.last_ref(field).unwrap().ast().unwrap(),"a board itself cannot be linked; only objects within a board can be linked"));
+                    self.errors.push(error(
+                        &self.arena.last_ref(field).unwrap().ast().unwrap(),
+                        "a board itself cannot be linked; only objects within a board can be linked",
+                    ));
                     continue;
                 }
-                let value = self
-                    .arena
-                    .primary(field)
-                    .map(|p| {
-                        let Node::Scalar(s) = self.arena.node(p) else {
-                            unreachable!()
-                        };
-                        s.value.scalar_bytes()
-                    })
-                    .expect("nil imported link primary");
-                if is_remote(&value) {
+                let Some(primary) = self.arena.primary(field) else {
+                    continue;
+                };
+                let (value, is_board) = {
+                    let Node::Scalar(scalar) = self.arena.node(primary) else {
+                        unreachable!()
+                    };
+                    (
+                        scalar.value.scalar_bytes(),
+                        scalar.board_link_source.is_some(),
+                    )
+                };
+                if !is_board {
                     continue;
                 }
                 let Ok(link) = crate::parse_key(&value) else {
@@ -107,6 +111,9 @@ impl Compiler {
                 if link_path.is_empty() {
                     continue;
                 }
+                // Each link pops from a fresh copy. A shared path would shorten
+                // the next sibling's import prefix.
+                let mut import_path = import_base.clone();
                 for id in link_path.clone().into_iter().skip(1) {
                     if scalar(&id) == b"_" && matches!(id, Some(ast::Child::Unquoted(_))) {
                         if link_path.len() < 2 || import_path.len() < 2 {
@@ -140,6 +147,11 @@ impl Compiler {
             }
             if let Some(map) = self.arena.map(field) {
                 self.extend_import_links(map, import_field, dir);
+            }
+        }
+        for edge in edges {
+            if let Some(child) = self.arena.map(edge) {
+                self.extend_import_links(child, import_field, dir);
             }
         }
     }

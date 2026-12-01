@@ -16,6 +16,13 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 fn number(v: &Value, key: &str) -> f64 {
     v[key].as_f64().unwrap_or_default()
 }
+fn integer(v: &Value, key: &str) -> i64 {
+    v.get(key).map(json_i64).unwrap_or(0)
+}
+fn json_i64(v: &Value) -> i64 {
+    v.as_i64()
+        .unwrap_or_else(|| v.as_f64().unwrap_or(0.0) as i64)
+}
 fn values(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
@@ -95,6 +102,12 @@ impl Canvas {
     }
     fn get(&self, x: i64, y: i64) -> Option<char> {
         self.inside(x, y).then(|| self.rows[y as usize][x as usize])
+    }
+    fn width(&self) -> i64 {
+        self.rows.first().map(|row| row.len() as i64).unwrap_or(0)
+    }
+    fn height(&self) -> i64 {
+        self.rows.len() as i64
     }
     fn label(&mut self, x: i64, y: i64, value: &str) {
         // The start cell must itself be in bounds before any line is painted.
@@ -376,6 +389,14 @@ fn preserve_width(shape: &Value, connections: &[Value]) -> bool {
     })
 }
 fn preserve_height(shape: &Value, connections: &[Value]) -> bool {
+    // A compact header occupies two row intervals: border, name, border.
+    // Expanding it for centering exposes part of the lifeline in its body.
+    // d2ascii.go preserveShapeHeight.
+    if matches!(text(shape, "sequenceRole"), "actor" | "repeat")
+        && matches!(text(shape, "type"), "rectangle" | "square")
+    {
+        return true;
+    }
     let (px, py, w) = (
         number(&shape["pos"], "x"),
         number(&shape["pos"], "y"),
@@ -408,6 +429,14 @@ fn boundary(shape: &Value, connections: &[Value]) -> Boundary {
         round(width / FW),
         round(height / FH),
     );
+    if text(shape, "sequenceRole") == "span" {
+        return Boundary {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+    }
     let label = text(shape, "label");
     if preserve_width(shape, connections) && !label.is_empty() {
         let available = w - label.chars().count() as i64;
@@ -1326,6 +1355,239 @@ pub fn render_with_nested_bounds(
     render_target(diagram, mode, descendant_bounds, 0)
 }
 
+fn clear_label(value: &Value) -> Value {
+    let mut drawn = value.clone();
+    if let Some(obj) = drawn.as_object_mut() {
+        obj.insert("label".to_owned(), Value::String(String::new()));
+    }
+    drawn
+}
+fn numbered_caption(number: i64, label: &str) -> String {
+    // d2target.NumberedCaption.
+    if number <= 0 {
+        return label.to_owned();
+    }
+    if label.is_empty() {
+        return number.to_string();
+    }
+    format!("{number}. {label}")
+}
+fn sequence_font_visible(kind: &str, color: &str, stroke: &str) -> bool {
+    // d2target.Shape.GetFontColor / Connection.GetFontColor, then
+    // color.PaintVisibleThroughout.
+    let resolved = if kind == "class" || kind == "sql-table" {
+        if d2_rs_render::color::is_theme_color(color) {
+            stroke
+        } else {
+            color
+        }
+    } else if !color.is_empty() {
+        color
+    } else {
+        "N1"
+    };
+    d2_rs_render::connection::paint_visible(resolved)
+}
+fn sequence_caption_cell(
+    label: &str,
+    label_width: f64,
+    label_height: f64,
+    at: (f64, f64),
+    offset_x: f64,
+    offset_y: f64,
+) -> (i64, i64) {
+    let x = round((at.0 + offset_x + label_width / 2.0) / FW);
+    let y = round((at.1 + offset_y + label_height / 2.0) / FH);
+    let lines: Vec<&str> = label.split('\n').collect();
+    let width = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0) as i64;
+    (x - width / 2, y - lines.len() as i64 / 2)
+}
+fn sequence_caption_collides(canvas: &Canvas, x: i64, y: i64, label: &str, outside: bool) -> bool {
+    let vertical = canvas.chars.glyph('│');
+    let arrows = [
+        canvas.chars.glyph('◀'),
+        canvas.chars.glyph('▶'),
+        canvas.chars.glyph('▲'),
+        canvas.chars.glyph('▼'),
+    ];
+    for (i, line) in label.split('\n').enumerate() {
+        for (j, _) in line.chars().enumerate() {
+            let Some(cell) = canvas.get(x + j as i64, y + i as i64) else {
+                continue;
+            };
+            if outside && cell != ' ' && cell != vertical {
+                return true;
+            }
+            if arrows.contains(&cell) {
+                return true;
+            }
+        }
+    }
+    false
+}
+fn draw_sequence_guides(canvas: &mut Canvas, connections: &[Value], offset_x: f64, offset_y: f64) {
+    // Lifelines are behind frame borders, actors and activations.
+    for connection in connections {
+        if text(connection, "sequenceRole") != "lifeline" || number(connection, "opacity") <= 0.0 {
+            continue;
+        }
+        let route = values(&connection["route"]);
+        if route.len() != 2 {
+            continue;
+        }
+        let x = round((number(&route[0], "x") + offset_x) / FW);
+        let start = round((number(&route[0], "y") + offset_y) / FH);
+        let end = round((number(&route[1], "y") + offset_y) / FH);
+        let vertical = canvas.chars.glyph('│');
+        if start <= end {
+            for y in start..=end {
+                canvas.set(x, y, vertical);
+            }
+        }
+    }
+    for connection in connections {
+        if text(connection, "sequenceRole") != "divider" || number(connection, "opacity") <= 0.0 {
+            continue;
+        }
+        let route = values(&connection["route"]);
+        if route.len() != 2 {
+            continue;
+        }
+        let left = round((number(&route[0], "x") + offset_x) / FW);
+        let y = round((number(&route[0], "y") + offset_y) / FH);
+        let right = round((number(&route[1], "x") + offset_x) / FW);
+        let mut x = left + 1;
+        while x < right {
+            canvas.set(x, y, '-');
+            x += 2;
+        }
+    }
+}
+fn draw_sequence_span(canvas: &mut Canvas, x: f64, y: f64, w: f64, h: f64) {
+    let x = round(x / FW);
+    let y = round(y / FH);
+    let w = round(w / FW);
+    let h = round(h / FH);
+    let mut row = (y + 1).max(0);
+    let row_end = canvas.height().min(y + h);
+    while row < row_end {
+        let mut col = (x + 1).max(0);
+        let col_end = canvas.width().min(x + w);
+        while col < col_end {
+            canvas.set(col, row, ' ');
+            col += 1;
+        }
+        row += 1;
+    }
+    border(canvas, x, y, x + w, y + h, None);
+}
+fn draw_sequence_captions(
+    canvas: &mut Canvas,
+    diagram: &TargetDiagram,
+    shapes: &[Value],
+    connections: &[Value],
+    offset_x: f64,
+    offset_y: f64,
+) {
+    for (index, shape) in shapes.iter().enumerate() {
+        let role = text(shape, "sequenceRole");
+        if !matches!(role, "branch" | "group" | "span")
+            || number(shape, "opacity") <= 0.0
+            || text(shape, "label").is_empty()
+            || !sequence_font_visible(
+                text(shape, "type"),
+                text(shape, "color"),
+                text(shape, "stroke"),
+            )
+        {
+            continue;
+        }
+        let Some(at) = diagram.shape_label_top_left(index) else {
+            continue;
+        };
+        let label = text(shape, "label");
+        let (mut x, mut y) = sequence_caption_cell(
+            label,
+            number(shape, "labelWidth"),
+            number(shape, "labelHeight"),
+            at,
+            offset_x,
+            offset_y,
+        );
+        let position = text(shape, "labelPosition");
+        if position.starts_with("INSIDE_TOP_") {
+            let border = round((number(&shape["pos"], "y") + offset_y) / FH);
+            y = y.max(border + 1);
+        }
+        if position.ends_with("_LEFT") {
+            x = ((at.0 + offset_x) / FW).ceil() as i64;
+        }
+        if role == "span" && !position.starts_with("OUTSIDE_") {
+            let left = round((number(&shape["pos"], "x") + offset_x) / FW);
+            let span_width = round(number(shape, "width") / FW);
+            let caption_width = label
+                .split('\n')
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or(0) as i64;
+            if caption_width >= span_width {
+                x = left + span_width + 1;
+            } else {
+                x = (left + 1).max(x.min(left + span_width - caption_width));
+            }
+        }
+        canvas.label(x, y, label);
+    }
+    for (index, connection) in connections.iter().enumerate() {
+        let ordinal = integer(connection, "sequenceNumber");
+        let label = numbered_caption(ordinal, text(connection, "label"));
+        if text(connection, "sequenceRole") != "message"
+            || number(connection, "opacity") == 0.0
+            || label.is_empty()
+            || !sequence_font_visible("", text(connection, "color"), "")
+            || values(&connection["route"]).len() < 2
+        {
+            continue;
+        }
+        let Some(at) = diagram.connection_label_top_left(index) else {
+            continue;
+        };
+        let (x, mut y) = sequence_caption_cell(
+            &label,
+            number(connection, "labelWidth"),
+            number(connection, "labelHeight"),
+            at,
+            offset_x,
+            offset_y,
+        );
+        let route = values(&connection["route"]);
+        let first = number(&route[0], "y");
+        let last = number(&route[route.len() - 1], "y");
+        let wire_top = first.min(last);
+        let wire_bottom = first.max(last);
+        let top = round((wire_top + offset_y) / FH);
+        let bottom = round((wire_bottom + offset_y) / FH);
+        let above = at.1 + number(connection, "labelHeight") <= wire_top;
+        let below = at.1 >= wire_bottom;
+        let mut insert_at = y;
+        if above {
+            y = y.min(top - label.matches('\n').count() as i64 - 1);
+            insert_at = top;
+        } else if below {
+            y = y.max(bottom + 1);
+            insert_at = bottom + 1;
+        }
+        if sequence_caption_collides(canvas, x, y, &label, above || below) {
+            canvas.label_above(x, insert_at, &label);
+        } else {
+            canvas.label(x, y, &label);
+        }
+    }
+}
 fn render_target(
     diagram: &TargetDiagram,
     mode: &str,
@@ -1402,55 +1664,81 @@ fn render_target(
         },
         max_cells,
     )?;
+    let mut sequence_order: Vec<&Value> = shapes
+        .iter()
+        .filter(|shape| !text(shape, "sequenceRole").is_empty())
+        .collect();
+    sequence_order.sort_by(|a, b| {
+        integer(a, "zIndex")
+            .cmp(&integer(b, "zIndex"))
+            .then(integer(a, "level").cmp(&integer(b, "level")))
+    });
+    let mut sequence_order = sequence_order.into_iter();
+    draw_sequence_guides(&mut canvas, connections, offset_x, offset_y);
     for shape in shapes {
+        let shape = if text(shape, "sequenceRole").is_empty() {
+            shape
+        } else {
+            sequence_order.next().expect("sequence shape")
+        };
+        if text(shape, "sequenceRole") == "branch"
+            || (!text(shape, "sequenceRole").is_empty() && number(shape, "opacity") == 0.0)
+        {
+            continue;
+        }
+        let cleared;
+        let shape = if text(shape, "sequenceRole") == "group" {
+            cleared = clear_label(shape);
+            &cleared
+        } else {
+            shape
+        };
         let (px, py, w, h) = (
             number(&shape["pos"], "x"),
             number(&shape["pos"], "y"),
             number(shape, "width"),
             number(shape, "height"),
         );
-        let preserve_width = connections.iter().any(|c| {
-            let route = values(&c["route"]);
-            [route.first(), route.last()]
-                .into_iter()
-                .flatten()
-                .any(|p| {
-                    (number(p, "x") - (px + w)).abs() < FW / 2.0
-                        && number(p, "y") >= py
-                        && number(p, "y") <= py + h
-                })
-        });
-        let preserve_height = connections.iter().any(|c| {
-            values(&c["route"]).windows(2).any(|p| {
-                (number(&p[0], "y") - number(&p[1], "y")).abs() < 0.1
-                    && (number(&p[0], "y") - py).abs() < FH
-                    && number(&p[0], "x").min(number(&p[1], "x")) <= px + w
-                    && number(&p[0], "x").max(number(&p[1], "x")) >= px
-            })
-        });
+        if text(shape, "sequenceRole") == "span" {
+            draw_sequence_span(&mut canvas, px + offset_x, py + offset_y, w, h);
+            continue;
+        }
+        let keep_width = preserve_width(shape, connections);
+        let keep_height = preserve_height(shape, connections);
         let mut width = w;
         let label = text(shape, "label");
         let available = round(w / FW) - label.chars().count() as i64;
-        if preserve_width && !label.is_empty() && available >= 2 && available % 2 == 1 {
+        if keep_width && !label.is_empty() && available >= 2 && available % 2 == 1 {
             width += FW.trunc();
         }
         let multiple = shape["multiple"] == Value::Bool(true);
-        let offset = if multiple { 10.0 } else { 0.0 };
+        let multiple_offset = if multiple { 10.0 } else { 0.0 };
         draw_shape(
             &mut canvas,
             shape,
-            px + offset_x - offset,
+            px + offset_x - multiple_offset,
             py + offset_y,
-            width + offset,
-            h + offset,
-            preserve_height,
+            width + multiple_offset,
+            h + multiple_offset,
+            keep_height,
         )?;
     }
     for with_arrows in [false, true] {
         for connection in connections {
+            let role = text(connection, "sequenceRole");
             let arrows =
                 text(connection, "srcArrow") != "none" || text(connection, "dstArrow") != "none";
-            if arrows == with_arrows {
+            if arrows != with_arrows
+                || role == "lifeline"
+                || role == "divider"
+                || (!role.is_empty() && number(connection, "opacity") == 0.0)
+            {
+                continue;
+            }
+            if role == "message" {
+                let drawn = clear_label(connection);
+                draw_route(&mut canvas, &drawn, shapes, connections, offset_x, offset_y)?;
+            } else {
                 draw_route(
                     &mut canvas,
                     connection,
@@ -1462,6 +1750,14 @@ fn render_target(
             }
         }
     }
+    draw_sequence_captions(
+        &mut canvas,
+        diagram,
+        shapes,
+        connections,
+        offset_x,
+        offset_y,
+    );
     canvas.finish(max_cells)
 }
 
@@ -1734,6 +2030,94 @@ mod source_contract {
              │name         text PK2 │\n\
              │                      │\n\
              └──────────────────────┘\n"
+        );
+    }
+
+    #[test]
+    fn table_clone_extended_matches_v0_10_1() {
+        // oracle-cache target-ascii-source-v090.json `table-clone-extended-unset`.
+        // Go artist output, extended charset. Constraint is an array; the
+        // header stays the label and both columns survive the round trip.
+        let target: TargetDiagram = serde_json::from_value(serde_json::json!({
+            "shapes": [{
+                "id": "a",
+                "type": "sql_table",
+                "label": "T",
+                "pos": {"x": 0, "y": 0},
+                "width": 187,
+                "height": 108,
+                "fontSize": 20,
+                "columns": [
+                    {
+                        "name": {"label": "id", "fontSize": 0},
+                        "type": {"label": "int", "fontSize": 0},
+                        "constraint": ["primary_key"]
+                    },
+                    {
+                        "name": {"label": "value", "fontSize": 0},
+                        "type": {"label": "string", "fontSize": 0}
+                    }
+                ]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            render(&target, "extended", None).unwrap(),
+            "┌──────────────────┐\n\
+             │        T         │\n\
+             │                  │\n\
+             ├──────────────────┤\n\
+             │id            int │\n\
+             │value      string │\n\
+             └──────────────────┘\n"
+        );
+    }
+
+    #[test]
+    fn sequence_v2_captions_match_v0_10_1() {
+        // d2ascii.go Render sequence passes, pinned to d2ascii/sequence_test.go
+        // TestSequenceBranchCaptionsAndRoutes plus a numbered activation
+        // (`shape: sequence-diagram {numbered: true}` and `client -> service.work`).
+        // Go artist: d2-v0.10.1 d2ascii.NewASCIIartist().Render, both charsets.
+        let target: TargetDiagram =
+            serde_json::from_str(include_str!("../tests/fixtures/ascii-sequence-v0101.json"))
+                .unwrap();
+        assert_eq!(
+            render(&target, "extended", None).unwrap(),
+            include_str!("../tests/fixtures/ascii-sequence-v0101-extended.txt")
+        );
+        assert_eq!(
+            render(&target, "standard", None).unwrap(),
+            include_str!("../tests/fixtures/ascii-sequence-v0101-standard.txt")
+        );
+    }
+
+    #[test]
+    fn sequence_span_caption_clears_the_lifeline_and_sits_outside_a_narrow_bar() {
+        // d2ascii.go span interior clear plus captionWidth >= spanWidth.
+        // Go v0.10.1 artist, charset.Unicode, on this same JSON.
+        let target: TargetDiagram = serde_json::from_str(
+            r#"{"shapes":[{"id":"a","type":"rectangle","sequenceRole":"actor","label":"a","pos":{"x":20,"y":10},"width":60,"height":30,"opacity":1,"labelPosition":"INSIDE_MIDDLE_CENTER","labelWidth":10,"labelHeight":16,"zIndex":1,"level":1,"color":"N1"},{"id":"bar","type":"rectangle","sequenceRole":"span","label":"work","pos":{"x":40,"y":50},"width":12,"height":40,"opacity":1,"labelPosition":"INSIDE_MIDDLE_CENTER","labelWidth":32,"labelHeight":16,"zIndex":4,"level":2,"color":"N1"}],"connections":[{"id":"life","sequenceRole":"lifeline","opacity":1,"srcArrow":"none","dstArrow":"none","label":"","route":[{"x":46,"y":40},{"x":46,"y":100}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            render(&target, "extended", None).unwrap(),
+            "┌────┐  \n│ a│ │  \n└─┌┐─┘  \n  ││work\n  └┘    \n   │    \n"
+        );
+    }
+
+    #[test]
+    fn sequence_message_caption_uses_motion_label_anchor() {
+        // d2target.Connection.GetLabelTopLeft returns MotionLabel when set.
+        // Go v0.10.1 artist, charset.Unicode, on this same JSON. Without the
+        // anchor the numbered caption is centered on the wire.
+        let target: TargetDiagram = serde_json::from_str(
+            r#"{"shapes":[{"id":"a","type":"rectangle","sequenceRole":"actor","label":"a","pos":{"x":10,"y":10},"width":40,"height":24,"opacity":1,"labelPosition":"INSIDE_MIDDLE_CENTER","labelWidth":8,"labelHeight":16,"zIndex":1,"level":1},{"id":"b","type":"rectangle","sequenceRole":"actor","label":"b","pos":{"x":140,"y":10},"width":40,"height":24,"opacity":1,"labelPosition":"INSIDE_MIDDLE_CENTER","labelWidth":8,"labelHeight":16,"zIndex":1,"level":1}],"connections":[{"id":"m","sequenceRole":"message","sequenceNumber":1,"opacity":1,"label":"go","labelPosition":"OUTSIDE_TOP_CENTER","labelWidth":16,"labelHeight":16,"srcArrow":"none","dstArrow":"triangle","route":[{"x":30,"y":80},{"x":160,"y":80}],"motionLabel":{"x":40,"y":50,"opacity":1}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            render(&target, "extended", None).unwrap(),
+            "┌a─┐         ┌b─┐\n└──┘         └──┘\n  1. go          \n  ─────────────▶ \n"
         );
     }
 }

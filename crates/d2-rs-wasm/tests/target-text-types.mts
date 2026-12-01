@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
-// D2 v0.9.0 SDK Text/Class/SQLTable declarations and nested SQL member access.
-import type { Text, Class, SQLTable, SQLColumn, CompileResponse, D2 } from "../src/index.js";
+// Published D2.js diagram declarations from d2js/js/index.d.ts at v0.10.1.
+import type {
+  Text,
+  Class,
+  ClassField,
+  SQLTable,
+  SQLColumn,
+  CompileResponse,
+  D2,
+  Shape,
+  Connection,
+  IconURL,
+  Config,
+  Annotation,
+} from "../src/index.js";
 declare const text: Text;
 declare const klass: Class;
 declare const table: SQLTable;
@@ -40,3 +53,52 @@ const graphData: unknown = compiled.graph.data?.["items"];
 // @ts-expect-error A compiled legend object has box metadata, not target pos.
 const graphLegendTargetPosition = compiled.graph.legend?.objects?.[0]?.pos;
 void [graphLegendLabel, graphLegendIDs, graphLegendRoutes, graphData, graphLegendTargetPosition];
+
+// Names the target JSON already writes, plus optional v0.10.1 fields other lanes emit.
+declare const shape: Shape;
+declare const connection: Connection;
+declare const field: ClassField;
+const mono: string | undefined = compiled.diagram.monoFontFamily;
+const engine: string | null | undefined = compiled.diagram.config?.layoutEngine;
+const configData: Config["data"] = compiled.diagram.config?.data;
+const canvasWidth: number | undefined = compiled.diagram.canvas?.width;
+const legendLabel: string | undefined = compiled.diagram.legend?.label;
+const icon: IconURL | null | undefined = shape.icon;
+const iconHost: string | undefined = shape.icon?.Host;
+const iconRadius: number | undefined = shape.iconBorderRadius;
+const tooltipSide: string | undefined = shape.tooltipPosition;
+const imageFit: Shape["imageFit"] = shape.imageFit;
+const note: Annotation | undefined = shape.annotation;
+const primaryKey: number[] | undefined = shape.primaryKey;
+const tip: Connection["motionTip"] = connection.motionTip;
+const sequenceNumber: number | undefined = connection.sequenceNumber;
+const sequenceRole: Connection["sequenceRole"] = connection.sequenceRole;
+const arrow: Connection["srcArrow"] = connection.srcArrow;
+const fieldUnderline: boolean | undefined = field.underline;
+const partialLayout: boolean | undefined = compiled.graph.isPartialLayout;
+// @ts-expect-error Class field underline is omitted when unset.
+const requiredFieldUnderline: boolean = field.underline;
+// @ts-expect-error An icon is a url.URL object, not a bare string.
+const iconString: string = shape.icon;
+void [
+  mono,
+  engine,
+  configData,
+  canvasWidth,
+  legendLabel,
+  icon,
+  iconHost,
+  iconRadius,
+  tooltipSide,
+  imageFit,
+  note,
+  primaryKey,
+  tip,
+  sequenceNumber,
+  sequenceRole,
+  arrow,
+  fieldUnderline,
+  partialLayout,
+  requiredFieldUnderline,
+  iconString,
+];

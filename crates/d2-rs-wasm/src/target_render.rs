@@ -227,6 +227,12 @@ fn render_prepared(
     diagram
         .validate_render_target()
         .map_err(|error| RenderError::bad_request(format!("invalid diagram: {error}")))?;
+    // functions.go render validates the request color after the diagram and
+    // before the interval. A config fill is not this check.
+    if let Some(color) = options.get("animateProgressColor").and_then(Value::as_str) {
+        d2_rs_language::compiler::validate_animate_progress_color(color)
+            .map_err(|error| RenderError::bad_request(format!("animateProgressColor: {error}")))?;
+    }
     for (key, value) in config {
         if !value.is_null() {
             options.entry(key).or_insert(value);
@@ -543,6 +549,37 @@ mod request_tests {
                 }})
             );
         }
+    }
+
+    #[test]
+    fn render_rejects_a_progress_color_after_the_diagram_and_before_the_interval() {
+        let color = "animateProgressColor: expected an opaque named color or a hex color (#RGB or #RRGGBB), got \"transparent\"";
+        let actual: Value = serde_json::from_str(&response(
+            "null",
+            r#"{"animateProgressColor":"transparent"}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            actual,
+            json!({"error": {"message": "missing 'diagram' field in input JSON", "code": 400}})
+        );
+        for options in [
+            r#"{"animateProgressColor":"transparent"}"#,
+            r#"{"animateProgressColor":"transparent","animateInterval":-1}"#,
+        ] {
+            let actual: Value = serde_json::from_str(&response("{}", options)).unwrap();
+            assert_eq!(
+                actual,
+                json!({"error": {"message": color, "code": 400}}),
+                "{options}"
+            );
+        }
+        let painted: Value =
+            serde_json::from_str(&response("{}", "{\"animateProgressColor\":\"#abc\"}")).unwrap();
+        assert!(
+            painted.get("data").and_then(Value::as_str).is_some(),
+            "{painted}"
+        );
     }
 
     #[test]

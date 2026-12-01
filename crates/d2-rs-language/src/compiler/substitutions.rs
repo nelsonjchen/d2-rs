@@ -594,6 +594,9 @@ impl Compiler {
                     let result = self.continue_substitution(&mut frame, state);
                     let resolution = match result {
                         Ok(()) if frame.errors_before == self.errors.len() => {
+                            if !frame.missing {
+                                self.compile_resolved_link(frame.node);
+                            }
                             ScalarResolution::Resolved
                         }
                         Err(VariableRead::Pending {

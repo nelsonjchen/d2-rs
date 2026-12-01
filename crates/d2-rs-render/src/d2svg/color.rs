@@ -11,7 +11,7 @@ use super::target_methods::arrowhead_dimensions;
 use crate::target::TargetConnection;
 
 /// color.IsThemeColor: `^(N[1-7]|B[1-6]|AA[245]|AB[45])$` or `N5N7`.
-pub(crate) fn is_theme_color(value: &str) -> bool {
+pub fn is_theme_color(value: &str) -> bool {
     if value == "N5N7" {
         return true;
     }

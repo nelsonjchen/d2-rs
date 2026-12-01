@@ -55,7 +55,9 @@ impl Viewports {
     /// markPinnedGIFBoards and gifViewports' link: a scenario shares its
     /// parent's camera, and a step its predecessor's, when TALA continued
     /// the layout (`LayoutContinuity`) or both boards honor a top-level pin.
-    /// A folder-only base has no camera to share.
+    /// A folder-only base has no camera to share. A positive animate-duration
+    /// is the sampled path in `gif_playback`: that walk uses
+    /// ScenarioPredecessors and does not call this parent link.
     pub(super) fn group_related_boards(
         &mut self,
         targets: &[&str],

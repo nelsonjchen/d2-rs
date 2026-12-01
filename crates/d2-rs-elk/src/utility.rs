@@ -139,9 +139,12 @@ pub(crate) fn layout_children_with_placement(
             .enumerate()
             .filter_map(|(i, edge)| {
                 // A loop on the container's own border is written by its
-                // parent's provider.
-                if native_loops
-                    && let ([source], [target]) = (edge.sources.as_slice(), edge.targets.as_slice())
+                // parent's provider. elk-go never moves that edge into the
+                // child graph, including when native self-loop routing is
+                // off: a radial (or box/fixed) parent still rejects the loop
+                // itself, and pulling it in makes the layered child importer
+                // fail on the container id first.
+                if let ([source], [target]) = (edge.sources.as_slice(), edge.targets.as_slice())
                     && [source, target]
                         .into_iter()
                         .all(|id| *id == child.id || child.ports.iter().any(|port| port.id == *id))

@@ -13,6 +13,8 @@ pub(super) use d2_rs_core::grid::MAX_GRID_DIMENSION;
 struct Object {
     parent: Option<usize>,
     id: Vec<u8>,
+    /// Unquoted path component. AbsID skips formatted quotes; label can be overwritten.
+    name: Vec<u8>,
     children: Vec<usize>,
     children_by_id: HashMap<Vec<u8>, usize>,
     alive: bool,
@@ -20,6 +22,10 @@ struct Object {
     label_key: Option<Shared<ast::Key>>,
     language: String,
     shape: Vec<u8>,
+    shape_key: Option<Shared<ast::Key>>,
+    branched: bool,
+    glob: bool,
+    direction: Option<NodeId>,
     width: Option<NodeId>,
     height: Option<NodeId>,
     link: bool,
@@ -53,9 +59,12 @@ pub(super) fn validate(
     compiler: &Compiler,
     root: NodeId,
     retain_hierarchy: bool,
-) -> (Vec<ast::Error>, Option<HierarchyOrder>) {
+) -> (Vec<ast::Error>, Vec<ast::Error>, Option<HierarchyOrder>) {
     let mut board = Board::new(compiler, root);
     board.compile_map(0, root);
+    // compileSequenceDiagrams reads shapes before setDefaultShapes. An empty
+    // span must stay empty here; filling rectangle would make it an event.
+    let placement = board.sequence_placement();
     for id in 1..board.objects.len() {
         if board.objects[id].alive && board.objects[id].shape.is_empty() {
             board.objects[id].shape = if board.sequence(id).is_some() {
@@ -75,7 +84,7 @@ pub(super) fn validate(
     board.edge_boundaries(&mut errors);
     board.positions(&mut errors);
     let hierarchy = retain_hierarchy.then(|| board.hierarchy_order());
-    (errors, hierarchy)
+    (placement, errors, hierarchy)
 }
 /// Child arrays retain EnsureChild allocation order. Public Compile sorts the
 /// graph's object slice by AST afterward, but never sorts these child arrays.
@@ -83,6 +92,21 @@ pub(super) fn hierarchy_order(compiler: &Compiler, root: NodeId) -> HierarchyOrd
     let mut board = Board::new(compiler, root);
     board.compile_map(0, root);
     board.hierarchy_order()
+}
+
+fn edge_label_position(value: &str) -> bool {
+    matches!(
+        value,
+        "outside-top-left"
+            | "outside-top-center"
+            | "outside-top-right"
+            | "center-left"
+            | "center-center"
+            | "center-right"
+            | "outside-bottom-left"
+            | "outside-bottom-center"
+            | "outside-bottom-right"
+    )
 }
 
 impl<'a> Board<'a> {
@@ -130,6 +154,389 @@ impl<'a> Board<'a> {
             errors.push(error(&Child::Key(key.clone()), message));
         }
         errors
+    }
+    // compileSequenceDiagrams placement and message checks. Numbering and
+    // label.near stay on the export path; this pass only emits the sentences.
+    fn sequence_placement(&self) -> Vec<ast::Error> {
+        let mut errors = Vec::new();
+        let has_v2 = self
+            .objects
+            .iter()
+            .any(|object| object.shape.as_slice() == b"sequence-diagram");
+        for id in 0..self.objects.len() {
+            if id != 0 && !self.objects[id].alive {
+                continue;
+            }
+            match self.objects[id].shape.as_slice() {
+                b"sequence-diagram" => self.sequence_direction(id, &mut errors),
+                b"edge-group" => self.edge_group_checks(id, &mut errors),
+                b"sequence-diagram-checkpoint" => self.checkpoint_checks(id, &mut errors),
+                b"actor-group" => {
+                    if !self.actor_group_inside(id) {
+                        self.push_shape(
+                            id,
+                            "actor-group must be inside a sequence-diagram or another actor-group",
+                            &mut errors,
+                        );
+                    }
+                }
+                b"actor" if !self.is_repeat(id) => {
+                    self.push_shape(
+                        id,
+                        "shape actor must be a descendant of a sequence-diagram actor",
+                        &mut errors,
+                    );
+                }
+                _ => {}
+            }
+            if has_v2 && self.sequence_child_forbidden(id) {
+                self.push_shape(
+                    id,
+                    "sequence diagram notes, events, and repeated actors cannot have children",
+                    &mut errors,
+                );
+            }
+        }
+        if has_v2 {
+            self.sequence_messages(&mut errors);
+        }
+        errors
+    }
+    fn sequence_direction(&self, id: usize, errors: &mut Vec<ast::Error>) {
+        let Some(field) = self.objects[id].direction else {
+            return;
+        };
+        if self.scalar_lower(field) != "down" {
+            self.push_field_key(
+                field,
+                "sequence-diagram lays out messages from top to bottom; direction must be down",
+                errors,
+            );
+        }
+    }
+    fn edge_group_checks(&self, id: usize, errors: &mut Vec<ast::Error>) {
+        if let Some(field) = self.objects[id].width {
+            self.push_field_key(
+                field,
+                "edge-group width is determined by its participants",
+                errors,
+            );
+        }
+        if !self.edge_group_inside(id) {
+            self.push_shape(
+                id,
+                "edge-group must be inside a sequence-diagram or another edge-group",
+                errors,
+            );
+        }
+    }
+    fn checkpoint_checks(&self, id: usize, errors: &mut Vec<ast::Error>) {
+        if !self.checkpoint_inside(id) {
+            self.push_shape(
+                id,
+                "sequence-diagram-checkpoint must be inside a sequence-diagram, frame, or branch",
+                errors,
+            );
+        }
+        if self.has_alive_child(id) {
+            self.push_shape(
+                id,
+                "sequence-diagram-checkpoint cannot have children",
+                errors,
+            );
+        }
+        if let Some((source, _)) = &self.objects[id].near {
+            errors.push(error(
+                source,
+                "sequence-diagram-checkpoint is positioned by its declaration on the timeline",
+            ));
+        }
+    }
+    fn sequence_messages(&self, errors: &mut Vec<ast::Error>) {
+        for edge in &self.edges {
+            let src_diagram = self.outer_diagram(edge.source);
+            let dst_diagram = self.outer_diagram(edge.target);
+            let src_v2 = src_diagram.is_some_and(|diagram| self.is_v2(diagram));
+            let dst_v2 = dst_diagram.is_some_and(|diagram| self.is_v2(diagram));
+            if !src_v2 && !dst_v2 {
+                continue;
+            }
+            if src_diagram != dst_diagram {
+                for endpoint in [edge.source, edge.target] {
+                    if self.outer_is_v2(endpoint) && !self.is_actor(endpoint) {
+                        let id = self.participant_id(endpoint);
+                        self.push_edge(
+                            edge.origin,
+                            format!(
+                                "external sequence connections must attach to a participant header; {id} is not a participant"
+                            ),
+                            errors,
+                        );
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (!self.is_actor(edge.source) && !self.is_span(edge.source))
+                || (!self.is_actor(edge.target) && !self.is_span(edge.target))
+            {
+                self.push_edge(
+                    edge.origin,
+                    "sequence diagram messages can only connect actors or spans",
+                    errors,
+                );
+                continue;
+            }
+            self.sequence_label_near(edge.origin, errors);
+        }
+    }
+    fn sequence_label_near(&self, edge: NodeId, errors: &mut Vec<ast::Error>) {
+        let Some(field) = self.edge_label_near(edge) else {
+            return;
+        };
+        let Some(value) = self.near_scalar(field) else {
+            return;
+        };
+        // compileNear already rejected values outside LabelPositions. Only a
+        // position that is not an edge position gets the sequence sentence.
+        if ast::keywords::label_position(&value).is_none() || edge_label_position(&value) {
+            return;
+        }
+        self.push_field_key(
+            field,
+            "sequence message label.near must use outside-top, center, or outside-bottom with left, center, or right",
+            errors,
+        );
+    }
+    fn edge_label_near(&self, edge: NodeId) -> Option<NodeId> {
+        let Node::Edge(node) = self.compiler.arena.node(edge) else {
+            return None;
+        };
+        let map = node.map?;
+        let root = self.compiler.arena.root_map(map);
+        let mut found = None;
+        for event in
+            graph::class_applications_at_root(self.compiler, edge, root, true, &mut |_| true)
+        {
+            if let graph::ClassApplication::Map { map, .. } = event
+                && let Some(near) = self.label_near_field(map)
+            {
+                found = Some(near);
+            }
+        }
+        if let Some(near) = self.label_near_field(map) {
+            found = Some(near);
+        }
+        found
+    }
+    fn label_near_field(&self, map: NodeId) -> Option<NodeId> {
+        let field = self.compiler.graph_field(map, &["label", "near"])?;
+        self.near_scalar(field).map(|_| field)
+    }
+    fn near_scalar(&self, field: NodeId) -> Option<String> {
+        let primary = self.compiler.arena.primary(field)?;
+        let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+            return None;
+        };
+        if matches!(scalar.value.unbox(), Some(ast::Child::Null(_))) {
+            return None;
+        }
+        Some(String::from_utf8(scalar.value.scalar_bytes()).unwrap_or_default())
+    }
+    fn push_shape(&self, id: usize, message: &str, errors: &mut Vec<ast::Error>) {
+        self.push_key(&self.objects[id].shape_key, message, errors);
+    }
+    fn push_field_key(&self, field: NodeId, message: &str, errors: &mut Vec<ast::Error>) {
+        self.push_key(
+            &self.compiler.arena.last_primary_key(field),
+            message,
+            errors,
+        );
+    }
+    fn push_key(
+        &self,
+        key: &Option<Shared<ast::Key>>,
+        message: &str,
+        errors: &mut Vec<ast::Error>,
+    ) {
+        if let Some(key) = key {
+            errors.push(error(&Child::Key(key.clone()), message));
+        }
+    }
+    fn push_edge(&self, edge: NodeId, message: impl Into<String>, errors: &mut Vec<ast::Error>) {
+        if let Some(node) = self
+            .compiler
+            .arena
+            .last_ref(edge)
+            .and_then(|reference| reference.ast())
+        {
+            errors.push(error(&node, message));
+        }
+    }
+    fn scalar_lower(&self, field: NodeId) -> String {
+        let Some(primary) = self.compiler.arena.primary(field) else {
+            return String::new();
+        };
+        let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+            return String::new();
+        };
+        String::from_utf8(go_lowercase(&scalar.value.scalar_bytes())).unwrap_or_default()
+    }
+    fn has_alive_child(&self, id: usize) -> bool {
+        self.objects[id]
+            .children
+            .iter()
+            .any(|child| self.objects[*child].alive)
+    }
+    fn is_v2(&self, id: usize) -> bool {
+        self.objects[id].shape.as_slice() == b"sequence-diagram"
+    }
+    fn is_any_sequence(&self, id: usize) -> bool {
+        matches!(
+            self.objects[id].shape.as_slice(),
+            b"sequence-diagram" | b"sequence_diagram"
+        )
+    }
+    fn is_edge_group(&self, id: usize) -> bool {
+        self.objects[id].shape.as_slice() == b"edge-group"
+    }
+    fn is_checkpoint(&self, id: usize) -> bool {
+        self.objects[id].shape.as_slice() == b"sequence-diagram-checkpoint"
+    }
+    fn is_branch(&self, id: usize) -> bool {
+        self.objects[id]
+            .parent
+            .is_some_and(|parent| self.is_edge_group(parent) && self.objects[parent].branched)
+    }
+    fn outer_diagram(&self, id: usize) -> Option<usize> {
+        let mut current = self.objects.get(id)?.parent?;
+        loop {
+            if self.is_any_sequence(current) {
+                return Some(current);
+            }
+            current = self.objects.get(current)?.parent?;
+        }
+    }
+    fn outer_is_v2(&self, id: usize) -> bool {
+        self.outer_diagram(id)
+            .is_some_and(|diagram| self.is_v2(diagram))
+    }
+    fn hoist_target(&self, id: usize) -> Option<usize> {
+        self.outer_diagram(id)
+            .filter(|diagram| self.is_v2(*diagram))
+    }
+    // preprocessSequenceDiagram hoists non-group, non-checkpoint children of a
+    // v2 edge-group or branch onto the diagram. Placement sees that parent.
+    fn hoisted(&self, id: usize) -> bool {
+        if self.is_edge_group(id) || self.is_checkpoint(id) || self.is_branch(id) {
+            return false;
+        }
+        let Some(parent) = self.objects[id].parent else {
+            return false;
+        };
+        (self.is_edge_group(parent) || self.is_branch(parent)) && self.hoist_target(id).is_some()
+    }
+    fn graph_parent(&self, id: usize) -> Option<usize> {
+        let parent = self.objects.get(id)?.parent?;
+        if self.hoisted(id) {
+            return self.hoist_target(id);
+        }
+        Some(parent)
+    }
+    fn is_group(&self, id: usize) -> bool {
+        self.is_edge_group(id) && self.outer_is_v2(id)
+    }
+    fn is_actor_group(&self, id: usize) -> bool {
+        self.objects[id].shape.as_slice() == b"actor-group" && self.outer_is_v2(id)
+    }
+    fn is_actor(&self, id: usize) -> bool {
+        let Some(parent) = self.graph_parent(id) else {
+            return false;
+        };
+        (self.is_v2(parent) || self.is_actor_group(parent))
+            && !self.is_edge_group(id)
+            && self.objects[id].shape.as_slice() != b"actor-group"
+            && !self.is_checkpoint(id)
+    }
+    fn actor_ancestor(&self, mut id: usize) -> Option<usize> {
+        loop {
+            if self.is_any_sequence(id) {
+                return None;
+            }
+            if self.is_actor(id) {
+                return Some(id);
+            }
+            id = self.graph_parent(id)?;
+        }
+    }
+    fn is_span(&self, id: usize) -> bool {
+        self.outer_is_v2(id)
+            && !self.is_actor(id)
+            && self.actor_ancestor(id).is_some()
+            && self.objects[id].shape.is_empty()
+    }
+    fn is_note(&self, id: usize) -> bool {
+        self.outer_is_v2(id)
+            && !self.is_actor(id)
+            && self.actor_ancestor(id).is_some()
+            && self.shape(id, b"page")
+    }
+    fn is_repeat(&self, id: usize) -> bool {
+        self.outer_is_v2(id)
+            && !self.is_actor(id)
+            && self.actor_ancestor(id).is_some()
+            && self.shape(id, b"actor")
+    }
+    fn is_event(&self, id: usize) -> bool {
+        if !self.outer_is_v2(id) || self.is_actor(id) || self.actor_ancestor(id).is_none() {
+            return false;
+        }
+        let shape = self.objects[id].shape.as_slice();
+        !shape.is_empty()
+            && shape != b"page"
+            && shape != b"actor"
+            && shape != b"edge-group"
+            && shape != b"actor-group"
+            && shape != b"sequence-diagram-checkpoint"
+    }
+    fn sequence_child_forbidden(&self, id: usize) -> bool {
+        self.has_alive_child(id) && (self.is_note(id) || self.is_event(id) || self.is_repeat(id))
+    }
+    fn edge_group_inside(&self, id: usize) -> bool {
+        if !self.outer_is_v2(id) {
+            return false;
+        }
+        let Some(parent) = self.graph_parent(id) else {
+            return false;
+        };
+        self.is_v2(parent) || self.is_group(parent) || self.is_branch(parent)
+    }
+    fn checkpoint_inside(&self, id: usize) -> bool {
+        let Some(parent) = self.graph_parent(id) else {
+            return false;
+        };
+        self.is_v2(parent) || self.is_group(parent) || self.is_branch(parent)
+    }
+    fn actor_group_inside(&self, id: usize) -> bool {
+        let Some(parent) = self.graph_parent(id) else {
+            return false;
+        };
+        self.is_v2(parent) || self.is_actor_group(parent)
+    }
+    fn participant_id(&self, mut obj: usize) -> String {
+        let mut parts = Vec::new();
+        loop {
+            if self.objects[obj].parent.is_none() {
+                break;
+            }
+            parts.push(String::from_utf8_lossy(&self.objects[obj].name).into_owned());
+            match self.graph_parent(obj) {
+                Some(parent) if parent != obj => obj = parent,
+                _ => break,
+            }
+        }
+        parts.reverse();
+        parts.join(".")
     }
 
     pub(super) fn new(compiler: &'a Compiler, root: NodeId) -> Self {
@@ -313,6 +720,31 @@ impl<'a> Board<'a> {
         }
         None
     }
+    pub(super) fn connection_in_sequence_v2(&self, source: usize) -> bool {
+        // edge.Src.IsSequenceDiagramV2, else the nearest outer sequence
+        // diagram. A v1 sequence_diagram stops the walk.
+        if self
+            .objects
+            .get(source)
+            .is_some_and(|object| object.shape.as_slice() == b"sequence-diagram")
+        {
+            return true;
+        }
+        let mut id = source;
+        while let Some(parent) = self.objects.get(id).and_then(|object| object.parent) {
+            id = parent;
+            let Some(object) = self.objects.get(id) else {
+                return false;
+            };
+            if object.shape.as_slice() == b"sequence-diagram" {
+                return true;
+            }
+            if object.shape.as_slice() == b"sequence_diagram" {
+                return false;
+            }
+        }
+        false
+    }
     fn descendant(&self, mut id: usize, ancestor: usize) -> bool {
         loop {
             if id == ancestor {
@@ -369,6 +801,7 @@ impl<'a> Board<'a> {
         self.objects.push(Object {
             parent: Some(parent),
             id,
+            name: bytes.clone(),
             label: bytes,
             alive: true,
             ..Default::default()
@@ -406,9 +839,18 @@ impl<'a> Board<'a> {
                 let lower = super::graph::canonical_internal_shape(&bytes);
                 if super::arrowhead_validation::valid_shape(&lower) {
                     self.objects[obj].shape = lower;
+                    self.objects[obj].shape_key = self.compiler.arena.last_primary_key(field);
+                    self.objects[obj].branched =
+                        super::graph::shape_field_branched(self.compiler, field);
                     if self.shape(obj, b"code") {
                         self.objects[obj].language = "text".into();
                     }
+                }
+            }
+            "direction" => {
+                let value = String::from_utf8(go_lowercase(&bytes)).unwrap_or_default();
+                if matches!(value.as_str(), "up" | "down" | "right" | "left") {
+                    self.objects[obj].direction = Some(field);
                 }
             }
             "near" => {
@@ -526,6 +968,14 @@ impl<'a> Board<'a> {
                     }
                     let name = node.name.clone();
                     let child = self.ensure(obj, &name);
+                    if self
+                        .compiler
+                        .arena
+                        .last_primary_key(field)
+                        .is_some_and(|key| key.read().has_glob())
+                    {
+                        self.objects[child].glob = true;
+                    }
                     self.label(child, field);
                     frames.push(Frame::AfterField(child, field));
                     if let Some(map) = self.compiler.arena.map(field) {

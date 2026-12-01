@@ -32,7 +32,7 @@ try {
   assert.equal(rawEsm.default, raw);
   assert.equal(esm.D2, undefined, "Node ESM uses the documented default import");
   assert.equal(cjs.WasmCancellationToken, raw.WasmCancellationToken);
-  assert.equal(cjs.version(), "v0.10.0");
+  assert.equal(cjs.version(), "v0.10.1");
   assert.equal(cjs.jsVersion(), "HEAD");
   assert.equal(await cjs.load(), cjs);
   assert.equal(await cjs.raw(), cjs);
@@ -54,7 +54,7 @@ try {
   const d2 = new cjs.D2();
   const fresh = new esm.default.D2();
   try {
-    assert.deepEqual(await Promise.all([d2.version(), fresh.version()]), ["v0.10.0", "v0.10.0"]);
+    assert.deepEqual(await Promise.all([d2.version(), fresh.version()]), ["v0.10.1", "v0.10.1"]);
     assert.equal(await d2.format("x:   hello"), "x: hello\n");
     await assert.rejects(d2.format(1), { message: "format expects a D2 source string" });
     await assert.rejects(d2.renderSVG("x", { ascii: true }), { message: "renderSVG does not support ASCII output" });

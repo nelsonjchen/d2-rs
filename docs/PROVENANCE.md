@@ -27,7 +27,7 @@ renderer's pattern assets from `d2renderers/internal/patternassets/`:
 ```text
 crates/d2-rs-render/assets/grain.png        7aec37844fa033cbdb586efaa1955dc6f43d56707c0b1bf91e8b5e32386d8d69
 crates/d2-rs-render/assets/paper.txt.br     fe047f4104975b17b033988e49981c42a5aca928da39d149e35f4e31c8fb248a
-crates/d2-rs-render/assets/streak_path.txt 7b4001e7d043ac395abd015ce0bc2bbe018725a634f6e352b1eb2ff60cc99dea
+crates/d2-rs-render/assets/streak_path.txt 76e01a8aa5a6228fa08bed2c4b607cabc6c936e79777994df662c5fb8e9f4ffc
 ```
 
 `crates/d2-rs-render/assets/paper.svg` (sha256 `98b3c110…53527`) is the

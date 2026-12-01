@@ -179,6 +179,7 @@ impl TargetShape {
         }
         equal_fields!(
             id,
+            sequence_role,
             shape_type,
             classes,
             motion_scale,
@@ -234,6 +235,7 @@ impl TargetShape {
             label_fill,
             label_position,
             tooltip_position,
+            annotation,
             z_index,
             level,
             primary_accent_color,

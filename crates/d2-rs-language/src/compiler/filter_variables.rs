@@ -482,6 +482,7 @@ impl Compiler {
                     && self.reserve_variable_copy(source, field)
                 {
                     let copy = self.arena.copy(field, Some(parent));
+                    self.require_warning_walk();
                     self.arena.append_field(parent, copy);
                 }
                 continue;
@@ -503,6 +504,7 @@ impl Compiler {
                         super::expansion::scalar_units(&primary_value),
                     ) {
                         let copy = self.arena.copy(primary, Some(frozen));
+                        self.require_warning_walk();
                         let Node::Field(f) = self.arena.node_mut(frozen) else {
                             unreachable!()
                         };

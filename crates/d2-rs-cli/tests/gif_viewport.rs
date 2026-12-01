@@ -184,3 +184,57 @@ steps: {move: {a.left: 160}; hold: {}}
     }
     assert!(reader.read_next_frame().unwrap().is_none());
 }
+
+#[test]
+fn positive_duration_shares_a_scenarios_drawable_sibling_camera() {
+    // d2cli.gifViewports with tweenScenarios, and markPinnedGIFBoards.
+    // `a` moves 0 → 40 → 80. A layer under the second scenario interrupts
+    // ScenarioPredecessors, so the third scenario at x=400 stays on its own
+    // camera and does not widen the GIF. v0.10.1-release, with the playback
+    // track disabled, renders this at 100x20.
+    let source = br#"
+vars: {
+  d2-config: {layout-engine: tala; animate-interval: 100ms; animate-duration: 80ms}
+}
+a: "" {left: 0; top: 0; width: 20; height: 20; style: {fill: red; stroke-width: 0}}
+scenarios: {
+  first: {a.left: 40}
+  second: {
+    a.left: 80
+    layers: {
+      child: {
+        c: "" {width: 20; height: 20; style: {fill: blue; stroke-width: 0}}
+      }
+    }
+  }
+  third: {a.left: 400}
+}
+"#;
+    let output = gif_stdout(
+        source,
+        &["--pad=0", "--tala-seeds=1", "--animate-progress=false"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let mut reader = options.read_info(output.stdout.as_slice()).unwrap();
+    assert_eq!((reader.width(), reader.height()), (100, 20));
+    let mut saw_root = false;
+    let mut saw_second = false;
+    let mut saw_interrupted = false;
+    while let Some(frame) = reader.read_next_frame().unwrap() {
+        let at = |x: usize, color: &[u8; 4]| {
+            let start = x * 4;
+            frame.buffer.get(start..start + 4) == Some(color.as_slice())
+        };
+        saw_root |= at(0, &[255, 0, 0, 255]);
+        saw_second |= at(80, &[255, 0, 0, 255]);
+        // The interrupted scenario is centered in the shared camera, not at x=400.
+        saw_interrupted |= at(40, &[255, 0, 0, 255]) && !at(0, &[255, 0, 0, 255]);
+    }
+    assert!(saw_root && saw_second && saw_interrupted);
+}

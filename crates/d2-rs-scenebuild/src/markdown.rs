@@ -422,7 +422,7 @@ impl Builder<'_> {
             return Ok(root);
         }
         let paints = self
-            .markdown_role_paints(foreground)
+            .markdown_role_paints(foreground, width, height)
             .map_err(|e| Error(format!("scene: {object} Markdown paints: {e}")))?;
         let viewport = SceneBox {
             x: 0.0,
@@ -485,10 +485,21 @@ impl Builder<'_> {
         Ok(root)
     }
 
-    fn markdown_role_paints(&self, foreground: &str) -> std::result::Result<RolePaints, String> {
-        let paint = |value: &str, role: &str| {
-            self.paint(value, &format!("Markdown {role}"))
-                .map_err(|e| e.0)
+    fn markdown_role_paints(
+        &self,
+        foreground: &str,
+        width: i64,
+        height: i64,
+    ) -> std::result::Result<RolePaints, String> {
+        // markdown.go markdownRolePaints: primitives share the label viewport.
+        // A per-run object box would restart the gradient on each span.
+        let paint = |value: &str, role: &str| -> std::result::Result<Option<Paint>, String> {
+            let painted = self
+                .paint(value, &format!("Markdown {role}"))
+                .map_err(|e| e.0)?;
+            Ok(crate::labels::label_gradient(
+                painted, 0.0, 0.0, width, height,
+            ))
         };
         let foreground_paint = paint(foreground, "foreground")?;
         paint(foreground, "foreground-stroke")?;

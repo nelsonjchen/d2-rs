@@ -71,12 +71,13 @@ fn gradient_connection_label_uses_the_scene_ink_box() {
 }
 
 #[test]
-fn multiline_gradient_label_restarts_its_paint_on_each_line() {
-    // Pinned d2scenebuild/build.go gives every node label line its own
-    // TextRun.Ink, with the full label width and one line's height.
+fn multiline_gradient_label_spans_the_whole_label_box() {
+    // v0.10.1 d2scenebuild paints a multiline label's gradient across the
+    // whole label box, so the first line is redder than the second. Pixels
+    // from the d2-v0.10.1 release PNG for this input and these flags.
     let (width, height, pixels) =
         png("a: \"one\\ntwo\" {style.font-color: \"linear-gradient(red, blue)\"}\n");
     assert_eq!((width, height), (556, 568));
-    assert_eq!(pixel(&pixels, width, 300, 273), [72, 0, 183]);
-    assert_eq!(pixel(&pixels, width, 306, 310), [72, 0, 183]);
+    assert_eq!(pixel(&pixels, width, 300, 273), [164, 0, 91]);
+    assert_eq!(pixel(&pixels, width, 306, 310), [36, 0, 219]);
 }

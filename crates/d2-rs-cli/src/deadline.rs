@@ -16,6 +16,17 @@ pub fn duration(seconds: i64) -> Option<Duration> {
     (nanos > 0).then(|| Duration::from_nanos(nanos as u64))
 }
 
+/// d2cli/main.go:492-505. Non-video watch compiles have no deadline, even
+/// when `--timeout` or `D2_TIMEOUT` is set. A zero or negative flag is off
+/// for every other invocation, matching `timeout > 0`.
+pub fn document_timeout(seconds: Option<i64>, watch_compile: bool) -> Option<Duration> {
+    if watch_compile {
+        None
+    } else {
+        seconds.and_then(duration)
+    }
+}
+
 pub struct Scope {
     cancellation: CancellationToken,
     stop: Option<mpsc::Sender<()>>,
@@ -133,5 +144,18 @@ mod tests {
         assert_eq!(token.error().unwrap().to_string(), "context canceled");
         assert_eq!(ACTIVE_DOCUMENT.with(Cell::get), 0);
         assert!(super::super::watch::active_cancellation_token().is_none());
+    }
+
+    #[test]
+    fn watch_compiles_have_no_document_deadline() {
+        assert_eq!(document_timeout(Some(120), true), None);
+        assert_eq!(document_timeout(Some(5), true), None);
+        assert_eq!(document_timeout(Some(0), false), None);
+        assert_eq!(document_timeout(Some(-1), false), None);
+        assert_eq!(document_timeout(None, false), None);
+        assert_eq!(
+            document_timeout(Some(120), false),
+            Some(Duration::from_secs(120))
+        );
     }
 }

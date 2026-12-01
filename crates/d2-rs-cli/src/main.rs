@@ -1787,8 +1787,8 @@ fn validate_source(input: &[u8], args: &[String]) -> Result<(), String> {
         },
     )
     .map_err(|error| error.to_string())?;
-    emit_compile_warnings_with_code(&compiler);
     if !compiler.errors.is_empty() {
+        emit_compile_warnings_with_code(&compiler);
         return Err(compiler
             .errors
             .iter()
@@ -1796,7 +1796,11 @@ fn validate_source(input: &[u8], args: &[String]) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join("\n"));
     }
-    validate_graph_compilation(&compiler, root)?;
+    if let Err(error) = validate_graph_compilation(&compiler, root) {
+        emit_compile_warnings_with_code(&compiler);
+        return Err(error);
+    }
+    emit_source_warnings(&compiler, true, true, true);
     Ok(())
 }
 
@@ -2306,21 +2310,24 @@ fn compile_board_source_with_animation(
         animation,
     )
     .map_err(|error| error.to_string())?;
-    emit_compile_warnings(&compiler);
     if !compiler.errors.is_empty() {
+        emit_compile_warnings(&compiler);
         return Err(
             compiler::GraphCompileError::InvalidAttributes(compiler.errors.clone()).to_string(),
         );
     }
-    validate_graph_compilation(&compiler, root)?;
+    if let Err(error) = validate_graph_compilation(&compiler, root) {
+        emit_compile_warnings(&compiler);
+        return Err(error);
+    }
     Ok((compiler, root))
 }
 fn emit_compile_warnings(compiler: &compiler::Compiler) {
-    emit_source_warnings(compiler, false);
+    emit_source_warnings(compiler, false, false, false);
 }
 
 fn emit_compile_warnings_with_code(compiler: &compiler::Compiler) {
-    emit_source_warnings(compiler, true);
+    emit_source_warnings(compiler, true, false, true);
 }
 
 // Warnings that overlap a reported source error are dropped, as in
@@ -2337,8 +2344,19 @@ fn visible_source_warnings(
     })
 }
 
-fn emit_source_warnings(compiler: &compiler::Compiler, with_code: bool) {
+fn emit_source_warnings(
+    compiler: &compiler::Compiler,
+    with_code: bool,
+    include_board_links: bool,
+    check_source: bool,
+) {
     for warning in visible_source_warnings(compiler) {
+        if !include_board_links && warning.code == "unresolved-board-link" {
+            continue;
+        }
+        if check_source && warning.omit_on_check {
+            continue;
+        }
         let location = if warning.range.path.is_empty() {
             warning.range.start.to_string()
         } else {
@@ -2698,6 +2716,175 @@ fn retained_board_layout(
             })
             .cloned()
     })
+}
+
+/// Where a positive-duration scenario shares absolute pins.
+///
+/// d2target.ScenarioPredecessors, not the TALA parent. `Absent` means this
+/// scenario has no drawable predecessor to share with, so pin continuity stays
+/// off even when the parent board is pinned.
+enum ScenarioPinBase {
+    NotScenario,
+    Absent,
+    Path(String),
+}
+
+thread_local! {
+    static SCENARIO_PIN_BASES: std::cell::RefCell<
+        Option<(usize, Vec<String>, std::collections::BTreeMap<String, String>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn gif_scenario_pin_base(
+    compiler: &compiler::Compiler,
+    root: d2_rs_core::ir::NodeId,
+    current: d2_rs_core::ir::NodeId,
+) -> Result<ScenarioPinBase, String> {
+    let targets = compiler::board_targets(compiler, root);
+    let Some(path) = targets
+        .iter()
+        .find(|(_, node)| *node == current)
+        .map(|(path, _)| path.as_str())
+    else {
+        return Ok(ScenarioPinBase::NotScenario);
+    };
+    let parts = compiled_board_components(path);
+    if parts.len() < 2 || parts[parts.len() - 2] != "scenarios" {
+        return Ok(ScenarioPinBase::NotScenario);
+    }
+    let bases = scenario_pin_bases(compiler, root, &targets)?;
+    Ok(bases
+        .get(path)
+        .cloned()
+        .map_or(ScenarioPinBase::Absent, ScenarioPinBase::Path))
+}
+
+fn scenario_pin_bases(
+    compiler: &compiler::Compiler,
+    root: d2_rs_core::ir::NodeId,
+    targets: &[(String, d2_rs_core::ir::NodeId)],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let paths = std::iter::once(String::new())
+        .chain(targets.iter().map(|(path, _)| path.clone()))
+        .collect::<Vec<_>>();
+    let key = compiler as *const compiler::Compiler as usize;
+    if let Some(bases) = SCENARIO_PIN_BASES.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|(cached_key, cached_paths, bases)| {
+                (*cached_key == key && cached_paths == &paths).then(|| bases.clone())
+            })
+    }) {
+        return Ok(bases);
+    }
+    let used = compiler.variable_expansion_usage().1;
+    let bases = compute_scenario_pin_bases(compiler, root, targets);
+    compiler.restore_variable_expansion_used(used);
+    let bases = bases?;
+    SCENARIO_PIN_BASES.with(|slot| {
+        *slot.borrow_mut() = Some((key, paths, bases.clone()));
+    });
+    Ok(bases)
+}
+
+fn compute_scenario_pin_bases(
+    compiler: &compiler::Compiler,
+    root: d2_rs_core::ir::NodeId,
+    targets: &[(String, d2_rs_core::ir::NodeId)],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    struct PinNode {
+        path: String,
+        renderable: bool,
+        layers: Vec<usize>,
+        scenarios: Vec<usize>,
+        steps: Vec<usize>,
+    }
+    let mut entries = Vec::with_capacity(targets.len() + 1);
+    entries.push((
+        String::new(),
+        compiler::board_is_renderable(compiler, root).map_err(|error| error.to_string())?,
+    ));
+    for (path, node) in targets {
+        entries.push((
+            path.clone(),
+            compiler::board_is_renderable(compiler, *node).map_err(|error| error.to_string())?,
+        ));
+    }
+    let mut nodes = entries
+        .into_iter()
+        .map(|(path, renderable)| PinNode {
+            path,
+            renderable,
+            layers: Vec::new(),
+            scenarios: Vec::new(),
+            steps: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let components = nodes
+        .iter()
+        .map(|node| {
+            if node.path.is_empty() {
+                Vec::new()
+            } else {
+                compiled_board_components(&node.path)
+            }
+        })
+        .collect::<Vec<_>>();
+    for (index, parts) in components.iter().enumerate().skip(1) {
+        if parts.len() < 2 {
+            continue;
+        }
+        let parent_parts = &parts[..parts.len() - 2];
+        let Some(parent) = components
+            .iter()
+            .position(|candidate| candidate == parent_parts)
+        else {
+            continue;
+        };
+        match parts[parts.len() - 2].as_str() {
+            "layers" => nodes[parent].layers.push(index),
+            "scenarios" => nodes[parent].scenarios.push(index),
+            "steps" => nodes[parent].steps.push(index),
+            _ => {}
+        }
+    }
+    let mut bases = std::collections::BTreeMap::new();
+    let mut last = None;
+    let mut last_parent = None;
+    fn visit(
+        index: usize,
+        scenario_parent: Option<usize>,
+        nodes: &[PinNode],
+        last: &mut Option<usize>,
+        last_parent: &mut Option<usize>,
+        bases: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        let node = &nodes[index];
+        if node.renderable {
+            if let Some(parent) = scenario_parent
+                && (*last == Some(parent) || *last_parent == Some(parent))
+                && let Some(previous) = *last
+            {
+                bases.insert(node.path.clone(), nodes[previous].path.clone());
+            }
+            *last = Some(index);
+            *last_parent = scenario_parent;
+        }
+        let layers = node.layers.clone();
+        let scenarios = node.scenarios.clone();
+        let steps = node.steps.clone();
+        for child in layers {
+            visit(child, None, nodes, last, last_parent, bases);
+        }
+        for child in scenarios {
+            visit(child, Some(index), nodes, last, last_parent, bases);
+        }
+        for child in steps {
+            visit(child, None, nodes, last, last_parent, bases);
+        }
+    }
+    visit(0, None, &nodes, &mut last, &mut last_parent, &mut bases);
+    Ok(bases)
 }
 
 fn source_render_layout_uncached(
@@ -3134,10 +3321,38 @@ fn source_render_layout_uncached(
         );
         graph.target_layout_continuity = continuity && transition_continuous;
     }
-    // Go's markPinnedGIFBoards also checks each compiler tween graph.
+    // d2cli.markPinnedGIFBoards. A positive animate-duration shares a
+    // scenario's pins with its ScenarioPredecessors base. Steps, layers, and
+    // a zero duration keep the TALA predecessor loaded above.
+    let owned_pin_base;
+    let pin_from = if sampled_gif
+        && engine == EngineKind::Tala
+        && source_render_config(input, args)?
+            .animate_duration
+            .is_some_and(|duration| duration > 0)
+    {
+        match gif_scenario_pin_base(compiler, root, graph_root)? {
+            ScenarioPinBase::NotScenario => previous,
+            ScenarioPinBase::Absent => None,
+            ScenarioPinBase::Path(base) if predecessor_target.as_deref() == Some(base.as_str()) => {
+                previous
+            }
+            ScenarioPinBase::Path(base) => {
+                owned_pin_base = Some(source_render_layout_with_theme(
+                    input,
+                    &predecessor_args(&base),
+                    requested_theme_id,
+                    requested_sketch,
+                )?);
+                owned_pin_base.as_ref()
+            }
+        }
+    } else {
+        previous
+    };
     let pinned_gif_continuity = sampled_gif
         && !graph.target_layout_continuity
-        && previous
+        && pin_from
             .is_some_and(|board| gif_viewport::has_absolute_pin(&board.layout.0, &board.layout.1))
         && gif_viewport::has_absolute_pin(&graph, &result)
         && samples
@@ -5368,6 +5583,7 @@ fn run_multiboard_document(
                 options,
                 sketch,
                 interval,
+                transition_ms.is_some(),
                 |options| {
                     if gif_assets.is_empty() {
                         return Ok(());
@@ -5908,6 +6124,9 @@ fn run_document_with_stdout(
     let mut output_path = None;
     let mut raw_interval = go_env("D2_ANIMATE_INTERVAL").and_then(|s| s.parse::<i64>().ok());
     let mut raw_duration = go_env("D2_ANIMATE_DURATION").and_then(|s| s.parse::<i64>().ok());
+    // d2cli.Run validates the resolved color, including an environment default,
+    // before reading the source. The renderer does not paint the track yet.
+    let mut animate_progress_color = go_env("D2_ANIMATE_PROGRESS_COLOR").unwrap_or_default();
     // D2 v0.9.0's document command defaults to Dagre. The source-oriented
     // `layout-source` command keeps its explicit TALA default for diagnostics.
     let environment_layout = go_env("D2_LAYOUT");
@@ -6236,6 +6455,20 @@ fn run_document_with_stdout(
                 .parse::<i64>()
                 .map_err(|error| format!("invalid animate-duration value {value:?}: {error}"))?;
             raw_duration = Some(parsed);
+        } else if let Some(value) = argument.strip_prefix("--animate-progress-color=") {
+            animate_progress_color = value.to_owned();
+        } else if argument == "--animate-progress-color" {
+            index += 1;
+            animate_progress_color = args
+                .get(index)
+                .ok_or_else(|| "--animate-progress-color requires a value".to_owned())?
+                .clone();
+        } else if let Some(value) = argument.strip_prefix("--animate-progress=") {
+            // pflag already rejected a bad bool. Keep the document parser from
+            // treating the forwarded flag as an unknown option.
+            parse_bool_flag(value, "animate-progress")?;
+        } else if argument == "--animate-progress" {
+            // A bool flag does not consume the following positional.
         } else if let Some(value) = argument.strip_prefix("--timeout=") {
             let parsed = value
                 .parse::<i64>()
@@ -6373,6 +6606,8 @@ fn run_document_with_stdout(
             "D2 does not support ppt exports, did you mean \"pptx\"?",
         ));
     }
+    compiler::validate_animate_progress_color(&animate_progress_color)
+        .map_err(|error| command_line::usage(format!("--animate-progress-color: {error}")))?;
     // d2cli.Run only applies the environment default to stdout. A supplied
     // flag, including an empty value, takes precedence for either destination.
     let stdout_format_env =
@@ -6481,7 +6716,12 @@ fn run_document_with_stdout(
     if output_format.is_video() && !timeout_explicit {
         timeout = Some(0);
     }
-    let _deadline_scope = deadline::Scope::document(timeout.and_then(deadline::duration));
+    // Watch compiles arm a deadline only when the flag or D2_TIMEOUT was set
+    // (main.go:493-496).
+    let _deadline_scope = deadline::Scope::document(deadline::document_timeout(
+        timeout,
+        WATCH_COMPILE.with(|flag| flag.get()),
+    ));
     let compile_started = std::time::Instant::now();
     let input = if input_path == "-" {
         read_stdin()?
@@ -6564,6 +6804,7 @@ fn run_document_with_stdout(
                 duration_ms: raw_duration,
             }),
         )?;
+        emit_source_warnings(&compiler, false, true, false);
         let compiled = CompiledSource::new(&input, &input_path, compiler, root);
         let mut config = source_config_from_compiled(&compiled.compiler, compiled.root);
         if let (Some(duration), Ok(config)) = (raw_duration, &mut config) {
@@ -6679,11 +6920,6 @@ fn run_document_with_stdout(
                 "scale must be finite"
             };
             return Err(error.into());
-        }
-        if output_format == ExportFormat::Gif && animate_interval.is_none() {
-            cli_log::command_debug(
-                "GIF export: animate-interval not specified, defaulting to 1000ms",
-            );
         }
         if output_format.is_video() && animate_interval.unwrap_or(0) == 0 {
             cli_log::command_debug(&format!(
@@ -7328,7 +7564,7 @@ fn log_themes(theme_id: Option<i64>, dark_theme_id: Option<i64>) {
     }
     if let Some(theme) = dark_theme_id.and_then(d2_rs_core::theme::find) {
         cli_log::command_debug(&format!(
-            "using dark theme {} (ID: {})",
+            "using dark-theme {} (ID: {})",
             theme.name, theme.id
         ));
     }
@@ -7337,6 +7573,26 @@ fn log_themes(theme_id: Option<i64>, dark_theme_id: Option<i64>) {
 /// Set once watch mode has logged the themes; its compiles do not repeat them.
 static WATCH_THEMES_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    // Set for the whole watch::run, whose compiles call run_document on this thread.
+    static WATCH_COMPILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct WatchCompileGuard;
+
+impl WatchCompileGuard {
+    fn enter() -> Self {
+        WATCH_COMPILE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for WatchCompileGuard {
+    fn drop(&mut self) {
+        WATCH_COMPILE.with(|flag| flag.set(false));
+    }
+}
 
 fn log_compile_success(input: &Path, output: &Path, elapsed: std::time::Duration) {
     eprintln!(
@@ -7499,6 +7755,28 @@ fn flag_values<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
             (key == name).then_some(value)
         })
         .collect()
+}
+
+fn animate_progress_color_arg(args: &[String]) -> String {
+    let mut color = None;
+    let mut index = 0;
+    let end = args
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(args.len());
+    while index < end {
+        let argument = &args[index];
+        if let Some(value) = argument.strip_prefix("--animate-progress-color=") {
+            color = Some(value.to_owned());
+        } else if argument == "--animate-progress-color" {
+            index += 1;
+            if let Some(value) = args.get(index).filter(|_| index < end) {
+                color = Some(value.clone());
+            }
+        }
+        index += 1;
+    }
+    color.unwrap_or_else(|| go_env("D2_ANIMATE_PROGRESS_COLOR").unwrap_or_default())
 }
 
 // d2cli/fmt.go fmtCmd. Every positional after `fmt` is a path; flags were
@@ -7988,6 +8266,8 @@ fn run_motion_review(command: &str, args: &[String]) -> Result<Vec<u8>, CommandE
             command_line::usage(format!("--stdout-format does not apply to d2 {command}")).into(),
         );
     }
+    compiler::validate_animate_progress_color(&animate_progress_color_arg(args))
+        .map_err(|error| command_line::usage(format!("--animate-progress-color: {error}")))?;
     if let Some(duration) = last_flag_value(args, "animate-duration")
         .map(str::to_owned)
         .or_else(|| go_env("D2_ANIMATE_DURATION"))
@@ -8474,6 +8754,7 @@ fn run_watch(args: &[String]) -> Result<Vec<u8>, String> {
     let dark_theme_id = command_line::resolve_theme("dark-theme", last_value("--dark-theme="))?;
     log_themes(theme_id, dark_theme_id);
     WATCH_THEMES_LOGGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _watch_compile = WatchCompileGuard::enter();
     watch::run(args, |render_args| {
         let dependencies = Arc::new(Mutex::new(BTreeSet::new()));
         let _tracking = watch::track_dependencies(Arc::clone(&dependencies));
@@ -8632,6 +8913,24 @@ mod source_profile;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn board_output_link_escapes_path_segment_comma_and_semicolon() {
+        // d2cli/main.go boardOutputLink. net/url.PathEscape encodePathSegment
+        // escapes `;` and `,`. board_output_test.go TestRelinkIncludesConnections
+        // is the space/`#`/`%` row; Q196 is the comma and semicolon row.
+        assert_eq!(
+            board_output_link("../child #%.svg"),
+            "../child%20%23%25.svg"
+        );
+        assert_eq!(board_output_link("a;b.svg"), "a%3Bb.svg");
+        assert_eq!(board_output_link("a,b.svg"), "a%2Cb.svg");
+        assert_eq!(board_output_link("a;b/c,d.svg"), "a%3Bb/c%2Cd.svg");
+        assert_eq!(
+            board_output_link("./keep$&+:=@~-_.svg"),
+            "./keep$&+:=@~-_.svg"
+        );
+        assert_eq!(board_output_link("../leaf.svg"), "../leaf.svg");
+    }
 
     #[test]
     fn long_compile_progress_repeats_and_stops_with_go_message() {
@@ -8819,6 +9118,70 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn animate_progress_color_is_validated_before_the_source_is_read() {
+        let color = command_line::usage(format!(
+            "--animate-progress-color: {}",
+            compiler::validate_animate_progress_color("transparent").unwrap_err()
+        ));
+        let error = run_document(&[
+            "--animate-progress-color=transparent".into(),
+            "--animate-interval=-1".into(),
+            "missing-progress-color.d2".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(error, color);
+        let error = run_document(&[
+            "--animate-progress-color=#abc".into(),
+            "--animate-interval=-1".into(),
+            "missing-progress-color.d2".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "bad usage: --animate-interval must be non-negative\nRun with --help to see usage."
+        );
+        let error = run_document(&[
+            "--animate-progress-color=nope".into(),
+            "in.d2".into(),
+            "out.ppt".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("did you mean \"pptx\""), "{error}");
+        let error = run_document(&[
+            "--animate-progress=false".into(),
+            "missing-progress-color.d2".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("no such file or directory"), "{error}");
+        let storyboard = run_motion_review(
+            "storyboard",
+            &[
+                "--scale=2".into(),
+                "--animate-progress-color=transparent".into(),
+                "missing.d2".into(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(storyboard.contains("omit --scale"), "{storyboard}");
+        let storyboard = run_motion_review(
+            "storyboard",
+            &[
+                "--animate-progress-color".into(),
+                "transparent".into(),
+                "--animate-duration=-1".into(),
+                "missing.d2".into(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(storyboard, color);
+        let help = String::from_utf8(command_line::help().unwrap()).unwrap();
+        assert!(help.contains("show playback progress along the bottom"));
+        assert!(help.contains("fill color for elapsed playback time"));
     }
 
     #[test]

@@ -481,6 +481,7 @@ pub fn decode(encoded: Option<String>) -> String {
 }
 
 /// Returns the pinned D2 compatibility version represented by this package.
+/// d2js `version()` returns lib/version.Version; the pinned release is `v0.10.1`.
 #[wasm_bindgen]
 pub fn version() -> String {
     "v0.10.1".to_owned()
@@ -6885,6 +6886,60 @@ mod public_compile_motion_tests {
         });
         let json = compile_d2_public_request_json_impl(&request.to_string()).unwrap();
         assert!(!json.contains("tweenFrames"), "{json}");
+    }
+
+    #[test]
+    fn public_compile_render_options_include_animate_progress() {
+        // d2js RenderOptions always emits animateProgress. The color is
+        // omitempty and sits between that boolean and salt.
+        let options = |response: &serde_json::Value| {
+            response["target"]["source_render_options"]
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let absent = options(&compile("x"));
+        assert_eq!(absent["animateProgress"], serde_json::Value::Null);
+        assert!(absent.get("animateProgressColor").is_none());
+        let keys: Vec<_> = absent.keys().cloned().collect();
+        let interval = keys
+            .iter()
+            .position(|key| key == "animateInterval")
+            .unwrap();
+        assert_eq!(keys[interval + 1], "animateProgress");
+        assert_eq!(keys[interval + 2], "salt");
+        let set = options(&compile_with(
+            "x",
+            serde_json::json!({"animateProgress": false, "animateProgressColor": "#abc"}),
+        ));
+        assert_eq!(set["animateProgress"], false);
+        assert_eq!(set["animateProgressColor"], "#abc");
+        let keys: Vec<_> = set.keys().cloned().collect();
+        let interval = keys
+            .iter()
+            .position(|key| key == "animateInterval")
+            .unwrap();
+        assert_eq!(
+            &keys[interval..interval + 4],
+            [
+                "animateInterval".to_owned(),
+                "animateProgress".to_owned(),
+                "animateProgressColor".to_owned(),
+                "salt".to_owned(),
+            ]
+        );
+        let error = compile_d2_public_request_json_impl(
+            &serde_json::json!({
+                "fs": {"index": "x"},
+                "options": {"animateProgressColor": "transparent"}
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.public_message(),
+            "animateProgressColor: expected an opaque named color or a hex color (#RGB or #RRGGBB), got \"transparent\""
+        );
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! ARM64 appendix.go:420/421: the row baselines fuse `index*lineHeight`.
 
 use d2_rs_scene::{
-    Bounds, DropShadow, Ellipse, Filter, LineCap, LineJoin, Node, Nrgba, Path, PathCommand, Point,
-    Primitive, Stroke, TextAnchor, TextRun,
+    Bounds, DropShadow, Ellipse, Filter, LineCap, LineJoin, Matrix, Node, Nrgba, Path, PathCommand,
+    Point, Primitive, Stroke, TextAnchor, TextRun,
 };
 use d2_rs_target::{Diagram, Point as TargetPoint, Shape, Text};
 
@@ -33,6 +33,8 @@ struct AppendixRow {
 pub(crate) struct AppendixLayout {
     top_left: TargetPoint,
     bottom_right: TargetPoint,
+    /// Row origin when the board is pinned away from world X=0.
+    row_x: i64,
     max_width: i64,
     height: i64,
     rows: Vec<AppendixRow>,
@@ -134,6 +136,7 @@ impl Builder<'_> {
         let mut layout = AppendixLayout {
             top_left,
             bottom_right,
+            row_x: 0,
             max_width: 0,
             height: 0,
             rows: Vec::new(),
@@ -310,13 +313,20 @@ impl Builder<'_> {
         let separator_left = checked_appendix(layout.top_left.x, -PAD_SIDES).ok_or_else(|| {
             Error("scene: appendix separator left edge exceeds the platform integer domain".into())
         })?;
-        let separator_right = checked_appendix(
-            layout.max_width.max(layout.bottom_right.x),
-            PAD_SIDES,
-        )
-        .ok_or_else(|| {
-            Error("scene: appendix separator right edge exceeds the platform integer domain".into())
-        })?;
+        let row_right =
+            checked_add(layout.row_x, layout.max_width, MIN_INT, MAX_INT).ok_or_else(|| {
+                Error(
+                    "scene: appendix separator right edge exceeds the platform integer domain"
+                        .into(),
+                )
+            })?;
+        let separator_right = checked_appendix(row_right.max(layout.bottom_right.x), PAD_SIDES)
+            .ok_or_else(|| {
+                Error(
+                    "scene: appendix separator right edge exceeds the platform integer domain"
+                        .into(),
+                )
+            })?;
         let mut children = vec![node(
             "appendix:separator",
             Some(Primitive::Path(Path {
@@ -338,6 +348,7 @@ impl Builder<'_> {
         for row in &layout.rows {
             let row_id = format!("appendix:row:{}", row.number);
             let mut row_node = node(row_id.clone(), None);
+            row_node.transform = Matrix::translate(layout.row_x as f64, 0.0);
             let mut row_children = vec![self.build_numbered_appendix_icon(
                 &format!("{row_id}:icon"),
                 row.number,
@@ -382,9 +393,14 @@ impl Builder<'_> {
     }
 }
 
-/// expandViewBox (appendix.Append's post-serialization arithmetic).
+/// expandViewBox mirrors appendix.Append's post-serialization arithmetic. Its
+/// x/y origin remains unchanged; width is widened against absolute row text
+/// geometry and height always grows by the row block plus PAD_TOP.
+///
+/// Rows historically start at world X=0. A board pinned wholly outside that
+/// column (`left > 0` or `left < -width`) keeps its footnotes with the board.
 pub(crate) fn expand_view_box(
-    layout: Option<&AppendixLayout>,
+    layout: Option<&mut AppendixLayout>,
     left: i64,
     top: i64,
     width: i64,
@@ -393,7 +409,13 @@ pub(crate) fn expand_view_box(
     let Some(layout) = layout else {
         return Ok((left, top, width, height));
     };
-    let required_width = checked_sub(layout.max_width, left, MIN_INT, MAX_INT)
+    if left > 0 || left < -width {
+        layout.row_x = layout.top_left.x;
+    }
+    let right = checked_appendix(layout.max_width, layout.row_x).ok_or_else(|| {
+        Error("scene: appendix right edge exceeds the platform integer domain".into())
+    })?;
+    let required_width = checked_sub(right, left, MIN_INT, MAX_INT)
         .and_then(|w| checked_add(w, PAD_SIDES * 2, MIN_INT, MAX_INT))
         .ok_or_else(|| {
             Error("scene: appendix width expansion exceeds the platform integer domain".into())

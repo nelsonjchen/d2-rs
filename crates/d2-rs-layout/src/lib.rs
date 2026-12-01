@@ -72,6 +72,7 @@ pub mod layout_reuse;
 pub mod near;
 pub mod scope_checks;
 pub mod sequence;
+pub mod sequence2;
 
 /// Built-in layout engine names accepted by the D2 layout boundary.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -2024,9 +2025,14 @@ fn collapse_nested_grid_scopes(
             && let Some(collapsed) = collapsed_source.node_mut(id)
         {
             collapsed.size = rect.size;
-            // d2grid.Layout sets the extracted root's label and icon defaults
-            // before the parent engine measures its placeholder's spacing.
-            if let Some(label) = nested.node_labels.get(&id) {
+            // d2grid.fitContainer writes label defaults onto the extracted
+            // root before the parent engine measures the placeholder.
+            // Sequence layout writes InsideTopCenter only on the nested
+            // graph root; InjectNested copies it after the parent engine.
+            // Feeding that position to Dagre adds padding.Top, and a
+            // horizontal cross-rank pass then grows the childless
+            // placeholder by the label height plus padding.
+            if !is_sequence_root && let Some(label) = nested.node_labels.get(&id) {
                 collapsed.label_position = label.position;
                 collapsed.icon_position = label.icon_position;
             }
@@ -3919,6 +3925,16 @@ fn project_graph_in_edge_order(
                 .map(|label| (*node_map.get(id).expect("projected node"), label))
         })
         .collect();
+    projected.node_annotations = node_ids
+        .iter()
+        .filter_map(|id| {
+            source
+                .node_annotations
+                .get(id)
+                .cloned()
+                .map(|annotation| (*node_map.get(id).expect("projected node"), annotation))
+        })
+        .collect();
     // ExtractSubgraph retains Object.Label bytes on the original object.
     // Dense Rust projection must rebind those carriers with the same node map
     // as the display text, including empty and invalid-UTF8 Go strings.
@@ -4002,6 +4018,7 @@ fn project_graph_in_edge_order(
     projected.edge_styles = copy_edge_metadata(&source.edge_styles, &edge_ids);
     projected.edge_links = copy_edge_metadata(&source.edge_links, &edge_ids);
     projected.edge_tooltips = copy_edge_metadata(&source.edge_tooltips, &edge_ids);
+    projected.edge_annotations = copy_edge_metadata(&source.edge_annotations, &edge_ids);
     projected.edge_icons = copy_edge_metadata(&source.edge_icons, &edge_ids);
     projected.edge_icon_positions = copy_edge_metadata(&source.edge_icon_positions, &edge_ids);
     projected.edge_icon_border_radii =
@@ -4307,7 +4324,7 @@ fn near_bounds(graph: &Graph, result: &LayoutResult) -> NearBounds {
             }
             continue;
         }
-        if is_under_near(graph, id) {
+        if is_under_near(graph, id) || extracted_nested_descendant(graph, id) {
             continue;
         }
         bounds.min_x = bounds.min_x.min(rect.origin.x);
@@ -4359,7 +4376,11 @@ fn near_bounds(graph: &Graph, result: &LayoutResult) -> NearBounds {
         else {
             continue;
         };
-        if is_under_near(graph, edge.source) || is_under_near(graph, edge.target) {
+        if is_under_near(graph, edge.source)
+            || is_under_near(graph, edge.target)
+            || extracted_nested_descendant(graph, edge.source)
+            || extracted_nested_descendant(graph, edge.target)
+        {
             continue;
         }
         for point in route {
@@ -4371,7 +4392,7 @@ fn near_bounds(graph: &Graph, result: &LayoutResult) -> NearBounds {
     }
     // d2near.boundingBox includes synthetic lifelines as graph edges.
     for line in &result.sequence_lifelines {
-        if is_under_near(graph, line.actor) {
+        if is_under_near(graph, line.actor) || extracted_nested_descendant(graph, line.actor) {
             continue;
         }
         for point in &line.route {
@@ -4389,6 +4410,7 @@ fn near_bounds(graph: &Graph, result: &LayoutResult) -> NearBounds {
         bounds.min_y = 0.0;
         bounds.max_y = 0.0;
     }
+
     #[cfg(feature = "diagnostic-traces")]
     if diagnostic_env_enabled("D2_TRACE_NEAR_BOUNDS") {
         eprintln!(
@@ -4399,7 +4421,11 @@ fn near_bounds(graph: &Graph, result: &LayoutResult) -> NearBounds {
             bounds.max_y.to_bits()
         );
         for (id, edge) in graph.edges() {
-            if is_under_near(graph, edge.source) || is_under_near(graph, edge.target) {
+            if is_under_near(graph, edge.source)
+                || is_under_near(graph, edge.target)
+                || extracted_nested_descendant(graph, edge.source)
+                || extracted_nested_descendant(graph, edge.target)
+            {
                 continue;
             }
             if let Some(route) = result.routes.get(&id) {
@@ -4417,6 +4443,27 @@ fn near_bounds(graph: &Graph, result: &LayoutResult) -> NearBounds {
         }
     }
     bounds
+}
+/// Descendants of a nested sequence or grid are absent from Go's graph when
+/// `d2near.boundingBox` runs. LayoutNested extracts those diagrams, places
+/// constant-nears, then InjectNested restores the children. The document
+/// root is not a node: a root sequence's actors stay parentless, while any
+/// `sequence_diagram` or grid node was extracted from the enclosing graph.
+fn extracted_nested_descendant(graph: &Graph, id: NodeId) -> bool {
+    let mut current = graph.node(id).and_then(|node| node.parent);
+    while let Some(candidate) = current {
+        let Some(node) = graph.node(candidate) else {
+            break;
+        };
+        if graph.is_sequence_diagram(candidate)
+            || node.grid_rows.is_some()
+            || node.grid_columns.is_some()
+        {
+            return true;
+        }
+        current = node.parent;
+    }
+    false
 }
 
 fn outside_label_top_left(
@@ -5434,6 +5481,105 @@ mod tests {
         assert_eq!(bounds.min_x, 10.0);
         assert_eq!(bounds.max_x, 30.0);
         assert_eq!(bounds.max_y, 70.0);
+    }
+
+    #[test]
+    fn near_bounds_ignore_extracted_sequence_and_grid_overflow() {
+        let mut graph = Graph::default();
+        let seq = graph.add_node(Node::new(
+            "k9seq",
+            Size {
+                width: 274.0,
+                height: 306.0,
+            },
+        ));
+        graph.set_sequence_diagram(seq, true);
+        let group = graph.add_node(Node {
+            parent: Some(seq),
+            ..Node::new(
+                "g",
+                Size {
+                    width: 40.0,
+                    height: 20.0,
+                },
+            )
+        });
+        let mut grid = Node::new(
+            "box",
+            Size {
+                width: 100.0,
+                height: 80.0,
+            },
+        );
+        grid.grid_columns = Some(2);
+        let grid = graph.add_node(grid);
+        let cell = graph.add_node(Node {
+            parent: Some(grid),
+            ..Node::new(
+                "cell",
+                Size {
+                    width: 20.0,
+                    height: 20.0,
+                },
+            )
+        });
+        let sticking = graph.add_node(Node::new(
+            "stick",
+            Size {
+                width: 10.0,
+                height: 10.0,
+            },
+        ));
+        let mut result = super::empty_layout_result(&LayoutOptions::default());
+        for (id, origin, size) in [
+            (
+                seq,
+                Point { x: 0.0, y: 0.0 },
+                Size {
+                    width: 274.0,
+                    height: 306.0,
+                },
+            ),
+            (
+                group,
+                Point { x: -38.0, y: 10.0 },
+                Size {
+                    width: 40.0,
+                    height: 20.0,
+                },
+            ),
+            (
+                grid,
+                Point { x: 300.0, y: 0.0 },
+                Size {
+                    width: 100.0,
+                    height: 80.0,
+                },
+            ),
+            (
+                cell,
+                Point { x: 420.0, y: 0.0 },
+                Size {
+                    width: 20.0,
+                    height: 20.0,
+                },
+            ),
+            (
+                sticking,
+                Point { x: -12.0, y: 400.0 },
+                Size {
+                    width: 10.0,
+                    height: 10.0,
+                },
+            ),
+        ] {
+            result.boxes.insert(id, Rect { origin, size });
+        }
+        let bounds = super::near_bounds(&graph, &result);
+        assert_eq!(bounds.min_x, -12.0);
+        assert_eq!(bounds.max_x, 400.0);
+        assert_eq!(bounds.min_y, 0.0);
+        assert_eq!(bounds.max_y, 410.0);
     }
 
     #[test]

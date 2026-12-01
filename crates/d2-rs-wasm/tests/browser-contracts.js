@@ -248,7 +248,7 @@ export async function runContracts() {
     check(await d2.decode(await d2.encode(unicode)) === unicode, "UTF-8 codec roundtrip");
     checks.push("UTF-8 codec roundtrip");
     const versions = await Promise.all([d2.version(), d2.jsVersion(), d2.version()]);
-    check(versions[0] === "v0.10.0" && versions[0] === versions[2] && typeof versions[1] === "string", "concurrent response identities");
+    check(versions[0] === "v0.10.1" && versions[0] === versions[2] && typeof versions[1] === "string", "concurrent response identities");
     checks.push("concurrent response identities");
     const fontErrors = [];
     for (const fontRegular of [[1, 2, 3], new Uint8Array([1, 2, 3])]) {

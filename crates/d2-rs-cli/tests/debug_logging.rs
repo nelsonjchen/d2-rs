@@ -271,9 +271,8 @@ fn ascii_gif_and_theme_debug_lines_match_d2cli() {
         stderr_lines(&result.stderr),
         [
             "debug: using theme Neutral Default (ID: 0)",
-            "debug: using dark theme Dark Mauve (ID: 200)",
+            "debug: using dark-theme Dark Mauve (ID: 200)",
             "warn: --dark-theme cannot be used while exporting to another format other than .svg",
-            "debug: GIF export: animate-interval not specified, defaulting to 1000ms",
             "debug: using layout engine dagre (built-in)",
             "success: successfully compiled input.d2 to out.gif in T",
         ]

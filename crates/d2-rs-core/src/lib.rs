@@ -43,7 +43,9 @@ pub mod shape_geometry;
 mod source_style;
 pub mod stable_sort;
 pub mod theme;
-pub use source_style::{SourceNodeStyle, SourceSqlColumn, SourceSqlText, SourceTargetAccents};
+pub use source_style::{
+    GraphAnnotation, SourceNodeStyle, SourceSqlColumn, SourceSqlText, SourceTargetAccents,
+};
 
 pub const NODE_GAP: f64 = 20.0;
 
@@ -1682,6 +1684,12 @@ pub struct Graph {
     /// its measured graph.
     #[serde(skip)]
     pub legend: Option<Legend>,
+    /// Compiled annotations keyed by the shape that carries them. Layout
+    /// never reads this; target export does. Skipped in graph JSON so
+    /// layout fixtures stay unchanged.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub node_annotations: BTreeMap<NodeId, GraphAnnotation>,
     /// Source node-label text retained for layout adapters that serialize
     /// labels into an engine's wire graph. It is adapter metadata rather than
     /// part of the public measured-graph JSON contract.
@@ -1833,6 +1841,10 @@ pub struct Graph {
     #[serde(default)]
     #[doc(hidden)]
     pub edge_tooltips: Vec<Option<String>>,
+    /// Compiled annotation on each edge, parallel to [`Self::edges`].
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub edge_annotations: Vec<Option<GraphAnnotation>>,
     /// Optional icons attached to edge routes. These are target decorations,
     /// kept separate from [`EdgeStyle`] because D2 serializes them directly
     /// on `Connection` alongside label metadata.
@@ -1988,6 +2000,10 @@ pub struct Graph {
     /// Style of the synthetic document/selected board root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_style: Option<RootStyle>,
+    /// Board caption. A root annotation has no mark of its own.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub root_annotation: Option<GraphAnnotation>,
     /// Additional symmetric proximity relations decoded from D2 graphjson.
     ///
     /// The public diagram model exposes the common one-to-one `near` field;
@@ -2479,6 +2495,7 @@ impl Graph {
         self.edge_routes.push(Vec::new());
         self.d2_input_routes.push(None);
         self.d2_edge_validation.push(None);
+        self.edge_annotations.push(None);
         self.edge_min_widths.push(None);
         self.edge_min_heights.push(None);
         id
@@ -2786,6 +2803,21 @@ impl Graph {
         if let Some(value) = self.edge_tooltips.get_mut(id.0 as usize) {
             *value = tooltip;
         }
+    }
+
+    /// Stores a compiled edge annotation. Unknown edges are ignored.
+    pub fn set_edge_annotation(&mut self, id: EdgeId, annotation: Option<GraphAnnotation>) {
+        if let Some(value) = self.edge_annotations.get_mut(id.0 as usize) {
+            *value = annotation;
+        }
+    }
+
+    /// Compiled edge annotation, when one was supplied.
+    #[must_use]
+    pub fn edge_annotation(&self, id: EdgeId) -> Option<&GraphAnnotation> {
+        self.edge_annotations
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
     }
 
     /// Stores an edge icon URL and its target placement metadata.

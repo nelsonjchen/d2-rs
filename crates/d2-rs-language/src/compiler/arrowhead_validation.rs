@@ -3,7 +3,10 @@
 use super::{
     Compiler,
     edge_creation::error,
-    graph::{ClassApplication, class_applications_at_root, class_maps_at_root, image_shape_plan},
+    graph::{
+        ClassApplication, class_applications_at_root, class_maps_at_root, image_shape_plan,
+        sequence_shape_plan,
+    },
     keyword,
 };
 use d2_rs_core::{
@@ -74,6 +77,8 @@ fn validate_with_copies(
         active_class_maps: HashSet::new(),
         charge_copies: !compiler.graph_copies_accounted.get(),
         copies: Vec::new(),
+        on_connection: false,
+        edge_source: None,
     };
     let hierarchy = validation.board(root, retain_hierarchy);
     compiler.graph_copies_accounted.set(true);
@@ -164,6 +169,8 @@ pub(super) fn validate_legend_attributes(
         active_class_maps: HashSet::new(),
         charge_copies: !compiler.graph_copies_accounted.get(),
         copies: Vec::new(),
+        on_connection: false,
+        edge_source: None,
     };
     validation.scope(legend, board_root);
     let mut errors = Vec::new();
@@ -189,6 +196,10 @@ struct ArrowheadValidation<'a> {
     // Go's beginClass keeps a class active until its complete compileMap
     // traversal returns, including invalid child maps inside that class.
     active_class_maps: HashSet<NodeId>,
+    // compileReserved applies only to connections and arrowheads. Object
+    // shapes share this function and must not take the composite rejection.
+    on_connection: bool,
+    edge_source: Option<usize>,
 }
 
 // Suspended compileMap visits retain their field cursor and the post-child
@@ -248,6 +259,14 @@ impl ArrowheadValidation<'_> {
         if self.compiler.graph_copy_failed.get() {
             return None;
         }
+        // compileBoard returns before compileMap when preprocess recorded an
+        // actor, branch-shape, or branched-group message error. Child boards
+        // of this map are not compiled.
+        let preprocess = super::sequence_diagrams::preprocess_errors(self.compiler, map);
+        if !preprocess.is_empty() {
+            self.errors.extend(preprocess);
+            return None;
+        }
         // d2compiler.compileBoard copies before class lookup and once more
         // after child boards for its CopyBase folder comparison.
         if (!self.compiler.arena.root(map) || self.compiler.has_graph_board_fields(map))
@@ -264,6 +283,11 @@ impl ArrowheadValidation<'_> {
             self.object = outer_object;
             return None;
         }
+        // Placement precedes grid capacity and validateKeys. Label, near, and
+        // edge checks still run after a placement failure.
+        let (placement, late, hierarchy) =
+            super::late_validation::validate(self.compiler, map, retain_hierarchy);
+        self.errors.extend(placement);
         self.errors
             .extend(self.states.last().unwrap().grid_dimensions());
         // Source compileBoard skips validateKeys if any preceding graph
@@ -271,12 +295,7 @@ impl ArrowheadValidation<'_> {
         if self.errors.is_empty() {
             self.validate_keys(map, map);
         }
-        // Go validates and exports the same compileMap hierarchy. Only the
-        // requested render root needs its order; planning and recursive
-        // validation of child boards do not consume that projection.
-        let (errors, hierarchy) =
-            super::late_validation::validate(self.compiler, map, retain_hierarchy);
-        self.errors.extend(errors);
+        self.errors.extend(late);
         if let Some(legend) = self.field_map(map, &["vars", "d2-legend"]) {
             self.states
                 .push(super::late_validation::Board::new(self.compiler, map));
@@ -557,6 +576,9 @@ impl ArrowheadValidation<'_> {
                 let map = frame.map;
                 let compile_edges = frame.compile_edges;
                 frames.pop();
+                if !self.active_class_maps.contains(&map) {
+                    self.validate_applied_annotation(map, board_root, false);
+                }
                 if compile_edges {
                     self.scope_edges(map, board_root);
                 }
@@ -687,7 +709,8 @@ impl ArrowheadValidation<'_> {
                 continue;
             }
             let parent = self.object;
-            let _ = self.states.last_mut().unwrap().connect_nodes(parent, edge);
+            let endpoints = self.states.last_mut().unwrap().connect_nodes(parent, edge);
+            self.edge_source = endpoints.map(|(source, _)| source);
             self.object = self.states.last_mut().unwrap().edge_attributes(edge);
             self.markdown_label(edge, false);
             // Go compileBoard copies each board into an independent root
@@ -704,12 +727,23 @@ impl ArrowheadValidation<'_> {
             if let Some(map) = self.compiler.arena.map(edge) {
                 self.edge_map(map);
             }
+            if !self.active_class_maps.contains(&edge) {
+                self.validate_applied_annotation(edge, board_root, true);
+            }
             self.states.last_mut().unwrap().reference_scopes(edge);
+            self.edge_source = None;
             self.object = parent;
         }
     }
 
     fn edge_map(&mut self, map: NodeId) {
+        let prior = self.on_connection;
+        self.on_connection = true;
+        self.compile_edge_map(map);
+        self.on_connection = prior;
+    }
+
+    fn compile_edge_map(&mut self, map: NodeId) {
         for field in self.fields(map) {
             let Some(name) = self.field_keyword(field) else {
                 if let Node::Field(node) = self.compiler.arena.node(field)
@@ -753,6 +787,15 @@ impl ArrowheadValidation<'_> {
         for field in self.fields(map) {
             let name = self.field_keyword(field);
             if let Some(name) = name.filter(|name| SIMPLE_RESERVED_KEYWORDS.contains(name)) {
+                // compileArrowhead rejects the annotation keyword before the
+                // reserved-keyword arm. An arrowhead is a mark on the connection.
+                if name == "annotation" {
+                    self.field_error(
+                        field,
+                        "an arrowhead cannot be annotated; annotate its connection",
+                    );
+                    continue;
+                }
                 self.compile_reserved(field, name);
             } else if name == Some("style") {
                 if let Some(style) = self.compiler.arena.map(field) {
@@ -828,8 +871,7 @@ impl ArrowheadValidation<'_> {
             self.markdown_label(field, name == "tooltip");
         }
         if name == "shape" {
-            self.shape(field);
-            return self.compiler.arena.primary(field).is_some_and(|primary|matches!(self.compiler.arena.node(primary),Node::Scalar(scalar) if valid_shape(&go_lowercase(&scalar.value.scalar_bytes()))));
+            return self.shape(field);
         }
         let Some(primary) = self.compiler.arena.primary(field) else {
             return false;
@@ -870,6 +912,10 @@ impl ArrowheadValidation<'_> {
             && d2_rs_text::markdown::link_safety::is_dangerous_link(&scalar.value.scalar_bytes())
         {
             Some("link uses an unsafe URL scheme".to_owned())
+        } else if name == "link" {
+            super::boards::board_link_syntax(&scalar.value.scalar_bytes())
+                .err()
+                .map(|cause| format!("invalid board link: {cause}"))
         } else if matches!(
             name,
             "width"
@@ -1003,9 +1049,14 @@ impl ArrowheadValidation<'_> {
         }
     }
 
-    fn shape(&mut self, field: NodeId) {
-        // compileReserved checks the scalar first. A shape scalar with a
-        // composite still uses the scalar, unlike an ordinary node shape.
+    fn shape(&mut self, field: NodeId) -> bool {
+        // compile.go compileReserved rejects a composite `shape` on a
+        // connection or arrowhead before the scalar is applied. Object shapes
+        // use compileMapFields and keep the scalar even when a composite is
+        // attached.
+        if self.on_connection && self.reject_connection_shape_composite(field) {
+            return false;
+        }
         if let Some(primary) = self.compiler.arena.primary(field)
             && let Node::Scalar(scalar) = self.compiler.arena.node(primary)
         {
@@ -1017,10 +1068,10 @@ impl ArrowheadValidation<'_> {
                 self.errors
                     .push(error(&node, format!("unknown shape {quoted}")));
             }
-            return;
+            return valid_shape(&go_lowercase(&scalar.value.scalar_bytes()));
         }
         let Node::Field(field_node) = self.compiler.arena.node(field) else {
-            return;
+            return false;
         };
         let (node, message) = if field_node.composite.is_some() {
             (
@@ -1042,6 +1093,74 @@ impl ArrowheadValidation<'_> {
         if let Some(node) = node {
             self.errors.push(error(&node, message));
         }
+        false
+    }
+
+    fn reject_connection_shape_composite(&mut self, field: NodeId) -> bool {
+        let Node::Field(holder) = self.compiler.arena.node(field) else {
+            return false;
+        };
+        // Keyword folding accepts SHAPE. Go compares the exact spelling.
+        if holder.composite.is_none() || holder.name.scalar_string() != "shape" {
+            return false;
+        }
+        if self.primary_declares_shape_options(field) || self.edge_in_sequence_v2() {
+            if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
+                self.errors.push(error(
+                    &node,
+                    "connections and arrowheads cannot declare object shape options",
+                ));
+            }
+        } else {
+            self.field_error(field, "reserved field shape does not accept composite");
+        }
+        true
+    }
+
+    fn primary_declares_shape_options(&self, field: NodeId) -> bool {
+        // ShapeOptions reads d2format.Format of the primary AST. Quoted and
+        // interpolated values include that syntax, so only one unquoted
+        // literal can name sequence-diagram or edge-group. CanonicalShape
+        // remaps only sql_table and stored_data, which have no options.
+        let Some(primary) = self.compiler.arena.primary(field) else {
+            return false;
+        };
+        let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+            return false;
+        };
+        let Some(unquoted) = scalar.value.unquoted_string.as_ref() else {
+            return false;
+        };
+        let first = {
+            let node = unquoted.read();
+            let Some(parts) = node.value.as_ref() else {
+                return false;
+            };
+            if parts.get(1).is_some() {
+                return false;
+            }
+            parts.get(0)
+        };
+        let Some(slot) = first else {
+            return false;
+        };
+        let part = slot.read();
+        if part.substitution.is_some() {
+            return false;
+        }
+        let Some(text) = part.string.as_ref() else {
+            return false;
+        };
+        let lower = go_lowercase(text.read().as_bytes());
+        matches!(lower.as_slice(), b"sequence-diagram" | b"edge-group")
+    }
+
+    fn edge_in_sequence_v2(&self) -> bool {
+        self.edge_source.is_some_and(|source| {
+            self.states
+                .last()
+                .is_some_and(|board| board.connection_in_sequence_v2(source))
+        })
     }
 
     fn object_class(
@@ -1121,6 +1240,23 @@ impl ArrowheadValidation<'_> {
                     }
                     return;
                 }
+                if self.sequence_shape_composite(map, field, board_root) {
+                    // compileShape accepts the scalar and keeps the composite.
+                    // A primary-less map is inherited sequence options;
+                    // object_style_field would reject that composite.
+                    if self.compiler.arena.primary(field).is_some() {
+                        self.object_style_field(field, "shape");
+                    }
+                    if !in_class {
+                        self.validate_sequence_shape_options(map, board_root);
+                    }
+                    return;
+                }
+                if let Some(node) = self.dotted_shape_key(field) {
+                    self.errors
+                        .push(error(&node, "\"shape\" must be the last part of the key"));
+                    return;
+                }
                 self.reject_shape_composite(field);
                 return;
             }
@@ -1128,6 +1264,7 @@ impl ArrowheadValidation<'_> {
         }
         if !in_class {
             self.validate_image_shape_options(map, board_root);
+            self.validate_sequence_shape_options(map, board_root);
         }
     }
 
@@ -1177,6 +1314,160 @@ impl ArrowheadValidation<'_> {
         for field in &plan.fields {
             self.validate_image_shape_field(field);
         }
+    }
+
+    fn sequence_shape_composite(&self, map: NodeId, field: NodeId, board_root: NodeId) -> bool {
+        if self.shape_primary_is(field, b"sequence-diagram")
+            || self.shape_primary_is(field, b"edge-group")
+        {
+            return true;
+        }
+        self.compiler.arena.primary(field).is_none()
+            && matches!(
+                self.object_shape_value(map, board_root).as_deref(),
+                Some("sequence-diagram" | "edge-group")
+            )
+    }
+
+    /// d2compiler/shape_options.go invalidShapeOptions. The reference string
+    /// is an earlier path component, so the error stays on that token.
+    fn dotted_shape_key(&self, field: NodeId) -> Option<ast::Child> {
+        let Node::Field(holder) = self.compiler.arena.node(field) else {
+            return None;
+        };
+        let refs = holder.references.as_ref()?;
+        for reference in refs {
+            let reference = reference.read();
+            if reference.string.is_none() {
+                continue;
+            }
+            let Some(path) = reference.key_path.as_ref() else {
+                continue;
+            };
+            let path_len = path
+                .read()
+                .path
+                .as_ref()
+                .map(|slots| slots.len())
+                .unwrap_or(0);
+            if path_len == 0 {
+                continue;
+            }
+            if reference.key_path_index() + 1 != path_len {
+                return reference.ast();
+            }
+        }
+        None
+    }
+
+    fn validate_sequence_shape_options(&mut self, map: NodeId, board_root: NodeId) {
+        const SEQUENCE_DIAGRAM_OPTIONS: &[(&str, &[&str])] = &[
+            ("numbered", &["true", "false"]),
+            ("mirrored", &["true", "false"]),
+        ];
+        const EDGE_GROUP_OPTIONS: &[(&str, &[&str])] = &[("branched", &["true", "false"])];
+        let classes = class_maps_at_root(self.compiler, map, board_root);
+        let plan = sequence_shape_plan(self.compiler, map, &classes);
+        let Some(kind) = plan.kind else {
+            return;
+        };
+        let (owner, schema) = if kind == "edge-group" {
+            ("edge-group", EDGE_GROUP_OPTIONS)
+        } else {
+            ("sequence diagram", SEQUENCE_DIAGRAM_OPTIONS)
+        };
+        let available = schema
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        for field in &plan.fields {
+            if let Some(edge) = field.edges.first().copied()
+                && let Some(node) = self
+                    .compiler
+                    .arena
+                    .last_ref(edge)
+                    .and_then(|reference| reference.ast())
+            {
+                self.errors.push(error(
+                    &node,
+                    format!("{owner} shape options cannot contain connections"),
+                ));
+                continue;
+            }
+            for option in &field.options {
+                self.validate_sequence_option(*option, owner, schema, &available);
+            }
+        }
+    }
+
+    fn validate_sequence_option(
+        &mut self,
+        option: NodeId,
+        owner: &str,
+        schema: &[(&str, &[&str])],
+        available: &str,
+    ) {
+        let name = self.scalar_field_name(option);
+        let Some((spec_name, allowed)) = schema
+            .iter()
+            .copied()
+            .find(|(spec, _)| equal_fold(spec.as_bytes(), name.as_bytes()))
+        else {
+            if let Some(node) = self.compiler.arena.last_ref(option).and_then(|r| r.ast()) {
+                self.errors.push(error(
+                    &node,
+                    format!(
+                        "unknown {owner} shape option {} (available: {available})",
+                        crate::parser::quote_input(name.as_bytes())
+                    ),
+                ));
+            }
+            return;
+        };
+        if self.sequence_option_cleared(option) {
+            return;
+        }
+        if self.sequence_option_invalid(option, allowed) {
+            if let Some(node) = self.compiler.arena.last_ref(option).and_then(|r| r.ast()) {
+                self.errors.push(error(
+                    &node,
+                    format!("{owner} shape.{spec_name} must be {}", allowed.join(" or ")),
+                ));
+            }
+        }
+    }
+
+    fn sequence_option_cleared(&self, option: NodeId) -> bool {
+        let Node::Field(holder) = self.compiler.arena.node(option) else {
+            return false;
+        };
+        if holder.composite.is_some() {
+            return false;
+        }
+        holder.primary.is_some_and(|primary| {
+            matches!(
+                self.compiler.arena.node(primary),
+                Node::Scalar(scalar) if scalar.value.null.is_some()
+            )
+        })
+    }
+
+    fn sequence_option_invalid(&self, option: NodeId, allowed: &[&str]) -> bool {
+        let Node::Field(holder) = self.compiler.arena.node(option) else {
+            return false;
+        };
+        if holder.composite.is_some() || holder.primary.is_none() {
+            return true;
+        }
+        let Some(primary) = holder.primary else {
+            return true;
+        };
+        let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+            return true;
+        };
+        let value = scalar.value.scalar_string();
+        !allowed.iter().any(|ok| value == *ok)
     }
 
     fn validate_image_shape_field(&mut self, field: &super::graph::ImageShapeField) {
@@ -1677,8 +1968,16 @@ impl ArrowheadValidation<'_> {
             return;
         }
         let Some(map) = self.compiler.arena.map(field) else {
+            if let Some(primary) = self.compiler.arena.primary(field) {
+                self.validate_annotation_markdown(field, primary);
+            }
             return;
         };
+        if let Some(primary) = self.compiler.arena.primary(field)
+            && !self.validate_annotation_markdown(field, primary)
+        {
+            return;
+        }
         let holder = self.annotation_holder(field);
         for child in self.fields(map) {
             match self.field_keyword(child) {
@@ -1697,9 +1996,16 @@ impl ArrowheadValidation<'_> {
                 }
             }
         }
+        if matches!(
+            self.compiler.arena.node(map),
+            Node::Map(body) if !body.edges.as_ref().is_none_or(Vec::is_empty)
+        ) && let Some(node) = self.field_error_node(field)
+        {
+            self.errors.push(error(&node, "unexpected edges in map"));
+        }
     }
 
-    fn validate_annotation_value(&mut self, field: NodeId, holder: AnnotationHolder, hint: &str) {
+    fn validate_annotation_value(&mut self, field: NodeId, _holder: AnnotationHolder, hint: &str) {
         let keyword = self.field_keyword(field).unwrap_or("shape");
         let Node::Field(node) = self.compiler.arena.node(field) else {
             return;
@@ -1741,7 +2047,6 @@ impl ArrowheadValidation<'_> {
                         ),
                     ));
                 }
-                return;
             }
         } else if !positions.contains(&value.as_str()) {
             if let Some(node) = scalar.value.unbox() {
@@ -1753,19 +2058,49 @@ impl ArrowheadValidation<'_> {
                     ),
                 ));
             }
-            return;
         }
+    }
+
+    fn validate_applied_annotation(&mut self, node: NodeId, board_root: NodeId, edge: bool) {
+        let Some(compiled) = super::annotation::compile_annotation(self.compiler, node, edge)
+        else {
+            return;
+        };
+        let holder = if edge {
+            AnnotationHolder::Edge(node)
+        } else if node == board_root || self.is_board_map(node) {
+            AnnotationHolder::Board
+        } else {
+            AnnotationHolder::Shape
+        };
+        if let Some(shape) = compiled.annotation.shape.clone()
+            && let Some(field) = compiled.shape_field
+        {
+            self.applied_shape_holder(field, holder, &shape, board_root);
+        }
+        if compiled.annotation.position.is_some()
+            && let Some(field) = compiled.position_field
+            && matches!(holder, AnnotationHolder::Board)
+        {
+            self.key_error(
+                field,
+                "a board's annotation is its caption and is always placed below the diagram",
+            );
+        }
+    }
+
+    fn applied_shape_holder(
+        &mut self,
+        field: NodeId,
+        holder: AnnotationHolder,
+        value: &str,
+        board_root: NodeId,
+    ) {
         match holder {
-            AnnotationHolder::Board if keyword == "shape" => {
-                self.key_error(
-                    field,
-                    "a board's annotation is its caption and has no shape",
-                );
-            }
             AnnotationHolder::Board => {
                 self.key_error(
                     field,
-                    "a board's annotation is its caption and is always placed below the diagram",
+                    "a board's annotation is its caption and has no shape",
                 );
             }
             AnnotationHolder::Shape if value == "trace" => {
@@ -1775,14 +2110,14 @@ impl ArrowheadValidation<'_> {
                 );
             }
             AnnotationHolder::Edge(edge) => {
-                if !matches!(value.as_str(), "trace" | "cross" | "arrow" | "highlight") {
+                if !matches!(value, "trace" | "cross" | "arrow" | "highlight") {
                     self.key_error(
                         field,
                         format!(
                             "annotation shape \"{value}\" marks a shape; on a connection use trace, cross, highlight or arrow"
                         ),
                     );
-                } else if value == "highlight" && !self.edge_has_label(edge) {
+                } else if value == "highlight" && !self.edge_can_highlight(edge, board_root) {
                     self.key_error(
                         field,
                         "annotation shape \"highlight\" runs over a label, and this connection has none; use trace to mark its route",
@@ -1791,6 +2126,75 @@ impl ArrowheadValidation<'_> {
             }
             AnnotationHolder::Shape => {}
         }
+    }
+
+    fn is_board_map(&self, map: NodeId) -> bool {
+        self.compiler
+            .arena
+            .parent(map)
+            .and_then(|field| self.field_keyword(field))
+            .is_some_and(|name| matches!(name, "layers" | "scenarios" | "steps"))
+    }
+
+    fn edge_can_highlight(&self, edge: NodeId, board_root: NodeId) -> bool {
+        if self.edge_has_label(edge) {
+            return true;
+        }
+        let map = self.compiler.arena.map(edge).unwrap_or(edge);
+        if let Some(label) = self.effective_field(map, board_root, &["label"]) {
+            return self.field_text(label).is_some_and(|text| !text.is_empty());
+        }
+        // A link with no explicit label becomes the label after this check.
+        self.effective_field(map, board_root, &["link"])
+            .and_then(|field| self.field_text(field))
+            .is_some_and(|text| !text.is_empty())
+    }
+
+    fn validate_annotation_markdown(&mut self, field: NodeId, primary: NodeId) -> bool {
+        let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+            return true;
+        };
+        let Some(key) = self.compiler.arena.last_primary_key(field) else {
+            return true;
+        };
+        let text = scalar.value.scalar_string();
+        if let Some(block) = scalar.value.block_string.as_ref() {
+            let raw_tag = block.read().tag.clone();
+            let tag = match raw_tag.as_str() {
+                "md" => "markdown",
+                other => other,
+            };
+            if tag != "markdown" {
+                self.errors.push(error(
+                    &ast::Child::Key(key),
+                    format!("annotation text is Markdown, not \"{raw_tag}\""),
+                ));
+                return false;
+            }
+            if text.trim().is_empty() {
+                self.errors
+                    .push(error(&ast::Child::Key(key), "block string cannot be empty"));
+                return false;
+            }
+        }
+        let html = d2_rs_text::markdown::html::render_markdown_html_bytes(text.as_bytes());
+        let html_text = String::from_utf8_lossy(&html);
+        let (dom, body) = d2_rs_text::markdown::html_tree::parse_document(&html_text);
+        let root = dom.node(body).parent.unwrap_or(body);
+        if let Err(message) =
+            d2_rs_text::markdown::html_tree::validate_markdown_svg_nodes(&dom, root)
+        {
+            self.errors.push(error(&ast::Child::Key(key), message));
+            return false;
+        }
+        if let Err(message) = d2_rs_text::xml::validate_markdown_html_bytes(&html) {
+            self.errors.push(error(
+                &ast::Child::Key(key),
+                format!("malformed Markdown: {message}"),
+            ));
+            return false;
+        }
+        true
     }
 
     fn validate_annotation_style(&mut self, field: NodeId) {
@@ -2185,6 +2589,357 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn sequence_placement_matches_v0101_sentences_and_order() {
+        // compile.go compileBoard: preprocess aborts before compileMap;
+        // placement precedes grid capacity and validateKeys. Sentences and
+        // columns checked against d2-v0.10.1-release.
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "shape: edge-group\n",
+                &[
+                    "validation.d2:1:1: edge-group must be inside a sequence-diagram or another edge-group",
+                ],
+            ),
+            (
+                "shape: actor\n",
+                &[
+                    "validation.d2:1:1: shape actor must be a descendant of a sequence-diagram actor",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: {shape: actor}\n",
+                &[
+                    "validation.d2:2:5: shape actor must be a descendant of a sequence-diagram actor",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: actor\na.n: {shape: page\n  x: y}\n",
+                &[
+                    "validation.d2:3:7: sequence diagram notes, events, and repeated actors cannot have children",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: actor\na.e: {shape: rectangle\n  x: y}\n",
+                &[
+                    "validation.d2:3:7: sequence diagram notes, events, and repeated actors cannot have children",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: actor\na.n: {shape: page}\na.n -> b\n",
+                &["validation.d2:4:1: sequence diagram messages can only connect actors or spans"],
+            ),
+            (
+                "s1: {shape: sequence-diagram\n  a: {n: {shape: page}}}\ns1.a.n -> outside\n",
+                &[
+                    "validation.d2:3:1: external sequence connections must attach to a participant header; s1.a.n is not a participant",
+                ],
+            ),
+            (
+                "s1: {shape: sequence-diagram\n  a: {\"b c\": {shape: page}}}\ns1.a.\"b c\" -> out\n",
+                &[
+                    "validation.d2:3:1: external sequence connections must attach to a participant header; s1.a.b c is not a participant",
+                ],
+            ),
+            (
+                "box: {\n  s1: {shape: sequence-diagram\n    a: {n: {shape: page}}}\n}\nbox.s1.a.n -> out\n",
+                &[
+                    "validation.d2:5:1: external sequence connections must attach to a participant header; box.s1.a.n is not a participant",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ndirection: right\n",
+                &[
+                    "validation.d2:2:1: sequence-diagram lays out messages from top to bottom; direction must be down",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ndirection: up\ng: {shape: edge-group; width: 10}\n",
+                &[
+                    "validation.d2:2:1: sequence-diagram lays out messages from top to bottom; direction must be down",
+                    "validation.d2:3:24: edge-group width is determined by its participants",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group; width: 10}\n",
+                &["validation.d2:2:24: edge-group width is determined by its participants"],
+            ),
+            (
+                "classes: {g: {width: 10}}\nshape: sequence-diagram\nn: {class: g; shape: edge-group}\n",
+                &["validation.d2:1:15: edge-group width is determined by its participants"],
+            ),
+            (
+                "shape: edge-group\ng: {shape: edge-group}\n",
+                &[
+                    "validation.d2:1:1: edge-group must be inside a sequence-diagram or another edge-group",
+                    "validation.d2:2:5: edge-group must be inside a sequence-diagram or another edge-group",
+                ],
+            ),
+            (
+                "shape: edge-group\nwidth: 10\n",
+                &[
+                    "validation.d2:2:1: edge-group width is determined by its participants",
+                    "validation.d2:1:1: edge-group must be inside a sequence-diagram or another edge-group",
+                ],
+            ),
+            (
+                "shape: sequence-diagram-checkpoint\n",
+                &[
+                    "validation.d2:1:1: sequence-diagram-checkpoint must be inside a sequence-diagram, frame, or branch",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\nc: {shape: sequence-diagram-checkpoint\n  x: y}\n",
+                &["validation.d2:2:5: sequence-diagram-checkpoint cannot have children"],
+            ),
+            (
+                "shape: sequence-diagram\nc: {shape: sequence-diagram-checkpoint; near: top-left}\n",
+                &[
+                    "validation.d2:2:47: sequence-diagram-checkpoint is positioned by its declaration on the timeline",
+                ],
+            ),
+            (
+                "c: {shape: sequence-diagram-checkpoint\n  x: y\n  near: top-left}\n",
+                &[
+                    "validation.d2:1:5: sequence-diagram-checkpoint must be inside a sequence-diagram, frame, or branch",
+                    "validation.d2:1:5: sequence-diagram-checkpoint cannot have children",
+                    "validation.d2:3:9: sequence-diagram-checkpoint is positioned by its declaration on the timeline",
+                ],
+            ),
+            (
+                "shape: actor-group\n",
+                &[
+                    "validation.d2:1:1: actor-group must be inside a sequence-diagram or another actor-group",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group\n  ag: {shape: actor-group}}\n",
+                &[],
+            ),
+            ("shape: sequence-diagram\na: {s}\na.s -> b\n", &[]),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group\n  a: actor\n  b: actor}\na -> b\n",
+                &[],
+            ),
+            (
+                "shape: sequence-diagram\na: {s: {shape: rectangle}}\na.s -> b\n",
+                &["validation.d2:3:1: sequence diagram messages can only connect actors or spans"],
+            ),
+            (
+                "shape: sequence-diagram\na -> b: {label.near: top-left}\n",
+                &[
+                    "validation.d2:2:10: sequence message label.near must use outside-top, center, or outside-bottom with left, center, or right",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na -> b: {label.near: outside-top-left}\n",
+                &[],
+            ),
+            (
+                "classes: {m: {label.near: top-left}}\nshape: sequence-diagram\na -> b: {class: m}\n",
+                &[
+                    "validation.d2:1:15: sequence message label.near must use outside-top, center, or outside-bottom with left, center, or right",
+                ],
+            ),
+            (
+                "classes: {m: {label.near: outside-top-left}}\nshape: sequence-diagram\na -> b: {class: m; label.near: top-right}\n",
+                &[
+                    "validation.d2:3:20: sequence message label.near must use outside-top, center, or outside-bottom with left, center, or right",
+                ],
+            ),
+            (
+                "classes: {m: {label.near: top-left}}\nshape: sequence-diagram\na -> b: {class: m; label.near: null}\n",
+                &[
+                    "validation.d2:1:15: sequence message label.near must use outside-top, center, or outside-bottom with left, center, or right",
+                ],
+            ),
+            (
+                "classes: {a: {label.near: outside-top-left}; b: {label.near: top-left}}\nshape: sequence-diagram\nx -> y: {class: [a; b]}\n",
+                &[
+                    "validation.d2:1:50: sequence message label.near must use outside-top, center, or outside-bottom with left, center, or right",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: {n: {shape: page}}\na.n -> b: {label.near: top-left}\n",
+                &["validation.d2:3:1: sequence diagram messages can only connect actors or spans"],
+            ),
+            (
+                "shape: sequence-diagram\ngrid-rows: 0\na: {n: {shape: page}}\na.n -> b\n",
+                &[
+                    "validation.d2:2:12: grid-rows must be a positive integer: \"0\"",
+                    "validation.d2:4:1: sequence diagram messages can only connect actors or spans",
+                ],
+            ),
+            (
+                "shape: edge-group\ngrid-rows: 0\n",
+                &[
+                    "validation.d2:2:12: grid-rows must be a positive integer: \"0\"",
+                    "validation.d2:1:1: edge-group must be inside a sequence-diagram or another edge-group",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: {shape: sequence-diagram}\n",
+                &[
+                    "validation.d2:2:1: actors in sequence diagrams cannot themselves be sequence diagrams: a",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: {shape: sequence-diagram}\ng: {shape: edge-group; width: 1}\n",
+                &[
+                    "validation.d2:2:1: actors in sequence diagrams cannot themselves be sequence diagrams: a",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: {shape: sequence-diagram}\nx.style.opacity: 2\n",
+                &[
+                    "validation.d2:2:1: actors in sequence diagrams cannot themselves be sequence diagrams: a",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group {branched: true}\n  a -> b}\n",
+                &[
+                    "validation.d2:3:3: place messages inside a named branch of the branched edge-group",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group {branched: true}\n  alt: {shape: rectangle}}\n",
+                &[
+                    "validation.d2:3:3: a branch cannot have a shape; place nested shapes inside the branch",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group {branched: true}\n  alt.shape: rectangle\n}\n",
+                &[
+                    "validation.d2:3:3: a branch cannot have a shape; place nested shapes inside the branch",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: {shape: edge-group}\ng: {shape: edge-group\n  a: actor}\n",
+                &[
+                    "validation.d2:4:3: sequence diagram actor \"a\" conflicts with an edge-group of the same name",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: {shape: sequence-diagram-checkpoint}\ng: {shape: edge-group\n  a: actor}\n",
+                &[
+                    "validation.d2:4:3: sequence diagram actor \"a\" conflicts with a checkpoint of the same name",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\nA: {shape: edge-group}\ng: {shape: edge-group\n  a: actor}\n",
+                &[
+                    "validation.d2:4:3: sequence diagram actor \"a\" conflicts with an edge-group of the same name",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group\n  a: actor}\nh: {shape: edge-group\n  a: other}\n",
+                &[],
+            ),
+            (
+                "shape: sequence_diagram\na: {shape: edge-group}\n",
+                &[
+                    "validation.d2:2:5: edge-group must be inside a sequence-diagram or another edge-group",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: {n: {shape: page}}\nb: {m: {shape: rectangle}}\na.n -> b\nb.m -> a\n",
+                &[
+                    "validation.d2:4:1: sequence diagram messages can only connect actors or spans",
+                    "validation.d2:5:1: sequence diagram messages can only connect actors or spans",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group\n  a: {n: {shape: page}}\n  a.n -> b}\nc.m -> d\nc: {m: {shape: page}}\n",
+                &[
+                    "validation.d2:4:3: sequence diagram messages can only connect actors or spans",
+                    "validation.d2:5:1: sequence diagram messages can only connect actors or spans",
+                ],
+            ),
+            (
+                "layers: {one: {shape: sequence-diagram\nx: {shape: sequence-diagram}}}\n",
+                &[
+                    "validation.d2:2:1: actors in sequence diagrams cannot themselves be sequence diagrams: x",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\na: {shape: sequence-diagram}\nlayers: {one: {x: {shape: sequence-diagram}}}\n",
+                &[
+                    "validation.d2:2:1: actors in sequence diagrams cannot themselves be sequence diagrams: a",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\nx: {shape: actor}\na: {n: {shape: page\n  z: 1}}\n",
+                &[
+                    "validation.d2:2:5: shape actor must be a descendant of a sequence-diagram actor",
+                    "validation.d2:3:9: sequence diagram notes, events, and repeated actors cannot have children",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group {branched: true}\n  alt: {\n    c: {shape: sequence-diagram-checkpoint}\n  }}\n",
+                &[],
+            ),
+            (
+                "shape: sequence-diagram\ng: {shape: edge-group {branched: true}\n  alt: {\n    inner: {shape: edge-group}\n  }}\n",
+                &[],
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                diagnostics(source)
+                    .iter()
+                    .map(|error| error.message.as_str())
+                    .collect::<Vec<_>>(),
+                *expected,
+                "{source}"
+            );
+        }
+    }
+    #[test]
+    fn sequence_preprocess_failure_skips_that_boards_deprecations() {
+        fn warnings(source: &str) -> Vec<String> {
+            let parsed = parse("validation.d2", source.as_bytes(), None);
+            assert!(parsed.error.is_none(), "{:?}", parsed.error);
+            let (compiler, _) = compile_ir(Shared::new(parsed.map)).expect("translated IR");
+            compiler
+                .warnings
+                .iter()
+                .map(|warning| warning.message.clone())
+                .collect()
+        }
+        let legacy = "shape \"sequence_diagram\" uses the legacy sequence rules and will be removed in D2 1.0. To migrate, use \"sequence-diagram\" and mark message groups with \"shape: edge-group\".";
+        let table = "shape \"sql_table\" is deprecated and will be removed in D2 1.0. Use \"sql-table\" instead.";
+        let key = "constraint \"primary_key\" is deprecated and will be removed in D2 1.0. Use \"primary-key\" instead.";
+        assert_eq!(warnings("x.shape: sequence_diagram\n"), vec![legacy]);
+        assert!(
+            warnings(
+                "shape: sequence-diagram\na: {shape: sequence-diagram}\nx.shape: sequence_diagram\n"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            warnings(
+                "x.shape: sequence_diagram\nlayers: {one: {shape: sequence-diagram\n  a: {shape: sequence-diagram}\n  y.shape: sequence_diagram\n  t: {shape: sql_table\n    id: int {constraint: primary_key}}}}\n"
+            ),
+            vec![legacy.to_owned()]
+        );
+        assert!(
+            warnings("shape: sequence-diagram\na: {shape: sequence-diagram}\nt: {shape: sql_table\n  id: int {constraint: primary_key}}\n")
+                .is_empty()
+        );
+        assert_eq!(
+            warnings("t: {shape: sql_table\n  id: int {constraint: primary_key}}\n"),
+            vec![table, key]
+        );
+        assert_eq!(
+            warnings("vars: {\n  s: sql_table\n}\nx.shape: ${s}\n"),
+            vec![table]
+        );
+        let links = warnings("x.link: steps.missing\n");
+        assert!(
+            links.iter().any(|message| message.contains("board link")),
+            "{links:?}"
+        );
+    }
 
     #[test]
     #[cfg(feature = "oracle-fixtures")]
@@ -2465,7 +3220,8 @@ mod tests {
             "a -> b: {target-arrowhead.shape: triangle; target-arrowhead.style.filled: fAlSe}\n",
             "a -> b: {target-arrowhead.shape: diamond; target-arrowhead.style.filled}\n",
             "a -> b: {target-arrowhead.shape: diamond; target-arrowhead.style.filled: {}}\n",
-            "a -> b: {target-arrowhead.shape: triangle {unused: value}}\n",
+            "a -> b: {target-arrowhead.SHAPE: diamond {mirrored: true}}\n",
+            "x: {shape: image {src: ./a.png}}\n",
             "classes: {unused: {target-arrowhead.shape: line}}\na -> b\n",
             "a -> b: {target-arrowhead.shape: line}\n(a -> b)[0].target-arrowhead.shape: triangle\n",
             "a -> b: {target-arrowhead.shape: line}\n(a -> b)[0]: null\n",
@@ -2474,6 +3230,87 @@ mod tests {
                 diagnostics(source).is_empty(),
                 "{source}: {:?}",
                 diagnostics(source)
+            );
+        }
+    }
+
+    #[test]
+    fn connection_shape_composites_follow_compile_reserved() {
+        // Positions and sentences from d2-v0.10.1-release. compileReserved
+        // rejects exact `shape` composites on connections and arrowheads.
+        let cases = [
+            (
+                "a -> b: {target-arrowhead.shape: diamond {mirrored: true}}\n",
+                vec!["validation.d2:1:10: reserved field shape does not accept composite"],
+            ),
+            (
+                "a -> b: {shape: rectangle {foo: bar}}\n",
+                vec!["validation.d2:1:10: reserved field shape does not accept composite"],
+            ),
+            (
+                "a -> b: {target-arrowhead.shape: sequence-diagram {numbered: true}}\n",
+                vec![
+                    "validation.d2:1:27: connections and arrowheads cannot declare object shape options",
+                ],
+            ),
+            (
+                "a -> b: {target-arrowhead.shape: SEQUENCE-DIAGRAM {numbered: true}}\n",
+                vec![
+                    "validation.d2:1:27: connections and arrowheads cannot declare object shape options",
+                ],
+            ),
+            (
+                "a -> b: {target-arrowhead.shape: edge-group {branched: true}}\n",
+                vec![
+                    "validation.d2:1:27: connections and arrowheads cannot declare object shape options",
+                ],
+            ),
+            (
+                "a -> b: {target-arrowhead.shape: \"sequence-diagram\" {numbered: true}}\n",
+                vec!["validation.d2:1:10: reserved field shape does not accept composite"],
+            ),
+            (
+                "a -> b: {target-arrowhead.shape: diamond {x: 1}}\nshape: sequence-diagram\n",
+                vec![
+                    "validation.d2:1:27: connections and arrowheads cannot declare object shape options",
+                ],
+            ),
+            (
+                "shape: sequence_diagram\na -> b: {target-arrowhead.shape: diamond {x: 1}}\n",
+                vec!["validation.d2:2:10: reserved field shape does not accept composite"],
+            ),
+            (
+                "box: {\n  a -> b: {shape: diamond {x: 1}}\n  shape: sequence-diagram\n}\n",
+                vec![
+                    "validation.d2:2:12: connections and arrowheads cannot declare object shape options",
+                ],
+            ),
+            (
+                "shape: sequence-diagram\nclasses: {bad: {target-arrowhead.shape: diamond {x: 1}}}\na -> b: {class: bad}\n",
+                vec![
+                    "validation.d2:2:34: connections and arrowheads cannot declare object shape options",
+                ],
+            ),
+            (
+                "x: {shape: rectangle {foo: bar}}\n",
+                vec!["validation.d2:1:5: reserved field shape does not accept composite"],
+            ),
+            (
+                "a -> b: {shape: rectangle {foo: bar}; target-arrowhead.shape: diamond {x: 1}}\n",
+                vec![
+                    "validation.d2:1:10: reserved field shape does not accept composite",
+                    "validation.d2:1:39: reserved field shape does not accept composite",
+                ],
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                diagnostics(source)
+                    .iter()
+                    .map(|error| error.message.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{source}"
             );
         }
     }
@@ -2553,21 +3390,163 @@ mod tests {
     }
 
     #[test]
-    fn ir_failures_precede_graph_arrowhead_validation() {
-        let source = "a.shape.foo: bar\na -> b: {target-arrowhead.shape: line}\n";
-        let parsed = parse("validation.d2", source.as_bytes(), None);
-        let (compiler, root) = compile_ir(Shared::new(parsed.map)).expect("translated IR");
-        let errors = &compiler.errors;
-        assert_eq!(errors.len(), 1);
+    fn dotted_shape_keys_are_rejected_with_later_arrowhead_errors() {
+        // Pinned d2compiler/shape_options.go invalidShapeOptions. The dotted
+        // key is a graph-stage error now that shape is a composite keyword.
+        let errors = diagnostics("a.shape.foo: bar\na -> b: {target-arrowhead.shape: line}\n");
         assert_eq!(
-            errors[0].message,
-            "validation.d2:1:3: \"shape\" must be the last part of the key"
+            errors
+                .iter()
+                .map(|error| error.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "validation.d2:1:3: \"shape\" must be the last part of the key",
+                "validation.d2:2:34: unknown shape \"line\"",
+            ]
         );
-        assert!(
-            super::validate_arrowhead_attributes(&compiler, root, false)
-                .0
-                .is_empty()
-        );
+    }
+
+    #[test]
+    fn sequence_diagram_shape_options_match_v0101() {
+        // Pinned d2compiler/shape_options.go compileShapeOptions and
+        // compile.go compileMapFields. Messages checked against d2 v0.10.1.
+        let cases: &[(&str, &[&str])] = &[
+            ("shape: sequence-diagram {numbered: true}\n", &[]),
+            ("shape: sequence-diagram {mirrored: true}\n", &[]),
+            ("shape: SEQUENCE-DIAGRAM {numbered: TRUE}\n", &[]),
+            ("shape: sequence-diagram {\"numbered\": true}\n", &[]),
+            ("shape: sequence-diagram {numbered: \"true\"}\n", &[]),
+            ("shape: Sequence-Diagram {Mirrored: true}\n", &[]),
+            (
+                "x: {shape: sequence-diagram {numbered: true}; a -> b}\n",
+                &[],
+            ),
+            ("shape: sequence-diagram {numbered: null}\n", &[]),
+            (
+                "classes: {seq: {shape: sequence-diagram {branched: true}}}\n",
+                &[],
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram {numbered: true}}}\nx: {class: seq}\n",
+                &[],
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram {numbered: true}}}\nx: {class: seq; shape: circle}\n",
+                &[],
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram}}\nx: {class: seq; shape: {numbered: true}}\n",
+                &[],
+            ),
+            (
+                "shape: sequence-diagram {branched: true}\n",
+                &[
+                    "validation.d2:1:26: unknown sequence diagram shape option \"branched\" (available: numbered, mirrored)",
+                ],
+            ),
+            (
+                "shape: sequence-diagram {numbered: yes}\n",
+                &["validation.d2:1:26: sequence diagram shape.numbered must be true or false"],
+            ),
+            (
+                "shape: sequence-diagram {a -> b}\n",
+                &["validation.d2:1:26: sequence diagram shape options cannot contain connections"],
+            ),
+            (
+                "shape: sequence-diagram {numbered: true; mirrored: true; branched: true}\n",
+                &[
+                    "validation.d2:1:58: unknown sequence diagram shape option \"branched\" (available: numbered, mirrored)",
+                ],
+            ),
+            (
+                "shape: sequence-diagram {numbered: true; a -> b}\n",
+                &["validation.d2:1:42: sequence diagram shape options cannot contain connections"],
+            ),
+            (
+                "shape: sequence-diagram {numbered: {yes}}\n",
+                &["validation.d2:1:26: sequence diagram shape.numbered must be true or false"],
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram {branched: true}}}\nx: {class: seq}\n",
+                &[
+                    "validation.d2:1:42: unknown sequence diagram shape option \"branched\" (available: numbered, mirrored)",
+                ],
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram {branched: true}}}\nx: {class: seq; shape: sequence-diagram}\n",
+                &[
+                    "validation.d2:1:42: unknown sequence diagram shape option \"branched\" (available: numbered, mirrored)",
+                ],
+            ),
+            (
+                "classes: {seq: {shape: sequence-diagram}}\nx: {class: seq; shape: {branched: true}}\n",
+                &[
+                    "validation.d2:2:25: unknown sequence diagram shape option \"branched\" (available: numbered, mirrored)",
+                ],
+            ),
+            (
+                "shape: {numbered: true}\n",
+                &["validation.d2:1:1: reserved field shape does not accept composite"],
+            ),
+            (
+                "shape: rectangle {foo: bar}\n",
+                &["validation.d2:1:1: reserved field shape does not accept composite"],
+            ),
+            (
+                "a -> b: {shape: sequence-diagram {numbered: true}}\n",
+                &[
+                    "validation.d2:1:10: connections and arrowheads cannot declare object shape options",
+                ],
+            ),
+            (
+                "seq: {shape: sequence-diagram}\nseq.g: {shape: edge-group {numbered: true}}\n",
+                &[
+                    "validation.d2:2:28: unknown edge-group shape option \"numbered\" (available: branched)",
+                ],
+            ),
+            (
+                "seq: {shape: sequence-diagram}\nseq.g: {shape: edge-group {branched: yes}}\n",
+                &["validation.d2:2:28: edge-group shape.branched must be true or false"],
+            ),
+            (
+                "seq: {shape: sequence-diagram}\nseq.g: {shape: edge-group {a -> b}}\n",
+                &["validation.d2:2:28: edge-group shape options cannot contain connections"],
+            ),
+            (
+                "seq: {shape: sequence-diagram}\nseq.g: {shape: edge-group {branched: true}}\n",
+                &[],
+            ),
+            (
+                "classes: {g: {shape: edge-group {numbered: true}}}\nseq: {shape: sequence-diagram}\nseq.x: {class: g}\n",
+                &[
+                    "validation.d2:1:34: unknown edge-group shape option \"numbered\" (available: branched)",
+                ],
+            ),
+            (
+                "classes: {g: {shape: edge-group {branched: true}}}\nseq: {shape: sequence-diagram}\nseq.x: {class: g; shape: rectangle}\n",
+                &[],
+            ),
+            (
+                "seq: {shape: sequence-diagram}\nseq.g: {shape: edge-group {branched: null}}\n",
+                &[],
+            ),
+            (
+                "seq: {shape: sequence-diagram}\nseq.g: {shape: edge-group {branched: true; numbered: true}}\n",
+                &[
+                    "validation.d2:2:44: unknown edge-group shape option \"numbered\" (available: branched)",
+                ],
+            ),
+        ];
+        for (source, want) in cases {
+            let got = diagnostics(source);
+            assert_eq!(
+                got.iter()
+                    .map(|error| error.message.as_str())
+                    .collect::<Vec<_>>(),
+                *want,
+                "{source}"
+            );
+        }
     }
 
     #[test]

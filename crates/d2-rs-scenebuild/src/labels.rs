@@ -4,8 +4,8 @@
 
 use d2_rs_render::connection::ConnectionGap;
 use d2_rs_scene::{
-    Bounds, Box as SceneBox, Ellipse, Font, Mask, MaskType, Matrix, Node, Nrgba, Paint, Point,
-    Primitive, Rect, TextAnchor, TextRun,
+    Bounds, Box as SceneBox, Ellipse, Font, Mask, MaskType, Matrix, Node, Nrgba, Paint, PaintUnits,
+    Point, Primitive, Rect, TextAnchor, TextRun,
 };
 use d2_rs_target::{Connection, MarkdownStrikeTransition, Shape, Text};
 
@@ -406,6 +406,13 @@ pub(crate) fn centered_text_runs(
     progress: Option<f64>,
 ) -> Vec<Node> {
     let lines: Vec<&str> = text.split('\n').collect();
+    let fill = if lines.len() > 1 {
+        // Multiline captions share one paint box. Each line otherwise restarts
+        // an object-bounding-box gradient.
+        label_gradient(fill, top_left.x, top_left.y, width, height)
+    } else {
+        fill
+    };
     let line_advance = height as f64 / lines.len() as f64;
     let mut nodes = Vec::with_capacity(lines.len());
     for (index, line) in lines.iter().enumerate() {
@@ -436,4 +443,31 @@ pub(crate) fn centered_text_runs(
         ));
     }
     nodes
+}
+
+/// labels.go labelGradient: one user-space paint box for every line.
+pub(crate) fn label_gradient(
+    paint: Option<Paint>,
+    x: f64,
+    y: f64,
+    width: i64,
+    height: i64,
+) -> Option<Paint> {
+    if width <= 0 || height <= 0 {
+        return paint;
+    }
+    let transform = Matrix::translate(x, y).mul(Matrix::scale(width as f64, height as f64));
+    match paint {
+        Some(Paint::LinearGradient(mut gradient)) => {
+            gradient.units = PaintUnits::USER_SPACE_ON_USE;
+            gradient.transform = transform;
+            Some(Paint::LinearGradient(gradient))
+        }
+        Some(Paint::RadialGradient(mut gradient)) => {
+            gradient.units = PaintUnits::USER_SPACE_ON_USE;
+            gradient.transform = transform;
+            Some(Paint::RadialGradient(gradient))
+        }
+        other => other,
+    }
 }
