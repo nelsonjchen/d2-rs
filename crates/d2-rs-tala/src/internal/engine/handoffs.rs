@@ -28,9 +28,11 @@ pub(super) fn supports_handoffs(input: &Graph) -> bool {
     if !matches!(
         input.explicit_direction,
         Some(Direction::Right | Direction::Left)
-    ) || input.root_object.as_ref().is_some_and(|root| {
-        root.shape != ShapeKind::Rectangle || root.fixed_width || root.fixed_height
-    }) || input.root_grid_rows.is_some()
+    ) || input.root_hierarchy
+        || input.root_object.as_ref().is_some_and(|root| {
+            root.shape != ShapeKind::Rectangle || root.fixed_width || root.fixed_height
+        })
+        || input.root_grid_rows.is_some()
         || input.root_grid_columns.is_some()
     {
         return false;
@@ -62,6 +64,7 @@ pub(super) fn supports_handoffs(input: &Graph) -> bool {
             },
         );
         if node.shape != ShapeKind::Rectangle
+            || node.force_hierarchy
             || node.locked_position.is_some()
             || node.constrained_x.is_some()
             || node.constrained_y.is_some()
@@ -451,4 +454,52 @@ pub(super) fn place_handoffs(graph: &mut ArenaGraph) -> bool {
             .replace(super::RoutePoints::literal(&route));
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Edge, EdgeArrows, Node, Size};
+
+    #[test]
+    fn handoff_admission_respects_authored_hierarchy_shapes() {
+        // Pinned Go TestHandoffFallbacks checks both source shape guards.
+        let mut graph = Graph::with_direction(Direction::Right);
+        let mut add_node = |name, parent| {
+            let mut node = Node::new(
+                name,
+                Size {
+                    width: 80.0,
+                    height: 60.0,
+                },
+            );
+            node.parent = parent;
+            node.d2_tala_attributes = Some(Default::default());
+            graph.add_node(node)
+        };
+        let source = add_node("source", None);
+        let target = add_node("target", None);
+        let a = add_node("source.a", Some(source));
+        let b = add_node("source.b", Some(source));
+        let c = add_node("target.a", Some(target));
+        let d = add_node("target.b", Some(target));
+        for (source, target) in [(a, c), (b, d)] {
+            let edge = graph.add_edge(Edge { source, target });
+            graph.set_edge_arrows(
+                edge,
+                EdgeArrows {
+                    source: false,
+                    target: true,
+                },
+            );
+        }
+        assert!(supports_handoffs(&graph));
+
+        graph.root_hierarchy = true;
+        let root_admitted = supports_handoffs(&graph);
+        graph.root_hierarchy = false;
+        graph.node_mut(target).unwrap().force_hierarchy = true;
+        let panel_admitted = supports_handoffs(&graph);
+        assert_eq!((root_admitted, panel_admitted), (false, false));
+    }
 }

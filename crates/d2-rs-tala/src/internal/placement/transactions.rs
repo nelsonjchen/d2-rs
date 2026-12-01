@@ -8667,21 +8667,82 @@ impl ArenaGraph {
         Ok(crossings)
     }
 
-    /// `global_edge_crossings` for one SwapOptimize node and its trials.
-    ///
-    /// Go's swap pass answers GraphEdgeCrossings through its EdgeLengthSession
-    /// (edge_length_session.go buildCrossings/updatedCrossings): crossings
-    /// are an exact integer count, updated from the edges whose endpoint
-    /// centers changed since the base evaluation. This is that count for the
-    /// unpolled (`ScoreContext::none`) crossings the swap trials read. The
-    /// base keeps every level group's edges, centers, and per-edge crossing
-    /// totals. A later count falls back when the grouping differs. Otherwise
-    /// it uses the base totals for old crossings and tests only pairs that
-    /// touch a moved edge, with the same operand order as the full count.
-    /// The count depends only on the grouping and the centers, so it is exact
-    /// for any geometry with the base's grouping.
+    /// Build the crossing index for geometry-only SwapOptimize trials.
     pub(super) fn crossing_session(&self) -> CrossingSession {
-        let session = self.crossing_session_from_groups(self.crossing_edge_groups());
+        let edge_header = self.edge_order.header();
+        let no_edges = edge_header.is_empty();
+        let mut session = CrossingSession {
+            edge_writes: edge_header.slot_writes(),
+            edge_header: Some(edge_header),
+            ..CrossingSession::default()
+        };
+        if no_edges {
+            return session;
+        }
+        let mut endpoint_slots = vec![[usize::MAX; 2]; self.nodes.len()];
+        for endpoints in self.crossing_edge_groups().into_values() {
+            let group_index = session.groups.len();
+            let mut group = CrossingGroup::default();
+            for (from, to) in endpoints {
+                let mut slot_for = |endpoint: CrossingEndpoint| {
+                    let (node, step) = endpoint;
+                    let slot = &mut endpoint_slots[node.0 as usize][usize::from(step)];
+                    if *slot == usize::MAX {
+                        *slot = session.slots.len();
+                        session.slots.push(CrossingSlot {
+                            endpoint,
+                            positioned: self.crossing_endpoint_positioned(endpoint),
+                            center: None,
+                            incident: None,
+                        });
+                    }
+                    *slot
+                };
+                let (from, to) = (slot_for(from), slot_for(to));
+                if !session.slots[from].positioned || !session.slots[to].positioned {
+                    continue;
+                }
+                let edge = group.edges.len();
+                let mut record_incident = |index: usize| {
+                    let slot = &mut session.slots[index];
+                    let next = slot.incident.replace(session.incidents.len());
+                    session.incidents.push(CrossingIncident {
+                        group: group_index,
+                        edge,
+                        next,
+                    });
+                    *slot
+                        .center
+                        .get_or_insert_with(|| self.crossing_center(slot.endpoint))
+                };
+                let from_center = record_incident(from);
+                let to_center = if from == to {
+                    from_center
+                } else {
+                    record_incident(to)
+                };
+                group.edges.push((from, to));
+                group.centers.push((from_center, to_center));
+            }
+            if group.edges.is_empty() {
+                continue;
+            }
+            group.base_counts.resize(group.edges.len(), 0);
+            for index in 0..group.edges.len() {
+                for other in index + 1..group.edges.len() {
+                    if !crossing_shares_endpoint(group.edges[index], group.edges[other])
+                        && crossing_segments_cross(group.centers[index], group.centers[other])
+                    {
+                        session.total += 1;
+                        group.base_counts[index] += 1;
+                        group.base_counts[other] += 1;
+                    }
+                }
+            }
+            group.edge_offset = session.edge_count;
+            session.edge_count += group.edges.len();
+            session.groups.push(group);
+        }
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
             assert_eq!(
@@ -8694,56 +8755,22 @@ impl ArenaGraph {
         session
     }
 
-    fn crossing_session_from_groups(
-        &self,
-        groups: BTreeMap<usize, Vec<(CrossingEndpoint, CrossingEndpoint)>>,
-    ) -> CrossingSession {
-        let mut total = 0;
-        let groups = groups
-            .into_values()
-            .map(|edges| {
-                let centers: Vec<(Point, Point)> = edges
-                    .iter()
-                    .map(|&(from, to)| (self.crossing_center(from), self.crossing_center(to)))
-                    .collect();
-                let mut base_counts = vec![0; edges.len()];
-                for index in 0..edges.len().saturating_sub(1) {
-                    for other in index + 1..edges.len() {
-                        if !crossing_shares_endpoint(edges[index], edges[other])
-                            && crossing_segments_cross(centers[index], centers[other])
-                        {
-                            total += 1;
-                            base_counts[index] += 1;
-                            base_counts[other] += 1;
-                        }
-                    }
-                }
-                CrossingGroup {
-                    edges,
-                    centers,
-                    base_counts,
-                }
-            })
-            .collect::<Vec<_>>();
-        CrossingSession {
-            groups,
-            total,
-            trial_count: std::cell::Cell::new(None),
-        }
-    }
-
-    /// `global_edge_crossings` of the current geometry, counted against
-    /// `session`'s base (see `crossing_session`).
     fn crossing_session_count(&self, session: &CrossingSession) -> usize {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(SwapCrossingRecount);
-        let groups = self.crossing_edge_groups();
-        let total = if crossing_groups_match(&groups, session) {
-            self.crossing_recount(session)
-        } else {
-            self.global_edge_crossings_uncached(ScoreContext::none())
-                .expect("unpolled crossings")
-        };
+        let indexed = session.edge_header.as_ref().is_some_and(|base| {
+            self.edge_order
+                .with_header(|current| current.same_visible_slots(base, session.edge_writes))
+        });
+        let total = indexed
+            .then(|| self.crossing_recount(session))
+            .flatten()
+            .unwrap_or_else(|| {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(SwapCrossingFullFallback);
+                self.global_edge_crossings_uncached(ScoreContext::none())
+                    .expect("unpolled crossings")
+            });
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
             assert_eq!(
@@ -8756,72 +8783,95 @@ impl ArenaGraph {
         total
     }
 
-    /// The crossing count of the current geometry from `session`'s base,
-    /// whose grouping matches.
-    fn crossing_recount(&self, session: &CrossingSession) -> usize {
-        let bits = |(from, to): (Point, Point)| {
-            [
-                from.x.to_bits(),
-                from.y.to_bits(),
-                to.x.to_bits(),
-                to.y.to_bits(),
-            ]
-        };
-        let mut removed = 0;
-        let mut added = 0;
-        let mut centers = Vec::new();
-        let mut changed = Vec::new();
-        for CrossingGroup {
+    /// Go's updatedCrossings visits each changed endpoint's incident edges.
+    /// Compare centers once per endpoint, then use the base's edge index.
+    fn crossing_recount(&self, session: &CrossingSession) -> Option<usize> {
+        let mut trial = session.trial.borrow_mut();
+        let CrossingTrial {
+            centers,
+            moved,
             edges,
-            centers: base_centers,
-            base_counts,
-        } in &session.groups
-        {
-            centers.clear();
-            centers.extend(
-                edges
-                    .iter()
-                    .map(|&(from, to)| (self.crossing_center(from), self.crossing_center(to))),
-            );
-            changed.clear();
-            changed.extend(
-                centers
-                    .iter()
-                    .zip(base_centers)
-                    .map(|(&now, &base)| bits(now) != bits(base)),
-            );
-            for index in 0..edges.len() {
-                if !changed[index] {
-                    continue;
-                }
-                removed += base_counts[index];
-                for other in 0..edges.len() {
-                    // A pair of two moved edges is rescanned once, from its
-                    // lower index.
-                    if other == index || (changed[other] && other < index) {
-                        continue;
-                    }
-                    if crossing_shares_endpoint(edges[index], edges[other]) {
-                        continue;
-                    }
-                    let (low, high) = (index.min(other), index.max(other));
-                    // Go's updatedCrossings credits the old crossing back
-                    // when both edges' base totals included it.
-                    if changed[other]
-                        && crossing_segments_cross(base_centers[low], base_centers[high])
-                    {
-                        added += 1;
-                    }
-                    if crossing_segments_cross(centers[low], centers[high]) {
-                        added += 1;
-                    }
+            changed_edges,
+        } = &mut *trial;
+        for slot in moved.drain(..) {
+            centers[slot] = None;
+        }
+        centers.resize(session.slots.len(), None);
+        for (index, slot) in session.slots.iter().enumerate() {
+            if self.crossing_endpoint_positioned(slot.endpoint) != slot.positioned {
+                return None;
+            }
+            if let Some(base) = slot.center {
+                let center = self.crossing_center(slot.endpoint);
+                if center.x.to_bits() != base.x.to_bits() || center.y.to_bits() != base.y.to_bits()
+                {
+                    centers[index] = Some(center);
+                    moved.push(index);
                 }
             }
         }
-        session.total + added - removed
+        edges.resize(session.edge_count, None);
+        for (group, index) in changed_edges.drain(..) {
+            edges[session.groups[group].edge_offset + index] = None;
+        }
+        for &slot in moved.iter() {
+            let mut incident = session.slots[slot].incident;
+            while let Some(entry) = incident {
+                let CrossingIncident { group, edge, next } = session.incidents[entry];
+                incident = next;
+                let base = &session.groups[group];
+                let current = &mut edges[base.edge_offset + edge];
+                // Both endpoints can lead to the same edge.
+                if current.is_some() {
+                    continue;
+                }
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(SwapCrossingChangedEdge);
+                let (from, to) = base.edges[edge];
+                let (base_from, base_to) = base.centers[edge];
+                *current = Some((
+                    centers[from].unwrap_or(base_from),
+                    centers[to].unwrap_or(base_to),
+                ));
+                changed_edges.push((group, edge));
+            }
+        }
+        let mut removed = 0;
+        let mut added = 0;
+        for &(group_index, index) in changed_edges.iter() {
+            let group = &session.groups[group_index];
+            let current = &edges[group.edge_offset..group.edge_offset + group.edges.len()];
+            let changed = current[index].expect("moved edge");
+            removed += group.base_counts[index];
+            for (other, &other_center) in current.iter().enumerate() {
+                if other == index
+                    || (other_center.is_some() && other < index)
+                    || crossing_shares_endpoint(group.edges[index], group.edges[other])
+                {
+                    continue;
+                }
+                // If the other edge moved, its base crossing was subtracted
+                // twice. Both tests take their operands in graph order.
+                if other_center.is_some()
+                    && crossing_segments_cross(group.centers[index], group.centers[other])
+                {
+                    added += 1;
+                }
+                let other_center = other_center.unwrap_or(group.centers[other]);
+                let (first, second) = if index < other {
+                    (changed, other_center)
+                } else {
+                    (other_center, changed)
+                };
+                if crossing_segments_cross(first, second) {
+                    added += 1;
+                }
+            }
+        }
+        Some(session.total + added - removed)
     }
 
-    /// The level groups of global_edge_crossings_checked, in the same order.
+    /// Potential crossing groups in graph order, including unpositioned edges.
     fn crossing_edge_groups(&self) -> BTreeMap<usize, Vec<(CrossingEndpoint, CrossingEndpoint)>> {
         let container_level = |node: NodeId| {
             self.nodes[node.0 as usize]
@@ -8839,15 +8889,6 @@ impl ArenaGraph {
             });
             let from = self.active_aggregate_owner(edge.from);
             let to = self.active_aggregate_owner(edge.to);
-            if sequence_internal {
-                if self.crossing_step_box(edge.from).is_none()
-                    || self.crossing_step_box(edge.to).is_none()
-                {
-                    continue;
-                }
-            } else if self.position(from).is_none() || self.position(to).is_none() {
-                continue;
-            }
             let from_level = container_level(from);
             let to_level = container_level(to);
             if from_level == to_level {
@@ -8863,6 +8904,14 @@ impl ArenaGraph {
             }
         }
         edges_by_level
+    }
+
+    fn crossing_endpoint_positioned(&self, (node, step): CrossingEndpoint) -> bool {
+        if step {
+            self.crossing_step_box(node).is_some()
+        } else {
+            self.position(node).is_some()
+        }
     }
 
     /// global_edge_crossings_checked's `step_box`.
@@ -10501,6 +10550,9 @@ fn crossing_session_removes_a_base_crossing_once_when_both_edges_move() {
 
     arena.set_position(a, Point { x: 0.0, y: 20.0 });
     assert_eq!(arena.crossing_session_count(&base), 0);
+    arena.set_position(b, Point { x: 10.0, y: 20.0 });
+    assert_eq!(arena.crossing_session_count(&base), 0);
+    arena.set_position(b, Point { x: 10.0, y: 0.0 });
     arena.set_position(d, Point { x: 5.0, y: 6.0 });
     assert_eq!(arena.crossing_session_count(&base), 0);
     arena.set_position(d, Point { x: 5.0, y: 12.0 });
@@ -10518,6 +10570,19 @@ fn crossing_session_removes_a_base_crossing_once_when_both_edges_move() {
         arena.score_swap_trial_with_crossings(Some(&base), |_| 7.0),
         (7.0, 0)
     );
+
+    arena.clear_position(d);
+    let absent = arena.crossing_session();
+    assert_eq!(arena.crossing_recount(&absent), Some(0));
+    arena.set_position(d, Point { x: 5.0, y: 12.0 });
+    assert_eq!(arena.crossing_recount(&absent), None);
+    assert_eq!(arena.crossing_session_count(&absent), 1);
+    arena.clear_position(d);
+    assert_eq!(arena.crossing_session_count(&base), 0);
+    arena.set_position(d, Point { x: 5.0, y: 12.0 });
+    let edges = arena.edge_order.header();
+    edges.write_capacity_slot(1, Some(EdgeId(0))).unwrap();
+    assert_eq!(arena.crossing_session_count(&base), 0);
 }
 
 #[cfg(test)]
@@ -11414,20 +11479,51 @@ mod refinement_overlap_tests {
 }
 
 type CrossingEndpoint = (NodeId, bool);
-type CrossingEdge = (CrossingEndpoint, CrossingEndpoint);
+type CrossingEdge = (usize, usize);
 
+#[derive(Default)]
 struct CrossingGroup {
     edges: Vec<CrossingEdge>,
     centers: Vec<(Point, Point)>,
     base_counts: Vec<usize>,
+    edge_offset: usize,
 }
 
-/// The base of `ArenaGraph::crossing_session`: each level group's edges and
-/// endpoint centers, and their crossing count.
+struct CrossingSlot {
+    endpoint: CrossingEndpoint,
+    positioned: bool,
+    center: Option<Point>,
+    incident: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct CrossingIncident {
+    group: usize,
+    edge: usize,
+    next: Option<usize>,
+}
+
+#[derive(Default)]
+struct CrossingTrial {
+    centers: Vec<Option<Point>>,
+    moved: Vec<usize>,
+    edges: Vec<Option<(Point, Point)>>,
+    changed_edges: Vec<(usize, usize)>,
+}
+
+/// A swap only edits geometry, so the groups and endpoint identities are
+/// fixed. Geometry availability and the Graph.Edges window are checked on
+/// each recount. The trial buffers hold the centers that differ from base.
 #[derive(Default)]
 pub(super) struct CrossingSession {
+    edge_header: Option<super::owner_pointer_slices::SharedEdgeSlice>,
+    edge_writes: u64,
+    slots: Vec<CrossingSlot>,
     groups: Vec<CrossingGroup>,
+    incidents: Vec<CrossingIncident>,
+    edge_count: usize,
     total: usize,
+    trial: std::cell::RefCell<CrossingTrial>,
     trial_count: std::cell::Cell<Option<usize>>,
 }
 
@@ -11464,22 +11560,10 @@ impl Drop for CrossingSessionScope<'_> {
     }
 }
 
-/// Whether `groups` are `session`'s level groups, edge for edge.
-fn crossing_groups_match(
-    groups: &BTreeMap<usize, Vec<(CrossingEndpoint, CrossingEndpoint)>>,
-    session: &CrossingSession,
-) -> bool {
-    groups.len() == session.groups.len()
-        && groups
-            .values()
-            .zip(&session.groups)
-            .all(|(edges, base)| edges == &base.edges)
-}
-
 /// countEdgeCrossingsExcludingSharedNodes skips edges that share a node.
 fn crossing_shares_endpoint(
-    (left_from, left_to): (CrossingEndpoint, CrossingEndpoint),
-    (right_from, right_to): (CrossingEndpoint, CrossingEndpoint),
+    (left_from, left_to): CrossingEdge,
+    (right_from, right_to): CrossingEdge,
 ) -> bool {
     left_from == right_from || left_from == right_to || left_to == right_from || left_to == right_to
 }

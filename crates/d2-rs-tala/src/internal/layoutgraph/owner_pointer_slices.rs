@@ -487,6 +487,21 @@ impl<T: OwnerPointer> SharedOwnerPointerSlice<T> {
         Ok(())
     }
 
+    pub(super) fn slot_writes(&self) -> u64 {
+        self.backing
+            .as_ref()
+            .map_or(0, |backing| backing.slots.writes())
+    }
+
+    /// Check the visible window and writes made through any backing alias.
+    pub(super) fn same_visible_slots(&self, base: &Self, base_writes: u64) -> bool {
+        (self.len == 0 && base.len == 0)
+            || (self.start == base.start
+                && self.len == base.len
+                && self.same_backing_allocation(base)
+                && self.slot_writes() == base_writes)
+    }
+
     /// Preserve the value reader's raw-pointer precondition without a copy.
     pub(super) fn assert_values_non_nil(&self) {
         let Some(backing) = &self.backing else { return };
