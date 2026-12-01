@@ -11577,25 +11577,60 @@ impl ArenaGraph {
     ) -> Result<f64, limits::Error> {
         score_poll!(context, self, "symmetry-entry", Some(center.owner), None)?;
         let (seen, adjacent) = (&mut frame.seen, &mut frame.adjacent);
-        for (index, projected) in self
-            .sized_collapsed_symmetry_neighbors
-            .get(&center.identity)
-            .into_iter()
-            .flatten()
-            .copied()
-            .enumerate()
-        {
-            score_interval!(
-                context,
-                self,
-                "symmetry-projected-collapsed-adjacent",
-                Some(center.owner),
-                index
-            )?;
-            let candidate = self.projected_symmetry_neighbor_with_active_vessel(projected);
-            if !seen.contains(&candidate.identity) {
-                seen.push(candidate.identity);
-                adjacent.push(candidate);
+        // Go follows the live Cluster.Vessel pointer when scoring a peer's
+        // symmetry. The arena carrier supplies the vessel's current edges,
+        // including those reconnected from its other members.
+        let live_cluster_vessel = self
+            .active_cluster_index(center.owner)
+            .is_some_and(|index| {
+                let cluster = &self.clusters[index];
+                cluster.vessel_tala_id == center.identity
+                    && cluster.members.first() == Some(&center.owner)
+            });
+        if live_cluster_vessel {
+            for (index, edge) in self
+                .max_edge_length_incident_edges(center.owner)
+                .into_iter()
+                .enumerate()
+            {
+                score_interval!(
+                    context,
+                    self,
+                    "symmetry-adjacent-edge",
+                    Some(center.owner),
+                    index
+                )?;
+                let owner = self.active_adjacent(center.owner, edge);
+                let candidate = self.direct_symmetry_neighbor(owner);
+                let candidate = self
+                    .active_aggregate_vessel_neighbor(candidate.identity, candidate.owner)
+                    .unwrap_or(candidate);
+                if !seen.contains(&candidate.identity) {
+                    seen.push(candidate.identity);
+                    adjacent.push(candidate);
+                }
+            }
+        } else {
+            for (index, projected) in self
+                .sized_collapsed_symmetry_neighbors
+                .get(&center.identity)
+                .into_iter()
+                .flatten()
+                .copied()
+                .enumerate()
+            {
+                score_interval!(
+                    context,
+                    self,
+                    "symmetry-projected-collapsed-adjacent",
+                    Some(center.owner),
+                    index
+                )?;
+                let candidate = self.projected_symmetry_neighbor_with_active_vessel(projected);
+                if !seen.contains(&candidate.identity) {
+                    seen.push(candidate.identity);
+                    adjacent.push(candidate);
+                }
             }
         }
         self.recover_symmetry_abduction_neighbors_checked(center, seen, adjacent, context)?;
@@ -13836,6 +13871,49 @@ mod projected_symmetry_tests {
                 "inner direction must not count for retained view {retained_view}"
             );
         }
+    }
+
+    #[test]
+    fn neighbor_symmetry_follows_live_cluster_vessel_edges() {
+        let mut input = Graph::default();
+        let first = input.add_node(node("first", 100.0, 100.0));
+        let second = input.add_node(node("second", 100.0, 100.0));
+        let left = input.add_node(node("left", 100.0, 100.0));
+        let right = input.add_node(node("right", 100.0, 100.0));
+        input.add_edge(Edge {
+            source: left,
+            target: first,
+        });
+        input.add_edge(Edge {
+            source: second,
+            target: right,
+        });
+
+        let mut arena = ArenaGraph::from_input(&input);
+        arena.cell_size = 100.0;
+        arena.clusters.push(ClusterState {
+            members: vec![first, second],
+            arrangement: ClusterArrangement::Column,
+            desired_arrangement: ClusterArrangement::Column,
+            padding: 20.0,
+            vessel_tala_id: 10001,
+            fixed_size: false,
+        });
+        for member in [first, second] {
+            arena.nodes[member.0 as usize].cluster = Some(0);
+        }
+        arena.node_order = vec![first, left, right];
+        arena.set_position(first, Point { x: 200.0, y: 0.0 });
+        arena.set_position(second, Point { x: 200.0, y: 120.0 });
+        arena.set_position(left, Point { x: 0.0, y: 60.0 });
+        arena.set_position(right, Point { x: 400.0, y: 60.0 });
+        arena.refresh_node_order_membership();
+
+        // Each peer has only one neighbor. Go's neighbor recursion sees a
+        // vessel with two mirrored peers, including the second member's edge.
+        assert_eq!(arena.sized_symmetry(left, false), 0.0);
+        assert_eq!(arena.sized_symmetry(left, true), 1.0);
+        assert_eq!(arena.sized_symmetry(right, true), 1.0);
     }
 
     #[test]

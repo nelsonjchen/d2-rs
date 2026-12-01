@@ -35,12 +35,10 @@ pub(super) struct EdgeLengthSession {
 
 impl EdgeLengthSession {
     pub(super) fn for_graph(graph: &ArenaGraph, node_count: usize) -> Option<Box<Self>> {
-        // Amortize dependency capture on the graphs where the full scorer
-        // does enough work to fan out. Smaller graphs score directly.
+        // The dependency index also saves repeated serial scores. Its
+        // lifetime is the refinement pass, independent of scorer fanout.
         (!cfg!(target_arch = "wasm32")
             && node_count > 10
-            && node_count.saturating_add(graph.edge_order.len())
-                >= super::transactions::EDGE_LENGTH_PARALLEL_MIN_WORK
             && graph.cost_cache.edge_length_cache_enabled()
             && ![
                 "TALA_TRACE_DISABLE_EDGE_CACHE",

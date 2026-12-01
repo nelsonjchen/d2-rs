@@ -8977,7 +8977,10 @@ impl ArenaGraph {
         alignment_baseline_flow: bool,
     ) -> f64 {
         #[cfg(feature = "diagnostic-traces")]
-        crate::internal::call_counts::count!(GlobalScore);
+        {
+            crate::internal::call_counts::count!(GlobalScore);
+            crate::internal::call_counts::count!(GlobalScoreAlignment);
+        }
         if crate::internal::trace_env_enabled("TALA_TRACE_ALIGN_GLOBAL_STATE") {
             let local = self
                 .clusters
@@ -9647,7 +9650,9 @@ impl ArenaGraph {
         let materialized = self.materialized_ordinary_container_scoring();
         let capture = |&node| self.swap_session_capture_length(node, true, materialized);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(pool) = scoring_pool_for(nodes.len(), false, false) {
+        if nodes.len().saturating_add(self.edge_order.len()) >= EDGE_LENGTH_PARALLEL_MIN_WORK
+            && let Some(pool) = scoring_pool_for(nodes.len(), false, false)
+        {
             use rayon::prelude::*;
             return pool.install(|| nodes.par_iter().map(capture).collect());
         }

@@ -2303,7 +2303,15 @@ impl ArenaGraph {
         // published under the live graph's key.
         let score = session
             .and_then(|session| session.score(self, verify_base == Some(true)))
-            .unwrap_or_else(|| self.global_sized_edge_length_after_tree_restoration(true));
+            .unwrap_or_else(|| {
+                #[cfg(feature = "diagnostic-traces")]
+                match verify_base {
+                    Some(true) => crate::internal::call_counts::count!(GlobalScoreSwapBase),
+                    Some(false) => crate::internal::call_counts::count!(GlobalScoreSwapTrial),
+                    None => (),
+                }
+                self.global_sized_edge_length_after_tree_restoration(true)
+            });
         if trace {
             eprintln!("SWAP_GLOBAL_RUST end value={score}");
         }

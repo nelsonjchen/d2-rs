@@ -481,7 +481,11 @@ impl ArenaGraph {
         let original_length = session
             .as_deref_mut()
             .and_then(|session| session.score(self, true))
-            .unwrap_or_else(|| self.global_sized_edge_length_after_tree_restoration(true));
+            .unwrap_or_else(|| {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(GlobalScoreEquidistanceBase);
+                self.global_sized_edge_length_after_tree_restoration(true)
+            });
         if crate::internal::trace_env_enabled("TALA_TRACE_EQUIDISTANCE") {
             eprintln!("EQ_EDGE_BEGIN_RUST node={} label=original", trace_node_id);
         }
@@ -604,7 +608,11 @@ impl ArenaGraph {
                 session
                     .as_deref_mut()
                     .and_then(|session| session.score(graph, false))
-                    .unwrap_or_else(|| graph.global_sized_edge_length_after_tree_restoration(true))
+                    .unwrap_or_else(|| {
+                        #[cfg(feature = "diagnostic-traces")]
+                        crate::internal::call_counts::count!(GlobalScoreEquidistanceTrial);
+                        graph.global_sized_edge_length_after_tree_restoration(true)
+                    })
             });
             if let Some(target) = crate::internal::trace_env_value("TALA_TRACE_EQ_SCORE")
                 && (target == "all" || target.parse::<i64>().ok() == Some(trace_node_id))

@@ -259,8 +259,11 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
     pub(super) fn score(&mut self, graph: &ArenaGraph) -> Result<f64, Error> {
         self.before_score(graph)?;
         #[cfg(feature = "diagnostic-traces")]
-        self.operation_context
-            .transaction_work_used(self.guard.used());
+        {
+            self.operation_context
+                .transaction_work_used(self.guard.used());
+            crate::internal::call_counts::count!(GlobalScoreGapNormalization);
+        }
         graph.global_sized_edge_length_after_tree_restoration_checked(false, self.operation_context)
     }
 
