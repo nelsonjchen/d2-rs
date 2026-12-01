@@ -93,11 +93,9 @@ argv = ["{python}", "scripts/cli_go_fixtures.py", "version-flags"]
 
 [[recipe]]
 name = "cli-sanity-svg"
-description = "Upstream sanity/basic/dagre golden SVG stamped with the pinned version"
+description = "Pinned CLI SVG for the historical sanity/basic Dagre input"
 outputs = ["crates/d2-rs-cli/tests/fixtures/sanity-basic-dagre-v090.svg"]
 argv = ["{python}", "scripts/cli_go_fixtures.py", "sanity-svg"]
-key_deps.go_toolchain = false
-key_deps.upstream_paths = ["e2etests/testdata/sanity/basic/dagre/sketch.exp.svg"]
 
 [[recipe]]
 name = "cli-board-output-unicode"

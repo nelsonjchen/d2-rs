@@ -38,7 +38,7 @@ func TestD2RSStylesheet(t *testing.T) {
 					e = err
 					if e == nil {
 						projected := []map[string]any{}
-						for _, r := range rules {
+						for _, r := range rules.rules {
 							projected = append(projected, map[string]any{"class": strings.Join(r.classes, ","), "declarations": r.declarations})
 						}
 						output = projected

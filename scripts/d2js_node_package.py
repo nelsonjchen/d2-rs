@@ -42,7 +42,9 @@ def build_package(upstream: Path, env: dict[str, str], package_path: Callable[[s
     package_path("package.json").write_text(json.dumps({"type": "module"}) + "\n")
     goroot = subprocess.check_output(["go", "env", "GOROOT"], cwd=upstream, env=env, text=True).strip()
     wasm_path("wasm_exec.js").write_bytes((Path(goroot) / "lib/wasm/wasm_exec.js").read_bytes())
-    flags = ["-mod=readonly", "-pgo=off", "-trimpath", "-ldflags", f"-s -w {VERSION_LDFLAGS}"]
+    js_version = json.loads((upstream / "d2js/js/package.json").read_text())["version"]
+    ldflags = f"-s -w {VERSION_LDFLAGS} -X github.com/d2lang/d2/d2js/d2wasm.jsVersion={js_version}"
+    flags = ["-mod=readonly", "-pgo=off", "-trimpath", "-ldflags", ldflags]
     if build_vcs:
         flags.append("-buildvcs=true")
     subprocess.run(["go", "build", *flags, "-o", str(wasm_path("d2.wasm")), "./d2js"],

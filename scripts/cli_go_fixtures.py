@@ -40,7 +40,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_recipe import go_env, output, workdir  # noqa: E402
-from references import D2_VERSION, SOURCE_COMMIT, VERSION_LDFLAGS  # noqa: E402
+from references import D2_VERSION, SOURCE_COMMIT, RELEASE_TAG_FLAGS, VERSION_LDFLAGS  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = SOURCE_COMMIT
@@ -69,7 +69,7 @@ def cli() -> Path:
         if not upstream:
             sys.exit("D2RS_UPSTREAM is unset: the recipe must set upstream = true")
         binary = workdir() / "bin" / "d2"
-        subprocess.run(["go", "build", "-mod=readonly",
+        subprocess.run(["go", "build", "-mod=readonly", "-pgo=off", *RELEASE_TAG_FLAGS,
                         "-ldflags", VERSION_LDFLAGS,
                         "-o", str(binary), "."], cwd=upstream, env=go_env(), check=True)
         _BINARY = binary
@@ -633,13 +633,12 @@ def version_flags():
 # Upstream golden copy
 
 def sanity_svg():
-    """Upstream e2etests/testdata/sanity/basic/dagre/sketch.exp.svg, stamped with the pinned version."""
-    upstream = Path(os.environ["D2RS_UPSTREAM"])
-    text = (upstream / "e2etests/testdata/sanity/basic/dagre/sketch.exp.svg").read_text()
-    text, count = re.subn(r'data-d2-version="[^"]*"', f'data-d2-version="{D2_VERSION}"', text)
-    if count != 1:
-        sys.exit("golden has no single data-d2-version attribute")
-    output(FIXTURES + "sanity-basic-dagre-v090.svg").write_text(text + "\n")
+    """Capture the historical sanity/basic input through the pinned CLI."""
+    process = run(["--layout=dagre", "--pad=0", "--bundle=false", "-", "-"],
+                  cwd=fresh("sanity-basic"), stdin=b"a -> b\n")
+    if process.returncode != 0 or not process.stdout:
+        sys.exit(f"sanity/basic: {process.stderr.decode(errors='replace')}")
+    output(FIXTURES + "sanity-basic-dagre-v090.svg").write_bytes(process.stdout)
 
 
 # ---------------------------------------------------------------------------

@@ -8,7 +8,7 @@ require (
 	github.com/alecthomas/chroma/v2 v2.27.0
 	github.com/aymanbagabas/go-udiff v0.4.2
 	github.com/coder/websocket v1.8.15
-	github.com/d2lang/brotli v0.1.0
+	github.com/d2lang/brotli v0.2.0
 	github.com/d2lang/dagro v0.4.1
 	github.com/d2lang/elk-go v0.3.2
 	github.com/d2lang/mathjax-go v0.1.2
@@ -29,7 +29,6 @@ require (
 	golang.org/x/net v0.63.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/text v0.44.0
-	golang.org/x/tools v0.53.0
 )
 
 require (
@@ -49,5 +48,6 @@ require (
 	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect
 )
 
-require github.com/d2lang/d2 v0.10.0
-replace github.com/d2lang/d2 => ../../../d2
+require github.com/d2lang/d2 v0.10.1
+
+replace github.com/d2lang/d2 => ../../../d2-v0.10.1

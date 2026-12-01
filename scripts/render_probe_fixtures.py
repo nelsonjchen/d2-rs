@@ -44,16 +44,12 @@ def write(name: str, value, indent=None) -> None:
     fixture_recipe.output(FIXTURES + name).write_text(json.dumps(value, ensure_ascii=False, **kwargs) + "\n")
 
 
-def upstream_text(path: str) -> str:
-    return (Path(os.environ["D2RS_UPSTREAM"]) / path).read_text()
-
-
 def seed_cases(family: str) -> list[dict]:
     out = []
     for case in SEEDS[family]:
         case = dict(case)
-        if "upstream_source" in case:
-            case["source"] = upstream_text(case.pop("upstream_source"))
+        if "e2e_source" in case:
+            case["source"] = (Path(os.environ["D2RS_E2E_CORPUS"]) / case.pop("e2e_source")).read_text()
         out.append(case)
     return out
 

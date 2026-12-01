@@ -360,11 +360,12 @@ key_deps.upstream_paths = ["d2renderers/d2scenebuild", "d2renderers/d2fonts", "l
 name = "mathtext-txt-font-subset"
 kind = "command"
 upstream = true
-description = "Font subset cut/WOFF/data-URI digests per family x style x corpus, and every upstream golden's embedded subset fonts"
+description = "Pinned font digests for synthetic inputs and font corpora recovered from historical SVG goldens"
 outputs = ["crates/d2-rs-text/tests/fixtures/font_subset/oracle_cases.json", "crates/d2-rs-text/tests/fixtures/font_subset/golden_fonts.json"]
 argv = ["{python}", "scripts/fixture-gen-font-subset.py"]
-key_deps.files = ["tools/font-subset-oracle/main.go", "tools/oracle/go.mod", "tools/oracle/go.sum", "tools/fixtures/inputs/mathtext-txt/font-subset-corpora.json"]
-key_deps.upstream_paths = ["d2renderers/d2fonts", "lib/font", "e2etests/testdata", "go.mod", "go.sum"]
+key_deps.files = ["tools/font-subset-oracle/main.go", "tools/fixtures/inputs/mathtext-txt/font-subset-corpora.json"]
+key_deps.upstream_paths = ["d2renderers/d2fonts", "lib/font", "go.mod", "go.sum"]
+key_deps.e2e_corpus_paths = ["e2etests/testdata", "d2renderers/d2fonts", "lib/font", "go.mod", "go.sum"]
 key_deps.go_toolchain = true
 
 [[recipe]]

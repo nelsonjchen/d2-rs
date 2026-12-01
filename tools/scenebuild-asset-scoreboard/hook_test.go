@@ -23,7 +23,7 @@ var d2rsAssetCalls = map[string]int{}
 var d2rsAssetResources map[string]any
 
 func d2rsAssetResolve(ctx context.Context, resolver *imageasset.Resolver, source string) (*imageasset.Resource, error) {
-	resource, err := resolver.Resolve(ctx, source)
+	resource, err := resolver.ResolveReference(ctx, source)
 	if d2rsAssetResources != nil {
 		value := object{}
 		if err != nil {

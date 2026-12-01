@@ -54,6 +54,8 @@ E2E = module("cli_svg_gate", ROOT / "scripts/e2e-scoreboard.py")
 
 
 def install():
+    if not (UPSTREAM / "e2etests-cli/main_test.go").is_file():
+        raise SystemExit("this pin has no e2etests-cli suite; use scripts/cli-mode-scoreboard.py for current CLI contracts")
     verify_source()
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=TRACE, text=True).strip()
     assert revision == references.SOURCE_COMMIT, revision

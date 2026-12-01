@@ -90,13 +90,15 @@ class CLIGateTests(unittest.TestCase):
                 self.assertFalse((root / "report.json").exists())
 
     def test_validate_capture_install_is_idempotent_and_keeps_original_write(self):
+        corpus = SCORE.references.E2E_CORPUS_CHECKOUT
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp)
             for relative in ["e2etests-cli/main_test.go", "e2etests-cli/raster_test.go", "d2cli/validate.go", "lib/pdf/pdf.go"]:
                 target = trace / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(SCORE.UPSTREAM / relative, target)
-            with patch.object(SCORE, "TRACE", trace), patch.object(SCORE, "verify_source"), \
+                shutil.copyfile(corpus / relative, target)
+            with patch.object(SCORE, "UPSTREAM", corpus), patch.object(SCORE, "TRACE", trace), \
+                 patch.object(SCORE, "verify_source"), \
                  patch.object(SCORE.subprocess, "check_output", return_value=SCORE.references.SOURCE_COMMIT + "\n"):
                 # v0.10.0 e2etests-cli/main_test.go adds five cases, and
                 # raster_test.go adds the two LaTeX gradient subtests.
@@ -107,13 +109,13 @@ class CLIGateTests(unittest.TestCase):
                 first = {path.relative_to(trace): path.read_bytes() for path in trace.rglob("*.go")}
                 self.assertEqual(SCORE.install(), names)
                 self.assertEqual(first, {path.relative_to(trace): path.read_bytes() for path in trace.rglob("*.go")})
-            original = (SCORE.UPSTREAM / "d2cli/validate.go").read_text()
+            original = (corpus / "d2cli/validate.go").read_text()
             instrumented = (trace / "d2cli/validate.go").read_text()
             self.assertEqual(instrumented.replace("fmt.Fprintf(d2rsValidateOutput(ms), ", "fmt.Printf("), original)
             writer = (trace / "d2cli/d2rs_validate_output.go").read_text()
             self.assertIn("d2rsValidateWriter(os.Stdout, ms.Stdout)", writer)
             self.assertIn("io.MultiWriter(process, captured)", writer)
-            original_pdf = (SCORE.UPSTREAM / "lib/pdf/pdf.go").read_text()
+            original_pdf = (corpus / "lib/pdf/pdf.go").read_text()
             self.assertEqual((trace / "lib/pdf/pdf.go").read_text().replace("\n\td2rsPDFClock(newGofPDF)", ""), original_pdf)
 
     def test_pdf_dates_and_order_are_never_normalized(self):

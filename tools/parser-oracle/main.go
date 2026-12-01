@@ -804,7 +804,7 @@ func main() {
 				p.read()
 				node = p.parseArray()
 			case "value":
-				node = p.parseValue(false)
+				node = p.parseValue(stringContext{})
 			case "mapkey":
 				node = p.parseMapKey()
 			case "index":

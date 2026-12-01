@@ -9,12 +9,13 @@ import subprocess
 import tempfile
 from references import (
     ROOT, REFERENCE, MANIFEST, GO_ORACLE, TRACE_CHECKOUT, RELEASE_BUILD_FLAGS,
-    release_go_env, verify_source,
+    oracle_provenance_path, release_go_env, verify_source,
 )
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--trace", action="store_true", help="use the separate instrumented worktree")
 parser.add_argument("--cli", action="store_true", help="build the tagged CLI, with the manifest patch series if --trace is also set")
+parser.add_argument("--output", type=Path, help="override the default binary path")
 args = parser.parse_args()
 source = verify_source()
 environment = release_go_env()
@@ -57,7 +58,8 @@ if args.trace:
                 raise RuntimeError("Trace source contains edits outside the pinned patch")
     source = trace
 if args.cli:
-    output = GO_ORACLE.with_name(GO_ORACLE.name + "-trace") if args.trace else GO_ORACLE
+    default = GO_ORACLE.with_name(GO_ORACLE.name + "-trace") if args.trace else GO_ORACLE
+    output = (args.output or default).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["go", "build", *RELEASE_BUILD_FLAGS, "-o", str(output), "."],
                    cwd=source, env=environment, check=True)
@@ -65,7 +67,8 @@ if args.cli:
     print(output)
     raise SystemExit(0)
 
-output = REFERENCE / "bin" / ("d2-oracle-trace" if args.trace else "d2-oracle")
+default = REFERENCE / "bin" / ("d2-oracle-trace" if args.trace else "d2-oracle")
+output = (args.output or default).resolve()
 output.parent.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory() as scratch:
     package = "cmd/d2rs-oracle"
@@ -79,5 +82,5 @@ record = {"source_commit": MANIFEST["d2"]["commit"],
           "go_toolchain": MANIFEST["d2"]["go_toolchain"],
           "binary_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
           "trace_patch_sha256": hashlib.sha256(expected).hexdigest() if args.trace else None}
-output.with_suffix(".provenance.json").write_text(json.dumps(record, indent=2) + "\n")
+oracle_provenance_path(output).write_text(json.dumps(record, indent=2) + "\n")
 print(output)

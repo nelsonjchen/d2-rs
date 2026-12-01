@@ -182,12 +182,16 @@ The key is the `sha256` of:
 - for upstream recipes, the pin, the patch-series hashes and the git tree
   hashes of `key_deps.upstream_paths` at the pin (default `.`, the whole
   tree);
+- the tree hashes of declared historical corpus paths and the hashes of
+  declared dumped e2e cases;
 - `key_deps.extra` and the keys of `after` recipes.
 
 | `key_deps` field | Meaning |
 | --- | --- |
 | `files` | repo files, directories (recursive) or globs |
 | `upstream_paths` | upstream paths whose tree hashes at the pin matter; narrow them so unrelated upstream changes don't invalidate the key (e.g. `["d2renderers/d2svg", "lib/textmeasure"]`) |
+| `e2e_corpus_paths` | paths hashed at the manifest's historical e2e corpus commit |
+| `e2e_cases` | case names whose JSON input dumps the recipe reads |
 | `go_modules` | module paths whose versions come from `reference-manifest.json` `dependencies`, or literal `path@version` |
 | `go_toolchain` | include the manifest Go toolchain for `command` recipes that run Go |
 | `extra` | any value; change it to force a new key |
@@ -206,6 +210,7 @@ as Goldmark keys on the module version, not on the D2 pin.
 | `D2RS_RECIPE_INPUT` / `D2RS_RECIPE_INPUTS` | first / all input paths |
 | `D2RS_RECIPE_WORKDIR` | disposable scratch dir |
 | `D2RS_UPSTREAM` | patched upstream tree (empty if unused) |
+| `D2RS_E2E_CORPUS`, `D2RS_E2E_CORPUS_COMMIT` | historical e2e source checkout and commit |
 | `D2RS_REPO_ROOT`, `D2RS_FIXTURES_DIR` | repo root; cache root (read artifacts of `after` recipes here) |
 | `GOMODCACHE`, `GOCACHE`, `GOTOOLCHAIN`, `GOFLAGS=-buildvcs=false` | absolute shared caches, manifest toolchain |
 | `GOARCH`, `D2RS_GOARCH` | oracle architecture from `--goarch` (default `arm64`) |
@@ -379,14 +384,14 @@ uv run --no-project python scripts/generate-math-letter-unicode.py crates/d2-rs-
 Pass `--output` and `--report` to write the parser and IR tables to a scratch
 directory for comparison with the committed sources.
 
-## D2 v0.10.0 reference builds
+## D2 v0.10.1 reference builds
 
-The compatibility target is tag `v0.10.0` at
-`b463ea5d47272f4da6e1e08012dbb15a6a4dbcde`, with Go 1.27.4.
+The compatibility target is tag `v0.10.1` at
+`fa801c8009c316d37bbbac3fa0a1e3b677445ab2`, with Go 1.27.4.
 `reference-manifest.json` records the archive and extracted executable hashes
 for all six release targets. The Linux arm64 stock oracle built with
-upstream's `ci/release/_build.sh` flags has the same hash as the published
-archive's executable.
+upstream's `ci/release/_build.sh` flags, including `-tags=d2release`, has
+the same hash as the published archive's executable.
 
 ```sh
 uv run --no-project python scripts/references.py fetch
@@ -399,18 +404,28 @@ uv run --no-project python scripts/build-cli-clock-oracle.py --mapseed --output 
 ```
 
 The builders verify the source commit and tracked state. If the sibling
-checkout has local edits, use a separate clean clone at `v0.10.0` and set
+checkout has local edits, use a separate clean clone at `v0.10.1` and set
 `D2RS_SOURCE_CHECKOUT` to its absolute path. The clock and mapseed builders
 apply Go overlays without writing to the source checkout. For upstream
 test captures, use a separate checkout at the same tag and set
 `D2RS_TRACE_CHECKOUT` if it differs from the manifest's trace checkout.
 
-To recapture the SVG e2e inputs, apply the two manifest patches to the
-separate checkout and run `go test -mod=readonly -count=1 -run '^TestE2E$'
-./e2etests` there with `GOTOOLCHAIN=go1.27.4` and `D2RS_E2E_DUMP` pointing
-to an empty directory. Publish the resulting JSON files to the
-`d2.e2e_cases` location from the manifest. Regenerate the oracle fixtures
-with `scripts/regen-fixtures.py` before running the oracle tier.
+Upstream removed `e2etests` and `e2etests-cli` in commit `5beb8f0a8`.
+The manifest records v0.10.0 as the historical e2e corpus and v0.10.1 as
+the Go reference. To recapture the regression inputs, apply
+`tools/patches/d2-e2e-case-dump.patch` in a disposable v0.10.0 checkout
+and run `go test -mod=readonly -count=1 -run '^TestE2E$' ./e2etests`
+with `GOTOOLCHAIN=go1.27.4` and `D2RS_E2E_DUMP` pointing to an empty
+directory. Place all 329 JSON files at the manifest's `d2.e2e_cases` path.
+The historical SVGs and source files still supply geometry and parser
+regression inputs. Current Go captures run v0.10.1 against those inputs.
+
+Regenerate with `scripts/regen-fixtures.py` before running the oracle tier.
+When qualifying two pins concurrently, set `D2RS_REGEN_DIR` and
+`D2RS_FIXTURES_DIR` to distinct scratch and fixture directories for each pin.
+For versioned development oracle outputs, `build-oracle.py --output` writes
+the provenance sidecar beside the binary by appending `.provenance.json` to
+its full filename. Rebuild versioned outputs to generate the renamed sidecar.
 
 The logical artifact `help-master-6a7b4837.txt` retains its historical name
 for existing Rust readers. The direct-engine development oracle also retains

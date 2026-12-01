@@ -35,7 +35,7 @@ import subprocess
 import references
 
 ROOT = Path(__file__).resolve().parents[1]
-TESTDATA = ROOT.parent / "d2" / "e2etests/testdata"
+TESTDATA = references.E2E_CORPUS_CHECKOUT / "e2etests/testdata"
 GO_PROBE = references.REFERENCE / f"bin/d2-scene-probe-{references.SOURCE_COMMIT[:8]}"
 RUST = {
     "model": ROOT / "target/diagnostic/examples/scene-roundtrip",

@@ -11,8 +11,7 @@ v0.9.0 captures these fixtures started from:
   patched upstream tree ($D2RS_UPSTREAM) with an overlaid copy of
   d2layouts/d2elklayout/layout.go whose only change is a call to
   `D2RSWireHook(raw)` to capture the typed graph passed to runELK as JSON.
-- `e2e_scripts(names)` reads upstream e2e case scripts through the manifest
-  patch d2-e2e-case-dump.patch (D2RS_E2E_DUMP).
+- `e2e_scripts(names)` reads the historical e2e inputs listed in the manifest.
 
 Each public function returns the [{name, input, [raw_input]}] cases of
 crates/d2-rs-elk/src/fixtures/original_<function>.json. D2 sources and edits
@@ -24,11 +23,10 @@ import functools
 import json
 import os
 from pathlib import Path
-import subprocess
 
 from elk_oracle import build_upstream, run
 from fixture_recipe import workdir
-from references import ROOT
+from references import E2E_CASES, ROOT
 
 ORACLE = ROOT / "tools/elk-adapter-wire-oracle"
 LAYOUT = "d2layouts/d2elklayout/layout.go"
@@ -75,21 +73,12 @@ def wires(requests):
 
 
 def e2e_scripts(names):
-    """{e2e case name: script} from the upstream e2e tests (d2-e2e-case-dump.patch)."""
-    binary = build_upstream("d2rs-e2e-dump", "e2etests", {}, test=True)
-    dump = workdir() / "e2e-dump"
-    dump.mkdir(exist_ok=True)
-    groups = sorted({n.split("/")[0] for n in names})
-    leaves = sorted({n.split("/")[1] for n in names})
-    pattern = f"^TestE2E$/^({'|'.join(groups)})$/^({'|'.join(leaves)})$"
-    subprocess.run([*binary, "-test.run", pattern, "-test.count=1"], check=True,
-                   cwd=Path(os.environ["D2RS_UPSTREAM"]) / "e2etests", env={**os.environ, "D2RS_E2E_DUMP": str(dump)},
-                   stdout=subprocess.DEVNULL)
+    """{e2e case name: script} from the case dump at the manifest path."""
     out = {}
     for name in names:
-        path = dump / (name.replace("/", "__") + ".json")
+        path = E2E_CASES / (name.replace("/", "__") + ".json")
         if not path.exists():
-            raise SystemExit(f"e2e case {name} not found in the pinned upstream")
+            raise SystemExit(f"missing e2e case {name} in {E2E_CASES}; see docs/FIXTURES.md")
         out[name] = json.loads(path.read_text())["script"]
     return out
 

@@ -40,6 +40,8 @@ func OracleFieldScenario(ops []OracleFieldOperation) []any {
 	root := &Map{}
 	root.initRoot()
 	c := &compiler{ctx: context.Background(), err: &d2parser.ParseError{}, globContextStack: [][]*globContext{nil}}
+	c.stopped() // Initialize the expansion budgets used by private overlay calls.
+	root.variableExpansion = c.variableExpansion
 	contexts := []*RefContext{}
 	paths := []*d2ast.KeyPath{}
 	lookup := func(path string) *Field {
@@ -263,6 +265,7 @@ func oracleCompileFields(input, path string, files map[string]string, utf16 bool
 		return map[string]any{"parse_error": parseErr.Error()}
 	}
 	c := &compiler{ctx: context.Background(), err: &d2parser.ParseError{}, seenImports: map[string]struct{}{}, parsedImports: map[string]*d2ast.Map{}, importTemplates: map[string]*importTemplate{}}
+	c.stopped()
 	defer func() { delete(oracleCompilerTraces, c) }()
 	c.utf16Pos = utf16
 	if files != nil {
@@ -275,6 +278,7 @@ func oracleCompileFields(input, path string, files map[string]string, utf16 bool
 	}
 	root := &Map{}
 	root.initRoot()
+	root.variableExpansion = c.variableExpansion
 	root.parent.(*Field).References[0].Context_.Scope = source
 	root.parent.(*Field).References[0].Context_.ScopeAST = source
 	if phase != nil {

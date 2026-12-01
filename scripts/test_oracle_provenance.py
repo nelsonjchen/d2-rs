@@ -8,6 +8,25 @@ import references
 
 
 class OracleProvenanceTests(unittest.TestCase):
+    def test_versioned_oracles_have_independent_provenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            captures = {}
+            for version in ('v0.10.0', 'v0.10.1'):
+                binary = Path(directory) / f'd2-oracle-{version}'
+                binary.write_bytes(version.encode())
+                record = {
+                    'source_commit': references.MANIFEST['d2']['commit'],
+                    'go_toolchain': references.MANIFEST['d2']['go_toolchain'],
+                    'binary_sha256': references.digest(binary),
+                    'trace_patch_sha256': None,
+                }
+                sidecar = binary.parent / f'd2-oracle-{version}.provenance.json'
+                self.assertEqual(references.oracle_provenance_path(binary), sidecar)
+                sidecar.write_text(json.dumps(record))
+                captures[binary] = record
+            for binary, expected in captures.items():
+                self.assertEqual(references.verify_oracle(binary), expected)
+
     def test_rejects_each_mismatched_provenance_field(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

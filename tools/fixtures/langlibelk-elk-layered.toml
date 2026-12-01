@@ -395,6 +395,7 @@ outputs = ["crates/d2-rs-elk/src/fixtures/original_ancestor_descendant_edges.jso
 argv = ["{python}", "scripts/check-elk-layered.py", "ancestor_descendant_edges"]
 upstream = true
 key_deps.files = ["scripts/elk_cases/adapter_wire.py", "tools/elk-adapter-wire-oracle"]
+key_deps.e2e_cases = ["todo/container_child_edge", "todo/child_parent_edges", "stable/chaos1"]
 
 [[recipe]]
 name = "elk-wire-inline-center-label-minimum-size"

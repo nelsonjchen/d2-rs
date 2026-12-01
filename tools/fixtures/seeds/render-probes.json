@@ -1,5 +1,5 @@
 {
-  "comment": "Hand-written D2 sources for scripts/render_probe_fixtures.py (render-probe-* recipes). upstream_source names a pinned upstream file read from the patched tree.",
+  "comment": "Hand-written D2 sources for scripts/render_probe_fixtures.py (render-probe-* recipes). e2e_source names a file from the historical upstream e2e corpus.",
   "sequence-note-references": [
     {
       "name": "note-between",
@@ -93,7 +93,7 @@
     },
     {
       "name": "nesting_power",
-      "upstream_source": "e2etests/testdata/files/nesting_power.d2"
+      "e2e_source": "e2etests/testdata/files/nesting_power.d2"
     }
   ],
   "sequence-group-reference": [

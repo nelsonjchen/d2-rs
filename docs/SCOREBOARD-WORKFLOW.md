@@ -26,16 +26,21 @@ binary so it cannot change mid-run.
 uv run --no-project python scripts/e2e-scoreboard.py --rust target/release/d2-rs --output e2e.json
 ```
 
-Renders every upstream `e2etests` case with each engine upstream tests
-(`--engines dagre,elk,tala`) and compares the SVG with upstream's golden.
-A board passes as `svg-match` (SVG bytes equal after three normalizations:
-the XML declaration, the version stamp and the trailing newline) or
-`error-match` (the expected error). `target-match` means only D2's hash of
-the target diagram matched. Crashes, timeouts and missing output fail;
-`inapplicable-*` and `no-golden` rows are reported apart and never pass.
-`--filter` and `--jobs` narrow or speed up a run. `--go <oracle>` also scores
-the Go CLI through the same harness. For v0.10.0, the released CLI gives a
-different target from the checked-in golden on `stable/complex-layers/tala`.
+The v0.10.1 release removes the upstream `e2etests` suite. The scoreboard
+keeps all 963 case/engine pairs from the v0.10.0 suite and compares every
+output file against the pinned v0.10.1 Go CLI byte for byte. It records the
+target hash from the primary SVG and the full output inventory. The
+`--engines`, `--filter`, and `--jobs` flags control the run.
+
+`svg-match` requires equal inventories and bytes. `error-match` requires
+the expected error from both CLIs, equal exit codes and empty output
+inventories. `target-match` records equal target hashes when output differs.
+Crashes, timeouts and missing output fail. `inapplicable-*` and
+`no-golden` rows never pass. `--go <oracle>` selects an explicit Go binary.
+
+`--historical-goldens` reproduces the old comparison, including its XML
+declaration, version stamp and trailing newline treatment. The v0.10.0
+release CLI and checked-in golden differ on `stable/complex-layers/tala`.
 
 On Linux, `scripts/windows-e2e-scoreboard.py --go <pinned-Windows-Go.exe>`
 compares the complete output file inventory from Windows Go and Rust under
@@ -100,6 +105,9 @@ both results are deeply equal. Timeouts and crashes are recorded and
 never match. Results go to `oracle-cache/reports/wasm-differential/`.
 
 ### CLI suite
+
+The `cli-scoreboard.py` replay applies to the historical v0.10.0
+`e2etests-cli` suite. Use the CLI mode runner for the v0.10.1 package tests.
 
 ```sh
 uv run --no-project --with pillow python scripts/cli-scoreboard.py \
@@ -245,9 +253,9 @@ uv run --no-project python scripts/cli-scoreboard-delta.py before.json after.jso
    compare the Rust code with the Go source and fix the earliest divergence.
    Never special-case a fixture's output.
 
-## D2 v0.10.0 release oracle
+## D2 v0.10.1 release oracle
 
-Use the manifest's v0.10.0 oracle built with the upstream release flags.
+Use the manifest's v0.10.1 oracle built with the upstream release flags.
 The Linux arm64 source build matches the published binary byte for byte.
 The architecture rules in [FIXTURES.md](FIXTURES.md) apply to both native
 and seeded captures. Isometric rendering scoreboards were retired with

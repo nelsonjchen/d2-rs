@@ -65,7 +65,7 @@ KIND_FIELDS = {
     "go-program": ({"program"}, {"module", "overlay", "go_flags", "args", "stdin", "stdout"}),
     "go-test-hook": ({"package", "hooks", "test"}, {"overlay", "go_flags", "test_args"}),
 }
-KEY_DEP_FIELDS = {"files", "upstream_paths", "go_modules", "go_toolchain", "extra"}
+KEY_DEP_FIELDS = {"files", "upstream_paths", "e2e_corpus_paths", "e2e_cases", "go_modules", "go_toolchain", "extra"}
 
 
 class RecipeError(Exception):
@@ -111,13 +111,16 @@ class Paths:
         # Visible top-level cache (no hidden dirs): fixtures/, upstream-<key>/, stage/, work/, logs/.
         # Go resolves its working directory before applying overlay paths.
         # Use the same physical path when the shared cache is symlinked.
-        self.regen = (self.root / "oracle-cache").resolve()
+        self.regen = (self.root / os.environ.get("D2RS_REGEN_DIR", "oracle-cache")).resolve()
         shared = self.main / ".reference"
         # AGENTS.md: absolute, shared GOMODCACHE/GOCACHE (never relative).
         self.gomodcache = Path(os.environ.get("D2RS_GOMODCACHE", shared / "go-mod/pkg/mod")).resolve()
         self.gocache = Path(os.environ.get("D2RS_GOCACHE", shared / "go-build")).resolve()
         self.upstream_repo = (self.main / self.manifest["d2"]["checkout"]).resolve()
         self.pin = self.manifest["d2"]["commit"]
+        corpus = self.manifest["d2"].get("e2e_corpus")
+        self.e2e_corpus = (self.main / corpus["checkout"]).resolve() if corpus else self.upstream_repo
+        self.e2e_corpus_pin = corpus["commit"] if corpus else self.pin
         self.go_toolchain = self.manifest["d2"]["go_toolchain"]
         self.patches = [self.root / p for p in self.manifest["d2"].get("trace_patches", [])]
         self.goarch = os.environ.get("D2RS_GOARCH") or DEFAULT_GOARCH
@@ -281,22 +284,22 @@ class Keys:
         self.paths = paths
         self.recipes = recipes
         self.cache: dict[str, tuple[str, dict]] = {}
-        self.tree_cache: dict[str, str] = {}
+        self.tree_cache: dict[tuple[Path, str, str], str] = {}
 
     def upstream_series(self) -> dict:
         return {"commit": self.paths.pin,
                 "patches": [{"path": p.relative_to(self.paths.root).as_posix(), "sha256": sha256_file(p)}
                             for p in self.paths.patches]}
 
-    def tree_hash(self, rel: str) -> str:
-        if rel not in self.tree_cache:
-            spec = f"{self.paths.pin}^{{tree}}" if rel in (".", "") else f"{self.paths.pin}:{rel}"
+    def tree_hash(self, rel: str, pin: str, repo: Path) -> str:
+        key = (repo, pin, rel)
+        if key not in self.tree_cache:
+            spec = f"{pin}^{{tree}}" if rel in (".", "") else f"{pin}:{rel}"
             try:
-                self.tree_cache[rel] = git("rev-parse", "--verify", spec, cwd=self.paths.upstream_repo)
+                self.tree_cache[key] = git("rev-parse", "--verify", spec, cwd=repo)
             except (subprocess.CalledProcessError, FileNotFoundError) as error:
-                raise RecipeError(f"cannot resolve upstream path `{rel}` at {self.paths.pin} in "
-                                  f"{self.paths.upstream_repo}: {error}") from error
-        return self.tree_cache[rel]
+                raise RecipeError(f"cannot resolve upstream path `{rel}` at {pin} in {repo}: {error}") from error
+        return self.tree_cache[key]
 
     def auto_files(self, recipe: dict) -> list[str]:
         files: list[str] = []
@@ -349,9 +352,23 @@ class Keys:
             material["upstream"] = self.upstream_series()
             upstream_paths = upstream_paths or ["."]
         if upstream_paths:
-            material["upstream_trees"] = {p: self.tree_hash(p) for p in upstream_paths}
+            material["upstream_trees"] = {
+                p: self.tree_hash(p, self.paths.pin, self.paths.upstream_repo) for p in upstream_paths
+            }
             if "upstream" not in material:
                 material["upstream_commit"] = self.paths.pin
+        if corpus_paths := deps.get("e2e_corpus_paths"):
+            material["e2e_corpus_trees"] = {
+                p: self.tree_hash(p, self.paths.e2e_corpus_pin, self.paths.e2e_corpus) for p in corpus_paths
+            }
+        if cases := deps.get("e2e_cases"):
+            directory = self.paths.root / self.paths.manifest["d2"]["e2e_cases"]
+            material["e2e_cases"] = {}
+            for case in cases:
+                dump = directory / (case.replace("/", "__") + ".json")
+                if not dump.is_file():
+                    raise RecipeError(f"{name}: missing e2e dump {dump}; see docs/FIXTURES.md")
+                material["e2e_cases"][case] = sha256_file(dump)
         if "extra" in deps:
             material["extra"] = deps["extra"]
         material["after"] = {dep: self.key(dep)[0] for dep in recipe.get("after", [])}
@@ -687,6 +704,8 @@ class Runner:
             "D2RS_REPO_ROOT": str(self.paths.root),
             "D2RS_FIXTURES_DIR": str(self.paths.fixtures),
             "D2RS_UPSTREAM": str(upstream) if upstream else "",
+            "D2RS_E2E_CORPUS": str(self.paths.e2e_corpus),
+            "D2RS_E2E_CORPUS_COMMIT": self.paths.e2e_corpus_pin,
         })
         return env
 
@@ -967,6 +986,12 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
                 print(f"skip {name} (fresh)")
         if not todo:
             return 0
+        corpus_paths = sorted({path for name in todo
+                               for path in recipes[name].get("key_deps", {}).get("e2e_corpus_paths", [])})
+        if corpus_paths:
+            if (git("rev-parse", "HEAD", cwd=paths.e2e_corpus) != paths.e2e_corpus_pin
+                    or git("status", "--porcelain", "--untracked-files=all", "--", *corpus_paths, cwd=paths.e2e_corpus)):
+                raise RecipeError(f"expected clean e2e corpus inputs at {paths.e2e_corpus_pin} in {paths.e2e_corpus}")
         paths.regen.mkdir(parents=True, exist_ok=True)
         paths.fixtures.mkdir(parents=True, exist_ok=True)
         budget = Budget(args.budget_total_mib * MIB, args.budget_file_mib * MIB,

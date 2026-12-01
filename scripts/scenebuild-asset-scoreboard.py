@@ -72,7 +72,7 @@ def capture_go(capture):
     try:
         production.write_text(
             production_original.decode().replace(
-                "b.options.Assets.Resolver.Resolve(b.ctx, source)",
+                "b.options.Assets.Resolver.ResolveReference(b.ctx, source)",
                 "d2rsAssetResolve(b.ctx, b.options.Assets.Resolver, source)",
                 1,
             )

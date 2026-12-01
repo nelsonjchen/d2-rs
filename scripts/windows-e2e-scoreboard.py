@@ -22,7 +22,7 @@ import threading
 import references
 
 ROOT = references.ROOT
-UPSTREAM = (ROOT / references.MANIFEST["d2"]["checkout"]).resolve()
+UPSTREAM = references.E2E_CORPUS_CHECKOUT
 MAX_FILE = 128 * 1024 * 1024
 MAX_TOTAL = 1024 * 1024 * 1024
 

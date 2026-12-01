@@ -15,10 +15,10 @@ index fb956b489..4d049e966 100644
  		return i.compileMask(element)
  	}
 diff --git a/d2renderers/d2svgimport/import.go b/d2renderers/d2svgimport/import.go
-index 708225513..bf4cfcda1 100644
+index ce42815a9..1286a69e0 100644
 --- a/d2renderers/d2svgimport/import.go
 +++ b/d2renderers/d2svgimport/import.go
-@@ -371,6 +371,11 @@ type svgImporter struct {
+@@ -394,6 +394,11 @@ type svgImporter struct {
  	rootCurrentColor   color.NRGBA
  	rasterBytes        int
  	rasterDecodedBytes int64

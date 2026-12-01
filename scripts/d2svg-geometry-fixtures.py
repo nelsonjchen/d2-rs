@@ -179,7 +179,7 @@ def connection_record(c: dict, body: str | None) -> dict:
 
 
 def golden() -> dict:
-    testdata = Path(os.environ["D2RS_UPSTREAM"]).resolve() / "e2etests/testdata"
+    testdata = Path(os.environ["D2RS_E2E_CORPUS"]).resolve() / "e2etests/testdata"
     boards = []
     skipped = {"sketch": 0, "no_svg": 0, "nothing_to_check": 0}
     for board_path in sorted(testdata.rglob("board.exp.json")):
@@ -211,7 +211,10 @@ def golden() -> dict:
                 "connections": conns,
             }
         )
-    return {"source": f"d2 {references.SOURCE_COMMIT[:9]} e2etests/testdata", "skipped": skipped, "boards": boards}
+    if not boards:
+        raise RuntimeError(f"No e2e geometry boards in {testdata}")
+    return {"source": f"d2 {os.environ['D2RS_E2E_CORPUS_COMMIT'][:9]} e2etests/testdata",
+            "skipped": skipped, "boards": boards}
 
 
 def oracle() -> bytes:

@@ -12,11 +12,10 @@ files = [
 
 [[recipe]]
 name = "d2svg-geometry-golden"
-description = "Shape/connection geometry of every non-sketch e2e board paired with its sketch.exp.svg values"
-upstream = true
+description = "Shape/connection geometry from the historical non-sketch e2e board and SVG pairs"
 outputs = ["crates/d2-rs-render/tests/fixtures/d2svg-geometry/golden.json"]
 argv = ["{python}", "scripts/d2svg-geometry-fixtures.py", "--golden"]
-key_deps.upstream_paths = ["e2etests/testdata"]
+key_deps.e2e_corpus_paths = ["e2etests/testdata"]
 
 [[recipe]]
 name = "d2svg-geometry-oracle"

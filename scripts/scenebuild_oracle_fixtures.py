@@ -199,9 +199,9 @@ def assets(_args) -> None:
     board = scoreboard("scenebuild-asset-scoreboard")
     latex = scoreboard("scenebuild-latex-scoreboard")
     production = (upstream() / SCENEBUILD / "assets.go").read_text()
-    old = "b.options.Assets.Resolver.Resolve(b.ctx, source)"
-    assert production.count(old) >= 1
-    production = production.replace(old, "d2rsAssetResolve(b.ctx, b.options.Assets.Resolver, source)", 1)
+    old = "b.options.Assets.Resolver.ResolveReference(b.ctx, source)"
+    assert production.count(old) == 1
+    production = production.replace(old, "d2rsAssetResolve(b.ctx, b.options.Assets.Resolver, source)")
     for logical, test_file, tests in [("image-assets-master.json", "assets_test.go", board.TESTS),
                                       ("latex-master.json", "latex_test.go", latex.assets.TESTS)]:
         text = rewrite_tests((upstream() / SCENEBUILD / test_file).read_text(),

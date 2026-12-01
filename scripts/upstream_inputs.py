@@ -1,11 +1,4 @@
-"""Upstream D2 inputs read from the pinned tree instead of committed copies.
-
-Until the second fixture pass these 27 e2e sources were copied verbatim into
-tests/upstream/d2 (v0.9.0 bytes, identical at the pin). They are now read from
-`e2etests/testdata/files` of the patched upstream tree a recipe runs against
-($D2RS_UPSTREAM), or, outside the fixture runner, from the pristine checkout
-named by reference-manifest.json (`references.verify_source()`).
-"""
+"""D2 regression inputs from the historical e2e corpus in the manifest."""
 from __future__ import annotations
 
 import os
@@ -49,21 +42,14 @@ E2E_LABEL = "upstream/" + E2E_FILES
 
 
 def upstream_root() -> Path:
-    value = os.environ.get("D2RS_UPSTREAM")
-    if value:
-        return Path(value)
-    from references import verify_source
+    from references import E2E_CORPUS_CHECKOUT
 
-    return verify_source()
+    return Path(os.environ.get("D2RS_E2E_CORPUS", E2E_CORPUS_CHECKOUT))
 
 
 def pristine_e2e(name: str = "") -> Path:
     """Path in the pristine checkout, computed without running anything (safe at import)."""
-    import json
-
-    root = Path(__file__).resolve().parents[1]
-    manifest = json.loads((root / "reference-manifest.json").read_text())
-    base = (root / manifest["d2"]["checkout"]).resolve() / E2E_FILES
+    base = upstream_root() / E2E_FILES
     return base / name if name else base
 
 

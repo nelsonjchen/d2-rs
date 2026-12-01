@@ -32,7 +32,7 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_FIXTURES = {
     "unavailable-image": ROOT / "tests/d2/unavailable-image.d2",
-    "geometry": ROOT.parent / "d2/e2etests-cli/testdata/raster/geometry.d2",
+    "geometry": references.E2E_CORPUS_CHECKOUT / "e2etests-cli/testdata/raster/geometry.d2",
     "raster-diamond": ROOT / "tests/d2/raster-diamond.d2",
     "raster-tall-shadow": ROOT / "tests/d2/raster-tall-shadow.d2",
     "raster-color-glyph-bands": ROOT / "tests/d2/raster-color-glyph-bands.d2",
@@ -51,10 +51,10 @@ DEFAULT_FIXTURES = {
     "svg-embedded-jpeg-progressive-clip": ROOT / "tests/d2/svg-embedded-jpeg-progressive-clip.d2",
     "svg-embedded-jpeg-ycbcrk-clip": ROOT / "tests/d2/svg-embedded-jpeg-ycbcrk-clip.d2",
     "jpeg-exif-direct": ROOT / "tests/d2/jpeg-exif-direct.d2",
-    "animation": ROOT.parent / "d2/e2etests-cli/testdata/raster/animation.d2",
-    "local-icon": ROOT.parent / "d2/e2etests-cli/testdata/raster/local-icon.d2",
-    "markdown": ROOT.parent / "d2/e2etests-cli/testdata/raster/markdown.d2",
-    "unlabelled-connection-link": ROOT.parent / "d2/e2etests-cli/testdata/raster/unlabelled-connection-link.d2",
+    "animation": references.E2E_CORPUS_CHECKOUT / "e2etests-cli/testdata/raster/animation.d2",
+    "local-icon": references.E2E_CORPUS_CHECKOUT / "e2etests-cli/testdata/raster/local-icon.d2",
+    "markdown": references.E2E_CORPUS_CHECKOUT / "e2etests-cli/testdata/raster/markdown.d2",
+    "unlabelled-connection-link": references.E2E_CORPUS_CHECKOUT / "e2etests-cli/testdata/raster/unlabelled-connection-link.d2",
     "markdown-strikethrough": ROOT / "tests/d2/markdown-strikethrough.d2",
     "markdown-autolink": ROOT / "tests/d2/markdown-autolink.d2",
     "markdown-email": ROOT / "tests/d2/markdown-email.d2",

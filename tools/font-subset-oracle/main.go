@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Development reference only. No production Rust package invokes this program.
 //
-// font-subset-oracle exercises the pinned D2 v0.9.0 font embedding pipeline
-// (d2renderers/d2fonts.Font.GetEncodedSubset -> lib/font.UTF8CutFont ->
-// lib/font.Sfnt2Woff) and emits digests that crates/d2-rs-text tests compare
-// against.
+// font-subset-oracle captures the pinned D2 font embedding pipeline and the
+// standalone SFNT and WOFF encoders for crates/d2-rs-text.
 //
 // Usage:
 //

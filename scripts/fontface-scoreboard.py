@@ -44,8 +44,7 @@ from pathlib import Path
 import references
 
 ROOT = Path(__file__).resolve().parents[1]
-D2 = ROOT.parent / "d2"
-TESTDATA = D2 / "e2etests/testdata"
+TESTDATA = references.E2E_CORPUS_CHECKOUT / "e2etests/testdata"
 GO_PROBE = references.REFERENCE / f"bin/d2-fontface-probe-{references.SOURCE_COMMIT[:8]}"
 RUST_PROBE = ROOT / "target/diagnostic/examples/fontface-probe"
 PPEM_64 = 64 * 64
@@ -250,7 +249,7 @@ def main() -> int:
     request_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in requests))
     budget = args.budget_mib * 1024 * 1024 // 2
     failures = []
-    for name, command in (("go", [str(GO_PROBE), str(D2)]), ("rust", [str(RUST_PROBE)])):
+    for name, command in (("go", [str(GO_PROBE), str(references.SOURCE_CHECKOUT)]), ("rust", [str(RUST_PROBE)])):
         failure = run(command, request_path, capture / f"{name}.jsonl", budget)
         if failure:
             failures.append(failure)

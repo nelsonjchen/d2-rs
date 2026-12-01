@@ -22,12 +22,16 @@ SOURCE_CHECKOUT = (ROOT / os.environ.get("D2RS_SOURCE_CHECKOUT", MANIFEST["d2"][
 TRACE_CHECKOUT = (ROOT / os.environ.get("D2RS_TRACE_CHECKOUT", MANIFEST["d2"]["trace_checkout"])).resolve()
 D2_VERSION = MANIFEST["d2"]["base_tag"]
 VERSION_LDFLAGS = f"-X github.com/d2lang/d2/lib/version.Version={D2_VERSION}"
-RELEASE_BUILD_FLAGS = ("-mod=readonly", "-pgo=off", "-buildvcs=true", "-trimpath",
+RELEASE_BUILD_TAGS = MANIFEST["d2"].get("release_build_tags", [])
+RELEASE_TAG_FLAGS = (f"-tags={','.join(RELEASE_BUILD_TAGS)}",) if RELEASE_BUILD_TAGS else ()
+RELEASE_BUILD_FLAGS = ("-mod=readonly", "-pgo=off", *RELEASE_TAG_FLAGS, "-buildvcs=true", "-trimpath",
                        "-ldflags", f"-s -w {VERSION_LDFLAGS}")
 GO_ORACLE = ROOT / MANIFEST["d2"]["oracle"]
 # The same CLI with seedable map order (scripts/build-mapseed-oracle.py).
 GO_MAPSEED_ORACLE = GO_ORACLE.with_name(GO_ORACLE.name + "-mapseed")
 E2E_CASES = ROOT / MANIFEST["d2"]["e2e_cases"]
+E2E_CORPUS = MANIFEST["d2"].get("e2e_corpus")
+E2E_CORPUS_CHECKOUT = (ROOT / E2E_CORPUS["checkout"]).resolve() if E2E_CORPUS else SOURCE_CHECKOUT
 # Regenerated Go-vs-Rust reports and inventories: gitignored, never committed
 # (docs/FIXTURES.md). Checkers write their default reports here.
 REPORTS = ROOT / "oracle-cache/reports"
@@ -67,6 +71,10 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def oracle_provenance_path(binary: Path) -> Path:
+    return binary.with_name(binary.name + ".provenance.json")
+
+
 def verify_source() -> Path:
     source = SOURCE_CHECKOUT
     actual = command("git", "rev-parse", "HEAD", cwd=source)
@@ -79,7 +87,7 @@ def verify_source() -> Path:
 
 def verify_oracle(binary: Path, *, trace: bool = False) -> dict:
     """Reject stale development oracles before accepting parity evidence."""
-    provenance = binary.with_suffix(".provenance.json")
+    provenance = oracle_provenance_path(binary)
     record = json.loads(provenance.read_text())
     expected = {
         "source_commit": MANIFEST["d2"]["commit"],

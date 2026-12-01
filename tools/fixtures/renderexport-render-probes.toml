@@ -21,7 +21,7 @@ timeout = 1800
 [defaults.key_deps]
 upstream_paths = [
   "d2renderers", "d2target", "d2themes", "d2layouts", "d2ast", "d2format", "d2graph", "d2parser",
-  "d2compiler", "d2ir", "d2lib", "d2exporter", "internal", "lib", "e2etests/testdata/regression",
+  "d2compiler", "d2ir", "d2lib", "d2exporter", "internal", "lib",
   "go.mod", "go.sum",
 ]
 
@@ -55,6 +55,7 @@ outputs = [
   "crates/d2-rs-render/tests/fixtures/sequence-note-references-source-v090.json",
 ]
 key_deps.go_toolchain = true
+key_deps.e2e_corpus_paths = ["e2etests/testdata/files/nesting_power.d2"]
 key_deps.files = ["scripts/fixture_recipe.py", "scripts/render_oracle_fixtures.py", "scripts/render_probe_fixtures.py",
                   "tools/fixtures/seeds/render-probes.json", "tools/fixtures/hooks/render-compile-probe"]
 
@@ -68,6 +69,7 @@ outputs = [
   "crates/d2-rs-render/tests/fixtures/sequence-group-reference-source-v090.json",
 ]
 key_deps.go_toolchain = true
+key_deps.e2e_corpus_paths = ["e2etests/testdata/files/nesting_power.d2"]
 key_deps.files = ["scripts/fixture_recipe.py", "scripts/render_oracle_fixtures.py", "scripts/render_probe_fixtures.py",
                   "tools/fixtures/seeds/render-probes.json", "tools/fixtures/hooks/render-compile-probe"]
 
