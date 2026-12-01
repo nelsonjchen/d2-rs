@@ -104,6 +104,9 @@ under the SIL Open Font License, Version 1.1. The complete font license is inclu
 `crates/d2-rs-text/assets/OFL-1.1.txt` and remains applicable to the font
 bytes.
 
+D2 Appendix Regular and Bold, embedded as `crates/d2-rs-text/assets/D2Appendix-Regular.woff2` and `D2Appendix-Bold.woff2`, are subsets of Source Sans Pro for SVG footnotes and marker numbers. They are the files from D2 v0.10.1 `d2renderers/d2fonts/encoded/`, Copyright 2010–2018 Adobe Systems Incorporated, with Reserved Font Name "Source", under the same SIL Open Font License 1.1.
+
+
 ## Fibonacci heap
 
 The heap in crates/d2-rs-tala/src/internal/routing/fibheap.rs

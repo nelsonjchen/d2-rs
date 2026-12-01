@@ -130,6 +130,7 @@ pub(crate) fn render_legend(
     diagram_hash: &str,
     theme: Option<&Theme>,
     defined: &mut BTreeSet<String>,
+    share_themes: &[Theme],
 ) -> Result<(), String> {
     if !has_items(diagram) {
         return Ok(());
@@ -213,6 +214,8 @@ pub(crate) fn render_legend(
             false,
             theme,
             &mut MarkdownRenderer::new(None, None, theme),
+            defined,
+            share_themes,
         )?;
         write!(
             buf,
@@ -312,6 +315,7 @@ fn legend_connection_icon(
         false,
         theme,
         &mut MarkdownRenderer::new(None, None, theme),
+        false,
     )?;
     Ok(format!(
         r#"<g transform="translate({x}, {y}) scale({})">{out}</g>"#,

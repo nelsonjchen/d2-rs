@@ -241,7 +241,7 @@ fn restrict_font_corpora(corpora: Option<&FontCorpora>, corpus: &str) -> Option<
 
 pub(crate) use d2_rs_text::d2fonts::FontStyle;
 
-/// d2svg.embedFonts.
+/// d2svg.embedFonts. Legacy CDATA wrapper around [`write_font_css`].
 pub(crate) fn embed_fonts(
     buf: &mut String,
     diagram_hash: &str,
@@ -251,6 +251,31 @@ pub(crate) fn embed_fonts(
     corpus: &str,
     corpora: Option<&FontCorpora>,
     custom_fonts: &d2_rs_text::d2fonts::CustomFonts,
+) -> Result<(), String> {
+    write_font_css(
+        buf,
+        diagram_hash,
+        source,
+        font_family,
+        mono_font_family,
+        corpus,
+        corpora,
+        custom_fonts,
+        false,
+    )
+}
+
+/// d2svg.writeFontCSS.
+pub(crate) fn write_font_css(
+    buf: &mut String,
+    diagram_hash: &str,
+    source: &str,
+    font_family: Option<&str>,
+    mono_font_family: Option<&str>,
+    corpus: &str,
+    corpora: Option<&FontCorpora>,
+    custom_fonts: &d2_rs_text::d2fonts::CustomFonts,
+    compact: bool,
 ) -> Result<(), String> {
     let mut corpus = corpus.to_owned();
     for text in native_markdown_texts(source) {
@@ -264,7 +289,9 @@ pub(crate) fn embed_fonts(
         .filter(|f| !f.is_empty())
         .unwrap_or("SourceCodePro");
     let start = buf.len();
-    buf.push_str(r#"<style type="text/css"><![CDATA["#);
+    if !compact {
+        buf.push_str(r#"<style type="text/css"><![CDATA["#);
+    }
     let content_start = buf.len();
     let font = |buf: &mut String,
                 triggers: &[&str],
@@ -295,22 +322,38 @@ pub(crate) fn embed_fonts(
             let src = if let Some(subset) = custom_subset.as_deref() {
                 subset
             } else {
-                cached_subset =
+                cached_subset = if compact {
+                    d2_rs_text::d2fonts::registered_svg_encoded_subset_shared(family, style, chosen)
+                } else {
                     d2_rs_text::d2fonts::registered_encoded_subset_shared(family, style, chosen)
-                        .ok_or_else(|| format!("font subset failed for {family:?} {style:?}"))?;
+                }
+                .ok_or_else(|| format!("font subset failed for {family:?} {style:?}"))?;
                 cached_subset.as_str()
             };
-            write!(
-                buf,
-                "\n.{diagram_hash} .{class} {{\n\tfont-family: \"{diagram_hash}-font-{face}\";\n}}\n@font-face {{\n\tfont-family: {diagram_hash}-font-{face};\n\tsrc: url(\"{src}\");\n}}"
-            )
-            .unwrap();
+            if compact {
+                buf.push_str(&super::stylesheet::font_face(
+                    diagram_hash,
+                    class,
+                    &format!("{diagram_hash}-font-{face}"),
+                    src,
+                ));
+            } else {
+                write!(
+                    buf,
+                    "\n.{diagram_hash} .{class} {{\n\tfont-family: \"{diagram_hash}-font-{face}\";\n}}\n@font-face {{\n\tfont-family: {diagram_hash}-font-{face};\n\tsrc: url(\"{src}\");\n}}"
+                )
+                .unwrap();
+            }
         }
         Ok(())
     };
     let on_trigger = |buf: &mut String, triggers: &[&str], content: &str| {
         if triggers.iter().any(|t| source.contains(t)) {
-            buf.push_str(content);
+            if compact {
+                buf.push_str(&super::stylesheet::compact_css(content));
+            } else {
+                buf.push_str(content);
+            }
         }
     };
     font(
@@ -344,16 +387,26 @@ pub(crate) fn embed_fonts(
         &["text-link"],
         "\n.text-link {\n\tfill: blue;\n}\n\n.text-link:visited {\n\tfill: purple;\n}",
     );
-    if source.contains("animated-connection") {
-        write!(
-            buf,
+    on_trigger(
+        buf,
+        &["animated-connection"],
+        &format!(
             "\n@keyframes dashdraw {{\n\tfrom {{\n\t\tstroke-dashoffset: 0;\n\t}}\n}}\n@media (prefers-reduced-motion: reduce) {{\n\t.{diagram_hash} .animated-connection {{\n\t\tanimation: none !important;\n\t}}\n}}\n"
-        ).unwrap();
-    }
+        ),
+    );
+    on_trigger(
+        buf,
+        &["d2-moving-icons"],
+        &format!(
+            "\n.{diagram_hash} .d2-still-icon {{ display: none; }}\n@media (prefers-reduced-motion: reduce) {{\n\t.{diagram_hash} .d2-moving-icons {{ display: none; }}\n\t.{diagram_hash} .d2-still-icon {{ display: inline; }}\n}}\n"
+        ),
+    );
     on_trigger(
         buf,
         &["animated-shape"],
-        "\n@keyframes shapeappear {\n    0%, 100% { transform: translateY(0); filter: drop-shadow(0px 0px 0px rgba(0,0,0,0)); }\n    50% { transform: translateY(-4px); filter: drop-shadow(0px 12.6px 25.2px rgba(50,50,93,0.25)) drop-shadow(0px 7.56px 15.12px rgba(0,0,0,0.1)); }\n}\n.animated-shape {\n\tanimation: shapeappear 1s linear infinite;\n}\n",
+        &format!(
+            "\n@keyframes shapeappear {{\n    0%, 100% {{ transform: translateY(0); filter: drop-shadow(0px 0px 0px rgba(0,0,0,0)); }}\n    50% {{ transform: translateY(-4px); filter: drop-shadow(0px 12.6px 25.2px rgba(50,50,93,0.25)) drop-shadow(0px 7.56px 15.12px rgba(0,0,0,0.1)); }}\n}}\n.animated-shape {{\n\tanimation: shapeappear 1s linear infinite;\n}}\n@media (prefers-reduced-motion: reduce) {{\n\t.{diagram_hash} .animated-shape {{ animation: none; }}\n}}\n"
+        ),
     );
     on_trigger(
         buf,
@@ -422,10 +475,12 @@ pub(crate) fn embed_fonts(
             ),
         );
     }
-    if buf.len() == content_start {
-        buf.truncate(start);
-    } else {
-        buf.push_str("]]></style>");
+    if !compact {
+        if buf.len() == content_start {
+            buf.truncate(start);
+        } else {
+            buf.push_str("]]></style>");
+        }
     }
     Ok(())
 }

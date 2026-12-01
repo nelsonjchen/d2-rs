@@ -3333,8 +3333,8 @@ fn render_source_partial_with_board_targets(
     )?;
     // imgbundler resolves each unique reference once, in rendered order.
     let (mut svg, failures) = imgbundler_cli::bundle(&source_args, bundle, &unbundled);
-    // d2cli renderSingle: appendix.Append after bundling, then a trailing
-    // newline.
+    // d2cli renderSingle: appendix.AppendRendered after bundling, then a
+    // trailing newline.
     if options.force_appendix {
         let target = d2_rs_render::target_diagram_json_with_source_config(
             &graph,
@@ -4439,7 +4439,7 @@ fn write_stdout(output: &[u8]) -> Result<(), String> {
 /// adds the XML declaration and version marker that D2 writes to files.
 fn finalize_svg_output(mut output: Vec<u8>, no_xml_tag: bool, omit_version: bool) -> Vec<u8> {
     // d2svg output already carries Go's XML tag and data-d2-version; strip
-    // them the way d2svg.Render omits them (the version slot stays empty).
+    // them the way d2svg.Render omits them (v0.10.1 also drops the separating space).
     const XML_TAG: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>";
     const VERSION_ATTR: &[u8] = b"data-d2-version=\"";
     let release = command_line::CLI_VERSION.trim_end();
@@ -4457,7 +4457,9 @@ fn finalize_svg_output(mut output: Vec<u8>, no_xml_tag: bool, omit_version: bool
                 .position(|byte| *byte == b'"')
             {
                 if omit_version {
-                    output.drain(at..=value + quote);
+                    // v0.10.1 d2svg drops the attribute with its leading space.
+                    let start = if output[at - 1] == b' ' { at - 1 } else { at };
+                    output.drain(start..=value + quote);
                 } else if &output[value..value + quote] != release.as_bytes() {
                     output.splice(value..value + quote, release.bytes());
                 }
@@ -9048,11 +9050,11 @@ mod tests {
 
     #[test]
     fn version_reports_the_supported_d2_release() {
-        // d2cli/main.go:252–257,278–282, as shipped in v0.10.0.
+        // d2cli/main.go version output, as shipped in v0.10.1.
         for argument in ["version", "--version", "-v"] {
-            assert_eq!(dispatch(&[argument.into()]).unwrap(), b"v0.10.0\n");
+            assert_eq!(dispatch(&[argument.into()]).unwrap(), b"v0.10.1\n");
         }
-        assert_eq!(run(&["version".into()], &[]).unwrap(), b"v0.10.0\n");
+        assert_eq!(run(&["version".into()], &[]).unwrap(), b"v0.10.1\n");
     }
 
     #[test]
@@ -10805,14 +10807,14 @@ layers: {
         let base_args = || vec![path.to_string_lossy().into_owned(), "-".into()];
         let default = String::from_utf8(run_document(&base_args()).unwrap()).unwrap();
         assert!(default.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
-        // d2svg.go at the v0.10.0 release writes version.Version.
-        assert!(default.contains("data-d2-version=\"v0.10.0\""));
+        // d2svg.go at the v0.10.1 release writes version.Version.
+        assert!(default.contains("data-d2-version=\"v0.10.1\""));
 
         let mut no_tag = vec!["--no-xml-tag".into()];
         no_tag.extend(base_args());
         let no_tag = String::from_utf8(run_document(&no_tag).unwrap()).unwrap();
         assert!(no_tag.starts_with("<svg"));
-        assert!(no_tag.contains("data-d2-version=\"v0.10.0\""));
+        assert!(no_tag.contains("data-d2-version=\"v0.10.1\""));
 
         let mut no_version = vec!["--omit-version".into()];
         no_version.extend(base_args());
@@ -10834,8 +10836,9 @@ layers: {
         .unwrap();
         std::fs::remove_file(path).unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("id=\"mk-d2-361933264-3488378134\""));
-        assert!(output.contains("marker-end=\"url(#mk-d2-361933264-3488378134)\""));
+        // d2svg.arrowheadMarkerID compact form (v0.10.1): trim "d2-", base 36, trailing "_".
+        assert!(output.contains("id=\"mk-361933264-1low1sm_\""));
+        assert!(output.contains("marker-end=\"url(#mk-361933264-1low1sm_)\""));
     }
 
     #[test]
@@ -11596,8 +11599,8 @@ layers: {
         let output = run_document(&args).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
-        // The released v0.10.0 CLI writes the tag in d2animate.WrapTimed.
-        assert!(output.contains(" d2Version=\"v0.10.0\""));
+        // The released v0.10.1 CLI writes the tag in d2animate.WrapTimed.
+        assert!(output.contains(" d2Version=\"v0.10.1\""));
         assert!(output.contains("@keyframes d2Transition-d2-"));
         assert!(output.contains("animation: d2Transition-d2-"));
         // v0.10.0 d2animate.WrapTimed uses discrete playback for one board too.
@@ -11724,16 +11727,14 @@ layers: {
         std::fs::remove_file(configured_path).unwrap();
         std::fs::remove_file(explicit_path).unwrap();
         // Go retains document Config in Diagram.Bytes: these two inputs have
-        // identical geometry but different namespaces. The pinned Go CLI
-        // produces these hashes and the same bytes once relabeled.
+        // identical geometry but different namespaces. The D2 v0.10.1 release
+        // produces these hashes and the same bytes once relabeled; its marker
+        // IDs carry the bare hash (mk-<hash>-...).
         let configured = String::from_utf8(configured).unwrap();
         let explicit = String::from_utf8(explicit).unwrap();
         assert!(configured.contains("class=\"d2-1694691162 d2-svg\""));
         assert!(explicit.contains("class=\"d2-2044524636 d2-svg\""));
-        assert_eq!(
-            configured.replace("d2-1694691162", "d2-2044524636"),
-            explicit
-        );
+        assert_eq!(configured.replace("1694691162", "2044524636"), explicit);
     }
 
     #[test]
@@ -12773,8 +12774,9 @@ layers: {
         )
         .unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("id=\"mk-d2-"));
-        assert!(output.contains("marker-end=\"url(#mk-d2-"));
+        // Compact marker IDs no longer carry the "d2-" scope prefix.
+        assert!(output.contains("id=\"mk-") && !output.contains("id=\"mk-d2-"));
+        assert!(output.contains("marker-end=\"url(#mk-"));
     }
 
     #[test]

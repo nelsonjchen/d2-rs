@@ -4,6 +4,7 @@
 // text.
 
 use d2_rs_core::stable_sort::StableSort;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -29,8 +30,8 @@ pub(crate) const DEFAULT_PADDING: i64 = 100;
 pub(crate) const BASE_STYLESHEET: &str = include_str!("assets/style.css");
 const DOTS: &str = include_str!("assets/dots.txt");
 const LINES: &str = include_str!("assets/lines.txt");
-/// d2ast.FillPatterns, in declaration order.
-const FILL_PATTERNS: [&str; 4] = ["dots", "lines", "grain", "paper"];
+/// d2ast.FillPatterns, in declaration order. `none` emits a rule and no def.
+const FILL_PATTERNS: [&str; 5] = ["none", "dots", "lines", "grain", "paper"];
 
 /// d2svg.RenderOpts.
 #[derive(Clone, Debug, Default)]
@@ -56,7 +57,7 @@ pub struct RenderOpts {
     pub custom_fonts: d2_rs_text::d2fonts::CustomFonts,
 }
 
-pub(crate) const VERSION: &str = "v0.10.0";
+pub(crate) const VERSION: &str = "v0.10.1";
 
 /// d2svg.RenderMultiboard.
 pub(crate) fn render_multiboard(
@@ -103,7 +104,7 @@ fn render_multiboard_validated(
         super::paint_validation::links(diagram)?;
         let mut svg = process(render_validated(diagram, opts)?)?;
         if force_appendix {
-            svg = super::appendix::append(diagram, &opts.master_id, &svg, opts.scale)?;
+            svg = super::appendix::append(diagram, &opts.master_id, &svg, opts.scale, true)?;
         }
         boards.insert(0, svg);
     }
@@ -192,11 +193,31 @@ fn sort_objects(objects: &mut [Object<'_>]) {
 
 /// d2svg.hash: FNV-1a 32 of s + "lalalas", in decimal.
 pub(crate) fn hash(s: &str) -> String {
+    hash_base(s, 10)
+}
+
+/// d2svg.hash with strconv.FormatUint base. Compact marker IDs use base 36.
+pub(crate) fn hash_base(s: &str, base: u32) -> String {
     let mut h = 2_166_136_261u32;
     for byte in s.bytes().chain("lalalas".bytes()) {
         h = (h ^ u32::from(byte)).wrapping_mul(16_777_619);
     }
-    h.to_string()
+    if base == 10 {
+        return h.to_string();
+    }
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if h == 0 {
+        return "0".to_owned();
+    }
+    let mut buf = [0u8; 8];
+    let mut n = h;
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = DIGITS[(n % base) as usize];
+        n /= base;
+    }
+    String::from_utf8_lossy(&buf[i..]).into_owned()
 }
 
 /// d2svg.Render.
@@ -229,31 +250,35 @@ pub(crate) fn render_validated(
     }
     let root = &diagram.root;
     let mut defined = BTreeSet::new();
-    // d2svg.defineGradients, in Render's order.
-    let mut define = |value: &str| {
-        if color::is_gradient(value)
-            && let Some(gradient) = color::parse_gradient(value)
-        {
-            define_gradient(&mut buf, &mut defined, &gradient);
+    // d2svg.defineGradients, in Render's order. The closure must not live
+    // past this block: later writes borrow `buf` again, and the background
+    // rewrite defines its own paints after those writes.
+    {
+        let mut define = |value: &str| {
+            if color::is_gradient(value)
+                && let Some(gradient) = color::parse_gradient(value)
+            {
+                define_gradient(&mut buf, &mut defined, &gradient);
+            }
+        };
+        define(&root.fill);
+        define(&root.stroke);
+        for s in shapes {
+            let resolved = with_shape_gradient_angles(s);
+            let s = resolved.as_ref();
+            define(&s.fill);
+            define(&s.stroke);
+            define(&s.color);
+            if let Some(fill) = s.label_fill.as_deref() {
+                define(fill);
+            }
         }
-    };
-    define(&root.fill);
-    define(&root.stroke);
-    for s in shapes {
-        let mut resolved = s.clone();
-        color::resolve_shape_gradient_angles(&mut resolved);
-        define(&resolved.fill);
-        define(&resolved.stroke);
-        define(&resolved.color);
-        if let Some(fill) = resolved.label_fill.as_deref() {
-            define(fill);
+        for c in connections {
+            let resolved = with_connection_gradient_angles(c);
+            let c = resolved.as_ref();
+            define(&c.color);
+            define(c.fill_str());
         }
-    }
-    for c in connections {
-        let mut resolved = c.clone();
-        color::resolve_connection_gradient_angles(&mut resolved);
-        define(&resolved.color);
-        define(resolved.fill_str());
     }
 
     let mut diagram_hash = match &opts.hash_input_override {
@@ -286,6 +311,16 @@ pub(crate) fn render_validated(
         theme
     });
     let inline_theme = dark_theme.is_none().then_some(&light_theme);
+    let share_themes =
+        if !sketch && opts.master_id.is_empty() && super::stylesheet::uses_default_stylesheet() {
+            let mut themes = vec![light_theme.clone()];
+            if let Some(theme) = &dark_theme {
+                themes.push(theme.clone());
+            }
+            themes
+        } else {
+            Vec::new()
+        };
     let crossings = connection::connection_crossings(
         connections.iter().map(|c| CrossingConnection {
             path: connection_path(c, &id_to_shape),
@@ -325,6 +360,7 @@ pub(crate) fn render_validated(
                 sketch,
                 inline_theme,
                 &mut markdown,
+                opts.master_id.is_empty(),
             )?,
             Object::Shape(s) => draw_shape(
                 &mut buf,
@@ -335,6 +371,8 @@ pub(crate) fn render_validated(
                 sketch,
                 inline_theme,
                 &mut markdown,
+                &mut defined,
+                &share_themes,
             )?,
         };
         if !label_mask.is_empty() {
@@ -350,6 +388,7 @@ pub(crate) fn render_validated(
             &diagram_hash,
             inline_theme,
             &mut defined,
+            &share_themes,
         )?;
         buf += &legend_buf;
     }
@@ -418,17 +457,29 @@ pub(crate) fn render_validated(
     background.y = top as f64;
     background.width = w as f64;
     background.height = h as f64;
-    background.fill = color::gradient_for_box(&root.fill, w as f64, h as f64);
-    background.stroke = color::gradient_for_box(&root.stroke, w as f64, h as f64);
-    for paint in [&background.fill, &background.stroke] {
-        if color::is_gradient(paint)
-            && let Some(gradient) = color::parse_gradient(paint)
-        {
-            define_gradient(&mut buf, &mut defined, &gradient);
+    let bg_fill = color::gradient_for_box(&root.fill, background.width, background.height);
+    let bg_stroke = color::gradient_for_box(&root.stroke, background.width, background.height);
+    {
+        let mut define = |value: &str| {
+            if color::is_gradient(value)
+                && let Some(gradient) = color::parse_gradient(value)
+            {
+                define_gradient(&mut buf, &mut defined, &gradient);
+            }
+        };
+        if bg_fill.as_ref() != root.fill {
+            define(bg_fill.as_ref());
+        }
+        if bg_stroke.as_ref() != root.stroke {
+            define(bg_stroke.as_ref());
         }
     }
+    background.fill = bg_fill.into_owned();
+    background.stroke = bg_stroke.into_owned();
     background.fill_pattern = root.fill_pattern_str().to_owned();
-    background.rx = root.border_radius as f64;
+    if root.border_radius != 0 || !super::stylesheet::uses_default_stylesheet() {
+        background.rx = root.border_radius as f64;
+    }
     if root.stroke_dash.0 != 0.0 {
         let (dash, gap) = svgpath::get_stroke_dash_attributes(stroke_width, root.stroke_dash.0);
         background.stroke_dash_array = format!("{}, {}", format_float(dash), format_float(gap));
@@ -453,6 +504,8 @@ pub(crate) fn render_validated(
     let background_str = background.render();
 
     let mut upper = String::new();
+    let compact = super::stylesheet::uses_default_stylesheet();
+    let mut style_start = 0usize;
     if opts.master_id.is_empty() {
         let (corpora, classes) = super::fonts::collect_font_corpora_and_classes(&buf);
         let mut corpora = corpora;
@@ -462,7 +515,18 @@ pub(crate) fn render_validated(
         {
             corpora = None;
         }
-        super::fonts::embed_fonts(
+        theme_stylesheet = match &classes {
+            None => theme_css::prune_theme_css(
+                &theme_stylesheet,
+                &[&buf, &background_str, &double_border],
+            ),
+            Some(classes) => theme_css::prune_theme_css_with_classes(
+                &theme_stylesheet,
+                Some(classes.clone()),
+                &[&background_str, &double_border],
+            ),
+        };
+        style_start = super::stylesheet::write_diagram_css(
             &mut upper,
             &diagram_hash,
             &buf,
@@ -470,54 +534,64 @@ pub(crate) fn render_validated(
             diagram.mono_font_family.as_deref(),
             &(diagram.get_corpus()? + &markdown.generated_corpus()),
             corpora.as_ref(),
+            classes.as_ref(),
+            &theme_stylesheet,
             &opts.custom_fonts,
+            compact,
         )?;
-        theme_stylesheet = match classes {
-            None => theme_css::prune_theme_css(
-                &theme_stylesheet,
-                &[&buf, &background_str, &double_border],
-            ),
-            Some(classes) => theme_css::prune_theme_css_with_classes(
-                &theme_stylesheet,
-                Some(classes),
-                &[&background_str, &double_border],
-            ),
-        };
-        write!(
-            upper,
-            r#"<style type="text/css"><![CDATA[{BASE_STYLESHEET}{theme_stylesheet}]]></style>"#
-        )
-        .unwrap();
-        if sketch {
+        if sketch && !compact {
             super::sketch::define_fill_patterns(&mut upper, &diagram_hash);
         }
     }
 
     let mut pattern_defs = String::new();
     for pattern in FILL_PATTERNS {
-        if buf.contains(&format!("{pattern}-overlay")) || root.fill_pattern_str() == pattern {
+        if buf.contains(&format!("{pattern}-overlay"))
+            || root.fill_pattern_str().eq_ignore_ascii_case(pattern)
+        {
             if pattern_defs.is_empty() {
-                upper += r#"<style type="text/css"><![CDATA["#;
-            }
-            pattern_defs += &match pattern {
-                "dots" => DOTS.replace("%s", &diagram_hash),
-                "lines" => LINES.replace("%s", &diagram_hash),
-                "grain" => {
-                    crate::patternassets::grain_svg_template().replace("%[1]s", &diagram_hash)
+                if !compact {
+                    upper += r#"<style type="text/css"><![CDATA["#;
+                } else if !opts.master_id.is_empty() {
+                    upper.push_str("<style>");
+                    style_start = upper.len();
                 }
-                _ => crate::patternassets::paper_svg_template().replace("%[1]s", &diagram_hash),
-            };
-            write!(
-                upper,
-                "\n.{pattern}-overlay {{\n\tfill: url(#{pattern}-{diagram_hash});\n\tmix-blend-mode: multiply;\n}}"
-            )
-            .unwrap();
+            }
+            if pattern != "none" {
+                pattern_defs +=
+                    &match pattern {
+                        "dots" => DOTS.replace("%s", &diagram_hash),
+                        "lines" => LINES.replace("%s", &diagram_hash),
+                        "grain" => crate::patternassets::grain_svg_template()
+                            .replace("%[1]s", &diagram_hash),
+                        "paper" => crate::patternassets::paper_svg_template()
+                            .replace("%[1]s", &diagram_hash),
+                        _ => String::new(),
+                    };
+            }
+            if compact {
+                super::stylesheet::write_pattern_rule(&mut upper, pattern, &diagram_hash);
+            } else {
+                write!(
+                    upper,
+                    "\n.{pattern}-overlay {{\n\tfill: url(#{pattern}-{diagram_hash});\n\tmix-blend-mode: multiply;\n}}"
+                )
+                .unwrap();
+            }
         }
     }
+    if compact && style_start != 0 {
+        super::stylesheet::close_style(&mut upper, style_start);
+    } else if !pattern_defs.is_empty() {
+        upper += "]]></style>";
+    }
+    if compact && sketch && opts.master_id.is_empty() {
+        super::sketch::define_fill_patterns(&mut upper, &diagram_hash);
+    }
     if !pattern_defs.is_empty() {
-        upper += "]]></style><defs>";
+        upper.push_str("<defs>");
         upper += &pattern_defs;
-        upper += "</defs>";
+        upper.push_str("</defs>");
     }
 
     let alignment = if opts.center == Some(true) {
@@ -532,14 +606,17 @@ pub(crate) fn render_validated(
             .map(|scale| super::svgtext::scaled_dimensions(w, h, scale))
             .transpose()?
             .unwrap_or_default();
-        let version = if opts.omit_version == Some(true) {
-            String::new()
-        } else {
-            format!(r#"data-d2-version="{VERSION}""#)
-        };
-        opening = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" {version} preserveAspectRatio="{alignment} meet" viewBox="0 0 {w} {h}"{dimensions}>"#
-        );
+        let mut opening_tag = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg""#);
+        if !compact || buf.contains("xlink:") || upper.contains("xlink:") {
+            opening_tag.push_str(r#" xmlns:xlink="http://www.w3.org/1999/xlink""#);
+        }
+        if opts.omit_version != Some(true) {
+            opening_tag.push_str(&format!(r#" data-d2-version="{VERSION}""#));
+        }
+        opening_tag.push_str(&format!(
+            r#" preserveAspectRatio="{alignment} meet" viewBox="0 0 {w} {h}"{dimensions}>"#
+        ));
+        opening = opening_tag;
         if opts.no_xml_tag != Some(true) {
             xml_tag = r#"<?xml version="1.0" encoding="utf-8"?>"#;
         }
@@ -561,25 +638,46 @@ fn define_shadow_filter(buf: &mut String) {
     );
 }
 
-/// d2svg.arrowheadMarkerID.
+/// d2svg.arrowheadMarkerID. Compact IDs trim the `d2-` scope, use base 36,
+/// and end in `_` so a shorter paint hash cannot match inside another ID.
 fn arrowhead_marker_id(
     diagram_hash: &str,
     is_target: bool,
     c: &TargetConnection,
     paint: &str,
+    placement: &str,
+    compact: bool,
 ) -> String {
     let arrowhead = if is_target {
         &c.dst_arrow
     } else {
         &c.src_arrow
     };
-    format!(
-        "mk-{diagram_hash}-{}",
-        hash(&format!(
-            "{arrowhead},{is_target},{},{paint}",
-            c.rendered_stroke_width()
-        ))
-    )
+    let (scope, base, end) = if compact {
+        (
+            diagram_hash.strip_prefix("d2-").unwrap_or(diagram_hash),
+            36,
+            "_",
+        )
+    } else {
+        (diagram_hash, 10, "")
+    };
+    let mut id = format!(
+        "mk-{scope}-{}",
+        hash_base(
+            &format!(
+                "{arrowhead},{is_target},{},{paint}",
+                c.rendered_stroke_width()
+            ),
+            base,
+        )
+    );
+    if !placement.is_empty() {
+        id.push('-');
+        id.push_str(&hash_base(placement, base));
+    }
+    id.push_str(end);
+    id
 }
 
 fn points(values: &[f64]) -> String {
@@ -900,7 +998,7 @@ fn arrowhead_marker(
     } else {
         width
     };
-    [
+    let attrs = [
         format!(
             r#"<marker id="{id}" markerWidth="{}" markerHeight="{}" refX="{}" refY="{}""#,
             format_float(width),
@@ -914,10 +1012,9 @@ fn arrowhead_marker(
             format_float(height)
         ),
         r#"orient="auto" markerUnits="userSpaceOnUse">"#.to_owned(),
-        path,
-        "</marker>".to_owned(),
     ]
-    .join(" ")
+    .join(" ");
+    format!("{attrs}{path}</marker>")
 }
 
 fn marker_ref_x(arrowhead: &str, is_target: bool, stroke_width: f64, width: f64) -> f64 {
@@ -1136,6 +1233,73 @@ fn open_motion_viewport(w: &mut String, clip: &TargetMotionBox) {
     ).unwrap();
 }
 
+fn with_shape_gradient_angles(s: &TargetShape) -> Cow<'_, TargetShape> {
+    let (w, h) = (s.width as f64, s.height as f64);
+    let (lw, lh) = (s.label_width as f64, s.label_height as f64);
+    let fill = color::gradient_for_box(&s.fill, w, h);
+    let stroke = color::gradient_for_box(&s.stroke, w, h);
+    let color_paint = color::gradient_for_box(&s.color, lw, lh);
+    let label_fill = s
+        .label_fill
+        .as_deref()
+        .map(|fill| color::gradient_for_box(fill, lw, lh));
+    let changed = matches!(fill, Cow::Owned(_))
+        || matches!(stroke, Cow::Owned(_))
+        || matches!(color_paint, Cow::Owned(_))
+        || matches!(label_fill, Some(Cow::Owned(_)));
+    if !changed {
+        return Cow::Borrowed(s);
+    }
+    let mut owned = s.clone();
+    if let Cow::Owned(fill) = fill {
+        owned.fill = fill;
+    }
+    if let Cow::Owned(stroke) = stroke {
+        owned.stroke = stroke;
+    }
+    if let Cow::Owned(color_paint) = color_paint {
+        owned.color = color_paint;
+    }
+    if let Some(Cow::Owned(fill)) = label_fill {
+        owned.label_fill = Some(fill);
+    }
+    Cow::Owned(owned)
+}
+
+fn with_connection_gradient_angles(c: &TargetConnection) -> Cow<'_, TargetConnection> {
+    let (lw, lh) = (c.label_width as f64, c.label_height as f64);
+    let (fw, fh) = if c.language.is_empty() {
+        (lw + 8.0, lh + 6.0)
+    } else {
+        (lw, lh)
+    };
+    let color_paint = color::gradient_for_box(&c.color, lw, lh);
+    let fill = color::gradient_for_box(c.fill_str(), fw, fh);
+    let stroke = if c.stroke.starts_with("linear-gradient(") && c.stroke.contains("deg") {
+        let (w, h) = color::connection_gradient_size(c);
+        color::gradient_for_box(&c.stroke, w, h)
+    } else {
+        Cow::Borrowed(c.stroke.as_str())
+    };
+    let changed = matches!(stroke, Cow::Owned(_))
+        || matches!(color_paint, Cow::Owned(_))
+        || matches!(fill, Cow::Owned(_));
+    if !changed {
+        return Cow::Borrowed(c);
+    }
+    let mut owned = c.clone();
+    if let Cow::Owned(stroke) = stroke {
+        owned.stroke = stroke;
+    }
+    if let Cow::Owned(color_paint) = color_paint {
+        owned.color = color_paint;
+    }
+    if let Cow::Owned(fill) = fill {
+        owned.fill = Some(fill);
+    }
+    Cow::Owned(owned)
+}
+
 /// d2svg.drawConnection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_connection(
@@ -1148,10 +1312,10 @@ pub(crate) fn draw_connection(
     sketch: bool,
     theme: Option<&Theme>,
     markdown: &mut super::markdown::MarkdownRenderer<'_>,
+    compact_markers: bool,
 ) -> Result<String, String> {
-    let mut resolved = c.clone();
-    color::resolve_connection_gradient_angles(&mut resolved);
-    let c = &resolved;
+    let resolved = with_connection_gradient_angles(c);
+    let c = resolved.as_ref();
     if let Some(clip) = &c.motion_clip {
         open_motion_viewport(w, clip);
     }
@@ -1206,12 +1370,18 @@ pub(crate) fn draw_connection(
         if arrowhead == "none" || (sketch && gradient.is_some()) {
             return Ok(String::new());
         }
-        let mut id = arrowhead_marker_id(diagram_hash, is_target, c, stroke);
         let world_to_endpoint = gradient.as_ref().map(|_| endpoints.placement(is_target));
-        if let Some(placement) = world_to_endpoint {
-            id.push('-');
-            id.push_str(&placement.marker_suffix());
-        }
+        let position = world_to_endpoint
+            .map(|placement| placement.go_sprint())
+            .unwrap_or_default();
+        let id = arrowhead_marker_id(
+            diagram_hash,
+            is_target,
+            c,
+            stroke,
+            &position,
+            compact_markers,
+        );
         if !defined.contains(&id) {
             let (mut paint, mut cross_paint) = (None, None);
             if let Some((gradient, placement)) = gradient.as_ref().zip(world_to_endpoint) {
@@ -1391,8 +1561,8 @@ pub(crate) fn draw_connection(
         }
         match c.language.as_str() {
             "latex" => super::latex::connection_label(w, c, label_tl, theme)?,
-            "markdown" => w.push_str(&markdown.render_connection_label(c, label_tl)?),
-            _ => super::code::connection_label(w, c, label_tl, theme)?,
+            "markdown" => w.push_str(&markdown.render_connection_label(c, label_tl, defined)?),
+            _ => super::code::connection_label(w, c, label_tl, theme, defined, markdown)?,
         }
         if rich_label_link {
             w.push_str("</a>");
@@ -1426,6 +1596,17 @@ pub(crate) fn draw_connection(
             progress = None;
         } else {
             text.fill = c.get_font_color();
+            if c.label.contains('\n') {
+                text.fill = color::paint_in_box(
+                    w,
+                    defined,
+                    &text.fill,
+                    label_tl.x,
+                    label_tl.y,
+                    c.label_width,
+                    c.label_height,
+                );
+            }
         }
         underline::write_label(w, &mut text, &c.label, c.label_height as f64, progress);
         if let Some(strike) = &c.markdown_strike {
@@ -1721,10 +1902,11 @@ pub(crate) fn draw_shape(
     sketch: bool,
     theme: Option<&Theme>,
     markdown: &mut super::markdown::MarkdownRenderer<'_>,
+    defined: &mut BTreeSet<String>,
+    share_themes: &[Theme],
 ) -> Result<String, String> {
-    let mut resolved = s.clone();
-    color::resolve_shape_gradient_angles(&mut resolved);
-    let s = &resolved;
+    let resolved = with_shape_gradient_angles(s);
+    let s = resolved.as_ref();
     if let Some(clip) = &s.motion_clip {
         open_motion_viewport(w, clip);
     }
@@ -1786,12 +1968,12 @@ pub(crate) fn draw_shape(
             s.shape_type.as_str(),
             "text" | "code" | "class" | "sql_table"
         ) {
-        r#"filter="url(#shadow-filter)" "#
+        r#" filter="url(#shadow-filter)""#
     } else {
         ""
     };
     let blend = if s.blend { " blend" } else { "" };
-    write!(w, r#"<g class="shape{blend}" {shadow_attr}>"#).unwrap();
+    write!(w, r#"<g class="shape{blend}"{shadow_attr}>"#).unwrap();
     let multiple_tl = tl.add_vector(&Vector::new(&[
         MULTIPLE_OFFSET as f64,
         -(MULTIPLE_OFFSET as f64),
@@ -1808,9 +1990,9 @@ pub(crate) fn draw_shape(
                     super::sketch::table(s)?
                 });
             } else if s.shape_type == "class" {
-                super::classtable::draw_class(w, resource_hash, s, theme)?;
+                super::classtable::draw_class(w, resource_hash, s, theme, defined, share_themes)?;
             } else {
-                super::classtable::draw_table(w, resource_hash, s, theme)?;
+                super::classtable::draw_table(w, resource_hash, s, theme, defined, share_themes)?;
             }
             add_appendix_items(appendix, diagram_hash, s, sh.as_ref(), markdown)?;
             w.push_str("</g>");
@@ -2075,9 +2257,9 @@ pub(crate) fn draw_shape(
         if s.language == "latex" {
             super::latex::shape_label(w, s, sh.as_ref(), theme)?;
         } else if s.language == "markdown" {
-            w.push_str(&markdown.render_shape_label(s, label_tl, sketch)?);
+            w.push_str(&markdown.render_shape_label(s, label_tl, sketch, defined)?);
         } else if !s.language.is_empty() {
-            super::code::shape_code(w, s, &b, theme)?;
+            super::code::shape_code(w, s, &b, theme, defined, markdown)?;
         } else {
             if let Some(label_fill) = s.label_fill.as_deref().filter(|f| !f.is_empty()) {
                 let mut rect = ThemableElement::new("rect", theme);
@@ -2092,6 +2274,17 @@ pub(crate) fn draw_shape(
             text.x = label_tl.x + s.label_width as f64 / 2.;
             text.y = label_tl.y + s.font_size as f64;
             text.fill = s.get_font_color();
+            if s.label.contains('\n') {
+                text.fill = super::color::paint_in_box(
+                    w,
+                    defined,
+                    &text.fill,
+                    label_tl.x,
+                    label_tl.y,
+                    s.label_width,
+                    s.label_height,
+                );
+            }
             text.class_name = font_class(&s.font_family, s.bold, s.italic, s.underline);
             text.style = format!("text-anchor:middle;font-size:{}px", s.font_size);
             underline::write_label(

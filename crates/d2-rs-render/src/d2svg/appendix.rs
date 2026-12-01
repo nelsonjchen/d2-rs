@@ -100,12 +100,13 @@ fn generate(
     ))
 }
 
-/// appendix.AppendRendered.
+/// appendix.AppendRendered when `rendered` is set, otherwise appendix.Append.
 pub(crate) fn append(
     diagram: &TargetDiagram,
     diagram_hash: &str,
     input: &[u8],
     scale: Option<f64>,
+    rendered: bool,
 ) -> Result<Vec<u8>, String> {
     let svg = std::str::from_utf8(input).map_err(|e| e.to_string())?;
     let (tl, mut br) = diagram.go_bounding_box()?;
@@ -174,14 +175,45 @@ pub(crate) fn append(
     let inner = width_re.replacen(&inner, 2, width.as_str());
     let inner = height_re.replacen(&inner, 2, height.as_str());
     use d2_rs_text::d2fonts::{FontFamily, FontStyle};
-    for (face, class, style) in [
+    let faces = [
         ("regular", "text", FontStyle::Regular),
         ("bold", "text-bold", FontStyle::Bold),
-    ] {
-        let legacy = format!(r#"font-family: "font-{face}""#);
-        let scoped =
-            format!(".{diagram_hash} .{class} {{\n\tfont-family: \"{diagram_hash}-font-{face}\";");
-        if !inner.contains(&legacy) && !inner.contains(&scoped) {
+    ];
+    let font_scope = rendered && super::stylesheet::uses_default_stylesheet();
+    if font_scope {
+        // The generated appendix is the only user of this fallback face.
+        // Numbered markers contain digits. Non-ASCII footnotes retain the
+        // full regular face, including shaping for other scripts.
+        let mut font_css = String::new();
+        for (face, class, style) in faces {
+            if !needs_appendix_font(&inner, diagram_hash, class, face) {
+                continue;
+            }
+            let uri = if style == FontStyle::Bold || ascii_footnotes(&appendix) {
+                d2_rs_text::d2fonts::appendix_encoding(style)
+            } else {
+                d2_rs_text::d2fonts::bundled_full_encoding(FontFamily::SourceSansPro.font(style))
+            }
+            .ok_or("appendix: missing bundled font encoding")?;
+            font_css.push_str(&super::stylesheet::font_face(
+                "",
+                class,
+                &format!("font-{face}"),
+                uri,
+            ));
+        }
+        if !font_css.is_empty() {
+            // ImageIO resolves these fallback faces differently if they precede
+            // the footnote text, even in a separate stylesheet.
+            appendix.push_str("<style>");
+            appendix.push_str(&super::stylesheet::style_text(&font_css));
+            appendix.push_str("</style>");
+        }
+    } else {
+        for (face, class, style) in faces {
+            if !needs_appendix_font(&inner, "", class, face) {
+                continue;
+            }
             let encoding =
                 d2_rs_text::d2fonts::bundled_full_encoding(FontFamily::SourceSansPro.font(style))
                     .ok_or("appendix: missing bundled font encoding")?;
@@ -201,6 +233,24 @@ pub(crate) fn append(
         &inner[closing..]
     );
     Ok(number_icons(diagram, diagram_hash, out).into_bytes())
+}
+fn needs_appendix_font(svg: &str, scope: &str, class: &str, face: &str) -> bool {
+    let quoted = format!(r#"font-family: "font-{face}""#);
+    let unscoped = format!(".{class}{{font-family:font-{face}}}");
+    if svg.contains(&quoted) || svg.contains(&unscoped) {
+        return false;
+    }
+    if scope.is_empty() {
+        return true;
+    }
+    let family = format!("{scope}-font-{face}");
+    let compact = format!(".{scope} .{class}{{font-family:{family}}}");
+    let multiline = format!(".{scope} .{class} {{\n\tfont-family: \"{family}\";");
+    !svg.contains(&compact) && !svg.contains(&multiline)
+}
+
+fn ascii_footnotes(markup: &str) -> bool {
+    !markup.contains("&#x") && markup.chars().all(|r| r <= '~')
 }
 
 fn number_icons(diagram: &TargetDiagram, diagram_hash: &str, mut svg: String) -> String {
@@ -313,7 +363,7 @@ mod tests {
             let diagram: TargetDiagram = serde_json::from_value(board(link, pretty)).unwrap();
             let svg = super::super::render::render(&diagram, &Default::default()).unwrap();
             let out = String::from_utf8(
-                append(&diagram, &diagram.hash_id(None).unwrap(), &svg, None).unwrap(),
+                append(&diagram, &diagram.hash_id(None).unwrap(), &svg, None, true).unwrap(),
             )
             .unwrap();
             let (markers, rows) = out.split_once("<g class=\"appendix\"").unwrap();
@@ -351,17 +401,18 @@ mod tests {
             &diagram.hash_id(None).unwrap(),
             &input,
             opts.scale,
+            true,
         )
         .unwrap();
         let svg = std::str::from_utf8(&output).unwrap();
         let (_, appendix) = svg.split_once(r#"<g class="appendix""#).unwrap();
-        assert!(!appendix.contains(r#"font-family: "font-bold""#));
-        assert!(appendix.contains(r#"font-family: "font-regular""#));
+        assert!(!appendix.contains(".text-bold{font-family:font-bold}"));
+        assert!(appendix.contains(".text{font-family:font-regular}"));
         let (_, encoded) = appendix
             .split_once("data:application/font-woff;base64,")
             .unwrap();
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded.split('"').next().unwrap())
+            .decode(encoded.split(')').next().unwrap())
             .unwrap();
         assert_eq!(&bytes[..4], b"wOFF");
 

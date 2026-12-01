@@ -128,6 +128,8 @@ struct Utf8FontFile {
     symbol_offsets: LocaOffsets,
     char_symbol_dictionary: BTreeMap<i64, i64>,
     mode: SubsetMode,
+    /// `bundledfont.Is`: compact subsets of a static bundled face only.
+    bundled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,7 +140,7 @@ enum SubsetMode {
 }
 
 /// `newUTF8Font` (subsetFont.go).
-fn new_utf8_font(reader: FileReader, mode: SubsetMode) -> Utf8FontFile {
+fn new_utf8_font(reader: FileReader, mode: SubsetMode, bundled: bool) -> Utf8FontFile {
     Utf8FontFile {
         file_reader: reader,
         table_descriptions: BTreeMap::new(),
@@ -146,6 +148,7 @@ fn new_utf8_font(reader: FileReader, mode: SubsetMode) -> Utf8FontFile {
         symbol_offsets: LocaOffsets::default(),
         char_symbol_dictionary: BTreeMap::new(),
         mode,
+        bundled,
     }
 }
 
@@ -456,6 +459,29 @@ impl Utf8FontFile {
         cmapstr
     }
 
+    /// `canOmitNotdef` (subsetFont.go). Missing glyphs default to 0.
+    fn can_omit_notdef(&self, used_runes: &[i64]) -> bool {
+        let mut has_outline = false;
+        for &rune in used_runes {
+            let glyph = self.char_symbol_dictionary.get(&rune).copied().unwrap_or(0);
+            if glyph == 0 {
+                return false;
+            }
+            if !has_outline {
+                let Some(start) = self.symbol_offsets.at(glyph) else {
+                    return false;
+                };
+                let Some(end) = self.symbol_offsets.at(glyph + 1) else {
+                    return false;
+                };
+                if start != end {
+                    has_outline = true;
+                }
+            }
+        }
+        has_outline
+    }
+
     /// `GenerateCutFont`.
     fn generate_cut_font(&mut self, used_runes: &[i64]) -> Option<Vec<u8>> {
         self.file_reader.reader_position = 0;
@@ -512,7 +538,16 @@ impl Utf8FontFile {
         metrics_count = symbol_collection.len() as i64;
         num_symbols = metrics_count;
 
-        self.set_out_table_from_input("name")?;
+        if self.bundled {
+            if let Some(table) = self.get_table_bytes(b"name")? {
+                self.set_out_table(
+                    "name",
+                    Some(OutTable::Owned(subset_bundled_name_table(&table))),
+                );
+            }
+        } else {
+            self.set_out_table_from_input("name")?;
+        }
         self.set_out_table_from_input("cvt ")?;
         self.set_out_table_from_input("fpgm")?;
         self.set_out_table_from_input("prep")?;
@@ -549,12 +584,17 @@ impl Utf8FontFile {
         } else {
             4
         };
-
+        let omit_notdef = self.bundled && self.can_omit_notdef(used_runes);
         for &original_symbol_idx in &symbol_collection_keys {
             let hm = self.get_metrics(old_metrics, original_symbol_idx)?;
             hmtx_data.extend_from_slice(&hm);
 
             offsets.push(pos);
+            if omit_notdef && original_symbol_idx == 0 {
+                // None of the bundled faces uses .notdef as a component.
+                // Keep its advance and loca entry, with a zero-length outline.
+                continue;
+            }
             let symbol_pos = self.symbol_offsets.at(original_symbol_idx)?;
             let symbol_len = self.symbol_offsets.at(original_symbol_idx + 1)? - symbol_pos;
             let symbol_end = symbol_pos + symbol_len;
@@ -965,6 +1005,40 @@ fn compact_horizontal_metrics(metrics: &mut Vec<u8>) -> usize {
     metrics.truncate(end);
     count
 }
+/// `subsetBundledNameTable`. Format 0, one Windows Unicode PostScript name.
+fn subset_bundled_name_table(table: &[u8]) -> Vec<u8> {
+    const HEADER: usize = 6;
+    const RECORD: usize = 12;
+    if table.len() < HEADER || u16::from_be_bytes([table[0], table[1]]) != 0 {
+        return table.to_vec();
+    }
+    let count = u16::from_be_bytes([table[2], table[3]]) as usize;
+    let storage = u16::from_be_bytes([table[4], table[5]]) as usize;
+    if storage < HEADER + count * RECORD || storage > table.len() {
+        return table.to_vec();
+    }
+    for i in 0..count {
+        let offset = HEADER + i * RECORD;
+        let record = &table[offset..offset + RECORD];
+        if u16::from_be_bytes([record[0], record[1]]) != 3
+            || u16::from_be_bytes([record[6], record[7]]) != 6
+        {
+            continue;
+        }
+        let size = u16::from_be_bytes([record[8], record[9]]) as usize;
+        let start = storage + u16::from_be_bytes([record[10], record[11]]) as usize;
+        if size == 0 || start + size > table.len() {
+            return table.to_vec();
+        }
+        let mut out = vec![0_u8; HEADER + RECORD + size];
+        out[2..4].copy_from_slice(&1_u16.to_be_bytes());
+        out[4..6].copy_from_slice(&((HEADER + RECORD) as u16).to_be_bytes());
+        out[HEADER..HEADER + 10].copy_from_slice(&record[..10]);
+        out[HEADER + RECORD..].copy_from_slice(&table[start..start + size]);
+        return out;
+    }
+    table.to_vec()
+}
 
 /// `UTF8CutFont` (lib/font/subsetFont.go): generates a TrueType font composed
 /// only of the runes included in `cutset`.
@@ -973,27 +1047,29 @@ fn compact_horizontal_metrics(metrics: &mut Vec<u8>) -> usize {
 /// face; the Go code mutates that copy. Returns `None` where Go returns nil
 /// or panics.
 pub fn utf8_cut_font(in_buf: &[u8], cutset: &str) -> Option<Vec<u8>> {
-    cut_font(in_buf, cutset, SubsetMode::D2)
+    cut_font(in_buf, cutset, SubsetMode::D2, false)
 }
 
 /// FPDF v0.12.0 GenerateCutFont, whose format-4 cmap length formula predates
 /// D2's correction in lib/font/subsetFont.go. Used only by PDF font embedding.
 pub fn utf8_cut_font_fpdf(in_buf: &[u8], cutset: &str) -> Option<Vec<u8>> {
-    cut_font(in_buf, cutset, SubsetMode::Fpdf)
+    cut_font(in_buf, cutset, SubsetMode::Fpdf, false)
 }
 
-/// The compact TrueType subset used by `SubsetWOFF`.
-pub(crate) fn compact_cut_font(in_buf: &[u8], cutset: &str) -> Option<Vec<u8>> {
-    cut_font(in_buf, cutset, SubsetMode::Compact)
+/// The compact TrueType subset used by `SubsetWOFF` and `SubsetWOFF2`.
+/// `bundled` is true only for a static bundled face on this compact path.
+pub(crate) fn compact_cut_font(in_buf: &[u8], cutset: &str, bundled: bool) -> Option<Vec<u8>> {
+    cut_font(in_buf, cutset, SubsetMode::Compact, bundled)
 }
 
-fn cut_font(in_buf: &[u8], cutset: &str, mode: SubsetMode) -> Option<Vec<u8>> {
+fn cut_font(in_buf: &[u8], cutset: &str, mode: SubsetMode, bundled: bool) -> Option<Vec<u8>> {
     let mut f = new_utf8_font(
         FileReader {
             reader_position: 0,
             array: in_buf.to_vec(),
         },
         mode,
+        bundled,
     );
     // Go keys the runes by byte index; only the set of values is observable.
     let runes: Vec<i64> = cutset.chars().map(|r| r as i64).collect();

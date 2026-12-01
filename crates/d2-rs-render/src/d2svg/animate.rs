@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-use super::render::{BASE_STYLESHEET, RenderOpts};
+use super::render::RenderOpts;
 use crate::target::TargetDiagram;
 
 mod compact;
@@ -120,7 +120,7 @@ pub(crate) fn wrap_timed(
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink""#,
     );
     if opts.omit_version != Some(true) {
-        buf.push_str(r#" d2Version="v0.10.0""#);
+        buf.push_str(&format!(r#" d2Version="{}""#, super::render::VERSION));
     }
     let alignment = if opts.center == Some(true) {
         "xMidYMid"
@@ -185,39 +185,6 @@ pub(crate) fn wrap_timed(
         svgs_str += &String::from_utf8_lossy(svg);
         svgs_str.push(' ');
     }
-    let theme_stylesheet = super::theme_css::theme_css(
-        &diagram_hash,
-        opts.theme_id,
-        opts.dark_theme_id,
-        opts.theme_overrides.as_ref(),
-        opts.dark_theme_overrides.as_ref(),
-    )?;
-    let (corpora, classes) = super::fonts::collect_font_corpora_and_classes(&svgs_str);
-    super::fonts::embed_fonts(
-        &mut buf,
-        &diagram_hash,
-        &svgs_str,
-        root.font_family.as_deref(),
-        root.mono_font_family.as_deref(),
-        &root.get_nested_corpus()?,
-        corpora.as_ref(),
-        &opts.custom_fonts,
-    )?;
-    let theme_stylesheet = match classes {
-        None => super::theme_css::prune_theme_css(&theme_stylesheet, &[&svgs_str]),
-        Some(classes) => {
-            super::theme_css::prune_theme_css_with_classes(&theme_stylesheet, Some(classes), &[])
-        }
-    };
-    write!(
-        buf,
-        r#"<style type="text/css"><![CDATA[{BASE_STYLESHEET}{theme_stylesheet}]]></style>"#
-    )
-    .unwrap();
-    if opts.sketch == Some(true) {
-        super::sketch::define_fill_patterns(&mut buf, &diagram_hash);
-    }
-    buf += r#"<style type="text/css"><![CDATA["#;
     let (mut hidden, mut visible) = if !uniform || svgs.len() > 100 {
         (
             String::from("{clip-path:inset(50%)"),
@@ -227,9 +194,10 @@ pub(crate) fn wrap_timed(
         (String::from("{opacity:0"), String::from("{opacity:1"))
     };
     // Transparent frames still receive pointer and keyboard events.
+    let mut transitions = String::new();
     if svgs_str.contains("<a ") || svgs_str.contains("<title>") {
         write!(
-            buf,
+            transitions,
             ".{diagram_hash} a{{visibility:var(--d2-link-visibility,inherit)}}"
         )
         .unwrap();
@@ -240,22 +208,29 @@ pub(crate) fn wrap_timed(
     visible.push('}');
     let mut start_ms = 0;
     for (i, duration) in durations_ms.iter().enumerate() {
-        write!(buf, "@keyframes d2Transition-{diagram_hash}-{i}{{").unwrap();
+        write!(transitions, "@keyframes d2Transition-{diagram_hash}-{i}{{").unwrap();
         if start_ms > 0 {
-            write!(buf, "0%{hidden}").unwrap();
+            write!(transitions, "0%{hidden}").unwrap();
         }
-        write!(buf, "{}{visible}", percentage(start_ms, total_ms)).unwrap();
+        write!(transitions, "{}{visible}", percentage(start_ms, total_ms)).unwrap();
         let end_ms = start_ms + duration;
         if end_ms < total_ms {
-            write!(buf, "{},100%{hidden}", percentage(end_ms, total_ms)).unwrap();
+            write!(transitions, "{},100%{hidden}", percentage(end_ms, total_ms)).unwrap();
         } else {
-            write!(buf, "100%{visible}").unwrap();
+            write!(transitions, "100%{visible}").unwrap();
         }
-        buf.push('}');
+        transitions.push('}');
         start_ms = end_ms;
     }
+    super::stylesheet::write_animation_styles(
+        &mut buf,
+        &diagram_hash,
+        &svgs_str,
+        root,
+        opts,
+        &transitions,
+    )?;
     drop(svgs_str);
-    buf += "]]></style>";
 
     let style_prefix = format!(r#"<g style="animation: d2Transition-{diagram_hash}-"#);
     let style_suffix = format!(r#" {total_ms}ms steps(1,end) infinite""#);

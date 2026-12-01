@@ -38,9 +38,8 @@ impl Builder<'_> {
         c: &Connection,
         crossing_mask: Option<Mask>,
     ) -> Result<Node> {
-        let mut resolved = c.clone();
-        crate::color::resolve_connection_gradients(&mut resolved);
-        let c = &resolved;
+        let resolved = crate::color::connection_with_gradient_angles(c);
+        let c = resolved.as_ref();
         let stroke_paint = self.paint(&c.stroke, &format!("connection {} stroke", q(&c.id)))?;
         let mut stroke_dash = c.stroke_dash;
         if c.animated && stroke_dash == 0.0 {

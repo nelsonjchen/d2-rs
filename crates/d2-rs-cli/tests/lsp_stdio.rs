@@ -58,7 +58,7 @@ fn lsp_only_writes_framed_responses_and_completes_shutdown() {
         assert_eq!(initialize["id"], 1);
         assert_eq!(
             initialize["result"]["serverInfo"],
-            json!({"name": "d2", "version": "v0.10.0"})
+            json!({"name": "d2", "version": "v0.10.1"})
         );
         assert_eq!(
             read_frame(&mut stdout),

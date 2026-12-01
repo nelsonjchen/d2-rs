@@ -95,22 +95,22 @@ fn paged_default_ignorable_uses_system_fallback_after_bundled_fonts() {
         (
             "e\u{200d}ا\n",
             "pdf",
-            "62447ca5afdb810e58ca2e693790f4a312c927d47ead9ebd783fc294f7ff7db0",
+            "6cc0d5da3a5a747e68b92543c85c321496f734a8df13319e057d0eacea9cd368",
         ),
         (
             "e\u{200d}ا\n",
             "pptx",
-            "fdb0c3920adcdc923b68c4061151692304ccf48a73da175bc63aefe1928f95fa",
+            "3fd0019a6879d314d1b8466010cecee84c82bd004a1d56b981f2e5bbe5d9aacb",
         ),
         (
             "a -> b: e\u{200d}ا\n",
             "pdf",
-            "7a8a7b7b9714c6dfa7639c7fb0b8a6e024c714bf0a846891f25299a3fbecd87e",
+            "beb2ca08612a849ced146573d98f24ddba2e9f83e0cecb2d0460ee9992d6ad54",
         ),
         (
             "a -> b: e\u{200d}ا\n",
             "pptx",
-            "2e650cf00e500430366df898cf97d5c27162d695dcda871bf8db0907b9272500",
+            "0f1a7816d61753ceee8ce9ccbe60af77f55c011d6ccd24b7d87e9c1ee2f2e3d5",
         ),
     ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))

@@ -39,17 +39,17 @@ fn grid_cell_3d_hexagon_reserves_half_depth_above() {
     for layout in ["dagre", "elk", "tala"] {
         assert_eq!(
             svg_digest(layout, root),
-            "1134c9076346bb8a3315a81215aff1dd41d31e34d891d2954a8ee25baa64bb0d",
+            "3aa045a3c8d88a80d60eb1838d23651d121668bb14eb712b36944e268cd1286e",
             "{layout}"
         );
     }
     let nested = "g: {grid-columns: 2\na\nb: {shape: hexagon; style.3d: true}\n}\n";
     assert_eq!(
         svg_digest("dagre", nested),
-        "805df47869d337b5a0b9b25d124dd9962efb94a98f4cc93847773155dce7cd04"
+        "1d151f41efef76c59c459f4d428ce833cd2bea122b89f46ab3106d01ab163a42"
     );
     assert_eq!(
         svg_digest("elk", nested),
-        "ab530612a79755107e7649ca75f48749acb6aede7916ac849e54b072643d1370"
+        "7deceb0555f3a4479358ebd6c8d2544b787f5aa62bcda517e09774b48e9befa4"
     );
 }

@@ -35,6 +35,9 @@ impl Serialize for GoFloat {
 fn go_float_is_zero(v: &GoFloat) -> bool {
     v.0 == 0.0
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 fn empty_string(v: &Option<String>) -> bool {
     v.as_deref().is_none_or(str::is_empty)
 }
@@ -178,6 +181,8 @@ pub(crate) struct TargetShape {
     font_family: String,
     language: String,
     color: String,
+    #[serde(rename = "codeFontColor", skip_serializing_if = "is_false")]
+    code_font_color: bool,
     italic: bool,
     bold: bool,
     underline: bool,
@@ -258,6 +263,8 @@ pub(crate) struct TargetConnection {
     font_family: String,
     language: String,
     color: String,
+    #[serde(rename = "codeFontColor", skip_serializing_if = "is_false")]
+    code_font_color: bool,
     italic: bool,
     bold: bool,
     underline: bool,

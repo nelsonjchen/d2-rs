@@ -3272,6 +3272,8 @@ struct HashShape {
     font_family: String,
     language: String,
     color: String,
+    #[serde(rename = "codeFontColor", skip_serializing_if = "is_false_hash")]
+    code_font_color: bool,
     italic: bool,
     bold: bool,
     underline: bool,
@@ -3326,6 +3328,8 @@ struct HashConnection {
     font_family: String,
     language: String,
     color: String,
+    #[serde(rename = "codeFontColor", skip_serializing_if = "is_false_hash")]
+    code_font_color: bool,
     italic: bool,
     bold: bool,
     underline: bool,
@@ -3486,6 +3490,11 @@ fn target_shape_name(shape: ShapeKind) -> &'static str {
 
 fn is_false_hash(value: &bool) -> bool {
     !*value
+}
+
+/// d2exporter.usesSyntaxHighlighting.
+fn uses_syntax_highlighting(language: &str) -> bool {
+    !language.is_empty() && language != "latex" && language != "markdown"
 }
 
 fn escape_go_hash_json(raw: &[u8]) -> Vec<u8> {
@@ -3855,6 +3864,8 @@ fn target_hash_shape_for_stage(
         .or_else(|| style.pretty_link.clone())
         .or_else(|| style.link.clone())
         .filter(|value| !value.is_empty());
+    let shape_language = style.language.clone().unwrap_or_default();
+    let code_font_color = style.font_color.is_some() && uses_syntax_highlighting(&shape_language);
     Some(HashShape {
         id: node.external_id.clone(),
         classes: graph
@@ -3950,10 +3961,11 @@ fn target_hash_shape_for_stage(
             .font
             .clone()
             .unwrap_or_else(|| target_default_font(graph)),
-        language: style.language.clone().unwrap_or_default(),
+        language: shape_language,
         color: style
             .font_color
             .unwrap_or_else(|| if style.italic { "N2" } else { "N1" }.to_owned()),
+        code_font_color,
         italic: style.italic,
         bold: style.target_bold.unwrap_or(style.bold),
         underline: style.underline,
@@ -4124,6 +4136,9 @@ fn target_hash_connection(
         style.stroke_dash.as_deref(),
         if rules.c4 { 5.0 } else { 0.0 },
     );
+    let connection_language = style.language.clone().unwrap_or_default();
+    let code_font_color =
+        style.font_color.is_some() && uses_syntax_highlighting(&connection_language);
     Some(HashConnection {
         id: edge_svg_id(graph, id)?,
         classes: graph
@@ -4159,7 +4174,7 @@ fn target_hash_connection(
         label: label.map(|value| value.text.clone()).unwrap_or_default(),
         font_size: graph.edge_font_size(id) as i64,
         font_family: style.font.unwrap_or_else(|| target_default_font(graph)),
-        language: style.language.unwrap_or_default(),
+        language: connection_language,
         color: style.font_color.unwrap_or_else(|| {
             if rules.c4
                 || style
@@ -4174,6 +4189,7 @@ fn target_hash_connection(
             }
             .to_owned()
         }),
+        code_font_color,
         italic: style
             .italic
             .as_deref()
@@ -4310,6 +4326,7 @@ fn target_hash_lifelines(
                 font_family: target_default_font(graph),
                 language: String::new(),
                 color: "N2".to_owned(),
+                code_font_color: false,
                 italic: true,
                 bold: false,
                 underline: false,
@@ -4379,6 +4396,7 @@ fn target_hash_root(graph: &Graph, options: &RenderOptions) -> HashShape {
         font_family: String::new(),
         language: String::new(),
         color: String::new(),
+        code_font_color: false,
         italic: false,
         bold: false,
         underline: false,

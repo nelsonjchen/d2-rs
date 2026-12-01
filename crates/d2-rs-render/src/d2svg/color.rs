@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Port of lib/color (color.go, gradient.go) used by d2svg and d2themes.
-// Degree-angle vectors and GradientForBox follow d2 v0.10.1 lib/color/gradient.go.
+// Gradient admission/serialization follows pinned v0.10.1.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -262,14 +262,8 @@ pub fn parse_gradient(css: &str) -> Option<Gradient> {
         &list
     };
     for p in stops {
-        let parts: Vec<&str> = p.split_whitespace().collect();
-        match parts.as_slice() {
-            [c] => gradient.color_stops.push(((*c).to_owned(), String::new())),
-            [c, pos] => gradient
-                .color_stops
-                .push(((*c).to_owned(), canonical_stop_position(pos)?)),
-            _ => return None,
-        }
+        let (color, position) = split_color_stop(p)?;
+        gradient.color_stops.push((color, position));
     }
     gradient.id = unique_gradient_id(css);
     Some(gradient)
@@ -346,7 +340,7 @@ pub fn gradient_to_svg(g: &Gradient) -> String {
     let stops = |out: &mut String| {
         let total = g.color_stops.len();
         for (i, (color, position)) in g.color_stops.iter().enumerate() {
-            let offset = gradient_stop_offset(position, i, total);
+            let offset = rendered_stop_offset(position, i, total);
             out.push_str(&format!(
                 "<stop offset=\"{}\" stop-color=\"{}\" />\n",
                 escape_html(&offset),
@@ -373,39 +367,6 @@ pub fn gradient_to_svg(g: &Gradient) -> String {
     }
 }
 
-/// gradient.go gradientStopOffset. Authored positions outside [0, 1] clamp
-/// to the ends; a position that does not parse is emitted unchanged.
-fn gradient_stop_offset(position: &str, index: usize, total: usize) -> String {
-    if !position.is_empty() {
-        if let Some(offset) = authored_stop_offset(position) {
-            if offset < 0.0 {
-                return "0%".into();
-            }
-            if offset > 1.0 {
-                return "100%".into();
-            }
-        }
-        return position.to_owned();
-    }
-    if total == 1 {
-        return "0.00%".into();
-    }
-    format!("{:.2}%", index as f64 / (total - 1) as f64 * 100.0)
-}
-
-/// ColorStop.AuthoredOffset for a non-empty position.
-/// strconv.ParseFloat accepts digit separators, so `1_50%` is 150% and clamps.
-fn authored_stop_offset(position: &str) -> Option<f64> {
-    let position = position.trim();
-    let (number, divisor) = if let Some(rest) = position.strip_suffix('%') {
-        (rest.trim(), 100.0)
-    } else {
-        (position, 1.0)
-    };
-    let value = d2_rs_core::parse_d2_float(number)?;
-    value.is_finite().then_some(value / divisor)
-}
-
 /// color.parseLinearGradientDirection.
 fn linear_direction(direction: &str) -> (String, String, String, String) {
     let (coordinates, angle) = linear_gradient_vector(direction);
@@ -429,18 +390,18 @@ pub(super) fn linear_gradient_vector(direction: &str) -> ([f64; 4], bool) {
         }
         return ([xs, ys, xe, ye], false);
     }
-    if let Some(angle) = direction.strip_suffix("deg")
-        && let Some(degrees) = d2_rs_core::parse_d2_float(angle.trim()).filter(|v| v.is_finite())
-    {
-        let [x1, y1, x2, y2] = degree_gradient_vector(degrees);
-        return ([x1, y1, x2, y2], true);
+    if let Some(angle) = direction.strip_suffix("deg") {
+        if let Some(degrees) = d2_rs_core::parse_d2_float(angle.trim()).filter(|v| v.is_finite()) {
+            return (degree_gradient_endpoints(degrees), true);
+        }
     }
     ([0.0, 0.0, 0.0, 1.0], false)
 }
 
-/// `math.Mod` then `math.Sincos` projected onto the unit box.
-/// amd64 is plain `0.5 ± d*half`; arm64 fuses each term.
-fn degree_gradient_vector(degrees: f64) -> [f64; 4] {
+/// color.LinearGradientVector degree branch: CSS clockwise from upward,
+/// projected onto the unit box. `math.Sincos` is sin then cos; amd64 does
+/// not fuse the half-length products.
+pub fn degree_gradient_endpoints(degrees: f64) -> [f64; 4] {
     let radians = (degrees % 360.0) * (std::f64::consts::PI / 180.0);
     let dx = gomath::sin(radians);
     let dy = -gomath::cos(radians);
@@ -453,82 +414,105 @@ fn degree_gradient_vector(degrees: f64) -> [f64; 4] {
     ]
 }
 
-/// color.GradientForBox. Axis-aligned angles and non-positive or square boxes
-/// keep the authored spelling. The converted angle is `strconv` `%v`.
-pub(crate) fn gradient_for_box(paint: &str, width: f64, height: f64) -> String {
+/// color.GradientForBox. A non-square box needs a different object-bounding-box
+/// angle so the pixel direction matches the CSS angle. Axis-aligned angles and
+/// square boxes are unchanged, so the caller can keep the borrowed paint.
+pub fn gradient_for_box(paint: &str, width: f64, height: f64) -> std::borrow::Cow<'_, str> {
+    let Some(unit) = box_adjusted_degrees(paint, width, height) else {
+        return std::borrow::Cow::Borrowed(paint);
+    };
+    let stops = paint.split_once(',').map(|(_, stops)| stops).unwrap_or("");
+    std::borrow::Cow::Owned(format!(
+        "linear-gradient({}deg,{stops}",
+        d2_rs_core::go_json_float(unit)
+    ))
+}
+
+fn box_adjusted_degrees(paint: &str, width: f64, height: f64) -> Option<f64> {
     if width == height || width <= 0.0 || height <= 0.0 {
-        return paint.to_owned();
+        return None;
     }
-    let Some(params) = paint.strip_prefix("linear-gradient(") else {
-        return paint.to_owned();
-    };
-    let Some((direction, stops)) = params.split_once(',') else {
-        return paint.to_owned();
-    };
-    let Some(angle) = direction.trim().strip_suffix("deg") else {
-        return paint.to_owned();
-    };
-    let Some(degrees) = d2_rs_core::parse_d2_float(angle.trim()).filter(|v| v.is_finite()) else {
-        return paint.to_owned();
-    };
+    let params = paint.strip_prefix("linear-gradient(")?;
+    let (direction, _) = params.split_once(',')?;
+    let angle = direction.trim().strip_suffix("deg")?;
+    let degrees = d2_rs_core::parse_d2_float(angle.trim()).filter(|v| v.is_finite())?;
     if degrees % 90.0 == 0.0 {
-        return paint.to_owned();
+        return None;
     }
     let radians = (degrees % 360.0) * (std::f64::consts::PI / 180.0);
     let sin = gomath::sin(radians);
     let cos = gomath::cos(radians);
-    let unit = (width * sin).atan2(height * cos) * (180.0 / std::f64::consts::PI);
-    format!(
-        "linear-gradient({}deg,{stops}",
-        super::geo::go_format_v(unit)
-    )
+    Some(gomath::atan2(width * sin, height * cos) * (180.0 / std::f64::consts::PI))
 }
 
-/// Shape.ResolveGradientAngles.
-pub(crate) fn resolve_shape_gradient_angles(s: &mut crate::target::TargetShape) {
-    let (w, h) = (s.width as f64, s.height as f64);
-    s.fill = gradient_for_box(&s.fill, w, h);
-    s.stroke = gradient_for_box(&s.stroke, w, h);
-    let (lw, lh) = (s.label_width as f64, s.label_height as f64);
-    s.color = gradient_for_box(&s.color, lw, lh);
-    if let Some(fill) = s.label_fill.clone() {
-        let rewritten = gradient_for_box(&fill, lw, lh);
-        if rewritten != fill {
-            s.label_fill = Some(rewritten);
-        }
-    }
-}
-
-/// Connection.ResolveGradientAngles. Stroke uses GradientBounds; the label
-/// color uses the label box; fill uses LabelFillBounds.
-pub(crate) fn resolve_connection_gradient_angles(c: &mut TargetConnection) {
-    if c.stroke.starts_with("linear-gradient(") && c.stroke.contains("deg") {
-        let (w, h) = connection_gradient_size(c, &c.route_points());
-        c.stroke = gradient_for_box(&c.stroke, w, h);
-    }
-    let (lw, lh) = (c.label_width as f64, c.label_height as f64);
-    c.color = gradient_for_box(&c.color, lw, lh);
-    let (fw, fh) = if c.language.is_empty() {
-        (lw + 8.0, lh + 6.0)
-    } else {
-        (lw, lh)
-    };
-    if let Some(fill) = c.fill.clone() {
-        let rewritten = gradient_for_box(&fill, fw, fh);
-        if rewritten != fill {
-            c.fill = Some(rewritten);
-        }
-    }
-}
-
-pub(super) fn connection_gradient_size(c: &TargetConnection, route: &[Point]) -> (f64, f64) {
+/// Connection.GradientBounds width and height. The origin shift is only for
+/// the user-space gradient transform, which ConnectionGradient still owns.
+pub(crate) fn connection_gradient_size(c: &TargetConnection) -> (f64, f64) {
+    let route = c.route_points();
     let stroke = c.rendered_stroke_width();
     let (_, src_height) = arrowhead_dimensions(&c.src_arrow, stroke);
     let (_, dst_height) = arrowhead_dimensions(&c.dst_arrow, stroke);
     let min_size = 1.0_f64.max(stroke).max(src_height).max(dst_height);
-    let (tl, br) = route_get_bounding_box(route);
+    let (tl, br) = route_get_bounding_box(&route);
     let (w, h) = (br.x - tl.x, br.y - tl.y);
     (w.max(min_size), h.max(min_size))
+}
+
+/// color.parseColorStops: only whitespace outside a color function separates
+/// the offset. A spaced `rgb()` is one color, not three stops.
+fn split_color_stop(stop: &str) -> Option<(String, String)> {
+    let stop = stop.trim();
+    if stop.is_empty() {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (j, r) in stop.char_indices() {
+        if depth == 0 && r.is_whitespace() {
+            let position = stop[j..].trim();
+            return Some((stop[..j].to_owned(), canonical_stop_position(position)?));
+        }
+        match r {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    Some((stop.to_owned(), String::new()))
+}
+
+/// color.gradientStopOffset. In-range authored positions keep their spelling;
+/// a stop below 0 or above 1 is the literal `0%` or `100%`.
+fn rendered_stop_offset(position: &str, index: usize, total: usize) -> String {
+    if !position.is_empty() {
+        return match authored_stop_offset(position) {
+            Some(offset) if offset < 0.0 => "0%".to_owned(),
+            Some(offset) if offset > 1.0 => "100%".to_owned(),
+            _ => position.to_owned(),
+        };
+    }
+    if total == 1 {
+        return "0.00%".to_owned();
+    }
+    format!("{:.2}%", index as f64 / (total - 1) as f64 * 100.0)
+}
+
+fn authored_stop_offset(position: &str) -> Option<f64> {
+    let position = position.trim();
+    let (number, divisor) = if let Some(number) = position.strip_suffix('%') {
+        (number.trim(), 100.0)
+    } else {
+        (position, 1.0)
+    };
+    let value = d2_rs_core::parse_d2_float(number).filter(|v| v.is_finite())?;
+    Some(value / divisor)
 }
 
 // d2svg/connection_gradient.go. Each piece samples the authored stops in its
@@ -569,9 +553,14 @@ impl Matrix {
         Self::rotate(-angle).mul(Self::translate(-p.x, -p.y))
     }
 
-    pub(super) fn marker_suffix(self) -> String {
+    /// Go `fmt.Sprint` of a `d2scene.Matrix`: `{A B C D E F}`.
+    pub(super) fn go_sprint(self) -> String {
         let [a, b, c, d, e, f] = self.0.map(super::geo::go_format_v);
-        super::render::hash(&format!("{{{a} {b} {c} {d} {e} {f}}}"))
+        format!("{{{a} {b} {c} {d} {e} {f}}}")
+    }
+
+    pub(super) fn marker_suffix(self) -> String {
+        super::render::hash(&self.go_sprint())
     }
 }
 
@@ -588,9 +577,13 @@ pub(super) struct ConnectionGradient {
 
 impl ConnectionGradient {
     pub(super) fn new(c: &TargetConnection, route: &[Point], base: Gradient) -> Self {
-        let (width, height) = connection_gradient_size(c, route);
+        let stroke = c.rendered_stroke_width();
+        let (_, src_height) = arrowhead_dimensions(&c.src_arrow, stroke);
+        let (_, dst_height) = arrowhead_dimensions(&c.dst_arrow, stroke);
+        let min_size = 1.0_f64.max(stroke).max(src_height).max(dst_height);
         let (tl, br) = route_get_bounding_box(route);
         let (w, h) = (br.x - tl.x, br.y - tl.y);
+        let (width, height) = (w.max(min_size), h.max(min_size));
         let bounds = Matrix::translate(tl.x - (width - w) / 2.0, tl.y - (height - h) / 2.0)
             .mul(Matrix::scale(width, height));
         Self { base, bounds }
@@ -606,28 +599,63 @@ impl ConnectionGradient {
         defs: &mut BTreeSet<String>,
         world_to_local: Matrix,
     ) -> String {
-        let [a, b, c, d, e, f] = world_to_local.mul(self.bounds).0.map(format_float);
-        let transform = format!("matrix({a} {b} {c} {d} {e} {f})");
-        let id = unique_gradient_id(&format!("{}{transform}", self.base.id));
-        if defs.insert(id.clone()) {
-            let base = &self.base.id;
-            let kind = if self.base.kind == "linear" {
-                "linearGradient"
-            } else {
-                "radialGradient"
-            };
-            write!(out, r##"<defs><{kind} id="{id}" gradientUnits="userSpaceOnUse" gradientTransform="{transform}" href="#{base}" xlink:href="#{base}""##).unwrap();
-            if kind == "linearGradient" {
-                let ([x1, y1, x2, y2], _) = linear_gradient_vector(&self.base.direction);
-                let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(format_float);
-                write!(out, r#" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}""#).unwrap();
-            } else {
-                out.push_str(r#" cx="0.5" cy="0.5" r="0.5""#);
-            }
-            out.push_str("/></defs>");
-        }
-        format!("url(#{id})")
+        project_gradient(out, defs, &self.base, world_to_local.mul(self.bounds))
     }
+}
+
+/// d2svg.paintInBox. A line has no area, so object-bounding-box paint is
+/// undefined; project the shape's gradient into user space instead.
+pub(super) fn paint_in_box(
+    out: &mut String,
+    defs: &mut BTreeSet<String>,
+    paint: &str,
+    x: f64,
+    y: f64,
+    width: i64,
+    height: i64,
+) -> String {
+    if !is_gradient(paint) || width <= 0 || height <= 0 {
+        return paint.to_owned();
+    }
+    let Some(base) = parse_gradient(paint) else {
+        return paint.to_owned();
+    };
+    define_gradient(out, defs, &base);
+    project_gradient(
+        out,
+        defs,
+        &base,
+        Matrix::translate(x, y).mul(Matrix::scale(width as f64, height as f64)),
+    )
+}
+
+fn project_gradient(
+    out: &mut String,
+    defs: &mut BTreeSet<String>,
+    base: &Gradient,
+    m: Matrix,
+) -> String {
+    let [a, b, c, d, e, f] = m.0.map(format_float);
+    let transform = format!("matrix({a} {b} {c} {d} {e} {f})");
+    let id = unique_gradient_id(&format!("{}{transform}", base.id));
+    if defs.insert(id.clone()) {
+        let base_id = &base.id;
+        let kind = if base.kind == "linear" {
+            "linearGradient"
+        } else {
+            "radialGradient"
+        };
+        write!(out, r##"<defs><{kind} id="{id}" gradientUnits="userSpaceOnUse" gradientTransform="{transform}" href="#{base_id}" xlink:href="#{base_id}""##).unwrap();
+        if kind == "linearGradient" {
+            let ([x1, y1, x2, y2], _) = linear_gradient_vector(&base.direction);
+            let [x1, y1, x2, y2] = [x1, y1, x2, y2].map(format_float);
+            write!(out, r#" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}""#).unwrap();
+        } else {
+            out.push_str(r#" cx="0.5" cy="0.5" r="0.5""#);
+        }
+        out.push_str("/></defs>");
+    }
+    format!("url(#{id})")
 }
 
 #[derive(Default)]
@@ -1059,5 +1087,52 @@ mod tests {
             svg.contains("offset=\"100.00%\" stop-color=\"green\""),
             "{svg}"
         );
+    }
+
+    #[test]
+    fn gradient_for_box_matches_v0101() {
+        // lib/color.GradientForBox + GradientToSVG, measured against
+        // github.com/d2lang/d2 v0.10.1 on amd64.
+        assert_eq!(
+            gradient_for_box("linear-gradient(45deg, red, blue)", 200.0, 50.0).as_ref(),
+            "linear-gradient(75.96375653207352deg, red, blue)"
+        );
+        assert_eq!(
+            gradient_for_box("linear-gradient(45deg, red, blue)", 12.0, 100.0).as_ref(),
+            "linear-gradient(6.842773412630939deg, red, blue)"
+        );
+        assert_eq!(
+            gradient_for_box("linear-gradient(45deg, red, blue)", 50.0, 50.0).as_ref(),
+            "linear-gradient(45deg, red, blue)"
+        );
+        assert_eq!(
+            gradient_for_box("linear-gradient(90deg, red, blue)", 200.0, 50.0).as_ref(),
+            "linear-gradient(90deg, red, blue)"
+        );
+        let svg = gradient_to_svg(
+            &parse_gradient("linear-gradient(75.96375653207352deg, red, blue)").unwrap(),
+        );
+        assert!(
+            svg.contains(r#"x1="-8.82%" y1="64.71%" x2="108.82%" y2="35.29%""#),
+            "{svg}"
+        );
+        let spaced = parse_gradient("linear-gradient(red, rgb(255, 0, 0) -20%, blue)").unwrap();
+        let svg = gradient_to_svg(&spaced);
+        assert!(
+            svg.contains(r#"offset="0%" stop-color="rgb(255, 0, 0)""#),
+            "{svg}"
+        );
+        assert!(!svg.contains("-20%"), "{svg}");
+        let oor = parse_gradient("linear-gradient(to right, #ff0000 -100%, #0000ff 200%)").unwrap();
+        let svg = gradient_to_svg(&oor);
+        assert!(
+            svg.contains(r##"offset="0%" stop-color="#ff0000""##),
+            "{svg}"
+        );
+        assert!(
+            svg.contains(r##"offset="100%" stop-color="#0000ff""##),
+            "{svg}"
+        );
+        assert!(parse_gradient("linear-gradient(red, rgb(255, 0, 0) extra)").is_none());
     }
 }

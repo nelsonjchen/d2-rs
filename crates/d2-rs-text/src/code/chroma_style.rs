@@ -5,7 +5,10 @@
 // StyleEntryToSVG (formatters/svg/svg.go). Copyright (C) 2017 Alec Thomas.
 // Rust translation Copyright 2026 Nelson Chen. See assets/chroma/COPYING.
 //! Exact Chroma style lookups, keyed by numeric TokenType as in the source.
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{LazyLock, OnceLock},
+};
 
 /// types.go TokenType constants: (enumer name, value).
 pub const TOKEN_TYPES: &[(&str, i32)] = &[
@@ -369,6 +372,28 @@ pub fn svg_styles(dark: bool) -> &'static BTreeMap<i32, String> {
             })
             .collect()
     })
+}
+
+/// code.go styleToSVG with overrideColor: inherited colour is cleared before
+/// StyleEntryToSVG, so an authored label color replaces the syntax theme.
+pub fn svg_styles_overridden(dark: bool) -> &'static BTreeMap<i32, String> {
+    fn build(dark: bool) -> BTreeMap<i32, String> {
+        let style = style(dark);
+        STANDARD_TYPES
+            .iter()
+            .filter_map(|&t| {
+                let mut entry = style.get(t);
+                if entry.is_zero() {
+                    return None;
+                }
+                entry.colour = 0;
+                Some((t, entry_to_svg(&entry)))
+            })
+            .collect()
+    }
+    static LIGHT: LazyLock<BTreeMap<i32, String>> = LazyLock::new(|| build(false));
+    static DARK: LazyLock<BTreeMap<i32, String>> = LazyLock::new(|| build(true));
+    if dark { &DARK } else { &LIGHT }
 }
 
 /// style.Get(chroma.Background).Background.String().

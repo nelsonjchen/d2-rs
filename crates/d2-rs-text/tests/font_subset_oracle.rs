@@ -111,10 +111,20 @@ fn custom_families_select_each_style_and_use_sans_fallbacks() {
             (false, FontFamily::SourceCodePro),
             (true, FontFamily::HandDrawn),
         ] {
-            assert_eq!(
-                fonts.get_encoded_subset(mono, style, "abc").unwrap(),
-                family.font(style).get_encoded_subset("abc")
-            );
+            let custom = fonts
+                .get_encoded_subset(mono, style, "abc")
+                .unwrap()
+                .unwrap();
+            let bundled = family.font(style).get_encoded_subset("abc").unwrap();
+            // A copied face is not the registered slice, so v0.10.1 does not
+            // apply the bundled name-table shrink. The static face does.
+            assert!(custom.starts_with("data:application/font-woff;base64,"));
+            assert_ne!(custom, bundled, "{mono} {style:?}");
+            let again = fonts
+                .get_encoded_subset(mono, style, "abc")
+                .unwrap()
+                .unwrap();
+            assert_eq!(custom, again);
         }
     }
     fonts.regular.remove(&FontStyle::Italic);

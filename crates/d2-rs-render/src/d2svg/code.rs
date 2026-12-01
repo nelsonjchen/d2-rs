@@ -7,12 +7,14 @@
 // lookup (styles.Get, Style.Get, svg.StyleEntryToSVG) come from
 // d2_rs_text::code.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use d2_rs_text::code::{self, chroma_style};
 
 use super::element::{ThemableElement, Theme};
 use super::geo::{self, Point};
+use super::markdown::MarkdownRenderer;
 use super::svgtext::format_float;
 use crate::target::{TargetConnection, TargetShape};
 
@@ -35,7 +37,8 @@ fn token_lines(language: &str, label: &str) -> Result<Vec<Vec<code::Token>>, Str
     Ok(code::split_lines(tokens))
 }
 
-/// code.go svgEscaper (a strings.NewReplacer of single-byte keys).
+/// code.go escapeCodeText. Spaces and tabs become U+00A0 so indentation
+/// survives XML parsing; quotes stay literal; C0 and U+FFFE/U+FFFF become U+FFFD.
 fn svg_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -43,9 +46,10 @@ fn svg_escape(text: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            ' ' => out.push_str("&#160;"),
-            '\t' => out.push_str("&#160;&#160;&#160;&#160;"),
+            ' ' => out.push('\u{00a0}'),
+            '\t' => out.push_str("\u{00a0}\u{00a0}\u{00a0}\u{00a0}"),
+            '\n' | '\r' => out.push(c),
+            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => out.push('\u{FFFD}'),
             c => out.push(c),
         }
     }
@@ -83,14 +87,30 @@ fn style_attr(styles: &std::collections::BTreeMap<i32, String>, kind: &str) -> S
 }
 
 /// The shared `<text>` line loop of both branches.
-fn write_lines(w: &mut String, lines: &[Vec<code::Token>], dark: bool) {
-    let styles = chroma_style::svg_styles(dark);
+fn write_lines(
+    w: &mut String,
+    lines: &[Vec<code::Token>],
+    dark: bool,
+    text_class: &str,
+    fill: &str,
+    override_color: bool,
+) {
+    let styles = if override_color {
+        chroma_style::svg_styles_overridden(dark)
+    } else {
+        chroma_style::svg_styles(dark)
+    };
+    let fill_attr = if fill.is_empty() {
+        String::new()
+    } else {
+        format!(r#" fill="{}""#, super::markup::escape_attribute(fill))
+    };
     for (index, tokens) in lines.iter().enumerate() {
         // 1+float64(index)*lineHeight: Go ARM64 fuses this into FMADDD.
         let y = geo::go_fmadd(index as f64, CODE_LINE_HEIGHT, 1.0);
         write!(
             w,
-            r#"<text class="text-mono" x="0" y="{}em">"#,
+            r#"<text class="{text_class}" x="0" y="{}em"{fill_attr}>"#,
             format_float(y)
         )
         .unwrap();
@@ -107,6 +127,29 @@ fn write_lines(w: &mut String, lines: &[Vec<code::Token>], dark: bool) {
     }
 }
 
+fn code_font_paint(
+    w: &mut String,
+    defined: &mut BTreeSet<String>,
+    markdown: &MarkdownRenderer<'_>,
+    color: &str,
+    label_width: i64,
+    label_height: i64,
+    enabled: bool,
+) -> (String, String) {
+    let mut text_class = "text-mono".to_owned();
+    if !enabled {
+        return (text_class, String::new());
+    }
+    let projected =
+        super::color::paint_in_box(w, defined, color, 0.0, 0.0, label_width, label_height);
+    let (class, fill) = markdown.fill_paint(&projected);
+    if !class.is_empty() {
+        text_class.push(' ');
+        text_class.push_str(&class);
+    }
+    (text_class, fill)
+}
+
 fn font_size_style(font_size: i64) -> String {
     if font_size != FONT_SIZE_M {
         format!(r#" style="font-size:{font_size}""#)
@@ -121,7 +164,18 @@ pub(crate) fn shape_code(
     s: &TargetShape,
     b: &geo::Box,
     theme: Option<&Theme>,
+    defined: &mut BTreeSet<String>,
+    markdown: &MarkdownRenderer<'_>,
 ) -> Result<(), String> {
+    let (text_class, fill) = code_font_paint(
+        w,
+        defined,
+        markdown,
+        &s.color,
+        s.label_width,
+        s.label_height,
+        s.code_font_color,
+    );
     for is_light in [true, false] {
         // d2svg.go tokenises once per theme pass: Chroma's Raku mutators
         // rewrite the shared lexer rules, so the dark pass can differ.
@@ -156,7 +210,7 @@ pub(crate) fn shape_code(
             format_float(padding)
         )
         .unwrap();
-        write_lines(w, &lines, dark);
+        write_lines(w, &lines, dark, &text_class, &fill, s.code_font_color);
         w.push_str("</g></g>");
     }
     Ok(())
@@ -168,7 +222,18 @@ pub(crate) fn connection_label(
     c: &TargetConnection,
     label_tl: Point,
     _theme: Option<&Theme>,
+    defined: &mut BTreeSet<String>,
+    markdown: &MarkdownRenderer<'_>,
 ) -> Result<(), String> {
+    let (text_class, fill) = code_font_paint(
+        w,
+        defined,
+        markdown,
+        &c.color,
+        c.label_width,
+        c.label_height,
+        c.code_font_color,
+    );
     for is_light in [true, false] {
         // Tokenised per theme pass, as in drawConnection.
         let lines = token_lines(&c.language, &c.label)?;
@@ -181,7 +246,7 @@ pub(crate) fn connection_label(
             font_size_style(c.font_size)
         )
         .unwrap();
-        write_lines(w, &lines, !is_light);
+        write_lines(w, &lines, !is_light, &text_class, &fill, c.code_font_color);
         w.push_str("</g>");
     }
     Ok(())
@@ -211,8 +276,9 @@ mod tests {
         assert_eq!(style_attr(&styles, "Punctuation"), "");
         assert_eq!(
             svg_escape("a <b>\t&\"c\""),
-            "a&#160;&lt;b&gt;&#160;&#160;&#160;&#160;&amp;&quot;c&quot;"
+            "a\u{00a0}&lt;b&gt;\u{00a0}\u{00a0}\u{00a0}\u{00a0}&amp;\"c\""
         );
+        assert_eq!(svg_escape("]]>\u{1}\u{fffe}"), "]]&gt;\u{fffd}\u{fffd}");
     }
 
     #[test]

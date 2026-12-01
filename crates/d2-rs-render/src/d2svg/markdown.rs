@@ -3,6 +3,7 @@
 // lib/textmeasure LayoutMarkdown and MarkdownLayout.SVG
 // (lib/textmeasure/markdown_svg.go), which live in the submodules below.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use ruler::FontFamily;
@@ -163,6 +164,7 @@ impl<'t> MarkdownRenderer<'t> {
         disable_links: bool,
         underline: bool,
         underline_progress: Option<f64>,
+        defined: &mut BTreeSet<String>,
     ) -> String {
         let mut out = format!(
             r#"<svg x="{}" y="{}" width="{width}" height="{height}" viewBox="0 0 {width} {height}" overflow="hidden">"#,
@@ -176,11 +178,13 @@ impl<'t> MarkdownRenderer<'t> {
             el.fill = background.to_owned();
             out.push_str(&el.render());
         }
+        let foreground =
+            color::paint_in_box(&mut out, defined, foreground, 0.0, 0.0, width, height);
         let role_paint = |role: ColorRole| -> SvgPaint {
             match role {
                 ColorRole::None => SvgPaint::default(),
-                ColorRole::Foreground => self.paint(foreground, "fill"),
-                ColorRole::ForegroundStroke => self.paint(foreground, "stroke"),
+                ColorRole::Foreground => self.paint(&foreground, "fill"),
+                ColorRole::ForegroundStroke => self.paint(&foreground, "stroke"),
                 ColorRole::Muted => self.paint("N2", "fill"),
                 ColorRole::MutedStroke => self.paint("N2", "stroke"),
                 ColorRole::Accent => self.paint("B2", "fill"),
@@ -196,6 +200,7 @@ impl<'t> MarkdownRenderer<'t> {
             disable_links,
             underline,
             underline_progress,
+            super::stylesheet::uses_default_stylesheet(),
         ));
         out.push_str("</svg>");
         out
@@ -224,6 +229,12 @@ impl<'t> MarkdownRenderer<'t> {
             color: value.to_owned(),
         }
     }
+    /// markdownRenderer.fillPaint. Class is the stylesheet token; color is the
+    /// attribute value, including a paintInBox URL.
+    pub(super) fn fill_paint(&self, value: &str) -> (String, String) {
+        let paint = self.paint(value, "fill");
+        (paint.class, paint.color)
+    }
 
     /// drawShape's Markdown label: markdown.layout + markdown.render.
     pub(crate) fn render_shape_label(
@@ -231,6 +242,7 @@ impl<'t> MarkdownRenderer<'t> {
         s: &TargetShape,
         label_tl: Point,
         sketch: bool,
+        defined: &mut BTreeSet<String>,
     ) -> Result<String, String> {
         let layout = self.layout_label(
             &s.label,
@@ -249,6 +261,7 @@ impl<'t> MarkdownRenderer<'t> {
             !s.link.is_empty(),
             s.underline,
             s.underline_progress.map(|value| value.0),
+            defined,
         ))
     }
 
@@ -257,6 +270,7 @@ impl<'t> MarkdownRenderer<'t> {
         &mut self,
         c: &TargetConnection,
         label_tl: Point,
+        defined: &mut BTreeSet<String>,
     ) -> Result<String, String> {
         let layout = self.layout_label(
             &c.label,
@@ -275,6 +289,7 @@ impl<'t> MarkdownRenderer<'t> {
             !c.link.is_empty(),
             c.underline,
             c.underline_progress.map(|value| value.0),
+            defined,
         ))
     }
 
@@ -284,10 +299,24 @@ impl<'t> MarkdownRenderer<'t> {
     }
 }
 
-/// textmeasure.mdFloat.
+/// textmeasure.mdFloat. MarkdownLayout.SVG trims this when CompactNumbers is set.
 fn md_float(v: f64) -> String {
     let v = if v.abs() < 0.0005 { 0.0 } else { v };
     format!("{v:.3}")
+}
+
+/// MarkdownLayout.SVG number format. CompactNumbers trims trailing zeros from mdFloat.
+fn md_number(v: f64, compact: bool) -> String {
+    let formatted = md_float(v);
+    if !compact {
+        return formatted;
+    }
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// textmeasure.SafeMarkdownLink. The shared classifier unescapes HTML
@@ -303,7 +332,9 @@ fn layout_svg(
     disable_links: bool,
     underline: bool,
     underline_progress: Option<f64>,
+    compact: bool,
 ) -> String {
+    let num = |v: f64| md_number(v, compact);
     let mut out = String::from(r#"<g class="md md-native">"#);
     for p in &layout.primitives {
         let mut classes: Vec<&str> = Vec::new();
@@ -340,11 +371,11 @@ fn layout_svg(
                 write!(
                     out,
                     r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}"{class_attr}"#,
-                    md_float(p.x),
-                    md_float(p.y),
-                    md_float(p.width),
-                    md_float(p.height),
-                    md_float(p.radius)
+                    num(p.x),
+                    num(p.y),
+                    num(p.width),
+                    num(p.height),
+                    num(p.radius)
                 )
                 .unwrap();
                 if fill.is_empty() {
@@ -356,7 +387,7 @@ fn layout_svg(
                         out,
                         r#" stroke="{}" stroke-width="{}""#,
                         escape_text(&stroke),
-                        md_float(p.stroke_width)
+                        num(p.stroke_width)
                     )
                     .unwrap();
                 }
@@ -369,12 +400,12 @@ fn layout_svg(
                 write!(
                     out,
                     r#"<line x1="{}" y1="{}" x2="{}" y2="{}"{class_attr} stroke="{}" stroke-width="{}"/>"#,
-                    md_float(p.x),
-                    md_float(p.y),
-                    md_float(p.x2),
-                    md_float(p.y2),
+                    num(p.x),
+                    num(p.y),
+                    num(p.x2),
+                    num(p.y2),
                     escape_text(&stroke),
-                    md_float(p.stroke_width)
+                    num(p.stroke_width)
                 )
                 .unwrap();
             }
@@ -386,10 +417,10 @@ fn layout_svg(
                     write!(
                         out,
                         r#"<text x="{}" y="{}"{class_attr} fill="{}" font-size="{}" xml:space="preserve""#,
-                        md_float(p.x),
-                        md_float(p.y),
+                        num(p.x),
+                        num(p.y),
                         escape_text(&fill),
-                        md_float(p.font_size)
+                        num(p.font_size)
                     )
                     .unwrap();
                     if !clip.is_empty() {
@@ -418,7 +449,7 @@ fn layout_svg(
                         write!(
                             out,
                             r#" textLength="{}" lengthAdjust="spacingAndGlyphs""#,
-                            md_float(p.width)
+                            num(p.width)
                         )
                         .unwrap();
                     }
@@ -474,21 +505,22 @@ mod tests {
             false,
             false,
             None,
+            &mut BTreeSet::new(),
         );
         assert_eq!(renderer.generated_corpus(), layout.corpus);
         (layout, svg)
     }
 
-    // Fragments of the pinned e2etests/testdata/stable/*/dagre/sketch.exp.svg
-    // goldens; the layout dimensions are the board.exp.json label sizes that
-    // MeasureMarkdown produced for graph layout.
+    // Number format follows v0.10.1 MarkdownLayout.SVG CompactNumbers
+    // (lib/textmeasure/markdown_svg.go), which trims mdFloat when the default
+    // stylesheet is active. Layout dimensions are the board label sizes.
     #[test]
     fn inline_code_matches_pinned_golden() {
         let (layout, svg) = render("`code`", 16, 46, 24);
         assert_eq!((layout.width, layout.height), (46, 24));
         assert_eq!(
             svg,
-            r##"<svg x="0" y="166" width="46" height="24" viewBox="0 0 46 24" overflow="hidden"><g class="md md-native"><rect x="0.000" y="2.280" width="43.499" height="22.440" rx="6.000" class="fill-N6" fill="#EEF1F8"/><text x="5.440" y="18.000" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.600" xml:space="preserve">code</text></g></svg>"##
+            r##"<svg x="0" y="166" width="46" height="24" viewBox="0 0 46 24" overflow="hidden"><g class="md md-native"><rect x="0" y="2.28" width="43.499" height="22.44" rx="6" class="fill-N6" fill="#EEF1F8"/><text x="5.44" y="18" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.6" xml:space="preserve">code</text></g></svg>"##
         );
     }
 
@@ -503,7 +535,7 @@ mod tests {
         assert_eq!((layout.width, layout.height), (196, 111));
         assert_eq!(
             svg,
-            r##"<svg x="0" y="166" width="196" height="111" viewBox="0 0 196 111" overflow="hidden"><g class="md md-native"><rect x="0.000" y="0.000" width="196.000" height="110.880" rx="6.000" class="fill-N6" fill="#EEF1F8"/><text x="16.000" y="30.360" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.600" xml:space="preserve">{</text><text x="16.000" y="50.080" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.600" xml:space="preserve">    fenced: &#34;block&#34;,</text><text x="16.000" y="69.800" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.600" xml:space="preserve">    of: &#34;json&#34;,</text><text x="16.000" y="89.520" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.600" xml:space="preserve">}</text></g></svg>"##
+            r##"<svg x="0" y="166" width="196" height="111" viewBox="0 0 196 111" overflow="hidden"><g class="md md-native"><rect x="0" y="0" width="196" height="110.88" rx="6" class="fill-N6" fill="#EEF1F8"/><text x="16" y="30.36" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.6" xml:space="preserve">{</text><text x="16" y="50.08" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.6" xml:space="preserve">    fenced: &#34;block&#34;,</text><text x="16" y="69.8" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.6" xml:space="preserve">    of: &#34;json&#34;,</text><text x="16" y="89.52" class="md-text text-mono fill-N1" fill="#0A0F25" font-size="13.6" xml:space="preserve">}</text></g></svg>"##
         );
     }
 
@@ -514,7 +546,7 @@ mod tests {
         assert_eq!((layout.width, layout.height), (245, 76));
         assert_eq!(
             svg,
-            r##"<svg x="0" y="166" width="245" height="76" viewBox="0 0 245 76" overflow="hidden"><g class="md md-native"><rect x="15.000" y="11.000" width="5.000" height="5.000" rx="2.500" class="fill-N1" fill="#0A0F25"/><a href="#overview" xlink:href="#overview"><text x="32.000" y="18.000" class="md-text text fill-B2" fill="#0D32B2" font-size="16.000" xml:space="preserve">Overview</text></a><text x="94.406" y="18.000" class="md-text text fill-N1" fill="#0A0F25" font-size="16.000" xml:space="preserve"> ok </text><text x="117.406" y="18.000" class="md-text text-italic fill-N1" fill="#0A0F25" font-size="16.000" xml:space="preserve">this is all measured</text><rect x="47.000" y="35.000" width="5.000" height="5.000" rx="2.500" class="stroke-N1" fill="none" stroke="#0A0F25" stroke-width="1.000"/><a href="#philosophy" xlink:href="#philosophy"><text x="64.000" y="42.000" class="md-text text fill-B2" fill="#0D32B2" font-size="16.000" xml:space="preserve">Philosophy</text></a><rect x="47.000" y="63.000" width="5.000" height="5.000" rx="2.500" class="stroke-N1" fill="none" stroke="#0A0F25" stroke-width="1.000"/><a href="#html" xlink:href="#html"><text x="64.000" y="70.000" class="md-text text fill-B2" fill="#0D32B2" font-size="16.000" xml:space="preserve">Inline HTML</text></a></g></svg>"##
+            r##"<svg x="0" y="166" width="245" height="76" viewBox="0 0 245 76" overflow="hidden"><g class="md md-native"><rect x="15" y="11" width="5" height="5" rx="2.5" class="fill-N1" fill="#0A0F25"/><a href="#overview" xlink:href="#overview"><text x="32" y="18" class="md-text text fill-B2" fill="#0D32B2" font-size="16" xml:space="preserve">Overview</text></a><text x="94.406" y="18" class="md-text text fill-N1" fill="#0A0F25" font-size="16" xml:space="preserve"> ok </text><text x="117.406" y="18" class="md-text text-italic fill-N1" fill="#0A0F25" font-size="16" xml:space="preserve">this is all measured</text><rect x="47" y="35" width="5" height="5" rx="2.5" class="stroke-N1" fill="none" stroke="#0A0F25" stroke-width="1"/><a href="#philosophy" xlink:href="#philosophy"><text x="64" y="42" class="md-text text fill-B2" fill="#0D32B2" font-size="16" xml:space="preserve">Philosophy</text></a><rect x="47" y="63" width="5" height="5" rx="2.5" class="stroke-N1" fill="none" stroke="#0A0F25" stroke-width="1"/><a href="#html" xlink:href="#html"><text x="64" y="70" class="md-text text fill-B2" fill="#0D32B2" font-size="16" xml:space="preserve">Inline HTML</text></a></g></svg>"##
         );
     }
 

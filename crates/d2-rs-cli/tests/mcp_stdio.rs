@@ -504,7 +504,7 @@ fn mcp_render_returns_the_requested_media_and_correct_board() {
         svg["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("data-d2-version=\"v0.10.0\"")
+            .contains("data-d2-version=\"v0.10.1\"")
     );
     assert_eq!(
         replies[&5]["result"]["content"][0]["text"],

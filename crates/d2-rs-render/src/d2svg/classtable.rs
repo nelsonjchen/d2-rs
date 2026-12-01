@@ -2,6 +2,7 @@
 // Port of D2 d2renderers/d2svg/class.go and table.go, plus the
 // d2target class/sql_table helpers (VisibilityToken, ConstraintAbbr).
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::element::{ThemableElement, Theme};
@@ -20,6 +21,90 @@ const HEADER_PADDING: f64 = 10.0;
 /// d2themes.ClampBorderRadius.
 fn clamp_border_radius(radius: i64, b: &geo::Box) -> f64 {
     (radius as f64).min(b.width.min(b.height) / 2.0)
+}
+
+/// d2svg.shareableSVGClasses.
+fn shareable_svg_classes(s: &TargetShape) -> bool {
+    for value in s.classes.iter() {
+        for class in value.split_whitespace() {
+            if matches!(
+                class,
+                "shape"
+                    | "connection"
+                    | "animated-shape"
+                    | "animated-connection"
+                    | "appendix-icon"
+                    | "d2-moving-icons"
+                    | "d2-still-icon"
+            ) || is_share_theme_class(class)
+                || class.starts_with("sketch-overlay-")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// d2svg.isThemeClass.
+fn is_share_theme_class(class: &str) -> bool {
+    class.ends_with("-overlay")
+        || matches!(class, "blend" | "md" | "light-code" | "dark-code")
+        || [
+            "fill-",
+            "stroke-",
+            "background-color-",
+            "color-",
+            "sketch-overlay-",
+        ]
+        .iter()
+        .find_map(|prefix| class.strip_prefix(prefix))
+        .is_some_and(super::color::is_theme_color)
+}
+
+/// color.IsOpaqueLiteral.
+fn is_opaque_literal(raw: &str) -> bool {
+    d2_rs_math::svg_color::parse(raw).is_some_and(|parsed| parsed[3] == 1.0)
+}
+
+/// d2themes.OpaqueStrokeIn.
+fn opaque_stroke_in(stroke: &str, themes: &[Theme]) -> bool {
+    if !super::color::is_theme_color(stroke) {
+        return is_opaque_literal(stroke);
+    }
+    !themes.is_empty()
+        && themes
+            .iter()
+            .all(|theme| is_opaque_literal(super::element::resolve_theme_color(theme, stroke)))
+}
+
+/// d2themes.BorderCoversDivider. The Rust shape has no MotionOffset, so that
+/// nil check is always true.
+fn border_covers_divider(s: &TargetShape, y: f64, width: f64, themes: &[Theme]) -> bool {
+    let pattern = s.fill_pattern_str();
+    if themes.is_empty()
+        || y != s.pos.y as f64 + s.height as f64
+        || width != s.rendered_stroke_width()
+        || s.stroke_dash.0 != 0.0
+        || s.opacity.0 != 1.0
+        || s.row_reveal.is_some()
+        || s.animated
+        || s.motion_clip.is_some()
+        || s.motion_scale.0 != 0.0
+        || (!pattern.is_empty() && pattern != "none")
+    {
+        return false;
+    }
+    if s.border_radius as f64 > (s.width.min(s.height) as f64) / 2.0 {
+        return false;
+    }
+    if s.shape_type == "class"
+        && (s.fields.as_deref().unwrap_or(&[]).is_empty()
+            || !s.methods.as_deref().unwrap_or(&[]).is_empty())
+    {
+        return false;
+    }
+    opaque_stroke_in(&s.fill, themes)
 }
 
 /// fmt `%v` of a float64 (strconv 'g' shortest), for the sizes d2svg prints.
@@ -187,6 +272,8 @@ pub(crate) fn draw_class(
     diagram_hash: &str,
     s: &TargetShape,
     theme: Option<&Theme>,
+    defined: &mut BTreeSet<String>,
+    share_themes: &[Theme],
 ) -> Result<(), String> {
     let (fill, stroke) = (s.stroke.clone(), s.fill.clone());
     let mut el = ThemableElement::new("rect", theme);
@@ -242,17 +329,27 @@ pub(crate) fn draw_class(
         ));
         row.top_left.y += row_height;
     }
-    let mut line = ThemableElement::new("line", theme);
-    let inset = if methods.is_empty() {
-        clamp_border_radius(s.border_radius, &b)
-    } else {
-        0.0
-    };
-    (line.x1, line.y1) = (row.top_left.x + inset, row.top_left.y);
-    (line.x2, line.y2) = (row.top_left.x + row.width - inset, row.top_left.y);
-    line.stroke.clone_from(&s.fill);
-    line.style = "stroke-width:1".into();
-    w.push_str(&line.render());
+    if !shareable_svg_classes(s) || !border_covers_divider(s, row.top_left.y, 1.0, share_themes) {
+        let mut line = ThemableElement::new("line", theme);
+        let inset = if methods.is_empty() {
+            clamp_border_radius(s.border_radius, &b)
+        } else {
+            0.0
+        };
+        (line.x1, line.y1) = (row.top_left.x + inset, row.top_left.y);
+        (line.x2, line.y2) = (row.top_left.x + row.width - inset, row.top_left.y);
+        line.stroke = super::color::paint_in_box(
+            w,
+            defined,
+            &s.fill,
+            b.top_left.x,
+            b.top_left.y,
+            s.width,
+            s.height,
+        );
+        line.style = "stroke-width:1".into();
+        w.push_str(&line.render());
+    }
     for method in methods {
         w.push_str(&class_row(
             s,
@@ -316,6 +413,8 @@ pub(crate) fn draw_table(
     diagram_hash: &str,
     s: &TargetShape,
     theme: Option<&Theme>,
+    defined: &mut BTreeSet<String>,
+    share_themes: &[Theme],
 ) -> Result<(), String> {
     let mut rect = ThemableElement::new("rect", theme);
     rect.x = s.pos.x as f64;
@@ -416,7 +515,14 @@ pub(crate) fn draw_table(
         } else {
             0.0
         };
+        // table.go drawTable: SQLRowDivider, BorderCoversDivider, DividerInset, paintInBox.
         let last = moving_edge || index + 1 == columns.len();
+        if last
+            && shareable_svg_classes(s)
+            && border_covers_divider(s, row.top_left.y, 2.0, share_themes)
+        {
+            break;
+        }
         let right_inset = if last {
             inset
         } else {
@@ -428,7 +534,15 @@ pub(crate) fn draw_table(
             (row.top_left.x + row.width - right_inset).max(line.x1),
             row.top_left.y,
         );
-        line.stroke.clone_from(&s.fill);
+        line.stroke = super::color::paint_in_box(
+            w,
+            defined,
+            &s.fill,
+            b.top_left.x,
+            b.top_left.y,
+            s.width,
+            s.height,
+        );
         line.style = "stroke-width:2".into();
         w.push_str(&line.render());
         if moving_edge {
@@ -464,12 +578,14 @@ fn table_row(
     text.fill.clone_from(&s.neutral_accent_color);
     text.content = escape_text(type_text);
     out += &text.render();
-    text.x = b.top_left.x + (b.width - NAME_PADDING);
-    text.y += constraint_offset;
-    text.fill.clone_from(&s.secondary_accent_color);
-    text.style = format!("text-anchor:end;font-size:{}px", go_v(font_size));
-    text.set_text(constraint);
-    out += &text.render();
+    if !(constraint.is_empty() && super::stylesheet::uses_default_stylesheet()) {
+        text.x = b.top_left.x + (b.width - NAME_PADDING);
+        text.y += constraint_offset;
+        text.fill.clone_from(&s.secondary_accent_color);
+        text.style = format!("text-anchor:end;font-size:{}px", go_v(font_size));
+        text.set_text(constraint);
+        out += &text.render();
+    }
     out
 }
 
@@ -497,7 +613,7 @@ mod tests {
         }))
         .unwrap();
         let mut svg = String::new();
-        draw_table(&mut svg, "h", &shape, None).unwrap();
+        draw_table(&mut svg, "h", &shape, None, &mut BTreeSet::new(), &[]).unwrap();
         assert!(svg.contains(">PK<"), "{svg}");
         assert!(!svg.contains("PK\u{00B7}"), "{svg}");
         assert!(svg.contains("x2=\"148\""), "{svg}");

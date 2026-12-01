@@ -223,6 +223,7 @@ impl TargetShape {
             font_family,
             language,
             color,
+            code_font_color,
             italic,
             bold,
             underline,

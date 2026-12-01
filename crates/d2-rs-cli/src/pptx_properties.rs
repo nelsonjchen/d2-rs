@@ -166,7 +166,7 @@ mod tests {
                 .unwrap()
                 .read_to_string(&mut app)
                 .unwrap();
-            assert!(app.contains("<AppVersion>0.10.0</AppVersion>"));
+            assert!(app.contains("<AppVersion>0.10.1</AppVersion>"));
             assert!(archive.by_name("ppt/slides/slide2.xml").is_ok());
         }
         assert!(!directory.join("-").exists());

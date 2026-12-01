@@ -35,7 +35,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT.parent / "d2"
 CASES = references.E2E_CASES
-FONT_DATA = re.compile(r"data:application/font-woff;base64,[A-Za-z0-9+/=]*")
+FONT_DATA = re.compile(r"data:(?:application/font-woff|font/woff2);base64,[A-Za-z0-9+/=]*")
 
 
 def normalize(svg: str) -> str:

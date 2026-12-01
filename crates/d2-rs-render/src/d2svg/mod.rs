@@ -19,6 +19,7 @@ pub(crate) mod fonts;
 pub mod markup;
 pub(crate) mod paint_validation;
 pub(crate) mod render;
+pub(crate) mod stylesheet;
 pub(crate) mod svgframe;
 pub(crate) mod svgposter;
 pub(crate) mod svgtext;
@@ -192,7 +193,7 @@ pub fn render_cli_animated_target_with(
         paint_validation::links(board)?;
         let mut svg = process(render::render_validated(board, &opts)?)?;
         if options.force_appendix {
-            svg = self::appendix::append(board, &opts.master_id, &svg, opts.scale)?;
+            svg = self::appendix::append(board, &opts.master_id, &svg, opts.scale, true)?;
         }
         boards.push(svg);
         durations.push(duration);
@@ -299,7 +300,7 @@ fn render_wasm_impl(
         })?;
         if appendix {
             let hash = diagram.hash_id(opts.salt.as_deref())?;
-            self::appendix::append(diagram, &hash, &svg, opts.scale)
+            self::appendix::append(diagram, &hash, &svg, opts.scale, true)
         } else {
             Ok(svg)
         }
@@ -352,8 +353,8 @@ fn render_wasm_impl(
 pub(crate) mod sketch;
 pub(crate) mod tooltip;
 
-/// d2cli renderSingle's --force-appendix step (appendix.Append) on a board's
-/// rendered SVG.
+/// d2cli renderSingle's --force-appendix step (`appendix.AppendRendered`) on
+/// a board's rendered SVG.
 pub fn append_cli_appendix(
     json: &[u8],
     options: &crate::RenderOptions,
@@ -366,5 +367,5 @@ pub fn append_cli_appendix(
         Some(bytes) => crate::target_hash_id_from_input(bytes, options.salt.as_deref()),
         None => diagram.hash_id(options.salt.as_deref())?,
     };
-    appendix::append(&diagram, &hash, svg, options.scale)
+    appendix::append(&diagram, &hash, svg, options.scale, true)
 }

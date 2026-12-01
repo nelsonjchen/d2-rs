@@ -7,11 +7,8 @@ use d2_rs_scene::{
     GradientStop, LinearGradient, Matrix, Nrgba, Paint, PaintUnits, Point, RadialGradient,
     SpreadMethod,
 };
-use d2_rs_target::{Connection, Shape};
 
 use crate::golib::color::is_gradient;
-use crate::golib::geo::{go_fmadd, go_fmsub, go_format_v, gomath, route_get_bounding_box};
-use crate::target_ext::{arrowhead_dimensions, route_points};
 use crate::util::*;
 
 type SResult<T> = std::result::Result<T, String>;
@@ -91,23 +88,8 @@ fn parse_gradient(css: &str) -> SResult<(String, String, Vec<ColorStop>)> {
     };
     let mut color_stops = Vec::new();
     for (i, p) in stops.iter().enumerate() {
-        let p = p.trim();
-        let parts: Vec<&str> = p.split_whitespace().collect();
-        match parts.as_slice() {
-            [c] => color_stops.push(ColorStop {
-                color: (*c).to_owned(),
-                position: String::new(),
-            }),
-            [c, position] => {
-                let canonical = canonical_gradient_stop_position(position)
-                    .map_err(|e| format!("color stop {i} position {}: {e}", q(position)))?;
-                color_stops.push(ColorStop {
-                    color: (*c).to_owned(),
-                    position: canonical,
-                });
-            }
-            _ => return Err(format!("invalid color stop {i} {}", q(p))),
-        }
+        let (color, position) = split_color_stop(i, p)?;
+        color_stops.push(ColorStop { color, position });
     }
     Ok((kind.to_owned(), direction, color_stops))
 }
@@ -242,17 +224,8 @@ fn linear_gradient_vector(direction: &str) -> SResult<(f64, f64, f64, f64)> {
     if let Some(degrees) = direction.strip_suffix("deg") {
         let degrees = go_parse_float(degrees.trim())
             .ok_or_else(|| format!("invalid linear-gradient angle {}", q(direction)))?;
-        // CSS measures clockwise from upward. lib/color LinearGradientVector.
-        let radians = (degrees % 360.0) * (std::f64::consts::PI / 180.0);
-        let dx = gomath::sin(radians);
-        let dy = -gomath::cos(radians);
-        let half = (dx.abs() + dy.abs()) / 2.0;
-        return Ok((
-            go_fmsub(dx, half, 0.5),
-            go_fmsub(dy, half, 0.5),
-            go_fmadd(dx, half, 0.5),
-            go_fmadd(dy, half, 0.5),
-        ));
+        let [x1, y1, x2, y2] = d2_rs_render::color::degree_gradient_endpoints(degrees);
+        return Ok((x1, y1, x2, y2));
     }
     if !direction.is_empty() {
         return Err(format!(
@@ -263,67 +236,122 @@ fn linear_gradient_vector(direction: &str) -> SResult<(f64, f64, f64, f64)> {
     Ok((0.0, 0.0, 0.0, 1.0))
 }
 
-/// color.GradientForBox. Axis-aligned angles and non-positive or square boxes
-/// keep the authored spelling. The converted angle is `strconv` `%v`.
-pub(crate) fn gradient_for_box(paint: &str, width: f64, height: f64) -> String {
-    if width == height || width <= 0.0 || height <= 0.0 {
-        return paint.to_owned();
+/// color.parseColorStops. Whitespace inside `rgb()` is not a stop separator.
+fn split_color_stop(index: usize, stop: &str) -> SResult<(String, String)> {
+    let stop = stop.trim();
+    if stop.is_empty() {
+        return Err(format!("invalid color stop {index} {}", q(stop)));
     }
-    let Some(params) = paint.strip_prefix("linear-gradient(") else {
-        return paint.to_owned();
-    };
-    let Some((direction, stops)) = params.split_once(',') else {
-        return paint.to_owned();
-    };
-    let Some(angle) = direction.trim().strip_suffix("deg") else {
-        return paint.to_owned();
-    };
-    let Some(degrees) = go_parse_float(angle.trim()) else {
-        return paint.to_owned();
-    };
-    if degrees % 90.0 == 0.0 {
-        return paint.to_owned();
+    let mut depth = 0i32;
+    for (j, r) in stop.char_indices() {
+        if depth == 0 && r.is_whitespace() {
+            let position = stop[j..].trim();
+            let canonical = canonical_gradient_stop_position(position)
+                .map_err(|e| format!("color stop {index} position {}: {e}", q(position)))?;
+            return Ok((stop[..j].to_owned(), canonical));
+        }
+        match r {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!(
+                        "unbalanced color function in stop {index} {}",
+                        q(stop)
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
-    let radians = (degrees % 360.0) * (std::f64::consts::PI / 180.0);
-    let sin = gomath::sin(radians);
-    let cos = gomath::cos(radians);
-    let unit = (width * sin).atan2(height * cos) * (180.0 / std::f64::consts::PI);
-    format!("linear-gradient({}deg,{stops}", go_format_v(unit))
+    if depth != 0 {
+        return Err(format!(
+            "unbalanced color function in stop {index} {}",
+            q(stop)
+        ));
+    }
+    Ok((stop.to_owned(), String::new()))
 }
 
-/// Shape.ResolveGradientAngles.
-pub(crate) fn resolve_shape_gradients(s: &mut Shape) {
+/// d2target.Shape.ResolveGradientAngles.
+pub(crate) fn shape_with_gradient_angles(
+    s: &d2_rs_target::Shape,
+) -> std::borrow::Cow<'_, d2_rs_target::Shape> {
+    use std::borrow::Cow;
     let (w, h) = (s.width as f64, s.height as f64);
-    s.fill = gradient_for_box(&s.fill, w, h);
-    s.stroke = gradient_for_box(&s.stroke, w, h);
     let (lw, lh) = (s.text.label_width as f64, s.text.label_height as f64);
-    s.text.color = gradient_for_box(&s.text.color, lw, lh);
-    s.text.label_fill = gradient_for_box(&s.text.label_fill, lw, lh);
+    let fill = d2_rs_render::color::gradient_for_box(&s.fill, w, h);
+    let stroke = d2_rs_render::color::gradient_for_box(&s.stroke, w, h);
+    let color = d2_rs_render::color::gradient_for_box(&s.text.color, lw, lh);
+    let label_fill = d2_rs_render::color::gradient_for_box(&s.text.label_fill, lw, lh);
+    if !matches!(fill, Cow::Owned(_))
+        && !matches!(stroke, Cow::Owned(_))
+        && !matches!(color, Cow::Owned(_))
+        && !matches!(label_fill, Cow::Owned(_))
+    {
+        return Cow::Borrowed(s);
+    }
+    let mut owned = s.clone();
+    if let Cow::Owned(fill) = fill {
+        owned.fill = fill;
+    }
+    if let Cow::Owned(stroke) = stroke {
+        owned.stroke = stroke;
+    }
+    if let Cow::Owned(color) = color {
+        owned.text.color = color;
+    }
+    if let Cow::Owned(fill) = label_fill {
+        owned.text.label_fill = fill;
+    }
+    Cow::Owned(owned)
 }
 
-/// Connection.ResolveGradientAngles.
-pub(crate) fn resolve_connection_gradients(c: &mut Connection) {
-    if c.stroke.starts_with("linear-gradient(") && c.stroke.contains("deg") {
-        let (w, h) = connection_gradient_size(c);
-        c.stroke = gradient_for_box(&c.stroke, w, h);
-    }
+/// d2target.Connection.ResolveGradientAngles.
+pub(crate) fn connection_with_gradient_angles(
+    c: &d2_rs_target::Connection,
+) -> std::borrow::Cow<'_, d2_rs_target::Connection> {
+    use std::borrow::Cow;
     let (lw, lh) = (c.text.label_width as f64, c.text.label_height as f64);
-    c.text.color = gradient_for_box(&c.text.color, lw, lh);
     let (fw, fh) = if c.text.language.is_empty() {
         (lw + 8.0, lh + 6.0)
     } else {
         (lw, lh)
     };
-    c.fill = gradient_for_box(&c.fill, fw, fh);
+    let color = d2_rs_render::color::gradient_for_box(&c.text.color, lw, lh);
+    let fill = d2_rs_render::color::gradient_for_box(&c.fill, fw, fh);
+    let stroke = if c.stroke.starts_with("linear-gradient(") && c.stroke.contains("deg") {
+        let (w, h) = connection_gradient_size(c);
+        d2_rs_render::color::gradient_for_box(&c.stroke, w, h)
+    } else {
+        Cow::Borrowed(c.stroke.as_str())
+    };
+    if !matches!(stroke, Cow::Owned(_))
+        && !matches!(color, Cow::Owned(_))
+        && !matches!(fill, Cow::Owned(_))
+    {
+        return Cow::Borrowed(c);
+    }
+    let mut owned = c.clone();
+    if let Cow::Owned(stroke) = stroke {
+        owned.stroke = stroke;
+    }
+    if let Cow::Owned(color) = color {
+        owned.text.color = color;
+    }
+    if let Cow::Owned(fill) = fill {
+        owned.fill = fill;
+    }
+    Cow::Owned(owned)
 }
 
-fn connection_gradient_size(c: &Connection) -> (f64, f64) {
-    let route = route_points(c);
+fn connection_gradient_size(c: &d2_rs_target::Connection) -> (f64, f64) {
+    let route = crate::target_ext::route_points(c);
     let stroke = c.rendered_stroke_width();
-    let (_, src_height) = arrowhead_dimensions(&c.src_arrow, stroke);
-    let (_, dst_height) = arrowhead_dimensions(&c.dst_arrow, stroke);
+    let (_, src_height) = crate::target_ext::arrowhead_dimensions(&c.src_arrow, stroke);
+    let (_, dst_height) = crate::target_ext::arrowhead_dimensions(&c.dst_arrow, stroke);
     let min_size = 1.0_f64.max(stroke).max(src_height).max(dst_height);
-    let (tl, br) = route_get_bounding_box(&route);
+    let (tl, br) = crate::golib::geo::route_get_bounding_box(&route);
     let (w, h) = (br.x - tl.x, br.y - tl.y);
     (w.max(min_size), h.max(min_size))
 }

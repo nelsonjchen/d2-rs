@@ -39,7 +39,7 @@ fn elk_label_dummy_keeps_label_node_spacing_from_north_south_port_dummy() {
         elk_svg_digest(
             "direction: left\nn2: {shape: sql_table}\nn2 -> n4\nn1 -> n2\nn3 <- n4: x\n"
         ),
-        "d53f62a10ee262b710a707a629bbe65736cd43b4fda61861d6bf7d2d42683252"
+        "d2d1c1dbc74e7640a1596c67d53914c0f92a699776aa503515f1056773ef860f"
     );
 }
 
@@ -54,6 +54,6 @@ fn elk_edge_into_grid_cell_traces_against_grid_label_position() {
             "g: {grid-columns: 1\nc0: {label: \"billing queue\"; width: 40}\nc1\n}\n\
              a -> b\na -> g.c0\n"
         ),
-        "56a03cc29b030b499d5cdb5b3ee130e3ee3a3955141c5d0571c1e568e8c08de7"
+        "1793f0e7c3e0dfa074d52fba4db4e36ba4a222d80b60a559b4af2e6f12e5bd79"
     );
 }

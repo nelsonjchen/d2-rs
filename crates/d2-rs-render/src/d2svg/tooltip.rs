@@ -3,6 +3,8 @@
 // calculateTooltipBounds, and d2svg calculateTooltipPosition,
 // renderTooltipTail and renderPositionedTooltip.
 
+use std::collections::BTreeSet;
+
 use super::element::{ThemableElement, Theme};
 use super::markdown::MarkdownRenderer;
 use super::svgtext::format_float;
@@ -173,6 +175,7 @@ pub(crate) fn render_positioned(
         false,
         false,
         None,
+        &mut BTreeSet::new(),
     );
     let theme = markdown.inline_theme();
     let mut tooltip_box = ThemableElement::new("rect", theme);

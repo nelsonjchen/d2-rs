@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::svgimport_path::{PathLimits, parse_path};
 
 pub(crate) const PAPER_PATTERN_SOURCE_SHA256: &str =
-    "98b3c110441c6c02cb685c0a7303e7a36c1faee7fa1f65f6424b48ec51123527";
+    "d6f43553eeca8f5bf37f08720dfef17be958f349639cb328c6b1669b4cbfb944";
 pub(crate) const PAPER_PATTERN_PATH_COUNT: usize = 1042;
 pub(crate) const PAPER_PATTERN_COMMAND_COUNT: usize = 10926;
 const PAPER_PATTERN_MASK_PATH_DATA: &str =

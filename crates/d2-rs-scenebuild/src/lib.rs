@@ -787,20 +787,19 @@ impl<'a> Builder<'a> {
         else {
             return Err(invalid_padding_error(pad));
         };
-        let root_fill = self.paint(
-            &color::gradient_for_box(
-                &root_shape.fill,
-                background_width as f64,
-                background_height as f64,
-            ),
-            "root fill",
-        )?;
+        let root_fill_css = d2_rs_render::color::gradient_for_box(
+            &root_shape.fill,
+            background_width as f64,
+            background_height as f64,
+        );
+        let root_stroke_css = d2_rs_render::color::gradient_for_box(
+            &root_shape.stroke,
+            background_width as f64,
+            background_height as f64,
+        );
+        let root_fill = self.paint(root_fill_css.as_ref(), "root fill")?;
         let root_stroke = self.stroke(
-            &color::gradient_for_box(
-                &root_shape.stroke,
-                background_width as f64,
-                background_height as f64,
-            ),
+            root_stroke_css.as_ref(),
             root_shape.rendered_stroke_width(),
             root_shape.stroke_dash,
             LineCap::BUTT,
@@ -1082,9 +1081,8 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn build_shape(&mut self, s: &Shape) -> Result<Node> {
-        let mut resolved = s.clone();
-        color::resolve_shape_gradients(&mut resolved);
-        let s = &resolved;
+        let resolved = crate::color::shape_with_gradient_angles(s);
+        let s = resolved.as_ref();
         let (fill_value, stroke_value) = if s.type_ == SHAPE_SQL_TABLE || s.type_ == SHAPE_CLASS {
             (s.stroke.clone(), s.fill.clone())
         } else {

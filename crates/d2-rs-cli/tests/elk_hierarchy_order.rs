@@ -42,19 +42,19 @@ fn elk_nested_crossings_keep_saved_long_edge_targets() {
         &[
             (
                 "down",
-                "81fcda468634eb7a6e2e1df3e526f61e8964e58d6c7ba32e6028ec23d1469270",
+                "57c65edac483fc03df40b529350c5c283a786ac58dc189cdc73c8139c3a81899",
             ),
             (
                 "up",
-                "d5243e3c840e29895a8be36695e985a4ed406d26249a3e19d544c2315817cfc2",
+                "7f5941d17db8d98c5eac6c046194d2fdc6486ce557d20472e9476d6530c82d95",
             ),
             (
                 "right",
-                "b1d5f6b9ee9fdd4131cd7d864cd457efea6a7177f60a9bf2d96667c05867f14f",
+                "0248206773d0c436daf113380a7aa56f4c645f98bea4c1e1bb9008316f8b009a",
             ),
             (
                 "left",
-                "77fad7ef99fe08774c6cafff6311aaeaa60fd322c5ff87b4bfd8c21eeaed1960",
+                "2f49663c2b21ca568773eee3db0d05c7dd58e7ed89bbbbac1c982e4aaed87d71",
             ),
         ],
     );
@@ -71,19 +71,19 @@ fn elk_parallel_labels_and_hidden_loop_keep_bottom_up_sweep() {
         &[
             (
                 "down",
-                "5855b4b7231b34393df3dfc3cb97d276c6fb5576a3ac1064066478e7e2082517",
+                "6116f52cbe1f85c091db3eadf18b2929f008e60a2f658759cbf3830d78e70263",
             ),
             (
                 "up",
-                "8ebd7834ac3730537e0463830f701fc244d204cf1ee9e01bab6e00d7cb2cc9af",
+                "8e31ba97dd453d9416f415a5c1985d4e33ad958aa2553aa01e686768196144a0",
             ),
             (
                 "right",
-                "8bcd0c4f13795fda56ef267488f03f5f9db9774908bd6ef0274dcb34d67d2507",
+                "d9de8f2617256d326cc46336a562820a274f7b7d5d1c03edc821f143a3f67b60",
             ),
             (
                 "left",
-                "1ab6c93bd1ba7708c29387de9662b7ff3a005d3b74a098e73bc47cffc1de4d44",
+                "6a780f0f61a5fd1a4d4ada989b7e1580fcca47df2c9f7f1702c321a2aeeafa3d",
             ),
         ],
     );
@@ -99,11 +99,11 @@ fn elk_hidden_loops_do_not_prevent_boundary_layer_constraints() {
         &[
             (
                 "down",
-                "b49b5d3fbba4d48936831e00352a1617b3a5911aa3fe13a85537b6876e88d567",
+                "73e08d7dba67386c2e37c7cb5da5286c203af65b315eed5a7f52804150d36dda",
             ),
             (
                 "right",
-                "b955e6081720a5f7e4d8bff8259079f1a1f1da483480aa0df36cc9c111c5f72a",
+                "30d060c1f3238444221c492ef1c80d2f57b99c02463ebdeca072b153117bbfe2",
             ),
         ],
     );
@@ -113,11 +113,11 @@ fn elk_hidden_loops_do_not_prevent_boundary_layer_constraints() {
         &[
             (
                 "down",
-                "13d9cfb5b99e78b014887a34c78910c2a0bf27a0814ba670ef42064c007affd3",
+                "34aa29e5e11b09bba77967c90e38f8f57468befaac4403ad3f2c599b99c63a17",
             ),
             (
                 "right",
-                "47aff3b4274f2d70f25ca85ef4294f1aacccfd110c8f7c0a0a3def02a88f252f",
+                "5c566cf4dceb5454a17c95184196a9dd4bb115d7ed38e87c512d67c675b1509b",
             ),
         ],
     );
@@ -134,19 +134,19 @@ fn elk_compound_loop_keeps_detached_hierarchy_port_in_routing_order() {
         &[
             (
                 "down",
-                "2ea46d58fd65692ccdf594068241c24ee31aa01335b0a762181b84519e9c1dbc",
+                "fd612edde993e8f4d45f369ee398c7b0212d395898fdc6900fae0fc7c005d535",
             ),
             (
                 "up",
-                "57d04135c7951d4c82db5d2e5a8798da30b865e1d8ebf65073755ef97de1b5fb",
+                "7117cc9dcb0cb40a1a7007297affaf5ff4098cbfea7810cf53ed23ee7d983f50",
             ),
             (
                 "right",
-                "004b8cc2b880705d7b8f230c67835667c425aaabcd0377cd83e200e4f5e633ab",
+                "a5f7bea4cd223465bff0dcc6cfba3f693848818215ba436c58e059c482de5abc",
             ),
             (
                 "left",
-                "25f9dbe4038a3f5396313af7693539f4b9c261efd161b9ce0ce7e78cecec5506",
+                "e1b6acc3f8bb6584b02982c8d7abe03ccc49c2e63276e249a5c78ee04c4fa97f",
             ),
         ],
     );
@@ -163,19 +163,19 @@ fn elk_compound_loop_preserves_all_transferred_port_positions() {
         &[
             (
                 "down",
-                "5467c985613a8d0a69d1d1f6f573917643f3aa0534da7f6e60a3f1bed04ef205",
+                "57d3ef78faa5f31dca256cc932c73220f7f91b6d84b6bf42e753f87c17fee525",
             ),
             (
                 "up",
-                "4effc340922b96c720e38230d9d41bbb7b5efccb3ef012011a1897a62c3540b0",
+                "6cef3f2cc746bc253801325a2c7e3265628036bc1cb8010634d16532e0abf6c2",
             ),
             (
                 "right",
-                "471042af0970e8a95c05e4e5ffc3c6d9597862938ed20b19e6421829ba1732d0",
+                "236e57e6ecb002cacbd16071a94c46eade2a31ff924a88cd18a3b64c46a47854",
             ),
             (
                 "left",
-                "ff42999f46b5728ddf6882c90ed8f1b5a0c088c20e99b6d7ff5d00c8cdd6ff84",
+                "713d60524c8c7fb1f2477f4ddfe48dd5a6309b08c7fe355e223a2343fd90cd7d",
             ),
         ],
     );
@@ -184,19 +184,19 @@ fn elk_compound_loop_preserves_all_transferred_port_positions() {
         &[
             (
                 "down",
-                "af38cbcaad8dab97ce5b953449e65177b6bcb0bbb7e9232c9583bad7aa909f3c",
+                "ad73a6b94b057574ef7cc9adbea1c5161371708f533a1ec5c9c4b591b1be3cfe",
             ),
             (
                 "up",
-                "420f6b06b21fddf6645e8dd43d11e24a7366b1a9a37d0b7debcf58b7ef065155",
+                "9d538f6ae5ce6253599701fb27c840083422bf20b1307fbecc7add6b858ea908",
             ),
             (
                 "right",
-                "a80c2a94833663475a93f1a03b80ab33eb64199b024873a90272fa188bb03785",
+                "db5ab82c7ab196b7a79c63777dda036346b2cde1acaa073bba335ddbe1b62989",
             ),
             (
                 "left",
-                "fc8185ee496727bd4eef851a80963f4fc7dff794eeb3856a33195e0caa3c28d0",
+                "4d2c8c082bfc7a78127b5ac3099710365e503a87180009c1ece2c3c23f8ad766",
             ),
         ],
     );
@@ -214,19 +214,19 @@ fn elk_long_edge_dummies_follow_compound_port_adjacency() {
         &[
             (
                 "down",
-                "a70c3a55d03aa7d740957df4a4c1ec9eab8c45ec44bc71a05a47adb1ab467995",
+                "a9792c234672361171631d6311b036d1982490a7573ed262ee1595d00389eccf",
             ),
             (
                 "up",
-                "6227ee583acefdf0257f8a033fe28fc4dba29d6cf1190765f219c658ece24d0e",
+                "0c335a026738809e5eaed505f3c8d365c942ef72c3cc8e15843c59c032f1ea66",
             ),
             (
                 "right",
-                "fd72b001db6de0406e3e8862c23e3223d1325cba2625d04fd93640446b8c7c56",
+                "5e9b991018a6289f1b7a4014912ca12e4721aae183b1464cbb521bc21dbce437",
             ),
             (
                 "left",
-                "35bfd4f3df4f668a4d07b0526609a5211169ea58519505ada3c2f3d4f9a8f3ec",
+                "8f51fc7cef1c4c3f2604f7522ed8f967e6387c7fd68b2ab9c048b834e68dce53",
             ),
         ],
     );
@@ -244,19 +244,19 @@ fn elk_nested_loop_bends_keep_node_local_rounding_before_padding() {
         &[
             (
                 "down",
-                "a4af61bce298a1bcd0d4d761babf3e7c3ecb932cfc429f566b1f15f2af5168d5",
+                "828ca4b2f8b759e05ba36c8d0e29a4dfa91b5eb4f389b0dd49dd258c7ea42b57",
             ),
             (
                 "up",
-                "12b37af0a3e11703327213b949d2a7da6e21fbcd356c23423c5dad87f52c5c4a",
+                "e831ef9f8bb90ec923cb4919d085e1ecd3717ffd3886ce93a48f9f614154f0ee",
             ),
             (
                 "right",
-                "4a433f5b964d29ed0813dccd9b76ff3f1abe6ba37afb26880cad8fb2f9f40159",
+                "14fbfb177f3bb66035d8d470471148148be85e0bf5e6f7ef0480b096c866a275",
             ),
             (
                 "left",
-                "1aac68550eab50f725535b9c05c50b3feedbc1452ed7dbbd2a0acbe022e67a64",
+                "1f829f236c79ba4e9e5a39578dcbb028803f63091001f4e65a7fe8268400a031",
             ),
         ],
     );
@@ -266,19 +266,19 @@ fn elk_nested_loop_bends_keep_node_local_rounding_before_padding() {
         &[
             (
                 "down",
-                "495fff25087c90d3608c9349e60355d0ac0696cd840d95943aa8d7b4f63d14a1",
+                "45423d9d99ab125ab6aea8da0fe5b9781bd5e3260b8ba251e2e9e2266eefde85",
             ),
             (
                 "up",
-                "0b271679550089a415dd3e15b311af522049002b33cbd7d0aea3115baeadd879",
+                "88e6e41266b41e752804cbd80a5744bbfab5147f15228a53fd4a844c353ecfcd",
             ),
             (
                 "right",
-                "5263a0a40c9b15a490846ca956a3ba06a4d21527d0205a75cd454452d35b2194",
+                "1a474e343fcfbe5324c53334b43426663259396e9957511bfeadbeb54ef88958",
             ),
             (
                 "left",
-                "297f6d7497ddc77776a702a57030efdbdbae16731dba04d231f22b5fa79e0f5a",
+                "7bf661891c71e20fe33ac25921cd10e07bc8d2795618d397cf4c8751c83a24aa",
             ),
         ],
     );
@@ -287,19 +287,19 @@ fn elk_nested_loop_bends_keep_node_local_rounding_before_padding() {
         &[
             (
                 "down",
-                "6d9dd5192ae542839fe705e2adf6bdef7d18fe47e4a477106bc5c3de90c5ce41",
+                "aff35d3fd1a28a25b47c522fb42b678dfb9a673c0c868e2a4e4277c5d2426d33",
             ),
             (
                 "up",
-                "0eff5adf7b07b2e488b223cd0df24fb280b5d6f1b63ef65b7da065b608b52aca",
+                "d37b687e04930dd0223039ec3d55a909f41558a6b49c90af979d5ad6853b8a20",
             ),
             (
                 "right",
-                "50cd9b11d60c469b306a2990030d5b840a1b280b34c2d86fe1320d484977557f",
+                "bfe63888e997e2ef7b7f2251d0910d5b09bb9be088c53d171b921f294ac65cb2",
             ),
             (
                 "left",
-                "67283375c19e10f1e2105104df1c8c368827de060d503ac033ddc2e3d31b4665",
+                "db2d31fb7ed5f130a39e76826a4f6c2f9f04114d607286cd8341ad1b61c13dda",
             ),
         ],
     );
@@ -315,19 +315,19 @@ fn elk_compound_bounds_add_padding_after_measuring_content() {
         &[
             (
                 "down",
-                "91234409c026e7e3a01dc1f9652443331c583b85dc325d3d867b3554753d857c",
+                "6c4f3b0b7dcd6ac7f037a1937e04070703968cd641497e2acf453fb32f5971eb",
             ),
             (
                 "up",
-                "999a32b542242341bb0221e4b6ce218811e16b593dc30e0421fae5f5b9717f68",
+                "534885e1ec3c39083da165a2f74db4718c7b6b1dd1b4a6b0df9fcb4104a9b14a",
             ),
             (
                 "right",
-                "c793e1fe909b79cc0364333b3d75079a51f0f35519b72658db50b834e47547a8",
+                "a43a1244bcd15380e8ec82a12b8c1418f44f9d149be0fbf4949e2a2de58c7ede",
             ),
             (
                 "left",
-                "57aeabca0f46a8c9a634c09e0802400f74b545189267730406582d05ca5ef422",
+                "cfc7b3eb34b6f4685367b5aa75911724ffab0abdd91447dfba202fad9fe98ede",
             ),
         ],
     );
@@ -336,19 +336,19 @@ fn elk_compound_bounds_add_padding_after_measuring_content() {
         &[
             (
                 "down",
-                "405f8c4b9d7ce14b59f7683cacb4edf2edea3a4d7d2e44d85593ed6f76421f16",
+                "112ddf33e85e3afc3048a1d093aa4bc1f15cbac549a4363002fb4aa816211dd5",
             ),
             (
                 "up",
-                "c4c3764bd3d12299c4d13a33f961c6c85d9c5e4799217f1d87772a6cad3f6e2a",
+                "4a69450b3a64a54cc0ae7273ef9a395b9f63562c3eb5de64adf36012fcfefe8c",
             ),
             (
                 "right",
-                "3307d693b3b27171f1f698035888ecece0c63ef90fa9f547f3c191bde0c317c1",
+                "5a61a755b60ff6360d983b5eb26b919a699249654838702ae09ea5bcc5031e09",
             ),
             (
                 "left",
-                "2ad1fa7c6580a449b28c38c846b306bd27a9fccbcbf784f4069bcc96b63df0d6",
+                "98478652c1e8fb7f6d179ca0d00c7e025afdc1a981c254a8e64fbfd35e81bf1c",
             ),
         ],
     );
@@ -357,19 +357,19 @@ fn elk_compound_bounds_add_padding_after_measuring_content() {
         &[
             (
                 "down",
-                "499b1afde2f3fda5190e75fd005d8c402dc0ff73db297dae6c9f83e816ef9dae",
+                "08f3dfa88e60d3ed1936556ca5228e9043a21ee72f4636c28daf4f61aafcb027",
             ),
             (
                 "up",
-                "1f1db76f74a8f88e9053f4036c0effdf26abcad8301f69857bb7ebd67f727e50",
+                "4770a181e0da1256912648c13b5b89a55f6d7137326f3eb54aebfbffaac2a225",
             ),
             (
                 "right",
-                "10eb920000e245689a61905ba44b52c003c81f6b0effe7e833103fd4a45b20c8",
+                "2428d679fd8d75eeffd436c276e565b635f5082e9f3c0647e803a6eee11750ed",
             ),
             (
                 "left",
-                "dcf1b204c5e88229514b45782c94ee249c154ad151c7eb52a0837e57d1992528",
+                "c005e087e193e1c6936d47bbeb9dbd20e76427c29d9f603f64609008ddc22cb6",
             ),
         ],
     );
@@ -385,19 +385,19 @@ fn elk_compound_loop_dummies_keep_imported_port_order() {
         &[
             (
                 "down",
-                "ae2d3f99fc03edc71b9c8ef65e419a50d663b6d2bcd76511fa4e915073c45d30",
+                "7738df069fad84e0dcbff63e25353231d72ae9fcf4566da55af8a04b4a56ea1d",
             ),
             (
                 "up",
-                "7ff2d17c453a97e3517359559b6c354aa67144b7196b6766dd2c3a7fb1a74fc0",
+                "5d857a3a1f558afe22313088e3a701730e4018b970ef3b1fcc2b86475b53ab61",
             ),
             (
                 "right",
-                "dab5cc0ee568cef230a9e281d1adfe54715c9f83f75b4039a9e3ebbfcafa4e7f",
+                "b77d976e0e0f187d1ef84e6b2955c2127f2648858535b1dc0d3cfaa7d815936d",
             ),
             (
                 "left",
-                "bfa06400e9b52b90ea5f20ef84b0ce11831fb57625ce632511522958a85018f1",
+                "c0e95c27299a8dab44cc08529b677eb0cf87b38ce212e3ba02e3bf984676e9fd",
             ),
         ],
     );
@@ -406,19 +406,19 @@ fn elk_compound_loop_dummies_keep_imported_port_order() {
         &[
             (
                 "down",
-                "9546909f6e1b53e2a8122c5c7533f651a1031ae8b98185475bc54b715ebf31d1",
+                "cfaceb57bfa6a68778566cce355d2c339144c886a80b6e06c1a3c7827a202183",
             ),
             (
                 "up",
-                "c846635d723616652940c49845ee6500fcb41eb9403c9ff91deb2d0637384118",
+                "f19b7a4b1dbf5735b78ee7dace823dbc9d78c884a4e68225a593f6d34abbdb55",
             ),
             (
                 "right",
-                "e1f20eaf6df49fe5e375b1af5bc31e0204cd7e450126e8f503caaa4b5001638b",
+                "7bf9de9a5b97af0b310b5bf2320b02c9c10bc83fb5ee7ff6692d361a0b4583b8",
             ),
             (
                 "left",
-                "63491881663c907f3473a2635cd7742ecb8724c2c8a157a652964c483b08c21f",
+                "7df707f1450b2d752cf0d0987265e51decd36205ca4aa11f285dd9dd4fa9829a",
             ),
         ],
     );
@@ -427,19 +427,19 @@ fn elk_compound_loop_dummies_keep_imported_port_order() {
         &[
             (
                 "down",
-                "4f331759fbd4c84b65d90e7f114c0ad8a54cdbbf0ac86a3255561f992a97257b",
+                "51666de98f83b2a1711bb5528d215efab98a8c0e305cf64bee146543b525b7c0",
             ),
             (
                 "up",
-                "2843753f7b828fa5ad3525dded7444bf54124b993ca244b2b69f8cd08d367a5e",
+                "c3baa840af52fac1f57ea126684b43e7d85d2747b236e68571768e04d7e43cc3",
             ),
             (
                 "right",
-                "510db0e48dc8132feca6844b0952241decdf185594775ca27096a1afdf83daae",
+                "7749bbdea6e23d055ec0f6c395f29f772e753aaa306650f6230b26bec7e6f07e",
             ),
             (
                 "left",
-                "439344653c131fabb3772dd1cf7aecbcf79bbd2119a5a097b04ab836d0d78d48",
+                "9ab37196adabfdac1096b3b9ba02b09f5b3f8894a7f4d9cf52ebe14d5f1c5c57",
             ),
         ],
     );
@@ -456,19 +456,19 @@ fn elk_crossing_counts_keep_initial_hierarchy_sweep_membership() {
         &[
             (
                 "down",
-                "bea77f5baa6cbceb99d3ccade488bfa3a83111243868f652fd68b42aca41b7b1",
+                "cffb970ec695b4e07d198dde76b0207a5e986c7bb899e54141e846b266597d63",
             ),
             (
                 "up",
-                "a33f030e80c48d9e4c354aea1aa2ba9a1db56366d7017eeedccefc90e31dbfa5",
+                "8f5d1ffd32a9aa2b70d8e0d3653dd66c6fa38296002dd81210220f1292f96dac",
             ),
             (
                 "right",
-                "0134ce231496e4dde3e8cce0acdd4288397fbe8d080a47cea0f7fb67caf771b0",
+                "185203f438ed9020874131908ab5db92487c88d46a66e197051f7e980c63316b",
             ),
             (
                 "left",
-                "34d6bc6a8924d7cb7f609b3442d1a9295a189f8d17eb5601a3e20ff4938a6d15",
+                "e47f773cdb1032896d7806cdb343712d07c08871fc4c55352baa9e1812428958",
             ),
         ],
     );
@@ -477,19 +477,19 @@ fn elk_crossing_counts_keep_initial_hierarchy_sweep_membership() {
         &[
             (
                 "down",
-                "f5e5424ce5216d0800835eaaeeaabdfa834ef0db7624f377b308b3e05cb52d76",
+                "36c3a39bc80716fab28cc4b302191d65b22e444de8ea0fe9ada48fb7b8d50109",
             ),
             (
                 "up",
-                "4a076a9525926152421ee62d27f35856634bef843e37092f1a8a8f136cfa8ebe",
+                "ebfaa4fe551ed763fb05c1d59e533cd26281a66965a29ebc704528011a07301b",
             ),
             (
                 "right",
-                "cbb3f4c21b0b2c06ff71b7bb90654a938d74c43170af5603631b39d8dd81b290",
+                "04aac19b15236b35578835c29c3d6e75ed979d8dd8281681777eb35497fbf703",
             ),
             (
                 "left",
-                "97e62ac750aab4ca683ea27bf9d3f915e1e465da1e308626a1fc8313985fcafb",
+                "2fc9b12d3449fcb2ffb58e05a3ff1873d0553e846f02572d38b71ce89c057359",
             ),
         ],
     );
@@ -506,19 +506,19 @@ fn elk_ancestor_routes_use_transformed_hierarchy_offsets() {
         &[
             (
                 "down",
-                "16b9841ea0c58cd48dbdf1e684ffb54457922467f796d0d0f3b0b81c4c5486e5",
+                "20c386a33342e99c5eb9c93627429413ee5c271841459c8228bc2a3100d4d2c0",
             ),
             (
                 "up",
-                "db852eb891c8541acdc42d743d9e14369ec8ff1bee1f520d1bd1dbf87c040015",
+                "a17360fa51fb8634d3d716e97c94d1d900501f50d48bf2e372722a9399aec9b7",
             ),
             (
                 "right",
-                "a3534e4de1082d736c3bb7996d5ee3b04383b2eed31996d370dbb59f33f421cd",
+                "a686842c21feeb6a6527acb6e5fa7ad2db8506a799149e962ae3316896eb810d",
             ),
             (
                 "left",
-                "7fa900a7b98cd01e1e6da46430f0f81b879bc8a214a676a0b907bd85ef20b7c1",
+                "5e2caf060c8ea58382bea38fa35d604a73a4394402953e6cdf7a85768dd1a949",
             ),
         ],
     );
@@ -527,19 +527,19 @@ fn elk_ancestor_routes_use_transformed_hierarchy_offsets() {
         &[
             (
                 "down",
-                "f37861e62f129cab4d2421f422053b69c095abf02bba794a788f87bb338e4318",
+                "4118e36f42f26145809ef04f6b95361c441fc93958b7d1b9872c5e2d4f68efee",
             ),
             (
                 "up",
-                "25c993b4fce8f3041d79c5f3f07ce6a1bcf1acc0a1b99eee37a1d987bde714fe",
+                "ba978ebd4b4064bbf6840e0cd491b183ab2b52ca918533849b3e8f7593c28c41",
             ),
             (
                 "right",
-                "22f3e13dde81dac9e2317c0766f2d176bea3683b10949ffc4f664cfec4f4323a",
+                "2d25bee396b0d764acd4d4b8166263f30b7f0a324b38cb0a6d3d504e05d8f421",
             ),
             (
                 "left",
-                "30b166bc9b772e8e41fe41b31d85ace27d9592bfac7c214e7b889137b942b349",
+                "4b3934a5baeb93ce1abe78a14f7036bf8b80a0802c8158aaab2d2b412e84a592",
             ),
         ],
     );
@@ -548,19 +548,19 @@ fn elk_ancestor_routes_use_transformed_hierarchy_offsets() {
         &[
             (
                 "down",
-                "9bea4b693146668431d1ca88fc27d02dc7d9b148443891677a13deebd0ffe10d",
+                "bef1726d38b6a05a0fb61643ced2801e36360917ef7cf86f9e089072f22da8bd",
             ),
             (
                 "up",
-                "fc307c54163338d656cef1a2cf3a384a2f546ca2cfc4e3c85ceb96f5e5a80f69",
+                "0474c1cfaa0b89f8f21f659945b78f9a2db23d00df78b5b4ca6cc93a03a9d1c8",
             ),
             (
                 "right",
-                "4b21a69ba5c6c9238ce9e6dd4a20c666e6c54f4302b1cffa5abe896a7785a0d7",
+                "9ec2d68e7a6751748d1946c2313f40b16ef514fb44580c8055a8bd3e4d155749",
             ),
             (
                 "left",
-                "bd55226f2e713ae2a6c45e1f8fcb6300d07d73f0b2efb20667e123078ff564e3",
+                "879a7e7c6815139ff5748f4ec7a891b2332174973cd32c238868a8a7acf2a555",
             ),
         ],
     );
@@ -577,19 +577,19 @@ fn elk_ancestor_routes_keep_fractional_source_frame_arithmetic() {
         &[
             (
                 "down",
-                "0303bd5a9a848403a164c48bfd245e16de1b27da6441406eef71a4403f6b52a3",
+                "96db48485bbd8d0cb41b517194237699b79d6637445a4e5140d218d419d4bca7",
             ),
             (
                 "up",
-                "243c3a7b3a890d6b8fedabb875ba41c96d81cc181deb3a7d348c388c5a1824a8",
+                "31dcc39f7b6a1676df38d7089bc88e6dafc04c0782ccba7be0553d8716947517",
             ),
             (
                 "right",
-                "0dbbf713e61a5a5981a26f001729307ac5e48da02e7c262b204546c8bd896bbd",
+                "5ccff776f78f3cd815384716d08bcba6c9e5d2fc646640aa00a0acd53a814138",
             ),
             (
                 "left",
-                "0cf58ac0b63723a54c57633dfa50e46fb4166ce0c540063485b9a8a69b5ba436",
+                "be88745af0f7ade60b07b1786870cd4fd45ffddec5b62396f869878a9baf1572",
             ),
         ],
     );
@@ -598,19 +598,19 @@ fn elk_ancestor_routes_keep_fractional_source_frame_arithmetic() {
         &[
             (
                 "down",
-                "48c12ece667e261c8553641d9833783e023af6b2886cf3a0bec712a0fdf32789",
+                "b2b407a401754124c91a0615ee5dd624a2d2646ff3d27c8ce0f2d2cd3a4dd8a1",
             ),
             (
                 "up",
-                "e5f45ef566de7955a4e3d9f2b2d56445ce8f4fac64a4f0cdb6dc07da2f4757f7",
+                "0422c32ff80fdea684012078a642639fd336079c2bdf24fe18950dec42a9b063",
             ),
             (
                 "right",
-                "14ff317bbd062f3803bb8f77b6b7e0fe1398abafa272857ff51a43c657adc61a",
+                "77224edd44988a7b5440b1766ce650c7ff4e40d7962a9c6489f73e6fe884c02c",
             ),
             (
                 "left",
-                "edfe7abe2b6c8e36d922300c4dcc400eb4912e57dd4351ddb95a2a3a99d5ba3f",
+                "f207c5caf3594d52d064a516d0a235200367f5eb9a4e19f3599d38bfea6ca088",
             ),
         ],
     );
@@ -619,19 +619,19 @@ fn elk_ancestor_routes_keep_fractional_source_frame_arithmetic() {
         &[
             (
                 "down",
-                "d9b2e7922de6e08445d6e7700e2e5567cb6c122c237442fdd86993fa5244d833",
+                "4f697a1a3905d7918d1bd366cac6974c763079728fe85cb24547f4cebd17a206",
             ),
             (
                 "up",
-                "5b41bc6ce93c01c795c7f9f04fd54096bcdd3417fd54158ab5c1c421ff5bafcd",
+                "7c9b0f3ffca9cbd554088933f02af2a2384aeae1e5bbfbbb2bf4ca950809040d",
             ),
             (
                 "right",
-                "98b9728e06fd6600ab9203fbe0192a2a0311789c46ea78e35e44f6f9e65197a1",
+                "83ce6ffdd84696da8437ed45b2ef34f3e0e455fc1e48ae97fea370b34edb1520",
             ),
             (
                 "left",
-                "81cf5055eb49209b8e468a8b5a3eac5153c41cb7a249aefb14b6e12238cfbf23",
+                "cb5958c1c3ee2a60eb569b329b35a6cd9ddc7dc54f7622fad0cdf1315b4f7a13",
             ),
         ],
     );
@@ -647,19 +647,19 @@ fn elk_root_loop_slots_and_labels_keep_node_local_arithmetic() {
         &[
             (
                 "down",
-                "3ff74c02ff83594e15917aa6a205256475ffb9a4dd976daba88e73f38a514dd5",
+                "a5a14c679894112e8e7e4da221d8bbd909847a24f2710d3e6937c72e94a43d40",
             ),
             (
                 "up",
-                "62262c8c96601424f638e8ba94e7cc2daeb31c6ae59aba9895fc1988ffdcb979",
+                "6383675bb2421028f0f48a76a9e761b3d248d6d6823154de81c606977f2d2ab5",
             ),
             (
                 "right",
-                "cf29456d13339bae6b64e8a797c205a4a0d8e1c6786e1b2024743de9c463c862",
+                "bff4c26919c379a668bd769b4c85d01ec8be0d0cd2e9b36d26f60a301fe6c871",
             ),
             (
                 "left",
-                "ef79595eaecf1f181eca05bc978fe2f669d196b9d35712bb1a332a8227f86956",
+                "eec078f1b19b06866167b93c942b4f565317341db5c84cfa88349a8a1c544d54",
             ),
         ],
     );
@@ -668,19 +668,19 @@ fn elk_root_loop_slots_and_labels_keep_node_local_arithmetic() {
         &[
             (
                 "down",
-                "4831b6b45641f509d1343c8e96eab73443d4593d118168b36ebc293a7202aac6",
+                "e7230cb0761bf775b224f0ae1d9ace49d5575f4f0e8026b4b46d3f46f37b6fa6",
             ),
             (
                 "up",
-                "4fe5ee22a729c2e97ee012de8c4b20aff8a2268a21a5a4f40271cab685a62074",
+                "c21779b9e1817c58b1b640ef7be364ec9e049db1ae4f1e81811e38223eea964c",
             ),
             (
                 "right",
-                "02f9c64240d30f256f4160e0f5959da4f32086eba6a9c42482193b4b7780b42f",
+                "d062cd6878fe6f5f38816387a679cc0716c0f1c5c6827e154890bb9b49dc65dd",
             ),
             (
                 "left",
-                "d228a8401f1392652fd06460727b7ecca0cfda1364e38796bef3101c4d75ec88",
+                "5699645adbb4181beeb9a7257aaaa1a0f6ecdf86a69768de112742391ada87d9",
             ),
         ],
     );
@@ -689,19 +689,19 @@ fn elk_root_loop_slots_and_labels_keep_node_local_arithmetic() {
         &[
             (
                 "down",
-                "cf03ce7bcf27eb235aef43ff95919f2e902847a8aa337fd635c640ed2f036f45",
+                "612e5b3c1d19e0c0a2df42e2d9d6407b8c658211bc3e1a8cccfe594906e49045",
             ),
             (
                 "up",
-                "8a1f6a3314fcd1bfab016e5e7c2282222db90f9c9346a44fcb1847d1654f4fb6",
+                "cec87bbd5770450cfce0f1f7dd32ba0f13042d4eb917336acfeb59553bc6f0bd",
             ),
             (
                 "right",
-                "ff2b72a0e8c3b1625d43e38930e4654035a2012625a383cce3f6114f5cba6ca1",
+                "d81e20ecb4eb7a12dd2032a71aef2853395497d2defccb67e1ee04cc778547fe",
             ),
             (
                 "left",
-                "c3b6101460f2d915a42d7bd80b9d42e2612e91c78da312a4488c6882779e626d",
+                "83d8118924e22f3eb284edd6899007aa49950d4eeefbd25441b1166bca7aa30d",
             ),
         ],
     );
@@ -717,19 +717,19 @@ fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
         &[
             (
                 "down",
-                "d4f36056a561c0c3ad74d309c7c386abd493d06f9c465953e35df01dcd96af65",
+                "f3e47171da0ddbdf7b370775746fccdfbcabfbc28b023d61f38c6e58d580ecdb",
             ),
             (
                 "up",
-                "92ccbfd5b5b4acb69f3bbd0d3ec2ab825591d53c717fc28c6ae3da47e80181d1",
+                "86b93da618f2612c58dd47e8a54cda900efbba18daade758836eaebc580080f7",
             ),
             (
                 "right",
-                "efe7d521c9efc6c73ba5f47e3c4cff68b625a4596236f548a2654df35711bc77",
+                "8814367cad9ca6056cb6c292b9161e6cc0b62094746c304359718a080df9f008",
             ),
             (
                 "left",
-                "ebc6741c8d5553783137307f641d2467a489eaae4f8ea7f2e3d3073e645b8871",
+                "4c1f2ab0f1e78d47d011e1f25172096d1ca4e3474aea1d892456ca351f2d934c",
             ),
         ],
     );
@@ -738,19 +738,19 @@ fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
         &[
             (
                 "down",
-                "372bc096c018b32b9f04ccfad3688b81050f28d566187fd5520ea0e0e8706f31",
+                "dc8a27e76230133d85b50fbebfea8a6a19dfa8cfc8551ac8d14414e25543c025",
             ),
             (
                 "up",
-                "dc4bd9c8e7179e5aba69befa1753cc38cf27ab312f6eb750100324c22dac1210",
+                "657d16a666637785d138b0765efda93f7ed4d3c9ea2443b535e2cc8f981c9898",
             ),
             (
                 "right",
-                "d448f7da0d6c01ac5dbc96d87a0cd624355930e4231c84b8e15cc636ae252fc3",
+                "f4524bb48d4b8f00cbd355a9fe5849569a1d63c9a4d3501e3ae3483cdf4837a2",
             ),
             (
                 "left",
-                "0d6c936de57c1a65236ec3b2542e29266cba8dc42ef9edfb80357825e724ce1c",
+                "451f61f673c3daf715db6788f352d39f8b475a3ddb6aaaddcc423faece1142d7",
             ),
         ],
     );
@@ -759,19 +759,19 @@ fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
         &[
             (
                 "down",
-                "4cb94019cf049753beed47f311c08b433edcbdf67b2e2ffd11d5a3a5ddc19f23",
+                "bc0403755fc166dcdca8651686836a779b8433a8826a7f4b9b969a6a1d2fa6e7",
             ),
             (
                 "up",
-                "43c34cd2f9a5254c2c22ab2f5e559481994ac038986f01480fd2b8e7d8bcd09b",
+                "81edd44ce003d594b03e08577b3cb97827cbaae38a32dfe63dc40c1fed421635",
             ),
             (
                 "right",
-                "2381a03b2944d7cf5098d2300127a780270edb63f057dc0fd6fd8f3c37c6840c",
+                "420298ccf80317a78634c0986ac0a5aabd3c381e986a0927c5439cb18f8e188e",
             ),
             (
                 "left",
-                "e14dbedd8807b5789dc31a213671a6d8f2817d2d91dc5900ed95462d420f1b07",
+                "6ac87588e44afac992c1b912b348fa64a4185f4fc9643fdad8fa0872f881068c",
             ),
         ],
     );
@@ -780,19 +780,19 @@ fn elk_hierarchy_routing_continues_the_ordering_random_stream() {
         &[
             (
                 "down",
-                "3e5f4e76e3fe62505f8b7eec208b6be23a4b3033cce7a0f3c321e29945e37d5b",
+                "5573c1e94a3d0eb596c9b9960efd2dbecf3b90ac4884a4fdbdd95616d525e06e",
             ),
             (
                 "up",
-                "5f78288adef3744e547a10bb3fd39f72b93d0ac216b31558c6da2d1e0197e74f",
+                "a0b6400ebc98f2e1693c85f92bca9965b772769d9dd07fb77cc30211872bbdf8",
             ),
             (
                 "right",
-                "b151d5659b6f7481c138cc62fd4f846d24173349e678db557d50074ecdf90cdd",
+                "fe2c151c630acee927c6da3c048b1cf088b09c44ff916f6190c83931b852ff0d",
             ),
             (
                 "left",
-                "aeffce910e28c0cc00cb947e01edaa20fdf08bd54f66cd910e7c40b6b4689d50",
+                "9ebdd3a6698858a2d2f874de6c1f9ad31d7825a548a73aa60e838e1c6c41454a",
             ),
         ],
     );
@@ -809,19 +809,19 @@ fn elk_compound_content_bounds_preserve_negative_coordinate_extents() {
         &[
             (
                 "down",
-                "f3ba0713aa74d44f1730e9058c4a4c6abd7b623bdb99c3c9792b612095f690ad",
+                "d5ae9f83434ad2544f3a93de0003f139628f9acec996fc667635828f47329fc3",
             ),
             (
                 "up",
-                "a1449668724dd1b7ef3d5ba8c1acb1c25460157f36c041ae0bd2810d84c70a7e",
+                "552975efca3783fa3c4c112a92d7f1d744758fc901b0a3f1396d8de5c0ec8a23",
             ),
             (
                 "right",
-                "581f2fcc2478672a0e5d768f8edfd7218952a5449ef34c40ca117685e5b205b7",
+                "4b230935e967ba656de002c313e76b4c8c069c3a4e51f04057436691d24e9e85",
             ),
             (
                 "left",
-                "0c7fb50f47b3255eab0a09963506145578f2a1bb3847079b9e877d32d8959885",
+                "6bcbac2e9e321b5eccc0fbe602f835f3c7f39c034a9c42187eae4e755a5055b8",
             ),
         ],
     );
@@ -830,19 +830,19 @@ fn elk_compound_content_bounds_preserve_negative_coordinate_extents() {
         &[
             (
                 "down",
-                "c700eec881956039475456aac468e1c1167b32865979d2decb9948a4bd4992ab",
+                "fa01ea4771dd03abc2d13baaded2c0c8133cc2488b1a148a86c064cda38bc955",
             ),
             (
                 "up",
-                "c4146fe0b8cbb39f387751681a453c96aaf6a004fa6e5410dd588ea96bd5a013",
+                "5e0438cf9e26b76c62db0a3ea3b71cacabbfe252b1c607c1aba1c0a8735a77d0",
             ),
             (
                 "right",
-                "66cadb532fd7478069c81b4443ed6ca0a5867ac6aa418d9c131749487c08a6e3",
+                "b3db5739f33435346a55fc5634eb11c09483ba8173a6f0e13839a1f083379a93",
             ),
             (
                 "left",
-                "3ae96030909d7414b68074b1bbfb29523b418094064631d6647aec5f207c1958",
+                "a344e778847e92ed9d1ddc878b27bb0f9c4178c3aa750046315a72b3c958a88a",
             ),
         ],
     );
@@ -851,19 +851,19 @@ fn elk_compound_content_bounds_preserve_negative_coordinate_extents() {
         &[
             (
                 "down",
-                "d16fa6dcc46723ab4955ebebcd5afe5740cebc4baabc89442b3dd9fc6f31b63c",
+                "513b8afc91772eb1b3bfbc24bf6ccefb4afaf691272d1f2cc07a03d6c2483045",
             ),
             (
                 "up",
-                "1eac7c77353da15067cf3131c81c7c8ce8a3437c970fc06145f19e268baa25f8",
+                "518b0b8152bf0a27e144cbc0aa190fd877feb06e857170425a73484f6bbaf010",
             ),
             (
                 "right",
-                "54778b2771dc40e73ffbffd4792f7f36bd321761172ebf93f0a6691e2d2e57af",
+                "f295a58130abb2c9558d598e7f8539f91e510fc90083cb80bdf41850429009a6",
             ),
             (
                 "left",
-                "05b688ae22fd103c650e0ef968c00f9813ce7a78f81e9b3c94a146f914c65e63",
+                "746b2aac321d2983ee3194a97e49285bd4eff9f44fe010889820780d43c64e70",
             ),
         ],
     );
@@ -872,19 +872,19 @@ fn elk_compound_content_bounds_preserve_negative_coordinate_extents() {
         &[
             (
                 "down",
-                "1af9bd3cac6ceb76341cf7ffdaa02e009e4c335c61039ae9cd0f60f856ca17fa",
+                "3e8a4081d4bc51e4800fe7eb39dff31cf3c1d2ef6d93821684ac0ab45e233cd0",
             ),
             (
                 "up",
-                "9d9ae01eddf84ddbfb40014399996495a5e092f74f632cdc305a262ca52cbf79",
+                "4520d6bfc6002c064df2a4507dc4387397221baeba1ef1c983ad0d3655f7d16a",
             ),
             (
                 "right",
-                "1d15382c86dbf3b53646e6557fdae0d0ffd940d8f28cce571727a1d1a7c529ae",
+                "603b4401f561f15a0bd3f25bf2df7bb3edecabbf302ae52fd22eae26597c2c44",
             ),
             (
                 "left",
-                "ff07cfd8256dadb374a2abb0b1aad15bc384b78e89ed19a299c9f66f878c00e9",
+                "df4a9b87666e011ffe5a7bc90ec52d372a481832d500fbaf046f7cd834ad5944",
             ),
         ],
     );

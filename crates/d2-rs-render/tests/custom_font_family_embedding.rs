@@ -21,9 +21,12 @@ fn regular_face(font_family: &str, custom_fonts: CustomFonts) -> String {
         ..Default::default()
     };
     let svg = String::from_utf8(target.render_flat_svg(&options).unwrap()).unwrap();
-    let start = svg.find("-font-regular;\n\tsrc: url(\"").unwrap();
-    let end = start + svg[start..].find("\");").unwrap();
-    svg[start..end].to_owned()
+    let start = svg.find("-font-regular").unwrap();
+    let rest = &svg[start..];
+    let rest = &rest[rest.find("url(").unwrap() + 4..];
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    let end = rest.find(['"', ')']).unwrap();
+    rest[..end].to_owned()
 }
 
 #[test]

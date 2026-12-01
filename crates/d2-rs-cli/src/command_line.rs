@@ -5,7 +5,7 @@
 use d2_rs_core::stable_sort::StableSort;
 
 /// D2 release implemented by this CLI, as reported by d2cli.Run.
-pub const CLI_VERSION: &str = "v0.10.0\n";
+pub const CLI_VERSION: &str = "v0.10.1\n";
 
 #[derive(Clone)]
 struct Flag {

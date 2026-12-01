@@ -483,7 +483,7 @@ pub fn decode(encoded: Option<String>) -> String {
 /// Returns the pinned D2 compatibility version represented by this package.
 #[wasm_bindgen]
 pub fn version() -> String {
-    "v0.10.0".to_owned()
+    "v0.10.1".to_owned()
 }
 
 /// Returns the JavaScript binding build marker. Release automation can replace
@@ -6273,8 +6273,9 @@ outer: { a; b; a -> b }
         assert!(output.contains("<g class=\"YQ==\">"));
         assert!(output.contains("<g class=\"Yg==\">"));
         assert!(output.contains("<g class=\"KGEgLSZndDsgYilbMF0=\">"));
-        assert!(output.contains("id=\"mk-d2-3951373038-3488378134\""));
-        assert!(output.contains("marker-end=\"url(#mk-d2-3951373038-3488378134)\""));
+        // d2svg.arrowheadMarkerID compact form (v0.10.1): trim "d2-", base 36, trailing "_".
+        assert!(output.contains("id=\"mk-3951373038-1low1sm_\""));
+        assert!(output.contains("marker-end=\"url(#mk-3951373038-1low1sm_)\""));
         assert!(output.contains("mask=\"url(#d2-3951373038)\""));
         assert!(output.contains("<mask id=\"d2-3951373038\""));
     }

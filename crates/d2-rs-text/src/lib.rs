@@ -7,6 +7,7 @@
 //! The `oracle-fixtures` feature compiles tests that read regenerated Go-oracle
 //! artifacts.
 pub mod assets;
+mod brotli_fast;
 pub mod code;
 pub mod d2fonts;
 pub mod font_subset;
@@ -19,6 +20,7 @@ pub mod subset_font;
 #[doc(hidden)]
 pub mod uniseg;
 pub mod woff;
+mod woff2;
 pub mod xml;
 
 pub mod markdown_measure;

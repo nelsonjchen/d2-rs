@@ -335,17 +335,10 @@ fn linear_direction(direction: &str) -> (String, String, String, String) {
         return (xs.into(), ys.into(), xe.into(), ye.into());
     }
     if let Some(angle) = direction.strip_suffix("deg") {
-        if let Some(angle) = d2_rs_core::parse_d2_float(angle.trim()) {
-            let svg_angle = (90.0 - angle) * (std::f64::consts::PI / 180.0);
-            // Go ARM64 fuses x1f + 50*cos(a) and y1f + 50*sin(a).
-            let x2 = 50.0f64.mul_add(super::geo::gomath::cos(svg_angle), 50.0);
-            let y2 = 50.0f64.mul_add(super::geo::gomath::sin(svg_angle), 50.0);
-            return (
-                "50.00%".into(),
-                "50.00%".into(),
-                format!("{x2:.2}%"),
-                format!("{y2:.2}%"),
-            );
+        if let Some(degrees) = d2_rs_core::parse_d2_float(angle.trim()).filter(|v| v.is_finite()) {
+            let [x1, y1, x2, y2] = d2_rs_render::color::degree_gradient_endpoints(degrees);
+            let percent = |v: f64| format!("{:.2}%", v * 100.0);
+            return (percent(x1), percent(y1), percent(x2), percent(y2));
         }
     }
     ("0%".into(), "0%".into(), "0%".into(), "100%".into())

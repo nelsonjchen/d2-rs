@@ -293,7 +293,7 @@ fn animated_document_from_stdin_writes_one_svg_to_stdout() {
     assert!(output.status.success(), "{output:?}");
     let svg = String::from_utf8(output.stdout).unwrap();
     assert!(svg.starts_with("<?xml"));
-    assert!(svg.contains("d2Version=\"v0.10.0\""));
+    assert!(svg.contains("d2Version=\"v0.10.1\""));
     assert_eq!(svg.matches("animation: d2Transition-").count(), 2);
 
     let empty = run_animation(&[], "-", "-", Some("layers: {one: {}}"));

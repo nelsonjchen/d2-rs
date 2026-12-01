@@ -210,13 +210,18 @@ pub(crate) fn full_woff(face: &[u8]) -> Result<Vec<u8>, Sfnt2WoffError> {
 
 /// `SubsetWOFF`: compact a TrueType face for SVG, then encode it without
 /// the legacy sync flush between writing each table and closing its stream.
-pub(crate) fn subset_woff(face: &[u8], chars: &str) -> Result<Vec<u8>, Sfnt2WoffError> {
+/// `bundled` is `bundledfont.Is(face)`.
+pub(crate) fn subset_woff(
+    face: &[u8],
+    chars: &str,
+    bundled: bool,
+) -> Result<Vec<u8>, Sfnt2WoffError> {
     match face.get(..4) {
         Some(b"\0\x01\0\0" | b"true") => {}
         _ => return Err(Sfnt2WoffError::Malformed),
     }
-    let subset =
-        crate::subset_font::compact_cut_font(face, chars).ok_or(Sfnt2WoffError::Malformed)?;
+    let subset = crate::subset_font::compact_cut_font(face, chars, bundled)
+        .ok_or(Sfnt2WoffError::Malformed)?;
     sfnt2woff_with(&subset, |table| compress_table_mode(table, true))
 }
 
