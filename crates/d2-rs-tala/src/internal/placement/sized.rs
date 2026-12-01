@@ -1905,7 +1905,8 @@ impl<'a> SizedOptimizer<'a> {
                     receiver,
                     canonical,
                     point,
-                    guard.context().stable_sized_owner(),
+                    self.cell_size,
+                    reuse_frame_validation,
                 );
                 #[allow(unused_mut)]
                 let mut verified = None;

@@ -29,6 +29,8 @@ pub(super) fn supports_handoffs(input: &Graph) -> bool {
         input.explicit_direction,
         Some(Direction::Right | Direction::Left)
     ) || input.root_hierarchy
+        || crate::source_root::has_non_rectangular_shape(input)
+        || crate::source_root::has_authored_dimensions(input)
         || input.root_object.as_ref().is_some_and(|root| {
             root.shape != ShapeKind::Rectangle || root.fixed_width || root.fixed_height
         })
@@ -462,7 +464,7 @@ mod tests {
     use crate::{Edge, EdgeArrows, Node, Size};
 
     #[test]
-    fn handoff_admission_respects_authored_hierarchy_shapes() {
+    fn handoff_admission_respects_authored_root_and_panel_constraints() {
         // Pinned Go TestHandoffFallbacks checks both source shape guards.
         let mut graph = Graph::with_direction(Direction::Right);
         let mut add_node = |name, parent| {
@@ -501,5 +503,19 @@ mod tests {
         graph.node_mut(target).unwrap().force_hierarchy = true;
         let panel_admitted = supports_handoffs(&graph);
         assert_eq!((root_admitted, panel_admitted), (false, false));
+        graph.node_mut(target).unwrap().force_hierarchy = false;
+
+        for attributes in [
+            serde_json::json!({"width": {"value": "0"}}),
+            serde_json::json!({"height": {"value": "500"}}),
+            serde_json::json!({"shape": {"value": "circle"}}),
+        ] {
+            graph.source_root = Some(serde_json::json!({"attributes": attributes}));
+            assert!(!supports_handoffs(&graph), "{attributes}");
+        }
+        graph.source_root = Some(serde_json::json!({
+            "attributes": {"shape": {"value": "rectangle"}, "width": null, "height": null}
+        }));
+        assert!(supports_handoffs(&graph));
     }
 }

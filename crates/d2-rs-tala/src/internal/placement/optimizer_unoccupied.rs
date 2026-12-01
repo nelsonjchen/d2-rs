@@ -64,65 +64,34 @@ struct ScanEntry {
 #[derive(Debug, Default)]
 pub(super) struct UnoccupiedScratch {
     entries: Vec<ScanEntry>,
-    // Rounded proposal -> (occupied, units of its stepped check), for the
-    // proposals outside the dense window.
-    memo: std::collections::HashMap<(u64, u64), (bool, u64), CellKeyBuild>,
+    // Both consumers use this memo and the dense window. Only their work
+    // charges differ when overlap is checked with a self exception.
+    memo: std::collections::HashMap<(u64, u64), PointAnswer, CellKeyBuild>,
+    size: crate::Size,
+    edge_units: u64,
     grid: PointGrid,
     // The rounded Y of each offset row of one ring point.
     rows: Vec<LatticeValue>,
     inserted: Vec<(u64, u64)>,
     // The node, receiver and spatial-index generation the scan table
-    // describes (optimizer_unoccupied.go preparedFor), and move-to-best's
-    // can_move answers for it: point -> (occupied, units with no exceptions).
+    // describes (optimizer_unoccupied.go preparedFor).
     prepared: Option<(NodeId, OwnerGraphId, u64)>,
-    can_move: std::collections::HashMap<(u64, u64), (bool, u64), CellKeyBuild>,
 }
 
-/// does_overlap's full scan with no exceptions for `node` placed at `p`,
-/// after is_occupied's step: the answer and the units the stepped check
-/// charges (optimizer_unoccupied.go scan, `units`).
-fn scan_without_exceptions(
-    entries: &mut [ScanEntry],
-    owner: &ArenaGraph,
-    node: NodeId,
-    size: crate::Size,
-    edge_units: u64,
-    p: Point,
-) -> (bool, u64) {
-    let right = p.x + size.width;
-    let bottom = p.y + size.height;
-    let mut units = 1u64;
-    for entry in entries {
-        units += 1;
-        if entry.kind != ScanKind::Placed {
-            continue;
-        }
-        if p.x > entry.reach_right
-            || right + 500. < entry.position.x
-            || p.y > entry.reach_bottom
-            || bottom + 500. < entry.position.y
-        {
-            continue;
-        }
-        units += edge_units;
-        let orientation =
-            owner.sized_box_orientation((p, size), (entry.position, entry.size)) as usize;
-        let bit = 1u16 << orientation;
-        if entry.known & bit == 0 {
-            entry.delta[orientation] =
-                owner_spacing_delta_at(owner, node, entry.node, p, Some(entry.position));
-            entry.known |= bit;
-        }
-        let delta = entry.delta[orientation];
-        if p.x < entry.right + delta
-            && right + delta > entry.position.x
-            && p.y < entry.bottom + delta
-            && bottom + delta > entry.position.y
-        {
-            return (true, units);
-        }
-    }
-    (false, units)
+/// A point's overlap result and charge with no exceptions. The nearest
+/// open position search adds one unit for each visited member other than self
+/// to account for its one-element exception slice.
+#[derive(Clone, Copy, Debug)]
+struct PointAnswer {
+    units: u64,
+    exceptions: u16,
+    occupied: bool,
+}
+
+struct OccupancyLookup<'a> {
+    slots: &'a std::collections::HashMap<(u64, u64), Occupied, CellKeyBuild>,
+    generation: u64,
+    node_count: usize,
 }
 
 /// optimizer_unoccupied.go optimizerLatticeValue: a rounded coordinate
@@ -145,6 +114,7 @@ const VALUE_LIMIT: f64 = (1u64 << 52) as f64;
 struct PointCell {
     units: u32,
     generation: u32,
+    exceptions: u16,
     occupied: bool,
 }
 
@@ -206,14 +176,12 @@ impl PointGrid {
 }
 
 struct CountedWalk<'a> {
-    index: &'a OptimizerSpatialIndex,
+    occupancy: OccupancyLookup<'a>,
     owner: &'a ArenaGraph,
     scratch: &'a mut UnoccupiedScratch,
     checked: &'a mut Option<CheckedOffsets>,
     node: NodeId,
     size: crate::Size,
-    edge_units: u64,
-    node_count: usize,
     p: Point,
     cell: f64,
     origin: Option<Point>,
@@ -287,74 +255,8 @@ impl CountedWalk<'_> {
         Some(false)
     }
 
-    /// does_overlap's full scan with exceptions [node], after is_occupied's
-    /// step: the answer and the units the stepped check charges.
-    fn scan(&mut self, p: Point) -> (bool, u64) {
-        let (width, height) = (self.size.width, self.size.height);
-        let right = p.x + width;
-        let bottom = p.y + height;
-        let mut units = 1u64;
-        for entry in &mut self.scratch.entries {
-            // The member step; then, for every other member, its exception.
-            units += 1;
-            match entry.kind {
-                ScanKind::Own => continue,
-                ScanKind::Unplaced => {
-                    units += 1;
-                    continue;
-                }
-                ScanKind::Placed => units += 1,
-            }
-            if p.x > entry.reach_right
-                || right + 500. < entry.position.x
-                || p.y > entry.reach_bottom
-                || bottom + 500. < entry.position.y
-            {
-                continue;
-            }
-            units += self.edge_units;
-            let orientation = self
-                .owner
-                .sized_box_orientation((p, self.size), (entry.position, entry.size))
-                as usize;
-            let bit = 1u16 << orientation;
-            if entry.known & bit == 0 {
-                entry.delta[orientation] =
-                    owner_spacing_delta_at(self.owner, self.node, entry.node, p, Some(entry.position));
-                entry.known |= bit;
-            }
-            let delta = entry.delta[orientation];
-            if p.x < entry.right + delta
-                && right + delta > entry.position.x
-                && p.y < entry.bottom + delta
-                && bottom + delta > entry.position.y
-            {
-                return (true, units);
-            }
-        }
-        (false, units)
-    }
-
-    /// The answer for a finite rounded proposal: from the occupancy table,
-    /// or the full scan. None where the stepped check takes a path this walk
-    /// does not model.
-    fn evaluate(&mut self, proposed: Point) -> Option<(bool, u64)> {
-        let index = self.index;
-        let occupant = index
-            .occupied
-            .get(&key(proposed))
-            .filter(|e| e.generation == index.generation)
-            .map(|e| e.graph_index < self.node_count);
-        match occupant {
-            Some(true) => Some((true, 1)),
-            // is_occupied would fail on a stale occupancy entry.
-            Some(false) => None,
-            None => Some(self.scan(proposed)),
-        }
-    }
-
-    /// point_occupied for the rounded proposal (x, y): the dense window when
-    /// its lattice cell is inside it, the hash memo otherwise.
+    /// Occupancy at a rounded proposal, including the nearest search's
+    /// one-element exception slice in its work charge.
     fn occupied(&mut self, x: LatticeValue, y: LatticeValue) -> Option<bool> {
         let proposed = Point {
             x: x.value,
@@ -369,34 +271,18 @@ impl CountedWalk<'_> {
         if !proposed.x.is_finite() || !proposed.y.is_finite() {
             return None;
         }
-        let answer = if let Some(cell) = self.scratch.grid.index(x.lattice, y.lattice) {
-            let generation = self.scratch.grid.generation;
-            let known = self.scratch.grid.cells[cell];
-            if known.generation == generation {
-                (known.occupied, u64::from(known.units))
-            } else {
-                let answer = self.evaluate(proposed)?;
-                if let Ok(units) = u32::try_from(answer.1) {
-                    self.scratch.grid.cells[cell] = PointCell {
-                        units,
-                        generation,
-                        occupied: answer.0,
-                    };
-                }
-                answer
-            }
-        } else {
-            let point_key = key(proposed);
-            if let Some(&answer) = self.scratch.memo.get(&point_key) {
-                answer
-            } else {
-                let answer = self.evaluate(proposed)?;
-                self.scratch.memo.insert(point_key, answer);
-                answer
-            }
-        };
-        self.units += answer.1;
-        Some(answer.0)
+        let answer = self.scratch.point_answer(
+            self.owner,
+            self.node,
+            &self.occupancy,
+            proposed,
+            Point {
+                x: x.lattice,
+                y: y.lattice,
+            },
+        )?;
+        self.units += answer.units + u64::from(answer.exceptions);
+        Some(answer.occupied)
     }
 
     /// find_unoccupied without the guard.
@@ -512,12 +398,20 @@ impl CountedWalk<'_> {
 impl UnoccupiedScratch {
     /// Snapshot the receiver's members for `node`. False where the stepped
     /// scan would stop with an error or take the indexed path.
-    fn build(&mut self, owner: &ArenaGraph, receiver: OwnerGraphId, node: NodeId, count: usize) -> bool {
+    fn build(
+        &mut self,
+        owner: &ArenaGraph,
+        receiver: OwnerGraphId,
+        node: NodeId,
+        count: usize,
+    ) -> bool {
         self.entries.clear();
         self.memo.clear();
         self.inserted.clear();
         self.prepared = None;
-        self.can_move.clear();
+        self.grid.reset(0, 0, 0, 0);
+        self.size = owner.nodes[node.0 as usize].rect.size;
+        self.edge_units = owner.owner_node_incident_count(node) as u64;
         let Ok(header) = owner.owner_graph_members_read(receiver) else {
             return false;
         };
@@ -550,6 +444,110 @@ impl UnoccupiedScratch {
             });
         }
         true
+    }
+
+    /// Read an already-visited lattice point or hash entry, or evaluate and
+    /// record it once in the same memo for both search and movement.
+    fn point_answer(
+        &mut self,
+        owner: &ArenaGraph,
+        node: NodeId,
+        occupancy: &OccupancyLookup<'_>,
+        point: Point,
+        lattice: Point,
+    ) -> Option<PointAnswer> {
+        if let Some(cell) = self.grid.index(lattice.x, lattice.y) {
+            let known = self.grid.cells[cell];
+            let generation = self.grid.generation;
+            if known.generation == generation {
+                return Some(PointAnswer {
+                    units: u64::from(known.units),
+                    exceptions: known.exceptions,
+                    occupied: known.occupied,
+                });
+            }
+            let answer = self.evaluate(owner, node, occupancy, point, key(point))?;
+            if let Ok(units) = u32::try_from(answer.units) {
+                self.grid.cells[cell] = PointCell {
+                    units,
+                    generation,
+                    exceptions: answer.exceptions,
+                    occupied: answer.occupied,
+                };
+            }
+            return Some(answer);
+        }
+        let point_key = key(point);
+        if let Some(&answer) = self.memo.get(&point_key) {
+            return Some(answer);
+        }
+        let answer = self.evaluate(owner, node, occupancy, point, point_key)?;
+        self.memo.insert(point_key, answer);
+        Some(answer)
+    }
+
+    fn evaluate(
+        &mut self,
+        owner: &ArenaGraph,
+        node: NodeId,
+        occupancy: &OccupancyLookup<'_>,
+        point: Point,
+        point_key: (u64, u64),
+    ) -> Option<PointAnswer> {
+        let mut answer = PointAnswer {
+            units: 1,
+            exceptions: 0,
+            occupied: false,
+        };
+        if let Some(entry) = occupancy
+            .slots
+            .get(&point_key)
+            .filter(|entry| entry.generation == occupancy.generation)
+        {
+            answer.occupied = true;
+            // A stale occupancy entry is an error in the stepped check.
+            return (entry.graph_index < occupancy.node_count).then_some(answer);
+        }
+        let right = point.x + self.size.width;
+        let bottom = point.y + self.size.height;
+        let reach_right = right + 500.;
+        let reach_bottom = bottom + 500.;
+        for entry in &mut self.entries {
+            answer.units += 1;
+            if entry.kind == ScanKind::Own {
+                continue;
+            }
+            // build bounds the member count to 10,000.
+            answer.exceptions += 1;
+            if entry.kind == ScanKind::Unplaced
+                || point.x > entry.reach_right
+                || reach_right < entry.position.x
+                || point.y > entry.reach_bottom
+                || reach_bottom < entry.position.y
+            {
+                continue;
+            }
+            answer.units += self.edge_units;
+            let orientation = owner
+                .sized_box_orientation((point, self.size), (entry.position, entry.size))
+                as usize;
+            let bit = 1u16 << orientation;
+            if entry.known & bit == 0 {
+                entry.delta[orientation] =
+                    owner_spacing_delta_at(owner, node, entry.node, point, Some(entry.position));
+                entry.known |= bit;
+            }
+            let delta = entry.delta[orientation];
+            if point.x < entry.right + delta
+                && right + delta > entry.position.x
+                && point.y < entry.bottom + delta
+                && bottom + delta > entry.position.y
+            {
+                answer.occupied = true;
+                break;
+            }
+        }
+        Some(answer)
     }
 }
 
@@ -589,14 +587,16 @@ impl OptimizerSpatialIndex {
         let shared: &ArenaGraph = owner;
         let outcome = if scratch.build(shared, receiver, node, self.node_count) {
             let mut walk = CountedWalk {
-                index: self,
+                occupancy: OccupancyLookup {
+                    slots: &self.occupied,
+                    generation: self.generation,
+                    node_count: self.node_count,
+                },
                 owner: shared,
+                size: scratch.size,
                 scratch: &mut scratch,
                 checked: &mut *checked,
                 node,
-                size: shared.nodes[node.0 as usize].rect.size,
-                edge_units: shared.owner_node_incident_count(node) as u64,
-                node_count: self.node_count,
                 p: point.get(),
                 cell,
                 origin,
@@ -660,10 +660,11 @@ impl OptimizerSpatialIndex {
         receiver: OwnerGraphId,
         node: NodeId,
         point: Point,
+        cell: f64,
         stable: bool,
     ) -> Option<(bool, u64)> {
         if !stable
-            || owner.topology_node_owner(node).is_none()
+            || owner.topology_node_owner(node) != Some(receiver)
             || self.graph != owner.topology_arena_id().map(|arena| (arena, receiver))
             || !self.occupancy_usable
             || self.spatial_usable
@@ -688,43 +689,39 @@ impl OptimizerSpatialIndex {
         {
             return None;
         }
-        let mut scratch = std::mem::take(&mut self.unoccupied);
+        let scratch = &mut self.unoccupied;
         if scratch.prepared != Some((node, receiver, self.generation)) {
             if !scratch.build(owner, receiver, node, self.node_count) {
-                self.unoccupied = scratch;
                 return None;
             }
             scratch.prepared = Some((node, receiver, self.generation));
         }
-        let point_key = key(point);
-        let answer = if let Some(&answer) = scratch.can_move.get(&point_key) {
-            Some(answer)
-        } else {
-            let occupant = self
-                .occupied
-                .get(&point_key)
-                .filter(|e| e.generation == self.generation)
-                .map(|e| e.graph_index < self.node_count);
-            let answer = match occupant {
-                Some(true) => Some((true, 1)),
-                // is_occupied would fail on a stale occupancy entry.
-                Some(false) => None,
-                None => Some(scan_without_exceptions(
-                    &mut scratch.entries,
-                    owner,
-                    node,
-                    owner.nodes[node.0 as usize].rect.size,
-                    owner.owner_node_incident_count(node) as u64,
-                    point,
-                )),
-            };
-            if let Some(answer) = answer {
-                scratch.can_move.insert(point_key, answer);
-            }
-            answer
+        // Recover lattice coordinates only for an exact rounded point.
+        // Anything else uses the same normalized bit key as occupancy.
+        let mut lattice = Point {
+            x: f64::NAN,
+            y: f64::NAN,
         };
-        self.unoccupied = scratch;
-        answer.map(|(occupied, units)| (!occupied, units))
+        if scratch.grid.width != 0 {
+            let rx = point.x / cell;
+            let ry = point.y / cell;
+            if rx == rx.trunc()
+                && ry == ry.trunc()
+                && point.x.abs() < VALUE_LIMIT
+                && point.y.abs() < VALUE_LIMIT
+                && rx * cell == point.x
+                && ry * cell == point.y
+            {
+                lattice = Point { x: rx, y: ry };
+            }
+        }
+        let occupancy = OccupancyLookup {
+            slots: &self.occupied,
+            generation: self.generation,
+            node_count: self.node_count,
+        };
+        let answer = scratch.point_answer(owner, node, &occupancy, point, lattice)?;
+        Some((!answer.occupied, answer.units))
     }
 }
 
@@ -864,5 +861,67 @@ mod unoccupied_tests {
             }
         }
         assert!(failures >= 5, "budget failures exercised: {failures}");
+    }
+
+    #[test]
+    fn counted_candidates_reuse_search_points_with_their_own_work_charge() {
+        let context = SearchContext {
+            stable: true,
+            polls: Cell::new(0),
+        };
+        let mut owner = crowded();
+        let mut index = OptimizerSpatialIndex::default();
+        let mut guard = OptimizationWorkGuard::new(Some(&context), "unoccupied", u64::MAX).unwrap();
+        let receiver = OwnerGraphId(0);
+        let node = NodeId(0);
+        let cell = 10.;
+        index.rebuild(&mut owner, receiver, &mut guard).unwrap();
+        index
+            .closest_distance(
+                &mut owner,
+                receiver,
+                Some(node),
+                Some(&Point { x: 50., y: 40. }),
+                cell,
+                None,
+                true,
+                &mut None,
+                &mut guard,
+            )
+            .unwrap();
+        let grid = &index.unoccupied.grid;
+        let points = grid
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.generation == grid.generation && entry.exceptions > 0)
+            .map(|(i, entry)| {
+                let (x, y) = (i as i64 % grid.width, i as i64 / grid.width);
+                let point = Point {
+                    x: (grid.base_x + x) as f64 * cell,
+                    y: (grid.base_y + y) as f64 * cell,
+                };
+                (point, !entry.occupied, u64::from(entry.units))
+            })
+            .collect::<Vec<_>>();
+        assert!(points.iter().any(|&(_, allowed, _)| allowed));
+        assert!(points.iter().any(|&(_, allowed, _)| !allowed));
+
+        // Compare occupied and open proposals that already have a search
+        // charge including the self exception. The move omits that charge.
+        for (point, allowed, units) in points {
+            assert_eq!(
+                index.counted_can_move(&owner, receiver, node, point, cell, true),
+                Some((allowed, units)),
+            );
+            let before = guard.used();
+            assert_eq!(
+                index
+                    .can_move(&mut owner, receiver, Some(node), Some(&point), &mut guard)
+                    .unwrap(),
+                allowed,
+            );
+            assert_eq!(guard.used() - before, units);
+        }
     }
 }

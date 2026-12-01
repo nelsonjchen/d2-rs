@@ -1999,10 +1999,10 @@ fn has_compactable_ranks(graph: &ArenaGraph, cancellation: Option<&CancellationT
 
 /// centered_branches.go considerCenteredBranches: the D2 graph's own gate.
 fn centered_branches_eligible(input: &Graph) -> bool {
-    if input
-        .root_object
-        .as_deref()
-        .is_some_and(|root| root.fixed_width || root.fixed_height || root.declared_size.is_some())
+    if crate::source_root::has_authored_dimensions(input)
+        || input.root_object.as_deref().is_some_and(|root| {
+            root.fixed_width || root.fixed_height || root.declared_size.is_some()
+        })
         || input.root_grid_rows.is_some()
         || input.root_grid_columns.is_some()
         || input.nodes.len() > 64
@@ -2020,6 +2020,37 @@ fn centered_branches_eligible(input: &Graph) -> bool {
             && node.grid_rows.is_none()
             && node.grid_columns.is_none()
     })
+}
+
+#[cfg(test)]
+#[test]
+fn centered_branch_admission_respects_authored_canvas_dimensions() {
+    let mut input = Graph::default();
+    let nodes = ["A", "short", "one", "two", "three", "Z"].map(|name| {
+        let mut node = crate::Node::new(name, Size::default());
+        node.d2_tala_attributes = Some(Default::default());
+        input.add_node(node)
+    });
+    let [a, short, one, two, three, z] = nodes;
+    for (source, target) in [
+        (a, short),
+        (short, z),
+        (a, one),
+        (one, two),
+        (two, three),
+        (three, z),
+    ] {
+        input.add_edge(crate::Edge { source, target });
+    }
+    assert!(centered_branches_eligible(&input));
+
+    for attributes in [
+        serde_json::json!({"width": {"value": "1450"}}),
+        serde_json::json!({"height": {"value": "0"}}),
+    ] {
+        input.source_root = Some(serde_json::json!({"attributes": attributes}));
+        assert!(!centered_branches_eligible(&input), "{attributes}");
+    }
 }
 
 /// handoffs.go considerHandoffs: the two panels composed into parallel rows.

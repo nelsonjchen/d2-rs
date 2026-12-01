@@ -182,10 +182,6 @@ fn set(value: Option<&String>) -> bool {
     value.is_some()
 }
 
-fn source_root_attributes(graph: &Graph) -> Option<&serde_json::Value> {
-    graph.source_root.as_ref()?.get("attributes")
-}
-
 /// The D2 attribute part of `groupBoardSupported` (board_groups.go) with
 /// `supportsRefinementStyles` (selected_routes.go).
 fn group_styles_supported(
@@ -193,9 +189,7 @@ fn group_styles_supported(
     styles: &BTreeMap<NodeId, SourceNodeStyle>,
     parents: &std::collections::BTreeSet<NodeId>,
 ) -> bool {
-    if source_root_attributes(graph)
-        .and_then(|attrs| attrs["shape"]["value"].as_str())
-        .is_some_and(|shape| !matches!(shape, "" | "rectangle"))
+    if crate::source_root::has_non_rectangular_shape(graph)
         || graph
             .root_object
             .as_ref()
@@ -264,8 +258,7 @@ pub fn continuity_board(
         && !graph.root_sequence_diagram
         && graph.root_grid_rows.is_none()
         && graph.root_grid_columns.is_none()
-        && !source_root_attributes(graph)
-            .is_some_and(|attrs| !attrs["width"].is_null() || !attrs["height"].is_null())
+        && !crate::source_root::has_authored_dimensions(graph)
         && graph.root_object.as_ref().is_none_or(|root| {
             root.locked_position.is_none()
                 && root.d2_near_key.is_none()
