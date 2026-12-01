@@ -1185,6 +1185,10 @@ pub(super) struct ArenaEdge {
     pub reversed_for_layout: bool,
     /// Edge.D2ID != nil: translated from an input edge, not synthesized.
     pub d2: bool,
+    /// Painted moving-connection footprint. A zero footprint keeps the
+    /// three-pixel route label. Omitted from Debug so diagnostic output
+    /// stays on the pre-v0.10.1 field list.
+    pub moving_icon: d2_rs_core::connection_icon::StoredMovingIcon,
 }
 
 // Debug keeps the declaration order this struct had before its fields were

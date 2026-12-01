@@ -3629,6 +3629,34 @@ fn finish_selected_layout(
             }
         }
     }
+    // arrow_turn_room.go: after sibling fans, open a tight triangle approach
+    // that runs between two ranked siblings. Cancellation fails the layout.
+    // A rejected drawing leaves the incumbent.
+    let arrow_turns = refine_routes
+        && with_cancellation(cancellation, || {
+            routing::open_hierarchy_arrow_turns(&mut winner.value.graph)
+        })?;
+    if arrow_turns {
+        let graph = &winner.value.graph;
+        let result = &mut winner.value.result;
+        for &id in &graph.node_order {
+            let node = &graph.nodes[id.0 as usize];
+            if let Some(bounds) = result.boxes.get_mut(&node.input_id)
+                && let Some(origin) = graph.position(id)
+            {
+                bounds.origin = origin;
+                bounds.size = node.rect.size;
+            }
+        }
+        for edge in graph.member_edges() {
+            if let Some(route) = result.routes.get_mut(&edge.input_id) {
+                let points = edge.route.read();
+                if route.as_slice() != &*points {
+                    *route = points.clone();
+                }
+            }
+        }
+    }
     if routes_refined
         || moved_tile.is_some()
         || framed.is_some()
@@ -3637,6 +3665,7 @@ fn finish_selected_layout(
         || !slot_nodes.is_empty()
         || centered
         || sibling_fans
+        || arrow_turns
     {
         winner.value.result.report.score = evaluation::evaluate_layout(
             input,

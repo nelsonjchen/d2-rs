@@ -79,7 +79,7 @@ pub(super) fn visibility_corners(graph: &Graph) -> Option<BTreeMap<NodeId, f64>>
     for (id, _) in graph.edges() {
         if graph.edge_arrowhead_declarations(id).source.is_some()
             || graph.edge_arrowhead_declarations(id).target.is_some()
-            || graph.edge_icon(id).is_some()
+            || graph.connection_icon(id).has_icon()
             || graph.edge_tooltip(id).is_some()
             || graph.edge_link(id).is_some()
         {

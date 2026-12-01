@@ -106,6 +106,8 @@ pub(super) fn build_compound_proxy(
             },
         );
         input.set_edge_label(id, edge.label.clone());
+        input.set_tala_edge_reversed(id, edge.reversed_for_layout);
+        input.set_tala_moving_icon(id, edge.moving_icon);
         interfaces.push(CompoundInterface {
             from,
             to,

@@ -192,6 +192,7 @@ impl super::ArenaGraph {
             min_height: 0.0,
             reversed_for_layout: false,
             d2: false,
+            moving_icon: Default::default(),
         });
         self.owner_graph_view(owner)
             .expect("Graph.Connect receiver")

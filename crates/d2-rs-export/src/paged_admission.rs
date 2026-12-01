@@ -461,6 +461,7 @@ impl GifBoard {
             &frame,
             resources,
             minimum_bounds,
+            true,
         )
         .map_err(GifBoardPlanError::Scene)?;
         validate_gif_frame_dimensions(document.logical_width, document.logical_height)
@@ -562,7 +563,7 @@ impl VideoBoard {
         let resources = Resources::with_fonts(None)?;
         let frame = video_frame_options();
         let document =
-            build_target_document(target.0, options, sketch, 1, &frame, &resources, None)?;
+            build_target_document(target.0, options, sketch, 1, &frame, &resources, None, true)?;
         Ok(Self { document, frame })
     }
 
@@ -624,7 +625,9 @@ fn build_document(
     if transparent_root {
         diagram.root.fill = "transparent".into();
     }
-    build_target_document(diagram, options, sketch, count, frame, resources, None)
+    build_target_document(
+        diagram, options, sketch, count, frame, resources, None, true,
+    )
 }
 
 fn target_diagram(
@@ -653,6 +656,7 @@ fn target_diagram(
     Ok(diagram)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_target_document(
     mut diagram: d2_rs_target::Diagram,
     options: &RenderOptions,
@@ -661,6 +665,7 @@ fn build_target_document(
     frame: &FrameOptions,
     resources: &Resources,
     minimum_bounds: Option<[i64; 4]>,
+    appendix: bool,
 ) -> Result<d2_rs_raster::SceneDocument, ExportError> {
     let divide = |value: i64| (value / count).max(1);
     apply_custom_fonts(&mut diagram, &options.custom_fonts)?;
@@ -693,7 +698,7 @@ fn build_target_document(
                 max_regions: divide(65536).min(4096),
                 max_string_bytes: divide(64 << 20).min(1 << 20),
             },
-            appendix: true,
+            appendix,
             assets: Some(scene::AssetOptions {
                 resolver_impl: Some(resources.gif_images.clone().unwrap_or_else(|| {
                     Arc::new(AcquiredImages {
@@ -741,6 +746,93 @@ fn build_target_document(
         minimum_bounds,
     )
     .map_err(|error| ExportError::Render(error.to_string()))
+}
+
+/// A native video scene and the colors used outside its artwork.
+pub struct VideoScene {
+    pub document: d2_rs_raster::SceneDocument,
+    pub matte: [u8; 4],
+    pub footer: [u8; 4],
+    pub animated: bool,
+}
+
+/// Reuses acquired assets and font fallback state across a video export.
+pub struct VideoSceneBuilder {
+    options: RenderOptions,
+    resources: Resources,
+    scratch: Vec<u8>,
+    sketch: bool,
+    scene_divisor: usize,
+}
+
+impl VideoSceneBuilder {
+    pub fn new(
+        mut options: RenderOptions,
+        sketch: bool,
+        builds: usize,
+    ) -> Result<Self, ExportError> {
+        options.scale = None;
+        Ok(Self {
+            resources: Resources::for_gif(&options)?,
+            options,
+            scratch: Vec::new(),
+            sketch,
+            scene_divisor: builds.div_ceil(64).max(1),
+        })
+    }
+
+    pub fn frame_options(paints: usize) -> FrameOptions {
+        let mut frame = gif_frame_options(paints.div_ceil(64));
+        frame.max_pixels = 4096 * 2160;
+        frame
+    }
+
+    pub fn build(
+        &mut self,
+        board: &d2_rs_render::target::TargetDiagram,
+        minimum_bounds: Option<[i64; 4]>,
+    ) -> Result<VideoScene, ExportError> {
+        let target = GifTarget::playback_frame(board, &mut self.scratch)?;
+        let animated = target.is_animated();
+        let options = &self.options;
+        let fill = &target.0.root.fill;
+        let theme = d2_rs_core::theme::palette(options.theme_id.unwrap_or(0));
+        let resolve = |fill: &str| {
+            let paint = options
+                .theme_overrides
+                .get(fill)
+                .map(String::as_str)
+                .or_else(|| {
+                    theme.and_then(|palette| d2_rs_core::theme::resolve_color(palette, fill))
+                })
+                .unwrap_or(fill);
+            d2_rs_math::svg_color::parse_rgba(paint)
+                .filter(|color| color[3] == 255)
+                .unwrap_or([255; 4])
+        };
+        let matte = resolve(fill);
+        let footer = if fill.contains("gradient(") {
+            resolve("N7")
+        } else {
+            matte
+        };
+        let document = build_target_document(
+            target.0,
+            options,
+            self.sketch,
+            self.scene_divisor as i64,
+            &gif_frame_options(self.scene_divisor),
+            &self.resources,
+            minimum_bounds,
+            options.force_appendix,
+        )?;
+        Ok(VideoScene {
+            document,
+            matte,
+            footer,
+            animated,
+        })
+    }
 }
 
 /// d2cli/raster_png_output.go renderPNGToWriter and encodePNGBands: the

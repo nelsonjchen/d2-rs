@@ -11,6 +11,10 @@ use quick_xml::events::Event;
 use super::frame_xml::{self, Element, Namespace, Reader, offset};
 use crate::target::TargetDiagram;
 
+pub(super) fn shape_class(id: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE.encode(super::super::svgtext::escape_text(id))
+}
+
 fn first_grid_frame(root: &TargetDiagram) -> Option<&TargetDiagram> {
     fn visit<'a>(board: &'a TargetDiagram, first: &mut Option<&'a TargetDiagram>, grid: &mut bool) {
         if first.is_none() && !board.is_folder_only {
@@ -30,7 +34,7 @@ fn first_grid_frame(root: &TargetDiagram) -> Option<&TargetDiagram> {
     first.filter(|_| grid)
 }
 
-fn plain_shape(element: &Element<'_>) -> bool {
+pub(super) fn plain_shape(element: &Element<'_>) -> bool {
     element.space == Namespace::None
         && matches!(
             element.name,
@@ -191,8 +195,7 @@ pub(super) fn share(
             && !s.animated
             && !s.shadow
     }) {
-        let class = base64::engine::general_purpose::URL_SAFE
-            .encode(super::super::svgtext::escape_text(&shape.id));
+        let class = shape_class(&shape.id);
         let index = candidates.len();
         candidates.entry(class).or_insert(index);
     }

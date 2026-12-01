@@ -305,10 +305,20 @@ pub(crate) struct TargetConnection {
     icon_position: Option<String>,
     #[serde(rename = "iconBorderRadius", skip_serializing_if = "go_float_is_zero")]
     icon_border_radius: GoFloat,
+    #[serde(rename = "iconShape", skip_serializing_if = "String::is_empty")]
+    icon_shape: String,
+    #[serde(skip)]
+    icon_animation: Option<TargetIconAnimation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     annotation: Option<TargetAnnotation>,
     #[serde(rename = "zIndex")]
     z_index: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TargetIconAnimation {
+    pub(crate) rate: Option<f64>,
+    pub(crate) duration_ms: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]

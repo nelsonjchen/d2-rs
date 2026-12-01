@@ -20,8 +20,24 @@ fn animation_milliseconds(value: &str) -> Option<i64> {
         return (millis >= 0 && millis.checked_mul(NANOS_PER_MILLISECOND).is_some())
             .then_some(millis);
     }
+    let nanos = go_duration_ns(value)?;
+    if nanos < 0 || nanos % NANOS_PER_MILLISECOND != 0 {
+        return None;
+    }
+    if nanos == 0 && value.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
+        // Only a literal zero turns off animation. Go truncates subnanoseconds.
+        return None;
+    }
+    Some(nanos / NANOS_PER_MILLISECOND)
+}
+
+/// Parses a Go duration string into signed nanoseconds.
+pub fn go_duration_ns(value: &str) -> Option<i64> {
     let negative = value.starts_with('-');
     let mut rest = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if rest == "0" {
+        return Some(0);
+    }
     if rest.is_empty() {
         return None;
     }
@@ -56,14 +72,7 @@ fn animation_milliseconds(value: &str) -> Option<i64> {
         }
         nanos = nanos.checked_add(fractional_nanoseconds(fraction, unit))?;
     }
-    if nanos == 0 && value.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
-        // Only a literal zero turns off animation. Go truncates subnanoseconds.
-        return None;
-    }
-    if (negative && nanos != 0) || nanos % NANOS_PER_MILLISECOND != 0 {
-        return None;
-    }
-    Some(nanos / NANOS_PER_MILLISECOND)
+    Some(if negative { -nanos } else { nanos })
 }
 
 /// Match time.leadingFraction and time.ParseDuration's rounding to nanoseconds.
@@ -174,18 +183,18 @@ fn resolve_theme_id(value: &str) -> Result<i64, String> {
 /// values lets native and WASM callers make the same precedence decision.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct DiagramConfig {
+    /// Optional override for the animation progress footer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_progress: Option<bool>,
+    /// Optional color for the completed part of the progress footer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_progress_color: Option<String>,
     /// Animation interval in whole milliseconds. Zero disables animation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animate_interval: Option<i64>,
     /// Step transition duration in whole milliseconds, from the diagram root.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animate_duration: Option<i64>,
-    /// Whether the playback progress track is enabled in source.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub animate_progress: Option<bool>,
-    /// Solid color for the playback progress track, from the diagram root.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub animate_progress_color: Option<String>,
     /// A positive rendering scale. Automatic sizing leaves this unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,

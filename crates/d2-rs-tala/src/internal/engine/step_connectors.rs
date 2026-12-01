@@ -228,7 +228,7 @@ fn plain_step_connections(input: &Graph) -> bool {
                 && input
                     .edge_label(id)
                     .is_none_or(|label| label.text.is_empty())
-                && input.edge_icon(id).is_none()
+                && !input.connection_icon(id).has_icon()
                 && input.edge_link(id).is_none()
                 && input.edge_tooltip(id).is_none()
                 && input

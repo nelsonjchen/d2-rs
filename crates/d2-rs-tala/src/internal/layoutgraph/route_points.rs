@@ -466,6 +466,7 @@ impl super::ArenaEdge {
             min_height,
             reversed_for_layout,
             d2,
+            moving_icon,
         } = self;
         *input_id = saved.input_id;
         *tala_id = saved.tala_id;
@@ -491,6 +492,7 @@ impl super::ArenaEdge {
         *min_height = saved.min_height;
         *reversed_for_layout = saved.reversed_for_layout;
         *d2 = saved.d2;
+        *moving_icon = saved.moving_icon;
     }
 }
 

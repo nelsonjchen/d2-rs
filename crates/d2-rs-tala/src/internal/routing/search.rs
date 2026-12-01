@@ -2905,8 +2905,12 @@ fn generate_route_flavor(
         // is the pure rectangle-border distance.  The ordinary edge-scoring
         // distance additionally includes `distanceBetweenCenters`; that term
         // must not move an edge into or out of this open 20..42 window.
+        // ovg_edge_router.go:1394: a column-bound SQL edge must use the
+        // specified row even when another port is directly across, so the
+        // shortcut that considers every facing port does not run.
         let border_distance = graph.sized_distance_to(edge.from, edge.to);
-        let quick_line = if !overlap
+        let quick_line = if !edge.has_table_column()
+            && !overlap
             && !orientation.is_diagonal()
             && border_distance < 42.0
             && border_distance > 20.0

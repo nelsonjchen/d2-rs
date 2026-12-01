@@ -15,6 +15,7 @@ use crate::internal::nodeshape::ports::shape_port_indices;
 use crate::internal::{ArenaEdge, OwnerGraphId, RoutePoints, labels, quality};
 use crate::{EdgeId, LabelPosition, LayoutError, NodeId, Point, Rect, ShapeKind, Size};
 
+pub(super) mod arrow_turns;
 mod hierarchy_channels;
 pub(super) mod sibling_fans;
 

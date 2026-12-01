@@ -688,7 +688,7 @@ impl StepGroupingInputs {
             let declarations = input.edge_arrowhead_declarations(id);
             let keep_explicit = input.edge_tooltip(id).is_some()
                 || input.edge_link(id).is_some()
-                || input.edge_icon(id).is_some()
+                || input.connection_icon(id).has_icon()
                 || input
                     .target_edge_classes
                     .get(&id)

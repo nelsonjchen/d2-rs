@@ -592,6 +592,9 @@ impl ConnectionGradient {
     pub(super) fn define(&self, out: &mut String, defs: &mut BTreeSet<String>) {
         define_gradient(out, defs, &self.base);
     }
+    pub(super) fn base_id(&self) -> &str {
+        &self.base.id
+    }
 
     pub(super) fn paint(
         &self,

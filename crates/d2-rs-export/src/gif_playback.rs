@@ -22,7 +22,8 @@ struct Camera {
     canvas: Bounds,
 }
 
-struct Cameras {
+/// Shared world-coordinate viewports for related authored and sampled boards.
+pub struct AnimationViewports {
     groups: HashMap<*const TargetDiagram, usize>,
     cameras: Vec<Camera>,
 }
@@ -108,8 +109,8 @@ impl<'a> ScenarioBases<'a> {
     }
 }
 
-impl Cameras {
-    fn new(root: &TargetDiagram, tween_scenarios: bool) -> Self {
+impl AnimationViewports {
+    pub fn new(root: &TargetDiagram, tween_scenarios: bool) -> Self {
         let mut cameras = Self {
             groups: HashMap::new(),
             cameras: Vec::new(),
@@ -178,8 +179,21 @@ impl Cameras {
         }
     }
 
-    fn group(&self, board: &TargetDiagram) -> Option<usize> {
+    pub fn group(&self, board: &TargetDiagram) -> Option<usize> {
         self.groups.get(&(board as *const TargetDiagram)).copied()
+    }
+
+    /// Adds a rendered pose to its viewport's unpadded world bounds.
+    pub fn include(&mut self, board: &TargetDiagram) -> Result<(), String> {
+        if let Some(group) = self.group(board) {
+            let bounds = &mut self.cameras[group].bounds;
+            *bounds = union(*bounds, board.gif_world_bounds()?);
+        }
+        Ok(())
+    }
+
+    pub fn world_bounds(&self, board: &TargetDiagram) -> Option<[i64; 4]> {
+        self.group(board).map(|group| self.cameras[group].bounds)
     }
 }
 
@@ -304,7 +318,7 @@ struct Segment<'a> {
 
 fn timeline<'a>(
     boards: &[&'a TargetDiagram],
-    cameras: &Cameras,
+    cameras: &AnimationViewports,
     interval: i64,
     delays: &mut Vec<u16>,
 ) -> Result<Vec<Segment<'a>>, ExportError> {
@@ -459,9 +473,9 @@ fn render_target_gif_inner(
         .iter()
         .any(|board| board.has_grid_motion() || board.has_layout_continuity());
     let mut cameras = if has_shared_camera {
-        Cameras::new(root, tween_scenarios)
+        AnimationViewports::new(root, tween_scenarios)
     } else {
-        Cameras {
+        AnimationViewports {
             groups: HashMap::new(),
             cameras: Vec::new(),
         }

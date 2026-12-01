@@ -342,28 +342,45 @@ impl TargetConnection {
 
     /// Connection.GetIconPosition.
     pub(crate) fn get_icon_position(&self) -> Option<Point> {
-        self.icon.as_ref()?;
+        if !self.has_static_icon() {
+            return None;
+        }
         self.icon_position_on_route(&self.route_points())
     }
 
+    /// Connection.HasStaticIcon. A moving icon is not a static placement.
+    pub(crate) fn has_static_icon(&self) -> bool {
+        self.icon_animation.is_none() && (self.icon.is_some() || !self.icon_shape.is_empty())
+    }
+
+    /// Connection.IconSize via iconFootprint.
+    pub(crate) fn icon_size(&self) -> i64 {
+        if self.icon.is_some() {
+            return DEFAULT_ICON_SIZE;
+        }
+        match self.icon_shape.as_str() {
+            "triangle" | "diamond" => 16,
+            "square" | "circle" => 10,
+            _ if self.icon_animation.is_some() => 10,
+            _ => DEFAULT_ICON_SIZE,
+        }
+    }
+
     fn icon_position_on_route(&self, route: &[Point]) -> Option<Point> {
-        self.icon.as_ref()?;
+        if !self.has_static_icon() {
+            return None;
+        }
+        let size = self.icon_size() as f64;
         if !self.label.is_empty() {
             if let Some(tl) = self.try_get_label_top_left(route) {
                 return Some(Point::new(
-                    tl.x - CONNECTION_ICON_LABEL_GAP as f64 - DEFAULT_ICON_SIZE as f64,
-                    tl.y + self.label_height as f64 / 2.0 - (DEFAULT_ICON_SIZE / 2) as f64,
+                    tl.x - CONNECTION_ICON_LABEL_GAP as f64 - size,
+                    tl.y + self.label_height as f64 / 2.0 - size / 2.0,
                 ));
             }
         }
         Position::from_string(self.icon_position.as_deref().unwrap_or(""))
-            .try_get_point_on_route(
-                route,
-                self.rendered_stroke_width(),
-                -1.0,
-                DEFAULT_ICON_SIZE as f64,
-                DEFAULT_ICON_SIZE as f64,
-            )
+            .try_get_point_on_route(route, self.rendered_stroke_width(), -1.0, size, size)
             .map(|(point, _)| point)
     }
 
@@ -588,10 +605,11 @@ impl TargetDiagram {
                 y2 = y2.max(tl.y as i64 + c.label_height);
             }
             if let Some(icon) = c.icon_position_on_route(&route) {
+                let size = c.icon_size();
                 x1 = x1.min(icon.x.floor() as i64);
                 y1 = y1.min(icon.y.floor() as i64);
-                x2 = x2.max(icon.x.ceil() as i64 + DEFAULT_ICON_SIZE);
-                y2 = y2.max(icon.y.ceil() as i64 + DEFAULT_ICON_SIZE);
+                x2 = x2.max(icon.x.ceil() as i64 + size);
+                y2 = y2.max(icon.y.ceil() as i64 + size);
             }
             for (is_dst, text) in [(false, &c.src_label), (true, &c.dst_label)] {
                 if let Some(text) = text.as_ref().filter(|text| !text.label.is_empty()) {

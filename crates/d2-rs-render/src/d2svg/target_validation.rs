@@ -120,7 +120,8 @@ pub(crate) fn validate(root: &TargetDiagram) -> Result<(), String> {
 }
 
 fn tween_timing(diagram: &TargetDiagram, path: &str) -> Result<(), String> {
-    const MAX_TWEEN_FRAMES: usize = 120;
+    const MAX_TWEEN_FRAMES: usize =
+        d2_rs_language::compiler::TweenSampling::Display.capacity() as usize;
     const MAX_TWEEN_DURATION_MS: i64 = 600_000;
 
     let frames = diagram.tween_frames.as_deref().unwrap_or_default().len();

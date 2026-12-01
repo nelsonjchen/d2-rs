@@ -1175,6 +1175,24 @@ impl LabelPosition {
                 | Self::OutsideBottomRight
         )
     }
+    /// label.Position.IsEdgePosition. Connection icons may sit on these bands.
+    pub const fn is_edge_position(self) -> bool {
+        matches!(
+            self,
+            Self::OutsideTopLeft
+                | Self::OutsideTopCenter
+                | Self::OutsideTopRight
+                | Self::InsideMiddleLeft
+                | Self::InsideMiddleCenter
+                | Self::InsideMiddleRight
+                | Self::OutsideBottomLeft
+                | Self::OutsideBottomCenter
+                | Self::OutsideBottomRight
+                | Self::UnlockedTop
+                | Self::UnlockedMiddle
+                | Self::UnlockedBottom
+        )
+    }
 
     /// Returns the label position after reversing the direction of its route.
     ///
@@ -1624,6 +1642,10 @@ pub struct Graph {
     /// authored source-only arrow. Missing entries are false.
     #[serde(skip)]
     pub tala_edge_reversed: Vec<bool>,
+    /// TALA `Edge.MovingIcon` carried into a projected graph. A zero footprint
+    /// means the adapter computes it from the connection icon.
+    #[serde(skip)]
+    pub tala_moving_icon: Vec<connection_icon::StoredMovingIcon>,
     /// d2graph `IsPartialLayout || RootLevel != 0`: a nested graph, or one
     /// whose surrounding objects were extracted. TALA's post-selection
     /// passes run only for a whole layout.
@@ -2490,6 +2512,8 @@ impl Graph {
         self.edge_icon_border_radii.push(0.0);
         self.edge_icon_shapes.push(None);
         self.edge_icon_animations.push(None);
+        self.tala_moving_icon
+            .push(connection_icon::StoredMovingIcon::default());
         self.edge_is_curves.push(false);
         self.edge_table_columns.push(EdgeTableColumns::default());
         self.edge_routes.push(Vec::new());
@@ -2521,6 +2545,27 @@ impl Graph {
             self.tala_edge_reversed.resize(index + 1, false);
         }
         self.tala_edge_reversed[index] = reversed;
+    }
+
+    /// Records TALA `Edge.MovingIcon` for a projected edge.
+    pub fn set_tala_moving_icon(&mut self, id: EdgeId, icon: connection_icon::StoredMovingIcon) {
+        let index = id.0 as usize;
+        if self.tala_moving_icon.len() <= index {
+            if icon.footprint == connection_icon::MovingFootprint::None {
+                return;
+            }
+            self.tala_moving_icon
+                .resize(index + 1, connection_icon::StoredMovingIcon::default());
+        }
+        self.tala_moving_icon[index] = icon;
+    }
+
+    /// TALA `Edge.MovingIcon` previously stored for `id`.
+    pub fn tala_moving_icon(&self, id: EdgeId) -> connection_icon::StoredMovingIcon {
+        self.tala_moving_icon
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn set_edge_min_dimensions(&mut self, id: EdgeId, width: Option<f64>, height: Option<f64>) {
@@ -2919,6 +2964,24 @@ impl Graph {
             .get(id.0 as usize)
             .copied()
             .unwrap_or(0.0)
+    }
+
+    /// Returns the authored connection-icon shape, when one was supplied.
+    pub fn edge_icon_shape(&self, id: EdgeId) -> Option<&str> {
+        self.edge_icon_shapes
+            .get(id.0 as usize)
+            .and_then(Option::as_deref)
+            .filter(|shape| !shape.is_empty())
+    }
+
+    /// Returns the parsed connection-icon animation, when one was supplied.
+    pub fn edge_icon_animation(
+        &self,
+        id: EdgeId,
+    ) -> Option<&connection_icon::ConnectionIconAnimation> {
+        self.edge_icon_animations
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
     }
 
     /// Returns an edge tooltip, if one was supplied.

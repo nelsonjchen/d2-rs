@@ -1223,7 +1223,7 @@ pub(crate) fn render_text(text: &str, x: f64, height: f64) -> String {
     out
 }
 
-fn base64_class(id: &str) -> String {
+pub(super) fn base64_class(id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE.encode(escape_text(id))
 }
 
@@ -1496,6 +1496,15 @@ pub(crate) fn draw_connection(
             )
             .unwrap();
         }
+    } else if let Some(position) = c.get_icon_position() {
+        let size = c.icon_size() as f64;
+        super::connection_icons::draw_connection_icon(
+            w,
+            c,
+            Point::new(position.x + size / 2.0, position.y + size / 2.0),
+            stroke,
+            theme,
+        );
     }
     let mut label_tl = Point::new(0., 0.);
     let mut label_mask = String::new();
@@ -1511,9 +1520,10 @@ pub(crate) fn draw_connection(
         label_tl.y = label_tl.y.round();
         let mut mask_tl = label_tl;
         let mut width = c.label_width;
-        if c.icon.is_some() {
-            width += CONNECTION_ICON_LABEL_GAP + DEFAULT_ICON_SIZE;
-            mask_tl.x -= (CONNECTION_ICON_LABEL_GAP + DEFAULT_ICON_SIZE) as f64;
+        if c.has_static_icon() {
+            let size = c.icon_size();
+            width += CONNECTION_ICON_LABEL_GAP + size;
+            mask_tl.x -= (CONNECTION_ICON_LABEL_GAP + size) as f64;
         }
         let opacity = if Position::from_string(&c.label_position).is_on_edge() {
             1.0
@@ -1525,15 +1535,11 @@ pub(crate) fn draw_connection(
             .as_ref()
             .map_or(1.0, |caption| caption.opacity.0);
         label_mask = make_label_mask(mask_tl, width, c.label_height, opacity * caption_opacity);
-    } else if c.icon.is_some() {
+    } else if c.has_static_icon() {
         if let Some(position) = c.get_icon_position() {
+            let size = c.icon_size();
             let edge = Position::from_string(c.icon_position.as_deref().unwrap_or("")).is_on_edge();
-            label_mask = make_label_mask(
-                position,
-                DEFAULT_ICON_SIZE,
-                DEFAULT_ICON_SIZE,
-                if edge { 1.0 } else { 0.75 },
-            );
+            label_mask = make_label_mask(position, size, size, if edge { 1.0 } else { 0.75 });
         }
     }
     let crossing = crossing.filter(|effect| !effect.id.is_empty());
@@ -1621,6 +1627,17 @@ pub(crate) fn draw_connection(
     }
     if wrap_crossing {
         w.push_str("</g>");
+    }
+    if c.icon_animation.is_some() {
+        super::connection_icons::draw_moving_connection_icons(
+            w,
+            diagram_hash,
+            c,
+            id_to_shape,
+            stroke,
+            theme,
+            Some(diagram_hash),
+        );
     }
     let motion_caption = c.motion_label.as_ref().filter(|_| !c.label.is_empty());
     if let Some(caption) = motion_caption {

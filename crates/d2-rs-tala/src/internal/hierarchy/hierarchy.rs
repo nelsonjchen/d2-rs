@@ -2463,6 +2463,22 @@ impl Pipeline {
             self.graph.nodes[container.0 as usize].rect.size = self
                 .graph
                 .bin_pack_shape_dimensions_to_fit(container, local_content, padding);
+            // Refit only when the container has siblings in its parent graph.
+            // Those siblings are placed by the binpack relative to the
+            // container's size, and Go's wrapChildren corrects the size
+            // before that placement. Containers without siblings keep the
+            // first fit, matching the label-positions corpus.
+            let has_root_siblings = self.graph.containers.iter().any(|(parent, kids)| {
+                parent.is_none() && kids.contains(&container) && kids.len() > 1
+            });
+            if has_root_siblings {
+                let refit_padding = self.graph.shape_fit_padding(container);
+                if refit_padding != padding {
+                    self.graph.nodes[container.0 as usize].rect.size = self
+                        .graph
+                        .bin_pack_shape_dimensions_to_fit(container, local_content, refit_padding);
+                }
+            }
             crate::internal::pipeline::trace_placement_state(
                 "after-fit-size",
                 &fit_trace_root,

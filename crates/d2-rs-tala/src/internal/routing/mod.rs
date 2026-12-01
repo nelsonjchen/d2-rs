@@ -327,6 +327,7 @@ pub(super) use search::route_edges_with_cancellation;
 pub(super) use search::{
     initialize_standalone_routing_costs, route_edges, route_edges_with_cancellation_and_aggregate,
 };
+pub(super) use selected_routes::arrow_turns::open as open_hierarchy_arrow_turns;
 pub(super) use selected_routes::sibling_fans::refine as refine_sibling_fans;
 pub(super) use selected_routes::{
     has_arrow, preserves_shared_shafts, refine_crowded_tree_face, refine_selected_routes,

@@ -158,6 +158,103 @@ pub struct RenderOptions {
     pub custom_fonts: d2_rs_text::d2fonts::CustomFonts,
 }
 
+/// Resolved playback settings for an animated SVG.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvgPlaybackOptions {
+    pub show_progress: bool,
+    pub progress_color: String,
+    /// The entry diagram's transition duration when rendering a selected subtree.
+    pub layer_duration_ms: Option<i64>,
+}
+/// One linked-layer camera move on the video display clock.
+///
+/// `from` and `to` are playback-frame indices. The portal is in the enclosing
+/// board's authored coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoLayerLeg {
+    pub from: usize,
+    pub to: usize,
+    pub inward: bool,
+    pub portal_x: i64,
+    pub portal_y: i64,
+    pub portal_width: i64,
+    pub portal_height: i64,
+}
+
+/// The camera route leaving one exact board, including waypoint holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoLayerRoute {
+    pub legs: Vec<VideoLayerLeg>,
+    pub pullback: bool,
+}
+
+impl VideoLayerRoute {
+    pub fn duration_ms(&self, movement_ms: i64) -> i64 {
+        target::d2svg::animate::video_route_duration_ms(self.legs.len(), movement_ms)
+    }
+
+    /// `(leg index, local progress)` for a non-pullback route.
+    pub fn sample(&self, movement_ms: i64, elapsed_ms: f64) -> (usize, f64) {
+        target::d2svg::animate::video_route_sample(self.legs.len(), movement_ms, elapsed_ms)
+    }
+
+    /// `(leg index, local progress)` for an all-outward pullback.
+    pub fn pullback_at(&self, progress: f64) -> (usize, f64) {
+        target::d2svg::animate::video_pullback_position(self.legs.len(), progress)
+    }
+}
+
+/// Parent or child camera transform in canvas pixels. `blur` is output pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoCameraPose {
+    pub scale: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub opacity: f64,
+    pub blur: f64,
+}
+
+/// Routes between consecutive exact boards. Tween destinations are skipped.
+/// The wrap from the last board back to the first is not included.
+pub fn video_layer_departures(
+    root: &target::TargetDiagram,
+    frames: &[target::playback::PlaybackFrame<'_>],
+    board_path: &[String],
+) -> Vec<Option<VideoLayerRoute>> {
+    target::d2svg::animate::video_layer_departures(root, frames, board_path)
+}
+
+/// Return portal used when a longer clip repeats the tour.
+/// `None` when the first board has tween frames or no linked route exists.
+pub fn video_layer_return_route(
+    root: &target::TargetDiagram,
+    frames: &[target::playback::PlaybackFrame<'_>],
+    board_path: &[String],
+) -> Option<VideoLayerRoute> {
+    target::d2svg::animate::video_layer_return_route(root, frames, board_path)
+}
+
+/// Enclosing and inner poses for one projected portal. Canvas origin is zero.
+pub fn video_zoom_poses(
+    portal: (i64, i64, i64, i64),
+    inward: bool,
+    canvas: (i64, i64),
+    progress: f64,
+) -> (VideoCameraPose, VideoCameraPose) {
+    target::d2svg::animate::video_zoom_poses(portal, inward, canvas, progress)
+}
+
+/// Pullback poses. Empty neighbors are the first and last boards of the route.
+pub fn video_pullback_poses(
+    canvas: (i64, i64),
+    previous: Option<(i64, i64, i64, i64)>,
+    portal: (i64, i64, i64, i64),
+    next: Option<(i64, i64, i64, i64)>,
+    local: f64,
+) -> (VideoCameraPose, VideoCameraPose) {
+    target::d2svg::animate::video_pullback_poses(canvas, previous, portal, next, local)
+}
+
 /// Compiled root settings included in the target hash. Only the duration
 /// includes the compilation override. Render-only overrides are separate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -3299,6 +3396,14 @@ struct HashShape {
     target_accents: Option<SourceTargetAccents>,
 }
 
+#[derive(Clone, Serialize)]
+struct HashIconAnimation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate: Option<f64>,
+    #[serde(rename = "durationMs", skip_serializing_if = "i64_is_zero")]
+    duration_ms: i64,
+}
+
 #[derive(Serialize)]
 struct HashConnection {
     id: String,
@@ -3357,6 +3462,10 @@ struct HashConnection {
     icon_position: Option<String>,
     #[serde(rename = "iconBorderRadius", skip_serializing_if = "go_float_is_zero")]
     icon_border_radius: GoFloat,
+    #[serde(rename = "iconShape", skip_serializing_if = "Option::is_none")]
+    icon_shape: Option<String>,
+    #[serde(rename = "iconAnimation", skip_serializing_if = "Option::is_none")]
+    icon_animation: Option<HashIconAnimation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     annotation: Option<HashAnnotation>,
     #[serde(rename = "zIndex")]
@@ -4293,6 +4402,19 @@ fn target_hash_connection(
         .edge_icons
         .get(id.0 as usize)
         .and_then(Option::as_deref);
+    let mut icon_shape = graph.edge_icon_shape(id).map(str::to_owned);
+    let icon_animation = graph
+        .edge_icon_animation(id)
+        .cloned()
+        .map(|anim| HashIconAnimation {
+            rate: anim.rate,
+            duration_ms: anim.duration_ms,
+        });
+    // ExportIcon defaults a moving icon with no URL and no shape to a circle.
+    if icon_animation.is_some() && icon.is_none() && icon_shape.is_none() {
+        icon_shape = Some("circle".to_owned());
+    }
+    let icon_artwork = icon.is_some() || icon_shape.is_some();
     let source_arrow = target_arrow_name(graph, id, false);
     let target_arrow = target_arrow_name(graph, id, true);
     let rules = target_theme_rules(graph);
@@ -4403,7 +4525,7 @@ fn target_hash_connection(
         animated: parse_hash_bool(style.animated.as_deref()),
         tooltip: graph.edge_tooltip(id).unwrap_or_default().to_owned(),
         icon: parse_hash_url(icon),
-        icon_position: icon.map(|_| {
+        icon_position: icon_artwork.then(|| {
             graph
                 .edge_icon_position(id)
                 .unwrap_or(LabelPosition::InsideMiddleCenter)
@@ -4411,6 +4533,8 @@ fn target_hash_connection(
                 .to_owned()
         }),
         icon_border_radius: GoFloat(graph.edge_icon_border_radius(id)),
+        icon_shape,
+        icon_animation,
         annotation: graph
             .edge_annotation(id)
             .and_then(|annotation| hash_annotation(annotation, "trace")),
@@ -4515,6 +4639,8 @@ fn target_hash_lifelines(
                 animated: false,
                 tooltip: String::new(),
                 icon: None,
+                icon_shape: None,
+                icon_animation: None,
                 annotation: None,
                 z_index: 1,
             }
@@ -5190,6 +5316,38 @@ pub fn sampled_target_tree(
     graphs: Vec<(String, target::transitions::TransitionGraph)>,
     transitions: Option<BoardTransitions>,
 ) -> Result<target::TargetDiagram, String> {
+    sampled_target_tree_with(
+        root_path,
+        frames,
+        graphs,
+        transitions,
+        d2_rs_language::compiler::TweenSampling::Legacy,
+    )
+}
+
+/// Assemble the target tree with the display clock for post-layout samples.
+pub fn sampled_display_target_tree(
+    root_path: &str,
+    frames: &[(String, Vec<u8>, bool)],
+    graphs: Vec<(String, target::transitions::TransitionGraph)>,
+    transitions: Option<BoardTransitions>,
+) -> Result<target::TargetDiagram, String> {
+    sampled_target_tree_with(
+        root_path,
+        frames,
+        graphs,
+        transitions,
+        d2_rs_language::compiler::TweenSampling::Display,
+    )
+}
+
+fn sampled_target_tree_with(
+    root_path: &str,
+    frames: &[(String, Vec<u8>, bool)],
+    graphs: Vec<(String, target::transitions::TransitionGraph)>,
+    transitions: Option<BoardTransitions>,
+    sampling: d2_rs_language::compiler::TweenSampling,
+) -> Result<target::TargetDiagram, String> {
     let json = target_diagram_tree_json(root_path, frames)?;
     let mut diagram = target::TargetDiagram::decode_json(&json)
         .map_err(|error| error.to_string())?
@@ -5215,11 +5373,14 @@ pub fn sampled_target_tree(
             target::transitions::TransitionGraph::tree(&root_parts, boards).unwrap_or_default();
         if let Some(transitions) = transitions {
             diagram.validate_render_target()?;
-            target::transitions::sample_board_transitions_with_fonts(
+            target::transitions::sample_board_transitions_with_timing(
                 &mut diagram,
                 &graph,
-                transitions.duration_ms,
-                target::transitions::MAX_RENDER_TARGET_BOARDS,
+                target::transitions::TransitionTiming {
+                    duration: transitions.duration_ms,
+                    board_limit: target::transitions::MAX_RENDER_TARGET_BOARDS,
+                    sampling,
+                },
                 transitions.sketch,
                 transitions.structural,
                 &transitions.custom_fonts,
@@ -5245,6 +5406,50 @@ pub fn render_d2svg_animated_target_with(
         options,
         sketch,
         interval_ms as i64,
+        None,
+        &[],
+        process,
+    )
+}
+
+/// Compose a display timeline with scoped pause rules and a playback footer.
+pub fn render_d2svg_playback_with(
+    diagram: &target::TargetDiagram,
+    options: &RenderOptions,
+    sketch: bool,
+    interval_ms: u64,
+    playback: &SvgPlaybackOptions,
+    process: &mut impl FnMut(Vec<u8>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    render_d2svg_playback_at_path_with(
+        diagram,
+        options,
+        sketch,
+        interval_ms,
+        playback,
+        &[],
+        process,
+    )
+}
+
+/// Compose a display timeline whose selected root has this absolute board
+/// path in the source document, omitting the leading "root".
+pub fn render_d2svg_playback_at_path_with(
+    diagram: &target::TargetDiagram,
+    options: &RenderOptions,
+    sketch: bool,
+    interval_ms: u64,
+    playback: &SvgPlaybackOptions,
+    board_path: &[String],
+    process: &mut impl FnMut(Vec<u8>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    target::d2svg::render_cli_animated_target_with(
+        diagram,
+        options,
+        sketch,
+        interval_ms as i64,
+        Some(playback),
+        board_path,
         process,
     )
 }

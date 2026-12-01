@@ -35,7 +35,8 @@ mod gif_encode;
 mod gif_playback;
 pub use gif_encode::ImageGifEncoder;
 pub use gif_playback::{
-    admit_gif_frames_per_board, render_target_gif, render_target_gif_with_assets,
+    AnimationViewports, admit_gif_frames_per_board, render_target_gif,
+    render_target_gif_with_assets,
 };
 mod gif_progress;
 mod gif_quantize;
@@ -52,7 +53,7 @@ use d2_rs_math::image_svg::svg_asset_codec;
 #[cfg(all(test, feature = "oracle-fixtures"))]
 use d2_rs_math::image_svg::svg_asset_xml;
 pub use document_links::page_fill as document_page_fill;
-pub use paged_admission::{GifBoard, GifFontResources, GifTarget};
+pub use paged_admission::{GifBoard, GifFontResources, GifTarget, VideoScene, VideoSceneBuilder};
 pub use pptx::PptxDocumentProperties;
 mod svg_import;
 

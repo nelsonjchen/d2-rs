@@ -14,6 +14,7 @@ pub(crate) mod svgpath;
 pub(crate) mod animate;
 pub mod color;
 pub mod connection;
+pub(crate) mod connection_icons;
 pub(crate) mod crossing;
 pub(crate) mod element;
 pub(crate) mod fill_patterns;
@@ -172,7 +173,7 @@ pub fn render_cli_animated_with(
     let diagram = TargetDiagram::decode_json(json)
         .map_err(|error| error.to_string())?
         .ok_or("null target diagram")?;
-    render_cli_animated_target_with(&diagram, options, sketch, interval_ms, process)
+    render_cli_animated_target_with(&diagram, options, sketch, interval_ms, None, &[], process)
 }
 
 /// d2cli's animated SVG for an already assembled target tree.
@@ -181,6 +182,8 @@ pub fn render_cli_animated_target_with(
     options: &crate::RenderOptions,
     sketch: bool,
     interval_ms: i64,
+    playback: Option<&crate::SvgPlaybackOptions>,
+    board_path: &[String],
     process: &mut impl FnMut(Vec<u8>) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     let mut opts = cli_opts(options, sketch);
@@ -192,16 +195,23 @@ pub fn render_cli_animated_target_with(
     let timeline = animate::timeline(diagram, interval_ms, true);
     let mut boards = Vec::with_capacity(timeline.len());
     let mut durations = Vec::with_capacity(timeline.len());
-    for (board, duration) in timeline {
+    for frame in &timeline {
+        let board = frame.diagram;
         paint_validation::links(board)?;
         let mut svg = process(render::render_validated(board, &opts)?)?;
         if options.force_appendix {
             svg = self::appendix::append(board, &opts.master_id, &svg, opts.scale, true)?;
         }
         boards.push(svg);
-        durations.push(duration);
+        durations.push(frame.duration_ms);
     }
-    animate::wrap_timed(diagram, &boards, &opts, &durations, true)
+    if let Some(playback) = playback {
+        animate::wrap_timeline(
+            diagram, &boards, &opts, &durations, &timeline, playback, board_path,
+        )
+    } else {
+        animate::wrap_timed(diagram, &boards, &opts, &durations, true)
+    }
 }
 
 /// d2cli RenderOpts from the hydrated CLI render options.
@@ -332,9 +342,14 @@ fn render_wasm_impl(
         }
         let mut boards = Vec::with_capacity(timeline.len());
         let mut durations = Vec::with_capacity(timeline.len());
-        for (board, duration) in timeline {
-            boards.push(single(board, &opts, options.force_appendix, api_errors)?);
-            durations.push(duration);
+        for frame in &timeline {
+            boards.push(single(
+                frame.diagram,
+                &opts,
+                options.force_appendix,
+                api_errors,
+            )?);
+            durations.push(frame.duration_ms);
         }
         // d2wasm.render composes frames with d2animate.WrapTimed, which shares
         // repeated artwork like the CLI (d2js/d2wasm/functions.go:648).

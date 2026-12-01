@@ -343,12 +343,12 @@ fn animated_destination_matches_upstream_cli_exit_status() {
 
 #[test]
 fn authored_animation_timing_and_overrides_reach_svg_playback() {
-    // Pinned d2cli/tween_test.go TestAnimateDurationOverrides.
+    // v0.10.1 d2target.TweenFrameCount samples 80ms at five points, including 60%.
     let source =
         br#"vars: {charge: 100%; d2-config: {animate-duration: 80ms; animate-interval: 100ms}}
 bar: "${charge}"
 steps: {empty: {vars: {charge: 0%}}}"#;
-    for (environment, flags, timing, midpoint) in [
+    for (environment, flags, timing, sampled) in [
         (None, None, 200, true),
         (Some("160"), None, 260, true),
         (Some("0"), Some("--animate-duration=80"), 200, true),
@@ -377,7 +377,7 @@ steps: {empty: {vars: {charge: 0%}}}"#;
         assert!(output.status.success(), "{output:?}");
         let svg = String::from_utf8(output.stdout).unwrap();
         assert!(svg.contains(&format!("{timing}ms steps(1,end) infinite")));
-        assert_eq!(svg.contains(">50%</text>"), midpoint);
+        assert_eq!(svg.contains(">60%</text>"), sampled);
     }
 }
 
@@ -394,7 +394,8 @@ fn sampled_stroke_width_retains_fractional_precision() {
     );
     assert!(result.status.success(), "{result:?}");
     let svg = String::from_utf8(result.stdout).unwrap();
-    assert!(svg.contains("stroke-width:1.5;"));
+    // At the third of five samples, v0.10.1 emits 1.4px in its motion track.
+    assert!(svg.contains("stroke-width:1.4;") || svg.contains("stroke-width:1.4px"));
 }
 
 #[test]
@@ -411,7 +412,245 @@ fn quoted_variable_stroke_width_keeps_its_sample_residual() {
     );
     assert!(result.status.success(), "{result:?}");
     let svg = String::from_utf8(result.stdout).unwrap();
-    assert!(svg.contains("stroke-width:0.5;"));
+    assert!(svg.contains("stroke-width:0.4;"));
+}
+
+#[test]
+fn animated_svg_places_progress_below_the_scaled_artwork() {
+    // v0.10.1 d2animate.TestSVGProgressHeightAtExportSize and TestSVGProgressColor.
+    let source =
+        "a: \"\" {width: 60; height: 40; style.fill: red}\nsteps: {next: {a.style.fill: blue}}";
+    let output = run_animation(
+        &[
+            "--pad=0",
+            "--scale=1.26",
+            "--center",
+            "--animate-progress-color=lime",
+        ],
+        "-",
+        "-",
+        Some(source),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    assert!(svg.contains(r#"viewBox="0 0 79 63" width="79" height="63""#));
+    assert!(svg.contains(r#"width="79" height="53" viewBox="-1 -1 62 42" preserveAspectRatio="xMidYMid meet" data-d2-animation="d2-"#));
+    assert!(svg.contains(r#"d="M0 53h38v18H0zM42 53h37v18H42z""#));
+    assert!(svg.contains(r#"style="fill:lime;animation:d2Progress-"#));
+}
+
+#[test]
+fn animated_svg_linked_subtree_selects_the_authored_step_and_its_footer() {
+    // v0.10.1 d2animate.TestCompiledLinkedLayersZeroZoomWithStepsAndMultiHop.
+    let source = r##"home
+layers."top.level": {
+    style.fill: "#fff"
+    portal: {link: layers.detail.steps.next}
+    outside: {link: root}
+    layers.detail: {
+        style.fill: "#111"
+        item
+        steps.next: {extra; style.fill: "#fff"}
+    }
+}
+"##;
+    let output = run_animation(
+        &[r#"--target=layers."top.level".*"#, "--animate-duration=0"],
+        "-",
+        "-",
+        Some(source),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    let (_, art) = svg.split_once(r#"data-d2-animation=""#).unwrap();
+    let (hash, _) = art.split_once('"').unwrap();
+    let link = format!("d2-layer-link-{hash}-0");
+    assert!(svg.contains(&format!(r##"href="#{link}" xlink:href="#{link}""##)));
+    assert!(svg.contains(r#"href="root" xlink:href="root""#));
+    let target = format!("#{link}:target~*>.d2-layer-{hash}-1");
+    assert!(svg.contains(&format!(
+        "{target}>g{{animation:var(--d2-slot) -500ms infinite;animation-play-state:var(--d2-step-play,running)}}"
+    )));
+    assert!(svg.contains(&format!(
+        "--d2-slot:d2LayerStep-{hash}-2 1000ms steps(1,end);"
+    )));
+    assert!(svg.contains(&format!(r#"<filter id="d2-ink-{hash}-"#)));
+}
+
+#[test]
+fn animated_svg_linked_camera_extends_outgoing_slots() {
+    // v0.10.1 d2animate.TestLayerZoomPlayback and TestCompiledLinkedLayersZeroAndPositiveZoom.
+    let source = r##"vars.d2-config.animate-duration: 400ms
+style.fill: "#fff"
+a: {link: layers.detail}
+layers.detail: {
+    style.fill: "#111"
+    b: {link: root}
+}
+"##;
+    for (duration, viewport, total, cameras) in [
+        ("400", "0 0 72 85", 800, 4),
+        ("40", "0 0 72 85", 400, 4),
+        ("0", "-1 -18 72 85", 400, 0),
+    ] {
+        let flag = format!("--animate-duration={duration}");
+        let output = run_animation(
+            &["--animate-interval=200", "--pad=0", &flag],
+            "-",
+            "-",
+            Some(source),
+        );
+        assert!(output.status.success(), "{output:?}");
+        let svg = String::from_utf8(output.stdout).unwrap();
+        assert!(svg.contains(&format!(
+            r#"class="d2-svg" width="72" height="85" viewBox="{viewport}""#
+        )));
+        assert!(svg.contains(&format!(" {total}ms steps(1,end) infinite")));
+        assert!(svg.contains(&format!(" {total}ms linear infinite")));
+        assert_eq!(svg.matches("@keyframes d2-click-").count(), cameras);
+        assert_eq!(svg.contains("steps(1,jump-end)!important"), cameras > 0);
+        assert_eq!(svg.contains(r#"<filter id="d2-ink-"#), cameras > 0);
+    }
+}
+
+#[test]
+fn animated_svg_linked_camera_pulls_back_through_ancestors() {
+    // v0.10.1 d2animate.PullbackPoses and writeClickZooms.
+    let source = r##"vars.d2-config.animate-duration: 401ms
+style.fill: "#fff"
+a: { link: layers.middle; width: 40; height: 25 }
+extra
+layers.middle: {
+    style.fill: "#111"
+    b: { link: layers.leaf; width: 30; height: 40 }
+    detail
+    layers.leaf: {
+        c: { link: root }
+        more
+        style.fill: "#eee"
+    }
+}
+"##;
+    let output = run_animation(
+        &["--animate-interval=200", "--pad=0"],
+        "-",
+        "-",
+        Some(source),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    assert!(svg.contains("1453ms steps(1,end) infinite"));
+    assert_eq!(svg.matches("@keyframes d2-click-").count(), 7);
+    assert!(svg.contains("var(--d2-click-time,651ms) linear both"));
+    assert!(svg.contains("50%{transform:matrix(1,0,0,1,0,0);opacity:0.55;filter:blur(1.2px);"));
+    assert!(svg.contains("56.25%{transform:matrix(3.328668,0,0,3.328668,-25.697553,-98.968392);"));
+}
+
+#[test]
+fn animated_svg_tween_links_target_authored_boards() {
+    // Go validates the sample against its authored board, and link
+    // destinations always resolve to exact poses.
+    let source = r#"vars.d2-config.animate-duration: 101ms
+a: "" {width: 60; height: 40; link: steps.next; style.fill: red}
+steps: {next: {a: {link: root; style.fill: blue}}}
+"#;
+    let output = run_animation(
+        &["--animate-interval=200", "--pad=0"],
+        "-",
+        "-",
+        Some(source),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    let (_, art) = svg.split_once(r#"data-d2-animation=""#).unwrap();
+    let (hash, _) = art.split_once('"').unwrap();
+    assert_eq!(svg.matches(" href=\"#d2-layer-link-").count(), 9);
+    let select = |id, frame| {
+        format!("#d2-layer-link-{hash}-{id}:target~*>#d2-frame-{hash}-{frame}{{opacity:1")
+    };
+    assert!(svg.contains(&select(0, 8)));
+    for i in 1..=8 {
+        assert!(svg.contains(&select(i, 0)));
+    }
+}
+
+#[test]
+fn animated_svg_compacts_paint_tracks_across_board_changes() {
+    // Go v0.10.1 d2animate/partial_motion.go: use a local clock for each
+    // compatible run and keep the authored replacement as its own hold.
+    let source = r#"vars.d2-config.animate-duration: 101ms
+a: "" {width: 60; height: 40; style.fill: red}
+style.fill: transparent
+steps: {
+    blue: {a.style.fill: blue}
+    swap: {a: null; b: "" {width: 60; height: 40; style.fill: lime}}
+    black: {b.style.fill: black}
+}"#;
+    let result = run_animation(
+        &["--animate-interval=200", "--pad=0"],
+        "-",
+        "-",
+        Some(source),
+    );
+    assert!(result.status.success(), "{result:?}");
+    let svg = String::from_utf8(result.stdout).unwrap();
+    let (_, root) = svg.split_once("data-d2-animation=\"").unwrap();
+    let (hash, _) = root.split_once('"').unwrap();
+    let first = format!("d2Motion-{hash}-step1-1-2");
+    assert!(svg.contains(&format!(
+        "@keyframes {first}-still{{25%{{fill:#ff0000}}37.625%{{fill:#0000ff}}100%{{fill:#0000ff}}}}"
+    )));
+    assert!(svg.contains("26.803571428%{fill:#db0024}"));
+    assert!(svg.contains(&format!(
+        "@keyframes d2MotionBoard-{hash}-9{{0%{{opacity:0}}50%{{opacity:1}}75%,100%{{opacity:0}}}}"
+    )));
+    assert!(svg.contains(&format!(
+        "animation:d2MotionStep-{hash}-10 800ms steps(1,end) infinite"
+    )));
+    assert!(!svg.contains(&format!("@keyframes d2Transition-{hash}-")));
+}
+
+#[test]
+fn sketch_svg_preserves_fractional_display_ticks_after_ink_sampling() {
+    // v0.10.1 d2lib/grid_steps.go keeps seven uniform samples for 101 ms.
+    let source = r#"vars.d2-config.animate-duration: 101ms
+a: "" {width: 60; height: 40; style.fill: red}
+steps: {next: {a.style.fill: blue}}"#;
+    let output = run_animation(
+        &["--animate-interval=200", "--pad=0", "--sketch"],
+        "-",
+        "-",
+        Some(source),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(svg.matches("400ms steps(1,end) infinite").count(), 9);
+    assert!(svg.contains("53.607142857%{clip-path:none}"));
+    assert!(svg.contains("75.25%{clip-path:none}"));
+}
+
+#[test]
+fn animated_svg_eases_dimensions_while_paint_follows_the_display_clock() {
+    // v0.10.1 d2ir/tween_style.go uses cubic travel for shape geometry.
+    let source = r#"vars.d2-config.animate-duration: 100ms
+a: "" {width: 80; height: 60; style: {fill: red; stroke-width: 0}}
+steps: {grow: {a: {width: 296; height: 114; style.fill: blue}}}"#;
+    let output = run_animation(
+        &["--animate-interval=200", "--pad=0"],
+        "-",
+        "-",
+        Some(source),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    for (width, height, fill) in [(84, 61, "#d5002b"), (264, 106, "#5500aa")] {
+        assert!(svg.split("<rect ").any(|part| {
+            part.split_once('>').is_some_and(|(rect, _)| {
+                rect.contains(&format!(r#"width="{width}" height="{height}""#))
+                    && rect.contains(&format!(r#"fill="{fill}""#))
+            })
+        }));
+    }
 }
 
 #[test]

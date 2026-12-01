@@ -171,6 +171,9 @@ fn validate(flag: &Flag, value: &str) -> Result<(), String> {
         "Bool" if flag_boolean(flag, value).is_none() => "must be true or false",
         "Int64" if integer(value, true).is_err() => "must be an integer",
         "Float64" if d2_rs_core::parse_d2_float_result(value).is_err() => "must be a number",
+        "Duration" if d2_rs_language::compiler::go_duration_ns(value).is_none() => {
+            "must be a duration like \"30s\" or \"5m\""
+        }
         "Int64Slice" => {
             for item in value.split(',') {
                 if let Err(reason) = integer(item, true) {
@@ -326,6 +329,7 @@ fn flag_table(flags: &[(&Flag, &String)]) -> String {
                 "String" => " string",
                 "Int64" => " int",
                 "Float64" => " float",
+                "Duration" => " duration",
                 "Int64Slice" => " int64Slice",
                 "StringArray" => " stringArray",
                 _ => "",
@@ -703,6 +707,9 @@ pub fn engine_option(
     let (name, explicit) = argument
         .split_once('=')
         .map_or((argument, None), |(name, value)| (name, Some(value)));
+    if !name.starts_with("dagre-") && !name.starts_with("elk-") {
+        return Ok(None);
+    }
     let Some(flag) = flags()
         .iter()
         .find(|flag| flag.hidden && flag.name == name && flag.kind != "Int64Slice")

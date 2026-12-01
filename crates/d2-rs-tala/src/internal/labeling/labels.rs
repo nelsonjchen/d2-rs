@@ -239,6 +239,30 @@ pub(super) fn edge_label_top_left(
     width: f64,
     height: f64,
 ) -> Option<Point> {
+    // Edge.LabelTopLeft: a moving icon shifts an off-edge caption. On-edge
+    // positions, and every edge without a footprint, keep the three-pixel path.
+    if edge.moving_icon.footprint != d2_rs_core::connection_icon::MovingFootprint::None
+        && !d2_rs_core::connection_icon::position_is_on_edge(position)
+    {
+        let mut route = edge.route.read().clone();
+        let (position, percentage) = if edge.reversed_for_layout {
+            route.reverse();
+            (position.mirrored(), 1.0 - percentage)
+        } else {
+            (position, percentage)
+        };
+        return d2_rs_core::connection_icon::label_top_left(
+            &route,
+            position,
+            edge.moving_icon.stroke_width,
+            percentage,
+            Size { width, height },
+            edge.moving_icon.footprint,
+            edge.moving_icon.border_radius,
+            edge.is_curve,
+            edge.moving_icon.insets,
+        );
+    }
     route_label_top_left(&edge.route.read(), position, percentage, width, height, 3.0)
 }
 
@@ -2780,6 +2804,7 @@ mod tests {
         let edge = ArenaEdge {
             reversed_for_layout: false,
             d2: true,
+            moving_icon: Default::default(),
             invisible: false,
             label_position_fixed: false,
             source_label_positions: Default::default(),
@@ -2835,6 +2860,7 @@ mod tests {
         let edge = ArenaEdge {
             reversed_for_layout: false,
             d2: true,
+            moving_icon: Default::default(),
             invisible: false,
             label_position_fixed: false,
             source_label_positions: Default::default(),
@@ -3205,6 +3231,118 @@ mod tests {
                     height: 21.0,
                 },
             }
+        );
+    }
+
+    #[test]
+    fn moving_icon_caption_follows_painted_footprint() {
+        let mut input = Graph::default();
+        let source = input.add_node(node("source", 40.0, 40.0, ShapeKind::Rectangle));
+        let target = input.add_node(node("target", 40.0, 40.0, ShapeKind::Rectangle));
+        let animated = input.add_edge(Edge { source, target });
+        input.set_edge_label(
+            animated,
+            Some(EdgeLabel {
+                text: "Publish ref".into(),
+                size: Size {
+                    width: 76.0,
+                    height: 22.0,
+                },
+                position: LabelPosition::UnlockedTop,
+                percentage: 0.5,
+            }),
+        );
+        input.set_edge_icon_animation(
+            animated,
+            Some(d2_rs_core::connection_icon::ConnectionIconAnimation {
+                rate: Some(0.0),
+                duration_ms: 0,
+            }),
+        );
+        input.set_edge_icon(animated, Some("ref.svg".into()), None, 0.0);
+        input.set_edge_arrows(
+            animated,
+            crate::EdgeArrows {
+                source: false,
+                target: true,
+            },
+        );
+        input.set_edge_arrowheads(
+            animated,
+            crate::EdgeArrowheads {
+                source: None,
+                target: Some("triangle".into()),
+            },
+        );
+        let bare = input.add_edge(Edge { source, target });
+        input.set_edge_icon_animation(
+            bare,
+            Some(d2_rs_core::connection_icon::ConnectionIconAnimation {
+                rate: Some(0.0),
+                duration_ms: 0,
+            }),
+        );
+        let graph = ArenaGraph::from_input(&input);
+        let route = RoutePoints::literal(&[
+            Point { x: 403.0, y: 188.0 },
+            Point { x: 403.0, y: 233.0 },
+            Point { x: 548.0, y: 233.0 },
+        ]);
+        graph.edge_records[animated.0 as usize]
+            .route
+            .replace(route.clone());
+        let edge = &graph.edge_records[animated.0 as usize];
+        assert_eq!(
+            edge.moving_icon.footprint,
+            d2_rs_core::connection_icon::MovingFootprint::Image
+        );
+        assert_eq!(edge.moving_icon.stroke_width, 2.0);
+        assert_eq!(edge.moving_icon.border_radius, 10.0);
+        assert_eq!(
+            edge.moving_icon.insets,
+            d2_rs_core::connection_icon::endpoint_insets(2.0, 2.0, 2.0, false, true)
+        );
+        assert_eq!(
+            graph.edge_records[bare.0 as usize].moving_icon.footprint,
+            d2_rs_core::connection_icon::MovingFootprint::None
+        );
+        let shifted = edge_label_top_left(edge, LabelPosition::UnlockedTop, 0.5, 76.0, 22.0);
+        let plain = route_label_top_left(
+            &edge.route.read(),
+            LabelPosition::UnlockedTop,
+            0.5,
+            76.0,
+            22.0,
+            3.0,
+        );
+        assert_ne!(shifted, plain);
+        assert_eq!(
+            shifted,
+            d2_rs_core::connection_icon::label_top_left(
+                &edge.route.read(),
+                LabelPosition::UnlockedTop,
+                edge.moving_icon.stroke_width,
+                0.5,
+                Size {
+                    width: 76.0,
+                    height: 22.0,
+                },
+                edge.moving_icon.footprint,
+                edge.moving_icon.border_radius,
+                edge.is_curve,
+                edge.moving_icon.insets,
+            )
+        );
+        assert_eq!(
+            edge_label_top_left(edge, LabelPosition::InsideMiddleCenter, 0.5, 76.0, 22.0),
+            route_label_top_left(
+                &edge.route.read(),
+                LabelPosition::InsideMiddleCenter,
+                0.5,
+                76.0,
+                22.0,
+                3.0,
+            )
         );
     }
 }

@@ -480,6 +480,18 @@ go_struct!(TargetMotionLabel{
     "y" => y: normal,
     "opacity" => opacity: normal,
 });
+go_struct!(TargetAnnotation{
+    "label" => label: normal,
+    "labelwidth" => label_width: normal,
+    "labelheight" => label_height: normal,
+    "shape" => shape: normal,
+    "position" => position: normal,
+    "stroke" => stroke: normal,
+    "fontcolor" => font_color: normal,
+    "members" => members: normal,
+    "cues" => cues: normal,
+});
+
 go_struct!(TargetShape{
     "id" => id: normal,
     "type" => shape_type: normal,
@@ -537,6 +549,7 @@ go_struct!(TargetShape{
     "labelfill" => label_fill: scalar_option,
     "labelposition" => label_position: scalar_option,
     "tooltipposition" => tooltip_position: scalar_option,
+    "annotation" => annotation: normal,
     "zindex" => z_index: normal,
     "level" => level: normal,
     "primaryaccentcolor" => primary_accent_color: normal,
@@ -592,6 +605,7 @@ go_struct!(TargetConnection{
     "icon" => icon: normal,
     "iconposition" => icon_position: scalar_option,
     "iconborderradius" => icon_border_radius: normal,
+    "annotation" => annotation: normal,
     "zindex" => z_index: normal,
 });
 

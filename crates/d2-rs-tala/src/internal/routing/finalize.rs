@@ -181,6 +181,11 @@ fn can_swap(
 ) -> Result<bool, Error> {
     let a = &graph.edge_records[records[first].edge];
     let b = &graph.edge_records[records[second].edge];
+    // A SQL row is part of the authored endpoint, even when both routes
+    // use the same table face.
+    if a.has_table_column() || b.has_table_column() {
+        return Ok(false);
+    }
     if a.from == a.to || b.from == b.to {
         return Ok(false);
     }

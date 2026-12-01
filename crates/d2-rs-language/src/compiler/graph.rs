@@ -465,6 +465,9 @@ fn resolved_link(
     };
     let value = scalar.value.scalar_string();
     let source = scalar.board_link_source.as_deref();
+    // A display sample is absent from board_targets. Validate its links
+    // against the authored owner, as validateBoardLinks does upstream.
+    let board = compiler.graph_tween_owner.unwrap_or(board);
     let kind = super::boards::board_collection_kind(&compiler.arena, board);
     match super::boards::resolve_board_link(compiler, board, kind, &value, source, connection) {
         super::boards::BoardLinkDecision::Keep(text) => Some(text),
@@ -1251,6 +1254,46 @@ fn property_text_inherited(compiler: &Compiler, node: IrNodeId, path: &[&str]) -
         }
         text
     })
+}
+
+pub(super) fn connection_icon_near_message(
+    compiler: &Compiler,
+    edge: IrNodeId,
+) -> Option<&'static str> {
+    let near = property_text_inherited(compiler, edge, &["icon", "near"])?;
+    let position = LabelPosition::from_d2_name(&near);
+    if position == LabelPosition::Unset || position.is_edge_position() {
+        return None;
+    }
+    if property_text_inherited(compiler, edge, &["label"]).is_some_and(|text| !text.is_empty())
+        || property_text_inherited(compiler, edge, &["link"]).is_some_and(|text| !text.is_empty())
+    {
+        return None;
+    }
+    if let IrNode::Edge(edge_node) = compiler.arena.node(edge) {
+        if edge_node.primary.is_some_and(|primary| {
+            matches!(compiler.arena.node(primary), IrNode::Scalar(scalar) if !scalar.value.scalar_string().is_empty())
+        }) {
+            return None;
+        }
+    }
+    if property_text_inherited(compiler, edge, &["icon", "style", "animated"]).is_some_and(
+        |value| {
+            d2_rs_core::connection_icon::parse_connection_icon_animation(&value)
+                .ok()
+                .flatten()
+                .is_some()
+        },
+    ) {
+        return None;
+    }
+    let has_icon = property_text_inherited(compiler, edge, &["icon"])
+        .is_some_and(|text| !text.is_empty())
+        || property_text_inherited(compiler, edge, &["icon", "shape"])
+            .is_some_and(|text| !text.is_empty());
+    has_icon.then_some(
+        "connection icon.near must be a position on the connection, such as center-center or outside-top-center",
+    )
 }
 
 pub(super) fn normalize_language(value: &str) -> String {
@@ -2368,6 +2411,96 @@ group: {\"a.b\" -> target; target <- \"a.b\"}
             );
         }
     }
+
+    #[test]
+    fn connection_icon_class_cadence_and_step_overrides_match_go() {
+        let source = br#"
+vars.cadence: 1.5/s
+classes.emit: {icon.style.animated: ${cadence}}
+a -> b: {class: emit}
+a -> c: {icon: "circle"; icon.style.animated: true; style.animated: true}
+a -> d: {icon.shape: circle}
+a -> e: {icon.style.animated: false}
+a -> f: {icon: "./my icon.svg" {style.border-radius: 8; near: center-left}}
+steps: {
+  stop: {(a -> b)[0].icon.style.animated: 0/s}
+  resume: {(a -> b)[0].icon.style.animated: .25/s}
+  clear: {(a -> c)[0].icon.style.animated: null}
+}
+"#;
+        let parsed = parse("connection-icon-cadence.d2", source, None);
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let (compiler, root) = compile_ir(Shared::new(parsed.map)).unwrap();
+        assert!(compiler.errors.is_empty(), "{:?}", compiler.errors);
+        let root_graph = lower_graph(&compiler, root).unwrap();
+        let edge = |index: u32| d2_rs_core::EdgeId(index);
+        let emit = edge(0);
+        assert_eq!(root_graph.edge_icon(emit), None);
+        assert_eq!(root_graph.edge_icon_shape(emit), None);
+        assert_eq!(
+            root_graph
+                .edge_icon_animation(emit)
+                .and_then(|animation| animation.rate),
+            Some(1.5)
+        );
+        let looping = edge(1);
+        assert_eq!(root_graph.edge_icon(looping), Some("circle"));
+        assert_eq!(root_graph.edge_icon_shape(looping), None);
+        let animation = root_graph.edge_icon_animation(looping).expect("true loop");
+        assert_eq!(animation.rate, None);
+        assert_eq!(animation.duration_ms, 0);
+        assert_eq!(
+            root_graph.edge_style(looping).animated.as_deref(),
+            Some("true")
+        );
+        let circle = edge(2);
+        assert_eq!(root_graph.edge_icon_shape(circle), Some("circle"));
+        assert_eq!(root_graph.edge_icon_animation(circle), None);
+        let off = edge(3);
+        assert_eq!(root_graph.edge_icon(off), None);
+        assert_eq!(root_graph.edge_icon_shape(off), None);
+        assert_eq!(root_graph.edge_icon_animation(off), None);
+        let image = edge(4);
+        assert_eq!(root_graph.edge_icon(image), Some("./my icon.svg"));
+        assert_eq!(root_graph.edge_icon_border_radius(image), 8.0);
+        assert!(root_graph.edge_icon_position(image).is_some());
+        for (path, rate) in [("steps.stop", Some(0.0)), ("steps.resume", Some(0.25))] {
+            let step = crate::compiler::resolve_board_target(&compiler, root, path).unwrap();
+            let graph = lower_graph(&compiler, step).unwrap();
+            let animation = graph
+                .edge_icon_animation(d2_rs_core::EdgeId(0))
+                .unwrap_or_else(|| panic!("{path} lost icon animation"));
+            assert_eq!(animation.rate, rate, "{path}");
+            assert_eq!(graph.edge_icon_shape(d2_rs_core::EdgeId(0)), None);
+        }
+        let clear = crate::compiler::resolve_board_target(&compiler, root, "steps.clear").unwrap();
+        let graph = lower_graph(&compiler, clear).unwrap();
+        assert_eq!(graph.edge_icon(d2_rs_core::EdgeId(1)), Some("circle"));
+        assert_eq!(graph.edge_icon_animation(d2_rs_core::EdgeId(1)), None);
+    }
+
+    #[test]
+    fn inherited_connection_icon_keeps_class_url_style_and_motion() {
+        let source = br#"classes.art: {icon: ./image.svg {style.border-radius: 3}}
+a: {class: art; icon.style.border-radius: 15}
+a -> b: {class: art; icon.style.border-radius: 15; icon.style.animated: 2/s}
+"#;
+        let parsed = parse("inherited-connection-icon.d2", source, None);
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let (compiler, root) = compile_ir(Shared::new(parsed.map)).unwrap();
+        assert!(compiler.errors.is_empty(), "{:?}", compiler.errors);
+        let graph = lower_graph(&compiler, root).unwrap();
+        let edge = d2_rs_core::EdgeId(0);
+        assert_eq!(graph.edge_icon(edge), Some("./image.svg"));
+        assert_eq!(graph.edge_icon_border_radius(edge), 3.0);
+        assert_eq!(graph.edge_icon_shape(edge), None);
+        assert_eq!(
+            graph
+                .edge_icon_animation(edge)
+                .and_then(|animation| animation.rate),
+            Some(2.0)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2801,6 +2934,7 @@ fn canonical_graph_fields(
             let view = property_view.get_or_insert_with(|| Compiler {
                 arena: compiler.arena.fork_storage(),
                 graph_class_root: compiler.graph_class_root,
+                graph_tween_owner: compiler.graph_tween_owner,
                 graph_class_index: compiler.graph_class_index.clone(),
                 graph_context: compiler.graph_context.clone(),
                 ..Default::default()
@@ -5624,6 +5758,7 @@ fn lower_graph_with_projection(
     if compiler.graph_class_root.is_none() {
         let mut view = Compiler {
             arena: compiler.arena.fork_storage(),
+            graph_tween_owner: compiler.tweens.display_owners.get(&root).copied(),
             tween_offsets: compiler.tween_offsets.clone(),
             variable_expansion: compiler.variable_expansion.clone(),
             graph_copies_accounted: std::cell::Cell::new(compiler.graph_copies_accounted.get()),
@@ -6799,9 +6934,29 @@ fn lower_graph_in_class_context(
                 graph.set_edge_annotation(graph_edge, Some(compiled.annotation));
             }
         }
+        // The target keeps an empty icon (url.Parse("")), so raster preflight
+        // still reports it; only a nonempty icon suppresses icon.shape.
+        let icon_text = property_text_inherited(compiler, edge, &["icon"]);
+        let icon = icon_text.as_deref().filter(|text| !text.is_empty());
+        let shape = if icon.is_some() {
+            None
+        } else {
+            property_text_inherited(compiler, edge, &["icon", "shape"])
+                .map(|value| value.to_ascii_lowercase())
+                .filter(|shape| {
+                    matches!(shape.as_str(), "circle" | "square" | "triangle" | "diamond")
+                })
+        };
+        let animation = property_text_inherited(compiler, edge, &["icon", "style", "animated"])
+            .as_deref()
+            .and_then(|value| {
+                d2_rs_core::connection_icon::parse_connection_icon_animation(value)
+                    .ok()
+                    .flatten()
+            });
         graph.set_edge_icon(
             graph_edge,
-            property_text(compiler, edge, &["icon"]),
+            icon_text,
             property_text_inherited(compiler, edge, &["icon-position"])
                 .or_else(|| property_text_inherited(compiler, edge, &["icon", "near"]))
                 .map(|value| LabelPosition::from_d2_name(&value)),
@@ -6810,6 +6965,8 @@ fn lower_graph_in_class_context(
                 .and_then(d2_rs_core::parse_d2_float)
                 .unwrap_or(0.0),
         );
+        graph.set_edge_icon_shape(graph_edge, shape);
+        graph.set_edge_icon_animation(graph_edge, animation);
         // Original compileEdge keeps every reference's ScopeMap/BoardIDA,
         // which can differ from the canonical IR edge owner after `_` paths
         // resolve outward. Group containment follows those declaration scopes.

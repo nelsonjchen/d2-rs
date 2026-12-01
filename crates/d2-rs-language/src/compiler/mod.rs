@@ -58,11 +58,13 @@ pub use boards::{
 };
 pub use compile::{
     CompileContext, CompileError, CompileLimits, CompileOptions, UntranslatedFeature, compile_ir,
-    compile_ir_with_context, compile_ir_with_import_resolver, compile_ir_with_imports,
-    compile_ir_with_limits, compile_ir_with_options, compile_ir_with_source_animation,
+    compile_ir_with_animation_sampling, compile_ir_with_context, compile_ir_with_import_resolver,
+    compile_ir_with_imports, compile_ir_with_limits, compile_ir_with_options,
+    compile_ir_with_source_animation,
 };
 pub use config::{
-    DiagramConfig, extract_config, extract_config_checked, validate_animate_progress_color,
+    DiagramConfig, extract_config, extract_config_checked, go_duration_ns,
+    validate_animate_progress_color,
 };
 use d2_rs_core::{ast::Shared, ir::*};
 pub use fields::{FieldQuery, FieldQueryResult};
@@ -79,7 +81,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use summary::summarize_ir;
 #[cfg(feature = "compiler-trace")]
 pub use trace::KeyTrace;
-pub use tween::{MAX_TWEEN_DURATION_MS, SourceAnimation, StepTween};
+pub use tween::{MAX_TWEEN_DURATION_MS, SourceAnimation, StepTween, TweenSampling};
 
 // d2ast.Keyword canonicalizes only unquoted reserved names. Keep the original
 // AST spelling for identifiers and diagnostics.
@@ -137,6 +139,9 @@ pub struct Compiler {
     // Graph compilation has a board-local class namespace even when an IR
     // composite is shared with a variable definition in an ancestor board.
     pub(crate) graph_class_root: Option<NodeId>,
+    // Validate display-sample links against their authored board while
+    // lowering the sampled graph.
+    graph_tween_owner: Option<NodeId>,
     // Shared only by immutable graph-stage views in one lowering session.
     graph_class_index: std::rc::Rc<std::cell::RefCell<class_index::ClassIndexState>>,
     graph_field_index: std::cell::RefCell<Option<graph_fields::FieldIndex>>,

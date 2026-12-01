@@ -46,6 +46,19 @@ impl MovingFootprint {
     }
 }
 
+/// Painted footprint copied onto a TALA edge.
+///
+/// `stroke_width` is `Connection.RenderedStrokeWidth`. `insets` are
+/// `IconLabelInsets` in authored route order, so a layout that reversed a
+/// source-only arrow can reverse the route before applying them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StoredMovingIcon {
+    pub footprint: MovingFootprint,
+    pub stroke_width: f64,
+    pub border_radius: f64,
+    pub insets: [f64; 2],
+}
+
 /// Parsed `icon.style.animated` value for a connection icon.
 ///
 /// `rate == None` and `duration_ms == 0` is the boolean `true` stream.
@@ -272,6 +285,11 @@ fn on_edge(position: LabelPosition) -> bool {
             | LabelPosition::InsideMiddleRight
             | LabelPosition::UnlockedMiddle
     )
+}
+
+/// `label.Position.IsOnEdge`. On-edge captions are not shifted for a moving icon.
+pub fn position_is_on_edge(position: LabelPosition) -> bool {
+    on_edge(position)
 }
 
 fn route_fraction(position: LabelPosition, percentage: f64) -> Option<f64> {

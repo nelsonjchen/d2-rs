@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use d2_rs_language::compiler::TweenSampling;
+
 use super::{GoFloat, GoSlice, TargetDiagram};
 
 mod grid;
@@ -13,8 +15,6 @@ mod ink;
 mod step_opacity;
 mod structural;
 
-/// d2target.MaxTweenFrames.
-const MAX_TWEEN_FRAMES: usize = 120;
 /// d2lib.maxBoardSampleElements.
 const MAX_BOARD_SAMPLE_ELEMENTS: i64 = 1_000_000;
 /// d2target.MaxRenderTargetBoards.
@@ -22,9 +22,11 @@ pub const MAX_RENDER_TARGET_BOARDS: i64 = 16_384;
 /// d2target.MaxTweenDurationMS.
 const MAX_TWEEN_DURATION_MS: i64 = 600_000;
 
-/// d2target.TweenFrameCount: 25 fps up to the per-transition frame limit.
-fn tween_frame_count(duration_ms: i64) -> usize {
-    MAX_TWEEN_FRAMES.min(((duration_ms + 39) / 40) as usize)
+#[derive(Clone, Copy)]
+pub(crate) struct TransitionTiming {
+    pub duration: i64,
+    pub board_limit: i64,
+    pub sampling: TweenSampling,
 }
 
 /// The facts of one compiled board's d2graph.Graph that the transition
@@ -269,6 +271,28 @@ pub fn sample_board_transitions_with_fonts(
     structural: bool,
     fonts: &d2_rs_text::d2fonts::CustomFonts,
 ) -> Result<(), String> {
+    sample_board_transitions_with_timing(
+        root,
+        graph,
+        TransitionTiming {
+            duration,
+            board_limit,
+            sampling: TweenSampling::Legacy,
+        },
+        sketch,
+        structural,
+        fonts,
+    )
+}
+
+pub(crate) fn sample_board_transitions_with_timing(
+    root: &mut TargetDiagram,
+    graph: &TransitionGraph,
+    timing: TransitionTiming,
+    sketch: bool,
+    structural: bool,
+    fonts: &d2_rs_text::d2fonts::CustomFonts,
+) -> Result<(), String> {
     // d2lib compileBoard records TALA's continued layouts on the targets
     // before any transition is planned.
     fn mark_continuity(root: &mut TargetDiagram, path: &BoardPath, graph: &TransitionGraph) {
@@ -286,15 +310,7 @@ pub fn sample_board_transitions_with_fonts(
     // d2lib compileInput attaches the root Config only after sampling
     // (d2.go:133-148), so a sample copied from the root board has none.
     let config = root.config.take();
-    let result = sample_board_transitions_inner(
-        root,
-        graph,
-        duration,
-        board_limit,
-        sketch,
-        structural,
-        fonts,
-    );
+    let result = sample_board_transitions_inner(root, graph, timing, sketch, structural, fonts);
     root.config = config;
     result
 }
@@ -302,8 +318,7 @@ pub fn sample_board_transitions_with_fonts(
 fn sample_board_transitions_inner(
     root: &mut TargetDiagram,
     graph: &TransitionGraph,
-    duration: i64,
-    board_limit: i64,
+    timing: TransitionTiming,
     sketch: bool,
     structural: bool,
     fonts: &d2_rs_text::d2fonts::CustomFonts,
@@ -317,15 +332,7 @@ fn sample_board_transitions_inner(
         structural,
         &mut step_plans,
     );
-    sample_planned_transitions(
-        root,
-        duration,
-        board_limit,
-        sketch,
-        false,
-        step_plans,
-        fonts,
-    )
+    sample_planned_transitions(root, timing, sketch, false, step_plans, fonts)
 }
 
 /// PrepareSketchTransitions adds pencil samples when a caller enables sketch
@@ -341,8 +348,11 @@ pub fn prepare_sketch_transitions(root: &mut TargetDiagram, duration: i64) -> Re
     root.validate_render_target()?;
     sample_planned_transitions(
         root,
-        duration,
-        MAX_RENDER_TARGET_BOARDS,
+        TransitionTiming {
+            duration,
+            board_limit: MAX_RENDER_TARGET_BOARDS,
+            sampling: TweenSampling::Legacy,
+        },
         true,
         true,
         HashMap::new(),
@@ -439,8 +449,7 @@ fn visit(
 
 fn sample_planned_transitions(
     root: &mut TargetDiagram,
-    duration: i64,
-    board_limit: i64,
+    timing: TransitionTiming,
     sketch: bool,
     pencil_only: bool,
     mut step_plans: HashMap<BoardPath, Plan>,
@@ -451,7 +460,7 @@ fn sample_planned_transitions(
         available: i64,
         previous: Option<BoardPath>,
         step_plans: &'a mut HashMap<BoardPath, Plan>,
-        duration: i64,
+        timing: TransitionTiming,
         sketch: bool,
         pencil_only: bool,
         fonts: &'a d2_rs_text::d2fonts::CustomFonts,
@@ -500,23 +509,29 @@ fn sample_planned_transitions(
             {
                 plan.board = path.clone();
                 let tween_count = board.tween_frame_slice().len();
-                let mut count = tween_count;
-                if plan.from.is_some() {
-                    // Give a short arrival or landing enough distinct samples to
-                    // show its acceleration. The existing per-board and total
-                    // geometry limits still apply when many steps play together.
-                    count = MAX_TWEEN_FRAMES.min(((60 * state.duration + 999) / 1000) as usize);
+                let TransitionTiming {
+                    duration, sampling, ..
+                } = state.timing;
+                let capacity = sampling.capacity();
+                let count = if plan.from.is_some() {
+                    // The older clock also runs structural changes at 60 Hz,
+                    // within its original per-board limit.
+                    TweenSampling::Display
+                        .frame_count(duration as u64)
+                        .min(capacity)
                 } else if plan.ink.is_some() || plan.opacity.is_some() {
-                    count = tween_frame_count(state.duration);
-                }
+                    sampling.frame_count(duration as u64)
+                } else {
+                    tween_count as u64
+                } as usize;
                 if let Some(motion) = &plan.motion {
-                    plan.bounds = motion.sample_boundaries(state.duration, count);
+                    plan.bounds = motion.sample_boundaries(duration, count, sampling);
                 } else {
                     plan.cost = plan.cost.max(frame_elements(board));
                     for frame in board.tween_frame_slice().iter().flatten() {
                         plan.cost = plan.cost.max(frame_elements(frame));
                     }
-                    plan.bounds = ink_boundaries(board, state.duration, count);
+                    plan.bounds = ink_boundaries(board, duration, count, capacity as usize);
                 }
                 state.plans.push(plan);
                 state.available += tween_count as i64;
@@ -534,10 +549,10 @@ fn sample_planned_transitions(
     }
     let mut state = Walk {
         plans: Vec::new(),
-        available: board_limit,
+        available: timing.board_limit,
         previous: None,
         step_plans: &mut step_plans,
-        duration,
+        timing,
         sketch,
         pencil_only,
         fonts,
@@ -552,13 +567,14 @@ fn sample_planned_transitions(
         return Ok(());
     }
     if available < plans.len() as i64 {
+        let board_limit = timing.board_limit;
         return Err(format!(
             "animation needs at least one sample per transition within the limit of {board_limit} total boards"
         ));
     }
     fit_board_samples(&mut plans, available, MAX_BOARD_SAMPLE_ELEMENTS)?;
     for plan in &plans {
-        sample_plan(root, plan, duration);
+        sample_plan(root, plan, timing);
     }
     Ok(())
 }
@@ -566,7 +582,7 @@ fn sample_planned_transitions(
 /// Keep both the pencil schedule and the timing of any precompiled grid moves.
 /// If their union exceeds the per-board budget, reserve half the sample slots
 /// for pencil strokes across the duration and spread the rest over grid events.
-fn ink_boundaries(board: &TargetDiagram, duration: i64, count: usize) -> Vec<i64> {
+fn ink_boundaries(board: &TargetDiagram, duration: i64, count: usize, capacity: usize) -> Vec<i64> {
     let uniform: Vec<i64> = (0..=count as i64)
         .map(|i| i * duration / count as i64)
         .collect();
@@ -578,7 +594,7 @@ fn ink_boundaries(board: &TargetDiagram, duration: i64, count: usize) -> Vec<i64
     bounds.extend(ends.iter().copied().filter(|&end| end < duration));
     bounds.sort_unstable();
     bounds.dedup();
-    if bounds.len() <= MAX_TWEEN_FRAMES + 1 {
+    if bounds.len() <= capacity + 1 {
         return bounds;
     }
     let mut anchors: Vec<i64> = uniform
@@ -593,7 +609,7 @@ fn ink_boundaries(board: &TargetDiagram, duration: i64, count: usize) -> Vec<i64
             .copied()
             .filter(|&ms| ms < duration && anchors.binary_search(&ms).is_err())
             .collect();
-        let keep = missing.len().min(MAX_TWEEN_FRAMES + 1 - anchors.len());
+        let keep = missing.len().min(capacity + 1 - anchors.len());
         for i in 0..keep {
             anchors.push(missing[i * missing.len() / keep]);
         }
@@ -654,12 +670,21 @@ fn fit_board_samples(
 }
 
 /// boardTransitionPlan.sample.
-fn sample_plan(root: &mut TargetDiagram, plan: &Plan, duration: i64) {
+fn sample_plan(root: &mut TargetDiagram, plan: &Plan, timing: TransitionTiming) {
+    let duration = timing.duration;
     let board = root.board_at(&plan.board);
     let samples = board.tween_frame_slice();
     let ends = board.tween_frame_ends_ms.as_deref().unwrap_or_default();
-    let mut frames = Vec::with_capacity(plan.bounds.len() - 1);
-    for &ms in &plan.bounds[..plan.bounds.len() - 1] {
+    let count = plan.bounds.len() - 1;
+    let uniform = matches!(timing.sampling, TweenSampling::Display)
+        && ends.is_empty()
+        && plan.bounds[0] == 0
+        && plan.bounds[1..]
+            .iter()
+            .enumerate()
+            .all(|(i, &end)| end == (i as i64 + 1) * duration / count as i64);
+    let mut frames = Vec::with_capacity(count);
+    for (i, &ms) in plan.bounds[..count].iter().enumerate() {
         // Reuse intermediate paint and variable values when the same step
         // also has an authored property tween.
         let mut base = board;
@@ -674,7 +699,14 @@ fn sample_plan(root: &mut TargetDiagram, plan: &Plan, duration: i64) {
                 base = sample;
             }
         }
-        let progress = ms as f64 / duration as f64;
+        let (progress, elapsed) = if uniform {
+            (
+                i as f64 / count as f64,
+                i as f64 * duration as f64 / count as f64,
+            )
+        } else {
+            (ms as f64 / duration as f64, ms as f64)
+        };
         if let Some(from) = &plan.from
             && ms == 0
         {
@@ -688,7 +720,7 @@ fn sample_plan(root: &mut TargetDiagram, plan: &Plan, duration: i64) {
             .map(|opacity| opacity.sample(base, progress));
         let base = opacity_frame.as_ref().unwrap_or(base);
         let mut frame = match &plan.motion {
-            Some(motion) => motion.sample(base, ms, duration),
+            Some(motion) => motion.sample(base, elapsed, duration),
             None => match &plan.structural {
                 Some(structural) if structural.transfer.is_some() => {
                     structural.transfer.as_ref().unwrap().sample(base, progress)
@@ -720,7 +752,9 @@ fn sample_plan(root: &mut TargetDiagram, plan: &Plan, duration: i64) {
     board.grid_motion |= grid_motion;
     board.tween_frames = Some(GoSlice::from(frames));
     board.tween_duration_ms = duration;
-    board.tween_frame_ends_ms = Some(GoSlice::from(plan.bounds[1..].to_vec()));
+    // Explicit ends retain sparse events. A uniform display clock retains
+    // its fractional sample starts by leaving the ends implicit.
+    board.tween_frame_ends_ms = (!uniform).then(|| GoSlice::from(plan.bounds[1..].to_vec()));
     // A structural plan also proves the two authored boards share world
     // coordinates. Keep that camera when a raster export fits its frames.
     board.layout_continuity |= layout_continuity;

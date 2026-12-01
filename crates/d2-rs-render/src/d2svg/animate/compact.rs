@@ -219,7 +219,7 @@ fn native_id(element: &str, id: &str) -> bool {
     }
 }
 
-fn safe_paint_element(element: &Element<'_>, opening: &str) -> bool {
+pub(super) fn safe_paint_element(element: &Element<'_>, opening: &str) -> bool {
     if !matches!(element.space, Namespace::None | Namespace::Svg)
         || !matches!(
             element.name,

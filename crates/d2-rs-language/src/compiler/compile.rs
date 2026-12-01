@@ -145,6 +145,27 @@ pub fn compile_ir_with_source_animation(
     path_resolver: Option<super::imports::ImportPathResolver>,
     animation: Option<super::SourceAnimation>,
 ) -> Result<(Compiler, NodeId), CompileError> {
+    compile_ir_with_animation_sampling(
+        source,
+        options,
+        limits,
+        context,
+        path_resolver,
+        animation,
+        super::TweenSampling::Legacy,
+    )
+}
+
+/// Selects the frame clock for incoming transition samples.
+pub fn compile_ir_with_animation_sampling(
+    source: Shared<ast::Map>,
+    options: CompileOptions,
+    limits: CompileLimits,
+    context: Option<CompileContext>,
+    path_resolver: Option<super::imports::ImportPathResolver>,
+    animation: Option<super::SourceAnimation>,
+    sampling: super::TweenSampling,
+) -> Result<(Compiler, NodeId), CompileError> {
     let mut c = Compiler {
         context,
         import_opener: options.import_opener,
@@ -239,7 +260,7 @@ pub fn compile_ir_with_source_animation(
         && c.errors.is_empty()
         && !c.stopped()
     {
-        c.compile_tweens(root, animation);
+        c.compile_tweens(root, animation, sampling);
     }
     c.arena.clear_tween_origins();
     c.import_state.pop();

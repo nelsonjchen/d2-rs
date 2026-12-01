@@ -74,6 +74,7 @@ fn validate_with_copies(
         states: Vec::new(),
         object: 0,
         style_errors: HashMap::new(),
+        connection_icon_style: false,
         active_class_maps: HashSet::new(),
         charge_copies: !compiler.graph_copies_accounted.get(),
         copies: Vec::new(),
@@ -166,6 +167,7 @@ pub(super) fn validate_legend_attributes(
         states: vec![super::late_validation::Board::new(compiler, board_root)],
         object: 0,
         style_errors: HashMap::new(),
+        connection_icon_style: false,
         active_class_maps: HashSet::new(),
         charge_copies: !compiler.graph_copies_accounted.get(),
         copies: Vec::new(),
@@ -200,6 +202,7 @@ struct ArrowheadValidation<'a> {
     // shapes share this function and must not take the composite rejection.
     on_connection: bool,
     edge_source: Option<usize>,
+    connection_icon_style: bool,
 }
 
 // Suspended compileMap visits retain their field cursor and the post-child
@@ -730,6 +733,7 @@ impl ArrowheadValidation<'_> {
             if !self.active_class_maps.contains(&edge) {
                 self.validate_applied_annotation(edge, board_root, true);
             }
+            self.connection_icon_near_position(edge);
             self.states.last_mut().unwrap().reference_scopes(edge);
             self.edge_source = None;
             self.object = parent;
@@ -759,6 +763,10 @@ impl ArrowheadValidation<'_> {
                 self.style_requires_holder(field);
                 continue;
             }
+            if name == "icon" {
+                self.connection_icon(field);
+                continue;
+            }
             if SIMPLE_RESERVED_KEYWORDS.contains(&name) {
                 self.compile_reserved(field, name);
                 continue;
@@ -780,6 +788,138 @@ impl ArrowheadValidation<'_> {
                 }
                 self.object = edge;
             }
+        }
+    }
+
+    fn connection_icon(&mut self, field: NodeId) {
+        let has_primary = self.compiler.arena.primary(field).is_some();
+        if has_primary {
+            let _ = self.reserved_scalar(field, "icon");
+        }
+        self.errors.extend(
+            self.states
+                .last_mut()
+                .unwrap()
+                .security(self.object, field, "icon"),
+        );
+        let Some(map) = self.compiler.arena.map(field) else {
+            if !has_primary {
+                self.field_error(
+                    field,
+                    "icon requires an image URL or a map of icon properties",
+                );
+            }
+            return;
+        };
+        if matches!(
+            self.compiler.arena.node(map),
+            Node::Map(map) if map.edges.as_ref().is_some_and(|edges| !edges.is_empty())
+        ) {
+            self.field_error(field, "unexpected edges in icon map");
+        }
+        for child in self.fields(map) {
+            match self.field_keyword(child) {
+                Some("near") => self.connection_icon_near_syntax(child),
+                Some("shape") => self.connection_icon_shape(child, has_primary),
+                Some("style") => self.connection_icon_style_map(child),
+                _ => {
+                    let spelling = match self.compiler.arena.node(child) {
+                        Node::Field(node) => node.name.scalar_string(),
+                        _ => String::new(),
+                    };
+                    self.field_error(child, format!("unexpected field {spelling} in icon"));
+                }
+            }
+        }
+    }
+
+    fn connection_icon_near_syntax(&mut self, child: NodeId) {
+        let valid = self.compiler.arena.primary(child).is_some_and(|primary| {
+            let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+                return false;
+            };
+            if scalar.value.null.is_some() {
+                return true;
+            }
+            ast::keywords::label_position(&scalar.value.scalar_string()).is_some()
+        });
+        if !valid {
+            self.key_error(child, "invalid \"near\" field");
+        }
+    }
+
+    fn connection_icon_shape(&mut self, child: NodeId, has_primary: bool) {
+        let composite = matches!(
+            self.compiler.arena.node(child),
+            Node::Field(field) if field.composite.is_some()
+        );
+        let is_null = self.compiler.arena.primary(child).is_some_and(|primary| {
+            matches!(self.compiler.arena.node(primary), Node::Scalar(scalar) if scalar.value.null.is_some())
+        });
+        if is_null && !composite {
+            return;
+        }
+        if has_primary {
+            self.field_error(
+                child,
+                "connection icon cannot specify both an image URL and a shape",
+            );
+            return;
+        }
+        let shape = (!composite)
+            .then(|| self.compiler.arena.primary(child))
+            .flatten()
+            .and_then(|primary| match self.compiler.arena.node(primary) {
+                Node::Scalar(scalar) => Some(scalar.value.scalar_string().to_ascii_lowercase()),
+                _ => None,
+            });
+        if !matches!(
+            shape.as_deref(),
+            Some("circle" | "square" | "triangle" | "diamond")
+        ) {
+            self.field_error(
+                child,
+                "connection icon.shape must be one of circle, square, triangle, diamond",
+            );
+        }
+    }
+
+    fn connection_icon_style_map(&mut self, child: NodeId) {
+        let Some(style) = self
+            .compiler
+            .arena
+            .map(child)
+            .filter(|map| !self.fields(*map).is_empty())
+        else {
+            self.field_error(child, "icon.style requires a map of styles");
+            return;
+        };
+        self.connection_icon_style = true;
+        self.style(style);
+        self.connection_icon_style = false;
+    }
+
+    fn connection_icon_near_position(&mut self, edge: NodeId) {
+        let Some(message) = super::graph::connection_icon_near_message(self.compiler, edge) else {
+            return;
+        };
+        let icon_map = self.compiler.arena.map(edge);
+        let node = icon_map
+            .and_then(|map| self.compiler.graph_field(map, &["icon", "near"]))
+            .and_then(|field| self.field_error_node(field))
+            .or_else(|| {
+                icon_map
+                    .and_then(|map| self.compiler.graph_field(map, &["icon"]))
+                    .and_then(|field| self.field_error_node(field))
+            })
+            .or_else(|| {
+                self.compiler
+                    .arena
+                    .last_ref(edge)
+                    .and_then(|reference| reference.ast())
+            });
+        if let Some(node) = node {
+            self.errors.push(error(&node, message));
         }
     }
 
@@ -830,33 +970,16 @@ impl ArrowheadValidation<'_> {
             {
                 self.position(field, name);
             }
+            if name == "icon" {
+                self.icon_nested_style(field);
+            }
             return;
         }
         if matches!(name, "label" | "icon" | "tooltip") {
             self.position(field, name);
         }
-        if name == "icon"
-            && let Some(map) = self.compiler.arena.map(field)
-        {
-            for child in self.fields(map) {
-                if self.field_keyword(child) == Some("style") {
-                    if let Some(style) = self
-                        .compiler
-                        .arena
-                        .map(child)
-                        .filter(|map| !self.fields(*map).is_empty())
-                    {
-                        self.style(style);
-                    } else {
-                        if let Some(node) =
-                            self.compiler.arena.last_ref(field).and_then(|r| r.ast())
-                        {
-                            self.errors.push(error(&node,"\"style\" expected to be set to a map of key-values, or contain an additional keyword like \"style.opacity: 0.4\""));
-                        }
-                        return;
-                    }
-                }
-            }
+        if name == "icon" && self.icon_nested_style(field) {
+            return;
         }
         self.errors.extend(
             self.states
@@ -864,6 +987,32 @@ impl ArrowheadValidation<'_> {
                 .unwrap()
                 .security(self.object, field, name),
         );
+    }
+
+    fn icon_nested_style(&mut self, field: NodeId) -> bool {
+        let Some(map) = self.compiler.arena.map(field) else {
+            return false;
+        };
+        for child in self.fields(map) {
+            if self.field_keyword(child) != Some("style") {
+                continue;
+            }
+            if let Some(style) = self
+                .compiler
+                .arena
+                .map(child)
+                .filter(|map| !self.fields(*map).is_empty())
+            {
+                self.style(style);
+            } else if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
+                self.errors.push(error(
+                    &node,
+                    "\"style\" expected to be set to a map of key-values, or contain an additional keyword like \"style.opacity: 0.4\"",
+                ));
+                return true;
+            }
+        }
+        false
     }
 
     fn reserved_scalar(&mut self, field: NodeId, name: &str) -> bool {
@@ -1796,6 +1945,8 @@ impl ArrowheadValidation<'_> {
                         self.errors.push(error(&node, "invalid \"near\" field"));
                     }
                 }
+            } else if name == "icon" && self.field_keyword(child) == Some("shape") {
+                self.field_error(child, "icon.shape is only supported on connections");
             } else if let Some(node) = self
                 .compiler
                 .arena
@@ -1820,6 +1971,10 @@ impl ArrowheadValidation<'_> {
     }
 
     fn style(&mut self, map: NodeId) {
+        if self.connection_icon_style {
+            self.style_uncached(map);
+            return;
+        }
         if let Some(errors) = self.style_errors.get(&map) {
             self.errors.extend_from_slice(errors);
             return;
@@ -1848,6 +2003,37 @@ impl ArrowheadValidation<'_> {
                 }
                 continue;
             };
+            if self.connection_icon_style && name == "animated" {
+                let composite = matches!(
+                    self.compiler.arena.node(field),
+                    Node::Field(field) if field.composite.is_some()
+                );
+                let Some(primary) = self.compiler.arena.primary(field) else {
+                    self.field_error(
+                        field,
+                        "connection icon.style.animated requires a single value",
+                    );
+                    continue;
+                };
+                if composite {
+                    self.field_error(
+                        field,
+                        "connection icon.style.animated requires a single value",
+                    );
+                    continue;
+                }
+                let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
+                    continue;
+                };
+                if let Err(err) = d2_rs_core::connection_icon::parse_connection_icon_animation(
+                    &scalar.value.scalar_string(),
+                ) {
+                    if let Some(ast) = scalar.value.unbox() {
+                        self.errors.push(error(&ast, err.to_string()));
+                    }
+                }
+                continue;
+            }
             let Some(primary) = self.compiler.arena.primary(field) else {
                 continue;
             };

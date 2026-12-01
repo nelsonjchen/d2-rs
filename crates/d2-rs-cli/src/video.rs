@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! MP4 and WebM export from D2 v0.10.1 `d2cli/video_*.go`.
 //!
-//! Static holds follow `planVideo` / `sample` (`d2cli/video_frames.go`) for
-//! boards without tweens, layer routes, or captions. The output clock is
-//! rounded once. A longer single board extends that hold; a longer tour
-//! repeats by modulo. Layer zoom, scenarios, captions (`ReadingMS`), and the
-//! progress footer stay with the animation timeline.
+//! Boards without scenarios, layers, or steps stay on static holds. Those
+//! boards, and step tweens, use the display clock in `video_display.rs`:
+//! 60 fps samples, shared viewports, linked-layer camera legs, and the
+//! progress footer. Caption holds are not sampled yet.
 
 use d2_rs_export::ExportFormat;
 use std::io::Write;
@@ -13,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
+#[path = "video_display.rs"]
+mod display;
 
 const VIDEO_FPS: u32 = 60;
 const VIDEO_MIN_SIDE: u32 = 48;
@@ -46,6 +47,57 @@ pub(crate) fn export(
     let crf = quality_crf(format, &options.quality)?;
     let ffmpeg = look_path("ffmpeg").map_err(|error| missing_ffmpeg_error(format, &error))?;
     let frames = render_holds(input, boards, options)?;
+    if frames.is_empty() {
+        return Err("video renderer produced no frames".into());
+    }
+    let stdout = output.as_os_str() == "-";
+    let staged = stage_output(output, stdout)?;
+    let encode_result = encode_frames(&ffmpeg, &staged.path, format, encoder, crf, &frames);
+    if let Err(error) = encode_result {
+        let _ = std::fs::remove_file(&staged.path);
+        return Err(error);
+    }
+    if stdout {
+        let bytes = std::fs::read(&staged.path).map_err(|error| error.to_string())?;
+        let _ = std::fs::remove_file(&staged.path);
+        return Ok(bytes);
+    }
+    publish(&staged, output)?;
+    Ok(Vec::new())
+}
+
+pub(crate) struct TimelineExport<'a> {
+    pub root: &'a d2_rs_render::target::TargetDiagram,
+    pub options: &'a d2_rs_render::RenderOptions,
+    pub sketch: bool,
+    pub progress: bool,
+    pub progress_color: Option<&'a str>,
+    pub layer_duration_ms: i64,
+    pub board_path: &'a [String],
+}
+
+/// Encode a display-clock timeline. Static holds stay on `export`.
+pub(crate) fn export_timeline(
+    format: ExportFormat,
+    options: &VideoOptions,
+    output: &Path,
+    request: TimelineExport<'_>,
+) -> Result<Vec<u8>, String> {
+    let encoder = encoder_name(format)?;
+    let crf = quality_crf(format, &options.quality)?;
+    let ffmpeg = look_path("ffmpeg").map_err(|error| missing_ffmpeg_error(format, &error))?;
+    let frames = display::render(
+        &display::DisplayRequest {
+            root: request.root,
+            options: request.options,
+            sketch: request.sketch,
+            progress: request.progress,
+            progress_color: request.progress_color,
+            layer_duration_ms: request.layer_duration_ms,
+            board_path: request.board_path,
+        },
+        options,
+    )?;
     if frames.is_empty() {
         return Err("video renderer produced no frames".into());
     }

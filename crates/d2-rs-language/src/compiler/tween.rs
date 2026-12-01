@@ -4,14 +4,46 @@
 use super::{Compiler, expansion};
 use d2_rs_core::{
     ast::{self, ScalarBox},
-    go_fmadd,
+    go_fmadd, go_fmsub,
     ir::{Arena, FieldOrder, Node, NodeId, Scalar},
 };
 use std::{collections::HashMap, rc::Rc};
 
 pub const MAX_TWEEN_DURATION_MS: i64 = 600_000;
-const MAX_TWEEN_FRAMES: u64 = 120;
+/// Frame schedule for compiler-generated samples.
+#[derive(Clone, Copy)]
+pub enum TweenSampling {
+    /// The 25 Hz board animation schedule at v0.10.0.
+    Legacy,
+    /// The v0.10.1 display schedule for source playback.
+    Display,
+}
+
+impl TweenSampling {
+    pub const fn capacity(self) -> u64 {
+        match self {
+            Self::Legacy => 120,
+            Self::Display => 288,
+        }
+    }
+
+    pub fn frame_count(self, duration_ms: u64) -> u64 {
+        let milliseconds = duration_ms.min(MAX_TWEEN_DURATION_MS as u64);
+        let count = match self {
+            Self::Legacy => milliseconds.div_ceil(40),
+            Self::Display => (milliseconds * 60).div_ceil(1000),
+        };
+        count.min(self.capacity())
+    }
+}
 const BOARD_GROUPS: [&str; 3] = ["layers", "scenarios", "steps"];
+
+#[derive(Default)]
+struct BoardTweenPlan {
+    authored: u64,
+    last_drawable: Option<NodeId>,
+    transitions: Vec<(NodeId, StepChanges)>,
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct SourceAnimation {
@@ -33,6 +65,7 @@ pub(super) struct Tweens {
     /// Declaration scopes that replace the stack for one sampled scalar.
     /// d2ir sampledTemplateScopes.
     pub(super) template_scopes: HashMap<NodeId, Rc<[NodeId]>>,
+    pub(super) display_owners: HashMap<NodeId, NodeId>,
     steps: HashMap<NodeId, StepTween>,
 }
 
@@ -178,7 +211,12 @@ impl Compiler {
         true
     }
 
-    pub(super) fn compile_tweens(&mut self, root: NodeId, options: SourceAnimation) {
+    pub(super) fn compile_tweens(
+        &mut self,
+        root: NodeId,
+        options: SourceAnimation,
+        sampling: TweenSampling,
+    ) {
         let Some(bindings) = self.tweens.bindings.take() else {
             return;
         };
@@ -206,15 +244,130 @@ impl Compiler {
             return;
         }
         let budget = self.variable_expansion.clone();
-        let mut remaining = budget.limit.get().saturating_mul(MAX_TWEEN_FRAMES);
-        self.sample_board_steps(root, duration_ms, &bindings, &mut remaining);
+        let mut remaining = budget.limit.get().saturating_mul(sampling.capacity());
+        let count = sampling.frame_count(duration_ms as u64);
+        match sampling {
+            TweenSampling::Legacy => {
+                self.sample_board_steps(root, duration_ms, count, &bindings, &mut remaining)
+            }
+            TweenSampling::Display => {
+                self.sample_display_tweens(root, duration_ms, count, &bindings, &mut remaining)
+            }
+        }
         self.variable_expansion = budget;
+    }
+
+    /// d2ir.compileBoardTweens. Scenario siblings inherit independently.
+    /// The incoming samples use the picture that precedes them in export order.
+    fn sample_display_tweens(
+        &mut self,
+        root: NodeId,
+        duration_ms: i64,
+        wanted: u64,
+        bindings: &Bindings,
+        remaining: &mut u64,
+    ) {
+        const MAX_BOARDS: u64 = 16_384;
+        let mut plan = BoardTweenPlan {
+            authored: 1,
+            ..Default::default()
+        };
+        self.plan_display_tweens(root, None, bindings, &mut plan);
+        let count = plan.transitions.len() as u64;
+        if count == 0 || self.stopped() || !self.errors.is_empty() {
+            return;
+        }
+        let mut available = MAX_BOARDS.saturating_sub(plan.authored);
+        if available < count {
+            let message = format!(
+                "animation needs at least one sample per transition within the limit of {MAX_BOARDS} total boards"
+            );
+            let error = self
+                .arena
+                .last_ref(plan.transitions[0].0)
+                .and_then(|reference| reference.ast())
+                .map_or_else(
+                    || ast::Error {
+                        message: message.clone(),
+                        ..Default::default()
+                    },
+                    |source| super::edge_creation::error(&source, &message),
+                );
+            self.errors.push(error);
+            return;
+        }
+        // Preserve a slot for each potential structure-only transition.
+        available -= (available - count).min(plan.authored - 1 - count);
+        for (index, (board, changes)) in plan.transitions.into_iter().enumerate() {
+            if self.stopped() || !self.errors.is_empty() {
+                return;
+            }
+            let samples = wanted.min(available / (count - index as u64));
+            self.sample_step(board, duration_ms, samples, bindings, remaining, &changes);
+            available -= samples;
+        }
+    }
+
+    fn plan_display_tweens(
+        &mut self,
+        board: NodeId,
+        from: Option<NodeId>,
+        bindings: &Bindings,
+        plan: &mut BoardTweenPlan,
+    ) {
+        let Node::Map(map) = self.arena.node(board) else {
+            return;
+        };
+        let drawable = map.edges.as_ref().is_some_and(|edges| !edges.is_empty())
+            || fields(&self.arena, board).iter().any(|id| {
+                matches!(self.arena.node(*id), Node::Field(field) if super::keyword(&field.name).is_none())
+            });
+        if let Some(from) = from
+            && (drawable || self.arena.board_kind(board) == "step")
+        {
+            let changes = step_changes(self, from, board, bindings, TweenSampling::Display);
+            if !changes.values.is_empty() {
+                plan.transitions.push((board, changes));
+            }
+        }
+        if drawable {
+            plan.last_drawable = Some(board);
+        }
+        for group in BOARD_GROUPS {
+            let Some(children) = self
+                .arena
+                .get_field_unquoted(board, &[group])
+                .and_then(|id| self.arena.map(id))
+            else {
+                continue;
+            };
+            let mut previous = board;
+            for field in fields(&self.arena, children).to_vec() {
+                if self.stopped() || !self.errors.is_empty() {
+                    return;
+                }
+                plan.authored += 1;
+                let Some(child) = self.arena.map(field) else {
+                    continue;
+                };
+                let source = match group {
+                    "steps" => Some(previous),
+                    "scenarios" => plan.last_drawable.filter(|&last| {
+                        last == board || self.arena.parent_map(last) == Some(children)
+                    }),
+                    _ => None,
+                };
+                self.plan_display_tweens(child, source, bindings, plan);
+                previous = child;
+            }
+        }
     }
 
     fn sample_board_steps(
         &mut self,
         board: NodeId,
         duration_ms: i64,
+        count: u64,
         bindings: &Bindings,
         remaining: &mut u64,
     ) {
@@ -235,13 +388,14 @@ impl Compiler {
                     continue;
                 };
                 if group == "steps" {
-                    let changes = step_changes(self, previous, step, bindings);
+                    let changes =
+                        step_changes(self, previous, step, bindings, TweenSampling::Legacy);
                     if !changes.values.is_empty() {
-                        self.sample_step(step, duration_ms, bindings, remaining, &changes);
+                        self.sample_step(step, duration_ms, count, bindings, remaining, &changes);
                     }
                     previous = step;
                 }
-                self.sample_board_steps(step, duration_ms, bindings, remaining);
+                self.sample_board_steps(step, duration_ms, count, bindings, remaining);
             }
         }
     }
@@ -250,6 +404,7 @@ impl Compiler {
         &mut self,
         step: NodeId,
         duration_ms: i64,
+        count: u64,
         bindings: &Bindings,
         remaining: &mut u64,
         changes: &StepChanges,
@@ -275,7 +430,6 @@ impl Compiler {
             .arena
             .last_ref(step)
             .and_then(|reference| reference.ast());
-        let count = ((duration_ms as u64).div_ceil(40)).min(MAX_TWEEN_FRAMES);
         let limit = self.variable_expansion.limit.get();
         let endpoint_budget = self.variable_expansion.clone();
         let mut frames = Vec::with_capacity(count as usize);
@@ -291,14 +445,19 @@ impl Compiler {
             let frame = self.arena.copy(template, owner);
             self.require_warning_walk();
             let fraction = i as f64 / count as f64;
+            let travel = match changes.sampling {
+                TweenSampling::Legacy => fraction,
+                TweenSampling::Display => ease_in_out(fraction),
+            };
             let mut nodes = vec![(template, frame)];
             let mut dimensions = Vec::new();
             let mut template_scope_cache: HashMap<NodeId, Option<Rc<[NodeId]>>> = HashMap::new();
             while let Some((original, sample)) = nodes.pop() {
                 if let Node::Scalar(_) = self.arena.node(original) {
                     let value = if let Some(change) = changes.values.get(&original) {
-                        let text = change.sample(fraction);
-                        let offset = change.numeric_offset(fraction, &text);
+                        let position = if change.geometry { travel } else { fraction };
+                        let text = change.sample(position);
+                        let offset = change.numeric_offset(position, &text);
                         let value = ScalarBox {
                             unquoted_string: Some(ast::Shared::new(ast::UnquotedString::flat(
                                 text,
@@ -423,6 +582,11 @@ impl Compiler {
         self.tweens.template_scopes.clear();
         self.variable_expansion = endpoint_budget;
         if frames.len() as u64 == count {
+            if matches!(changes.sampling, TweenSampling::Display) {
+                self.tweens
+                    .display_owners
+                    .extend(frames.iter().map(|&frame| (frame, step)));
+            }
             self.tweens.steps.insert(
                 step,
                 StepTween {
@@ -597,8 +761,8 @@ fn variable_scopes(arena: &Arena, mut map: Option<NodeId>) -> Vec<NodeId> {
     scopes
 }
 
-#[derive(Default)]
 struct StepChanges {
+    sampling: TweenSampling,
     values: HashMap<NodeId, Change>,
     dimensions: HashMap<NodeId, Vec<NodeId>>,
 }
@@ -608,6 +772,7 @@ fn step_changes(
     previous: NodeId,
     step: NodeId,
     bindings: &Bindings,
+    sampling: TweenSampling,
 ) -> StepChanges {
     let arena = &compiler.arena;
     let class_map = |board| {
@@ -617,7 +782,11 @@ fn step_changes(
     };
     let previous_classes = class_map(previous);
     let classes = class_map(step);
-    let mut changes = StepChanges::default();
+    let mut changes = StepChanges {
+        sampling,
+        values: HashMap::new(),
+        dimensions: HashMap::new(),
+    };
     let mut maps = vec![(previous, step)];
     while let Some((before, after)) = maps.pop() {
         if after != step && classes.is_none_or(|classes| arena.parent_map(after) != Some(classes)) {
@@ -905,6 +1074,7 @@ fn append_direct_change(
     {
         return;
     }
+    let geometry = matches!(name, "width" | "height");
     let change = match name {
         "fill" | "stroke" | "font-color" => Change::paint(&from, &to),
         "opacity" => Change::number(&from, &to).and_then(|mut change| {
@@ -935,13 +1105,26 @@ fn append_direct_change(
                         start: from,
                         end: to,
                         value: Value::LargeInteger(a, b),
+                        geometry: false,
                     })
                 }
             }),
         _ => None,
     };
-    if let Some(change) = change {
+    if let Some(mut change) = change {
+        change.geometry = geometry;
         changes.insert(scalar, change);
+    }
+}
+
+/// lib/animation.EaseInOut, sampled on the display clock.
+fn ease_in_out(fraction: f64) -> f64 {
+    let t = fraction.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        let u = 1.0 - t;
+        go_fmsub(4.0 * u * u, u, 1.0)
     }
 }
 
@@ -949,6 +1132,7 @@ struct Change {
     start: String,
     end: String,
     value: Value,
+    geometry: bool,
 }
 
 enum Value {
@@ -996,6 +1180,7 @@ impl Change {
                 unit,
                 precision: Some(a.max(b)),
             },
+            geometry: false,
         })
     }
 
@@ -1007,6 +1192,7 @@ impl Change {
                 start: start.into(),
                 end: end.into(),
                 value: Value::Gradient(from, to),
+                geometry: false,
             });
         }
         if !super::style_colors::valid_color(start) || !super::style_colors::valid_color(end) {
@@ -1018,6 +1204,7 @@ impl Change {
             start: start.into(),
             end: end.into(),
             value: Value::Color(from, to),
+            geometry: false,
         })
     }
 

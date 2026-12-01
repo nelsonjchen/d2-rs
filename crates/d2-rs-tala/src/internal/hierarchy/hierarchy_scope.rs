@@ -5322,6 +5322,10 @@ impl Pipeline {
                 projected_edge,
                 self.graph.edge_records[edge_id.0 as usize].reversed_for_layout,
             );
+            graph.set_tala_moving_icon(
+                projected_edge,
+                self.graph.edge_records[edge_id.0 as usize].moving_icon,
+            );
             projected_edge_old_to_new.insert(edge_id, projected_edge);
             graph.set_edge_arrows(projected_edge, self.input.edge_arrows(input_edge_id));
             graph.set_edge_arrowheads(projected_edge, self.input.edge_arrowheads(input_edge_id));
@@ -6191,6 +6195,21 @@ impl Pipeline {
                     projected_parent
                 },
             });
+            // Go's temporary children graph appends the original edge, whose
+            // MinWidth translateGraph already zeroed for opacity 0
+            // (d2talalayout/adapter.go). This temporary graph is new, so copy
+            // the resolved minimums; otherwise from_input rebuilds them from
+            // the arrowhead label and placeTrees spaces an invisible label.
+            let source_edge = &self.graph.edge_records[state.sentinel_edge.0 as usize];
+            projected_edge_minimums.insert(
+                projected_edge,
+                (source_edge.min_width, source_edge.min_height),
+            );
+            graph.set_edge_min_dimensions(
+                projected_edge,
+                Some(source_edge.min_width),
+                Some(source_edge.min_height),
+            );
             graph.tala_edge_ids[projected_edge.0 as usize] =
                 Some(self.graph.edge_records[state.sentinel_edge.0 as usize].tala_id);
             graph.tala_edge_invisible[projected_edge.0 as usize] =
@@ -6200,6 +6219,10 @@ impl Pipeline {
             graph.set_tala_edge_reversed(
                 projected_edge,
                 self.graph.edge_records[state.sentinel_edge.0 as usize].reversed_for_layout,
+            );
+            graph.set_tala_moving_icon(
+                projected_edge,
+                self.graph.edge_records[state.sentinel_edge.0 as usize].moving_icon,
             );
             tree_edge_old_to_new.insert(state.sentinel_edge, projected_edge);
             let input_edge_id = self.graph.edge_records[state.sentinel_edge.0 as usize].input_id;

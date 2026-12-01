@@ -200,7 +200,7 @@ pub(super) fn order_equivalent_branch_slots(
     for (id, _) in input.edges() {
         crate::internal::check_cancellation()?;
         let flags = Presentation {
-            decorated: input.edge_icon(id).is_some()
+            decorated: input.connection_icon(id).has_icon()
                 || input.edge_styles.get(id.0 as usize).is_some_and(|style| {
                     super::routing::paint::has_custom_edge_paint(input, style)
                 }),

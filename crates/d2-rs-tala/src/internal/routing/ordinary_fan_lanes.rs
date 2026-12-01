@@ -75,7 +75,7 @@ pub(in crate::internal) fn supports_refinement_styles(input: &Graph) -> bool {
     // TALA lays out as fixed boxes; a lowered graph carries none.
     input.edges().all(|(id, _)| {
         let style = input.edge_styles.get(id.0 as usize);
-        input.edge_icon(id).is_none()
+        !input.connection_icon(id).has_icon()
             && input.edge_tooltip(id).is_none()
             && input.edge_link(id).is_none()
             && input

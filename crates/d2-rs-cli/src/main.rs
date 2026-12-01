@@ -71,9 +71,9 @@ mod layout_trace;
 mod lsp;
 mod mcp;
 mod pptx_properties;
+mod video;
 use pptx_properties::pptx_document_properties;
 mod raster_asset;
-mod video;
 mod watch;
 
 const DEFAULT_SEEDS: &[i64] = &[1, 2, 3];
@@ -2279,13 +2279,14 @@ fn compile_board_source(
     input: &[u8],
     path: &str,
 ) -> Result<(compiler::Compiler, d2_rs_core::ir::NodeId), String> {
-    compile_board_source_with_animation(input, path, None)
+    compile_board_source_with_animation(input, path, None, compiler::TweenSampling::Legacy)
 }
 
 fn compile_board_source_with_animation(
     input: &[u8],
     path: &str,
     animation: Option<compiler::SourceAnimation>,
+    sampling: compiler::TweenSampling,
 ) -> Result<(compiler::Compiler, d2_rs_core::ir::NodeId), String> {
     let parsed = parse(
         path,
@@ -2298,7 +2299,7 @@ fn compile_board_source_with_animation(
     if let Some(error) = parsed.error {
         return Err(error.to_string());
     }
-    let (compiler, root) = compiler::compile_ir_with_source_animation(
+    let (compiler, root) = compiler::compile_ir_with_animation_sampling(
         Shared::new(parsed.map),
         compiler::CompileOptions {
             import_opener: Some(filesystem_import_opener()),
@@ -2308,6 +2309,7 @@ fn compile_board_source_with_animation(
         None,
         Some(Box::new(compiler::imports::native_import_path)),
         animation,
+        sampling,
     )
     .map_err(|error| error.to_string())?;
     if !compiler.errors.is_empty() {
@@ -2321,6 +2323,292 @@ fn compile_board_source_with_animation(
         return Err(error);
     }
     Ok((compiler, root))
+}
+
+#[cfg(test)]
+fn compile_display_clock(
+    input: &[u8],
+    path: &str,
+    duration_ms: Option<i64>,
+) -> Result<(compiler::Compiler, d2_rs_core::ir::NodeId), String> {
+    let parsed = parse(
+        path,
+        input,
+        Some(ParseOptions {
+            errors: None,
+            ..Default::default()
+        }),
+    );
+    if let Some(error) = parsed.error {
+        return Err(error.to_string());
+    }
+    compiler::compile_ir_with_animation_sampling(
+        Shared::new(parsed.map),
+        compiler::CompileOptions {
+            import_opener: Some(filesystem_import_opener()),
+            ..Default::default()
+        },
+        compiler::CompileLimits::default(),
+        None,
+        Some(Box::new(compiler::imports::native_import_path)),
+        Some(compiler::SourceAnimation {
+            enabled: Some(true),
+            duration_ms,
+        }),
+        compiler::TweenSampling::Display,
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+fn path_has_board_wrapper(path: &str, wrapper: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let Ok(key) = d2_rs_language::parse_key(path.as_bytes()) else {
+        return false;
+    };
+    let Some(parts) = key.string_ida() else {
+        return false;
+    };
+    parts
+        .iter()
+        .enumerate()
+        .any(|(index, part)| index % 2 == 0 && part.eq_ignore_ascii_case(wrapper))
+}
+
+fn subtree_has_board_wrapper(
+    compiler: &compiler::Compiler,
+    board: d2_rs_core::ir::NodeId,
+    wrapper: &str,
+) -> bool {
+    let fields = match compiler.arena.node(board) {
+        d2_rs_core::ir::Node::Map(map) => map.fields.clone().unwrap_or_default(),
+        _ => return false,
+    };
+    for field_id in fields {
+        let d2_rs_core::ir::Node::Field(field) = compiler.arena.node(field_id) else {
+            continue;
+        };
+        if field.name.unquoted_string.is_none() {
+            continue;
+        }
+        let name = field.name.scalar_string();
+        if !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "layers" | "scenarios" | "steps"
+        ) {
+            continue;
+        }
+        let Some(wrapper_map) = compiler.arena.map(field_id) else {
+            continue;
+        };
+        let children = match compiler.arena.node(wrapper_map) {
+            d2_rs_core::ir::Node::Map(map) => map.fields.clone().unwrap_or_default(),
+            _ => continue,
+        };
+        if children.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(wrapper) {
+            return true;
+        }
+        for child in children {
+            let child_map = compiler.arena.map(child).unwrap_or(child);
+            if subtree_has_board_wrapper(compiler, child_map, wrapper) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn subtree_has_step_tween(compiler: &compiler::Compiler, board: d2_rs_core::ir::NodeId) -> bool {
+    if compiler.step_tween(board).is_some() {
+        return true;
+    }
+    let fields = match compiler.arena.node(board) {
+        d2_rs_core::ir::Node::Map(map) => map.fields.clone().unwrap_or_default(),
+        _ => return false,
+    };
+    for field_id in fields {
+        let d2_rs_core::ir::Node::Field(field) = compiler.arena.node(field_id) else {
+            continue;
+        };
+        if field.name.unquoted_string.is_none() {
+            continue;
+        }
+        let name = field.name.scalar_string();
+        if !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "layers" | "scenarios" | "steps"
+        ) {
+            continue;
+        }
+        let Some(wrapper_map) = compiler.arena.map(field_id) else {
+            continue;
+        };
+        let children = match compiler.arena.node(wrapper_map) {
+            d2_rs_core::ir::Node::Map(map) => map.fields.clone().unwrap_or_default(),
+            _ => continue,
+        };
+        for child in children {
+            let child_map = compiler.arena.map(child).unwrap_or(child);
+            if subtree_has_step_tween(compiler, child_map) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn board_render_args(base: &[String], board: &str) -> Vec<String> {
+    let mut args: Vec<String> = base
+        .iter()
+        .filter(|arg| !arg.starts_with("--target="))
+        .cloned()
+        .collect();
+    args.push(if board.is_empty() {
+        "--target=*".to_owned()
+    } else {
+        format!("--target={board}")
+    });
+    args
+}
+
+/// Render through the display clock when the selected board has scenarios,
+/// layers, steps, or a step tween. Static holds stay on `video::export`.
+/// Caption holds are not a dispatch flag.
+fn export_display_clock_video(
+    input: &[u8],
+    input_path: &str,
+    format: ExportFormat,
+    render_args: &[String],
+    options: &video::VideoOptions,
+    output: &Path,
+    selected_path: &str,
+    progress: bool,
+    progress_color: Option<&str>,
+    transition_ms: Option<i64>,
+    structural: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let selected_path = selected_path.strip_suffix(".*").unwrap_or(selected_path);
+    let selected_path = if selected_path == "*" {
+        ""
+    } else {
+        selected_path
+    };
+    let Some(memo) = reuse_compiled_source(input, input_path, false) else {
+        return Ok(None);
+    };
+    let board = if selected_path.is_empty() {
+        memo.root
+    } else {
+        match compiler::resolve_board_target(&memo.compiler, memo.root, selected_path) {
+            Ok(board) => board,
+            Err(_) => return Ok(None),
+        }
+    };
+    // Steps sequence even without a value tween. A path component alone does
+    // not: `steps.s1` is one board, and Go skips its incoming transition.
+    if !subtree_has_board_wrapper(&memo.compiler, board, "scenarios")
+        && !subtree_has_board_wrapper(&memo.compiler, board, "layers")
+        && !subtree_has_board_wrapper(&memo.compiler, board, "steps")
+        && !subtree_has_step_tween(&memo.compiler, board)
+    {
+        return Ok(None);
+    }
+    if !memo.compiler.errors.is_empty() {
+        return Err(
+            compiler::GraphCompileError::InvalidAttributes(memo.compiler.errors.clone())
+                .to_string(),
+        );
+    }
+    let (plan, _) = source_board_plan_from_compiled(&memo.compiler, memo.root, selected_path)?;
+    let _layouts = BoardLayoutScope::enter_unless_active();
+    let mut targets = vec![selected_path.to_owned()];
+    for path in &plan.all_targets {
+        let in_scope = selected_path.is_empty()
+            || path == selected_path
+            || path.starts_with(&format!("{selected_path}."));
+        if in_scope && path != selected_path {
+            targets.push(path.clone());
+        }
+    }
+    let mut frames = Vec::with_capacity(targets.len());
+    let mut graphs = Vec::with_capacity(targets.len());
+    let mut gif_assets = Vec::new();
+    let mut render_options = None;
+    let mut sketch = false;
+    for target in &targets {
+        let frame = render_source_target_animation(
+            input,
+            &board_render_args(render_args, target),
+            true,
+            true,
+        )?;
+        let renderable = if target.is_empty() {
+            plan.root_renderable
+        } else {
+            plan.renderable_targets.contains(target)
+        };
+        if render_options.is_none() {
+            render_options = Some(frame.render_options.clone());
+            sketch = frame.sketch;
+        }
+        if !frame.gif_assets.is_empty() {
+            gif_assets.push(frame.gif_assets);
+        }
+        graphs.push((target.clone(), frame.transition_graph));
+        frames.push((target.clone(), frame.target_json, renderable));
+    }
+    let mut render_options =
+        render_options.ok_or("video requires at least one renderable board")?;
+    let asset_base = raster_asset::resolver_base(&source_path_args(input_path));
+    for batch in &gif_assets {
+        for inputs in batch {
+            raster_asset::load_inputs(
+                &asset_base,
+                inputs,
+                &mut render_options,
+                Some(raster_asset::GIF_MAX_DECODED_PIXELS),
+            )?;
+        }
+    }
+    let transitions =
+        transition_ms
+            .filter(|ms| *ms > 0)
+            .map(|duration_ms| d2_rs_render::BoardTransitions {
+                duration_ms,
+                sketch,
+                structural,
+                custom_fonts: render_options.custom_fonts.clone(),
+            });
+    let diagram =
+        d2_rs_render::sampled_display_target_tree(selected_path, &frames, graphs, transitions)?;
+    let board_path = if selected_path.is_empty() {
+        Vec::new()
+    } else {
+        d2_rs_language::parse_key(selected_path.as_bytes())
+            .ok()
+            .and_then(|key| key.string_ida())
+            .unwrap_or_default()
+    };
+    let bytes = video::export_timeline(
+        format,
+        options,
+        output,
+        video::TimelineExport {
+            root: &diagram,
+            options: &render_options,
+            sketch,
+            progress,
+            progress_color,
+            layer_duration_ms: transition_ms.unwrap_or(0),
+            board_path: &board_path,
+        },
+    )?;
+    Ok(Some(bytes))
 }
 fn emit_compile_warnings(compiler: &compiler::Compiler) {
     emit_source_warnings(compiler, false, false, false);
@@ -3159,11 +3447,9 @@ fn source_render_layout_uncached(
         previous_args.push(format!("--target={previous_target}"));
         previous_args
     };
-    // d2lib compileBoard (d2.go:196-276): TALA relates a step or scenario
-    // board to the already continued board it follows. A board with step
-    // tweens first chains through its samples, and the board itself follows
-    // the last sample; it keeps LayoutContinuity only if every hop did.
-    // Layout reuse follows the same chain.
+    // d2lib compileBoard: TALA continues steps through their samples. Each
+    // scenario pose, including its endpoint, continues the parent instead.
+    // Engines without layout continuation can reuse geometry across samples.
     let predecessor_target = if (engine == EngineKind::Tala || reuse_engine.is_some())
         && graph_root != root
     {
@@ -3286,6 +3572,7 @@ fn source_render_layout_uncached(
     };
     let (mut graph, mut result, labels, mut styles) = finish_board(board, board_reuse)?;
     if let Some(previous) = previous {
+        let cumulative = compiler.arena.board_kind(graph_root) == "step";
         let (previous_graph, previous_result, previous_labels, previous_styles) = &previous.layout;
         let mut previous_board = board_continuity::continuity_board(
             previous_graph,
@@ -3296,7 +3583,10 @@ fn source_render_layout_uncached(
         let mut transition_continuous = true;
         for index in 0..samples.len() {
             let (before, rest) = samples.split_at_mut(index);
-            let previous_result = before.last().map_or(previous_result, |sample| &sample.1);
+            let previous_result = before
+                .last()
+                .filter(|_| cumulative)
+                .map_or(previous_result, |sample| &sample.1);
             let sample = &mut rest[0];
             let board =
                 board_continuity::continuity_board(&sample.0, &sample.1, &sample.2, &sample.3);
@@ -3309,9 +3599,14 @@ fn source_render_layout_uncached(
             );
             sample.0.target_layout_continuity = continuity;
             transition_continuous &= continuity;
-            previous_board = board;
+            if cumulative {
+                previous_board = board;
+            }
         }
-        let previous_result = samples.last().map_or(previous_result, |sample| &sample.1);
+        let previous_result = samples
+            .last()
+            .filter(|_| cumulative)
+            .map_or(previous_result, |sample| &sample.1);
         let continuity = d2_rs_tala::board_continuity::continue_board(
             &previous_board,
             previous_result,
@@ -3587,14 +3882,24 @@ impl AnimationTarget {
     /// d2cli.compile uses RenderMultiboard and d2animate.Wrap even for a
     /// single board. Share the same target-based wrapper as document
     /// animation so fonts, styles and keyframes match Go.
-    fn package_svg(&self, interval: u64, source_args: &[String]) -> Result<Vec<u8>, String> {
+    fn package_svg(
+        &self,
+        interval: u64,
+        playback: &d2_rs_render::SvgPlaybackOptions,
+        board_path: &[String],
+        source_args: &[String],
+    ) -> Result<Vec<u8>, String> {
         let bundle = bundle_requested(source_args)?;
-        d2_rs_render::render_d2svg_animated_with(
-            "",
-            &[(String::new(), self.target_json.clone(), true)],
+        let diagram = d2_rs_render::target::TargetDiagram::decode_json(&self.target_json)
+            .map_err(|error| error.to_string())?
+            .ok_or("null target diagram")?;
+        d2_rs_render::render_d2svg_playback_at_path_with(
+            &diagram,
             &self.render_options,
             self.sketch,
             interval,
+            playback,
+            board_path,
             &mut |svg| bundle_animation_board(source_args, bundle, svg),
         )
     }
@@ -5080,6 +5385,7 @@ fn run_multiboard_document(
     force_appendix: bool,
     salt: Option<&str>,
     animate_interval: Option<u64>,
+    svg_playback: &d2_rs_render::SvgPlaybackOptions,
     timeout: Option<i64>,
     source_adapter_args: &[String],
     output_path: Option<&str>,
@@ -5571,7 +5877,12 @@ fn run_multiboard_document(
             structural: layout.eq_ignore_ascii_case("tala"),
             custom_fonts: options.custom_fonts.clone(),
         });
-        let diagram = d2_rs_render::sampled_target_tree(
+        let sample_tree = if sampled_gif {
+            d2_rs_render::sampled_target_tree
+        } else {
+            d2_rs_render::sampled_display_target_tree
+        };
+        let diagram = sample_tree(
             animation_root_target,
             &frames,
             transition_graphs,
@@ -5605,11 +5916,18 @@ fn run_multiboard_document(
             )
             .map_err(|error| error.to_string())?
         } else {
-            let packaged = d2_rs_render::render_d2svg_animated_target_with(
+            let board_path = if animation_root_target.is_empty() {
+                Vec::new()
+            } else {
+                compiled_board_components(animation_root_target)
+            };
+            let packaged = d2_rs_render::render_d2svg_playback_at_path_with(
                 &diagram,
                 &options,
                 sketch,
                 interval,
+                svg_playback,
+                &board_path,
                 &mut |svg| bundle_animation_board(&source_path_args(input_path), bundle, svg),
             )?;
             // d2cli.renderToPaths bundles each rendered frame before
@@ -6187,6 +6505,10 @@ fn run_document_with_stdout(
     let mut scale_explicit = go_env("SCALE").is_some();
     let mut scale_flag = false;
     let mut force_appendix_explicit = go_env("D2_FORCE_APPENDIX").is_some();
+    let mut progress = go_env("D2_ANIMATE_PROGRESS")
+        .map(|value| parse_bool_flag(&value, "animate-progress"))
+        .transpose()?;
+    let mut progress_color = go_env("D2_ANIMATE_PROGRESS_COLOR");
     let mut salt = None;
     let mut theme_arg = None;
     let mut dark_theme_arg = None;
@@ -6455,27 +6777,29 @@ fn run_document_with_stdout(
                 .parse::<i64>()
                 .map_err(|error| format!("invalid animate-duration value {value:?}: {error}"))?;
             raw_duration = Some(parsed);
+        } else if let Some(value) = argument.strip_prefix("--animate-progress=") {
+            progress = Some(parse_bool_flag(value, "animate-progress")?);
+        } else if argument == "--animate-progress" {
+            // A bool flag does not consume the following positional.
+            progress = Some(true);
         } else if let Some(value) = argument.strip_prefix("--animate-progress-color=") {
             animate_progress_color = value.to_owned();
+            progress_color = Some(value.to_owned());
         } else if argument == "--animate-progress-color" {
             index += 1;
             animate_progress_color = args
                 .get(index)
                 .ok_or_else(|| "--animate-progress-color requires a value".to_owned())?
                 .clone();
-        } else if let Some(value) = argument.strip_prefix("--animate-progress=") {
-            // pflag already rejected a bad bool. Keep the document parser from
-            // treating the forwarded flag as an unknown option.
-            parse_bool_flag(value, "animate-progress")?;
-        } else if argument == "--animate-progress" {
-            // A bool flag does not consume the following positional.
+            progress_color = Some(animate_progress_color.clone());
         } else if let Some(value) = argument.strip_prefix("--timeout=") {
+            timeout_explicit = true;
             let parsed = value
                 .parse::<i64>()
                 .map_err(|error| format!("invalid timeout value {value:?}: {error}"))?;
             timeout = Some(parsed);
-            timeout_explicit = true;
         } else if argument == "--timeout" {
+            timeout_explicit = true;
             index += 1;
             let value = args
                 .get(index)
@@ -6484,7 +6808,6 @@ fn run_document_with_stdout(
                 .parse::<i64>()
                 .map_err(|error| format!("invalid timeout value {value:?}: {error}"))?;
             timeout = Some(parsed);
-            timeout_explicit = true;
         } else if let Some(value) = argument.strip_prefix("--video-size=") {
             video_size = Some(value.to_owned());
             video_size_explicit = true;
@@ -6615,10 +6938,15 @@ fn run_document_with_stdout(
     let stdout_format = stdout_format
         .or(stdout_format_env.as_deref())
         .filter(|value| !value.is_empty());
+    let extension_path = output_path.as_deref().unwrap_or("");
+    if let Some(color) = progress_color.as_deref() {
+        compiler::validate_animate_progress_color(color)
+            .map_err(|error| command_line::usage(format!("--animate-progress-color: {error}")))?;
+    }
     let output_format = if let Some(stdout_format) = stdout_format {
         cli_stdout_format(stdout_format)?
     } else {
-        cli_export_extension(output_path.as_deref().unwrap_or(""))
+        cli_export_extension(extension_path)
     };
     if video_duration_explicit && !output_format.is_video() {
         return Err(command_line::usage(
@@ -6787,12 +7115,13 @@ fn run_document_with_stdout(
         let retain_children = target
             .as_deref()
             .is_none_or(|value| value == "*" || value.ends_with(".*"));
-        let animate_tweens = if !retain_children
-            || !matches!(output_format, ExportFormat::Svg | ExportFormat::Gif)
-        {
+        let animate_tweens = if !retain_children {
             Some(false)
-        } else if output_format == ExportFormat::Gif {
+        } else if output_format == ExportFormat::Gif || output_format.is_video() {
+            // d2cli.compile: GIF and video sample transitions. SVG follows the interval flag.
             Some(true)
+        } else if output_format != ExportFormat::Svg {
+            Some(false)
         } else {
             raw_interval.map(|interval| interval > 0)
         };
@@ -6803,6 +7132,11 @@ fn run_document_with_stdout(
                 enabled: animate_tweens,
                 duration_ms: raw_duration,
             }),
+            if output_format == ExportFormat::Svg || output_format.is_video() {
+                compiler::TweenSampling::Display
+            } else {
+                compiler::TweenSampling::Legacy
+            },
         )?;
         emit_source_warnings(&compiler, false, true, false);
         let compiled = CompiledSource::new(&input, &input_path, compiler, root);
@@ -6815,9 +7149,14 @@ fn run_document_with_stdout(
         // An explicit zero suppresses the source interval. GIF's default
         // is applied afterwards, including when the chosen interval is zero.
         let source_interval = config.as_ref().and_then(|config| config.animate_interval);
+        let transition_duration = config.as_ref().and_then(|config| config.animate_duration);
         let _compiled_source_scope = CompiledSourceScope::enter(compiled.clone());
         let mut compiled_source = Some(compiled);
         if let Some(config) = config {
+            progress = progress.or(config.animate_progress);
+            if progress_color.as_deref().is_none_or(str::is_empty) {
+                progress_color = config.animate_progress_color;
+            }
             if !layout_explicit && let Some(layout_engine) = config.layout_engine {
                 layout = layout_engine;
             }
@@ -6927,6 +7266,11 @@ fn run_document_with_stdout(
                 output_format.extension()
             ));
         }
+        let svg_playback = d2_rs_render::SvgPlaybackOptions {
+            show_progress: progress.unwrap_or(animate_interval.is_some()),
+            progress_color: progress_color.clone().unwrap_or_default(),
+            layer_duration_ms: transition_duration,
+        };
         log_layout_engine();
         let preview_boards = watch_preview.is_some()
             && animate_interval.is_none()
@@ -7097,6 +7441,7 @@ fn run_document_with_stdout(
                     force_appendix,
                     salt.as_deref(),
                     animate_interval.or((output_format == ExportFormat::Gif).then_some(1000)),
+                    &svg_playback,
                     timeout,
                     &source_adapter_args,
                     output_path,
@@ -7119,7 +7464,6 @@ fn run_document_with_stdout(
             }
             hash_board_targets = Some(board_plan.all_targets);
         }
-        drop(compiled_source);
         let mut render_args = source_path_args(&input_path);
         render_args.push(format!("--ascii-mode={ascii_mode}"));
         render_args.push(format!("--engine={selected_engine}"));
@@ -7182,23 +7526,41 @@ fn run_document_with_stdout(
                 }
                 sets
             } else {
-                vec![render_args]
+                vec![render_args.clone()]
             };
-            return video::export(
+            let video_options = video::VideoOptions {
+                size: parsed_video_size,
+                quality: video_quality,
+                duration: video_duration,
+                interval_ms: animate_interval
+                    .filter(|interval| *interval > 0)
+                    .unwrap_or(1000),
+                authored_scale,
+            };
+            let selected_path = if let Some(path) = video_subtree {
+                path
+            } else {
+                match target.as_deref() {
+                    Some("*") | None => "",
+                    Some(path) => path,
+                }
+            };
+            if let Some(bytes) = export_display_clock_video(
                 &input,
-                &boards,
+                &input_path,
                 output_format,
-                &video::VideoOptions {
-                    size: parsed_video_size,
-                    quality: video_quality,
-                    duration: video_duration,
-                    interval_ms: animate_interval
-                        .filter(|interval| *interval > 0)
-                        .unwrap_or(1000),
-                    authored_scale,
-                },
+                &render_args,
+                &video_options,
                 &output,
-            );
+                selected_path,
+                progress.unwrap_or(animate_interval.is_some_and(|interval| interval > 0)),
+                progress_color.as_deref().filter(|color| !color.is_empty()),
+                transition_duration,
+                matches!(selected_engine, EngineKind::Tala),
+            )? {
+                return Ok(bytes);
+            }
+            return video::export(&input, &boards, output_format, &video_options, &output);
         }
         if output_format == ExportFormat::Svg && animate_interval.is_none() {
             let destination = output_path
@@ -7216,6 +7578,7 @@ fn run_document_with_stdout(
             .as_deref()
             .filter(|value| *value != "*")
             .map(|_| BoardLayoutScope::enter());
+        let mut svg_board_path = Vec::new();
         if _board_layouts.is_some() {
             let (plan, _) = source_board_plan_for_target(&input, &input_path, "")?;
             let mut board_args = render_args.clone();
@@ -7236,18 +7599,22 @@ fn run_document_with_stdout(
                 source_render_layout_with_theme(&input, &source_args, theme, sketch)?
                     .target_metadata?;
             }
+            if output_format == ExportFormat::Svg
+                && animate_interval.is_some()
+                && let (Some(source), Some(target)) = (&compiled_source, target.as_deref())
+                && let Ok(selected) =
+                    compiler::resolve_board_target(&source.compiler, source.root, target)
+                && let Some((path, _)) = compiler::board_targets(&source.compiler, source.root)
+                    .into_iter()
+                    .find(|(path, board)| !path.is_empty() && *board == selected)
+            {
+                svg_board_path = compiled_board_components(&path);
+            }
         }
-        let animation_context = if output_format == ExportFormat::Svg && animate_interval.is_some()
-        {
-            Some(render_source_target_animation(
-                &input,
-                &render_args,
-                false,
-                false,
-            )?)
-        } else {
-            None
-        };
+        drop(compiled_source);
+        let animation_context = (output_format == ExportFormat::Svg && animate_interval.is_some())
+            .then(|| render_source_target_animation(&input, &render_args, false, false))
+            .transpose()?;
         let pptx_properties = (output_format == ExportFormat::Pptx)
             .then(|| pptx_document_properties(&input_path, output_path));
         let mut asset_failures = Vec::new();
@@ -7272,7 +7639,7 @@ fn run_document_with_stdout(
                     rendered = animation_context
                         .as_ref()
                         .expect("animated SVG context")
-                        .package_svg(interval, &render_args)?;
+                        .package_svg(interval, &svg_playback, &svg_board_path, &render_args)?;
                     rendered = finalize_animated_svg_output(rendered, no_xml_tag, omit_version);
                 } else {
                     rendered = finalize_svg_output(rendered, no_xml_tag, omit_version);
@@ -7295,7 +7662,12 @@ fn run_document_with_stdout(
                 animation_context
                     .as_ref()
                     .expect("animated SVG context")
-                    .package_svg(animate_interval.unwrap_or(1000), &render_args)?
+                    .package_svg(
+                        animate_interval.unwrap_or(1000),
+                        &svg_playback,
+                        &svg_board_path,
+                        &render_args,
+                    )?
             } else if output_format == ExportFormat::Gif {
                 render_source_animated_gif(
                     input.as_slice(),
@@ -10651,6 +11023,63 @@ layers: {
     }
 
     #[test]
+    fn display_clock_dispatch_sees_scenarios_layers_and_step_tweens() {
+        let (compiler, root) = compile_board_source(b"a -> b\n", "static.d2").unwrap();
+        assert!(!subtree_has_board_wrapper(&compiler, root, "scenarios"));
+        assert!(!subtree_has_board_wrapper(&compiler, root, "layers"));
+        assert!(!subtree_has_board_wrapper(&compiler, root, "steps"));
+        assert!(path_has_board_wrapper("layers.zoom", "layers"));
+        assert!(path_has_board_wrapper(
+            "scenarios.outage.steps.recover",
+            "steps"
+        ));
+        assert!(!path_has_board_wrapper("steps.1", "layers"));
+
+        let nested = br#"
+layers: {
+  app: {
+    scenarios: {
+      outage: a -> b
+    }
+  }
+}
+"#;
+        let (compiler, root) = compile_board_source(nested, "nested.d2").unwrap();
+        assert!(subtree_has_board_wrapper(&compiler, root, "layers"));
+        assert!(subtree_has_board_wrapper(&compiler, root, "scenarios"));
+        assert!(!subtree_has_board_wrapper(&compiler, root, "steps"));
+        let app = compiler::resolve_board_target(&compiler, root, "layers.app").unwrap();
+        assert!(!subtree_has_board_wrapper(&compiler, app, "layers"));
+        assert!(subtree_has_board_wrapper(&compiler, app, "scenarios"));
+
+        let steps = b"steps: {start: a -> b; end: a -> b}\n";
+        let (compiler, root) = compile_board_source(steps, "steps.d2").unwrap();
+        assert!(subtree_has_board_wrapper(&compiler, root, "steps"));
+        assert!(!subtree_has_step_tween(&compiler, root));
+        let tweened = br#"
+vars.global: 10
+vars.card: {
+  vars.progress: 0
+  meter: "${progress} of ${global}"
+}
+panel: ${card}
+steps.next: {panel.vars.progress: 4; panel.vars.global: 100}
+"#;
+        let (compiler, root) = compile_display_clock(tweened, "steps.d2", Some(80)).unwrap();
+        assert!(
+            compiler.errors.is_empty(),
+            "{}",
+            compiler
+                .errors
+                .iter()
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(subtree_has_step_tween(&compiler, root));
+    }
+
+    #[test]
     fn render_layout_carries_imported_metadata_and_defers_metadata_errors() {
         let base = std::env::temp_dir().join(format!(
             "d2-rs-layout-metadata-{}-{:?}",
@@ -11787,6 +12216,9 @@ layers: {
         ))
         .unwrap();
         assert_eq!(cases.len(), 46);
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../reference-manifest.json")).unwrap();
+        let artwork_only = manifest["d2"]["base_tag"] == "v0.10.0";
         let base =
             std::env::temp_dir().join(format!("d2-rs-source-animation-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
@@ -11801,6 +12233,12 @@ layers: {
                 "--layout=dagre".to_owned(),
                 "--animate-interval=500".to_owned(),
             ];
+            // The v0.10.0 capture predates the footer. Go v0.10.1 produces
+            // all 46 of those records with its explicit progress opt-out
+            // (d2animate/d2animate.go:160, showProgress).
+            if artwork_only {
+                args.push("--animate-progress=false".to_owned());
+            }
             args.extend(
                 case["args"]
                     .as_array()

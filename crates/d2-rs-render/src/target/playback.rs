@@ -52,9 +52,28 @@ pub struct PlaybackFrame<'a> {
     pub duration_ms: i64,
     pub elapsed_ms: i64,
     pub tween_sample: bool,
+    /// Exact submillisecond start of a uniformly spaced display sample.
+    pub uniform_start_ms: Option<f64>,
 }
 
 impl TargetDiagram {
+    /// Fractional part of a uniform tween's sample time on the native clock.
+    pub fn tween_start_fraction_ns(&self, index: usize) -> u64 {
+        if self
+            .tween_frame_ends_ms
+            .as_ref()
+            .is_some_and(|ends| !ends.is_empty())
+        {
+            return 0;
+        }
+        let count = self.tween_frames.as_deref().unwrap_or_default().len() as u64;
+        if count == 0 || index as u64 >= count {
+            return 0;
+        }
+        let remainder = self.tween_duration_ms as u64 * index as u64 % count;
+        remainder * 1_000_000 / count
+    }
+
     pub fn layers(&self) -> impl Iterator<Item = &Self> {
         self.layers.iter().flatten().flatten()
     }
@@ -81,6 +100,9 @@ impl TargetDiagram {
 
     /// d2animate.AppendBoardFrames. Validate the tree and interval first.
     pub fn playback_frames(&self, interval_ms: i64) -> impl Iterator<Item = PlaybackFrame<'_>> {
+        // The interval is a floor. A board with a caption or notes is held
+        // for as long as they take to read.
+        let interval_ms = interval_ms.max(self.reading_ms());
         let count = self
             .tween_frames
             .as_deref()
@@ -111,8 +133,32 @@ impl TargetDiagram {
                     duration_ms: end - elapsed_ms,
                     elapsed_ms,
                     tween_sample,
+                    uniform_start_ms: (tween_sample && ends.is_empty()).then(|| {
+                        let count = count as i64;
+                        (duration * i as i64 % count) as f64 / count as f64
+                    }),
                 })
             })
+    }
+
+    /// d2target.Diagram.ReadingMS. Subtitles are paced at about 17 characters
+    /// a second; the settle constant gives the eye time to find each caption.
+    fn reading_ms(&self) -> i64 {
+        let mut chars = 0;
+        if let Some(annotation) = &self.root.annotation {
+            chars += readable_length(&annotation.label);
+        }
+        for shape in self.shapes_slice() {
+            if let Some(annotation) = &shape.annotation {
+                chars += readable_length(&annotation.label);
+            }
+        }
+        for connection in self.connections_slice() {
+            if let Some(annotation) = &connection.annotation {
+                chars += readable_length(&annotation.label);
+            }
+        }
+        reading_ms_from_chars(chars)
     }
 
     /// d2cli.sameGIFPlacements, including every sample of a style tween.
@@ -243,4 +289,34 @@ impl TargetShape {
             neutral_accent_color,
         )
     }
+}
+
+fn reading_ms_from_chars(chars: i64) -> i64 {
+    const SETTLE_MS: i64 = 700;
+    const PER_CHAR_MS: i64 = 58;
+    const MAX_MS: i64 = 20_000;
+    if chars == 0 {
+        return 0;
+    }
+    let counted = chars.min(MAX_MS / PER_CHAR_MS);
+    MAX_MS.min(SETTLE_MS + PER_CHAR_MS * counted)
+}
+
+/// d2target.readableLength. Markdown punctuation and link destinations are
+/// not characters a reader sees.
+fn readable_length(markdown: &str) -> i64 {
+    let runes: Vec<char> = markdown.chars().collect();
+    let mut count = 0_i64;
+    let mut in_destination = false;
+    for (index, rune) in runes.iter().copied().enumerate() {
+        if in_destination {
+            in_destination = rune != ')';
+        } else if rune == ']' && runes.get(index + 1) == Some(&'(') {
+            in_destination = true;
+        } else if matches!(rune, '*' | '_' | '`' | '[' | '#' | '~') {
+        } else {
+            count += 1;
+        }
+    }
+    count
 }

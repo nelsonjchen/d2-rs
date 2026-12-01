@@ -253,6 +253,8 @@ fn scope(
             target_arrowhead: edge.target_arrowhead.clone(),
             label: edge.label.clone(),
             tala_id: edge.tala_id,
+            reversed_for_layout: edge.reversed_for_layout,
+            moving_icon: edge.moving_icon,
             from_offset: compound_endpoint_offset(
                 graph,
                 edge.from,
@@ -372,6 +374,8 @@ struct BoundaryEdge {
     target_arrowhead: Option<String>,
     label: Option<crate::EdgeLabel>,
     tala_id: i64,
+    reversed_for_layout: bool,
+    moving_icon: d2_rs_core::connection_icon::StoredMovingIcon,
     from_offset: Point,
     to_offset: Point,
 }
@@ -514,6 +518,8 @@ fn place_component(
             },
         );
         input.set_edge_label(id, edge.label.clone());
+        input.set_tala_edge_reversed(id, edge.reversed_for_layout);
+        input.set_tala_moving_icon(id, edge.moving_icon);
         interfaces.push(CompoundInterface {
             from,
             to,

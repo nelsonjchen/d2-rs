@@ -41,6 +41,26 @@ fn plain_style(style: Option<&d2_rs_core::D2ValidationAttributes>) -> bool {
     })
 }
 
+/// packed_tree_tile.go plain: an edge Style may retain FontSize and
+/// StrokeWidth only. Font size is not stored on EdgeStyle. stroke, fill,
+/// stroke-dash, font, font-color and text-transform are absent from
+/// D2_VALIDATED_STYLE_KEYS, so the validation map cannot reject them.
+fn caption_plain_edge_style(style: &d2_rs_core::EdgeStyle) -> bool {
+    style.language.is_none()
+        && style.opacity.is_none()
+        && style.stroke.is_none()
+        && style.fill.is_none()
+        && style.stroke_dash.is_none()
+        && style.border_radius.is_none()
+        && style.animated.is_none()
+        && style.font.is_none()
+        && style.font_color.is_none()
+        && style.italic.is_none()
+        && style.underline.is_none()
+        && style.text_transform.is_none()
+        && style.filled.is_none()
+}
+
 /// packed_tree_tile.go supportsTreeCaptionComparison: endpoint coverage uses
 /// the final integer shape boxes and rendered routes. Badges, custom paint
 /// and animation may change the visible extent of either.
@@ -93,7 +113,7 @@ pub(super) fn supports_tree_caption_comparison(input: &Graph, graph: &ArenaGraph
                 .target_edge_classes
                 .get(&id)
                 .is_none_or(|classes| classes.is_empty())
-            && style.is_none_or(|style| style.language.is_none())
+            && style.is_none_or(caption_plain_edge_style)
             && validation.is_none_or(|validation| {
                 plain_style(Some(&validation.attributes))
                     && plain_style(validation.source_arrowhead.as_ref())
@@ -200,14 +220,31 @@ fn packed_tree_caption_boxes(graph: &ArenaGraph) -> Option<(Vec<Rect>, Vec<Rect>
                 route.reverse();
             }
             let (width, height) = (label.size.width.trunc(), label.size.height.trunc());
-            let origin = crate::internal::labels::route_label_top_left(
-                &route,
-                position,
-                f64::from(percentage as f32),
-                width,
-                height,
-                stroke_width,
-            )?;
+            let origin =
+                if e.moving_icon.footprint != d2_rs_core::connection_icon::MovingFootprint::None {
+                    // packed_tree_labels.go: the route and percentage are already
+                    // reversed, so LabelTopLeft must not reverse them again.
+                    d2_rs_core::connection_icon::label_top_left(
+                        &route,
+                        position,
+                        e.moving_icon.stroke_width,
+                        f64::from(percentage as f32),
+                        Size { width, height },
+                        e.moving_icon.footprint,
+                        e.moving_icon.border_radius,
+                        false,
+                        e.moving_icon.insets,
+                    )?
+                } else {
+                    crate::internal::labels::route_label_top_left(
+                        &route,
+                        position,
+                        f64::from(percentage as f32),
+                        width,
+                        height,
+                        stroke_width,
+                    )?
+                };
             other.push(Rect {
                 origin,
                 size: Size { width, height },

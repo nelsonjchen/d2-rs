@@ -30,7 +30,7 @@ fn plain_edge(input: &Graph) -> bool {
                     && validation.source_arrowhead.is_none()
                     && validation.target_arrowhead.is_none()
             })
-            && input.edge_icon(id).is_none()
+            && !input.connection_icon(id).has_icon()
             && input.edge_tooltip(id).is_none()
             && input.edge_link(id).is_none()
             && input

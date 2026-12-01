@@ -11,6 +11,82 @@ use super::model::retain_projected_transaction_nodes;
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
 
+/// adapter.go: a labeled animated connection stores `MovingIcon` from
+/// `d2exporter.ToConnection`. A projected graph may already carry that value.
+fn moving_icon_geometry(
+    input: &Graph,
+    id: EdgeId,
+    label: Option<&crate::EdgeLabel>,
+    source_arrow: bool,
+    target_arrow: bool,
+    reversed: bool,
+) -> d2_rs_core::connection_icon::StoredMovingIcon {
+    let stored = input.tala_moving_icon(id);
+    if stored.footprint != d2_rs_core::connection_icon::MovingFootprint::None {
+        return stored;
+    }
+    if label.is_none_or(|label| label.text.is_empty()) {
+        return d2_rs_core::connection_icon::StoredMovingIcon::default();
+    }
+    let footprint = input.connection_icon(id).moving_footprint();
+    if footprint == d2_rs_core::connection_icon::MovingFootprint::None {
+        return d2_rs_core::connection_icon::StoredMovingIcon::default();
+    }
+    let style = input.edge_style(id);
+    // BaseConnection stroke is 2. An explicit scalar uses strconv.Atoi; a
+    // syntax error stores 0. TweenOffset is not retained on the layout graph.
+    let stroke_width = style
+        .stroke_width
+        .as_deref()
+        .map_or(2.0, |value| go_atoi(value).unwrap_or(0) as f64);
+    let mut border_radius = if crate::theme_rules::special_rules(input).no_corner_radius {
+        0.0
+    } else {
+        10.0
+    };
+    if let Some(value) = style.border_radius.as_deref() {
+        border_radius = d2_rs_core::parse_d2_float(value).unwrap_or(0.0);
+    }
+    // canonical_tala_input has already swapped a source-only arrow into
+    // layout order. ToConnection measures insets on the authored edge.
+    let (src_stroke, dst_stroke) = input.endpoint_stroke_widths(id);
+    let (src_stroke, dst_stroke, source_arrow, target_arrow) = if reversed {
+        (dst_stroke, src_stroke, target_arrow, source_arrow)
+    } else {
+        (src_stroke, dst_stroke, source_arrow, target_arrow)
+    };
+    let insets = d2_rs_core::connection_icon::endpoint_insets(
+        stroke_width,
+        src_stroke,
+        dst_stroke,
+        source_arrow,
+        target_arrow,
+    );
+    d2_rs_core::connection_icon::StoredMovingIcon {
+        footprint,
+        stroke_width,
+        border_radius,
+        insets,
+    }
+}
+
+/// `strconv.Atoi`: optional sign and digits, no fraction or spaces.
+fn go_atoi(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    let (sign, digits) = match bytes {
+        [b'+', rest @ ..] | [b'-', rest @ ..] if !rest.is_empty() => {
+            (if bytes[0] == b'-' { -1 } else { 1 }, rest)
+        }
+        [b'0'..=b'9', ..] => (1, bytes),
+        _ => return None,
+    };
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude = std::str::from_utf8(digits).ok()?.parse::<i64>().ok()?;
+    magnitude.checked_mul(sign)
+}
+
 impl ArenaGraph {
     /// Go's NodeToTree stays empty until Pipeline.PreprocessTrees, so
     /// construction leaves the tree routing state empty too.
@@ -497,12 +573,12 @@ impl ArenaGraph {
                         .target
                         .as_deref()
                         .is_some_and(|shape| !shape.is_empty() && shape != "none"),
-                    source_arrowhead: arrowheads.source,
-                    target_arrowhead: arrowheads.target,
-                    label: main_label,
+                    source_arrowhead: arrowheads.source.clone(),
+                    target_arrowhead: arrowheads.target.clone(),
+                    label: main_label.clone(),
                     source_arrowhead_label: arrowhead_labels.source,
                     target_arrowhead_label: arrowhead_labels.target,
-                    style,
+                    style: style.clone(),
                     source_table_column: table_columns.source,
                     target_table_column: table_columns.target,
                     source_table_column_count: input.table_column_count(edge.source),
@@ -511,6 +587,20 @@ impl ArenaGraph {
                     min_height,
                     reversed_for_layout: input.tala_edge_reversed(id),
                     d2: true,
+                    moving_icon: moving_icon_geometry(
+                        input,
+                        id,
+                        main_label.as_ref(),
+                        arrowheads
+                            .source
+                            .as_deref()
+                            .is_some_and(|shape| !shape.is_empty() && shape != "none"),
+                        arrowheads
+                            .target
+                            .as_deref()
+                            .is_some_and(|shape| !shape.is_empty() && shape != "none"),
+                        input.tala_edge_reversed(id),
+                    ),
                 }
             })
             .collect();

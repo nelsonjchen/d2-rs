@@ -182,6 +182,14 @@ fn connection(value: crate::HashConnection) -> TargetConnection {
         },
         src: value.src,
         src_arrow: value.src_arrow,
+        icon_shape: value.icon_shape.clone().unwrap_or_default(),
+        icon_animation: value
+            .icon_animation
+            .clone()
+            .map(|anim| super::TargetIconAnimation {
+                rate: anim.rate,
+                duration_ms: anim.duration_ms,
+            }),
         src_label: value.src_label.map(text),
         dst: value.dst,
         dst_arrow: value.dst_arrow,

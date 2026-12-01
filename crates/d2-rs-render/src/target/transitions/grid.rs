@@ -494,8 +494,21 @@ impl GridMotion {
     /// Sample quick membership changes about every display frame, even on long
     /// steps. Reserve the remaining frame budget for full-step paint and
     /// position changes.
-    pub(super) fn sample_boundaries(&self, duration: i64, paint_count: usize) -> Vec<i64> {
-        const PERIOD: i64 = 17; // milliseconds, approximately 60 fps
+    pub(super) fn sample_boundaries(
+        &self,
+        duration: i64,
+        paint_count: usize,
+        sampling: super::TweenSampling,
+    ) -> Vec<i64> {
+        let frame_limit = sampling.capacity() as i64;
+        let gap_frames = |gap: i64, extra_ms: i64| match sampling {
+            super::TweenSampling::Legacy => {
+                let spacing = 17 + extra_ms;
+                (gap + spacing - 1) / spacing
+            }
+            // A 60 Hz interval can span 17 whole milliseconds after rounding.
+            super::TweenSampling::Display => 1 + (gap - 1) * 60 / (1000 + extra_ms * 60),
+        };
         let (enter_start, enter_end, exit_end) = self.pop_windows(duration);
         let mut end_ms = duration;
         if !self.moves && paint_count == 0 {
@@ -531,7 +544,7 @@ impl GridMotion {
             let mut count = 1;
             for &(w0, w1) in &windows {
                 if start >= w0 && start < w1 {
-                    count = (end - start + PERIOD - 1) / PERIOD;
+                    count = gap_frames(end - start, 0);
                     break;
                 }
             }
@@ -543,7 +556,7 @@ impl GridMotion {
         // Retain the original paint boundaries where possible. On long transitions
         // spread the available samples over the entire paint tween.
         let paint_count = paint_count as i64;
-        let count = paint_count.min(super::MAX_TWEEN_FRAMES as i64 - times.len() as i64);
+        let count = paint_count.min(frame_limit - times.len() as i64);
         for j in 0..count.max(0) {
             let paint_index = j * paint_count / count;
             times.push(paint_index * duration / paint_count);
@@ -559,31 +572,31 @@ impl GridMotion {
         // to stay within the existing per-transition limit.
         let mut anchors = times.clone();
         anchors.push(duration);
-        let frame_count = |spacing: i64| -> i64 {
+        let frame_count = |extra_ms: i64| -> i64 {
             times
                 .iter()
                 .enumerate()
-                .map(|(i, &t)| (anchors[i + 1] - t + spacing - 1) / spacing)
+                .map(|(i, &t)| gap_frames(anchors[i + 1] - t, extra_ms))
                 .sum()
         };
-        let mut spacing = PERIOD;
-        if frame_count(spacing) > super::MAX_TWEEN_FRAMES as i64 {
+        let mut extra_ms = 0;
+        if frame_count(extra_ms) > frame_limit {
             // sort.Search(duration, ...): the smallest extra in [0, duration).
             let (mut lo, mut hi) = (0, duration);
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if frame_count(PERIOD + mid) <= super::MAX_TWEEN_FRAMES as i64 {
+                if frame_count(mid) <= frame_limit {
                     hi = mid;
                 } else {
                     lo = mid + 1;
                 }
             }
-            spacing += lo;
+            extra_ms = lo;
         }
-        let mut samples = Vec::with_capacity(frame_count(spacing) as usize + 1);
+        let mut samples = Vec::with_capacity(frame_count(extra_ms) as usize + 1);
         for (i, &start) in times.iter().enumerate() {
             let gap = anchors[i + 1] - start;
-            let n = (gap + spacing - 1) / spacing;
+            let n = gap_frames(gap, extra_ms);
             for j in 0..n {
                 samples.push(start + j * gap / n);
             }
@@ -596,19 +609,19 @@ impl GridMotion {
     pub(super) fn sample(
         &self,
         base: &TargetDiagram,
-        elapsed_ms: i64,
+        elapsed_ms: f64,
         duration_ms: i64,
     ) -> TargetDiagram {
         let mut result = base.detached_sample();
         let base_shapes = base.shape_slice();
         let mut shapes: Vec<TargetShape> =
             Vec::with_capacity(base_shapes.len() + self.removed.len());
-        let fraction = elapsed_ms as f64 / duration_ms as f64;
+        let fraction = elapsed_ms / duration_ms as f64;
         let mut travel = grid_ease(fraction);
         if !self.folds.is_empty() {
             travel = grid_ease(grid_phase(fraction, self.fold_start, self.fold_end));
         }
-        let elapsed = elapsed_ms as f64;
+        let elapsed = elapsed_ms;
         let (enter_start, enter_end, exit_end) = self.pop_windows(duration_ms);
         // A connection alone can enter or leave during a shuffle. In that case
         // its fade follows the step clock alongside the moving endpoints.
@@ -883,18 +896,18 @@ impl GridBand {
         (duration - pop, duration)
     }
 
-    fn sample(self, elapsed: i64, duration: i64) -> (f64, f64, f64) {
+    fn sample(self, elapsed: f64, duration: i64) -> (f64, f64, f64) {
         let elapsed = if self == GridBand::Close {
-            duration - elapsed
+            duration as f64 - elapsed
         } else {
             elapsed
         };
         let (start, end) = GridBand::Open.window(duration);
         // Overlap the end of the slide with the beginning of the pop.
         let settled = 1.max(start + (end - start + 3) / 4);
-        let travel_phase = grid_phase(elapsed as f64, 0.0, settled as f64);
+        let travel_phase = grid_phase(elapsed, 0.0, settled as f64);
         let mut travel = grid_ease(travel_phase);
-        let (scale, opacity) = grid_pop(grid_phase(elapsed as f64, start as f64, end as f64));
+        let (scale, opacity) = grid_pop(grid_phase(elapsed, start as f64, end as f64));
         if self == GridBand::Close {
             travel = grid_ease_complement(travel_phase);
         }
@@ -1477,11 +1490,11 @@ impl GridHandoffs {
     fn apply(
         &self,
         shapes: Vec<TargetShape>,
-        elapsed_ms: i64,
+        elapsed_ms: f64,
         duration_ms: i64,
     ) -> Vec<TargetShape> {
         let t = grid_ease(grid_phase(
-            elapsed_ms as f64,
+            elapsed_ms,
             0.0,
             GRID_HANDOFF_MS.min(duration_ms) as f64,
         ));
@@ -1520,10 +1533,10 @@ impl GridHandoffs {
     fn bind_edges(
         &self,
         edges: Vec<TargetConnection>,
-        elapsed_ms: i64,
+        elapsed_ms: f64,
         duration_ms: i64,
     ) -> Vec<TargetConnection> {
-        let before = elapsed_ms < (GRID_HANDOFF_MS.min(duration_ms) + 1) / 2;
+        let before = elapsed_ms < GRID_HANDOFF_MS.min(duration_ms) as f64 / 2.0;
         let rebind = |id: &str| -> String {
             match self.by_id.get(id) {
                 Some(&p) if before => self.pairs[p].from.id.clone(),
