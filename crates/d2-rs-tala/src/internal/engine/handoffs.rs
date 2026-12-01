@@ -115,6 +115,140 @@ pub(super) fn supports_handoffs(input: &Graph) -> bool {
     })
 }
 
+/// handoffs.go supportsGroupedHandoffs. Compound panels may have unequal leaf
+/// counts; at least one panel child must itself contain children.
+pub(super) fn supports_grouped_handoffs(input: &Graph) -> bool {
+    let roots = input
+        .nodes()
+        .filter(|(_, node)| node.parent.is_none())
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    if roots.len() != 2
+        || input
+            .explicit_direction
+            .is_some_and(|direction| !matches!(direction, Direction::Right | Direction::Left))
+        || input.root_hierarchy && input.explicit_direction.is_none()
+        || grouped_root_shape_rejected(input)
+        || crate::source_root::has_authored_dimensions(input)
+        || input.root_grid_rows.is_some()
+        || input.root_grid_columns.is_some()
+        || input.nodes.len() > super::grouped_handoffs::MAX_ITEMS
+        || input.edges.len() > super::grouped_handoffs::MAX_ITEMS
+        || !super::routing::supports_route_refinements(input)
+    {
+        return false;
+    }
+    let children = |parent: NodeId| {
+        input
+            .nodes()
+            .filter(move |(_, node)| node.parent == Some(parent))
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    let mut grouped = false;
+    for root in roots {
+        let kids = children(root);
+        if kids.is_empty() {
+            return false;
+        }
+        for kid in kids {
+            grouped |= !children(kid).is_empty();
+        }
+    }
+    let containers = input
+        .nodes()
+        .filter_map(|(_, node)| node.parent)
+        .collect::<BTreeSet<_>>();
+    if !grouped || grouped_z_index_set(input) {
+        return false;
+    }
+    input.nodes().all(|(id, node)| {
+        let authored_label_position = node.d2_authored_geometry.as_ref().is_some_and(|geometry| {
+            geometry
+                .attributes
+                .as_deref()
+                .is_some_and(|attributes| attributes.label_position.is_some())
+        });
+        let container = containers.contains(&id);
+        let rejected = node.shape != ShapeKind::Rectangle
+            || node.force_hierarchy
+            || node.locked_position.is_some()
+            || node.constrained_x.is_some()
+            || node.constrained_y.is_some()
+            || node
+                .d2_authored_geometry
+                .as_ref()
+                .is_some_and(|geometry| geometry.left.is_some() || geometry.top.is_some())
+            || node.d2_near_key.is_some()
+            || node.near.is_some()
+            || node.canvas_position.is_some()
+            || authored_label_position
+            || node.direction.is_some()
+            || node.grid_rows.is_some()
+            || node.grid_columns.is_some()
+            || input.node_has_language(id)
+            || opacity_rejects(node)
+            || container && (node.fixed_width || node.fixed_height)
+            || container
+                && !matches!(
+                    node.label_position,
+                    LabelPosition::Unset
+                        | LabelPosition::InsideTopCenter
+                        | LabelPosition::InsideBottomCenter
+                );
+        !rejected
+    }) && input.edges().all(|(id, _)| {
+        let arrows = input.edge_arrows(id);
+        let declarations = input.edge_arrowhead_declarations(id);
+        arrows.source != arrows.target
+            && declarations.source.is_none()
+            && declarations.target.is_none()
+            && input
+                .edge_styles
+                .get(id.0 as usize)
+                .is_none_or(|style| number_or_unset(style.opacity.as_deref(), 1.0))
+    })
+}
+
+fn grouped_root_shape_rejected(input: &Graph) -> bool {
+    let Some(shape) = input
+        .source_root
+        .as_ref()
+        .and_then(|root| root.get("attributes"))
+        .and_then(|attrs| attrs.get("shape"))
+        .and_then(|shape| shape.get("value"))
+        .and_then(|value| value.as_str())
+    else {
+        return false;
+    };
+    !shape.is_empty() && shape != "rectangle" && shape != "hierarchy"
+}
+
+fn grouped_z_index_set(input: &Graph) -> bool {
+    input.source_metadata.as_deref().is_some_and(|source| {
+        source
+            .objects
+            .values()
+            .any(|object| object.value["zIndex"].as_i64().unwrap_or(0) != 0)
+            || source
+                .edges
+                .values()
+                .any(|edge| edge["zIndex"].as_i64().unwrap_or(0) != 0)
+    })
+}
+
+fn opacity_rejects(node: &crate::Node) -> bool {
+    node_style(node, "opacity").map_or_else(
+        || node.d2_tala_attributes.is_some_and(|attrs| attrs.opacity),
+        |value| {
+            std::str::from_utf8(value)
+                .ok()
+                .and_then(d2_rs_core::parse_d2_float)
+                != Some(1.0)
+        },
+    )
+}
+
 /// hierarchy/handoffs.go uniqueHandoffRows: a perfect matching found by
 /// peeling forced rows.
 fn unique_handoff_rows(

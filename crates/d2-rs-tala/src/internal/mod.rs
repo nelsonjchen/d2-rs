@@ -480,9 +480,13 @@ mod loop_offsets;
 mod loop_offsets_probe;
 #[path = "loops/mod.rs"]
 mod loops;
+#[path = "hierarchy/nested.rs"]
+mod nested;
 #[cfg(feature = "diagnostic-traces")]
 #[path = "engine/node_bounds_probe.rs"]
 mod node_bounds_probe;
+#[path = "hierarchy/parallel_bands.rs"]
+mod parallel_bands;
 #[cfg(feature = "diagnostic-traces")]
 #[path = "engine/route_owner_probe.rs"]
 mod route_owner_probe;
@@ -497,6 +501,8 @@ mod compound_routes;
 mod decoration_clearance;
 #[path = "engine/frame_clearance.rs"]
 mod frame_clearance;
+#[path = "engine/grouped_handoffs.rs"]
+mod grouped_handoffs;
 #[path = "engine/handoffs.rs"]
 mod handoffs;
 #[path = "engine/packed_tree_tile.rs"]

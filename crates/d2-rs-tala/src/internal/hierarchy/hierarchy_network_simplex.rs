@@ -574,7 +574,12 @@ impl NetworkSimplex {
 }
 
 pub(super) fn rank_hierarchy_dag(dag: &HierarchyDag) -> Option<HierarchyRank> {
-    ReferenceRankSimplex::rank(dag)
+    rank_hierarchy_dag_with(dag, false)
+}
+
+/// `rankDAGForPlacement` with `Discovery.LatestRanks`.
+pub(super) fn rank_hierarchy_dag_with(dag: &HierarchyDag, latest: bool) -> Option<HierarchyRank> {
+    ReferenceRankSimplex::rank(dag, latest)
 }
 
 /// Rust implementation of TALA's rank graph and graphical
@@ -726,7 +731,7 @@ struct ReferenceRankSimplex {
 }
 
 impl ReferenceRankSimplex {
-    fn rank(dag: &HierarchyDag) -> Option<HierarchyRank> {
+    fn rank(dag: &HierarchyDag, latest: bool) -> Option<HierarchyRank> {
         if dag.nodes.is_empty() {
             return Some(HierarchyRank {
                 level: BTreeMap::new(),
@@ -775,6 +780,9 @@ impl ReferenceRankSimplex {
             eprintln!();
         }
         solver.optimize(&mut levels, &mut tree)?;
+        if latest {
+            solver.shift_to_latest(&mut levels, &tree)?;
+        }
         let min = *levels.iter().min()?;
         let max = *levels.iter().max()?;
         for level in &mut levels {
@@ -802,6 +810,79 @@ impl ReferenceRankSimplex {
             level: result,
             level_count: (max - min + 1) as usize,
         })
+    }
+
+    /// rank_simplex.go shiftToLatest. Keeps the optimum and its height, then
+    /// moves every node to the latest feasible rank. A positive tree cut forces
+    /// both endpoints of that tight edge to move together.
+    fn shift_to_latest(&mut self, levels: &mut [i64], tree: &[bool]) -> Option<()> {
+        if levels.is_empty() {
+            return Some(());
+        }
+        let last = *levels.iter().max()?;
+        let min = *levels.iter().min()?;
+        let height_i = last.checked_sub(min)?.checked_add(1)?;
+        if height_i <= 0 || height_i as usize > levels.len() {
+            return None;
+        }
+        let height = height_i as usize;
+        let mut shift = vec![0i64; levels.len()];
+        let mut buckets = vec![Vec::new(); height];
+        for (index, &level) in levels.iter().enumerate() {
+            shift[index] = last - level;
+            let bucket = shift[index] as usize;
+            if bucket >= height {
+                return None;
+            }
+            buckets[bucket].push(index);
+        }
+        for distance in 0..height {
+            let mut head = 0;
+            loop {
+                let node = {
+                    let row = &buckets[distance];
+                    if head >= row.len() {
+                        break;
+                    }
+                    row[head]
+                };
+                head += 1;
+                if shift[node] != distance as i64 {
+                    continue;
+                }
+                let start = self.problem.incident_start[node];
+                let end = self.problem.incident_start[node + 1];
+                for offset in start..end {
+                    let index = self.problem.incident_edges[offset];
+                    let edge_from = self.problem.edges[index].from;
+                    let edge_to = self.problem.edges[index].to;
+                    let mut next = edge_from;
+                    let mut bound = shift[node];
+                    if node == edge_to {
+                        let slack = self.slack(index, levels)?;
+                        if slack < 0 {
+                            return None;
+                        }
+                        bound = bound.checked_add(slack)?;
+                    } else if tree[index] && self.cut_value[index] > 0 {
+                        next = edge_to;
+                    } else {
+                        continue;
+                    }
+                    if bound < shift[next] {
+                        if bound < 0 || bound as usize >= height {
+                            return None;
+                        }
+                        shift[next] = bound;
+                        buckets[bound as usize].push(next);
+                    }
+                }
+            }
+        }
+        for (level, delta) in levels.iter_mut().zip(shift) {
+            *level = level.checked_add(delta)?;
+        }
+        Some(())
     }
 
     fn slack(&self, edge_index: usize, levels: &[i64]) -> Option<i64> {

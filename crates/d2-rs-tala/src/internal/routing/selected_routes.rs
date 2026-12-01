@@ -16,6 +16,7 @@ use crate::internal::{ArenaEdge, OwnerGraphId, RoutePoints, labels, quality};
 use crate::{EdgeId, LabelPosition, LayoutError, NodeId, Point, Rect, ShapeKind, Size};
 
 mod hierarchy_channels;
+pub(super) mod sibling_fans;
 
 const MARKER_PITCH: f64 = 16.0;
 const SEGMENT_SPACING_BUFFER: f64 = 40.0;
@@ -405,18 +406,18 @@ fn lane_boxes_at(e: &ArenaEdge, points: &[Point], caption: Option<LabelPosition>
 
 struct Env<'a, 'g> {
     graph: &'a ArenaGraph,
-    nodes: Vec<NodeId>,
-    edges: Vec<EdgeId>,
+    nodes: &'a [NodeId],
+    edges: &'a [EdgeId],
     labels: &'a [Rect],
     guard: &'a RouteAtomicGuard<'g>,
 }
 
-impl Env<'_, '_> {
-    fn with(&self, nodes: Vec<NodeId>, edges: Vec<EdgeId>) -> Env<'_, '_> {
+impl<'g> Env<'_, 'g> {
+    fn with_nodes<'a>(&'a self, nodes: &'a [NodeId]) -> Env<'a, 'g> {
         Env {
             graph: self.graph,
             nodes,
-            edges,
+            edges: self.edges,
             labels: self.labels,
             guard: self.guard,
         }
@@ -431,7 +432,7 @@ impl Env<'_, '_> {
         ignore: &[EdgeId],
     ) -> Result<bool, RouteStageError> {
         let graph = self.graph;
-        for &n in &self.nodes {
+        for &n in self.nodes {
             self.guard.step()?;
             let bounds = node_box(graph, n);
             if n != a && Some(n) != b && bounds.overlaps(region) {
@@ -454,7 +455,7 @@ impl Env<'_, '_> {
                 return Ok(false);
             }
         }
-        for &id in &self.edges {
+        for &id in self.edges {
             let e = &graph.edge_records[id.0 as usize];
             self.guard.add((e.route.len() + 2) as u64)?;
             if ignore.contains(&id) {
@@ -708,12 +709,12 @@ fn refine_ordinary_detours(graph: &mut ArenaGraph) -> Result<(), RouteStageError
         };
         let env = Env {
             graph,
-            nodes: graph.node_order.clone(),
-            edges: edges(graph),
+            nodes: &graph.node_order,
+            edges: &edges(graph),
             labels: &labels,
             guard,
         };
-        for id in env.edges.clone() {
+        for &id in env.edges {
             let e = &graph.edge_records[id.0 as usize];
             if !detour_edge(graph, e) || in_tree(graph, e.from) || in_tree(graph, e.to) {
                 continue;
@@ -763,7 +764,7 @@ impl Env<'_, '_> {
         let e = &graph.edge_records[id.0 as usize];
         let points = route(graph, id);
         let (mut ancestors, mut obstacles) = (Vec::new(), Vec::new());
-        for &n in &self.nodes {
+        for &n in self.nodes {
             self.guard.add((1 + 2 * self.nodes.len()) as u64)?;
             let node = &graph.nodes[n.0 as usize];
             if n != e.from
@@ -786,7 +787,7 @@ impl Env<'_, '_> {
             };
             old.push(count);
         }
-        let paint = self.with(obstacles, self.edges.clone());
+        let paint = self.with_nodes(&obstacles);
         for (i, &n) in ancestors.iter().enumerate() {
             if old[i] < 2 {
                 continue;
@@ -856,7 +857,7 @@ impl Env<'_, '_> {
                 bands.push(hi.min(lo.max(r)));
             }
         };
-        for &other in &self.nodes {
+        for &other in self.nodes {
             add(node_box(self.graph, other));
         }
         for &label in self.labels {
@@ -904,7 +905,7 @@ impl Env<'_, '_> {
                 }
             }
         }
-        if !changed_route_clear(graph, &self.nodes, e, candidate, &points, fixed, self.guard)? {
+        if !changed_route_clear(graph, self.nodes, e, candidate, &points, fixed, self.guard)? {
             return Ok(false);
         }
         self.corridor_clear(id, candidate)
@@ -926,7 +927,7 @@ impl Env<'_, '_> {
             return Ok(());
         }
         let mut crossed = 0;
-        for &other_id in &self.edges {
+        for &other_id in self.edges {
             let other = &graph.edge_records[other_id.0 as usize];
             self.guard.add((points.len() * other.route.len()) as u64)?;
             if other.is_invisible()
@@ -956,7 +957,7 @@ impl Env<'_, '_> {
         ] {
             let x_axis = face.is_horizontal();
             let (mut lo, mut hi) = side_range(graph, e.from, x_axis);
-            for &n in &self.nodes {
+            for &n in self.nodes {
                 let (l, r) = side_range(graph, n, x_axis);
                 lo = lo.min(l);
                 hi = hi.max(r);
@@ -1038,12 +1039,12 @@ fn refine_hierarchy_corridors(graph: &mut ArenaGraph) -> Result<(), RouteStageEr
         };
         let env = Env {
             graph,
-            nodes: graph.node_order.clone(),
-            edges: edges(graph),
+            nodes: &graph.node_order,
+            edges: &edges(graph),
             labels: &labels,
             guard,
         };
-        for id in env.edges.clone() {
+        for &id in env.edges {
             guard.step()?;
             let e = &graph.edge_records[id.0 as usize];
             if !hierarchy_corridor_edge(graph, e) || in_tree(graph, e.from) || in_tree(graph, e.to)
@@ -1057,7 +1058,7 @@ fn refine_hierarchy_corridors(graph: &mut ArenaGraph) -> Result<(), RouteStageEr
                     candidates.push(points);
                 }
             } else if u_shaped(&old) {
-                if let Some(points) = contract_exterior_lane(graph, &env.nodes, &old, guard)? {
+                if let Some(points) = contract_exterior_lane(graph, env.nodes, &old, guard)? {
                     candidates.push(points);
                 }
             } else if s_shaped(&old) {
@@ -1245,12 +1246,12 @@ fn refine_hierarchy_fan_ports(graph: &mut ArenaGraph) -> Result<(), RouteStageEr
         };
         let env = Env {
             graph,
-            nodes: graph.node_order.clone(),
-            edges: edges(graph),
+            nodes: &graph.node_order,
+            edges: &edges(graph),
             labels: &labels,
             guard,
         };
-        for &n in &env.nodes {
+        for &n in env.nodes {
             if !automatic_fan_face(graph, n) || graph.nodes[n.0 as usize].edges.len() < 2 {
                 continue;
             }
@@ -1263,7 +1264,7 @@ fn refine_hierarchy_fan_ports(graph: &mut ArenaGraph) -> Result<(), RouteStageEr
                 env.refine_face(n, face)?;
             }
         }
-        for id in env.edges.clone() {
+        for &id in env.edges {
             env.slide_straight_fan_lane(id)?;
         }
         Ok(())
@@ -2478,6 +2479,69 @@ fn collinear_overlap(a: Point, b: Point, c: Point, d: Point) -> f64 {
         return 0f64.max(a.x.max(b.x).min(c.x.max(d.x)) - a.x.min(b.x).max(c.x.min(d.x)));
     }
     0.0
+}
+
+/// Compare shared rectilinear shafts by stable edge ID across placements.
+pub(in crate::internal) fn preserves_shared_shafts(
+    before: &ArenaGraph,
+    after: &ArenaGraph,
+) -> Result<bool, crate::internal::limits::Error> {
+    use crate::internal::limits::WorkGuard;
+    let context = RuntimeRouteContext;
+    let mut guard = WorkGuard::new(
+        Some(&context),
+        "Comparing shared route shafts",
+        MAX_ROUTE_STAGE_WORK_UNITS as i64,
+    )?;
+    let old = before
+        .member_edges()
+        .map(|edge| (edge.tala_id, edge))
+        .collect::<crate::internal::IdHashMap<_, _>>();
+    let mut seen = Vec::new();
+    let shared_length = |a: &ArenaEdge, b: &ArenaEdge, guard: &mut WorkGuard<'_>| {
+        let mut shared = 0.0;
+        for i in 1..a.route.len() {
+            for j in 1..b.route.len() {
+                guard.step()?;
+                shared += collinear_overlap(
+                    a.route.point(i - 1),
+                    a.route.point(i),
+                    b.route.point(j - 1),
+                    b.route.point(j),
+                );
+            }
+        }
+        Ok::<_, crate::internal::limits::Error>(shared)
+    };
+    for edge in after.member_edges() {
+        if edge.is_invisible() {
+            seen.push(None);
+            continue;
+        }
+        let Some(&prior) = old.get(&edge.tala_id) else {
+            return Ok(false);
+        };
+        if edge.is_curve || prior.is_curve {
+            return Ok(false);
+        }
+        guard.add((edge.route.len() + prior.route.len()) as i64)?;
+        if !shortcut::orthogonal(&edge.route) || !shortcut::orthogonal(&prior.route) {
+            return Ok(false);
+        }
+        for &previous in &seen {
+            guard.step()?;
+            let Some((previous_edge, previous_prior)) = previous else {
+                continue;
+            };
+            let next = shared_length(edge, previous_edge, &mut guard)?;
+            if next > 0.0 && next > shared_length(prior, previous_prior, &mut guard)? {
+                return Ok(false);
+            }
+        }
+        seen.push(Some((edge, prior)));
+    }
+    guard.finish()?;
+    Ok(true)
 }
 
 /// tree_routes.go treeEdgeMidpoints.

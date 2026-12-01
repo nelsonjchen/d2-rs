@@ -8925,7 +8925,8 @@ mod tests {
             (object_grid_crossing.as_slice(), "elk", "635402051"),
             (compound_shape.as_slice(), "dagre", "2428849042"),
             (nested_grid_order.as_slice(), "tala", "1710228742"),
-            (compound_position.as_slice(), "tala", "2101581790"),
+            // v0.10.1 RouteNestedChannels straight shaft. Go: d2-v0.10.1-release, nested_channels.go:203.
+            (compound_position.as_slice(), "tala", "593754608"),
             (modifier_label.as_slice(), "dagre", "2721557747"),
             (empty_grid_label.as_slice(), "dagre", "2599487348"),
             (sql_icon_port.as_slice(), "elk", "1787285706"),
@@ -8937,7 +8938,8 @@ mod tests {
             (isolated_tree_label.as_slice(), "tala", "1738344229"),
             (compound_label_score.as_slice(), "tala", "4236667171"),
             (herd_after_swap.as_slice(), "tala", "3938423341"),
-            (horizontal_hierarchy.as_slice(), "tala", "1608485685"),
+            // v0.10.1 RouteNestedChannels straight shaft. Go: d2-v0.10.1-release, nested_channels.go:203.
+            (horizontal_hierarchy.as_slice(), "tala", "719414985"),
             (fitted_origin.as_slice(), "dagre", "4180049586"),
             (mixed_external.as_slice(), "dagre", "4222133879"),
         ] {

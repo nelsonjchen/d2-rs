@@ -12,6 +12,7 @@ use crate::RaceScoreComponents;
 use crate::internal::owner_placement::go_general_float;
 use container_orientation::OrientationTrial;
 use d2_rs_core::stable_sort::StableSort;
+use hierarchy_placement::HierarchySpacing;
 use std::borrow::Cow;
 use std::cmp::Ordering as CandidateOrdering;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,8 +30,10 @@ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Default)]
 struct SeedAttemptOptions<'a> {
-    compact_spacing: bool,
+    hierarchy_spacing: HierarchySpacing,
     loop_clearance: bool,
+    latest_hierarchy_ranks: bool,
+    reorder_hierarchy_layers: bool,
     port_sizing: Option<&'a port_sizing::PortSizing>,
     orientation: Option<OrientationTrial>,
 }
@@ -56,15 +59,20 @@ fn layout_snapshot_with_options(
     let mut skip = false;
     loop {
         hierarchy_assignment::set_skip_directed_split_joins(skip);
+        hierarchy_assignment::set_flexible_ranks(
+            options.latest_hierarchy_ranks,
+            options.reorder_hierarchy_layers,
+        );
         let snapshot = layout_snapshot_attempt(input, seed, stage, options);
         let retry = !skip
-            && !options.compact_spacing
+            && options.hierarchy_spacing == HierarchySpacing::Ordinary
             && matches!(
                 snapshot.layout_error,
                 Some(LayoutError::StageDimensions { .. })
             )
             && hierarchy_assignment::used_directed_split_join();
         hierarchy_assignment::set_skip_directed_split_joins(false);
+        hierarchy_assignment::set_flexible_ranks(false, false);
         if !retry {
             return snapshot;
         }
@@ -233,7 +241,7 @@ fn layout_snapshot_attempt(
     stage_boundary!("PreprocessTrees");
     pipeline.run_preprocess_containers();
     if let Err(error) = pipeline
-        .run_preprocess_hierarchies_with_spacing(options.compact_spacing, options.loop_clearance)
+        .run_preprocess_hierarchies_with_spacing(options.hierarchy_spacing, options.loop_clearance)
     {
         let mut snapshot = pipeline.snapshot(requested_stage);
         snapshot.layout_error = Some(error);
@@ -1948,7 +1956,10 @@ fn candidate_is_better<T>(candidate: &SeedCandidate<T>, incumbent: &SeedCandidat
 
 /// A second member, a long route, or an unlabeled single edge means spacing
 /// can change. Match Go's check on the completed graph before doing any replay.
-fn has_compactable_ranks(graph: &ArenaGraph, cancellation: Option<&CancellationToken>) -> bool {
+fn compactable_ranks(
+    graph: &ArenaGraph,
+    cancellation: Option<&CancellationToken>,
+) -> Option<HierarchySpacing> {
     let mut boundaries = BTreeMap::new();
     for node in graph
         .graph_node_order_cow()
@@ -1956,7 +1967,7 @@ fn has_compactable_ranks(graph: &ArenaGraph, cancellation: Option<&CancellationT
         .map(|node| &graph.nodes[node.0 as usize])
     {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            return false;
+            return None;
         }
         if let Some(hierarchy) = &node.hierarchy
             && !node.is_invisible
@@ -1964,15 +1975,15 @@ fn has_compactable_ranks(graph: &ArenaGraph, cancellation: Option<&CancellationT
                 .insert((hierarchy.id, hierarchy.level()), (0usize, false))
                 .is_some()
         {
-            return true;
+            return Some(HierarchySpacing::CompactChannels);
         }
     }
     if boundaries.is_empty() {
-        return false;
+        return None;
     }
     for edge in graph.member_edges() {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            return false;
+            return None;
         }
         let (Some(from), Some(to)) = (
             &graph.nodes[edge.from.0 as usize].hierarchy,
@@ -1984,7 +1995,7 @@ fn has_compactable_ranks(graph: &ArenaGraph, cancellation: Option<&CancellationT
             continue;
         }
         if from.level().abs_diff(to.level()) > 1 {
-            return true;
+            return Some(HierarchySpacing::CompactRanks);
         }
         let boundary = boundaries
             .entry((from.id, from.level().min(to.level())))
@@ -1995,6 +2006,7 @@ fn has_compactable_ranks(graph: &ArenaGraph, cancellation: Option<&CancellationT
     boundaries
         .values()
         .any(|&(edges, labeled)| edges == 1 && !labeled)
+        .then_some(HierarchySpacing::CompactRanks)
 }
 
 /// centered_branches.go considerCenteredBranches: the D2 graph's own gate.
@@ -2095,6 +2107,96 @@ fn build_handoffs(
     }))
 }
 
+/// handoffs.go considerHandoffs grouped branch.
+fn build_grouped_handoffs(
+    input: &Graph,
+    incumbent: &SeedCandidate<SeedLayout>,
+) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
+    let mut graph = incumbent.value.graph.clone();
+    for node in &mut graph.nodes {
+        node.label_position_fixed = false;
+    }
+    for node in &mut graph.nodes {
+        if !node.is_container || node.label_size.is_none() {
+            continue;
+        }
+        let authored = input
+            .nodes
+            .get(node.input_id.0 as usize)
+            .is_some_and(|source| {
+                source
+                    .d2_authored_geometry
+                    .as_ref()
+                    .is_some_and(|geometry| {
+                        geometry
+                            .attributes
+                            .as_deref()
+                            .is_some_and(|attributes| attributes.label_position.is_some())
+                    })
+            });
+        if authored {
+            node.label_position_fixed = true;
+        }
+    }
+    let declaration = input
+        .nodes()
+        .enumerate()
+        .map(|(index, (id, _))| (id, index as i32))
+        .collect();
+    if !grouped_handoffs::place_grouped_handoffs(&mut graph, &declaration)? {
+        return Ok(None);
+    }
+    let context = gap_guard::ActiveContext::new();
+    let inspect = |graph: &ArenaGraph| {
+        quality::inspect_owner(graph, OwnerGraphId(0), &context)
+            .map_err(|error| LayoutError::EngineValidation(error.to_string()))
+    };
+    let before = inspect(&incumbent.value.graph)?;
+    let after = inspect(&graph)?;
+    if after.route_obstructions != 0 || after.node_overlaps != 0 || after.text_occlusions != 0 {
+        return Ok(None);
+    }
+    if after.node_overlaps > before.node_overlaps
+        || after.text_occlusions > before.text_occlusions
+        || after.route_obstructions > before.route_obstructions
+        || after.route_length >= before.route_length
+    {
+        return Ok(None);
+    }
+    let mut result = incumbent.value.result.clone();
+    let score = refresh_seed_layout_result(input, incumbent.seed, &graph, &mut result)?;
+    if !score.penalty.is_finite() {
+        return Err(LayoutError::SeedInvariant);
+    }
+    let extra = (after.interior_crossings as i64 - before.interior_crossings as i64)
+        .max((after.crossings - before.crossings) as i64);
+    if extra > 0 {
+        let bends = incumbent
+            .value
+            .graph
+            .edge_records
+            .iter()
+            .map(|edge| (edge.route.read().len() as i64 - 2).max(0))
+            .sum::<i64>();
+        if bends <= 2 * extra
+            || score.area >= incumbent.score.area
+            || before.route_length - after.route_length <= 2.0 * extra as f64
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(SeedCandidate {
+        index: incumbent.index,
+        seed: incumbent.seed,
+        score,
+        value: SeedLayout {
+            result,
+            graph,
+            orientation: OrientationTrial::default(),
+        },
+    }))
+}
+
 /// d2graph `Graph.IsWholeLayout`: neither a nested graph nor a root with
 /// extracted grid, sequence or constant-near objects.
 fn is_whole_layout(input: &Graph) -> bool {
@@ -2139,14 +2241,9 @@ fn build_centered_branches(incumbent: &ArenaGraph) -> Result<Option<ArenaGraph>,
 fn build_compact_hierarchy_candidate(
     input: &std::sync::Arc<Graph>,
     incumbent: &SeedCandidate<SeedLayout>,
+    hierarchy_spacing: HierarchySpacing,
     cancellation: Option<&CancellationToken>,
-) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
-    // Compact placement uses the same rank copyback as ordinary placement.
-    // The compound version needs Go's nested rank fitting and orientation
-    // transforms before its result can be compared against the incumbent.
-    if !has_compactable_ranks(&incumbent.value.graph, cancellation) {
-        return Ok(None);
-    }
+) -> Result<Option<CompactCandidate>, LayoutError> {
     // Replay on a seed worker so the full layout retains the same stack and
     // cancellation behavior as the ordinary attempt.
     let input = std::sync::Arc::clone(input);
@@ -2161,25 +2258,31 @@ fn build_compact_hierarchy_candidate(
                 seed,
                 worker_cancellation.as_ref(),
                 SeedAttemptOptions {
-                    compact_spacing: true,
+                    hierarchy_spacing,
                     ..SeedAttemptOptions::default()
                 },
             )
         },
     )?
     .winner;
+    #[cfg(feature = "diagnostic-traces")]
+    if trace_env_enabled("TALA_TRACE_COMPACT") {
+        eprintln!(
+            "COMPACT_RUST spacing={hierarchy_spacing:?} seed={} old={:?} new={:?}",
+            incumbent.seed, incumbent.score, candidate.score
+        );
+    }
     if candidate.score.compare(incumbent.score) != CandidateOrdering::Less
         || candidate.score.area >= incumbent.score.area
     {
         return Ok(None);
     }
-    let (before, after) = with_cancellation(cancellation, || {
-        let context = gap_guard::ActiveContext::new();
-        let before = quality::inspect_owner(&incumbent.value.graph, OwnerGraphId(0), &context)?;
-        let after = quality::inspect_owner(&candidate.value.graph, OwnerGraphId(0), &context)?;
-        Ok::<_, limits::Error>((before, after))
-    })
-    .map_err(|error| LayoutError::EngineValidation(error.to_string()))?;
+    let before = inspect_hierarchy_spacing(&incumbent.value.graph, cancellation)?;
+    let after = inspect_hierarchy_spacing(&candidate.value.graph, cancellation)?;
+    #[cfg(feature = "diagnostic-traces")]
+    if trace_env_enabled("TALA_TRACE_COMPACT") {
+        eprintln!("COMPACT_RUST before={before:?} after={after:?}");
+    }
     if after.crossings > before.crossings
         || after.interior_crossings > before.interior_crossings
         || after.route_obstructions > before.route_obstructions
@@ -2189,13 +2292,409 @@ fn build_compact_hierarchy_candidate(
         return Ok(None);
     }
     candidate.index = incumbent.index;
+    if after.hidden_terminals > before.hidden_terminals {
+        // The finished routes may separate the provisional terminals.
+        return Ok((after.interior_crossings < before.interior_crossings)
+            .then_some(CompactCandidate::Deferred(candidate)));
+    }
+    Ok(Some(CompactCandidate::Improved(candidate)))
+}
+
+enum CompactCandidate {
+    Improved(SeedCandidate<SeedLayout>),
+    Deferred(SeedCandidate<SeedLayout>),
+}
+
+fn inspect_hierarchy_spacing(
+    graph: &ArenaGraph,
+    cancellation: Option<&CancellationToken>,
+) -> Result<quality::Metrics, LayoutError> {
+    with_cancellation(cancellation, || {
+        quality::inspect_with_terminals(graph, &gap_guard::ActiveContext::new())
+    })
+    .map_err(|error| LayoutError::EngineValidation(error.to_string()))
+}
+
+fn compare_repaired_compact_layout(
+    input: &Graph,
+    incumbent: &SeedCandidate<SeedLayout>,
+    mut candidate: SeedCandidate<SeedLayout>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
+    let before = inspect_hierarchy_spacing(&incumbent.value.graph, cancellation)?;
+    if before.interior_crossings == 0 {
+        return Ok(None);
+    }
+    finish_selected_layout(input, &mut candidate, true, cancellation)?;
+    let after = inspect_hierarchy_spacing(&candidate.value.graph, cancellation)?;
+    #[cfg(feature = "diagnostic-traces")]
+    if trace_env_enabled("TALA_TRACE_COMPACT") {
+        eprintln!("REPAIRED_COMPACT_RUST before={before:?} after={after:?}");
+    }
+    if after.interior_crossings >= before.interior_crossings
+        || after.crossings > before.crossings
+        || after.hidden_terminals != 0
+        || after.node_overlaps > before.node_overlaps
+        || after.route_obstructions > before.route_obstructions
+        || after.text_occlusions > before.text_occlusions
+        || after.route_length > before.route_length
+    {
+        return Ok(None);
+    }
+    let separate = with_cancellation(cancellation, || {
+        routing::preserves_shared_shafts(&incumbent.value.graph, &candidate.value.graph)
+    })
+    .map_err(|error| LayoutError::EngineValidation(error.to_string()))?;
+    if !separate {
+        return Ok(None);
+    }
+    let old_score = graph_race_selection_score(&incumbent.value.graph)?;
+    let new_score = graph_race_selection_score(&candidate.value.graph)?;
+    if new_score.area > old_score.area || new_score.compare(old_score) != CandidateOrdering::Less {
+        return Ok(None);
+    }
     Ok(Some(candidate))
+}
+
+struct FlexibleOutcome {
+    candidate: Option<SeedCandidate<SeedLayout>>,
+    latest: bool,
+    reorder: bool,
+}
+
+/// flexible_ranks.go considerFlexibleRanks. One reorder sweep, then one latest
+/// ranking, on small hierarchies that can still spend a placement trial.
+fn consider_flexible_ranks(
+    input: &std::sync::Arc<Graph>,
+    incumbent: &SeedCandidate<SeedLayout>,
+    hierarchy_spacing: HierarchySpacing,
+    budget: &mut u64,
+    cancellation: Option<&CancellationToken>,
+) -> Result<FlexibleOutcome, LayoutError> {
+    let unchanged = FlexibleOutcome {
+        candidate: None,
+        latest: false,
+        reorder: false,
+    };
+    if let Some(error) = cancellation.and_then(CancellationToken::error) {
+        return Err(error);
+    }
+    let graph = &incumbent.value.graph;
+    if *budget == 0 || graph.graph_node_order_cow().len() > 128 || graph.edge_order.len() > 256 {
+        return Ok(unchanged);
+    }
+    let mut ranks: BTreeMap<usize, BTreeMap<i64, i64>> = BTreeMap::new();
+    let mut can_reorder = false;
+    for id in graph.graph_node_order_cow().iter().copied() {
+        let Some(hierarchy) = &graph.nodes[id.0 as usize].hierarchy else {
+            continue;
+        };
+        let row = ranks.entry(hierarchy.record.allocation_key()).or_default();
+        let level = hierarchy.level();
+        *row.entry(level).or_default() += 1;
+        let count = row[&level];
+        if count > 1
+            && (row.get(&(level - 1)).copied().unwrap_or(0) > 1
+                || row.get(&(level + 1)).copied().unwrap_or(0) > 1)
+        {
+            can_reorder = true;
+        }
+    }
+    if ranks.is_empty() {
+        return Ok(unchanged);
+    }
+    let Some((mut before_backtrack, mut long)) = rank_backtracking(graph, cancellation)? else {
+        return Ok(unchanged);
+    };
+    if !long && !can_reorder {
+        return Ok(unchanged);
+    }
+    let Ok(mut before) = inspect_hierarchy_spacing(graph, cancellation) else {
+        if let Some(error) = cancellation.and_then(CancellationToken::error) {
+            return Err(error);
+        }
+        return Ok(unchanged);
+    };
+    let mut accepted = None;
+    let mut reorder = false;
+    let mut latest = false;
+    if can_reorder && before.interior_crossings > 0 {
+        let current = accepted.as_ref().unwrap_or(incumbent);
+        if let Some(candidate) = flexible_rank_trial(
+            input,
+            current,
+            hierarchy_spacing,
+            false,
+            true,
+            budget,
+            &mut before,
+            &mut before_backtrack,
+            &mut long,
+            cancellation,
+        )? {
+            accepted = Some(candidate);
+            reorder = true;
+        }
+    }
+    if long {
+        let current = accepted.as_ref().unwrap_or(incumbent);
+        if let Some(candidate) = flexible_rank_trial(
+            input,
+            current,
+            hierarchy_spacing,
+            true,
+            reorder,
+            budget,
+            &mut before,
+            &mut before_backtrack,
+            &mut long,
+            cancellation,
+        )? {
+            accepted = Some(candidate);
+            latest = true;
+        }
+    }
+    Ok(FlexibleOutcome {
+        candidate: accepted,
+        latest,
+        reorder,
+    })
+}
+
+fn flexible_rank_trial(
+    input: &std::sync::Arc<Graph>,
+    incumbent: &SeedCandidate<SeedLayout>,
+    hierarchy_spacing: HierarchySpacing,
+    latest: bool,
+    reorder: bool,
+    budget: &mut u64,
+    before: &mut quality::Metrics,
+    before_backtrack: &mut f64,
+    long: &mut bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
+    if *budget == 0 {
+        return Ok(None);
+    }
+    *budget -= 1;
+    let input = std::sync::Arc::clone(input);
+    let worker_cancellation = cancellation.cloned();
+    let seed = incumbent.seed;
+    let proposal = consider_optional_proposal(cancellation, || {
+        let mut candidate = race_seed_candidates_with_cancellation(
+            &[seed],
+            1,
+            worker_cancellation.clone(),
+            move |_, seed| {
+                layout_result_for_seed(
+                    &input,
+                    seed,
+                    worker_cancellation.as_ref(),
+                    SeedAttemptOptions {
+                        hierarchy_spacing,
+                        latest_hierarchy_ranks: latest,
+                        reorder_hierarchy_layers: reorder,
+                        ..SeedAttemptOptions::default()
+                    },
+                )
+            },
+        )?
+        .winner;
+        if !same_ranked_members(&incumbent.value.graph, &candidate.value.graph) {
+            return Ok(None);
+        }
+        let Some((backtrack, has_long)) = rank_backtracking(&candidate.value.graph, cancellation)?
+        else {
+            return Ok(None);
+        };
+        if backtrack > *before_backtrack {
+            return Ok(None);
+        }
+        let after = inspect_hierarchy_spacing(&candidate.value.graph, cancellation)?;
+        if after.hidden_terminals > before.hidden_terminals
+            || after.node_overlaps > before.node_overlaps
+            || after.route_obstructions > before.route_obstructions
+            || after.text_occlusions > before.text_occlusions
+            || after.crossings > before.crossings
+            || after.interior_crossings > before.interior_crossings
+        {
+            return Ok(None);
+        }
+        if latest {
+            if backtrack >= *before_backtrack || after.route_length >= before.route_length {
+                return Ok(None);
+            }
+        } else if after.interior_crossings >= before.interior_crossings {
+            return Ok(None);
+        }
+        candidate.index = incumbent.index;
+        candidate.seed = incumbent.seed;
+        *before = after;
+        *before_backtrack = backtrack;
+        *long = has_long;
+        Ok(Some(candidate))
+    })?;
+    Ok(proposal)
+}
+
+fn same_ranked_members(before: &ArenaGraph, after: &ArenaGraph) -> bool {
+    let mut ranked = BTreeMap::new();
+    for id in after.graph_node_order_cow().iter().copied() {
+        let node = &after.nodes[id.0 as usize];
+        ranked.insert(node.tala_id, node.hierarchy.is_some());
+    }
+    before.graph_node_order_cow().iter().all(|id| {
+        let node = &before.nodes[id.0 as usize];
+        ranked.get(&node.tala_id).copied().unwrap_or(false) == node.hierarchy.is_some()
+    })
+}
+
+/// flexible_ranks.go rankBacktracking. Backwards axis travel on a directed
+/// hierarchy edge, plus whether any such edge skips a rank.
+fn rank_backtracking(
+    graph: &ArenaGraph,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<(f64, bool)>, LayoutError> {
+    if let Some(error) = cancellation.and_then(CancellationToken::error) {
+        return Err(error);
+    }
+    let mut members: BTreeMap<usize, Vec<NodeId>> = BTreeMap::new();
+    for id in graph.graph_node_order_cow().iter().copied() {
+        if let Some(hierarchy) = &graph.nodes[id.0 as usize].hierarchy {
+            members
+                .entry(hierarchy.record.allocation_key())
+                .or_default()
+                .push(id);
+        }
+    }
+    let horizontal: BTreeMap<usize, bool> = members
+        .iter()
+        .map(|(&key, nodes)| (key, hierarchy_is_horizontal(graph, nodes)))
+        .collect();
+    let mut total = 0.0;
+    let mut long = false;
+    for edge in graph.member_edges() {
+        if let Some(error) = cancellation.and_then(CancellationToken::error) {
+            return Err(error);
+        }
+        if edge.is_invisible() || edge.is_curve {
+            continue;
+        }
+        let (Some(from_hierarchy), Some(to_hierarchy)) = (
+            graph.nodes[edge.from.0 as usize].hierarchy.as_ref(),
+            graph.nodes[edge.to.0 as usize].hierarchy.as_ref(),
+        ) else {
+            continue;
+        };
+        if from_hierarchy.record.allocation_key() != to_hierarchy.record.allocation_key() {
+            continue;
+        }
+        let Some((source, target)) = directed_endpoints(edge) else {
+            continue;
+        };
+        let source_level = graph.nodes[source.0 as usize]
+            .hierarchy
+            .as_ref()
+            .map(|hierarchy| hierarchy.level())
+            .unwrap_or(0);
+        let target_level = graph.nodes[target.0 as usize]
+            .hierarchy
+            .as_ref()
+            .map(|hierarchy| hierarchy.level())
+            .unwrap_or(0);
+        if source_level >= target_level {
+            continue;
+        }
+        let from_center = node_center(graph, edge.from);
+        let to_center = node_center(graph, edge.to);
+        let is_horizontal = horizontal
+            .get(&from_hierarchy.record.allocation_key())
+            .copied()
+            .unwrap_or(false);
+        let axis = if is_horizontal {
+            to_center.x - from_center.x
+        } else {
+            to_center.y - from_center.y
+        };
+        let points = edge.route.read();
+        for pair in points.windows(2) {
+            let delta = if is_horizontal {
+                pair[1].x - pair[0].x
+            } else {
+                pair[1].y - pair[0].y
+            };
+            if delta * axis < 0.0 {
+                total += delta.abs();
+                long = long || target_level - source_level > 1;
+            }
+        }
+    }
+    Ok(Some((total, long)))
+}
+
+fn hierarchy_is_horizontal(graph: &ArenaGraph, nodes: &[NodeId]) -> bool {
+    if nodes.is_empty() {
+        return false;
+    }
+    if container_direction_horizontal(graph, nodes[0]) {
+        return true;
+    }
+    nodes
+        .iter()
+        .any(|id| graph.nodes[id.0 as usize].shape == ShapeKind::SqlTable)
+}
+
+fn container_direction_horizontal(graph: &ArenaGraph, node: NodeId) -> bool {
+    let Some(owner) = graph.topology_node_owner(node) else {
+        return false;
+    };
+    graph
+        .owner_graph_direction_entry(owner, graph.active_node_container(node))
+        .ok()
+        .flatten()
+        .is_some_and(|direction| direction.is_horizontal())
+}
+
+fn directed_endpoints(edge: &ArenaEdge) -> Option<(NodeId, NodeId)> {
+    let source = edge_has_arrow(edge, false);
+    let target = edge_has_arrow(edge, true);
+    if source == target {
+        return None;
+    }
+    if source {
+        Some((edge.to, edge.from))
+    } else {
+        Some((edge.from, edge.to))
+    }
+}
+
+fn edge_has_arrow(edge: &ArenaEdge, target: bool) -> bool {
+    let (enabled, name) = if target {
+        (edge.target_arrow, edge.target_arrowhead.as_deref())
+    } else {
+        (edge.source_arrow, edge.source_arrowhead.as_deref())
+    };
+    !matches!(
+        name.unwrap_or(if enabled { "triangle" } else { "none" }),
+        "" | "none"
+    )
+}
+
+fn node_center(graph: &ArenaGraph, id: NodeId) -> Point {
+    let origin = graph.position(id).unwrap_or(Point { x: 0.0, y: 0.0 });
+    let size = graph.nodes[id.0 as usize].rect.size;
+    Point {
+        x: origin.x + size.width / 2.0,
+        y: origin.y + size.height / 2.0,
+    }
 }
 
 fn build_loop_clearance_candidate(
     input: &std::sync::Arc<Graph>,
     incumbent: &SeedCandidate<SeedLayout>,
-    compact_spacing: bool,
+    hierarchy_spacing: HierarchySpacing,
+    latest_hierarchy_ranks: bool,
+    reorder_hierarchy_layers: bool,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
     let graph = &incumbent.value.graph;
@@ -2231,8 +2730,10 @@ fn build_loop_clearance_candidate(
                 seed,
                 worker_cancellation.as_ref(),
                 SeedAttemptOptions {
-                    compact_spacing,
+                    hierarchy_spacing,
                     loop_clearance: true,
+                    latest_hierarchy_ranks,
+                    reorder_hierarchy_layers,
                     ..SeedAttemptOptions::default()
                 },
             )
@@ -2244,6 +2745,402 @@ fn build_loop_clearance_candidate(
     }
     candidate.index = incumbent.index;
     Ok(Some(candidate))
+}
+fn build_nested_hierarchy_candidate(
+    input: &std::sync::Arc<Graph>,
+    incumbent: &SeedCandidate<SeedLayout>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
+    if std::env::var_os("T4_NESTED_TRACE").is_some() {
+        let graph = &incumbent.value.graph;
+        eprintln!(
+            "nested gate nodes={} edges={} containers={} root={} forced={}",
+            graph.nodes.len(),
+            graph.member_edges().count(),
+            graph.containers.len(),
+            graph.root_hierarchy,
+            graph.nodes.iter().any(|node| node.is_container && (node.force_hierarchy || node.hierarchy.is_some()))
+        );
+    }
+    if !routing::supports_refinement_styles(input)
+        || !super::nested::has_nested_hierarchy(&incumbent.value.graph)
+        || super::nested::nested_candidate_blocked(&incumbent.value.graph)
+        || input.nodes.iter().any(|node| node.d2_near_key.is_some())
+    {
+        return Ok(None);
+    }
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(cancellation
+            .as_ref()
+            .and_then(|token| token.error())
+            .unwrap_or(LayoutError::Cancelled));
+    }
+    let context = gap_guard::ActiveContext::new();
+    let inspect = |graph: &ArenaGraph| {
+        quality::inspect_with_terminals(graph, &context)
+            .map_err(|error| LayoutError::EngineValidation(error.to_string()))
+    };
+    let before = inspect(&incumbent.value.graph)?;
+    let (before_forward, before_separated) =
+        super::nested::nested_forward_edges(&incumbent.value.graph);
+    let mut candidate = incumbent.value.graph.clone();
+    candidate.detach_hierarchy_storage();
+    if !super::nested::place_nested(&mut candidate)
+        .map_err(|error| LayoutError::EngineValidation(error.to_string()))?
+    {
+        return Ok(None);
+    }
+    if std::env::var_os("T4_NESTED_TRACE").is_some() {
+        let bounds = |graph: &ArenaGraph| {
+            graph
+                .stage_graph_bounds()
+                .map(|(tl, br)| format!("{:.0}x{:.0}", br.x - tl.x, br.y - tl.y))
+        };
+        eprintln!(
+            "nested placed before={} after={}",
+            bounds(&incumbent.value.graph).unwrap_or_default(),
+            bounds(&candidate).unwrap_or_default()
+        );
+        let dump = |label: &str, graph: &ArenaGraph| {
+            eprintln!("{label}");
+            for (index, node) in graph.nodes.iter().enumerate() {
+                let Some(position) = graph.position(NodeId(index as u32)) else {
+                    continue;
+                };
+                eprintln!(
+                    "  node {} @ {:.0},{:.0} {:.0}x{:.0}",
+                    node.d2_id.as_deref().unwrap_or(&node.external_id),
+                    position.x,
+                    position.y,
+                    node.rect.size.width,
+                    node.rect.size.height
+                );
+            }
+        };
+        dump("incumbent", &incumbent.value.graph);
+        dump("placed", &candidate);
+    }
+    let mut pipeline = Pipeline::new(input, 0, true, true);
+    pipeline.graph = candidate;
+    pipeline.suppress_route_trace = true;
+    reset_compound_route_state(&mut pipeline.graph);
+    let stages: [fn(&mut Pipeline); 8] = [
+        Pipeline::run_edge_routing,
+        Pipeline::run_simplify_edge_routes,
+        Pipeline::run_swap_edge_ports,
+        Pipeline::run_straight_edges_fallback,
+        Pipeline::run_balance_edge_segments,
+        Pipeline::run_fix_cluster_edge_branching,
+        Pipeline::run_trace_edges_to_shape_border,
+        Pipeline::run_reorder_duplicates,
+    ];
+    for run in stages {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(cancellation
+                .as_ref()
+                .and_then(|token| token.error())
+                .unwrap_or(LayoutError::Cancelled));
+        }
+        run(&mut pipeline);
+    }
+    run_compound_label_stage(&mut pipeline, cancellation)?;
+    if pipeline
+        .graph
+        .nodes
+        .iter()
+        .all(|node| node.fixed_top_left.is_none())
+    {
+        pipeline.graph.normalize_seed()?;
+    }
+    routing::route_nested_channels(&mut pipeline.graph);
+    if pipeline
+        .graph
+        .nodes
+        .iter()
+        .all(|node| node.fixed_top_left.is_none())
+    {
+        pipeline.graph.normalize_seed()?;
+    }
+    if pipeline
+        .stage_graph_bounds()
+        .is_some_and(|(tl, br)| br.x - tl.x > 30_000.0 || br.y - tl.y > 30_000.0)
+    {
+        return Ok(None);
+    }
+    if !refinement_preserves_authored_positions(input, &pipeline.graph) {
+        return Ok(None);
+    }
+    let after = inspect(&pipeline.graph)?;
+    if std::env::var_os("T4_NESTED_TRACE").is_some() {
+        for (index, node) in pipeline.graph.nodes.iter().enumerate() {
+            let Some(position) = pipeline.graph.position(NodeId(index as u32)) else {
+                continue;
+            };
+            eprintln!(
+                "routed {} @ {:.3},{:.3} {:.3}x{:.3}",
+                node.d2_id.as_deref().unwrap_or(&node.external_id),
+                position.x,
+                position.y,
+                node.rect.size.width,
+                node.rect.size.height
+            );
+        }
+        for edge_id in pipeline.graph.edge_order.read() {
+            let edge = &pipeline.graph.edge_records[edge_id.0 as usize];
+            let route = edge.route.read();
+            eprint!("route {}", edge.tala_id);
+            for point in route.iter() {
+                eprint!(" {:.3},{:.3}", point.x, point.y);
+            }
+            eprintln!();
+        }
+    }
+    if std::env::var_os("T4_NESTED_TRACE").is_some() {
+        eprintln!(
+            "nested inspect hidden {}->{} overlaps {}->{} obs {}->{} occl {}->{} cross {}->{} interior {}->{}",
+            before.hidden_terminals,
+            after.hidden_terminals,
+            before.node_overlaps,
+            after.node_overlaps,
+            before.route_obstructions,
+            after.route_obstructions,
+            before.text_occlusions,
+            after.text_occlusions,
+            before.crossings,
+            after.crossings,
+            before.interior_crossings,
+            after.interior_crossings
+        );
+    }
+    if after.hidden_terminals > before.hidden_terminals
+        || after.node_overlaps > before.node_overlaps
+        || after.route_obstructions > before.route_obstructions
+        || after.text_occlusions > before.text_occlusions
+        || after.crossings > before.crossings
+        || after.interior_crossings > before.interior_crossings
+    {
+        return Ok(None);
+    }
+    let candidate_score = graph_race_selection_score(&pipeline.graph)?;
+    let (after_forward, after_separated) = super::nested::nested_forward_edges(&pipeline.graph);
+    if std::env::var_os("T4_NESTED_TRACE").is_some() {
+        eprintln!(
+            "nested score pen {:.3}->{:.3} area {:.1}->{:.1} forward {}->{} sep {}->{} wires {:.1}->{:.1}",
+            incumbent.score.penalty,
+            candidate_score.penalty,
+            incumbent.score.area,
+            candidate_score.area,
+            before_forward,
+            after_forward,
+            before_separated,
+            after_separated,
+            super::nested::nested_wire_cost(&incumbent.value.graph),
+            super::nested::nested_wire_cost(&pipeline.graph)
+        );
+    }
+    if after_forward < before_forward {
+        return Ok(None);
+    }
+    let clearer_ranks =
+        after_separated > before_separated && candidate_score.area < incumbent.score.area;
+    let smaller_wires = candidate_score.area < incumbent.score.area
+        && super::nested::nested_wire_cost(&pipeline.graph)
+            <= super::nested::nested_wire_cost(&incumbent.value.graph);
+    if after_forward <= before_forward
+        && !clearer_ranks
+        && candidate_score.compare(incumbent.score) != CandidateOrdering::Less
+        && !smaller_wires
+    {
+        return Ok(None);
+    }
+    let mut result = incumbent.value.result.clone();
+    refresh_seed_layout_result(input, incumbent.seed, &pipeline.graph, &mut result)?;
+    if !candidate_score.penalty.is_finite() {
+        return Err(LayoutError::SeedInvariant);
+    }
+    Ok(Some(SeedCandidate {
+        index: incumbent.index,
+        seed: incumbent.seed,
+        score: candidate_score,
+        value: SeedLayout {
+            result,
+            graph: pipeline.graph,
+            orientation: OrientationTrial::default(),
+        },
+    }))
+}
+
+fn source_blocks_parallel_bands(input: &Graph) -> bool {
+    if input.root_grid_rows.is_some()
+        || input.root_grid_columns.is_some()
+        || crate::source_root::has_authored_dimensions(input)
+    {
+        return true;
+    }
+    input.nodes().any(|(_, node)| {
+        node.direction.is_some()
+            || node.grid_rows.is_some()
+            || node.grid_columns.is_some()
+            || node.d2_near_key.is_some()
+            || node.label_position != LabelPosition::Unset
+    })
+}
+
+fn placed_parallel_band(
+    input: &std::sync::Arc<Graph>,
+    original: &ArenaGraph,
+    grow: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<ArenaGraph>, LayoutError> {
+    let mut candidate = original.clone();
+    candidate.detach_hierarchy_storage();
+    let placed = super::parallel_bands::place_parallel_bands(&mut candidate, grow)
+        .map_err(|error| LayoutError::EngineValidation(error.to_string()))?;
+    if !placed {
+        return Ok(None);
+    }
+    let mut pipeline = Pipeline::new(input, 0, true, true);
+    pipeline.graph = candidate;
+    pipeline.suppress_route_trace = true;
+    reset_compound_route_state(&mut pipeline.graph);
+    let stages: [fn(&mut Pipeline); 8] = [
+        Pipeline::run_edge_routing,
+        Pipeline::run_simplify_edge_routes,
+        Pipeline::run_swap_edge_ports,
+        Pipeline::run_straight_edges_fallback,
+        Pipeline::run_balance_edge_segments,
+        Pipeline::run_fix_cluster_edge_branching,
+        Pipeline::run_trace_edges_to_shape_border,
+        Pipeline::run_reorder_duplicates,
+    ];
+    for run in stages {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(cancellation
+                .as_ref()
+                .and_then(|token| token.error())
+                .unwrap_or(LayoutError::Cancelled));
+        }
+        run(&mut pipeline);
+    }
+    run_compound_label_stage(&mut pipeline, cancellation)?;
+    if pipeline
+        .graph
+        .nodes
+        .iter()
+        .all(|node| node.fixed_top_left.is_none())
+    {
+        pipeline.graph.normalize_seed()?;
+    }
+    routing::align_nested_straight_shafts(&mut pipeline.graph);
+    pipeline.graph.normalize_seed()?;
+    Ok(Some(pipeline.graph))
+}
+
+fn build_parallel_band_candidate(
+    input: &std::sync::Arc<Graph>,
+    incumbent: &SeedCandidate<SeedLayout>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<SeedCandidate<SeedLayout>>, LayoutError> {
+    if !routing::supports_refinement_styles(input)
+        || !super::parallel_bands::has_parallel_bands(&incumbent.value.graph)
+        || source_blocks_parallel_bands(input)
+    {
+        return Ok(None);
+    }
+    let (_, turns) = super::parallel_bands::band_connections(&incumbent.value.graph);
+    if turns == 0 {
+        return Ok(None);
+    }
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(cancellation
+            .as_ref()
+            .and_then(|token| token.error())
+            .unwrap_or(LayoutError::Cancelled));
+    }
+    let context = gap_guard::ActiveContext::new();
+    let inspect = |graph: &ArenaGraph| {
+        quality::inspect_with_terminals(graph, &context)
+            .map_err(|error| LayoutError::EngineValidation(error.to_string()))
+    };
+    let mut prior = inspect(&incumbent.value.graph)?;
+    let mut shared = super::parallel_bands::unrelated_shared_pairs(&incumbent.value.graph)
+        .map_err(|error| LayoutError::EngineValidation(error.to_string()))?;
+    let mut best_score = incumbent.score;
+    let mut best_turns = turns;
+    let mut best_wires = super::nested::nested_wire_cost(&incumbent.value.graph);
+    let mut accepted = None;
+    let mut fixed = None;
+    let mut fixed_straight = 0i64;
+    for grow in [false, true] {
+        let Some(trial) = placed_parallel_band(input, &incumbent.value.graph, grow, cancellation)?
+        else {
+            return Ok(accepted);
+        };
+        let (straight, bends) = super::parallel_bands::band_connections(&trial);
+        if grow {
+            let Some(fixed_graph) = fixed.as_ref() else {
+                continue;
+            };
+            if straight <= fixed_straight
+                || !super::parallel_bands::band_growth_earned(fixed_graph, &trial)
+            {
+                continue;
+            }
+        } else {
+            fixed_straight = straight;
+            fixed = Some(trial.clone());
+        }
+        let wires = super::nested::nested_wire_cost(&trial);
+        if bends >= best_turns || wires >= best_wires {
+            continue;
+        }
+        let current = inspect(&trial)?;
+        if current.hidden_terminals > prior.hidden_terminals
+            || current.node_overlaps > prior.node_overlaps
+            || current.text_occlusions > prior.text_occlusions
+            || current.route_obstructions > prior.route_obstructions
+            || current.interior_crossings > prior.interior_crossings
+            || current.crossings > prior.crossings
+        {
+            continue;
+        }
+        let overlap = super::parallel_bands::unrelated_shared_pairs(&trial)
+            .map_err(|error| LayoutError::EngineValidation(error.to_string()))?;
+        if overlap > shared {
+            continue;
+        }
+        if let Some(error) = completed_graph_error(&trial) {
+            return Err(error);
+        }
+        if let Some(error) = authored_position_metadata_error(input, &trial) {
+            return Err(error);
+        }
+        let candidate_score = graph_race_selection_score(&trial)?;
+        if !candidate_score.penalty.is_finite() {
+            return Err(LayoutError::SeedInvariant);
+        }
+        if candidate_score.area > best_score.area {
+            continue;
+        }
+        let mut result = incumbent.value.result.clone();
+        refresh_seed_layout_result(input, incumbent.seed, &trial, &mut result)?;
+        best_score = candidate_score;
+        prior = current;
+        shared = overlap;
+        best_turns = bends;
+        best_wires = wires;
+        accepted = Some(SeedCandidate {
+            index: incumbent.index,
+            seed: incumbent.seed,
+            score: candidate_score,
+            value: SeedLayout {
+                result,
+                graph: trial,
+                orientation: OrientationTrial::default(),
+            },
+        });
+    }
+    Ok(accepted)
 }
 
 fn race_seed_layouts(
@@ -2303,6 +3200,10 @@ fn race_seed_layouts(
             seeds.len()
         ));
     }
+    if std::env::var_os("T4_STAGE").is_some() {
+        let b = winner.value.graph.stage_graph_bounds();
+        eprintln!("stage race seed={} bounds={b:?}", winner.seed);
+    }
     // placement_axes.go retries only the selected seed, before compound and
     // hierarchy refinements consume its completed placement.
     if let Some(proposal) = consider_optional_proposal(cancellation.as_ref(), || {
@@ -2311,6 +3212,8 @@ fn race_seed_layouts(
         winner = proposal;
     }
     let refine_routes = routing::supports_route_refinements(&input);
+    let mut hierarchy_trials_spent = 0u64;
+    let mut pending: Option<SeedCandidate<SeedLayout>> = None;
     // D2 performs one deterministic rigid-container trial only after the
     // ordinary seed race has selected its incumbent. It is deliberately
     // outside the worker closure: running it per seed would consume a new
@@ -2328,32 +3231,153 @@ fn race_seed_layouts(
             winner = refined;
         }
     } else {
-        let compact = consider_optional_proposal(cancellation.as_ref(), || {
-            build_compact_hierarchy_candidate(&input, &winner, cancellation.as_ref())
-        })?;
-        let compact_spacing = compact.is_some();
-        if let Some(compact) = compact {
-            winner = compact;
+        let mut hierarchy_spacing = HierarchySpacing::Ordinary;
+        let nodes = input.nodes.len().max(1) as u64;
+        let edges = input.edges.len().max(1) as u64;
+        let hierarchy_budget = (128 * 1024 / (nodes * nodes * edges)).clamp(1, 5);
+        let mut hierarchy_budget_remaining = hierarchy_budget;
+        let spacing = compactable_ranks(&winner.value.graph, cancellation.as_ref());
+        if let Some(error) = cancellation.as_ref().and_then(CancellationToken::error) {
+            return Err(error);
         }
-        if refine_routes
-            && let Some(clearance) = consider_optional_proposal(cancellation.as_ref(), || {
+        if let Some(spacing) = spacing {
+            let graph = &winner.value.graph;
+            let channels = spacing == HierarchySpacing::CompactChannels
+                && graph.graph_node_order_cow().len() <= 128
+                && graph.edge_order.len() <= 256;
+            // Go always allows one alternative. It tries ranks first when
+            // the board has room for a second full placement and routing.
+            let nodes = input.nodes.len().max(1) as u64;
+            let edges = input.edges.len().max(1) as u64;
+            let budget = (128 * 1024 / (nodes * nodes * edges)).clamp(1, 5);
+            let trials: &[HierarchySpacing] = match (channels, budget) {
+                (true, 1) => &[HierarchySpacing::CompactChannels],
+                (true, _) => &[
+                    HierarchySpacing::CompactRanks,
+                    HierarchySpacing::CompactChannels,
+                ],
+                (false, _) => &[HierarchySpacing::CompactRanks],
+            };
+            for &spacing in trials {
+                let trial = consider_optional_proposal(cancellation.as_ref(), || {
+                    build_compact_hierarchy_candidate(
+                        &input,
+                        &winner,
+                        spacing,
+                        cancellation.as_ref(),
+                    )
+                })?;
+                match trial {
+                    Some(CompactCandidate::Improved(compact)) => {
+                        winner = compact;
+                        hierarchy_spacing = spacing;
+                    }
+                    Some(CompactCandidate::Deferred(compact))
+                        if refine_routes
+                            && pending.as_ref().is_none_or(|previous| {
+                                compact.score.compare(previous.score) == CandidateOrdering::Less
+                            }) =>
+                    {
+                        pending = Some(compact);
+                    }
+                    _ => {}
+                }
+            }
+            // compact_hierarchy.go spends one budget unit on the channel trial
+            // only. The ranks trial is free, matching hierarchyTrialBudget.take.
+            if channels {
+                hierarchy_budget_remaining = hierarchy_budget_remaining.saturating_sub(1);
+            }
+            hierarchy_trials_spent = hierarchy_budget - hierarchy_budget_remaining;
+        }
+        if std::env::var_os("T4_STAGE").is_some() {
+            let b = winner.value.graph.stage_graph_bounds();
+            eprintln!("stage compact spacing={hierarchy_spacing:?} bounds={b:?}");
+        }
+        if refine_routes {
+            let outcome = consider_flexible_ranks(
+                &input,
+                &winner,
+                hierarchy_spacing,
+                &mut hierarchy_budget_remaining,
+                cancellation.as_ref(),
+            )?;
+            if let Some(candidate) = outcome.candidate {
+                winner = candidate;
+            }
+            hierarchy_trials_spent = hierarchy_budget - hierarchy_budget_remaining;
+            if let Some(clearance) = consider_optional_proposal(cancellation.as_ref(), || {
                 build_loop_clearance_candidate(
                     &input,
                     &winner,
-                    compact_spacing,
+                    hierarchy_spacing,
+                    outcome.latest,
+                    outcome.reorder,
                     cancellation.as_ref(),
                 )
-            })?
-        {
-            winner = clearance;
+            })? {
+                winner = clearance;
+            }
         }
     }
+    let nodes = input.nodes.len().max(1) as u64;
+    let edges = input.edges.len().max(1) as u64;
+    let hierarchy_budget = (128 * 1024 / (nodes * nodes * edges)).clamp(1, 5);
+    if hierarchy_budget > hierarchy_trials_spent
+        && let Some(nested) = consider_optional_proposal(cancellation.as_ref(), || {
+            build_nested_hierarchy_candidate(&input, &winner, cancellation.as_ref())
+        })?
+    {
+        winner = nested;
+    }
+    if let Some(bands) = consider_optional_proposal(cancellation.as_ref(), || {
+        build_parallel_band_candidate(&input, &winner, cancellation.as_ref())
+    })? {
+        winner = bands;
+    }
+    finish_selected_layout(&input, &mut winner, refine_routes, cancellation.as_ref())?;
+    if let Some(pending) = pending
+        && let Some(repaired) = consider_optional_proposal(cancellation.as_ref(), || {
+            compare_repaired_compact_layout(&input, &winner, pending, cancellation.as_ref())
+        })?
+    {
+        winner = repaired;
+    }
+    winner.value.result.report = LayoutReport {
+        selected_seed: winner.seed,
+        selected_pass: 0,
+        score: winner.value.result.report.score.clone(),
+        improvement_passes: candidates.len(),
+        candidates,
+        warnings,
+    };
+    winner.value.result.edge_label_percentage_commits =
+        winner.value.result.edge_labels.keys().copied().collect();
+    #[cfg(feature = "diagnostic-traces")]
+    Pipeline::trace_selected_result(&input, winner.seed, winner.value.graph);
+    #[cfg(feature = "diagnostic-traces")]
+    trace_label_commit(
+        &input,
+        &winner.value.result.edge_labels,
+        &winner.value.result.edge_label_percentage_commits,
+        "layout",
+    );
+    Ok(winner.value.result)
+}
+
+/// Apply the ordinary routing and decoration passes to a complete placement.
+fn finish_selected_layout(
+    input: &Graph,
+    winner: &mut SeedCandidate<SeedLayout>,
+    refine_routes: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), LayoutError> {
     // layout.go: orderEquivalentBranchSlots precedes refineSelectedRoutes.
     let (slot_nodes, slot_edges) =
-        sibling_order::order_equivalent_branch_slots(&input, &mut winner.value.graph)?;
+        sibling_order::order_equivalent_branch_slots(input, &mut winner.value.graph)?;
     let routes_refined = refine_routes
-        && consider_optional_proposal(cancellation.as_ref(), || {
-            with_cancellation(cancellation.as_ref(), || {
+        && consider_optional_proposal(cancellation, || {
+            with_cancellation(cancellation, || {
                 routing::refine_selected_routes(&mut winner.value.graph, winner.seed).map(Some)
             })
         })?
@@ -2381,16 +3405,16 @@ fn race_seed_layouts(
         }
     }
     // layout.go runs the post-selection passes only for graph.IsWholeLayout().
-    let whole_layout = is_whole_layout(&input);
+    let whole_layout = is_whole_layout(input);
     let moved_tile = whole_layout
-        .then(|| pinned_near::tighten_pinned_near(&input, &mut winner.value.graph))
+        .then(|| pinned_near::tighten_pinned_near(input, &mut winner.value.graph))
         .flatten();
     // layout.go (v0.10.0): clearPinnedFrameNeighbor precedes
     // clearIsolatedFrameDecoration.
     let pinned_frame =
-        whole_layout && pinned_frame::clear_pinned_frame_neighbor(&input, &mut winner.value.graph);
+        whole_layout && pinned_frame::clear_pinned_frame_neighbor(input, &mut winner.value.graph);
     let framed = whole_layout
-        .then(|| frame_clearance::clear_isolated_frame_decoration(&input, &mut winner.value.graph))
+        .then(|| frame_clearance::clear_isolated_frame_decoration(input, &mut winner.value.graph))
         .flatten();
     for tile in moved_tile.into_iter().chain(framed) {
         let node = &winner.value.graph.nodes[tile.0 as usize];
@@ -2401,16 +3425,16 @@ fn race_seed_layouts(
     // layout.go (v0.10.0): clearCrowdedCaptions, clearStepConnectorDecorations,
     // then RefineCrowdedTreeFace and clearPackedTreeTile.
     let captions_moved = whole_layout
-        && decoration_clearance::clear_crowded_captions(&input, &mut winner.value.graph);
+        && decoration_clearance::clear_crowded_captions(input, &mut winner.value.graph);
     let step_connectors = whole_layout
-        && step_connectors::clear_step_connector_decorations(&input, &mut winner.value.graph);
+        && step_connectors::clear_step_connector_decorations(input, &mut winner.value.graph);
     let tree_captions = whole_layout
-        && routing::supports_route_refinements(&input)
+        && refine_routes
         && packed_tree_tile::has_competing_tree_captions(&winner.value.graph)
-        && packed_tree_tile::supports_tree_caption_comparison(&input, &winner.value.graph);
+        && packed_tree_tile::supports_tree_caption_comparison(input, &winner.value.graph);
     let tree_face = tree_captions && routing::refine_crowded_tree_face(&mut winner.value.graph);
     let tree_tile = tree_captions
-        .then(|| packed_tree_tile::clear_packed_tree_tile(&input, &mut winner.value.graph))
+        .then(|| packed_tree_tile::clear_packed_tree_tile(input, &mut winner.value.graph))
         .flatten();
     let post_passes_changed =
         pinned_frame || captions_moved || step_connectors || tree_face || tree_tile.is_some();
@@ -2438,20 +3462,29 @@ fn race_seed_layouts(
             }
         }
     }
-    // layout.go considerHandoffs (v0.10.0): accepted when it shortens the
-    // routes without adding a crossing, overlap, occlusion or obstruction.
-    let handed_off = whole_layout
-        && handoffs::supports_handoffs(&input)
-        && consider_optional_proposal(cancellation.as_ref(), || build_handoffs(&input, &winner))?
+    // layout.go considerHandoffs (v0.10.1): grouped columns when a panel
+    // nests, otherwise the flat row matching. Grouped may keep a crossing
+    // when bends, area and wire length all shrink.
+    let handed_off = if whole_layout && handoffs::supports_grouped_handoffs(input) {
+        consider_optional_proposal(cancellation, || build_grouped_handoffs(input, winner))?
             .is_some_and(|candidate| {
-                winner = candidate;
+                *winner = candidate;
                 true
-            });
+            })
+    } else {
+        whole_layout
+            && handoffs::supports_handoffs(input)
+            && consider_optional_proposal(cancellation, || build_handoffs(input, winner))?
+                .is_some_and(|candidate| {
+                    *winner = candidate;
+                    true
+                })
+    };
     // layout.go considerCenteredBranches (v0.10.0): a refinement of the
     // selected seed, accepted when it keeps the drawing readable.
     let centered = whole_layout
-        && centered_branches_eligible(&input)
-        && consider_optional_proposal(cancellation.as_ref(), || {
+        && centered_branches_eligible(input)
+        && consider_optional_proposal(cancellation, || {
             build_centered_branches(&winner.value.graph)
         })?
         .is_some_and(|trial| {
@@ -2471,6 +3504,34 @@ fn race_seed_layouts(
             }
         }
     }
+    let sibling_fans = refine_routes
+        && consider_optional_proposal(cancellation, || {
+            with_cancellation(cancellation, || {
+                routing::refine_sibling_fans(&mut winner.value.graph, input, winner.seed).map(Some)
+            })
+        })?
+        .unwrap_or(false);
+    if sibling_fans {
+        let graph = &winner.value.graph;
+        let result = &mut winner.value.result;
+        for &id in &graph.node_order {
+            let node = &graph.nodes[id.0 as usize];
+            if let Some(bounds) = result.boxes.get_mut(&node.input_id)
+                && let Some(origin) = graph.position(id)
+            {
+                bounds.origin = origin;
+                bounds.size = node.rect.size;
+            }
+        }
+        for edge in graph.member_edges() {
+            if let Some(route) = result.routes.get_mut(&edge.input_id) {
+                let points = edge.route.read();
+                if route.as_slice() != &*points {
+                    *route = points.clone();
+                }
+            }
+        }
+    }
     if routes_refined
         || moved_tile.is_some()
         || framed.is_some()
@@ -2478,33 +3539,15 @@ fn race_seed_layouts(
         || post_passes_changed
         || !slot_nodes.is_empty()
         || centered
+        || sibling_fans
     {
         winner.value.result.report.score = evaluation::evaluate_layout(
-            &input,
+            input,
             &winner.value.result.boxes,
             &winner.value.result.routes,
         );
     }
-    winner.value.result.report = LayoutReport {
-        selected_seed: winner.seed,
-        selected_pass: 0,
-        score: winner.value.result.report.score.clone(),
-        improvement_passes: candidates.len(),
-        candidates,
-        warnings,
-    };
-    winner.value.result.edge_label_percentage_commits =
-        winner.value.result.edge_labels.keys().copied().collect();
-    #[cfg(feature = "diagnostic-traces")]
-    Pipeline::trace_selected_result(&input, winner.seed, winner.value.graph);
-    #[cfg(feature = "diagnostic-traces")]
-    trace_label_commit(
-        &input,
-        &winner.value.result.edge_labels,
-        &winner.value.result.edge_label_percentage_commits,
-        "layout",
-    );
-    Ok(winner.value.result)
+    Ok(())
 }
 
 /// Go runs each seed attempt on a goroutine whose stack grows to 1 GB, so

@@ -532,12 +532,12 @@ fn rejected_transposes_restore_cluster_policy_before_alignment() {
 
 #[test]
 fn hierarchy_shuffle_appends_abducted_edges_after_existing_incidences() {
-    // Expected geometry regenerated from the official D2 v0.10.0 release CLI
-    // (linux/arm64, .reference/bin/d2-v0.10.0-release), same arguments.
+    // Expected geometry regenerated from the official D2 v0.10.1 release CLI
+    // (linux/arm64, .reference/bin/d2-v0.10.1-release), same arguments.
     // D413 job 198. Pinned layoutgraph/layout.go abductEdges reconnects each
     // descendant endpoint after the ancestor's existing Edges. graph.go's
     // SplitSubgraphs BFS consumes that order before hierarchy/placement.go's
-    // seeded shuffle. Rectangles and complete routes are from the v0.10.0 release CLI.
+    // seeded shuffle. Rectangles and complete routes are from the v0.10.1 release CLI.
     let source = "a->b.c->d{style.stroke-width:8;target-arrowhead.shape:diamond;target-arrowhead.style.filled:true}\nf->b{style{}}\ng->b{style.stroke-width:8;target-arrowhead.shape:diamond;target-arrowhead.style.filled:true}";
     for seed in [1, 2, 3] {
         let mut process = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
@@ -573,21 +573,21 @@ fn hierarchy_shuffle_appends_abducted_edges_after_existing_incidences() {
             .collect::<Vec<_>>();
         let expected_rectangles = if seed == 2 {
             [
-                ["286", "0", "53", "66"],
-                ["84", "156", "173", "186"],
-                ["144", "402", "54", "66"],
-                ["145", "0", "51", "66"],
+                ["206", "0", "53", "66"],
+                ["44", "126", "173", "186"],
+                ["104", "372", "54", "66"],
+                ["105", "0", "51", "66"],
                 ["0", "0", "54", "66"],
-                ["144", "216", "53", "66"],
+                ["104", "186", "53", "66"],
             ]
         } else {
             [
-                ["287", "0", "53", "66"],
-                ["82", "156", "173", "186"],
-                ["141", "402", "54", "66"],
+                ["207", "0", "53", "66"],
+                ["42", "126", "173", "186"],
+                ["101", "372", "54", "66"],
                 ["0", "0", "51", "66"],
-                ["141", "0", "54", "66"],
-                ["142", "216", "53", "66"],
+                ["101", "0", "54", "66"],
+                ["102", "186", "53", "66"],
             ]
         };
         assert_eq!(rectangles, expected_rectangles, "seed {seed}");
@@ -603,17 +603,17 @@ fn hierarchy_shuffle_appends_abducted_edges_after_existing_incidences() {
             .collect::<Vec<_>>();
         let expected_routes = if seed == 2 {
             [
-                "M 312 71 L 312 239 S 312 249 302 249 L 210 249",
-                "M 170 287 L 170 389",
-                "M 170 68 L 170 152",
-                "M 27 71 L 27 239 S 27 249 37 249 L 71 249",
+                "M 238 71 L 238 209 S 238 219 228 219 L 170 219",
+                "M 130 257 L 130 359",
+                "M 130 68 L 130 122",
+                "M 22 71 L 22 209 S 22 219 32 219 L 31 219",
             ]
         } else {
             [
-                "M 313 71 L 313 239 S 313 249 303 249 L 208 249",
-                "M 168 287 L 168 389",
-                "M 25 68 L 25 239 S 25 249 35 249 L 78 249",
-                "M 168 71 L 168 143",
+                "M 237 71 L 237 209 S 237 219 227 219 L 168 219",
+                "M 128 257 L 128 359",
+                "M 21 68 L 21 209 S 21 219 31 219 L 38 219",
+                "M 128 71 L 128 113",
             ]
         };
         assert_eq!(routes, expected_routes, "seed {seed}");
@@ -629,35 +629,35 @@ fn hierarchy_components_keep_direct_container_edges_before_descendant_edges() {
     for (seed, viewbox, expected_routes) in [
         (
             1,
-            "0 0 625 906",
+            "0 0 625 846",
             [
-                "M 327 214 L 327 358",
-                "M 55 136 L 38 136 S 28 136 28 146 L 28 358",
-                "M 327 430 L 327 574",
-                "M 28 430 L 28 574",
-                "M 204 430 L 204 574",
+                "M 327 214 L 327 328",
+                "M 55 136 L 38 136 S 28 136 28 146 L 28 328",
+                "M 327 400 L 327 514",
+                "M 28 400 L 28 514",
+                "M 204 400 L 204 514",
             ],
         ),
         (
             2,
-            "0 0 931 820",
+            "0 0 666 760",
             [
-                "M 567 128 L 567 272",
-                "M 480 93 L 428 93 S 418 93 418 103 L 418 272",
-                "M 567 344 L 567 377 S 567 387 557 387 L 336 387 S 326 387 326 397 L 326 488",
-                "M 433 344 L 433 515 S 433 525 443 525 L 568 525",
-                "M 86 344 L 86 488",
+                "M 189 93 L 227 93 S 237 93 237 103 L 237 242",
+                "M 69 188 L 69 242",
+                "M 254 314 L 254 428",
+                "M 69 314 L 69 428",
+                "M 377 314 L 377 428",
             ],
         ),
         (
             3,
-            "0 0 685 906",
+            "0 0 685 876",
             [
                 "M 156 214 L 156 358",
                 "M 244 136 L 444 136 S 454 136 454 146 L 454 358",
-                "M 156 430 L 156 574",
-                "M 454 430 L 454 574",
-                "M 279 430 L 279 574",
+                "M 156 430 L 156 544",
+                "M 454 430 L 454 544",
+                "M 279 430 L 279 544",
             ],
         ),
     ] {

@@ -267,36 +267,34 @@ fn consumed_step_sequence_edges_stay_out_of_root_cross_graph_routing() {
 
 #[test]
 fn hierarchy_container_child_keeps_its_hierarchy_offset() {
-    // Expected geometry regenerated from the official D2 v0.10.0 release CLI
-    // (linux/arm64, .reference/bin/d2-v0.10.0-release), same arguments.
-    // n1 is placed by PlaceHierarchies, so placeNodes skips
-    // placeNodesOrthogonally and its SyncNestedGeometry: n1.c0 keeps the
-    // centred 61px offset and lines up with n4 instead of sitting at the
-    // 60px container padding.
+    // Expected geometry regenerated from the official D2 v0.10.1 release CLI
+    // (linux/arm64, .reference/bin/d2-v0.10.1-release), same arguments.
+    // The nested hierarchy trial is kept: area and wire cost both fall, so
+    // n0 sits beside n2 instead of below the v0.10.0 stack.
     let svg = render_tala(
         "direction: right\nn0: {\n  c0: {\n  }\n}\nn1: {\n  c0: { label: \"mail auth\"; \
          style.italic: true }\n}\nn4 -> n2\nn4 <-> n1.c0\nn0.c0 -> n2\n",
         "1",
     );
     let actual = geometry(&svg);
-    assert_eq!(actual.view_box, "0 0 827 634");
+    assert_eq!(actual.view_box, "0 0 798 564");
     assert_rectangles(
         &actual.rectangles,
         &[
-            ["292", "246", "181", "186"],
+            ["292", "176", "182", "186"],
             ["0", "0", "232", "186"],
-            ["352", "60", "63", "66"],
-            ["563", "183", "62", "66"],
-            ["352", "306", "61", "66"],
+            ["352", "90", "63", "66"],
+            ["534", "163", "62", "66"],
+            ["352", "236", "61", "66"],
             ["60", "60", "112", "66"],
         ],
     );
     assert_eq!(
         actual.routes,
         [
-            "M 417 93 L 584 93 S 594 93 594 103 L 594 179",
-            "M 348 93 L 176 93",
-            "M 415 339 L 584 339 S 594 339 594 329 L 594 253",
+            "M 417 123 L 555 123 S 565 123 565 133 L 565 159",
+            "M 348 123 L 302 123 S 292 123 292 113 L 292 101 S 292 91 282 91 L 176 91",
+            "M 415 269 L 494 269 S 504 269 504 259 L 504 206 S 504 196 514 196 L 530 196",
         ]
     );
 }
@@ -1157,9 +1155,9 @@ fn step_rows_left_unfused_by_v010_match_the_release() {
                 "M 138 267 L 233 267",
                 "M 410 267 L 506 267",
                 "M 581 267 L 676 267",
-                "M 127 68 L 127 101 S 127 111 137 111 L 302 111 S 312 111 312 121 L 312 153",
+                "M 127 68 L 127 153",
                 "M 127 463 L 127 380",
-                "M 683 68 L 683 101 S 683 111 673 111 L 507 111 S 497 111 497 121 L 497 153",
+                "M 683 68 L 683 153",
                 "M 685 320 L 685 463",
             ],
         ),

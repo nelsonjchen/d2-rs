@@ -11,6 +11,14 @@
 use super::hierarchy_network_simplex::HierarchyRank;
 use super::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum HierarchySpacing {
+    #[default]
+    Ordinary,
+    CompactRanks,
+    CompactChannels,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct HierarchyPlacementNode {
     pub(super) graph_node: Option<NodeId>,
@@ -102,6 +110,7 @@ pub(super) enum AlignmentHorizontal {
 pub(super) struct HierarchyAlignmentNode {
     pub(super) placement: usize,
     pub(super) is_dummy: bool,
+    compact_channel: bool,
     pub(super) previous_sibling: Option<usize>,
     pub(super) root: usize,
     pub(super) aligned_with: usize,
@@ -119,6 +128,17 @@ pub(super) struct HierarchyAlignmentNode {
 mod tests {
     use super::*;
     use crate::{ContentAlignment, Edge, Node};
+
+    #[test]
+    fn compact_channels_share_space_between_disjoint_rank_intervals() {
+        // TestCompactChannelsShareOnlyDisjointIntervals in Go crossing_test.go.
+        let mut segments = vec![(0, 2), (2, 4), (5, 4)];
+        assert_eq!(HierarchyPlacement::compact_channel_space(&segments), 20.0);
+        segments.push((3, 0));
+        assert_eq!(HierarchyPlacement::compact_channel_space(&segments), 40.0);
+        segments.push((1, 4));
+        assert_eq!(HierarchyPlacement::compact_channel_space(&segments), 50.0);
+    }
 
     #[test]
     fn crossing_length_uses_endpoint_rank_order() {
@@ -364,6 +384,7 @@ mod tests {
         let alignment_node = |placement| HierarchyAlignmentNode {
             placement,
             is_dummy: false,
+            compact_channel: false,
             previous_sibling: None,
             // Deliberately retain stale, pre-sort index values: this is the
             // state carried by a cloned four-direction alignment run.
@@ -622,29 +643,140 @@ impl HierarchyPlacement {
             rank += 1;
         }
     }
+    /// pair_order.go untangleAdjacentLevels. Exchange parallel endpoints when
+    /// that strictly reduces crossings across the three affected boundaries.
+    fn untangle_adjacent_levels(&mut self) {
+        const BUDGET: i64 = 200_000;
+        let mut work = 0i64;
+        loop {
+            let mut changed = false;
+            let level_count = self.by_level.len();
+            for level in 0..level_count.saturating_sub(1) {
+                let upper = self.by_level.get(&level).cloned().unwrap_or_default();
+                let lower = self.by_level.get(&(level + 1)).cloned().unwrap_or_default();
+                if upper.len() < 2 || lower.len() < 2 {
+                    continue;
+                }
+                let mut best = 0i64;
+                let mut ui = -1i64;
+                let mut li = -1i64;
+                let mut deltas = [Vec::new(), Vec::new()];
+                for (side, row) in [upper.clone(), lower.clone()].into_iter().enumerate() {
+                    deltas[side] = vec![0i64; row.len() - 1];
+                    for i in 0..row.len() - 1 {
+                        let (a, b) = (row[i], row[i + 1]);
+                        if !self.nodes[a].children.is_empty() || !self.nodes[b].children.is_empty()
+                        {
+                            continue;
+                        }
+                        let cost = self.nodes[a].aboves.len() as i64
+                            * self.nodes[b].aboves.len() as i64
+                            + self.nodes[a].belows.len() as i64 * self.nodes[b].belows.len() as i64
+                            + 1;
+                        if cost > BUDGET - work {
+                            return;
+                        }
+                        work += cost;
+                        let delta = swap_crossing_delta(
+                            &self.nodes,
+                            &self.nodes[a].aboves,
+                            &self.nodes[b].aboves,
+                        ) + swap_crossing_delta(
+                            &self.nodes,
+                            &self.nodes[a].belows,
+                            &self.nodes[b].belows,
+                        );
+                        deltas[side][i] = delta;
+                        if delta < best {
+                            best = delta;
+                            ui = -1;
+                            li = -1;
+                            if side == 0 {
+                                ui = i as i64;
+                            } else {
+                                li = i as i64;
+                            }
+                        }
+                    }
+                }
+                for i in 0..upper.len() - 1 {
+                    let (a, b) = (upper[i], upper[i + 1]);
+                    if !self.nodes[a].children.is_empty() || !self.nodes[b].children.is_empty() {
+                        continue;
+                    }
+                    for j in 0..lower.len() - 1 {
+                        work += 1;
+                        if work >= BUDGET {
+                            return;
+                        }
+                        let (c, d) = (lower[j], lower[j + 1]);
+                        if !self.nodes[c].children.is_empty() || !self.nodes[d].children.is_empty()
+                        {
+                            continue;
+                        }
+                        let ac = self.nodes[a].belows.contains(&c);
+                        let bd = self.nodes[b].belows.contains(&d);
+                        let ad = self.nodes[a].belows.contains(&d);
+                        let bc = self.nodes[b].belows.contains(&c);
+                        if !ac || !bd || (ad && bc) {
+                            continue;
+                        }
+                        let delta = deltas[0][i] + deltas[1][j] - 2;
+                        if delta < best {
+                            best = delta;
+                            ui = i as i64;
+                            li = j as i64;
+                        }
+                    }
+                }
+                if best < 0 {
+                    if ui >= 0 {
+                        self.by_level
+                            .get_mut(&level)
+                            .unwrap()
+                            .swap(ui as usize, ui as usize + 1);
+                        self.compute_level_ranks(level);
+                    }
+                    if li >= 0 {
+                        self.by_level
+                            .get_mut(&(level + 1))
+                            .unwrap()
+                            .swap(li as usize, li as usize + 1);
+                        self.compute_level_ranks(level + 1);
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+        }
+    }
 
     /// Recovered `minimizeHierarchyCrossings` outer iteration.  The segment
     /// model is rank-only here because TALA runs this before level coordinates
     /// are assigned; each cross-level edge is therefore fully described by its
     /// endpoint ranks.
     pub(super) fn minimize_crossings(&mut self) {
+        self.minimize_crossings_sweep(false);
+    }
+
+    /// `minimizeHierarchyCrossings`. `reverse` is `SweepFromBottom`: the
+    /// bottom rank is ordered against the edges above it, then each rank
+    /// above is ordered against the edges below.
+    fn minimize_crossings_sweep(&mut self, reverse: bool) {
         let widest = self.by_level.values().map(Vec::len).max().unwrap_or(0);
+        let levels = self.by_level.keys().copied().collect::<Vec<_>>();
         for _ in 0..widest {
-            let levels = self.by_level.keys().copied().collect::<Vec<_>>();
-            for level in levels {
+            let count = levels.len();
+            for i in 0..count {
+                let (level, from_above) = if reverse {
+                    (levels[count - 1 - i], i == 0)
+                } else {
+                    (levels[i], levels[i] > 0)
+                };
                 let nodes = self.by_level.get(&level).cloned().unwrap_or_default();
-                self.minimize_level_crossings(&nodes, level > 0);
-                if crate::internal::trace_env_enabled("TALA_TRACE_HIER_DETAIL") {
-                    eprint!("HIER_MIN_RUST level={level}");
-                    for node in self.by_level.get(&level).into_iter().flatten() {
-                        let id = self.nodes[*node]
-                            .graph_node
-                            .map(|graph_node| graph_node.0 as i64)
-                            .unwrap_or(-1);
-                        eprint!(" {id}/r{}", self.nodes[*node].rank);
-                    }
-                    eprintln!();
-                }
+                self.minimize_level_crossings(&nodes, from_above);
             }
         }
     }
@@ -989,7 +1121,7 @@ impl HierarchyPlacement {
         self.crossing_segments_for_level(level).0
     }
 
-    fn crossing_segments_for_level(&self, level: usize) -> (usize, usize) {
+    fn crossing_segments_for_level(&self, level: usize) -> (usize, Vec<(usize, usize)>) {
         let mut segments = Vec::new();
         let mut descendants = Vec::new();
         for &node in self.by_level.get(&level).into_iter().flatten() {
@@ -1008,7 +1140,29 @@ impl HierarchyPlacement {
                 }
             }
         }
-        (crossings, segments.len())
+        (crossings, segments)
+    }
+
+    // Each segment reserves the intervals between its endpoint rank slots.
+    // Overlapping intervals have to fit simultaneously between the ranks.
+    fn compact_channel_space(segments: &[(usize, usize)]) -> f64 {
+        let last = segments
+            .iter()
+            .map(|&(from, to)| from.max(to))
+            .max()
+            .unwrap_or_default();
+        let mut changes = vec![0_i32; last + 1];
+        for &(from, to) in segments {
+            changes[from.min(to)] += 1;
+            changes[from.max(to)] -= 1;
+        }
+        let mut active = 0;
+        let mut peak = 0;
+        for change in changes {
+            active += change;
+            peak = peak.max(active);
+        }
+        (f64::from(peak) * 20.0).clamp(20.0, 50.0)
     }
 
     fn collect_placement_descendants(&self, node: usize, result: &mut Vec<usize>) {
@@ -1105,6 +1259,7 @@ impl HierarchyPlacement {
                 leaves.push(HierarchyAlignmentNode {
                     placement: node,
                     is_dummy: self.nodes[node].is_dummy,
+                    compact_channel: false,
                     previous_sibling: None,
                     root: 0,
                     aligned_with: 0,
@@ -1317,13 +1472,13 @@ impl HierarchyPlacement {
     /// alignments, normalizes each to the narrowest one, and takes the median
     /// X coordinate per concrete placement node.
     pub(super) fn aligned_x_coordinates(&mut self, graph: &ArenaGraph) -> BTreeMap<NodeId, f64> {
-        self.aligned_x_coordinates_internal(graph, false, None)
+        self.aligned_x_coordinates_internal(graph, HierarchySpacing::Ordinary, None)
     }
 
     fn aligned_x_coordinates_internal(
         &mut self,
         graph: &ArenaGraph,
-        compact_spacing: bool,
+        spacing: HierarchySpacing,
         mut trace: Option<&mut Vec<HierarchyAlignmentState>>,
     ) -> BTreeMap<NodeId, f64> {
         let mut conflicts = BTreeSet::new();
@@ -1336,7 +1491,12 @@ impl HierarchyPlacement {
         let mut runs = Vec::new();
         let mut narrowest = (f64::INFINITY, 0usize, 0.0, 0.0);
         for (run, (vertical, horizontal)) in directions.into_iter().enumerate() {
-            let mut nodes = self.alignment_leaves(graph, !compact_spacing);
+            let mut nodes = self.alignment_leaves(graph, spacing == HierarchySpacing::Ordinary);
+            if spacing == HierarchySpacing::CompactChannels {
+                for node in &mut nodes {
+                    node.compact_channel = self.nodes[node.placement].container.is_none();
+                }
+            }
             if run == 0 {
                 // v0.10.0 alignHierarchy marks conflicts once, on the
                 // flattened and rewired top-left leaves.
@@ -1565,8 +1725,9 @@ impl HierarchyPlacement {
         &mut self,
         graph: &mut ArenaGraph,
         is_horizontal: bool,
-        compact_spacing: bool,
+        spacing: HierarchySpacing,
     ) {
+        let compact_spacing = spacing != HierarchySpacing::Ordinary;
         let mut y_offset = 0.0;
         for (&level, nodes) in &self.by_level {
             let mut level_height: f64 = 0.0;
@@ -1651,12 +1812,18 @@ impl HierarchyPlacement {
                 }
             }
             let distance = if compact_spacing
-                && segments == 1
+                && segments.len() == 1
                 && next_level_edges == 1
                 && max_label_height == 0.0
             {
                 // ConnectedNodeGap with the port clearances added below.
                 20.0
+            } else if spacing == HierarchySpacing::CompactChannels
+                && crossings == 0
+                && next_level_edges <= segments.len()
+                && max_label_height == 0.0
+            {
+                Self::compact_channel_space(&segments)
             } else {
                 crossings_distance
                     .min(300.0)
@@ -1665,7 +1832,7 @@ impl HierarchyPlacement {
             };
             if crate::internal::trace_env_enabled("TALA_TRACE_HIER_LEVELS") {
                 eprintln!(
-                    "HIER_LEVEL_RUST level={} nodes={} level_height={:.1} crossings={} max_label_height={:.1} distance={:.1} y_offset_before={:.1}",
+                    "HIER_LEVEL_RUST spacing={spacing:?} level={} nodes={} level_height={:.1} crossings={} max_label_height={:.1} distance={:.1} y_offset_before={:.1}",
                     level,
                     nodes.len(),
                     level_height,
@@ -1696,21 +1863,21 @@ impl HierarchyPlacement {
     /// outer `PlaceHierarchies` transaction; this method intentionally owns
     /// only the ranked placement-node stages in their source order.
     pub(super) fn place_ranked_nodes(&mut self, graph: &mut ArenaGraph) -> BTreeMap<NodeId, Point> {
-        self.place_ranked_nodes_internal(graph, false, false, None, None)
+        self.place_ranked_nodes_internal(graph, false, HierarchySpacing::Ordinary, None, None)
     }
 
     pub(super) fn place_ranked_nodes_horizontal(
         &mut self,
         graph: &mut ArenaGraph,
     ) -> BTreeMap<NodeId, Point> {
-        self.place_ranked_nodes_internal(graph, true, false, None, None)
+        self.place_ranked_nodes_internal(graph, true, HierarchySpacing::Ordinary, None, None)
     }
 
     pub(super) fn place_ranked_nodes_traced(
         &mut self,
         graph: &mut ArenaGraph,
         is_horizontal: bool,
-        compact_spacing: bool,
+        spacing: HierarchySpacing,
     ) -> (
         BTreeMap<NodeId, Point>,
         Vec<HierarchyOrderState>,
@@ -1721,7 +1888,7 @@ impl HierarchyPlacement {
         let points = self.place_ranked_nodes_internal(
             graph,
             is_horizontal,
-            compact_spacing,
+            spacing,
             Some(&mut orders),
             Some(&mut alignments),
         );
@@ -1732,14 +1899,14 @@ impl HierarchyPlacement {
         &mut self,
         graph: &mut ArenaGraph,
         is_horizontal: bool,
-        compact_spacing: bool,
+        spacing: HierarchySpacing,
         mut orders: Option<&mut Vec<HierarchyOrderState>>,
         alignments: Option<&mut Vec<HierarchyAlignmentState>>,
     ) -> BTreeMap<NodeId, Point> {
         if let Some(orders) = orders.as_deref_mut() {
             orders.push(self.order_state(HierarchyOrderStage::Initial));
         }
-        self.minimize_crossings();
+        self.minimize_crossings_sweep(super::hierarchy_assignment::flexible_sweep_from_bottom());
         if crate::internal::trace_env_enabled("TALA_TRACE_HIER_ORDER") {
             eprintln!(
                 "HIER_ORDER_RUST after_min {:?}",
@@ -1759,7 +1926,10 @@ impl HierarchyPlacement {
         if let Some(orders) = orders {
             orders.push(self.order_state(HierarchyOrderStage::AfterGlobalSifting));
         }
-        self.place_nodes_by_level(graph, is_horizontal, compact_spacing);
+        if super::hierarchy_assignment::flexible_reorder_layers() {
+            self.untangle_adjacent_levels();
+        }
+        self.place_nodes_by_level(graph, is_horizontal, spacing);
         if crate::internal::trace_env_enabled("TALA_TRACE_HIER_DETAIL") {
             eprint!("HIER_DETAIL_RUST after-level");
             for node in &self.nodes {
@@ -1788,7 +1958,7 @@ impl HierarchyPlacement {
             }
             eprintln!();
         }
-        let x = self.aligned_x_coordinates_internal(graph, compact_spacing, alignments);
+        let x = self.aligned_x_coordinates_internal(graph, spacing, alignments);
         let mut points = self
             .nodes
             .iter()
@@ -2009,6 +2179,8 @@ impl HierarchyPlacement {
     ) -> f64 {
         let spacing = if nodes[previous].is_dummy || nodes[current].is_dummy {
             50.0
+        } else if nodes[previous].compact_channel && nodes[current].compact_channel {
+            20.0
         } else {
             60.0
         };
@@ -2061,4 +2233,21 @@ impl HierarchyPlacement {
             }
         }
     }
+}
+fn swap_crossing_delta(
+    nodes: &[HierarchyPlacementNode],
+    left: &BTreeSet<usize>,
+    right: &BTreeSet<usize>,
+) -> i64 {
+    let mut delta = 0i64;
+    for &a in left {
+        for &b in right {
+            delta += match nodes[b].rank.cmp(&nodes[a].rank) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            };
+        }
+    }
+    delta
 }

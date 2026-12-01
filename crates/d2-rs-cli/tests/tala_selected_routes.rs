@@ -71,17 +71,18 @@ g.row.r -> g.router
 
 /// sibling_order.go orderEquivalentBranchSlots moves the interchangeable
 /// branches n1..n3 to their slots in declaration order, with their routes.
+/// Routes regenerated from the official v0.10.1 release CLI on arm64.
 #[test]
 fn equivalent_branches_take_their_slots_in_declaration_order() {
     let svg = render_tala("n0 -> n1\nn0 -> n2\nn0 -> n3\nn1 -> n5\nn2 -> n5\n", "1");
     assert_eq!(
         routes(&svg),
         [
-            "M 120 33 L 41 33 S 31 33 31 43 L 31 152",
-            "M 153 68 L 153 152",
-            "M 186 33 L 265 33 S 275 33 275 43 L 275 152",
-            "M 64 189 L 82 189 S 92 189 92 199 L 92 308",
-            "M 153 224 L 153 335 S 153 345 143 345 L 127 345",
+            "M 80 33 L 41 33 S 31 33 31 43 L 31 142",
+            "M 113 68 L 113 142",
+            "M 146 33 L 185 33 S 195 33 195 43 L 195 142",
+            "M 31 214 L 31 268",
+            "M 113 214 L 113 268",
         ]
     );
 }

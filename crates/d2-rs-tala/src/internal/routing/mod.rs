@@ -273,12 +273,14 @@ mod hierarchy;
 mod interactions;
 mod nudge;
 mod ordinary_fan_lanes;
+pub(in crate::internal) use ordinary_fan_lanes::supports_refinement_styles;
 pub(in crate::internal) mod paint;
 mod priority_queue;
 mod route_directions;
 mod route_geometry;
 mod route_label_boxes;
 pub(super) use route_geometry::recovered_segment_intersects_box;
+mod nested_channels;
 mod route_search_guard;
 mod route_stage_guard;
 mod scopes;
@@ -309,6 +311,8 @@ pub(super) use cluster_branching::{
 pub(super) use crosshatch::crosshatch_with_budget;
 pub(super) use dejitter::dejitter;
 pub(super) use hierarchy::top_down_left_right_edge_order;
+pub(in crate::internal) use nested_channels::align_nested_straight_shafts;
+pub(in crate::internal) use nested_channels::route_nested_channels;
 pub(super) use nudge::nudge_edge_channels_with_budget;
 pub(super) use ordinary_fan_lanes::{refine_fan_lanes, supports_route_refinements};
 pub(super) use route_search_guard::{
@@ -324,7 +328,10 @@ pub(super) use search::route_edges_with_cancellation;
 pub(super) use search::{
     initialize_standalone_routing_costs, route_edges, route_edges_with_cancellation_and_aggregate,
 };
-pub(super) use selected_routes::{has_arrow, refine_crowded_tree_face, refine_selected_routes};
+pub(super) use selected_routes::sibling_fans::refine as refine_sibling_fans;
+pub(super) use selected_routes::{
+    has_arrow, preserves_shared_shafts, refine_crowded_tree_face, refine_selected_routes,
+};
 pub(super) use shortcut::shortcut_edge_routes_with_budget;
 pub(super) use simplify::{simplify_edge_routes, simplify_edge_routes_with_budget};
 pub(super) use straight::{straight_edges_fallback, straight_edges_fallback_with_budget};

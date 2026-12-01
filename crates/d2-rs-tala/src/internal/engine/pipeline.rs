@@ -9676,13 +9676,16 @@ impl Pipeline {
 
     #[cfg(test)]
     pub(super) fn run_preprocess_hierarchies(&mut self) {
-        self.run_preprocess_hierarchies_with_spacing(false, false)
-            .expect("ordinary hierarchy placement");
+        self.run_preprocess_hierarchies_with_spacing(
+            hierarchy_placement::HierarchySpacing::Ordinary,
+            false,
+        )
+        .expect("ordinary hierarchy placement");
     }
 
     pub(super) fn run_preprocess_hierarchies_with_spacing(
         &mut self,
-        compact_spacing: bool,
+        spacing: hierarchy_placement::HierarchySpacing,
         clear_loop_ranks: bool,
     ) -> Result<(), LayoutError> {
         // D2 v0.9.0 hierarchy.Assign has no RNG parameter; only hierarchy.Place
@@ -9703,7 +9706,7 @@ impl Pipeline {
                 .apply_hierarchy_placement_traced(
                     hierarchy_id,
                     &mut self.hierarchy_rng,
-                    compact_spacing,
+                    spacing,
                     clear_loop_ranks,
                 )
                 .map_err(|error| {

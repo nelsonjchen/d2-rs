@@ -385,14 +385,15 @@ fn container_self_loops_do_not_disqualify_an_outer_hierarchy() {
     // Pinned hierarchy/eligibility.go:65-68 skips nonstructural self-loops
     // when checking for internal container connections. The loop still
     // reserves space and routes normally. Complete geometry/routes from
-    // the v0.10.0 release, seed 3, cover both containers and every leaf and edge.
+    // the v0.10.1 release (`d2-v0.10.1-release`, seed 3). The straight
+    // shaft is RouteNestedChannels (nested_channels.go:203).
     let svg = render_tala_seed_three(
         "direction: down\nc0: {n0}\nc1: {n1}\nn2\nc0.n0 -> c0.n0\nc0.n0 -> c1.n1\nc0.n0 -> n2\nc1.n1 -> n2\n",
     );
     let document = roxmltree::Document::parse(&svg).unwrap();
     assert_eq!(
         document.root_element().attribute("viewBox"),
-        Some("0 0 501 880")
+        Some("0 0 501 800")
     );
     let rectangles = document
         .descendants()
@@ -403,11 +404,11 @@ fn container_self_loops_do_not_disqualify_an_outer_hierarchy() {
     assert_eq!(
         rectangles,
         [
-            ["87", "0", "212", "216"],
-            ["0", "336", "182", "186"],
-            ["177", "612", "62", "66"],
-            ["177", "90", "62", "66"],
-            ["60", "396", "62", "66"],
+            ["117", "0", "182", "186"],
+            ["0", "246", "182", "186"],
+            ["177", "492", "62", "66"],
+            ["177", "60", "62", "66"],
+            ["60", "306", "62", "66"],
         ]
     );
     let routes = document
@@ -423,10 +424,10 @@ fn container_self_loops_do_not_disqualify_an_outer_hierarchy() {
     assert_eq!(
         routes,
         [
-            "M 175 107 L 157 107 S 147 107 147 97 L 147 70 S 147 60 157 60 L 183 60 S 193 60 193 70 L 193 86",
-            "M 175 131 L 114 131 S 104 131 104 141 L 104 392",
-            "M 210 158 L 210 608",
-            "M 91 464 L 91 635 S 91 645 101 645 L 173 645",
+            "M 175 77 L 157 77 S 147 77 147 67 L 147 40 S 147 30 157 30 L 183 30 S 193 30 193 40 L 193 56",
+            "M 175 101 L 98 101 S 88 101 88 111 L 88 302",
+            "M 210 128 L 210 488",
+            "M 91 374 L 91 515 S 91 525 101 525 L 173 525",
         ]
     );
 }

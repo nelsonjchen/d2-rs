@@ -249,6 +249,7 @@ fn place_compound_proxy(
         rank.level_count,
         horizontal,
         guard,
+        2,
     )?;
     for (index, block) in blocks.iter().enumerate() {
         proxy
@@ -460,7 +461,7 @@ impl super::ArenaGraph {
     }
 }
 
-fn compound_endpoint_offset(
+pub(super) fn compound_endpoint_offset(
     graph: &super::ArenaGraph,
     endpoint: crate::NodeId,
     block: crate::NodeId,
@@ -604,6 +605,7 @@ pub(super) fn order_compound_interfaces(
     level_count: usize,
     horizontal: bool,
     guard: &mut WorkGuard<'_>,
+    sweeps: usize,
 ) -> Result<(), Error> {
     let coordinate = |block: &CompoundBlock| {
         if horizontal {
@@ -637,7 +639,7 @@ pub(super) fn order_compound_interfaces(
         });
     }
     let mut score = compound_interface_score(blocks, interfaces, horizontal, guard)?;
-    for _ in 0..2 {
+    for _ in 0..sweeps {
         let mut improved = false;
         for row in &mut levels {
             for i in 0..row.len().saturating_sub(1) {
@@ -731,7 +733,8 @@ mod tests {
                     .crossings,
                 1
             );
-            order_compound_interfaces(&mut blocks, &interfaces, 2, horizontal, &mut guard).unwrap();
+            order_compound_interfaces(&mut blocks, &interfaces, 2, horizontal, &mut guard, 2)
+                .unwrap();
             assert_eq!(
                 compound_interface_score(&blocks, &interfaces, horizontal, &mut guard).unwrap(),
                 CompoundScore {
@@ -958,7 +961,7 @@ mod tests {
         let (mut blocks, _) = witness();
         let original = blocks.iter().map(|b| b.position).collect::<Vec<_>>();
         let mut guard = WorkGuard::new(Some(&Background), "ties", 10000).unwrap();
-        order_compound_interfaces(&mut blocks, &[], 2, false, &mut guard).unwrap();
+        order_compound_interfaces(&mut blocks, &[], 2, false, &mut guard, 2).unwrap();
         assert_eq!(
             blocks.iter().map(|b| b.position).collect::<Vec<_>>(),
             original

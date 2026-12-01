@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! TALA hierarchy sifting at v0.10.0 (d2layouts/d2talalayout/internal/
-//! hierarchy/sifting.go `improved`): at equal crossings, an escape pass
-//! accepts a position by length, and an ordinary pass needs a length gain
-//! beyond geo.PRECISION. Expected values: the official v0.10.0 release CLI
-//! on arm64, for upstream testdata/shared-source.d2 at seed 2.
+//! TALA hierarchy sifting (d2layouts/d2talalayout/internal/hierarchy/sifting.go
+//! `improved`): at equal crossings, an escape pass accepts a position by
+//! length, and an ordinary pass needs a length gain beyond geo.PRECISION.
+//! Expected values: the official v0.10.1 release CLI on arm64, for upstream
+//! testdata/shared-source.d2 at seed 2.
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -71,7 +71,7 @@ fn equal_crossing_sifting_compares_lengths() {
     let document = roxmltree::Document::parse(&svg).unwrap();
     assert_eq!(
         document.root_element().attribute("viewBox"),
-        Some("0 0 1865 1492")
+        Some("0 0 1805 1482")
     );
     let routes = document
         .descendants()
@@ -86,18 +86,18 @@ fn equal_crossing_sifting_compares_lengths() {
     assert_eq!(
         routes,
         [
-            "M 704 93 L 1179 93 S 1189 93 1189 103 L 1189 608",
-            "M 1171 680 L 1171 773 S 1171 783 1161 783 L 371 783 S 361 783 361 793 L 361 884",
-            "M 647 128 L 647 221 S 647 231 637 231 L 124 231 S 114 231 114 241 L 114 332",
-            "M 114 404 L 114 1187 S 114 1197 124 1197 L 285 1197",
-            "M 325 404 L 325 884",
-            "M 960 404 L 960 608",
-            "M 1438 680 L 1438 1187 S 1438 1197 1428 1197 L 1213 1197",
-            "M 1495 645 L 1513 645 S 1523 645 1523 655 L 1523 1160",
-            "M 960 680 L 960 1187 S 960 1197 970 1197 L 1096 1197",
-            "M 1438 128 L 1438 608",
-            "M 343 956 L 343 1160",
-            "M 1207 680 L 1207 773 S 1207 783 1197 783 L 888 783 S 878 783 878 793 L 878 1187 S 878 1197 868 1197 L 402 1197",
+            "M 594 93 L 950 93 S 960 93 960 103 L 960 598",
+            "M 904 635 L 371 635 S 361 635 361 645 L 361 874",
+            "M 537 128 L 537 216 S 537 226 527 226 L 124 226 S 114 226 114 236 L 114 322",
+            "M 114 394 L 114 1177 S 114 1187 124 1187 L 285 1187",
+            "M 325 394 L 325 874",
+            "M 848 359 L 1119 359 S 1129 359 1129 369 L 1129 598",
+            "M 1322 635 L 1234 635 S 1224 635 1224 645 L 1224 1150",
+            "M 1435 635 L 1453 635 S 1463 635 1463 645 L 1463 1150",
+            "M 1115 670 L 1115 1177 S 1115 1187 1125 1187 L 1151 1187",
+            "M 1378 128 L 1378 598",
+            "M 343 946 L 343 1150",
+            "M 960 670 L 960 1177 S 960 1187 950 1187 L 402 1187",
         ]
     );
 }

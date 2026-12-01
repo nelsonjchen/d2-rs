@@ -7,7 +7,7 @@
 //! Eligibility, source/sink flow, density, degree, and rank-quality predicates
 //! conservatively decide whether a component leaves general placement.
 
-use super::hierarchy_network_simplex::{HierarchyDag, HierarchyRank, rank_hierarchy_dag};
+use super::hierarchy_network_simplex::{HierarchyDag, HierarchyRank, rank_hierarchy_dag_with};
 use super::*;
 use std::cell::Cell;
 
@@ -20,6 +20,34 @@ thread_local! {
     /// The pipeline's `hierarchy.Discovery`: (SkipDirectedSplitJoins,
     /// UsedDirectedSplitJoin) for the layout attempt running on this thread.
     static DIRECTED_SPLIT_JOINS: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+}
+thread_local! {
+    /// engine.LayoutOptions for this thread: LatestHierarchyRanks,
+    /// ReorderLayers (`ReorderHierarchyLayers || LatestHierarchyRanks`),
+    /// and SweepFromBottom (`ReorderHierarchyLayers` only).
+    static FLEXIBLE_RANKS: Cell<(bool, bool, bool)> = const { Cell::new((false, false, false)) };
+}
+
+pub(super) fn set_flexible_ranks(latest: bool, reorder_hierarchy_layers: bool) {
+    FLEXIBLE_RANKS.with(|state| {
+        state.set((
+            latest,
+            reorder_hierarchy_layers || latest,
+            reorder_hierarchy_layers,
+        ))
+    });
+}
+
+pub(super) fn flexible_latest() -> bool {
+    FLEXIBLE_RANKS.with(|state| state.get().0)
+}
+
+pub(super) fn flexible_reorder_layers() -> bool {
+    FLEXIBLE_RANKS.with(|state| state.get().1)
+}
+
+pub(super) fn flexible_sweep_from_bottom() -> bool {
+    FLEXIBLE_RANKS.with(|state| state.get().2)
 }
 
 /// engine.runLayout sets `SkipDirectedSplitJoins` from the attempt options.
@@ -410,7 +438,7 @@ impl ArenaGraph {
                 tie_keys,
                 degree_only,
             )?;
-            let rank = rank_hierarchy_dag(&dag)?;
+            let rank = rank_hierarchy_dag_with(&dag, flexible_latest())?;
             let valid = force || self.hierarchy_is_valid(component, &edges, &rank);
             if crate::internal::trace_env_enabled("TALA_TRACE_HIERARCHY_ASSIGNMENT") {
                 eprintln!(
@@ -1061,7 +1089,7 @@ impl ArenaGraph {
         &mut self,
         hierarchy_id: usize,
         rng: &mut go_rng::GoRng,
-        compact_spacing: bool,
+        spacing: hierarchy_placement::HierarchySpacing,
         clear_loop_ranks: bool,
     ) -> Result<Option<HierarchyPlacementTrace>, limits::Error> {
         let rng_draws_before_build = rng.draw_count();
@@ -1071,7 +1099,7 @@ impl ArenaGraph {
         let rng_draws_after_build = rng.draw_count();
         let horizontal = self.begin_hierarchy_direction(&roots);
         let (points, orders, alignments) =
-            placement.place_ranked_nodes_traced(self, horizontal, compact_spacing);
+            placement.place_ranked_nodes_traced(self, horizontal, spacing);
         for (node, point) in points {
             self.set_position(node, point);
         }

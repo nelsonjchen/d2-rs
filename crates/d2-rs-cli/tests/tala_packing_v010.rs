@@ -112,9 +112,16 @@ fn three_dimensional_hexagon_uses_integer_half_offset() {
 #[test]
 fn directed_split_join_keeps_its_hierarchy() {
     let document = render_tala("direction: right\na -> b\na -> c\nb -> d\nc -> d\n", "1");
+    // v0.10.1 face growth widens the terminal columns; the split-join
+    // hierarchy is still kept. Boxes from the v0.10.1 release CLI.
     assert_eq!(
         shape_boxes(&document),
-        ["0 63 53 66", "143 0 53 66", "143 126 53 66", "285 63 54 66"]
+        [
+            "0 17 53 118",
+            "113 0 53 66",
+            "113 86 53 66",
+            "225 17 54 118"
+        ]
     );
 }
 
