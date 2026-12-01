@@ -4271,6 +4271,13 @@ fn apply_node_properties(
     graph.set_grid_spacing(graph_id, grid_spacing);
     let row_directed = grid_row_directed(compiler, field);
     graph.set_grid_row_directed(graph_id, row_directed);
+    if let Some(value) = property_scalar_inherited(compiler, field, &["style", "stroke-width"]) {
+        // Object.StrokeWidth keeps Atoi's zero on a rejected scalar and still
+        // adds the tween residual. A present scalar replaces the shape default.
+        let width = scalar_text(&value).parse::<i64>().unwrap_or(0);
+        let offset = compiler.tween_offset(&value).unwrap_or(0.0);
+        graph.set_node_shape_stroke(graph_id, width, offset);
+    }
     let has_language = graph.node_has_language(graph_id);
     let empty_label = graph
         .node_label_bytes
@@ -6862,5 +6869,37 @@ mod latex_measurement_source_contract {
             error.to_string(),
             "latex failed to parse: mathjax-go: SVG dimensions not found"
         );
+    }
+}
+
+#[cfg(test)]
+mod shape_stroke_width_contract {
+    use super::*;
+    use crate::{compiler::compile_ir, parse};
+    use d2_rs_core::ast::Shared;
+
+    #[test]
+    fn explicit_shape_stroke_reaches_layout_endpoints() {
+        let source = "a: {style.stroke-width: 15}\nb\na -> b";
+        let parsed = parse("stroke.d2", source.as_bytes(), None);
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let (compiler, root) = compile_ir(Shared::new(parsed.map)).unwrap();
+        let graph = lower_graph(&compiler, root).unwrap();
+        let id_of = |name: &str| {
+            graph
+                .nodes()
+                .find(|(_, node)| node.external_id == name)
+                .map(|(id, _)| id)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let (source_id, target_id) = (id_of("a"), id_of("b"));
+        assert_eq!(graph.shape_stroke_width(source_id), 15.0);
+        assert_eq!(graph.shape_stroke_width(target_id), 2.0);
+        let edge = graph
+            .edges()
+            .find(|(_, edge)| edge.source == source_id && edge.target == target_id)
+            .map(|(id, _)| id)
+            .expect("a -> b");
+        assert_eq!(graph.endpoint_stroke_widths(edge), (15.0, 2.0));
     }
 }

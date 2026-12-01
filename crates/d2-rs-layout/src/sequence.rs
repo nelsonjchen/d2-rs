@@ -460,6 +460,8 @@ fn project_for_engine_with_cache(
     retain_edge_data(&mut projected.edge_icons, &keep_edges);
     retain_edge_data(&mut projected.edge_icon_positions, &keep_edges);
     retain_edge_data(&mut projected.edge_icon_border_radii, &keep_edges);
+    retain_edge_data(&mut projected.edge_icon_shapes, &keep_edges);
+    retain_edge_data(&mut projected.edge_icon_animations, &keep_edges);
     retain_edge_data(&mut projected.edge_is_curves, &keep_edges);
     retain_edge_data(&mut projected.edge_table_columns, &keep_edges);
     retain_edge_data(&mut projected.edge_routes, &keep_edges);
@@ -1825,6 +1827,8 @@ fn layout_actor_subgraphs(
             retain_edge_data(&mut projected.edge_icons, &keep_edges);
             retain_edge_data(&mut projected.edge_icon_positions, &keep_edges);
             retain_edge_data(&mut projected.edge_icon_border_radii, &keep_edges);
+            retain_edge_data(&mut projected.edge_icon_shapes, &keep_edges);
+            retain_edge_data(&mut projected.edge_icon_animations, &keep_edges);
             retain_edge_data(&mut projected.edge_is_curves, &keep_edges);
             retain_edge_data(&mut projected.edge_table_columns, &keep_edges);
             retain_edge_data(&mut projected.edge_routes, &keep_edges);

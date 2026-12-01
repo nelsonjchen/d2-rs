@@ -5,7 +5,7 @@
 use super::LABEL_PADDING;
 use d2_rs_core::{
     CancellationToken, Edge, EdgeId, Graph, LabelPosition, LayoutError, LayoutResult, NodeId,
-    Point, Rect, Size, go_fmadd, route_label,
+    Point, Rect, Size, connection_icon, go_fmadd, route_label,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -365,13 +365,36 @@ fn label_box(
     if label.text.is_empty() {
         return None;
     }
-    let origin = route_label::top_left(
-        route,
-        position,
-        stroke_width(graph, id),
-        label.percentage,
-        label.size,
-    )?;
+    let artwork = graph.connection_icon(id);
+    let animated = artwork.moving_footprint() != connection_icon::MovingFootprint::None;
+    let stroke = if animated {
+        connection_stroke(graph, id)
+    } else {
+        stroke_width(graph, id)
+    };
+    let origin = if animated {
+        let arrows = graph.edge_arrows(id);
+        let (src_stroke, dst_stroke) = graph.endpoint_stroke_widths(id);
+        connection_icon::label_top_left(
+            route,
+            position,
+            stroke,
+            label.percentage,
+            label.size,
+            artwork.moving_footprint(),
+            connection_border_radius(graph, id),
+            graph.edge_is_curve(id),
+            connection_icon::endpoint_insets(
+                stroke,
+                src_stroke,
+                dst_stroke,
+                arrows.source,
+                arrows.target,
+            ),
+        )
+    } else {
+        route_label::top_left(route, position, stroke, label.percentage, label.size)
+    }?;
     Some(Rect {
         origin,
         size: label.size,
@@ -422,12 +445,37 @@ pub(super) fn bounds(
         .edge_labels
         .get(&id)
         .filter(|label| !label.text.is_empty());
-    let icon = graph.edge_icon(id).is_some();
+    let artwork = graph.connection_icon(id);
     let arrowhead_labels = graph
         .edge_arrowhead_labels
         .get(id.0 as usize)
         .filter(|labels| labels.source.is_some() || labels.target.is_some());
-    if label.is_some() || icon || arrowhead_labels.is_some() {
+    if label.is_some() || artwork.has_icon() || arrowhead_labels.is_some() {
+        if artwork.animation.is_some() && route.len() >= 2 {
+            let radius = artwork.size() / 2.0;
+            let (mut route_left, mut route_top) = (f64::INFINITY, f64::INFINITY);
+            let (mut route_right, mut route_bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &point in route {
+                route_left = route_left.min(point.x);
+                route_top = route_top.min(point.y);
+                route_right = route_right.max(point.x);
+                route_bottom = route_bottom.max(point.y);
+            }
+            include(
+                Point {
+                    x: route_left - radius,
+                    y: route_top - radius,
+                },
+                Size::default(),
+            );
+            include(
+                Point {
+                    x: route_right + radius,
+                    y: route_bottom + radius,
+                },
+                Size::default(),
+            );
+        }
         let route = local_route(route, origin);
         let route = route.as_ref();
         let mut include_local = |point: Point, size| {
@@ -443,14 +491,15 @@ pub(super) fn bounds(
         if let Some(rect) = label {
             include_local(rect.origin, rect.size);
         }
-        if icon {
+        if artwork.has_static_icon() {
+            let extent = artwork.size();
             let size = Size {
-                width: 32.0,
-                height: 32.0,
+                width: extent,
+                height: extent,
             };
             let icon_origin = if let Some(label) = label {
                 Some(Point {
-                    x: label.origin.x - 8.0 - size.width,
+                    x: label.origin.x - connection_icon::ICON_LABEL_GAP - size.width,
                     y: label.origin.y + label.size.height / 2.0 - size.height / 2.0,
                 })
             } else {
@@ -564,4 +613,196 @@ fn stroke_width(graph: &Graph, id: EdgeId) -> f64 {
         .and_then(|style| style.stroke_width.as_deref())
         .and_then(d2_rs_core::parse_d2_float)
         .map_or(2.0, f64::round)
+}
+
+fn connection_stroke(graph: &Graph, id: EdgeId) -> f64 {
+    // d2exporter.ToConnection uses strconv.Atoi, not the rounded label stroke.
+    graph
+        .edge_styles
+        .get(id.0 as usize)
+        .and_then(|style| style.stroke_width.as_deref())
+        .map_or(2.0, |value| value.parse::<i64>().unwrap_or(0) as f64)
+}
+
+fn connection_border_radius(graph: &Graph, id: EdgeId) -> f64 {
+    // routeBounds calls ToConnection with a nil theme, so the default radius stays 10.
+    graph
+        .edge_styles
+        .get(id.0 as usize)
+        .and_then(|style| style.border_radius.as_deref())
+        .map_or(10.0, |value| value.parse().unwrap_or(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounds;
+    use d2_rs_core::connection_icon::ConnectionIconAnimation;
+    use d2_rs_core::{Edge, Graph, LayoutReport, LayoutResult, Node, Point, Rect, Score, Size};
+    use std::collections::BTreeMap;
+
+    fn routed(shape: Option<&str>, animated: bool) -> (Graph, LayoutResult, d2_rs_core::EdgeId) {
+        let mut graph = Graph::default();
+        let source = graph.add_node(Node::new(
+            "a",
+            Size {
+                width: 40.0,
+                height: 40.0,
+            },
+        ));
+        let target = graph.add_node(Node::new(
+            "b",
+            Size {
+                width: 40.0,
+                height: 40.0,
+            },
+        ));
+        let id = graph.add_edge(Edge { source, target });
+        graph.set_edge_icon_shape(id, shape.map(str::to_owned));
+        if animated {
+            graph.set_edge_icon_animation(
+                id,
+                Some(ConnectionIconAnimation {
+                    rate: Some(2.0),
+                    duration_ms: 0,
+                }),
+            );
+        }
+        let result = LayoutResult {
+            content_aspect_ratios: BTreeMap::new(),
+            removed_edges: Default::default(),
+            source_edge_storage: Default::default(),
+            synthetic_root: None,
+            route_curves: BTreeMap::new(),
+            sequence_lifelines: Vec::new(),
+            edge_label_percentage_commits: Default::default(),
+            boxes: BTreeMap::new(),
+            routes: BTreeMap::from([(
+                id,
+                vec![Point { x: 0.0, y: 0.0 }, Point { x: 100.0, y: 0.0 }],
+            )]),
+            edge_labels: BTreeMap::new(),
+            node_labels: BTreeMap::new(),
+            report: LayoutReport {
+                selected_seed: 0,
+                selected_pass: 0,
+                score: Score::default(),
+                improvement_passes: 0,
+                candidates: Vec::new(),
+                warnings: Vec::new(),
+            },
+        };
+        (graph, result, id)
+    }
+
+    #[test]
+    fn route_bounds_include_connection_icon() {
+        // d2layouts/d2grid/edges_test.go TestRouteBoundsIncludeConnectionIcon.
+        let cases = [
+            (
+                Some("square"),
+                false,
+                Rect {
+                    origin: Point { x: 0.0, y: -5.0 },
+                    size: Size {
+                        width: 100.0,
+                        height: 10.0,
+                    },
+                },
+            ),
+            (
+                Some("triangle"),
+                false,
+                Rect {
+                    origin: Point { x: 0.0, y: -8.0 },
+                    size: Size {
+                        width: 100.0,
+                        height: 16.0,
+                    },
+                },
+            ),
+            (
+                Some("diamond"),
+                true,
+                Rect {
+                    origin: Point { x: -8.0, y: -8.0 },
+                    size: Size {
+                        width: 116.0,
+                        height: 16.0,
+                    },
+                },
+            ),
+        ];
+        for (shape, animated, want) in cases {
+            let (graph, result, id) = routed(shape, animated);
+            let got = bounds(
+                &graph,
+                &result,
+                id,
+                Rect {
+                    origin: Point { x: 0.0, y: 0.0 },
+                    size: Size {
+                        width: 100.0,
+                        height: 0.0,
+                    },
+                },
+                Point::default(),
+            );
+            assert_eq!(got, want, "{shape:?} animated={animated}");
+        }
+    }
+
+    #[test]
+    fn short_elbow_caption_uses_endpoint_shape_strokes() {
+        // G2137 endpoint witness, through the grid label box. 15px shape
+        // strokes place the caption at (152, 310); 2px endpoint strokes do not.
+        use d2_rs_core::{EdgeArrows, EdgeLabel, EdgeStyle, LabelPosition};
+        let (mut graph, mut result, id) = routed(None, true);
+        let (source, target) = {
+            let edge = graph.edge(id).unwrap();
+            (edge.source, edge.target)
+        };
+        graph.set_node_shape_stroke(source, 15, 0.0);
+        graph.set_node_shape_stroke(target, 15, 0.0);
+        graph.set_edge_style(
+            id,
+            EdgeStyle {
+                stroke_width: Some("15".into()),
+                ..EdgeStyle::default()
+            },
+        );
+        graph.set_edge_arrows(
+            id,
+            EdgeArrows {
+                source: false,
+                target: true,
+            },
+        );
+        graph.set_edge_icon(id, Some("icon.svg".into()), None, 0.0);
+        result.edge_labels.insert(
+            id,
+            EdgeLabel {
+                text: "Data in".into(),
+                size: Size {
+                    width: 47.0,
+                    height: 21.0,
+                },
+                position: LabelPosition::OutsideBottomCenter,
+                percentage: 0.0,
+            },
+        );
+        let route = [
+            Point { x: 129.0, y: 278.0 },
+            Point { x: 202.0, y: 278.0 },
+            Point { x: 202.0, y: 259.0 },
+        ];
+        let rect = super::label_box(
+            &graph,
+            &result,
+            id,
+            LabelPosition::OutsideBottomCenter,
+            &route,
+        )
+        .unwrap();
+        assert_eq!(rect.origin, Point { x: 152.0, y: 310.0 });
+    }
 }

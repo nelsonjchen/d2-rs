@@ -30,6 +30,7 @@ mod go_quote;
 /// Quote diagnostic bytes using pinned Go string/Unicode semantics.
 #[doc(hidden)]
 pub use go_quote::quote as quote_go_bytes;
+pub mod connection_icon;
 #[doc(hidden)]
 pub mod go_sort;
 #[doc(hidden)]
@@ -1846,6 +1847,14 @@ pub struct Graph {
     #[serde(skip)]
     #[doc(hidden)]
     pub edge_icon_border_radii: Vec<f64>,
+    /// Authored `icon.shape`. Absent when the compiler has not stored one.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub edge_icon_shapes: Vec<Option<String>>,
+    /// Authored connection-icon animation, including a bare `true` stream.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub edge_icon_animations: Vec<Option<connection_icon::ConnectionIconAnimation>>,
     /// Whether each edge route is a cubic curve rather than an orthogonal
     /// polyline. This mirrors GraphJSON's `isCurve` bit so renderers can
     /// preserve Dagre and explicitly curved routes across the graph boundary.
@@ -2031,6 +2040,12 @@ pub struct Graph {
     #[doc(hidden)]
     #[serde(skip)]
     pub sequence_diagram_nodes: Vec<bool>,
+    /// Resolved `style.stroke-width` for layout endpoint clearance.
+    /// `None` means the style map omitted it, so [`Graph::shape_stroke_width`]
+    /// applies the shape default. The pair is `Atoi` plus the tween residual.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub node_shape_strokes: Vec<Option<(i64, f64)>>,
     /// Source declaration/reference scope ownership retained for sequence
     /// layout and target classification. Outward-resolved edges can belong to
     /// a different scope from their canonical IR owner. Endpoint ancestry
@@ -2199,6 +2214,7 @@ impl Graph {
         self.grid_row_directed.push(None);
         self.near_targets.push(Vec::new());
         self.sequence_diagram_nodes.push(false);
+        self.node_shape_strokes.push(None);
         id
     }
 
@@ -2236,6 +2252,46 @@ impl Graph {
             .get(id.0 as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Records `Atoi(style.stroke-width)` and its tween residual.
+    ///
+    /// A present scalar, even one `Atoi` rejects, replaces the shape default.
+    /// Unknown node IDs are ignored.
+    pub fn set_node_shape_stroke(&mut self, id: NodeId, width: i64, offset: f64) {
+        if self.node_shape_strokes.len() < self.nodes.len() {
+            self.node_shape_strokes.resize(self.nodes.len(), None);
+        }
+        if let Some(value) = self.node_shape_strokes.get_mut(id.0 as usize) {
+            *value = Some((width, offset));
+        }
+    }
+
+    /// `d2graph.Object.StrokeWidth` as the rendered width layout consumes.
+    ///
+    /// Explicit strokes are the integer parse plus the tween residual. Unset
+    /// strokes are 0 on a sequence diagram and 2 otherwise. Sequence edge
+    /// groups, activation bars, and groups are not distinct layout shapes.
+    pub fn shape_stroke_width(&self, id: NodeId) -> f64 {
+        if let Some(Some((width, offset))) = self.node_shape_strokes.get(id.0 as usize) {
+            return *width as f64 + *offset;
+        }
+        if self.is_sequence_diagram(id) {
+            0.0
+        } else {
+            2.0
+        }
+    }
+
+    /// `d2target.Connection.EndpointStrokeWidths` for a layout edge.
+    pub fn endpoint_stroke_widths(&self, id: EdgeId) -> (f64, f64) {
+        let Some(edge) = self.edge(id) else {
+            return (2.0, 2.0);
+        };
+        (
+            self.shape_stroke_width(edge.source),
+            self.shape_stroke_width(edge.target),
+        )
     }
 
     /// Records a serialized node position as a preprocessing hint without
@@ -2416,6 +2472,8 @@ impl Graph {
         self.edge_icons.push(None);
         self.edge_icon_positions.push(None);
         self.edge_icon_border_radii.push(0.0);
+        self.edge_icon_shapes.push(None);
+        self.edge_icon_animations.push(None);
         self.edge_is_curves.push(false);
         self.edge_table_columns.push(EdgeTableColumns::default());
         self.edge_routes.push(Vec::new());
@@ -2755,6 +2813,56 @@ impl Graph {
         } else {
             0.0
         };
+    }
+
+    /// Stores the authored connection-icon shape. `None` clears it.
+    ///
+    /// Unknown edge IDs are ignored.
+    #[doc(hidden)]
+    pub fn set_edge_icon_shape(&mut self, id: EdgeId, shape: Option<String>) {
+        let index = id.0 as usize;
+        if self.edge_icon_shapes.len() <= index {
+            self.edge_icon_shapes.resize(self.edges.len(), None);
+        }
+        if let Some(value) = self.edge_icon_shapes.get_mut(index) {
+            *value = shape.filter(|shape| !shape.is_empty());
+        }
+    }
+
+    /// Stores the authored connection-icon animation. `None` stops the stream.
+    ///
+    /// Unknown edge IDs are ignored.
+    #[doc(hidden)]
+    pub fn set_edge_icon_animation(
+        &mut self,
+        id: EdgeId,
+        animation: Option<connection_icon::ConnectionIconAnimation>,
+    ) {
+        let index = id.0 as usize;
+        if self.edge_icon_animations.len() <= index {
+            self.edge_icon_animations.resize(self.edges.len(), None);
+        }
+        if let Some(value) = self.edge_icon_animations.get_mut(index) {
+            *value = animation;
+        }
+    }
+
+    /// Connection-icon artwork consulted by grid and ELK label clearance.
+    #[doc(hidden)]
+    pub fn connection_icon(&self, id: EdgeId) -> connection_icon::ConnectionIcon<'_> {
+        connection_icon::ConnectionIcon {
+            url: self.edge_icon(id),
+            shape: self
+                .edge_icon_shapes
+                .get(id.0 as usize)
+                .and_then(|shape| shape.as_deref())
+                .filter(|shape| !shape.is_empty()),
+            animation: self
+                .edge_icon_animations
+                .get(id.0 as usize)
+                .copied()
+                .flatten(),
+        }
     }
 
     /// Returns an edge icon URL, when one was supplied by the source target.

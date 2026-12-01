@@ -43,7 +43,7 @@ pub fn length(route: &[Point]) -> f64 {
         .sum()
 }
 
-fn point_at_distance(route: &[Point], distance: f64) -> Option<(Point, usize)> {
+pub(crate) fn point_at_distance(route: &[Point], distance: f64) -> Option<(Point, usize)> {
     if route.len() < 2 {
         return None;
     }

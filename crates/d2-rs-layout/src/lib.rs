@@ -3896,6 +3896,7 @@ fn project_graph_in_edge_order(
     projected.initial_positions = copy_node_metadata(&source.initial_positions, node_ids);
     projected.grid_spacing = copy_node_metadata(&source.grid_spacing, node_ids);
     projected.sequence_diagram_nodes = copy_node_metadata(&source.sequence_diagram_nodes, node_ids);
+    projected.node_shape_strokes = copy_node_metadata(&source.node_shape_strokes, node_ids);
     projected.near_targets = node_ids
         .iter()
         .map(|id| {
@@ -4005,6 +4006,8 @@ fn project_graph_in_edge_order(
     projected.edge_icon_positions = copy_edge_metadata(&source.edge_icon_positions, &edge_ids);
     projected.edge_icon_border_radii =
         copy_edge_metadata(&source.edge_icon_border_radii, &edge_ids);
+    projected.edge_icon_shapes = copy_edge_metadata(&source.edge_icon_shapes, &edge_ids);
+    projected.edge_icon_animations = copy_edge_metadata(&source.edge_icon_animations, &edge_ids);
     projected.edge_is_curves = copy_edge_metadata(&source.edge_is_curves, &edge_ids);
     projected.edge_table_columns = copy_edge_metadata(&source.edge_table_columns, &edge_ids);
     projected.edge_routes = copy_edge_metadata(&source.edge_routes, &edge_ids);

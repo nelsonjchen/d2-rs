@@ -6,7 +6,7 @@ use crate::shape_trace::{length, outside_box};
 use d2_rs_core::shape_geometry::inner_box;
 use d2_rs_core::{
     EdgeId, EdgeLabel, Graph, LabelPosition, LayoutResult, NodeId, Point, Rect, ShapeKind, Size,
-    go_fmadd, route_label, theme,
+    go_fmadd, theme,
 };
 
 const FRACTIONS: [f64; 9] = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8, 0.1, 0.9];
@@ -61,11 +61,19 @@ struct Connection<'a> {
     stroke_width: f64,
     curve: bool,
     has_icon: bool,
+    icon_size: f64,
+    footprint: d2_rs_core::connection_icon::MovingFootprint,
+    insets: [f64; 2],
 }
 
 impl<'a> Connection<'a> {
     fn new(graph: &Graph, id: EdgeId, route: &'a [Point], square_corners: bool) -> Self {
         let style = graph.edge_styles.get(id.0 as usize);
+        let stroke_width = style
+            .and_then(|style| style.stroke_width.as_deref())
+            .map_or(2.0, |value| value.parse::<i64>().unwrap_or(0) as f64);
+        let artwork = graph.connection_icon(id);
+        let arrows = graph.edge_arrows(id);
         Self {
             route,
             border_radius: style
@@ -74,11 +82,21 @@ impl<'a> Connection<'a> {
                     value.parse().unwrap_or(0.0)
                 }),
             // Go's clearance pass reads the integral stroke field with Atoi.
-            stroke_width: style
-                .and_then(|style| style.stroke_width.as_deref())
-                .map_or(2.0, |value| value.parse::<i64>().unwrap_or(0) as f64),
+            stroke_width,
             curve: graph.edge_is_curve(id),
-            has_icon: graph.edge_icon(id).is_some(),
+            has_icon: artwork.has_static_icon(),
+            icon_size: artwork.size(),
+            footprint: artwork.moving_footprint(),
+            insets: {
+                let (src_stroke, dst_stroke) = graph.endpoint_stroke_widths(id);
+                d2_rs_core::connection_icon::endpoint_insets(
+                    stroke_width,
+                    src_stroke,
+                    dst_stroke,
+                    arrows.source,
+                    arrows.target,
+                )
+            },
         }
     }
 
@@ -88,12 +106,23 @@ impl<'a> Connection<'a> {
         position: LabelPosition,
         fraction: f64,
     ) -> Option<Bounds> {
-        let p = route_label::top_left(
+        let insets = if self.footprint == d2_rs_core::connection_icon::MovingFootprint::None
+            || label.text.is_empty()
+        {
+            [0.0, 0.0]
+        } else {
+            self.insets
+        };
+        let p = d2_rs_core::connection_icon::label_top_left(
             self.route,
             position,
             self.stroke_width,
             fraction,
             label.size,
+            self.footprint,
+            self.border_radius,
+            self.curve,
+            insets,
         )?;
         let mut bounds = Bounds {
             x0: p.x - 2.0,
@@ -102,8 +131,8 @@ impl<'a> Connection<'a> {
             y1: p.y + label.size.height,
         };
         if self.has_icon {
-            bounds.x0 -= 32.0 + 8.0;
-            let extra = ((32.0 - label.size.height) / 2.0).max(0.0);
+            bounds.x0 -= self.icon_size + 8.0;
+            let extra = ((self.icon_size - label.size.height) / 2.0).max(0.0);
             bounds.y0 -= extra;
             bounds.y1 += extra;
         }
@@ -642,5 +671,134 @@ mod tests {
                 if ordinary_edge { 0 } else { 2 }
             );
         }
+    }
+
+    #[test]
+    fn animated_self_loop_label_uses_the_moving_icon_shift() {
+        // loopLabelConnection feeds IconSize and IconLabelInsets into the same
+        // LabelTopLeft the grid route bounds use. Inside positions stay put.
+        let mut graph = Graph::default();
+        let owner = graph.add_node(Node::new(
+            "owner",
+            Size {
+                width: 40.0,
+                height: 40.0,
+            },
+        ));
+        let id = graph.add_edge(Edge {
+            source: owner,
+            target: owner,
+        });
+        graph.set_edge_icon_shape(id, Some("circle".to_string()));
+        graph.set_edge_icon_animation(
+            id,
+            Some(d2_rs_core::connection_icon::ConnectionIconAnimation {
+                rate: Some(2.0),
+                duration_ms: 0,
+            }),
+        );
+        let route = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 0.0, y: -80.0 },
+            Point { x: 120.0, y: -80.0 },
+            Point { x: 120.0, y: 0.0 },
+        ];
+        let connection = Connection::new(&graph, id, &route, false);
+        let label = EdgeLabel {
+            text: "retry".into(),
+            size: Size {
+                width: 40.0,
+                height: 16.0,
+            },
+            position: LabelPosition::OutsideTopCenter,
+            percentage: 0.0,
+        };
+        let bounds = connection
+            .label_bounds(&label, LabelPosition::OutsideTopCenter, 0.0)
+            .unwrap();
+        let shifted = d2_rs_core::connection_icon::label_top_left(
+            &route,
+            LabelPosition::OutsideTopCenter,
+            2.0,
+            0.0,
+            label.size,
+            d2_rs_core::connection_icon::MovingFootprint::Circle,
+            10.0,
+            false,
+            d2_rs_core::connection_icon::endpoint_insets(2.0, 2.0, 2.0, false, false),
+        )
+        .unwrap();
+        assert_eq!(bounds.x0, shifted.x - 2.0);
+        assert_eq!(bounds.y0, shifted.y);
+        assert!((shifted.x - 40.0).abs() > 1e-6 || (shifted.y - -88.0).abs() > 1e-6);
+    }
+
+    #[test]
+    fn short_elbow_caption_uses_endpoint_shape_strokes() {
+        // G2137 endpoint witness. Go places the caption at (152, 310) when both
+        // shapes have a 15px stroke. Hardcoded 2px endpoint strokes place it
+        // at (152, 303.5).
+        use d2_rs_core::{EdgeArrows, EdgeStyle};
+        let mut graph = Graph::default();
+        let source = graph.add_node(Node::new(
+            "a",
+            Size {
+                width: 40.0,
+                height: 40.0,
+            },
+        ));
+        let target = graph.add_node(Node::new(
+            "b",
+            Size {
+                width: 40.0,
+                height: 40.0,
+            },
+        ));
+        graph.set_node_shape_stroke(source, 15, 0.0);
+        graph.set_node_shape_stroke(target, 15, 0.0);
+        let id = graph.add_edge(Edge { source, target });
+        graph.set_edge_style(
+            id,
+            EdgeStyle {
+                stroke_width: Some("15".into()),
+                ..EdgeStyle::default()
+            },
+        );
+        graph.set_edge_arrows(
+            id,
+            EdgeArrows {
+                source: false,
+                target: true,
+            },
+        );
+        graph.set_edge_icon(id, Some("icon.svg".into()), None, 0.0);
+        graph.set_edge_icon_animation(
+            id,
+            Some(d2_rs_core::connection_icon::ConnectionIconAnimation {
+                rate: Some(2.0),
+                duration_ms: 0,
+            }),
+        );
+        let route = [
+            Point { x: 129.0, y: 278.0 },
+            Point { x: 202.0, y: 278.0 },
+            Point { x: 202.0, y: 259.0 },
+        ];
+        let connection = Connection::new(&graph, id, &route, false);
+        let label = EdgeLabel {
+            text: "Data in".into(),
+            size: Size {
+                width: 47.0,
+                height: 21.0,
+            },
+            position: LabelPosition::OutsideBottomCenter,
+            percentage: 0.0,
+        };
+        let bounds = connection
+            .label_bounds(&label, LabelPosition::OutsideBottomCenter, 0.0)
+            .unwrap();
+        // label_bounds applies the 2px text mask on x only.
+        assert_eq!(bounds.x0, 150.0);
+        assert_eq!(bounds.y0, 310.0);
     }
 }
