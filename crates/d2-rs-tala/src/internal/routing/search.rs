@@ -4840,6 +4840,7 @@ fn route_edges_with_stage_budget(
     let mut routes = vec![None; graph.edge_records.len()];
     let ovg_budget =
         super::route_search_guard::OvgBuildBudget::for_current_scope(aggregate.clone());
+    let mut routing_copy: Option<ArenaGraph> = None;
     for (subgraph_index, subgraph) in subgraphs.iter().enumerate() {
         if subgraph.edges.is_empty() {
             continue;
@@ -4866,21 +4867,28 @@ fn route_edges_with_stage_budget(
             .filter(|edge| edge_members.contains(edge))
             .collect::<Vec<_>>();
         let nearby_nodes = routing_nearby_nodes(graph, &subgraphs, subgraph_index);
-        // SplitSubgraphs constructs a fresh Graph and CopyEntitiesFrom
-        // deliberately does not copy CellSize or any lazy route-cost cache.
-        let mut routing_graph = graph.clone();
-        // Mirror the temporary Graph.Nodes/Edges membership, without
-        // renumbering arena storage used by ownership references.
-        routing_graph.node_order = subgraph.nodes.clone();
-        routing_graph.edge_order.replace_values(
-            &subgraph_order
-                .iter()
-                .map(|&index| crate::EdgeId(index as u32))
-                .collect::<Vec<_>>(),
-        );
-        routing_graph.cell_size = 0.0;
-        routing_graph.fresh_cost_owner();
-        initialize_scope_routing_costs(&mut routing_graph, &subgraph.nodes, &subgraph_order);
+        // SplitSubgraphs constructs a fresh Graph whose Nodes and Edges are
+        // the parent's own pointers, and CopyEntitiesFrom deliberately does
+        // not copy CellSize or any lazy route-cost cache. One working copy
+        // serves every subgraph: each one resets the graph-level membership,
+        // cell size and cost cache below, as Go's fresh Graph does.
+        let reused = routing_copy.is_some();
+        let mut routing_graph = routing_copy.take().unwrap_or_else(|| graph.clone());
+        let prepare = |routing_graph: &mut ArenaGraph| {
+            // Mirror the temporary Graph.Nodes/Edges membership, without
+            // renumbering arena storage used by ownership references.
+            routing_graph.node_order = subgraph.nodes.clone();
+            routing_graph.edge_order.replace_values(
+                &subgraph_order
+                    .iter()
+                    .map(|&index| crate::EdgeId(index as u32))
+                    .collect::<Vec<_>>(),
+            );
+            routing_graph.cell_size = 0.0;
+            routing_graph.fresh_cost_owner();
+            initialize_scope_routing_costs(routing_graph, &subgraph.nodes, &subgraph_order);
+        };
+        prepare(&mut routing_graph);
         let subgraph_routes = route_edge_subset(
             &mut routing_graph,
             &subgraph.nodes,
@@ -4890,9 +4898,32 @@ fn route_edges_with_stage_budget(
             &ovg_budget,
             aggregate.as_ref(),
         )?;
+        #[cfg(feature = "diagnostic-traces")]
+        if reused && crate::internal::trace_env_enabled("D2RS_VERIFY_ROUTING_COPY") {
+            crate::internal::call_counts::count!(RoutingCopyVerified);
+            let mut fresh = graph.clone();
+            prepare(&mut fresh);
+            let fresh_routes = route_edge_subset(
+                &mut fresh,
+                &subgraph.nodes,
+                &nearby_nodes,
+                &subgraph_order,
+                budget_limit,
+                &ovg_budget,
+                aggregate.as_ref(),
+            )?;
+            assert_eq!(
+                format!("{subgraph_routes:?}"),
+                format!("{fresh_routes:?}"),
+                "routing on the reused subgraph copy differs from a fresh copy"
+            );
+        }
+        #[cfg(not(feature = "diagnostic-traces"))]
+        let _ = reused;
         for (edge, points) in subgraph_routes {
             routes[edge] = Some(points);
         }
+        routing_copy = Some(routing_graph);
     }
     Ok(routes)
 }

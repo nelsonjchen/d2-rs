@@ -304,8 +304,13 @@ impl OwnerGraphOwnershipJournal {
 #[derive(Clone, Debug, Default)]
 pub(super) struct NodePointMap {
     slots: Vec<Option<Option<SharedOwnerPoint>>>,
+    // The number of bound slots, so that "no node is bound" is O(1).
+    bound: usize,
 }
 impl NodePointMap {
+    pub(super) fn is_empty(&self) -> bool {
+        self.bound == 0
+    }
     pub(super) fn get(&self, node: &NodeId) -> Option<&Option<SharedOwnerPoint>> {
         self.slots.get(node.0 as usize)?.as_ref()
     }
@@ -324,10 +329,18 @@ impl NodePointMap {
         if index >= self.slots.len() {
             self.slots.resize_with(index + 1, || None);
         }
-        self.slots[index].replace(point)
+        let previous = self.slots[index].replace(point);
+        if previous.is_none() {
+            self.bound += 1;
+        }
+        previous
     }
     pub(super) fn remove(&mut self, node: &NodeId) -> Option<Option<SharedOwnerPoint>> {
-        self.slots.get_mut(node.0 as usize)?.take()
+        let previous = self.slots.get_mut(node.0 as usize)?.take();
+        if previous.is_some() {
+            self.bound -= 1;
+        }
+        previous
     }
     pub(super) fn iter(&self) -> impl Iterator<Item = (NodeId, &Option<SharedOwnerPoint>)> {
         self.slots

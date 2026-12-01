@@ -179,6 +179,10 @@ impl ArenaGraph {
     }
     /// The bound TopLeft allocation's alias-class key, or `None` for an
     /// unbound slot or a bound nil point. Only compared for equality.
+    /// Whether any node of this graph has a bound TopLeft point.
+    pub(super) fn has_bound_points(&self) -> bool {
+        !self.shared_topology.points.is_empty()
+    }
     pub(super) fn owner_bound_point_allocation(&self, node: NodeId) -> Option<usize> {
         self.shared_topology
             .points

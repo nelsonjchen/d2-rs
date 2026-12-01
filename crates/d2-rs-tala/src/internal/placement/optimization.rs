@@ -2663,6 +2663,10 @@ impl ArenaGraph {
         if crate::internal::trace_env_enabled("TALA_TRACE_DISABLE_SWAP_OPTIMIZE") {
             return false;
         }
+        // swap.go opens one AffectContainers, StableStructure transaction,
+        // whose container memo answers repeated wraps.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _active_wraps = super::transactions::ActiveWrapScope::enter(self);
         // swap.go delegates every strict comparison to geo.PrecisionCompare;
         // the recovered release uses geo.PRECISION (0.0001), not the tighter
         // optimizer-local epsilon.  Keep the same boundary so near-tied

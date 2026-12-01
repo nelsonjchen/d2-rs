@@ -74,7 +74,9 @@ pub(super) fn mirror_known(
     };
     // With D2RS_VERIFY_SIZED_QUIET, a remembered completeness is checked.
     if known.complete
-        && (super::quiet::verify() || crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF"))
+        && (super::quiet::verify()
+            || crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF")
+            || crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG"))
     {
         assert!(
             complete_position_projection(workspace, session, true),
@@ -83,29 +85,114 @@ pub(super) fn mirror_known(
     }
     if known.complete || complete_position_projection(workspace, session, true) {
         known.complete = true;
-        if let Some(locals) = &known.moved_locals {
-            publish_moved_positions(workspace, session, locals);
+        let KnownMirror {
+            captured,
+            moved_external,
+            moved_locals,
+            log,
+            ..
+        } = known;
+        let mut log = log.as_mut();
+        if let Some(locals) = moved_locals {
+            publish_moved_positions(workspace, session, locals, &mut log);
             if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
                 verify_positions_published(workspace, session);
             }
         } else {
-            publish_positions(workspace, session);
-            known.moved_locals = Some(moved_local_nodes(session, &known.captured));
+            // publish_positions, collecting moved_local_nodes in the same walk.
+            *moved_locals = Some(publish_positions_collecting(
+                workspace, session, captured, &mut log,
+            ));
         }
-        if let Some(slots) = &known.moved_external {
-            publish_moved_external_positions(workspace, session, slots);
+        if let Some(slots) = moved_external {
+            publish_moved_external_positions(workspace, session, slots, &mut log);
             if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW")
                 || crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF")
             {
                 verify_external_positions_published(workspace, session);
             }
         } else {
-            publish_external_positions(workspace, session);
-            known.moved_external = Some(moved_external_slots(workspace, session, &known.captured));
+            // publish_external_positions, collecting moved_external_slots in
+            // the same walk.
+            *moved_external = Some(publish_external_positions_collecting(
+                workspace, session, captured, &mut log,
+            ));
         }
         return;
     }
+    // The undo log covers complete publications only; the descendant replay
+    // writes through move_active_node_abs_with_children.
+    known.log_broken |= known.log.is_some();
+    #[cfg(feature = "diagnostic-traces")]
+    crate::internal::call_counts::count!(SizedMirrorDescendants);
     mirror_with_descendants(workspace, session);
+}
+
+type PositionBits = Option<(u64, u64)>;
+
+fn position_bits(point: Option<crate::Point>) -> PositionBits {
+    point.map(|point| (point.x.to_bits(), point.y.to_bits()))
+}
+
+/// A workspace box position that a complete publication writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LogSlot {
+    Local(u32),
+    External(ExternalSlot),
+}
+
+/// The undo log of one candidate loop's workspace position writes: an
+/// (slot, previous bits) entry for every write that changed a slot's bits.
+/// A slot's first entry holds its bits from before the loop, so the loop
+/// left every workspace position on its starting bits exactly when each
+/// logged slot is back on its first entry's bits. This replaces taking an
+/// image of every workspace position before the loop and comparing it with
+/// every position after it (Go positionsExact compares only the moved nodes).
+#[derive(Default)]
+pub(super) struct PositionUndoLog {
+    entries: Vec<(LogSlot, PositionBits)>,
+}
+
+impl PositionUndoLog {
+    #[inline]
+    fn record(&mut self, slot: LogSlot, previous: PositionBits, next: PositionBits) {
+        if previous != next {
+            self.entries.push((slot, previous));
+        }
+    }
+
+    /// Whether every workspace position is back on its bits from before the
+    /// loop.
+    pub(super) fn restored(&mut self, workspace: &ArenaGraph) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        // A stable sort keeps each slot's first entry first in its run.
+        self.entries.sort_by_key(|&(slot, _)| slot);
+        self.entries.dedup_by_key(|&mut (slot, _)| slot);
+        self.entries
+            .iter()
+            .all(|&(slot, start)| slot_bits(workspace, slot) == start)
+    }
+}
+
+fn slot_bits(workspace: &ArenaGraph, slot: LogSlot) -> PositionBits {
+    match slot {
+        LogSlot::Local(index) => position_bits(workspace.position(NodeId(index))),
+        LogSlot::External(slot) => position_bits(external_node(workspace, slot).position),
+    }
+}
+
+fn external_node(workspace: &ArenaGraph, slot: ExternalSlot) -> &crate::internal::ArenaNode {
+    match slot {
+        ExternalSlot::Container(index) => &workspace.transaction_external_containers[index],
+        ExternalSlot::ContainerChild(key, index) => {
+            &workspace.transaction_external_container_children[&key][index]
+        }
+        ExternalSlot::AggregateChild(key, index) => {
+            &workspace.transaction_external_aggregate_children[&key][index]
+        }
+    }
 }
 
 /// The candidate loop's `mirror_known` state. `captured` is the loop's
@@ -120,6 +207,10 @@ pub(super) struct KnownMirror {
     // After the first complete publication: the workspace nodes whose owner
     // position a translation of `captured` can change (moved_local_nodes).
     moved_locals: Option<Vec<NodeId>>,
+    // The loop's undo log, when the caller tracks exactness by it.
+    log: Option<PositionUndoLog>,
+    // A publication the log does not cover ran.
+    log_broken: bool,
 }
 
 impl KnownMirror {
@@ -129,7 +220,32 @@ impl KnownMirror {
             captured: captured.into_iter().collect(),
             moved_external: None,
             moved_locals: None,
+            log: None,
+            log_broken: false,
         }
+    }
+
+    /// Records this loop's workspace position writes in an undo log; the
+    /// caller seeds completeness first, so that every publication is a
+    /// complete one the log covers.
+    pub(super) fn track_writes(&mut self) {
+        self.log = Some(PositionUndoLog::default());
+    }
+
+    /// With `track_writes`: Some(whether every workspace position is back on
+    /// its starting bits), or None when a publication the log does not cover
+    /// ran.
+    pub(super) fn writes_restored(&mut self, workspace: &ArenaGraph) -> Option<bool> {
+        if self.log_broken {
+            return None;
+        }
+        self.log.as_mut().map(|log| log.restored(workspace))
+    }
+
+    /// Stops tracking; later publications are not logged.
+    pub(super) fn stop_tracking(&mut self) {
+        self.log = None;
+        self.log_broken = false;
     }
 
     /// The caller has just found the projection complete (the admission of
@@ -140,7 +256,7 @@ impl KnownMirror {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ExternalSlot {
     Container(usize),
     ContainerChild(i64, usize),
@@ -150,6 +266,7 @@ enum ExternalSlot {
 /// External projections whose `owner_geometry_source` position a translation
 /// of `captured` changes: a captured node itself (bound or not), or a node
 /// bound to the same TopLeft allocation as a captured node.
+#[cfg(feature = "diagnostic-traces")]
 fn moved_external_slots(
     workspace: &ArenaGraph,
     session: &OwnerScoreSession<'_>,
@@ -195,6 +312,7 @@ fn publish_moved_external_positions(
     workspace: &mut ArenaGraph,
     session: &OwnerScoreSession<'_>,
     slots: &[ExternalSlot],
+    log: &mut Option<&mut PositionUndoLog>,
 ) {
     for &slot in slots {
         let node = match slot {
@@ -208,7 +326,7 @@ fn publish_moved_external_positions(
                 .get_mut(&key)
                 .expect("candidate loop keeps external aggregate keys")[index],
         };
-        refresh_external_position(node, session);
+        refresh_external_position_logged(node, session, LogSlot::External(slot), log);
     }
 }
 
@@ -243,7 +361,7 @@ fn verify_external_positions_published(workspace: &ArenaGraph, session: &OwnerSc
     }
 }
 
-fn complete_position_projection(
+pub(super) fn complete_position_projection(
     workspace: &ArenaGraph,
     session: &OwnerScoreSession<'_>,
     allow_inert_nil: bool,
@@ -272,6 +390,7 @@ fn complete_position_projection(
 /// publication, and publishing writes only the written node's own slot
 /// (`set_position` gives a bound point a fresh cell), so republishing them
 /// would rewrite identical values.
+#[cfg(feature = "diagnostic-traces")]
 fn moved_local_nodes(session: &OwnerScoreSession<'_>, captured: &[NodeId]) -> Vec<NodeId> {
     let owner = session.owner();
     let captured_cells = captured
@@ -298,14 +417,80 @@ fn publish_moved_positions(
     workspace: &mut ArenaGraph,
     session: &OwnerScoreSession<'_>,
     locals: &[NodeId],
+    log: &mut Option<&mut PositionUndoLog>,
 ) {
     let mapping = session.current_mapping().nodes();
     for &local in locals {
-        match session.owner().position(mapping[local.0 as usize]) {
-            Some(point) => workspace.set_position(local, point),
-            None => workspace.clear_position(local),
+        publish_local(
+            workspace,
+            local,
+            session.owner().position(mapping[local.0 as usize]),
+            log,
+        );
+    }
+}
+
+#[inline]
+fn publish_local(
+    workspace: &mut ArenaGraph,
+    local: NodeId,
+    point: Option<crate::Point>,
+    log: &mut Option<&mut PositionUndoLog>,
+) {
+    if let Some(log) = log {
+        log.record(
+            LogSlot::Local(local.0),
+            position_bits(workspace.position(local)),
+            position_bits(point),
+        );
+    }
+    match point {
+        Some(point) => workspace.set_position(local, point),
+        None => workspace.clear_position(local),
+    }
+}
+
+/// `publish_positions` followed by `moved_local_nodes`, in one walk: the
+/// moved test reads only the owner, which publishing does not write.
+fn publish_positions_collecting(
+    workspace: &mut ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+    captured: &[NodeId],
+    log: &mut Option<&mut PositionUndoLog>,
+) -> Vec<NodeId> {
+    let owner = session.owner();
+    let captured_cells = captured
+        .iter()
+        .filter_map(|&node| owner.owner_bound_point_allocation(node))
+        .collect::<Vec<_>>();
+    let mut moved = Vec::new();
+    for (index, &canonical) in session.current_mapping().nodes().iter().enumerate() {
+        let local = NodeId(index as u32);
+        #[cfg(feature = "diagnostic-traces")]
+        let previous = position_bits(workspace.position(local));
+        publish_local(workspace, local, owner.position(canonical), log);
+        if captured.contains(&canonical)
+            || owner
+                .owner_bound_point_allocation(canonical)
+                .is_some_and(|cell| captured_cells.contains(&cell))
+        {
+            moved.push(local);
+        } else {
+            #[cfg(feature = "diagnostic-traces")]
+            if previous != position_bits(workspace.position(local)) {
+                crate::internal::call_counts::count!(SizedFirstPublishStale);
+            }
         }
     }
+    #[cfg(feature = "diagnostic-traces")]
+    if crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG") {
+        assert_eq!(
+            moved,
+            moved_local_nodes(session, captured),
+            "fused moved locals"
+        );
+    }
+    moved
 }
 
 /// D2RS_VERIFY_UX_PERF: after an incremental publication, the complete
@@ -408,6 +593,100 @@ fn publish_external_positions(workspace: &mut ArenaGraph, session: &OwnerScoreSe
             refresh_external_position(node, session);
         }
     }
+}
+
+fn refresh_external_position_logged(
+    node: &mut crate::internal::ArenaNode,
+    session: &OwnerScoreSession<'_>,
+    slot: LogSlot,
+    log: &mut Option<&mut PositionUndoLog>,
+) {
+    let previous = position_bits(node.position);
+    refresh_external_position(node, session);
+    if let Some(log) = log {
+        log.record(slot, previous, position_bits(node.position));
+    }
+}
+
+/// `publish_external_positions` followed by `moved_external_slots`, in one
+/// walk: the moved test reads the projection's owner source and the owner,
+/// which publishing does not write.
+fn publish_external_positions_collecting(
+    workspace: &mut ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+    captured: &[NodeId],
+    log: &mut Option<&mut PositionUndoLog>,
+) -> Vec<ExternalSlot> {
+    let owner = session.owner();
+    let captured_cells = captured
+        .iter()
+        .filter_map(|&node| owner.owner_bound_point_allocation(node))
+        .collect::<Vec<_>>();
+    let moves = |node: &crate::internal::ArenaNode| {
+        node.owner_geometry_source.is_some_and(|source| {
+            captured.contains(&source)
+                || owner
+                    .owner_bound_point_allocation(source)
+                    .is_some_and(|cell| captured_cells.contains(&cell))
+        })
+    };
+    let mut slots = Vec::new();
+    for (index, node) in workspace
+        .transaction_external_containers
+        .iter_mut()
+        .enumerate()
+    {
+        let slot = ExternalSlot::Container(index);
+        #[cfg(feature = "diagnostic-traces")]
+        let previous = position_bits(node.position);
+        refresh_external_position_logged(node, session, LogSlot::External(slot), log);
+        if moves(node) {
+            slots.push(slot);
+        } else {
+            #[cfg(feature = "diagnostic-traces")]
+            if previous != position_bits(node.position) {
+                crate::internal::call_counts::count!(SizedFirstPublishStale);
+            }
+        }
+    }
+    for (&key, children) in &mut workspace.transaction_external_container_children {
+        for (index, node) in children.iter_mut().enumerate() {
+            let slot = ExternalSlot::ContainerChild(key, index);
+            #[cfg(feature = "diagnostic-traces")]
+            let previous = position_bits(node.position);
+            refresh_external_position_logged(node, session, LogSlot::External(slot), log);
+            if moves(node) {
+                slots.push(slot);
+            } else {
+                #[cfg(feature = "diagnostic-traces")]
+                if previous != position_bits(node.position) {
+                    crate::internal::call_counts::count!(SizedFirstPublishStale);
+                }
+            }
+        }
+    }
+    for (&key, children) in &mut workspace.transaction_external_aggregate_children {
+        for (index, node) in children.iter_mut().enumerate() {
+            let slot = ExternalSlot::AggregateChild(key, index);
+            #[cfg(feature = "diagnostic-traces")]
+            let previous = position_bits(node.position);
+            refresh_external_position_logged(node, session, LogSlot::External(slot), log);
+            if moves(node) {
+                slots.push(slot);
+            } else {
+                #[cfg(feature = "diagnostic-traces")]
+                if previous != position_bits(node.position) {
+                    crate::internal::call_counts::count!(SizedFirstPublishStale);
+                }
+            }
+        }
+    }
+    #[cfg(feature = "diagnostic-traces")]
+    if crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG") {
+        let expected = moved_external_slots(workspace, session, captured);
+        assert_eq!(slots, expected, "fused moved external slots");
+    }
+    slots
 }
 
 #[cfg(test)]

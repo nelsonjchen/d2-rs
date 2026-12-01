@@ -1698,8 +1698,34 @@ impl<'a> SizedOptimizer<'a> {
         let mut record_current = owner_session
             .as_deref()
             .is_some_and(|session| self.memo_leaf(node, session));
+        // Whether this loop tracks move_exact's workspace half with an undo
+        // log of its publications instead of an image of every workspace
+        // position. Every publication of the loop must be a complete one
+        // (only translations of the captured owners follow, so a projection
+        // complete now stays complete; see mirror_known), and no workspace
+        // box may be bound, so that only those publications write workspace
+        // positions.
+        let track_writes = reuse_frame_validation
+            && owner_session.as_deref().is_some_and(|session| {
+                !self.graph.has_bound_points()
+                    && (defer_candidate_publication
+                        || movement_adapter::complete_position_projection(
+                            self.graph, session, true,
+                        ))
+            });
+        #[cfg(feature = "diagnostic-traces")]
+        let verify_undo_log =
+            track_writes && crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG");
+        #[cfg(not(feature = "diagnostic-traces"))]
+        let verify_undo_log = false;
+        #[cfg(feature = "diagnostic-traces")]
+        if track_writes {
+            crate::internal::call_counts::count!(SizedUndoLogMove);
+        }
         let mut start_positions = std::mem::take(&mut self.position_scratch);
-        workspace_positions(self.graph, &mut start_positions);
+        if !track_writes || verify_undo_log {
+            workspace_positions(self.graph, &mut start_positions);
+        }
         // optimizer_score_memo.go: owner-scored leaves under a context whose
         // polls cannot mutate or observe the graph reuse earlier scores.
         let mut memo_costs = match owner_session.as_deref() {
@@ -1879,8 +1905,11 @@ impl<'a> SizedOptimizer<'a> {
             );
             // The deferral admission ends with complete_position_projection
             // (with a nil-tolerance at most as strict as the mirror's).
-            if defer_candidate_publication {
+            if defer_candidate_publication || track_writes {
                 known.seed_complete();
+            }
+            if track_writes {
+                known.track_writes();
             }
             known
         });
@@ -2524,10 +2553,47 @@ impl<'a> SizedOptimizer<'a> {
             .as_ref()
             .is_none_or(|movement| movement.positions_exact());
         // Only an unchanged, exact move needs the end image.
-        self.move_exact =
-            !changed && owner_exact && workspace_positions_equal(self.graph, &start_positions);
+        self.move_exact = !changed
+            && owner_exact
+            && if track_writes {
+                // A publication the log does not cover cannot run (see
+                // track_writes); were one to, the move is not exact.
+                let restored = mirror_complete
+                    .as_mut()
+                    .and_then(|known| known.writes_restored(self.graph));
+                #[cfg(feature = "diagnostic-traces")]
+                if verify_undo_log {
+                    crate::internal::call_counts::count!(SizedUndoLogVerified);
+                    assert_eq!(
+                        restored,
+                        Some(workspace_positions_equal(self.graph, &start_positions)),
+                        "sized undo log differs from the workspace position image"
+                    );
+                }
+                restored.unwrap_or(false)
+            } else {
+                workspace_positions_equal(self.graph, &start_positions)
+            };
         #[cfg(feature = "diagnostic-traces")]
-        if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+        if verify_undo_log && (changed || !owner_exact) {
+            // move_exact did not read the log; check it all the same.
+            crate::internal::call_counts::count!(SizedUndoLogVerified);
+            let restored = mirror_complete
+                .as_mut()
+                .and_then(|known| known.writes_restored(self.graph));
+            assert_eq!(
+                restored,
+                Some(workspace_positions_equal(self.graph, &start_positions)),
+                "sized undo log differs from the workspace position image"
+            );
+        }
+        if let Some(known) = mirror_complete.as_mut() {
+            known.stop_tracking();
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF")
+            && (!track_writes || verify_undo_log)
+        {
             let mut end_positions = Vec::new();
             workspace_positions(self.graph, &mut end_positions);
             assert_eq!(

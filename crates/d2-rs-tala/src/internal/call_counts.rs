@@ -176,6 +176,15 @@ pub(crate) enum Counter {
     TransposeWrapReuse,
     #[cfg(not(target_arch = "wasm32"))]
     TransposeWrapVerified,
+    #[cfg(not(target_arch = "wasm32"))]
+    ActiveWrapReuse,
+    #[cfg(not(target_arch = "wasm32"))]
+    ActiveWrapVerified,
+    RoutingCopyVerified,
+    SizedUndoLogMove,
+    SizedUndoLogVerified,
+    SizedMirrorDescendants,
+    SizedFirstPublishStale,
     Count,
 }
 const NAMES: &[&str] = &[
@@ -333,6 +342,15 @@ const NAMES: &[&str] = &[
     "transpose_wrap_reuse",
     #[cfg(not(target_arch = "wasm32"))]
     "transpose_wrap_verified",
+    #[cfg(not(target_arch = "wasm32"))]
+    "active_wrap_reuse",
+    #[cfg(not(target_arch = "wasm32"))]
+    "active_wrap_verified",
+    "routing_copy_verified",
+    "sized_undo_log_move",
+    "sized_undo_log_verified",
+    "sized_mirror_descendants",
+    "sized_first_publish_stale",
 ];
 static COUNTS: [AtomicU64; Counter::Count as usize] = [const { AtomicU64::new(0) }; NAMES.len()];
 

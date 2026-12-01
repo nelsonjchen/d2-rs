@@ -100,6 +100,168 @@ impl TransposeContainerWraps {
     }
 }
 
+/// container_memo.go wrap for the active containers of one SwapOptimize
+/// transaction (swap.go opens it with AffectContainers and StableStructure).
+/// A container's wrap is a function of its own geometry and its children's,
+/// so a wrap whose inputs equal the last recorded wrap's bit for bit writes
+/// the recorded output. Only the graph that opened the scope uses it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct ActiveWrapScope {
+    previous: Option<ActiveWrapMemo>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ActiveWrapMemo {
+    graph: usize,
+    entries: Vec<ActiveWrapEntry>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ActiveWrapEntry {
+    valid: bool,
+    inputs: Vec<ActiveWrapInput>,
+    size: (u64, u64),
+    position: (u64, u64),
+}
+
+/// One wrap input: the node, its live position and box, and for an
+/// aggregate vessel owner the vessel geometry the bounds read instead.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ActiveWrapInput {
+    node: u32,
+    flags: u8,
+    position: (u64, u64),
+    size: (u64, u64),
+    aggregate_position: (u64, u64),
+    aggregate_size: (u64, u64),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static ACTIVE_WRAPS: std::cell::RefCell<Option<ActiveWrapMemo>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ActiveWrapScope {
+    pub(super) fn enter(graph: &ArenaGraph) -> Self {
+        let memo = ActiveWrapMemo {
+            graph: std::ptr::from_ref(graph) as usize,
+            entries: Vec::new(),
+        };
+        Self {
+            previous: ACTIVE_WRAPS.with(|cell| cell.borrow_mut().replace(memo)),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ActiveWrapScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ACTIVE_WRAPS.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ArenaGraph {
+    fn active_wrap_input(&self, node: NodeId) -> ActiveWrapInput {
+        let position = self.position(node);
+        let size = self.nodes[node.0 as usize].rect.size;
+        let aggregate = self.active_node_is_aggregate(node);
+        let owner = aggregate && self.active_aggregate_owner(node) == node;
+        let (aggregate_position, aggregate_size) = if owner {
+            (self.active_node_position(node), self.active_node_size(node))
+        } else {
+            (None, Size::default())
+        };
+        ActiveWrapInput {
+            node: node.0,
+            flags: u8::from(position.is_some())
+                | u8::from(aggregate) << 1
+                | u8::from(owner) << 2
+                | u8::from(aggregate_position.is_some()) << 3,
+            position: position.map_or((0, 0), point_bits),
+            size: size_bits(size),
+            aggregate_position: aggregate_position.map_or((0, 0), point_bits),
+            aggregate_size: size_bits(aggregate_size),
+        }
+    }
+
+    /// The recorded wrap output of container when its inputs are unchanged,
+    /// as (size, position) bits. None outside the scope's graph.
+    fn active_wrap_lookup(
+        &self,
+        container: NodeId,
+        children: &[NodeId],
+    ) -> Option<Option<(Size, Point)>> {
+        ACTIVE_WRAPS.with(|cell| {
+            let memo = cell.borrow();
+            let memo = memo.as_ref()?;
+            if memo.graph != std::ptr::from_ref(self) as usize {
+                return None;
+            }
+            let Some(entry) = memo.entries.get(container.0 as usize) else {
+                return Some(None);
+            };
+            let same = entry.valid
+                && entry.inputs.len() == children.len() + 1
+                && entry.inputs[0] == self.active_wrap_input(container)
+                && entry.inputs[1..]
+                    .iter()
+                    .zip(children)
+                    .all(|(input, &child)| *input == self.active_wrap_input(child));
+            Some(same.then(|| {
+                (
+                    Size {
+                        width: f64::from_bits(entry.size.0),
+                        height: f64::from_bits(entry.size.1),
+                    },
+                    Point {
+                        x: f64::from_bits(entry.position.0),
+                        y: f64::from_bits(entry.position.1),
+                    },
+                )
+            }))
+        })
+    }
+
+    fn active_wrap_inputs(&self, container: NodeId, children: &[NodeId]) -> Vec<ActiveWrapInput> {
+        std::iter::once(container)
+            .chain(children.iter().copied())
+            .map(|node| self.active_wrap_input(node))
+            .collect()
+    }
+
+    fn active_wrap_store(&self, container: NodeId, inputs: Vec<ActiveWrapInput>) {
+        let node = &self.nodes[container.0 as usize];
+        let (Some(position), size) = (node.position, node.rect.size) else {
+            return;
+        };
+        ACTIVE_WRAPS.with(|cell| {
+            let mut memo = cell.borrow_mut();
+            let Some(memo) = memo.as_mut() else {
+                return;
+            };
+            if memo.graph != std::ptr::from_ref(self) as usize {
+                return;
+            }
+            let index = container.0 as usize;
+            if memo.entries.len() <= index {
+                memo.entries
+                    .resize_with(index + 1, ActiveWrapEntry::default);
+            }
+            let entry = &mut memo.entries[index];
+            entry.valid = true;
+            entry.inputs = inputs;
+            entry.size = size_bits(size);
+            entry.position = point_bits(position);
+        });
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for TransposeContainerWraps {
     fn drop(&mut self) {
@@ -7445,6 +7607,49 @@ impl ArenaGraph {
                 continue;
             }
             let children = self.container_node_order(Some(container));
+            // container_memo.go wrap: unchanged inputs write the last output.
+            #[cfg(not(target_arch = "wasm32"))]
+            let memoized = if trace_wrap {
+                None
+            } else {
+                self.active_wrap_lookup(container, &children)
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let verify_wrap = {
+                #[cfg(feature = "diagnostic-traces")]
+                {
+                    crate::internal::trace_env_enabled("D2RS_VERIFY_ACTIVE_WRAP")
+                }
+                #[cfg(not(feature = "diagnostic-traces"))]
+                {
+                    false
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(Some((size, position))) = memoized
+                && !verify_wrap
+            {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(ActiveWrapReuse);
+                self.nodes[container.0 as usize].rect.size = size;
+                let current = self
+                    .position(container)
+                    .expect("positioned transaction container");
+                self.adjust_projected_offsets_for_refit(
+                    container,
+                    Point {
+                        x: position.x - current.x,
+                        y: position.y - current.y,
+                    },
+                );
+                self.nodes[container.0 as usize].position = Some(position);
+                self.nodes[container.0 as usize].rect.origin = position;
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let wrap_inputs = memoized
+                .is_some()
+                .then(|| self.active_wrap_inputs(container, &children));
             if trace_wrap {
                 eprintln!(
                     "WRAP_CHILDREN_RUST children container={} {:?}",
@@ -7545,6 +7750,24 @@ impl ArenaGraph {
             );
             self.nodes[container.0 as usize].position = Some(position);
             self.nodes[container.0 as usize].rect.origin = position;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                #[cfg(feature = "diagnostic-traces")]
+                if let Some(Some((size, memo_position))) = memoized {
+                    crate::internal::call_counts::count!(ActiveWrapVerified);
+                    assert_eq!(
+                        (size_bits(size), point_bits(memo_position)),
+                        (
+                            size_bits(self.nodes[container.0 as usize].rect.size),
+                            point_bits(position)
+                        ),
+                        "memoized active container wrap differs from a fresh wrap"
+                    );
+                }
+                if let Some(inputs) = wrap_inputs {
+                    self.active_wrap_store(container, inputs);
+                }
+            }
             if trace_wrap {
                 let node = &self.nodes[container.0 as usize];
                 eprintln!(
