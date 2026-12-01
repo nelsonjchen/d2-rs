@@ -580,6 +580,8 @@ mod scoring;
 mod scoring_context;
 #[path = "placementcost/scoring_sizeless.rs"]
 mod scoring_sizeless;
+#[path = "placementcost/scoring_view.rs"]
+mod scoring_view;
 #[path = "grouping/sequences.rs"]
 mod sequences;
 #[path = "placement/sized.rs"]

@@ -1960,6 +1960,7 @@ fn layout_elk_with_nested_grids(
         nested,
         options,
         cancellation,
+        false,
         |projected, options| d2_rs_elk::layout_with_cancellation(projected, options, cancellation),
     )
     .map_err(LayoutDispatchError::Elk)
@@ -1980,6 +1981,7 @@ fn collapse_dagre_nested_grids(
         nested,
         options,
         cancellation,
+        true,
         |projected, options| {
             d2_rs_dagre::layout_with_options_and_rank_trace_with_cancellation(
                 projected,
@@ -2003,6 +2005,7 @@ fn collapse_nested_grid_scopes(
     nested: LayoutResult,
     options: &LayoutOptions,
     cancellation: Option<&CancellationToken>,
+    lock_fitted_axes: bool,
     layout_parent: impl FnOnce(&Graph, &LayoutOptions) -> Result<LayoutResult, d2_rs_core::LayoutError>,
 ) -> Result<LayoutResult, d2_rs_core::LayoutError> {
     let visible_ids = graph
@@ -2036,8 +2039,17 @@ fn collapse_nested_grid_scopes(
                 collapsed.label_position = label.position;
                 collapsed.icon_position = label.icon_position;
             }
-            collapsed.fixed_width = true;
-            collapsed.fixed_height = true;
+            // Go locks an axis only when WidthAttr or HeightAttr is set
+            // (d2elklayout/layout.go:391). FitToGraph and d2grid never write
+            // those attributes, so a fitted grid stays eligible for the
+            // max(incoming, outgoing) * 40 expansion. Dagre has no such
+            // expansion; locking the fitted box keeps its cross-rank pass
+            // from growing the childless placeholder. Authored flags already
+            // on the node are WidthAttr and stay either way.
+            if lock_fitted_axes {
+                collapsed.fixed_width = true;
+                collapsed.fixed_height = true;
+            }
         }
     }
     let (projected, node_ids, edge_ids) = project_graph(&collapsed_source, &visible_ids, false);
@@ -8181,6 +8193,7 @@ mod collapsed_sequence_root_source_contract {
                 nested,
                 &options,
                 None,
+                true,
                 |projected, options| {
                     let mut parent = empty_layout_result(options);
                     for (id, node) in projected.nodes() {

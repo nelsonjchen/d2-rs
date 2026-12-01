@@ -12,6 +12,7 @@ pub(crate) mod shape;
 pub(crate) mod svgpath;
 
 pub(crate) mod animate;
+pub(crate) mod annotation;
 pub mod color;
 pub mod connection;
 pub(crate) mod connection_icons;

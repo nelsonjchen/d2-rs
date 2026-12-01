@@ -5,6 +5,7 @@
 use super::limits::{Context, OptimizationError, OptimizationWorkGuard};
 use super::owner_placement::OwnerPlacementError;
 use super::owner_sizeless_constructor::OwnerSizelessOptimizer;
+use super::scoring_view::ScoringView;
 use super::{ArenaGraph, NodeId, OwnerScoreSession};
 
 #[cfg(test)]
@@ -47,6 +48,25 @@ impl OwnerSizelessOptimizer {
         temperature: f64,
         work_limit: u64,
     ) -> Result<(), OwnerPlacementError> {
+        self.optimize_with_limit_and_view(
+            workspace,
+            session,
+            context,
+            temperature,
+            work_limit,
+            None,
+        )
+    }
+
+    pub(super) fn optimize_with_limit_and_view(
+        &self,
+        workspace: &ArenaGraph,
+        session: &mut OwnerScoreSession<'_>,
+        context: &dyn Context,
+        temperature: f64,
+        work_limit: u64,
+        view: Option<&mut ScoringView>,
+    ) -> Result<(), OwnerPlacementError> {
         #[cfg(feature = "diagnostic-traces")]
         let mut guard = OptimizationWorkGuard::new_with_owner(
             Some(context),
@@ -74,7 +94,7 @@ impl OwnerSizelessOptimizer {
             #[cfg(not(feature = "diagnostic-traces"))]
             let occupied_snapshot = occupied.capture_with_step(|| guard.step())?;
             let trial = (|| {
-                self.optimize_guarded(workspace, session, context, temperature, &mut guard)?;
+                self.optimize_guarded(workspace, session, context, temperature, &mut guard, view)?;
                 finish(session, &mut guard)?;
                 Ok::<(), OwnerPlacementError>(())
             })();
@@ -98,6 +118,7 @@ impl OwnerSizelessOptimizer {
         context: &dyn Context,
         temperature: f64,
         guard: &mut OptimizationWorkGuard<'_>,
+        mut view: Option<&mut ScoringView>,
     ) -> Result<(), OwnerPlacementError> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(SizelessOptimize);
@@ -210,6 +231,7 @@ impl OwnerSizelessOptimizer {
                 context,
                 guard,
                 Some(&mut admission),
+                view.as_deref_mut(),
             )?;
             if !moved {
                 let mapping = session.current_mapping().clone();
@@ -223,11 +245,11 @@ impl OwnerSizelessOptimizer {
                     &mut admission,
                 )?;
                 if let Some(candidate) = candidate {
-                    self.commit_swap_guarded(
-                        session.owner_mut(),
+                    session.owner_mut().optimizer_swap_positions_with_view(
                         Some(node),
                         Some(candidate),
                         guard,
+                        view.as_deref_mut(),
                     )?;
                     let point = session
                         .owner()

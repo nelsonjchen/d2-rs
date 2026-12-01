@@ -554,9 +554,34 @@ pub(super) struct OwnerGeometryTrialToken {
 /// actual allocation identity; unbound legacy fields retain value restoration.
 pub(super) struct OwnerCandidateMovement<'session, 'owner> {
     session: &'session mut OwnerScoreSession<'owner>,
+    scoring_view: Option<CandidateScoringView<'session>>,
     positions: OwnerCandidatePositions,
     descendant_work: u64,
     complete: bool,
+}
+
+enum CandidateScoringView<'a> {
+    Sizeless(&'a mut super::scoring_view::ScoringView),
+    Sized(&'a mut super::scoring_view::SizedScoringView),
+}
+
+impl CandidateScoringView<'_> {
+    fn publish(&mut self, owner: &ArenaGraph, index: usize, node: NodeId, point: Option<Point>) {
+        #[cfg(not(feature = "diagnostic-traces"))]
+        let _ = owner;
+        match self {
+            Self::Sizeless(view) => {
+                view.set_position(node, point);
+                #[cfg(feature = "diagnostic-traces")]
+                view.verify_geometry(owner);
+            }
+            Self::Sized(view) => {
+                view.set_position(index, point);
+                #[cfg(feature = "diagnostic-traces")]
+                view.verify_positions(owner);
+            }
+        }
+    }
 }
 
 enum OwnerCandidatePositions {
@@ -702,6 +727,84 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
         self.session
     }
 
+    /// The candidate's actual TopLeft, including translation rounding and
+    /// writes through bound point aliases.
+    #[inline]
+    pub(super) fn root_position(&self) -> Option<Point> {
+        match &self.scoring_view {
+            Some(CandidateScoringView::Sized(view)) => {
+                #[cfg(feature = "diagnostic-traces")]
+                view.verify_candidate(self.session.owner, self.positions.as_slice()[0].node);
+                view.root_position()
+            }
+            _ => self
+                .session
+                .owner
+                .position(self.positions.as_slice()[0].node),
+        }
+    }
+
+    pub(super) fn root_box(&self) -> Rect {
+        let origin = self
+            .root_position()
+            .expect("runtime error: invalid memory address or nil pointer dereference");
+        let size = match &self.scoring_view {
+            Some(CandidateScoringView::Sized(view)) => view.root_size(),
+            _ => {
+                self.session.owner.nodes[self.positions.as_slice()[0].node.0 as usize]
+                    .rect
+                    .size
+            }
+        };
+        Rect { origin, size }
+    }
+
+    pub(super) fn attach_sized_view(
+        &mut self,
+        view: &'session mut super::scoring_view::SizedScoringView,
+    ) {
+        view.reset(
+            self.session.owner,
+            self.positions
+                .as_slice()
+                .iter()
+                .map(|saved| (saved.node, saved.position)),
+        );
+        self.scoring_view = Some(CandidateScoringView::Sized(view));
+    }
+
+    pub(super) fn sized_score_inputs(
+        &mut self,
+    ) -> (
+        &mut OwnerScoreSession<'owner>,
+        Option<&super::scoring_view::SizedScoringView>,
+    ) {
+        let view = match &self.scoring_view {
+            Some(CandidateScoringView::Sized(view)) => Some(&**view),
+            _ => None,
+        };
+        (self.session, view)
+    }
+
+    pub(super) fn score_sizeless(
+        &mut self,
+        scorer: &mut super::scoring::OwnerSizelessEdgeLengthScorer,
+        workspace: &ArenaGraph,
+        context: super::scoring_context::ScoreContext<'_>,
+    ) -> Result<f64, limits::Error> {
+        scorer.score_with_view(
+            workspace,
+            self.session.owner,
+            &self.session.mapping,
+            self.session.current_view,
+            context,
+            match &mut self.scoring_view {
+                Some(CandidateScoringView::Sizeless(view)) => Some(&mut **view),
+                _ => None,
+            },
+        )
+    }
+
     pub(super) fn move_abs(
         &mut self,
         point: Point,
@@ -709,7 +812,7 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
     ) -> Result<(), OptimizationError> {
         let positions = self.positions.as_slice();
         let root = positions[0].node;
-        let current = self.session.owner.position(root).ok_or_else(|| {
+        let current = self.root_position().ok_or_else(|| {
             OptimizationError::Invalid(format!(
                 "TALA {} cannot move an unpositioned node",
                 guard.location()
@@ -732,11 +835,15 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
         }
         // candidate_movement.go: the root position is reread after replay and
         // descendant-validation polls. A callback can change it during either.
-        let current = self
-            .session
-            .owner
-            .position(root)
-            .expect("runtime error: invalid memory address or nil pointer dereference");
+        // The sized view is attached only for cancellation-only polls.
+        let current = match &self.scoring_view {
+            Some(CandidateScoringView::Sized(_)) => current,
+            _ => self
+                .session
+                .owner
+                .position(root)
+                .expect("runtime error: invalid memory address or nil pointer dereference"),
+        };
         let delta = Point {
             x: point.x - current.x,
             y: point.y - current.y,
@@ -747,9 +854,25 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
         // target instead would alter floating-point rounding.
         let owner = &mut *self.session.owner;
         owner.translate_owner_point(root, delta.x, delta.y);
-        for saved in &positions[1..] {
+        if let Some(view) = &mut self.scoring_view {
+            view.publish(
+                owner,
+                0,
+                root,
+                Some(owner.nodes[root.0 as usize].rect.origin),
+            );
+        }
+        for (index, saved) in positions.iter().enumerate().skip(1) {
             step_candidate_owner(owner, guard)?;
             owner.translate_owner_point(saved.node, delta.x, delta.y);
+            if let Some(view) = &mut self.scoring_view {
+                view.publish(
+                    owner,
+                    index,
+                    saved.node,
+                    Some(owner.nodes[saved.node.0 as usize].rect.origin),
+                );
+            }
         }
         Ok(())
     }
@@ -775,7 +898,7 @@ fn step_candidate_owner(
 impl Drop for OwnerCandidateMovement<'_, '_> {
     fn drop(&mut self) {
         if !self.complete {
-            for saved in self.positions.as_slice() {
+            for (index, saved) in self.positions.as_slice().iter().enumerate() {
                 let node = saved.node;
                 if let Some(snapshot) = &saved.binding {
                     self.session
@@ -786,6 +909,9 @@ impl Drop for OwnerCandidateMovement<'_, '_> {
                     self.session.owner.nodes[node.0 as usize].position = saved.position;
                 }
                 self.session.owner.nodes[node.0 as usize].rect.origin = saved.origin;
+                if let Some(view) = &mut self.scoring_view {
+                    view.publish(self.session.owner, index, node, saved.position);
+                }
             }
         }
         if let OwnerCandidatePositions::Subtree(positions) = &mut self.positions {
@@ -2207,6 +2333,15 @@ impl<'a> OwnerScoreSession<'a> {
         local: NodeId,
         guard: &mut OptimizationWorkGuard<'_>,
     ) -> Result<OwnerCandidateMovement<'session, 'a>, OptimizationError> {
+        self.optimizer_candidate_movement_with_view(local, guard, None)
+    }
+
+    pub(super) fn optimizer_candidate_movement_with_view<'session>(
+        &'session mut self,
+        local: NodeId,
+        guard: &mut OptimizationWorkGuard<'_>,
+        scoring_view: Option<&'session mut super::scoring_view::ScoringView>,
+    ) -> Result<OwnerCandidateMovement<'session, 'a>, OptimizationError> {
         let root = self
             .canonical_node(local)
             .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
@@ -2238,6 +2373,7 @@ impl<'a> OwnerScoreSession<'a> {
             let position = OwnerCandidatePosition::capture(self.owner, root)?;
             return Ok(OwnerCandidateMovement {
                 session: self,
+                scoring_view: scoring_view.map(CandidateScoringView::Sizeless),
                 positions: OwnerCandidatePositions::Leaf([position]),
                 descendant_work: 0,
                 complete: false,
@@ -2275,6 +2411,7 @@ impl<'a> OwnerScoreSession<'a> {
         }
         Ok(OwnerCandidateMovement {
             session: self,
+            scoring_view: scoring_view.map(CandidateScoringView::Sizeless),
             positions: OwnerCandidatePositions::Subtree(positions),
             descendant_work,
             complete: false,
@@ -6155,6 +6292,106 @@ mod tests {
             assert_eq!(restored.get().map(bits), position.map(bits));
             assert_eq!(bits(owner.nodes[leaf.0 as usize].rect.origin), bits(origin));
         }
+    }
+
+    #[test]
+    fn scoring_view_journal_updates_stationary_point_aliases_on_commit_and_rollback() {
+        let (mut owner, [_, alias, other_alias, _, leaf]) = fixture();
+        let original = Point { x: -0.0, y: 4.0 };
+        let backing = owner.allocate_owner_node_point(Some(original));
+        for node in [leaf, alias, other_alias] {
+            owner.bind_owner_node_point(node, backing.clone()).unwrap();
+        }
+        let mut view = super::super::scoring_view::ScoringView::new(&owner);
+        let canonical = mapping(&owner);
+        let mut session =
+            OwnerScoreSession::new(&mut owner, OwnerGraphId(0), canonical, None).unwrap();
+        let context = MovementContext;
+        let target = Point { x: 8.0, y: 9.0 };
+        for commit in [false, true] {
+            let mut guard =
+                OptimizationWorkGuard::new(Some(&context), "sizelessOptimizer.optimize", 100)
+                    .unwrap();
+            let mut movement = session
+                .optimizer_candidate_movement_with_view(leaf, &mut guard, Some(&mut view))
+                .unwrap();
+            movement.move_abs(target, &mut guard).unwrap();
+            let Some(CandidateScoringView::Sizeless(scoring_view)) = &movement.scoring_view else {
+                panic!("expected sizeless scoring view");
+            };
+            for node in [leaf, alias, other_alias] {
+                assert_eq!(scoring_view.position(node), Some(target));
+            }
+            if commit {
+                movement.commit();
+            } else {
+                drop(movement);
+            }
+            for node in [leaf, alias, other_alias] {
+                let point = view.position(node).unwrap();
+                let expected = if commit { target } else { original };
+                assert_eq!(point.x.to_bits(), expected.x.to_bits());
+                assert_eq!(point.y.to_bits(), expected.y.to_bits());
+                assert_eq!(session.owner().position(node), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn sized_scoring_view_keeps_an_external_alias_live_through_rollback() {
+        let (mut owner, [_, alias, _, _, leaf]) = fixture();
+        let original = Point { x: -0.0, y: 4.0 };
+        let backing = owner.allocate_owner_node_point(Some(original));
+        for node in [leaf, alias] {
+            owner.bind_owner_node_point(node, backing.clone()).unwrap();
+        }
+        let canonical = mapping(&owner);
+        let mut session =
+            OwnerScoreSession::new(&mut owner, OwnerGraphId(0), canonical, None).unwrap();
+        let mut view = super::super::scoring_view::SizedScoringView::default();
+        let mut guard =
+            OptimizationWorkGuard::new(Some(&MovementContext), "sizedOptimizer.optimize", 100)
+                .unwrap();
+        let mut movement = session
+            .optimizer_candidate_movement(leaf, &mut guard)
+            .unwrap();
+        movement.attach_sized_view(&mut view);
+        let (session, scoring_view) = movement.sized_score_inputs();
+        let geometry = session
+            .with_frame(|frame| scoring_view.unwrap().capture_box(frame, alias))
+            .unwrap()
+            .unwrap();
+        let target = Point { x: 8.0, y: 9.0 };
+        movement.move_abs(target, &mut guard).unwrap();
+        assert_eq!(movement.root_position(), Some(target));
+        assert_eq!(movement.root_box().origin, target);
+        assert_eq!(
+            movement.root_box().size,
+            movement.session_ref().owner().nodes[leaf.0 as usize]
+                .rect
+                .size
+        );
+        let (session, scoring_view) = movement.sized_score_inputs();
+        assert_eq!(
+            scoring_view.unwrap().position(geometry.position),
+            Some(target)
+        );
+        assert_eq!(session.owner().position(alias), Some(target));
+        movement
+            .move_abs(Point { x: 1e20, y: 9.0 }, &mut guard)
+            .unwrap();
+        movement
+            .move_abs(Point { x: 1.0, y: 9.0 }, &mut guard)
+            .unwrap();
+        assert_eq!(movement.root_position(), Some(Point { x: 0.0, y: 9.0 }));
+        drop(movement);
+        let position = view.position(geometry.position).unwrap();
+        assert_eq!(
+            view.root_position().unwrap().x.to_bits(),
+            original.x.to_bits()
+        );
+        assert_eq!(position.x.to_bits(), original.x.to_bits());
+        assert_eq!(position.y.to_bits(), original.y.to_bits());
     }
 
     #[cfg(feature = "diagnostic-traces")]

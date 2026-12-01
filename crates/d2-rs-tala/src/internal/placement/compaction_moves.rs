@@ -173,6 +173,11 @@ pub(super) fn move_to_best(
     // comparison still runs.
     let mut previous: Option<(f64, Option<(f64, f64)>)> = None;
     let result = (|| {
+        // The point loop charges the same node after every move. Lengths stay
+        // fixed while both contexts are stable, including on score-memo hits.
+        let charge_lens = (score_context.stable_owner() && guard.context().stable_sized_owner())
+            .then(|| optimizer_scoring_work::ScoringChargeLens::prepare(session.owner(), canonical))
+            .flatten();
         for handle in points {
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(CompactionMovePosition);
@@ -238,6 +243,7 @@ pub(super) fn move_to_best(
                 abductions,
                 sized,
                 guard,
+                charge_lens.as_ref(),
             )?;
             if !unmoved {
                 previous = None;

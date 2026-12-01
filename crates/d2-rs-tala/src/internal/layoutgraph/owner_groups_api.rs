@@ -78,6 +78,7 @@ impl ArenaGraph {
     }
     /// Whether `owner_node_group_vessel` reads a group of either kind for
     /// `node`: a raw group field, or a legacy cluster/sequence index.
+    #[inline]
     pub(super) fn owner_node_has_group_reference(&self, node: NodeId) -> bool {
         self.shared_topology.node_groups.has_any(node)
             || self

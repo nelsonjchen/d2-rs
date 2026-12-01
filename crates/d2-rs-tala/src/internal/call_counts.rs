@@ -102,6 +102,19 @@ pub(crate) enum Counter {
     VisibilityHierarchyBuild,
     EdgeTermVisited,
     EdgeTermDone,
+    ScoringViewTermVerified,
+    ScoringViewGeometryVerified,
+    ScoringViewSizedBoxVerified,
+    ScoringViewSizedCandidateVerified,
+    ScoringViewCountedSpacingVerified,
+    ScoringViewSizedJournalVerified,
+    ScoringViewSizedTermVerified,
+    ScoringViewGlobalIncidenceVerified,
+    ScoringViewGlobalKeyVerified,
+    ScoringViewGlobalGeometryVerified,
+    ScoringViewChargeLensVerified,
+    ScoringViewClusterVesselMapSkipped,
+    ScoringViewClusterPenaltySkipVerified,
     ExitEdgeBase,
     ExitEdgeTotal,
     ObstructionSetBuild,
@@ -150,6 +163,11 @@ pub(crate) enum Counter {
     SizelessCompactionVerified,
     ObstructionSweepBufferReuse,
     ObstructionSweepBufferGrowth,
+    UnoccupiedScan,
+    UnoccupiedScanSeparated,
+    UnoccupiedTableConstant,
+    UnoccupiedTableMixed,
+    UnoccupiedTableVariable,
     #[cfg(not(target_arch = "wasm32"))]
     SwapBaseScoreReuse,
     #[cfg(not(target_arch = "wasm32"))]
@@ -158,6 +176,7 @@ pub(crate) enum Counter {
     TransposeWrapReuse,
     #[cfg(not(target_arch = "wasm32"))]
     TransposeWrapVerified,
+    Count,
 }
 const NAMES: &[&str] = &[
     "sized_optimize",
@@ -240,6 +259,19 @@ const NAMES: &[&str] = &[
     "visibility_hierarchy_build",
     "edge_term_visited",
     "edge_term_done",
+    "scoring_view_term_verified",
+    "scoring_view_geometry_verified",
+    "scoring_view_sized_box_verified",
+    "scoring_view_sized_candidate_verified",
+    "scoring_view_counted_spacing_verified",
+    "scoring_view_sized_journal_verified",
+    "scoring_view_sized_term_verified",
+    "scoring_view_global_incidence_verified",
+    "scoring_view_global_key_verified",
+    "scoring_view_global_geometry_verified",
+    "scoring_view_charge_lens_verified",
+    "scoring_view_cluster_vessel_map_skipped",
+    "scoring_view_cluster_penalty_skip_verified",
     "exit_edge_base",
     "exit_edge_total",
     "obstruction_set_build",
@@ -288,6 +320,11 @@ const NAMES: &[&str] = &[
     "sizeless_compaction_verified",
     "obstruction_sweep_buffer_reuse",
     "obstruction_sweep_buffer_growth",
+    "unoccupied_scan",
+    "unoccupied_scan_separated",
+    "unoccupied_table_constant",
+    "unoccupied_table_mixed",
+    "unoccupied_table_variable",
     #[cfg(not(target_arch = "wasm32"))]
     "swap_base_score_reuse",
     #[cfg(not(target_arch = "wasm32"))]
@@ -297,7 +334,7 @@ const NAMES: &[&str] = &[
     #[cfg(not(target_arch = "wasm32"))]
     "transpose_wrap_verified",
 ];
-static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+static COUNTS: [AtomicU64; Counter::Count as usize] = [const { AtomicU64::new(0) }; NAMES.len()];
 
 #[inline]
 pub(crate) fn hit(counter: Counter) {

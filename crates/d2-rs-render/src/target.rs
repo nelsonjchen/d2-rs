@@ -204,6 +204,8 @@ pub(crate) struct TargetShape {
     tooltip_position: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     annotation: Option<TargetAnnotation>,
+    #[serde(rename = "leavingAnnotation", skip_serializing_if = "Option::is_none")]
+    leaving_annotation: Option<TargetAnnotation>,
     #[serde(rename = "zIndex")]
     z_index: i64,
     level: i64,
@@ -311,6 +313,8 @@ pub(crate) struct TargetConnection {
     icon_animation: Option<TargetIconAnimation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     annotation: Option<TargetAnnotation>,
+    #[serde(rename = "leavingAnnotation", skip_serializing_if = "Option::is_none")]
+    leaving_annotation: Option<TargetAnnotation>,
     #[serde(rename = "zIndex")]
     z_index: i64,
 }
@@ -342,6 +346,10 @@ pub(crate) struct TargetAnnotation {
     members: GoSlice<String>,
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     cues: GoSlice<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor: Option<HashIntPoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drawn: Option<[GoFloat; 2]>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]

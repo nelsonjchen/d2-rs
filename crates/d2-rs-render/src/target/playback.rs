@@ -282,6 +282,7 @@ impl TargetShape {
             label_position,
             tooltip_position,
             annotation,
+            leaving_annotation,
             z_index,
             level,
             primary_accent_color,

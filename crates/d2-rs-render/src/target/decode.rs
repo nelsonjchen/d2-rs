@@ -490,6 +490,8 @@ go_struct!(TargetAnnotation{
     "fontcolor" => font_color: normal,
     "members" => members: normal,
     "cues" => cues: normal,
+    "anchor" => anchor: normal,
+    "drawn" => drawn: normal,
 });
 
 go_struct!(TargetShape{
@@ -550,6 +552,7 @@ go_struct!(TargetShape{
     "labelposition" => label_position: scalar_option,
     "tooltipposition" => tooltip_position: scalar_option,
     "annotation" => annotation: normal,
+    "leavingannotation" => leaving_annotation: normal,
     "zindex" => z_index: normal,
     "level" => level: normal,
     "primaryaccentcolor" => primary_accent_color: normal,
@@ -606,6 +609,7 @@ go_struct!(TargetConnection{
     "iconposition" => icon_position: scalar_option,
     "iconborderradius" => icon_border_radius: normal,
     "annotation" => annotation: normal,
+    "leavingannotation" => leaving_annotation: normal,
     "zindex" => z_index: normal,
 });
 

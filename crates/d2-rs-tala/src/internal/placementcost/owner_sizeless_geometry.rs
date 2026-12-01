@@ -7,18 +7,33 @@ const NIL: &str = "runtime error: invalid memory address or nil pointer derefere
 fn node(node: Option<NodeId>) -> NodeId {
     node.expect(NIL)
 }
-fn point(frame: &OwnerScoreFrame<'_>, node_id: Option<NodeId>) -> Point {
-    frame
-        .position(node(node_id))
-        .expect("validated owner point")
-        .expect(NIL)
+pub(super) trait SizelessGeometry {
+    fn position(&self, node: NodeId) -> Option<Point>;
+    fn size(&self, node: NodeId) -> Size;
 }
-fn size(frame: &OwnerScoreFrame<'_>, node_id: Option<NodeId>) -> Size {
-    frame
-        .node(node(node_id))
-        .expect("validated owner node")
-        .rect
-        .size
+impl SizelessGeometry for OwnerScoreFrame<'_> {
+    fn position(&self, node: NodeId) -> Option<Point> {
+        self.position(node).expect("validated owner point")
+    }
+
+    fn size(&self, node: NodeId) -> Size {
+        self.node(node).expect("validated owner node").rect.size
+    }
+}
+impl SizelessGeometry for super::scoring_view::ScoringView {
+    fn position(&self, node: NodeId) -> Option<Point> {
+        self.position(node)
+    }
+
+    fn size(&self, node: NodeId) -> Size {
+        self.size(node)
+    }
+}
+fn point(geometry: &impl SizelessGeometry, id: Option<NodeId>) -> Point {
+    geometry.position(node(id)).expect(NIL)
+}
+fn size(geometry: &impl SizelessGeometry, id: Option<NodeId>) -> Size {
+    geometry.size(node(id))
 }
 pub(super) fn source_min(a: f64, b: f64) -> f64 {
     if a == f64::NEG_INFINITY || b == f64::NEG_INFINITY {
@@ -65,12 +80,14 @@ fn gap(a: f64, b: f64) -> f64 {
     }
 }
 pub(super) fn direct_distance(
-    frame: &OwnerScoreFrame<'_>,
+    frame: &impl SizelessGeometry,
     first: Option<NodeId>,
     second: Option<NodeId>,
 ) -> f64 {
-    let first = point(frame, first);
-    let second = point(frame, second);
+    point_distance(point(frame, first), point(frame, second))
+}
+
+fn point_distance(first: Point, second: Point) -> f64 {
     let dx = gap(first.x, second.x);
     let dy = gap(first.y, second.y);
     if dx == 0. {
@@ -82,7 +99,7 @@ pub(super) fn direct_distance(
     }
 }
 /// node.go distanceBetweenBoxes/intervalGap with live actual Boxes.
-pub(super) fn sized_distance(frame: &OwnerScoreFrame<'_>, first: NodeId, second: NodeId) -> f64 {
+pub(super) fn sized_distance(frame: &impl SizelessGeometry, first: NodeId, second: NodeId) -> f64 {
     let a = point(frame, Some(first));
     let b = point(frame, Some(second));
     let sa = size(frame, Some(first));
@@ -112,20 +129,20 @@ pub(super) fn sized_box_distance((a, sa): (Point, Size), (b, sb): (Point, Size))
 }
 
 pub(super) fn placement_distance(
-    frame: &OwnerScoreFrame<'_>,
+    frame: &impl SizelessGeometry,
     first: Option<NodeId>,
     second: Option<NodeId>,
 ) -> f64 {
-    let distance = direct_distance(frame, first, second);
     let a = point(frame, first);
     let b = point(frame, second);
+    let distance = point_distance(a, b);
     distance + source_min((a.x - b.x).abs(), (a.y - b.y).abs()) / 20.
 }
-fn orientation(frame: &OwnerScoreFrame<'_>, a: Option<NodeId>, b: Option<NodeId>) -> Orientation {
-    let Some(p) = frame.position(node(a)).expect("validated owner point") else {
+fn orientation(frame: &impl SizelessGeometry, a: Option<NodeId>, b: Option<NodeId>) -> Orientation {
+    let Some(p) = frame.position(node(a)) else {
         return Orientation::None;
     };
-    let Some(q) = frame.position(node(b)).expect("validated owner point") else {
+    let Some(q) = frame.position(node(b)) else {
         return Orientation::None;
     };
     let a = size(frame, a);
@@ -177,7 +194,7 @@ fn crosses(a: Point, b: Point, c: Point, d: Point) -> bool {
     let straddles = |a: f64, b: f64| a == 0. || b == 0. || (a < 0.) != (b < 0.);
     straddles(c_side, d_side) && straddles(a_side, b_side)
 }
-fn overlaps(frame: &OwnerScoreFrame<'_>, id: Option<NodeId>, a: Point, b: Point) -> bool {
+fn overlaps(frame: &impl SizelessGeometry, id: Option<NodeId>, a: Point, b: Point) -> bool {
     let p = point(frame, id);
     let s = size(frame, id);
     let l = p.x;
@@ -194,7 +211,7 @@ fn overlaps(frame: &OwnerScoreFrame<'_>, id: Option<NodeId>, a: Point, b: Point)
     let br = Point { x: r, y: d };
     crosses(tl, tr, a, b) || crosses(tr, br, a, b) || crosses(br, bl, a, b) || crosses(bl, tl, a, b)
 }
-fn center(frame: &OwnerScoreFrame<'_>, id: Option<NodeId>) -> Point {
+fn center(frame: &impl SizelessGeometry, id: Option<NodeId>) -> Point {
     let p = point(frame, id);
     let s = size(frame, id);
     Point {
@@ -202,7 +219,7 @@ fn center(frame: &OwnerScoreFrame<'_>, id: Option<NodeId>) -> Point {
         y: p.y + s.height / 2.,
     }
 }
-pub(super) fn axis_score(frame: &OwnerScoreFrame<'_>, nodes: &[Option<NodeId>]) -> f64 {
+pub(super) fn axis_score(frame: &impl SizelessGeometry, nodes: &[Option<NodeId>]) -> f64 {
     if nodes.len() < 2 {
         return 1.;
     }
@@ -257,7 +274,7 @@ pub(super) fn axis_score(frame: &OwnerScoreFrame<'_>, nodes: &[Option<NodeId>]) 
     0.
 }
 fn axis_aligned(
-    frame: &OwnerScoreFrame<'_>,
+    frame: &impl SizelessGeometry,
     nodes: &[Option<NodeId>],
     reference: Option<NodeId>,
     x_axis: bool,

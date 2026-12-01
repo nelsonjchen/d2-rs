@@ -367,6 +367,10 @@ pub(super) struct SizedOptimizer<'a> {
     /// starting bits (Go's moveExact, with "not moved").
     move_exact: bool,
     position_scratch: Vec<PositionBits>,
+    scoring_view: super::scoring_view::SizedScoringView,
+    /// Lengths of the node being scored, valid while this sweep's polls
+    /// cannot replace its incident or member headers.
+    charge_lens: Option<scoring_work::ScoringChargeLens>,
     /// The candidate loop's mirror state after a successful move-to-best:
     /// the owner-session publication that follows it republishes only what
     /// the move can have changed (movement_adapter::mirror_known).
@@ -596,6 +600,8 @@ impl<'a> SizedOptimizer<'a> {
             memo: Default::default(),
             move_exact: false,
             position_scratch: Vec::new(),
+            scoring_view: super::scoring_view::SizedScoringView::default(),
+            charge_lens: None,
             finished_mirror: None,
             current: None,
             memo_context: false,
@@ -1367,6 +1373,7 @@ impl<'a> SizedOptimizer<'a> {
         guard: Option<&mut OptimizationWorkGuard<'_>>,
         owner_authoritative: bool,
         scorer: Option<&mut super::scoring::SizedEdgeLengthScorer>,
+        view: Option<&super::scoring_view::SizedScoringView>,
         context: super::scoring_context::ScoreContext<'_>,
         frame_validated: Option<&mut bool>,
         known: Option<f64>,
@@ -1394,6 +1401,7 @@ impl<'a> SizedOptimizer<'a> {
                     abductions,
                     true,
                     guard,
+                    self.charge_lens.as_ref(),
                 )?;
             }
             // A score from the memo: the publication and the work charge
@@ -1423,13 +1431,14 @@ impl<'a> SizedOptimizer<'a> {
             }
             let score = |frame: &crate::internal::OwnerScoreFrame<'_>| {
                 if let Some(scorer) = scorer {
-                    scorer.score_owner_routes(
+                    scorer.score_owner_routes_with_view(
                         self.graph,
                         None,
                         frame.owner(),
                         canonical,
                         Some(frame),
                         context,
+                        view,
                     )
                 } else {
                     self.graph.sized_edge_length_with_owner_routes_checked(
@@ -1647,6 +1656,16 @@ impl<'a> SizedOptimizer<'a> {
         } else {
             self.graph.nodes[node.0 as usize].edges.len()
         };
+        // Memo-hit charges still pay this node's edge and member lengths.
+        // Read them once when the sweep's polls cannot replace the headers.
+        self.charge_lens = (reuse_frame_validation && owner_guard.is_some())
+            .then(|| {
+                owner_session.as_deref().and_then(|session| {
+                    let canonical = session.canonical_node(node).ok()?;
+                    scoring_work::ScoringChargeLens::prepare(session.owner(), canonical)
+                })
+            })
+            .flatten();
         let symmetry_cost = self.cell_size * edge_count as f64;
         // Owner scores already use the receiver's ordered Containers sets
         // through the score frame. Workspace-only scores share one local
@@ -1735,6 +1754,7 @@ impl<'a> SizedOptimizer<'a> {
                 owner_guard.as_deref_mut(),
                 owner_authoritative,
                 Some(&mut scorer),
+                None,
                 score_context,
                 reuse_frame_validation.then_some(&mut frame_validated),
                 (known.level >= score_memo::EDGE_LENGTH).then_some(known.score),
@@ -1763,6 +1783,7 @@ impl<'a> SizedOptimizer<'a> {
                         None,
                         true,
                         Some(&mut scorer),
+                        None,
                         score_context,
                         None,
                         None,
@@ -1836,6 +1857,7 @@ impl<'a> SizedOptimizer<'a> {
         }
         .expect("runtime error: invalid memory address or nil pointer dereference");
         let mut best = current;
+        let mut scoring_view = std::mem::take(&mut self.scoring_view);
         let mut movement = if let Some(session) = owner_session.take() {
             Some(
                 session.optimizer_candidate_movement(
@@ -1864,9 +1886,10 @@ impl<'a> SizedOptimizer<'a> {
         });
         if defer_candidate_publication
             && exit_context
-            && let Some(movement) = &movement
+            && let Some(movement) = &mut movement
         {
-            scorer.use_obstruction_sweep(movement.captured_nodes());
+            movement.attach_sized_view(&mut scoring_view);
+            scorer.use_obstruction_sweep();
         }
         if movement
             .as_ref()
@@ -1892,6 +1915,12 @@ impl<'a> SizedOptimizer<'a> {
         } else {
             None
         };
+        // The counted checks between moves see the same live TopLeft. The
+        // movement journal supplies the actual point after each translation.
+        let mut counted_position = Some(current);
+        #[cfg(feature = "diagnostic-traces")]
+        let verify_counted_position = counted_move.is_some()
+            && crate::internal::trace_env_enabled("D2RS_VERIFY_SCORING_VIEW");
         let mut work = CandidateWork::new(points, current, self.fixed_origin);
         for (point_index, &point) in points.iter().enumerate() {
             #[cfg(feature = "diagnostic-traces")]
@@ -1912,15 +1941,24 @@ impl<'a> SizedOptimizer<'a> {
             }
             let can_move = if point == current {
                 true
-            } else if let Some(session) = movement.as_mut().map(|m| m.session()) {
+            } else if let Some(movement) = movement.as_mut() {
                 let guard = owner_guard
                     .as_deref_mut()
                     .expect("owner candidate movement guard");
                 let counted = counted_move.and_then(|(canonical, full_scan)| {
+                    #[cfg(feature = "diagnostic-traces")]
+                    if verify_counted_position {
+                        assert_eq!(
+                            position_bits(counted_position),
+                            position_bits(movement.session_ref().owner().position(canonical)),
+                            "counted candidate TopLeft differs from the live owner",
+                        );
+                    }
                     let answer = self.spatial_index.counted_can_move(
-                        session.owner(),
+                        movement.session_ref().owner(),
                         canonical,
                         point,
+                        counted_position,
                         self.cell_size,
                         full_scan,
                     );
@@ -1934,6 +1972,7 @@ impl<'a> SizedOptimizer<'a> {
                     work.add(units);
                     movable
                 } else {
+                    let session = movement.session();
                     let canonical = if let Some((canonical, _)) = counted_move {
                         work.flush(
                             &mut self.spatial_index,
@@ -2008,6 +2047,9 @@ impl<'a> SizedOptimizer<'a> {
                     )?;
                 }
                 movement.move_abs(point, guard)?;
+                if counted_move.is_some() {
+                    counted_position = movement.root_position();
+                }
                 if !defer_candidate_publication {
                     movement_adapter::mirror_known(
                         self.graph,
@@ -2026,9 +2068,13 @@ impl<'a> SizedOptimizer<'a> {
             let mut known = score_memo::Slot::default();
             let mut key = None;
             if let Some(costs) = memo_costs
-                && let Some(movement) = movement.as_mut()
+                && let Some(movement) = movement.as_ref()
             {
-                key = Self::memo_key(movement.session(), node);
+                key = position_bits(if counted_move.is_some() {
+                    counted_position
+                } else {
+                    movement.root_position()
+                });
                 if let Some((x, y)) = key {
                     known = self.memo.lookup(node, x, y, costs);
                 }
@@ -2049,13 +2095,18 @@ impl<'a> SizedOptimizer<'a> {
             if known_score.is_none() && discardable && exit_context {
                 scorer.arm_exit(symmetry_cost, least);
             }
+            let (mut session, view) = movement.as_mut().map_or((None, None), |movement| {
+                let (session, view) = movement.sized_score_inputs();
+                (Some(session), view)
+            });
             let scored = self.candidate_edge_length(
                 node,
                 obstruction_cache.as_deref(),
-                &mut movement.as_mut().map(|m| m.session()),
+                &mut session,
                 owner_guard.as_deref_mut(),
                 owner_authoritative,
                 Some(&mut scorer),
+                view,
                 score_context,
                 reuse_frame_validation.then_some(&mut frame_validated),
                 known_score,
@@ -2078,13 +2129,18 @@ impl<'a> SizedOptimizer<'a> {
                     self.quiet.count("memo-miss");
                 }
                 if quiet::verify() && (partial || known_score.is_some()) {
+                    let (mut session, view) = movement.as_mut().map_or((None, None), |movement| {
+                        let (session, view) = movement.sized_score_inputs();
+                        (Some(session), view)
+                    });
                     let fresh = self.candidate_edge_length(
                         node,
                         obstruction_cache.as_deref(),
-                        &mut movement.as_mut().map(|m| m.session()),
+                        &mut session,
                         None,
                         owner_authoritative,
                         Some(&mut scorer),
+                        view,
                         score_context,
                         None,
                         None,
@@ -2133,13 +2189,9 @@ impl<'a> SizedOptimizer<'a> {
             // (not an early-exit partial sum or a lower bound).
             let at_current = record_current && point == current;
             if at_current && !exited && !lower_bound_hit {
-                let position = movement.as_mut().and_then(|movement| {
-                    let session = movement.session();
-                    session
-                        .canonical_node(node)
-                        .ok()
-                        .and_then(|canonical| session.owner().position(canonical))
-                });
+                let position = movement
+                    .as_ref()
+                    .and_then(|movement| movement.root_position());
                 CurrentScore::record(
                     &mut self.current,
                     self.graph,
@@ -2244,13 +2296,9 @@ impl<'a> SizedOptimizer<'a> {
                 (column_crossing, symmetry)
             };
             if at_current && !exited && !lower_bound_hit {
-                let position = movement.as_mut().and_then(|movement| {
-                    let session = movement.session();
-                    session
-                        .canonical_node(node)
-                        .ok()
-                        .and_then(|canonical| session.owner().position(canonical))
-                });
+                let position = movement
+                    .as_ref()
+                    .and_then(|movement| movement.root_position());
                 CurrentScore::record(
                     &mut self.current,
                     self.graph,
@@ -2293,17 +2341,8 @@ impl<'a> SizedOptimizer<'a> {
                 {
                     continue;
                 }
-                let candidate_box = if let Some(movement) = movement.as_mut() {
-                    let session = movement.session();
-                    let canonical = session
-                        .canonical_node(node)
-                        .map_err(|e| OptimizationError::Invalid(e.to_string()))?;
-                    Rect {
-                        origin: session.owner().position(canonical).expect(
-                            "runtime error: invalid memory address or nil pointer dereference",
-                        ),
-                        size: session.owner().nodes[canonical.0 as usize].rect.size,
-                    }
+                let candidate_box = if let Some(movement) = movement.as_ref() {
+                    movement.root_box()
                 } else {
                     Rect {
                         origin: self.graph.position(node).unwrap_or(point),
@@ -2474,12 +2513,8 @@ impl<'a> SizedOptimizer<'a> {
                 best != current,
             );
         }
-        let changed = if let Some(movement) = movement.as_mut() {
-            let session = movement.session();
-            let canonical = session
-                .canonical_node(node)
-                .map_err(|e| OptimizationError::Invalid(e.to_string()))?;
-            session.owner().position(canonical) != Some(current)
+        let changed = if let Some(movement) = movement.as_ref() {
+            movement.root_position() != Some(current)
         } else {
             best != current
         };
@@ -2502,9 +2537,11 @@ impl<'a> SizedOptimizer<'a> {
             );
         }
         self.position_scratch = start_positions;
-        if let Some(movement) = movement {
+        if let Some(movement) = movement.take() {
             movement.commit();
         }
+        drop(movement);
+        self.scoring_view = scoring_view;
         self.finished_mirror = mirror_complete;
         Ok(changed)
     }
@@ -2521,6 +2558,7 @@ impl<'a> SizedOptimizer<'a> {
             owner_session,
             None,
             false,
+            None,
             None,
             super::scoring_context::ScoreContext::none(),
             None,
@@ -2586,6 +2624,7 @@ impl<'a> SizedOptimizer<'a> {
                 owner_session,
                 None,
                 true,
+                None,
                 None,
                 super::scoring_context::ScoreContext::none(),
                 None,

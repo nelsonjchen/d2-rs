@@ -14,6 +14,7 @@ use super::occupied::OccupiedPointMap;
 use super::owner_sizeless_constructor::{OwnerOptimizerRng, OwnerSizelessOptimizer};
 use super::scoring::OwnerSizelessEdgeLengthScorer;
 use super::scoring_context::ScoreContext;
+use super::scoring_view::ScoringView;
 use super::{ArenaGraph, NodeId, OwnerScoreSession, Point};
 use std::sync::Arc;
 
@@ -106,7 +107,7 @@ pub(super) fn search_owner_node_to_best<P>(
     guard: &mut OptimizationWorkGuard<'_>,
 ) -> Result<bool, OptimizationError> {
     search_owner_node_to_best_admitted(
-        workspace, node, points, read_point, session, context, guard, None,
+        workspace, node, points, read_point, session, context, guard, None, None,
     )
 }
 
@@ -182,6 +183,7 @@ pub(super) fn search_owner_node_to_best_admitted<P>(
     context: &dyn Context,
     guard: &mut OptimizationWorkGuard<'_>,
     mut admission: Option<&mut Option<SizelessAdmission>>,
+    scoring_view: Option<&mut ScoringView>,
 ) -> Result<bool, OptimizationError> {
     #[cfg(feature = "diagnostic-traces")]
     crate::internal::call_counts::count!(SizelessMove);
@@ -215,7 +217,8 @@ pub(super) fn search_owner_node_to_best_admitted<P>(
         }
         let mut best_distance = f64::INFINITY;
         let mut best = current;
-        let mut movement = session.optimizer_candidate_movement(node, guard)?;
+        let mut movement =
+            session.optimizer_candidate_movement_with_view(node, guard, scoring_view)?;
         for point in points {
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(SizelessMovePosition);
@@ -255,8 +258,7 @@ pub(super) fn search_owner_node_to_best_admitted<P>(
             #[cfg(not(feature = "diagnostic-traces"))]
             guard.add_product(edges, nodes)?;
             let distance = movement
-                .session()
-                .score_sizeless_owner(&mut scorer.0, workspace, ScoreContext::new(context))
+                .score_sizeless(&mut scorer.0, workspace, ScoreContext::new(context))
                 .map_err(optimizer_scoring_error)?;
             #[cfg(feature = "diagnostic-traces")]
             if crate::internal::trace_env_enabled("TALA_TRACE_SIZELESS_SCORE") {
@@ -390,6 +392,7 @@ pub(super) struct SizelessOptimizer<'a> {
     occupied: OccupiedPointMap,
     rng: OwnerOptimizerRng,
     owner_optimizer: Option<OwnerSizelessOptimizer>,
+    scoring_view: Option<ScoringView>,
     materialized_owner_points: Vec<NodeId>,
     materialized_owner_incidents: Vec<NodeId>,
 }
@@ -667,6 +670,7 @@ impl<'a> SizelessOptimizer<'a> {
             occupied,
             rng: OwnerOptimizerRng::new(rng),
             owner_optimizer: None,
+            scoring_view: None,
             materialized_owner_points: Vec::new(),
             materialized_owner_incidents: Vec::new(),
         };
@@ -726,18 +730,31 @@ impl<'a> SizelessOptimizer<'a> {
                 .map_err(|e| OptimizationError::Invalid(e.to_string()))?,
             );
         }
+        // Keep the view across annealing iterations. Compaction has its own
+        // geometry journal, so a real compaction ends the view's lifetime.
+        // Taking it here also discards it on errors or unwind from the pass.
+        let mut view = self.scoring_view.take();
+        if context.stable_sized_owner() {
+            view.get_or_insert_with(|| ScoringView::new(session.owner()));
+        } else {
+            view = None;
+        }
         let result = self
             .owner_optimizer
             .as_ref()
             .unwrap()
-            .optimize_with_limit(
+            .optimize_with_limit_and_view(
                 self.graph,
                 session,
                 context,
                 temperature,
                 limits::MAX_OPTIMIZATION_WORK_UNITS,
+                view.as_mut(),
             )
             .map_err(|e| OptimizationError::Invalid(e.to_string()));
+        if result.is_ok() {
+            self.scoring_view = view;
+        }
         refresh_owner_candidate_positions(
             self.graph,
             session.owner(),
@@ -747,6 +764,7 @@ impl<'a> SizelessOptimizer<'a> {
     }
 
     pub(super) fn release_owner_geometry(&mut self, session: &mut OwnerScoreSession<'_>) {
+        self.scoring_view = None;
         for node in self.materialized_owner_points.drain(..) {
             session
                 .owner_mut()
@@ -765,6 +783,7 @@ impl<'a> SizelessOptimizer<'a> {
         factor: f64,
         session: &mut OwnerScoreSession<'_>,
     ) -> Result<(), OptimizationError> {
+        self.scoring_view = None;
         // The dense transport can retain master-arena indices in its topology.
         // Validate and snapshot the actual selected SplitSubgraphs owner, while
         // keeping numerical work in its explicit local member mapping.
@@ -2484,6 +2503,7 @@ mod tests {
             occupied: OccupiedPointMap::new(),
             rng: OwnerOptimizerRng::new(GoRng::new(1)),
             owner_optimizer: None,
+            scoring_view: None,
             materialized_owner_points: Vec::new(),
             materialized_owner_incidents: Vec::new(),
         };

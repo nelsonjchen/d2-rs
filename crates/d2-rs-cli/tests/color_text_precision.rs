@@ -88,14 +88,16 @@ fn paged_default_ignorable_uses_system_fallback_after_bundled_fonts() {
     // Pinned d2cli.newFontFallbackOptions chains d2fonts' bundled resolver to
     // SystemFallbackResolver for PDF/PPTX as well as GIF. ZWJ keeps no ink or
     // advance, while Arabic alef must come from the pinned DejaVu Sans face.
-    // The Linux amd64 v0.10.0 release captures use the account "nelson" and
+    // The Linux amd64 v0.10.1 release captures use the account "nelson" and
     // the numeric release version in PPTX metadata (d2cli/main.go:675–687).
+    // PDF CreationDate is wall-clock in that binary, so these PDF digests are
+    // the v0.10.1 bytes with CreationDate/ModDate replaced by SOURCE_DATE_EPOCH.
     let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts");
     for (source, format, expected) in [
         (
             "e\u{200d}ا\n",
             "pdf",
-            "6cc0d5da3a5a747e68b92543c85c321496f734a8df13319e057d0eacea9cd368",
+            "62447ca5afdb810e58ca2e693790f4a312c927d47ead9ebd783fc294f7ff7db0",
         ),
         (
             "e\u{200d}ا\n",
@@ -105,12 +107,12 @@ fn paged_default_ignorable_uses_system_fallback_after_bundled_fonts() {
         (
             "a -> b: e\u{200d}ا\n",
             "pdf",
-            "beb2ca08612a849ced146573d98f24ddba2e9f83e0cecb2d0460ee9992d6ad54",
+            "7a8a7b7b9714c6dfa7639c7fb0b8a6e024c714bf0a846891f25299a3fbecd87e",
         ),
         (
             "a -> b: e\u{200d}ا\n",
             "pptx",
-            "0f1a7816d61753ceee8ce9ccbe60af77f55c011d6ccd24b7d87e9c1ee2f2e3d5",
+            "ad1e8da56d6aed8cc55e7680301a50edeb53002b1267b1bb350e44f6023d7f7b",
         ),
     ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))

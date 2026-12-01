@@ -2,7 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! D2 v0.9.0 placementcost/geometry.go cancellation and its 64-item interval.
+//! D2 v0.10.1 placementcost/poll.go cancellation and its 64-item interval.
+//! A nil Done channel calls `error` at every poll. A Done channel is sampled
+//! every 64 checks; `entry` always samples. Uncanceled results do not depend
+//! on polling.
 
 use super::limits::{Context, Error};
 
@@ -10,6 +13,9 @@ use super::limits::{Context, Error};
 pub(super) struct ScoreContext<'a> {
     context: Option<&'a dyn Context>,
     preparation_polls: Option<&'a std::cell::Cell<usize>>,
+    /// Go `scoringPoll.done != nil`, captured once. The channel itself is
+    /// re-read only on a sample.
+    sample_done: bool,
 }
 
 impl<'a> ScoreContext<'a> {
@@ -17,6 +23,7 @@ impl<'a> ScoreContext<'a> {
         Self {
             context: Some(context),
             preparation_polls: None,
+            sample_done: context.done().is_some(),
         }
     }
 
@@ -26,6 +33,7 @@ impl<'a> ScoreContext<'a> {
         Self {
             context: None,
             preparation_polls: None,
+            sample_done: false,
         }
     }
 
@@ -36,6 +44,7 @@ impl<'a> ScoreContext<'a> {
         ScoreContext {
             context: self.context,
             preparation_polls: Some(polls),
+            sample_done: self.sample_done,
         }
     }
 
@@ -56,9 +65,32 @@ impl<'a> ScoreContext<'a> {
         }
     }
 
+    /// One polling point. A nil Done channel calls `error` every time; a
+    /// Done channel samples every [`SCORING_SAMPLE_INTERVAL`] checks
+    /// (`scoringPoll.check`).
     #[inline]
     pub(super) fn check(self) -> Result<(), Error> {
         self.count_poll();
+        if !done_channel_due(self.sample_done) {
+            return Ok(());
+        }
+        self.poll_error()
+    }
+
+    /// The polling point at the start of a top-level scoring call. It always
+    /// observes cancellation and resets the Done-channel sample window
+    /// (`scoringPoll.entry`).
+    #[inline]
+    pub(super) fn entry(self) -> Result<(), Error> {
+        self.count_poll();
+        if self.sample_done {
+            reset_done_sample();
+        }
+        self.poll_error()
+    }
+
+    #[inline]
+    fn poll_error(self) -> Result<(), Error> {
         if let Some(cause) = self.context.and_then(Context::error) {
             return Err(Error::Context {
                 location: "EdgeLength".into(),
@@ -69,9 +101,27 @@ impl<'a> ScoreContext<'a> {
     }
 
     /// Exclusive source callback dispatch, with no frame or field lock held.
-    /// Diagnostic owner access is compiled out of ordinary builds.
+    /// Diagnostic owner access is compiled out of ordinary builds. Done-channel
+    /// sampling matches `check`.
     pub(super) fn check_with_owner(self, owner: &mut super::ArenaGraph) -> Result<(), Error> {
         self.count_poll();
+        if !done_channel_due(self.sample_done) {
+            return Ok(());
+        }
+        self.poll_error_with_owner(owner)
+    }
+
+    /// `scoringPoll.entry` for an owner-mutating poll. Always observes, and
+    /// resets the Done-channel window.
+    pub(super) fn entry_with_owner(self, owner: &mut super::ArenaGraph) -> Result<(), Error> {
+        self.count_poll();
+        if self.sample_done {
+            reset_done_sample();
+        }
+        self.poll_error_with_owner(owner)
+    }
+
+    fn poll_error_with_owner(self, owner: &mut super::ArenaGraph) -> Result<(), Error> {
         #[cfg(feature = "diagnostic-traces")]
         let cause = self
             .context
@@ -143,6 +193,39 @@ impl<'a> ScoreContext<'a> {
     }
 }
 
+/// Go `scoringSampleInterval`: a Done-channel context may pass this many
+/// checks between channel samples.
+const SCORING_SAMPLE_INTERVAL: u32 = 64;
+
+std::thread_local! {
+    /// Checks since the last Done-channel sample on this thread. A scoring
+    /// poll belongs to one goroutine; nested evaluations share the window the
+    /// way one `scoringPoll` does.
+    static SCORING_SAMPLE_PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn done_channel_due(sample_done: bool) -> bool {
+    if !sample_done {
+        return true;
+    }
+    SCORING_SAMPLE_PENDING.with(|pending| {
+        let next = pending.get() + 1;
+        if next < SCORING_SAMPLE_INTERVAL {
+            pending.set(next);
+            false
+        } else {
+            pending.set(0);
+            true
+        }
+    })
+}
+
+#[inline]
+fn reset_done_sample() {
+    SCORING_SAMPLE_PENDING.with(|pending| pending.set(0));
+}
+
 // All diagnostic arguments disappear at compile time. Every real error poll
 // keeps the same EdgeLength prefix, including polling on a nil Done channel.
 macro_rules! score_poll {
@@ -153,6 +236,15 @@ macro_rules! score_poll {
     }};
 }
 pub(super) use score_poll;
+
+macro_rules! score_entry {
+    ($context:expr, $graph:expr, $site:expr, $node:expr, $iteration:expr) => {{
+        #[cfg(feature = "diagnostic-traces")]
+        $context.observe($graph, $site, $node, $iteration);
+        $context.entry()
+    }};
+}
+pub(super) use score_entry;
 
 macro_rules! score_interval {
     ($context:expr, $graph:expr, $site:expr, $node:expr, $iteration:expr) => {{
@@ -232,6 +324,80 @@ mod tests {
             "EdgeLength: context canceled"
         );
         assert_eq!(context.polls.get(), 1);
+        assert_eq!(
+            ScoreContext::new(&context).entry().unwrap_err().to_string(),
+            "EdgeLength: context canceled"
+        );
+        assert_eq!(context.polls.get(), 2);
         assert_eq!(ScoreContext::none().check(), Ok(()));
+        assert_eq!(ScoreContext::none().entry(), Ok(()));
+    }
+
+    #[test]
+    fn done_channel_samples_every_sixty_fourth_check_and_entry_always_samples() {
+        struct DoneContext {
+            polls: Cell<usize>,
+            canceled: Cell<bool>,
+        }
+        impl Context for DoneContext {
+            fn done(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn error(&self) -> Option<super::super::limits::ContextError> {
+                self.polls.set(self.polls.get() + 1);
+                self.canceled
+                    .get()
+                    .then_some(super::super::limits::ContextError::Cancelled)
+            }
+        }
+        let context = DoneContext {
+            polls: Cell::new(0),
+            canceled: Cell::new(false),
+        };
+        let checked = ScoreContext::new(&context);
+        checked.entry().unwrap();
+        assert_eq!(context.polls.get(), 1);
+        for _ in 0..63 {
+            checked.check().unwrap();
+        }
+        assert_eq!(context.polls.get(), 1);
+        checked.check().unwrap();
+        assert_eq!(context.polls.get(), 2);
+
+        let replay = Cell::new(0);
+        checked.counted(&replay).check().unwrap();
+        assert_eq!(replay.get(), 1, "a skipped sample still counts for replay");
+        assert_eq!(context.polls.get(), 2);
+
+        checked.entry().unwrap();
+        assert_eq!(context.polls.get(), 3);
+        context.canceled.set(true);
+        for _ in 0..63 {
+            checked
+                .check()
+                .expect("a canceled Done channel is not observed inside the window");
+        }
+        assert_eq!(
+            checked.check().unwrap_err().to_string(),
+            "EdgeLength: context canceled"
+        );
+
+        context.canceled.set(false);
+        checked.entry().unwrap();
+        let mut owner = super::super::ArenaGraph::from_input(&crate::Graph::default());
+        let before = context.polls.get();
+        for _ in 0..63 {
+            checked.check_with_owner(&mut owner).unwrap();
+        }
+        assert_eq!(context.polls.get(), before);
+        checked.check_with_owner(&mut owner).unwrap();
+        assert_eq!(context.polls.get(), before + 1);
+        let after_owner = context.polls.get();
+        checked.entry_with_owner(&mut owner).unwrap();
+        assert_eq!(context.polls.get(), after_owner + 1);
+        for _ in 0..63 {
+            checked.check().unwrap();
+        }
+        assert_eq!(context.polls.get(), after_owner + 1);
     }
 }

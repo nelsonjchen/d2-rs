@@ -9,6 +9,7 @@
 //! and folds all terms in graph order to preserve the scorer's rounding.
 
 use super::scoring::{SymmetryObstructionBounds, SymmetryWorkspace};
+use super::scoring_view::GlobalLengthKeyView;
 use super::{
     ArenaGraph, ClusterArrangement, EdgeId, NodeId, Orientation, ShapeKind, TopologyVessel,
 };
@@ -29,6 +30,7 @@ pub(super) fn enabled() -> bool {
 #[derive(Default)]
 pub(super) struct EdgeLengthSession {
     base: Option<Box<Base>>,
+    key: GlobalLengthKeyView,
     trial: TrialPlan,
     symmetry_trial: Vec<Option<f64>>,
 }
@@ -70,7 +72,7 @@ impl EdgeLengthSession {
             self.base = None;
             return None;
         }
-        let state = graph.restored_direction_score_key()?;
+        let state = self.key.key(graph)?;
         let cached = graph.cost_cache.lookup_edge_length(state);
         if !rebase && cached.is_some() {
             #[cfg(feature = "diagnostic-traces")]
@@ -83,7 +85,8 @@ impl EdgeLengthSession {
             .as_ref()
             .filter(|base| base.matches_scoring_state(graph));
         let computed = if rebase {
-            if let Some(base) = base.filter(|base| base.geometry_unchanged(graph)) {
+            if let Some(base) = base.filter(|base| base.geometry_unchanged(graph, Some(&self.key)))
+            {
                 #[cfg(feature = "diagnostic-traces")]
                 crate::internal::call_counts::count!(GlobalSessionBaseReuse);
                 base.score
@@ -101,7 +104,7 @@ impl EdgeLengthSession {
             }
         } else {
             let base = base?;
-            base.plan_trial(graph, &mut self.trial);
+            base.plan_trial(graph, Some(&self.key), &mut self.trial);
             let symmetry = base.units.as_ref().expect("scoring session symmetry units");
             self.symmetry_trial.clear();
             self.symmetry_trial.extend(
@@ -512,49 +515,66 @@ pub(super) fn record_symmetry_box(
 #[derive(Clone, Copy)]
 struct SlotGeometry {
     active: (Option<Point>, Size),
-    bound: (Option<Point>, Size),
+    bound_position: Option<Point>,
     raw: (Option<Point>, Size),
     herd: Option<(Orientation, u64)>,
 }
 
 impl SlotGeometry {
-    fn capture(graph: &ArenaGraph, node: NodeId) -> Self {
+    fn capture(graph: &ArenaGraph, node: NodeId, key: Option<&GlobalLengthKeyView>) -> Self {
         let record = &graph.nodes[node.0 as usize];
-        Self {
-            active: (
+        let cached = key.and_then(|key| key.active_box(node));
+        let positions_are_bound = key.is_some_and(GlobalLengthKeyView::positions_are_bound);
+        let bound_position = match cached {
+            Some((position, _)) if positions_are_bound => Some(position),
+            _ => graph.position(node),
+        };
+        let active = match cached {
+            Some((position, size)) => (Some(position), size),
+            None if positions_are_bound => (bound_position, record.rect.size),
+            None => (
                 graph.active_node_position(node),
                 graph.active_node_size(node),
             ),
-            bound: (graph.position(node), record.rect.size),
+        };
+        let result = Self {
+            active,
+            bound_position,
             raw: (record.position, record.rect.size),
             herd: graph
                 .herd_assignment_snapshot(node)
                 .map(|herd| (herd.orientation, herd.value.to_bits())),
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        if key.is_some_and(GlobalLengthKeyView::verify_geometry) {
+            assert!(
+                result.same_bits(&Self::capture(graph, node, None)),
+                "whole-graph scoring view geometry for {node:?}"
+            );
+            crate::internal::call_counts::count!(ScoringViewGlobalGeometryVerified);
         }
+        result
     }
 
-    fn same_bits(self, other: Self) -> bool {
-        let bits = |(position, size): (Option<Point>, Size)| {
-            (
-                box_bits(position, size),
-                size.width.to_bits(),
-                size.height.to_bits(),
-            )
-        };
-        bits(self.active) == bits(other.active)
-            && bits(self.bound) == bits(other.bound)
-            && bits(self.raw) == bits(other.raw)
+    fn same_bits(&self, other: &Self) -> bool {
+        let point_bits = |position: Option<Point>| position.map(|p| (p.x.to_bits(), p.y.to_bits()));
+        let size_bits = |size: Size| (size.width.to_bits(), size.height.to_bits());
+        point_bits(self.active.0) == point_bits(other.active.0)
+            && size_bits(self.active.1) == size_bits(other.active.1)
+            && point_bits(self.bound_position) == point_bits(other.bound_position)
+            && point_bits(self.raw.0) == point_bits(other.raw.0)
+            && size_bits(self.raw.1) == size_bits(other.raw.1)
             && self.herd == other.herd
     }
 
-    fn intersects(self, bounds: SymmetryObstructionBounds) -> bool {
+    fn intersects(&self, bounds: SymmetryObstructionBounds) -> bool {
         // The projected symmetry scan can pair a sibling's bound position
         // with its active vessel size.
         [
             self.active,
-            self.bound,
+            (self.bound_position, self.raw.1),
             self.raw,
-            (self.bound.0, self.active.1),
+            (self.bound_position, self.active.1),
         ]
         .into_iter()
         .any(|(position, size)| position.is_some() && !bounds.excludes(position, size))
@@ -563,7 +583,7 @@ impl SlotGeometry {
 
 fn slot_geometry(graph: &ArenaGraph) -> Vec<SlotGeometry> {
     (0..graph.nodes.len())
-        .map(|index| SlotGeometry::capture(graph, NodeId(index as u32)))
+        .map(|index| SlotGeometry::capture(graph, NodeId(index as u32), None))
         .collect()
 }
 
@@ -689,7 +709,7 @@ pub(super) fn base(graph: &ArenaGraph, score: f64) {
         let reusable = base.as_ref().is_some_and(|base| {
             base.matches_scoring_state(graph)
                 && base.score.to_bits() == score.to_bits()
-                && base.geometry_unchanged(graph)
+                && base.geometry_unchanged(graph, None)
         });
         stats.bases_reused += u64::from(reusable);
         reusable
@@ -889,15 +909,15 @@ impl Base {
         }
     }
 
-    fn geometry_unchanged(&self, graph: &ArenaGraph) -> bool {
+    fn geometry_unchanged(&self, graph: &ArenaGraph, key: Option<&GlobalLengthKeyView>) -> bool {
         ((self.retained_terms.is_empty()
             && self
                 .units
                 .as_ref()
                 .is_none_or(|units| units.always_dirty.is_empty()))
             || self.abductions_generation == graph.sized_edge_abductions.generation())
-            && self.slots.iter().enumerate().all(|(index, &before)| {
-                before.same_bits(SlotGeometry::capture(graph, NodeId(index as u32)))
+            && self.slots.iter().enumerate().all(|(index, before)| {
+                before.same_bits(&SlotGeometry::capture(graph, NodeId(index as u32), key))
             })
             && self
                 .nodes
@@ -1107,13 +1127,18 @@ pub(super) fn plan_trial(graph: &ArenaGraph) -> Option<TrialPlan> {
             return None;
         }
         let mut plan = TrialPlan::default();
-        base.plan_trial(graph, &mut plan);
+        base.plan_trial(graph, None, &mut plan);
         Some(plan)
     })
 }
 
 impl Base {
-    fn plan_trial(&self, graph: &ArenaGraph, plan: &mut TrialPlan) {
+    fn plan_trial(
+        &self,
+        graph: &ArenaGraph,
+        key: Option<&GlobalLengthKeyView>,
+        plan: &mut TrialPlan,
+    ) {
         plan.terms.clone_from(&self.always_dirty);
         if let Some(units) = &self.units {
             plan.dirty_units.clear();
@@ -1130,9 +1155,9 @@ impl Base {
                 plan.terms[term].length = true;
             }
         }
-        for (slot, &before) in self.slots.iter().enumerate() {
-            let after = SlotGeometry::capture(graph, NodeId(slot as u32));
-            if before.same_bits(after) {
+        for (slot, before) in self.slots.iter().enumerate() {
+            let after = SlotGeometry::capture(graph, NodeId(slot as u32), key);
+            if before.same_bits(&after) {
                 continue;
             }
             for &term in self.topology.by_slot[slot]

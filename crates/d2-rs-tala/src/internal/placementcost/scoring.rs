@@ -13,7 +13,8 @@ use super::edge_length_session::{
     record_route_scan, record_route_scope, record_symmetry_box, record_symmetry_scan,
     record_unresolved_length_read, score_symmetry_unit,
 };
-use super::scoring_context::{ScoreContext, score_interval, score_poll};
+use super::scoring_context::{ScoreContext, score_entry, score_interval, score_poll};
+use super::scoring_view::{ScoringView, SizedScoringBox, SizedScoringPosition, SizedScoringView};
 use super::*;
 use crate::internal::limits;
 
@@ -89,6 +90,193 @@ struct OwnerSizelessPreparation {
     direction: Orientation,
     direction_factor: f64,
     checks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SizelessEdgeTerm {
+    adjacent: NodeId,
+    first: NodeId,
+    last: NodeId,
+    from_node: bool,
+    one_arrow: bool,
+    clustered: bool,
+    penalize: bool,
+}
+
+fn sizeless_direction_cost(
+    first: Point,
+    second: Point,
+    prepared: &OwnerSizelessPreparation,
+    from_node: bool,
+    one_arrow: bool,
+    clustered: bool,
+) -> f64 {
+    let OwnerSizelessPreparation {
+        direction,
+        direction_factor: factor,
+        ..
+    } = *prepared;
+    let mut used = if first.y < second.y {
+        if first.x < second.x {
+            Orientation::TopLeft
+        } else if second.x < first.x {
+            Orientation::TopRight
+        } else {
+            Orientation::Top
+        }
+    } else if second.y < first.y {
+        if first.x < second.x {
+            Orientation::BottomLeft
+        } else if second.x < first.x {
+            Orientation::BottomRight
+        } else {
+            Orientation::Bottom
+        }
+    } else if second.x < first.x {
+        Orientation::Right
+    } else if first.x < second.x {
+        Orientation::Left
+    } else {
+        Orientation::None
+    };
+    if from_node {
+        used = used.opposite();
+    }
+    if clustered {
+        used = match (direction, used) {
+            (Orientation::Left, Orientation::TopLeft | Orientation::BottomLeft) => {
+                Orientation::Left
+            }
+            (Orientation::Right, Orientation::TopRight | Orientation::BottomRight) => {
+                Orientation::Right
+            }
+            (Orientation::Top, Orientation::TopLeft | Orientation::TopRight) => Orientation::Top,
+            (Orientation::Bottom, Orientation::BottomLeft | Orientation::BottomRight) => {
+                Orientation::Bottom
+            }
+            _ => used,
+        };
+    }
+    let mut delta = f64::from(compass_delta(direction.compass(), used.compass())).abs();
+    if !one_arrow {
+        delta = 0.1 * delta + 0.9 * compass_axis_delta(direction.compass(), used.compass()).abs();
+    }
+    // Source multiplication order, with false-size baseCost=1.
+    factor * delta * 1.0 * 0.25
+}
+
+fn live_sizeless_edge_term(
+    frame: &OwnerScoreFrame<'_>,
+    prepared: &OwnerSizelessPreparation,
+    direction_penalty: bool,
+    index: usize,
+    edge: Option<EdgeId>,
+) -> Result<Option<(f64, SizelessEdgeTerm)>, limits::Error> {
+    let node = prepared.topology.node;
+    let edge_id = edge.expect("runtime error: invalid memory address or nil pointer dereference");
+    let edge = frame.edge(edge_id).map_err(owner_score_error)?;
+    let from = frame
+        .owner()
+        .owner_edge_endpoint(edge_id, false)
+        .map_err(owner_score_error)?;
+    let adjacent = if from == Some(node) {
+        frame
+            .owner()
+            .owner_edge_endpoint(edge_id, true)
+            .map_err(owner_score_error)?
+    } else {
+        from
+    };
+    let adjacent =
+        adjacent.expect("runtime error: invalid memory address or nil pointer dereference");
+    // Source skips a nil adjacent before any meaningful read of the
+    // receiver TopLeft. Thus a nil isolated receiver scores zero.
+    let Some(second) = frame.position(adjacent).map_err(owner_score_error)? else {
+        return Ok(None);
+    };
+    let replacement = prepared.adjacent[index];
+    let replacement =
+        replacement.expect("runtime error: invalid memory address or nil pointer dereference");
+    let cluster = frame
+        .owner()
+        .owner_node_group_vessel(node, super::owner_groups::OwnerGroupKind::Cluster)
+        .map_err(owner_score_error)?;
+    let adjacent_cluster = frame
+        .owner()
+        .owner_node_group_vessel(replacement, super::owner_groups::OwnerGroupKind::Cluster)
+        .map_err(owner_score_error)?;
+    let (first, last) = if let Some(vessel) = cluster {
+        (vessel, Some(replacement))
+    } else if let Some(vessel) = adjacent_cluster {
+        (vessel, Some(node))
+    } else {
+        (Some(node), Some(replacement))
+    };
+    let mut distance = super::owner_sizeless_geometry::placement_distance(frame, first, last);
+    distance = super::owner_median::source_math_max(distance, 0.0);
+    let one_arrow = edge.source_arrow != edge.target_arrow;
+    let clustered = cluster.is_some() || adjacent_cluster.is_some();
+    let penalize = direction_penalty
+        && (one_arrow
+            || frame
+                .outer_direction_is_set(node, adjacent)
+                .map_err(owner_score_error)?);
+    let mut from_node = false;
+    if penalize {
+        let first = frame
+            .position(node)
+            .map_err(owner_score_error)?
+            .expect("runtime error: invalid memory address or nil pointer dereference");
+        let from = if edge.source_arrow && !edge.target_arrow {
+            frame
+                .owner()
+                .owner_edge_endpoint(edge_id, true)
+                .map_err(owner_score_error)?
+        } else {
+            from
+        };
+        from_node = from == Some(node);
+        distance +=
+            sizeless_direction_cost(first, second, prepared, from_node, one_arrow, clustered);
+    }
+    Ok(Some((
+        distance,
+        SizelessEdgeTerm {
+            adjacent,
+            first: first.expect("scored first endpoint"),
+            last: last.expect("scored last endpoint"),
+            from_node,
+            one_arrow,
+            clustered,
+            penalize,
+        },
+    )))
+}
+
+impl SizelessEdgeTerm {
+    fn score(self, view: &ScoringView, prepared: &OwnerSizelessPreparation) -> Option<f64> {
+        let second = view.position(self.adjacent)?;
+        let mut distance = super::owner_sizeless_geometry::placement_distance(
+            view,
+            Some(self.first),
+            Some(self.last),
+        );
+        distance = super::owner_median::source_math_max(distance, 0.0);
+        if self.penalize {
+            let first = view
+                .position(prepared.topology.node)
+                .expect("runtime error: invalid memory address or nil pointer dereference");
+            distance += sizeless_direction_cost(
+                first,
+                second,
+                prepared,
+                self.from_node,
+                self.one_arrow,
+                self.clustered,
+            );
+        }
+        Some(distance)
+    }
 }
 
 /// Source edge_length_scorer.go22–90: one lazy, mutable scorer per movement
@@ -184,6 +372,19 @@ impl OwnerSizelessAccess<'_, '_> {
             }
         }
     }
+    fn entry(&mut self, context: ScoreContext<'_>) -> Result<(), limits::Error> {
+        match self {
+            Self::Borrowed(_) => context.entry(),
+            Self::Exclusive {
+                owner, validated, ..
+            } => {
+                if !context.stable_owner() {
+                    validated.set(false);
+                }
+                context.entry_with_owner(owner)
+            }
+        }
+    }
     #[cfg(feature = "diagnostic-traces")]
     fn observe(
         &self,
@@ -210,6 +411,21 @@ macro_rules! owner_sizeless_poll {
             diagnostic_args.2,
         )?;
         $access.check($context)?;
+    };
+}
+macro_rules! owner_sizeless_entry {
+    ($context:expr,$access:expr,$frame:ident,$site:expr,$node:expr,$iteration:expr) => {
+        #[cfg(feature = "diagnostic-traces")]
+        let diagnostic_args = ($site, $node, $iteration);
+        drop($frame);
+        #[cfg(feature = "diagnostic-traces")]
+        $access.observe(
+            $context,
+            diagnostic_args.0,
+            diagnostic_args.1,
+            diagnostic_args.2,
+        )?;
+        $access.entry($context)?;
     };
 }
 macro_rules! owner_sizeless_interval {
@@ -626,7 +842,12 @@ impl OwnerSizelessEdgeLengthScorer {
         frame: &OwnerScoreFrame<'_>,
         context: ScoreContext<'_>,
     ) -> Result<f64, limits::Error> {
-        self.score_access(workspace, OwnerSizelessAccess::Borrowed(frame), context)
+        self.score_access(
+            workspace,
+            OwnerSizelessAccess::Borrowed(frame),
+            context,
+            None,
+        )
     }
     pub(super) fn score_with_owner(
         &mut self,
@@ -635,6 +856,18 @@ impl OwnerSizelessEdgeLengthScorer {
         mapping: &CanonicalScoreMapping,
         view: OwnerGraphId,
         context: ScoreContext<'_>,
+    ) -> Result<f64, limits::Error> {
+        self.score_with_view(workspace, owner, mapping, view, context, None)
+    }
+
+    pub(super) fn score_with_view(
+        &mut self,
+        workspace: &ArenaGraph,
+        owner: &mut ArenaGraph,
+        mapping: &CanonicalScoreMapping,
+        view: OwnerGraphId,
+        context: ScoreContext<'_>,
+        scoring_view: Option<&mut ScoringView>,
     ) -> Result<f64, limits::Error> {
         self.score_access(
             workspace,
@@ -650,6 +883,7 @@ impl OwnerSizelessEdgeLengthScorer {
                 ),
             },
             context,
+            scoring_view,
         )
     }
     fn score_access(
@@ -657,13 +891,15 @@ impl OwnerSizelessEdgeLengthScorer {
         workspace: &ArenaGraph,
         mut access: OwnerSizelessAccess<'_, '_>,
         context: ScoreContext<'_>,
+        mut view: Option<&mut ScoringView>,
     ) -> Result<f64, limits::Error> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(NodeScore);
         let frame = access.frame()?;
         // Source entry cancellation precedes closed/scorer/topology checks.
         // Canonical diagnostic arguments compile out in ordinary builds.
-        owner_sizeless_poll!(
+        // NodeEdgeLength and the sweep Score start with scoringPoll.entry.
+        owner_sizeless_entry!(
             context,
             access,
             frame,
@@ -739,153 +975,12 @@ impl OwnerSizelessEdgeLengthScorer {
         }
         let prepared = self.prepared.as_ref().expect("successful lazy preparation");
         let node = prepared.topology.node;
-        let mut total = 0.0;
-        for (index, &edge) in prepared.incident.iter().enumerate() {
-            #[cfg(feature = "diagnostic-traces")]
-            crate::internal::call_counts::count!(EdgeTermVisited);
-            // The interval rebuilds the frame it uses. An entry frame is
-            // validated before it only at index 0: a later entry would see
-            // exactly the state the previous iteration's frame validated,
-            // since nothing polls or writes in between.
-            let frame = if index == 0 {
-                Some(access.frame()?)
-            } else {
-                None
-            };
-            owner_sizeless_interval!(
-                context,
-                access,
-                frame,
-                "node-evaluate-edge",
-                Some(node),
-                index
-            );
-            let edge_id =
-                edge.expect("runtime error: invalid memory address or nil pointer dereference");
-            let edge = frame.edge(edge_id).map_err(owner_score_error)?;
-            let from = frame
-                .owner()
-                .owner_edge_endpoint(edge_id, false)
-                .map_err(owner_score_error)?;
-            let adjacent = if from == Some(node) {
-                frame
-                    .owner()
-                    .owner_edge_endpoint(edge_id, true)
-                    .map_err(owner_score_error)?
-            } else {
-                from
-            };
-            let adjacent =
-                adjacent.expect("runtime error: invalid memory address or nil pointer dereference");
-            // Source skips a nil adjacent before any meaningful read of the
-            // receiver TopLeft. Thus a nil isolated receiver scores zero.
-            let Some(second) = frame.position(adjacent).map_err(owner_score_error)? else {
-                continue;
-            };
-            let replacement = prepared.adjacent[index];
-            let replacement = replacement
-                .expect("runtime error: invalid memory address or nil pointer dereference");
-            let cluster = frame
-                .owner()
-                .owner_node_group_vessel(node, super::owner_groups::OwnerGroupKind::Cluster)
-                .map_err(owner_score_error)?;
-            let adjacent_cluster = frame
-                .owner()
-                .owner_node_group_vessel(replacement, super::owner_groups::OwnerGroupKind::Cluster)
-                .map_err(owner_score_error)?;
-            let mut distance = if let Some(vessel) = cluster {
-                super::owner_sizeless_geometry::placement_distance(
-                    &frame,
-                    vessel,
-                    Some(replacement),
-                )
-            } else if let Some(vessel) = adjacent_cluster {
-                super::owner_sizeless_geometry::placement_distance(&frame, vessel, Some(node))
-            } else {
-                super::owner_sizeless_geometry::placement_distance(
-                    &frame,
-                    Some(node),
-                    Some(replacement),
-                )
-            };
-            distance = super::owner_median::source_math_max(distance, 0.0);
-            if self.direction_penalty
-                && (edge.source_arrow != edge.target_arrow
-                    || frame
-                        .outer_direction_is_set(node, adjacent)
-                        .map_err(owner_score_error)?)
-            {
-                let first = frame
-                    .position(node)
-                    .map_err(owner_score_error)?
-                    .expect("runtime error: invalid memory address or nil pointer dereference");
-                let mut used = if first.y < second.y {
-                    if first.x < second.x {
-                        Orientation::TopLeft
-                    } else if second.x < first.x {
-                        Orientation::TopRight
-                    } else {
-                        Orientation::Top
-                    }
-                } else if second.y < first.y {
-                    if first.x < second.x {
-                        Orientation::BottomLeft
-                    } else if second.x < first.x {
-                        Orientation::BottomRight
-                    } else {
-                        Orientation::Bottom
-                    }
-                } else if second.x < first.x {
-                    Orientation::Right
-                } else if first.x < second.x {
-                    Orientation::Left
-                } else {
-                    Orientation::None
-                };
-                let from = if edge.source_arrow && !edge.target_arrow {
-                    frame
-                        .owner()
-                        .owner_edge_endpoint(edge_id, true)
-                        .map_err(owner_score_error)?
-                } else {
-                    from
-                };
-                if from == Some(node) {
-                    used = used.opposite();
-                }
-                if cluster.is_some() || adjacent_cluster.is_some() {
-                    used = match (prepared.direction, used) {
-                        (Orientation::Left, Orientation::TopLeft | Orientation::BottomLeft) => {
-                            Orientation::Left
-                        }
-                        (Orientation::Right, Orientation::TopRight | Orientation::BottomRight) => {
-                            Orientation::Right
-                        }
-                        (Orientation::Top, Orientation::TopLeft | Orientation::TopRight) => {
-                            Orientation::Top
-                        }
-                        (
-                            Orientation::Bottom,
-                            Orientation::BottomLeft | Orientation::BottomRight,
-                        ) => Orientation::Bottom,
-                        _ => used,
-                    };
-                }
-                let mut delta =
-                    f64::from(compass_delta(prepared.direction.compass(), used.compass())).abs();
-                if edge.source_arrow == edge.target_arrow {
-                    delta = 0.1 * delta
-                        + 0.9
-                            * compass_axis_delta(prepared.direction.compass(), used.compass())
-                                .abs();
-                }
-                // Source multiplication order, with false-size baseCost=1.
-                distance += prepared.direction_factor * delta * 1.0 * 0.25;
-            }
-            total += distance;
-            #[cfg(feature = "diagnostic-traces")]
-            crate::internal::call_counts::count!(EdgeTermDone);
-        }
+        let mut total = if let Some(view) = view.as_deref_mut() {
+            self.score_view_edges(view, prepared, &mut access, context)?
+        } else {
+            self.score_live_edges(prepared, &mut access, context)?
+        };
+        let view = view.as_deref();
         let frame = access.frame()?;
         let near_map = frame
             .owner()
@@ -915,14 +1010,26 @@ impl OwnerSizelessEdgeLengthScorer {
                 index += 1;
                 let near =
                     near.expect("runtime error: invalid memory address or nil pointer dereference");
-                if frame.position(near).map_err(owner_score_error)?.is_none() {
-                    minimum = 0.0;
-                    continue;
-                }
-                minimum = super::owner_sizeless_geometry::source_min(
-                    minimum,
-                    super::owner_sizeless_geometry::direct_distance(&frame, Some(node), Some(near)),
-                );
+                let distance = if let Some(view) = view {
+                    view.position(near).map(|_| {
+                        super::owner_sizeless_geometry::direct_distance(
+                            view,
+                            Some(node),
+                            Some(near),
+                        )
+                    })
+                } else {
+                    frame.position(near).map_err(owner_score_error)?.map(|_| {
+                        super::owner_sizeless_geometry::direct_distance(
+                            &frame,
+                            Some(node),
+                            Some(near),
+                        )
+                    })
+                };
+                minimum = distance.map_or(0.0, |distance| {
+                    super::owner_sizeless_geometry::source_min(minimum, distance)
+                });
             }
             total += minimum;
         }
@@ -936,7 +1043,11 @@ impl OwnerSizelessEdgeLengthScorer {
             .owner_common_uncle_values(receiver, node)
             .map_err(owner_score_error)?
         {
-            let axis = super::owner_sizeless_geometry::axis_score(&frame, &nodes);
+            let axis = if let Some(view) = view {
+                super::owner_sizeless_geometry::axis_score(view, &nodes)
+            } else {
+                super::owner_sizeless_geometry::axis_score(&frame, &nodes)
+            };
             total += 1.0 * (1.0 - axis) * (nodes.len() as i64 - 1) as f64;
         }
         owner_sizeless_poll!(
@@ -947,6 +1058,108 @@ impl OwnerSizelessEdgeLengthScorer {
             Some(node),
             None
         );
+        Ok(total)
+    }
+
+    fn score_live_edges(
+        &self,
+        prepared: &OwnerSizelessPreparation,
+        access: &mut OwnerSizelessAccess<'_, '_>,
+        context: ScoreContext<'_>,
+    ) -> Result<f64, limits::Error> {
+        #[cfg(feature = "diagnostic-traces")]
+        let node = prepared.topology.node;
+        let mut total = 0.0;
+        for (index, &edge) in prepared.incident.iter().enumerate() {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(EdgeTermVisited);
+            // The interval rebuilds the frame it uses. An entry frame is
+            // validated before it only at index 0: a later entry would see
+            // exactly the state the previous iteration's frame validated,
+            // since nothing polls or writes in between.
+            let frame = if index == 0 {
+                Some(access.frame()?)
+            } else {
+                None
+            };
+            owner_sizeless_interval!(
+                context,
+                access,
+                frame,
+                "node-evaluate-edge",
+                Some(node),
+                index
+            );
+            let Some((distance, _)) =
+                live_sizeless_edge_term(&frame, prepared, self.direction_penalty, index, edge)?
+            else {
+                continue;
+            };
+            total += distance;
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(EdgeTermDone);
+        }
+        Ok(total)
+    }
+
+    fn score_view_edges(
+        &self,
+        view: &mut ScoringView,
+        prepared: &OwnerSizelessPreparation,
+        access: &mut OwnerSizelessAccess<'_, '_>,
+        context: ScoreContext<'_>,
+    ) -> Result<f64, limits::Error> {
+        let node = prepared.topology.node;
+        let row = view.incident_row(node, prepared.incident.len());
+        let mut total = 0.0;
+        for (index, (slot, &edge)) in row.zip(&prepared.incident).enumerate() {
+            #[cfg(feature = "diagnostic-traces")]
+            crate::internal::call_counts::count!(EdgeTermVisited);
+            if index % 64 == 0 {
+                #[cfg(feature = "diagnostic-traces")]
+                access.observe(context, "node-evaluate-edge", Some(node), Some(index))?;
+                access.check(context)?;
+            }
+            let term = view.term(slot);
+            let distance = if let Some(term) = term {
+                term.score(view, prepared)
+            } else {
+                live_sizeless_edge_term(
+                    &access.frame()?,
+                    prepared,
+                    self.direction_penalty,
+                    index,
+                    edge,
+                )?
+                .and_then(|(_, term)| {
+                    view.set_term(slot, term);
+                    term.score(view, prepared)
+                })
+            };
+            #[cfg(feature = "diagnostic-traces")]
+            if view.verification_enabled() {
+                let live = live_sizeless_edge_term(
+                    &access.frame()?,
+                    prepared,
+                    self.direction_penalty,
+                    index,
+                    edge,
+                )?;
+                assert_eq!(
+                    distance.map(f64::to_bits),
+                    live.map(|(score, _)| score.to_bits())
+                );
+                if let Some((_, live)) = live {
+                    assert_eq!(view.term(slot), Some(live));
+                }
+                crate::internal::call_counts::count!(ScoringViewTermVerified);
+            }
+            if let Some(distance) = distance {
+                total += distance;
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(EdgeTermDone);
+            }
+        }
         Ok(total)
     }
 }
@@ -1597,6 +1810,42 @@ struct SizedScoringPrepared {
     edge_label_counts: Vec<((i64, i64), usize)>,
     checks: usize,
     owner_obstructions: Vec<Option<SizedOwnerObstructions>>,
+    owner_terms: Vec<Option<SizedOwnerTerm>>,
+    route_outer_direction: Vec<Option<bool>>,
+}
+
+struct SizedOwnerTerm {
+    adjacent: NodeId,
+    #[cfg(feature = "diagnostic-traces")]
+    carrier: NodeId,
+    left: NodeId,
+    right: NodeId,
+    carrier_position: SizedScoringPosition,
+    left_box: SizedScoringBox,
+    right_box: SizedScoringBox,
+    clusters: std::cell::Cell<Option<SizedClusterVessels>>,
+    outer_direction_set: std::cell::Cell<Option<bool>>,
+}
+
+// The outer option represents the Cluster field and the inner option its
+// Vessel. Keep a nil Vessel distinct from an endpoint with no cluster.
+type SizedClusterVessels = (Option<Option<NodeId>>, Option<Option<NodeId>>);
+
+fn sized_route_cluster_vessels(
+    frame: &OwnerScoreFrame<'_>,
+    left: NodeId,
+    right: NodeId,
+) -> Result<SizedClusterVessels, limits::Error> {
+    let kind = super::owner_groups::OwnerGroupKind::Cluster;
+    let owner = frame.owner();
+    Ok((
+        owner
+            .owner_node_group_vessel(left, kind)
+            .map_err(owner_score_error)?,
+        owner
+            .owner_node_group_vessel(right, kind)
+            .map_err(owner_score_error)?,
+    ))
 }
 
 /// edge_length.go:875-901 captures ordered Containers headers, not geometry.
@@ -1626,9 +1875,13 @@ enum OwnerSweepState {
 
 struct OwnerSweepObstacle {
     node: NodeId,
-    /// The box of an obstacle that cannot move; movers are read live.
-    fixed: Option<RouteObstructionBox>,
+    geometry: SweepObstacleGeometry,
     state: OwnerSweepState,
+}
+
+enum SweepObstacleGeometry {
+    Fixed(RouteObstructionBox),
+    Moving { row: usize, size: Size },
 }
 
 #[derive(Clone, Copy)]
@@ -1660,6 +1913,17 @@ impl RouteObstructionBox {
             finite,
         }
     }
+
+    // Bounds by value: the swept scan keeps them in registers instead of
+    // reloading a capturing closure on every obstacle.
+    #[inline(always)]
+    fn outside_route(&self, left: f64, top: f64, right: f64, bottom: f64) -> bool {
+        self.finite
+            && ((self.position.x < left && self.right < left)
+                || (self.position.x > right && self.right > right)
+                || (self.position.y < top && self.bottom < top)
+                || (self.position.y > bottom && self.bottom > bottom))
+    }
 }
 
 /// One edge's swept obstacles in source scan order, with the endpoint
@@ -1687,7 +1951,7 @@ impl OwnerSweepEdge {
     fn collect(
         &mut self,
         frame: &OwnerScoreFrame<'_>,
-        moving: &[NodeId],
+        view: &SizedScoringView,
         left: NodeId,
         right: NodeId,
         sets: &[super::owner_score_frame::OwnerObstructionSet],
@@ -1706,17 +1970,20 @@ impl OwnerSweepEdge {
                 if node == left || node == right {
                     continue;
                 }
-                let fixed = if moving.contains(&node) {
-                    None
-                } else {
-                    match frame.position_and_size(node)? {
-                        (Some(position), size) => Some(RouteObstructionBox::new(position, size)),
-                        (None, _) => continue,
-                    }
+                let geometry = view.capture_box(frame, node)?;
+                let geometry = match geometry.position {
+                    SizedScoringPosition::Moving(row) => SweepObstacleGeometry::Moving {
+                        row,
+                        size: geometry.size,
+                    },
+                    SizedScoringPosition::Fixed(Some(position)) => SweepObstacleGeometry::Fixed(
+                        RouteObstructionBox::new(position, geometry.size),
+                    ),
+                    SizedScoringPosition::Fixed(None) => continue,
                 };
                 self.obstacles.push(OwnerSweepObstacle {
                     node,
-                    fixed,
+                    geometry,
                     state: OwnerSweepState::Unknown,
                 });
             }
@@ -1749,7 +2016,6 @@ fn owner_sweep_classify(
 }
 
 struct OwnerObstructionSweep {
-    moving: Vec<NodeId>,
     obstacles: Option<OwnerSweepBuffers>,
 }
 
@@ -1758,6 +2024,7 @@ impl OwnerObstructionSweep {
         &mut self,
         edge: usize,
         frame: &OwnerScoreFrame<'_>,
+        view: &SizedScoringView,
         left: NodeId,
         right: NodeId,
         sets: &[super::owner_score_frame::OwnerObstructionSet],
@@ -1769,9 +2036,7 @@ impl OwnerObstructionSweep {
         let entry = &mut buffers.0[edge];
         #[cfg(feature = "diagnostic-traces")]
         let before = entry.obstacles.capacity();
-        let built = entry
-            .collect(frame, &self.moving, left, right, sets)
-            .is_ok();
+        let built = entry.collect(frame, view, left, right, sets).is_ok();
         #[cfg(feature = "diagnostic-traces")]
         if built && !entry.obstacles.is_empty() {
             if before == entry.obstacles.capacity() {
@@ -1903,11 +2168,8 @@ impl SizedEdgeLengthScorer {
 
     /// Both contexts are cancellation-only and the candidate movement owns
     /// all geometry changes until the winning position has been chosen.
-    pub(super) fn use_obstruction_sweep(&mut self, moving: impl ExactSizeIterator<Item = NodeId>) {
-        self.obstruction_sweep = Some(OwnerObstructionSweep {
-            moving: moving.collect(),
-            obstacles: None,
-        });
+    pub(super) fn use_obstruction_sweep(&mut self) {
+        self.obstruction_sweep = Some(OwnerObstructionSweep { obstacles: None });
     }
     pub(super) fn score_owner_routes(
         &mut self,
@@ -1917,6 +2179,18 @@ impl SizedEdgeLengthScorer {
         canonical: NodeId,
         frame: Option<&OwnerScoreFrame<'_>>,
         context: ScoreContext<'_>,
+    ) -> Result<f64, limits::Error> {
+        self.score_owner_routes_with_view(workspace, cache, owner, canonical, frame, context, None)
+    }
+    pub(super) fn score_owner_routes_with_view(
+        &mut self,
+        workspace: &ArenaGraph,
+        cache: Option<&[Vec<NodeId>]>,
+        owner: &ArenaGraph,
+        canonical: NodeId,
+        frame: Option<&OwnerScoreFrame<'_>>,
+        context: ScoreContext<'_>,
+        view: Option<&SizedScoringView>,
     ) -> Result<f64, limits::Error> {
         workspace.sized_edge_length_with_cache_mode_materialized_flow_mode::<false>(
             self.node.unwrap_or(NodeId(0)),
@@ -1931,6 +2205,7 @@ impl SizedEdgeLengthScorer {
             frame,
             context,
             Some(self),
+            view,
         )
     }
 }
@@ -4874,6 +5149,40 @@ impl ArenaGraph {
             return true;
         }
 
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        // A finite axis-aligned segment that survived the broad phase and
+        // the endpoint test crosses the box exactly when the crossed side
+        // has positive length. A zero-length side is the clip's
+        // `t_enter == t_exit` tangency. Non-finite endpoints stay on the clip.
+        if dx == 0.0 && start.x.is_finite() && start.y.is_finite() && end.y.is_finite() {
+            let hit = top < bottom;
+            debug_assert_eq!(
+                hit,
+                Self::clip_segment_through_box(start, end, left, right, top, bottom)
+            );
+            return hit;
+        }
+        if dy == 0.0 && start.y.is_finite() && start.x.is_finite() && end.x.is_finite() {
+            let hit = left < right;
+            debug_assert_eq!(
+                hit,
+                Self::clip_segment_through_box(start, end, left, right, top, bottom)
+            );
+            return hit;
+        }
+        Self::clip_segment_through_box(start, end, left, right, top, bottom)
+    }
+
+    #[inline(always)]
+    fn clip_segment_through_box(
+        start: Point,
+        end: Point,
+        left: f64,
+        right: f64,
+        top: f64,
+        bottom: f64,
+    ) -> bool {
         let mut t_enter: f64 = 0.0;
         let mut t_exit: f64 = 1.0;
         let mut clip_axis = |axis_start: f64, delta: f64, min_coord: f64, max_coord: f64| -> bool {
@@ -5091,11 +5400,16 @@ impl ArenaGraph {
         &self,
         sweep: &mut OwnerSweepEdge,
         frame: &OwnerScoreFrame<'_>,
+        view: &SizedScoringView,
         _node: NodeId,
         left: NodeId,
         right: NodeId,
         context: ScoreContext<'_>,
-        excluded: impl Fn(&RouteObstructionBox) -> bool,
+        route_left: f64,
+        route_top: f64,
+        route_right: f64,
+        route_bottom: f64,
+        route_bounds_usable: bool,
         mut blocked: impl FnMut(&RouteObstructionBox) -> bool,
     ) -> Result<bool, limits::Error> {
         let OwnerSweepEdge {
@@ -5111,9 +5425,26 @@ impl ArenaGraph {
             if obstacle.state == OwnerSweepState::Excluded {
                 continue;
             }
-            let fixed = obstacle.fixed;
-            if fixed.as_ref().is_some_and(&excluded) {
-                continue;
+            #[cfg(feature = "diagnostic-traces")]
+            if view.verification_enabled() {
+                let geometry = match obstacle.geometry {
+                    SweepObstacleGeometry::Fixed(bounds) => SizedScoringBox {
+                        position: SizedScoringPosition::Fixed(Some(bounds.position)),
+                        size: bounds.size,
+                    },
+                    SweepObstacleGeometry::Moving { row, size } => SizedScoringBox {
+                        position: SizedScoringPosition::Moving(row),
+                        size,
+                    },
+                };
+                view.verify_box(frame, obstacle.node, geometry);
+            }
+            if let SweepObstacleGeometry::Fixed(bounds) = obstacle.geometry {
+                if route_bounds_usable
+                    && bounds.outside_route(route_left, route_top, route_right, route_bottom)
+                {
+                    continue;
+                }
             }
             if obstacle.state == OwnerSweepState::Unknown {
                 let Ok(state) = owner_sweep_classify(
@@ -5132,15 +5463,16 @@ impl ArenaGraph {
                     continue;
                 }
             }
-            let bounds = match fixed {
-                Some(fixed) => fixed,
-                None => {
-                    let (position, size) = frame
-                        .position_and_size(obstacle.node)
-                        .map_err(owner_score_error)?;
-                    let Some(position) = position else { continue };
+            let bounds = match obstacle.geometry {
+                SweepObstacleGeometry::Fixed(fixed) => fixed,
+                SweepObstacleGeometry::Moving { row, size } => {
+                    let Some(position) = view.position(SizedScoringPosition::Moving(row)) else {
+                        continue;
+                    };
                     let live = RouteObstructionBox::new(position, size);
-                    if excluded(&live) {
+                    if route_bounds_usable
+                        && live.outside_route(route_left, route_top, route_right, route_bottom)
+                    {
                         continue;
                     }
                     live
@@ -5196,7 +5528,7 @@ impl ArenaGraph {
         owner_operands: Option<(&OwnerScoreFrame<'_>, NodeId, NodeId)>,
         cached_owner_obstructions: Option<(
             &mut Option<SizedOwnerObstructions>,
-            Option<(&mut OwnerObstructionSweep, usize)>,
+            Option<(&mut OwnerObstructionSweep, usize, &SizedScoringView)>,
         )>,
         turn_cost: Option<&std::cell::Cell<Option<f64>>>,
         context: ScoreContext<'_>,
@@ -5462,16 +5794,14 @@ impl ArenaGraph {
             bottom: bounds_bottom,
             usable: bounds_usable,
         };
-        let outside_bounds = |obstruction: &RouteObstructionBox| {
-            obstruction.finite
-                && ((obstruction.position.x < bounds_left && obstruction.right < bounds_left)
-                    || (obstruction.position.x > bounds_right && obstruction.right > bounds_right)
-                    || (obstruction.position.y < bounds_top && obstruction.bottom < bounds_top)
-                    || (obstruction.position.y > bounds_bottom
-                        && obstruction.bottom > bounds_bottom))
-        };
         let obstruction_excluded = |position, size| {
-            bounds_usable && outside_bounds(&RouteObstructionBox::new(position, size))
+            bounds_usable
+                && RouteObstructionBox::new(position, size).outside_route(
+                    bounds_left,
+                    bounds_top,
+                    bounds_right,
+                    bounds_bottom,
+                )
         };
         let alternate_route_hits = |obstruction_position: Point,
                                     obstruction_size: Size|
@@ -5960,8 +6290,15 @@ impl ArenaGraph {
                             .map_err(owner_score_error)?;
                         // If inspecting an unvisited record fails, fall back to
                         // the original scan so errors keep their old reachability.
-                        let swept = sweep.as_mut().is_some_and(|(sweep, edge)| {
-                            sweep.build(*edge, frame, node_replacement, adjacent_replacement, &sets)
+                        let swept = sweep.as_mut().is_some_and(|(sweep, edge, view)| {
+                            sweep.build(
+                                *edge,
+                                frame,
+                                view,
+                                node_replacement,
+                                adjacent_replacement,
+                                &sets,
+                            )
                         });
                         let filters = if swept {
                             Vec::new()
@@ -5987,9 +6324,14 @@ impl ArenaGraph {
                         ..
                     } = slot.as_mut().expect("captured obstruction headers");
                     if *swept {
-                        let (sweep, edge) = sweep.expect("swept obstructions retain their buffers");
+                        let (sweep, edge, view) =
+                            sweep.expect("swept obstructions retain their buffers");
                         let buffers = sweep.obstacles.as_mut().expect("built obstruction sweep");
-                        (&*sets, None, Some((&mut buffers.0[edge], swept, filters)))
+                        (
+                            &*sets,
+                            None,
+                            Some((&mut buffers.0[edge], swept, filters, view)),
+                        )
                     } else {
                         (&*sets, Some(filters.as_mut_slice()), None)
                     }
@@ -6010,7 +6352,7 @@ impl ArenaGraph {
             #[cfg(feature = "diagnostic-traces")]
             let mut sweep_result = None;
             let mut swept_scan = false;
-            if let Some((sweep, swept, unswept_filters)) = sweep {
+            if let Some((sweep, swept, unswept_filters, view)) = sweep {
                 let initial = (
                     corner_a_blocked,
                     corner_b_blocked,
@@ -6023,11 +6365,16 @@ impl ArenaGraph {
                     || self.scan_owner_obstruction_sweep(
                         sweep,
                         frame,
+                        view,
                         node,
                         node_replacement,
                         adjacent_replacement,
                         context,
-                        |obstacle| bounds_usable && outside_bounds(obstacle),
+                        bounds_left,
+                        bounds_top,
+                        bounds_right,
+                        bounds_bottom,
+                        bounds_usable,
                         |obstacle| record_owner_hit!(obstacle.position, obstacle.size),
                     )?;
                 if !swept_scan {
@@ -6049,7 +6396,9 @@ impl ArenaGraph {
                     filters = Some(unswept_filters.as_mut_slice());
                 }
                 #[cfg(feature = "diagnostic-traces")]
-                if swept_scan && crate::internal::trace_env_enabled("D2RS_VERIFY_OBSTRUCTION_SWEEP")
+                if swept_scan
+                    && (view.verification_enabled()
+                        || crate::internal::trace_env_enabled("D2RS_VERIFY_OBSTRUCTION_SWEEP"))
                 {
                     sweep_result = Some((
                         corner_a_blocked,
@@ -7865,6 +8214,7 @@ impl ArenaGraph {
             None,
             context,
             None,
+            None,
         )
     }
 
@@ -7889,6 +8239,7 @@ impl ArenaGraph {
             None,
             None,
             ScoreContext::none(),
+            None,
             None,
         )
         .expect("an unchecked edge-length term cannot be cancelled")
@@ -8165,6 +8516,7 @@ impl ArenaGraph {
             None,
             context,
             None,
+            None,
         )
     }
 
@@ -8192,6 +8544,7 @@ impl ArenaGraph {
             None,
             None,
             ScoreContext::none(),
+            None,
             None,
         )
         .expect("unchecked scoring context cannot cancel")
@@ -8262,6 +8615,7 @@ impl ArenaGraph {
             route_owner_frame,
             context,
             None,
+            None,
         )
     }
 
@@ -8279,10 +8633,12 @@ impl ArenaGraph {
         route_owner_frame: Option<&OwnerScoreFrame<'_>>,
         context: ScoreContext<'_>,
         sweep: Option<&mut SizedEdgeLengthScorer>,
+        sized_view: Option<&SizedScoringView>,
     ) -> Result<f64, limits::Error> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(NodeScore);
-        score_poll!(context, self, "node-edge-length-entry", Some(node), None)?;
+        // NodeEdgeLength and the sweep Score start with scoringPoll.entry.
+        score_entry!(context, self, "node-edge-length-entry", Some(node), None)?;
         if sweep.as_ref().is_some_and(|scorer| scorer.node.is_none()) {
             return Err(limits::Error::Invalid(
                 "EdgeLength: scorer is closed".into(),
@@ -8568,6 +8924,8 @@ impl ArenaGraph {
                 factor,
                 edge_label_counts,
                 checks: preparation_polls.get(),
+                owner_terms: Vec::new(),
+                route_outer_direction: Vec::new(),
                 owner_obstructions: if cache_owner_topology {
                     (0..active_edges.len()).map(|_| None).collect()
                 } else {
@@ -8593,11 +8951,49 @@ impl ArenaGraph {
         let factor = prepared.factor;
         let edge_label_counts = &prepared.edge_label_counts;
         let owner_obstructions = &mut prepared.owner_obstructions;
-        let scoring_live_cluster_vessel_positions = if owner_frame.is_none() {
-            self.scoring_live_cluster_vessel_positions(restored_endpoints.as_deref())
-        } else {
-            BTreeMap::new()
-        };
+        let sized_owner = sized_view.zip(route_owner_frame);
+        let owner_terms = &mut prepared.owner_terms;
+        let route_outer_direction = &mut prepared.route_outer_direction;
+        if sized_owner.is_some() && owner_terms.is_empty() {
+            owner_terms.resize_with(active_edges.len(), || None);
+        }
+        let route_replacements =
+            |frame: &OwnerScoreFrame<'_>, adjacent: NodeId, edge_index: usize| {
+                let route_restored = route_restored_endpoints
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .and_then(|endpoints| endpoints.get(edge_index))
+                    .copied()
+                    .unwrap_or_default();
+                let resolve = |local, original: Option<AbductedNodeRef>| {
+                    original.map_or_else(
+                        || frame.canonical_node(local).map_err(owner_score_error),
+                        |original| {
+                            original.source_node.ok_or_else(|| {
+                                owner_score_error("route endpoint has no owner binding")
+                            })
+                        },
+                    )
+                };
+                Ok::<_, limits::Error>((
+                    resolve(node, route_restored.node)?,
+                    resolve(adjacent, route_restored.adjacent)?,
+                ))
+            };
+        // Go reads node.Cluster directly and has no vessel-position map.
+        // Both readers require route_owner_frame to be absent. An owner
+        // route resolves vessels through sized_route_cluster_vessels and
+        // never consults this map, so building it there is dead work.
+        let scoring_live_cluster_vessel_positions =
+            if owner_frame.is_none() && route_owner_frame.is_none() {
+                self.scoring_live_cluster_vessel_positions(restored_endpoints.as_deref())
+            } else {
+                #[cfg(feature = "diagnostic-traces")]
+                if owner_frame.is_none() {
+                    crate::internal::call_counts::count!(ScoringViewClusterVesselMapSkipped);
+                }
+                BTreeMap::new()
+            };
         let restored_endpoint = |edge_index| {
             restored_endpoints
                 .as_deref()
@@ -8621,43 +9017,86 @@ impl ArenaGraph {
             score_interval!(context, self, "node-evaluate-edge", Some(node), edge_index)?;
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(EdgeTermVisited);
-            let adjacent = self.active_adjacent(node, edge_id);
-            let restored = restored_endpoint(edge_index);
-            if let Some(frame) = owner_frame.or(route_owner_frame) {
-                let carrier = frame.canonical_node(adjacent).map_err(owner_score_error)?;
-                if frame
-                    .position(carrier)
-                    .map_err(owner_score_error)?
-                    .is_none()
-                {
+            let term = if let Some((view, frame)) = sized_owner {
+                let slot = &mut owner_terms[edge_index];
+                if slot.is_none() {
+                    let adjacent = self.active_adjacent(node, edge_id);
+                    let carrier = frame.canonical_node(adjacent).map_err(owner_score_error)?;
+                    let carrier_box = view
+                        .capture_box(frame, carrier)
+                        .map_err(owner_score_error)?;
+                    if view.position(carrier_box.position).is_none() {
+                        continue;
+                    }
+                    let (left, right) = route_replacements(frame, adjacent, edge_index)?;
+                    *slot = Some(SizedOwnerTerm {
+                        adjacent,
+                        #[cfg(feature = "diagnostic-traces")]
+                        carrier,
+                        left,
+                        right,
+                        carrier_position: carrier_box.position,
+                        left_box: view.capture_box(frame, left).map_err(owner_score_error)?,
+                        right_box: if right == carrier {
+                            carrier_box
+                        } else {
+                            view.capture_box(frame, right).map_err(owner_score_error)?
+                        },
+                        clusters: std::cell::Cell::new(None),
+                        outer_direction_set: std::cell::Cell::new(None),
+                    });
+                }
+                let term = slot.as_ref().expect("prepared sized owner term");
+                #[cfg(feature = "diagnostic-traces")]
+                if view.verification_enabled() {
+                    let adjacent = self.active_adjacent(node, edge_id);
+                    let carrier = frame.canonical_node(adjacent).unwrap();
+                    assert_eq!((term.adjacent, term.carrier), (adjacent, carrier));
+                    assert_eq!(
+                        view.position(term.carrier_position)
+                            .map(|p| (p.x.to_bits(), p.y.to_bits())),
+                        frame
+                            .position(carrier)
+                            .unwrap()
+                            .map(|p| (p.x.to_bits(), p.y.to_bits())),
+                    );
+                    assert_eq!(
+                        (term.left, term.right),
+                        route_replacements(frame, adjacent, edge_index)?
+                    );
+                    view.verify_box(frame, term.left, term.left_box);
+                    view.verify_box(frame, term.right, term.right_box);
+                    crate::internal::call_counts::count!(ScoringViewSizedTermVerified);
+                }
+                Some((view, frame, term))
+            } else {
+                None
+            };
+            let adjacent = if let Some((_, _, term)) = term {
+                term.adjacent
+            } else {
+                let adjacent = self.active_adjacent(node, edge_id);
+                if let Some(frame) = owner_frame.or(route_owner_frame) {
+                    let carrier = frame.canonical_node(adjacent).map_err(owner_score_error)?;
+                    if frame
+                        .position(carrier)
+                        .map_err(owner_score_error)?
+                        .is_none()
+                    {
+                        continue;
+                    }
+                } else if self.active_node_position(adjacent).is_none() {
                     continue;
                 }
-            } else if self.active_node_position(adjacent).is_none() {
-                continue;
-            }
+                adjacent
+            };
+            let restored = restored_endpoint(edge_index);
             let owner_pair = owner_replacements(adjacent, restored)?;
-            let route_owner_pair = if let Some(frame) = route_owner_frame {
-                let route_restored = route_restored_endpoints
-                    .as_ref()
-                    .and_then(Option::as_ref)
-                    .and_then(|endpoints| endpoints.get(edge_index))
-                    .copied()
-                    .unwrap_or_default();
-                let resolve = |local, original: Option<AbductedNodeRef>| {
-                    original.map_or_else(
-                        || frame.canonical_node(local).map_err(owner_score_error),
-                        |original| {
-                            original.source_node.ok_or_else(|| {
-                                owner_score_error("route endpoint has no owner binding")
-                            })
-                        },
-                    )
-                };
-                Some((
-                    frame,
-                    resolve(node, route_restored.node)?,
-                    resolve(adjacent, route_restored.adjacent)?,
-                ))
+            let route_owner_pair = if let Some((_, frame, term)) = term {
+                Some((frame, term.left, term.right))
+            } else if let Some(frame) = route_owner_frame {
+                let (left, right) = route_replacements(frame, adjacent, edge_index)?;
+                Some((frame, left, right))
             } else {
                 owner_pair.map(|(left, right)| {
                     (owner_frame.expect("owner pair retains frame"), left, right)
@@ -8705,6 +9144,18 @@ impl ArenaGraph {
                 )
             };
             let live_owner_box = |second: bool| -> Result<Option<(Point, Size)>, limits::Error> {
+                if let Some((view, _, term)) = term {
+                    let geometry = if second {
+                        term.right_box
+                    } else {
+                        term.left_box
+                    };
+                    return Ok(Some((
+                        view.position(geometry.position)
+                            .expect("TALA edge scoring requires original endpoint geometry"),
+                        geometry.size,
+                    )));
+                }
                 let Some((frame, left, right)) = route_owner_pair else {
                     return Ok(None);
                 };
@@ -8840,21 +9291,28 @@ impl ArenaGraph {
             // edge_length.go:505–515 reads the retained replacement's actual
             // Cluster pointer, then the live Vessel box. Projection metadata
             // cannot represent a group assigned independently of that cache.
-            let canonical_clusters = route_owner_pair
-                .map(|(frame, left, right)| {
-                    let kind = super::owner_groups::OwnerGroupKind::Cluster;
-                    Ok::<_, limits::Error>((
-                        frame
-                            .owner()
-                            .owner_node_group_vessel(left, kind)
-                            .map_err(owner_score_error)?,
-                        frame
-                            .owner()
-                            .owner_node_group_vessel(right, kind)
-                            .map_err(owner_score_error)?,
-                    ))
-                })
-                .transpose()?;
+            let canonical_clusters = if let Some((_view, frame, term)) = term {
+                let clusters = match term.clusters.get() {
+                    Some(clusters) => clusters,
+                    None => {
+                        let clusters = sized_route_cluster_vessels(frame, term.left, term.right)?;
+                        term.clusters.set(Some(clusters));
+                        clusters
+                    }
+                };
+                #[cfg(feature = "diagnostic-traces")]
+                if _view.verification_enabled() {
+                    assert_eq!(
+                        clusters,
+                        sized_route_cluster_vessels(frame, term.left, term.right)?
+                    );
+                }
+                Some(clusters)
+            } else {
+                route_owner_pair
+                    .map(|(frame, left, right)| sized_route_cluster_vessels(frame, left, right))
+                    .transpose()?
+            };
             let cluster_endpoint = canonical_clusters.map_or_else(
                 || {
                     (projected_node.is_some_and(|projected| projected.cluster_member)
@@ -9105,7 +9563,9 @@ impl ArenaGraph {
                 }
                 .expect("positioned scoring carrier");
                 let node_size = node_ref.rect.size;
-                let adjacent_position = if let Some(frame) = alignment_frame {
+                let adjacent_position = if let Some((view, _, term)) = term {
+                    view.position(term.carrier_position)
+                } else if let Some(frame) = alignment_frame {
                     frame.local_position(adjacent).map_err(owner_score_error)?
                 } else {
                     adjacent_ref.position
@@ -9214,7 +9674,8 @@ impl ArenaGraph {
                                 slot,
                                 obstruction_sweep
                                     .as_deref_mut()
-                                    .map(|sweep| (sweep, edge_index)),
+                                    .zip(sized_view)
+                                    .map(|(sweep, view)| (sweep, edge_index, view)),
                             )
                         })
                     } else {
@@ -9236,7 +9697,35 @@ impl ArenaGraph {
                     turn_cost,
                 )?;
                 if let Some((frame, left, right)) = route_owner_pair {
-                    for (replacement, other) in [(left, right), (right, left)] {
+                    // Go reads node.Cluster and does no penalty work when it
+                    // is nil (edge_length.go:1231, :1308). The vessel pair for
+                    // this edge was already resolved; a nil cluster cannot
+                    // reach the arrangement body. A nil vessel (Some(None))
+                    // still enters so the missing-vessel error is preserved.
+                    for (replacement, other, cluster) in [
+                        (left, right, canonical_clusters.map(|clusters| clusters.0)),
+                        (right, left, canonical_clusters.map(|clusters| clusters.1)),
+                    ] {
+                        if cluster == Some(None) {
+                            #[cfg(feature = "diagnostic-traces")]
+                            if sized_view.is_some_and(|view| view.verification_enabled()) {
+                                assert!(
+                                    self.sized_owner_cluster_arrangement_penalty_checked(
+                                        frame,
+                                        replacement,
+                                        other,
+                                        edge_direction,
+                                        cost,
+                                    )?
+                                    .is_none(),
+                                    "nil cluster vessel must not reach the arrangement penalty"
+                                );
+                                crate::internal::call_counts::count!(
+                                    ScoringViewClusterPenaltySkipVerified
+                                );
+                            }
+                            continue;
+                        }
                         if let Some(parts) = self.sized_owner_cluster_arrangement_penalty_checked(
                             frame,
                             replacement,
@@ -9498,10 +9987,51 @@ impl ArenaGraph {
                     distance.to_bits()
                 );
             }
-            let outer_direction_is_set = if let Some((frame, left, right)) = route_owner_pair {
-                frame
-                    .outer_direction_is_set(left, right)
-                    .map_err(owner_score_error)?
+            let outer_direction_is_set = if let Some((_view, frame, term)) = term {
+                let is_set = match term.outer_direction_set.get() {
+                    Some(is_set) => is_set,
+                    None => {
+                        let is_set = frame
+                            .outer_direction_is_set(term.left, term.right)
+                            .map_err(owner_score_error)?;
+                        term.outer_direction_set.set(Some(is_set));
+                        is_set
+                    }
+                };
+                #[cfg(feature = "diagnostic-traces")]
+                if _view.verification_enabled() {
+                    assert_eq!(
+                        is_set,
+                        frame
+                            .outer_direction_is_set(term.left, term.right)
+                            .map_err(owner_score_error)?
+                    );
+                }
+                is_set
+            } else if let Some((frame, left, right)) = route_owner_pair {
+                if route_outer_direction.len() <= edge_index {
+                    route_outer_direction.resize(edge_index + 1, None);
+                }
+                let is_set = match route_outer_direction[edge_index] {
+                    Some(is_set) => is_set,
+                    None => {
+                        let is_set = frame
+                            .outer_direction_is_set(left, right)
+                            .map_err(owner_score_error)?;
+                        route_outer_direction[edge_index] = Some(is_set);
+                        is_set
+                    }
+                };
+                #[cfg(feature = "diagnostic-traces")]
+                if sized_view.is_some_and(|view| view.verification_enabled()) {
+                    assert_eq!(
+                        is_set,
+                        frame
+                            .outer_direction_is_set(left, right)
+                            .map_err(owner_score_error)?
+                    );
+                }
+                is_set
             } else {
                 self.projected_outer_direction_is_set(
                     projected_node,
@@ -15615,5 +16145,102 @@ mod scoring_scratch_lifetime_tests {
                 |buffer| buffer.is_empty() && buffer.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
             ));
         });
+    }
+}
+
+#[cfg(test)]
+mod axis_aligned_segment_box_tests {
+    use super::*;
+
+    fn hit(start: Point, end: Point, position: Point, size: Size) -> bool {
+        ArenaGraph::segment_intersects_box(start, end, position, size)
+    }
+
+    #[test]
+    fn axis_aligned_fast_path_matches_clip_boundaries() {
+        let origin = Point { x: 0.0, y: 0.0 };
+        let box_size = Size {
+            width: 10.0,
+            height: 10.0,
+        };
+        let through = Point { x: 5.0, y: -1.0 };
+        let through_end = Point { x: 5.0, y: 11.0 };
+        assert!(hit(through, through_end, origin, box_size));
+        assert!(hit(through_end, through, origin, box_size));
+        // Left edge is inclusive, matching the clip's contains check.
+        assert!(hit(
+            Point { x: 0.0, y: -1.0 },
+            Point { x: 0.0, y: 11.0 },
+            origin,
+            box_size,
+        ));
+        assert!(!hit(
+            Point { x: -0.1, y: -1.0 },
+            Point { x: -0.1, y: 11.0 },
+            origin,
+            box_size,
+        ));
+        // Zero-height box: clip tangency, not a crossing.
+        assert!(!hit(
+            through,
+            through_end,
+            Point { x: 0.0, y: 5.0 },
+            Size {
+                width: 10.0,
+                height: 0.0,
+            },
+        ));
+        assert!(hit(
+            Point { x: -1.0, y: 5.0 },
+            Point { x: 11.0, y: 5.0 },
+            origin,
+            box_size,
+        ));
+        assert!(!hit(
+            Point { x: -1.0, y: 5.0 },
+            Point { x: 11.0, y: 5.0 },
+            Point { x: 5.0, y: 0.0 },
+            Size {
+                width: 0.0,
+                height: 10.0,
+            },
+        ));
+        // Endpoint on the boundary stays a hit via the contains check.
+        assert!(hit(
+            Point { x: 5.0, y: -1.0 },
+            Point { x: 5.0, y: 0.0 },
+            origin,
+            box_size,
+        ));
+        // Negative size is swapped before the test.
+        assert!(hit(
+            through,
+            through_end,
+            Point { x: 10.0, y: 10.0 },
+            Size {
+                width: -10.0,
+                height: -10.0,
+            },
+        ));
+        // Same-side vertical miss stays on the broad phase, not the shortcut.
+        assert!(!hit(
+            Point { x: 5.0, y: 11.0 },
+            Point { x: 5.0, y: 12.0 },
+            origin,
+            box_size,
+        ));
+        // Diagonal still uses the clip.
+        assert!(hit(
+            Point { x: -1.0, y: -1.0 },
+            Point { x: 11.0, y: 11.0 },
+            origin,
+            box_size,
+        ));
+        assert!(!hit(
+            Point { x: -1.0, y: 20.0 },
+            Point { x: 11.0, y: 21.0 },
+            origin,
+            box_size,
+        ));
     }
 }

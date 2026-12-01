@@ -510,6 +510,20 @@ impl TargetDiagram {
 
     /// Diagram.BoundingBox.
     pub(crate) fn go_bounding_box(&self) -> Result<((i64, i64), (i64, i64)), String> {
+        let ((mut x1, mut y1), (mut x2, mut y2)) = self.ink_bounds()?;
+        super::annotation::union_caption_bounds(
+            self,
+            ((x1, y1), (x2, y2)),
+            &mut x1,
+            &mut y1,
+            &mut x2,
+            &mut y2,
+        );
+        Ok(((x1, y1), (x2, y2)))
+    }
+
+    /// Diagram.InkBoundingBox. The caption sits under this box.
+    pub(crate) fn ink_bounds(&self) -> Result<((i64, i64), (i64, i64)), String> {
         let shapes = self.shapes_slice();
         if shapes.is_empty() {
             return Ok(((0, 0), (0, 0)));
@@ -621,6 +635,7 @@ impl TargetDiagram {
                 }
             }
         }
+        super::annotation::union_mark_bounds(self, &mut x1, &mut y1, &mut x2, &mut y2);
         Ok(((x1, y1), (x2, y2)))
     }
 
@@ -659,8 +674,20 @@ impl TargetDiagram {
     pub(crate) fn get_corpus(&self) -> Result<String, String> {
         let mut corpus = String::new();
         let mut appendix_count = 0;
+        if let Some(annotation) = &self.root.annotation {
+            corpus += &annotation.label;
+        }
+        if let Some(annotation) = &self.root.leaving_annotation {
+            corpus += &annotation.label;
+        }
         for s in self.shapes_slice() {
             corpus += &s.label;
+            if let Some(annotation) = &s.annotation {
+                corpus += &annotation.label;
+            }
+            if let Some(annotation) = &s.leaving_annotation {
+                corpus += &annotation.label;
+            }
             if !s.tooltip.is_empty() {
                 corpus += &s.tooltip;
                 appendix_count += 1;
@@ -696,6 +723,12 @@ impl TargetDiagram {
         }
         for c in self.connections_slice() {
             corpus += &c.label;
+            if let Some(annotation) = &c.annotation {
+                corpus += &annotation.label;
+            }
+            if let Some(annotation) = &c.leaving_annotation {
+                corpus += &annotation.label;
+            }
             if let Some(text) = &c.src_label {
                 corpus += &text.label;
             }

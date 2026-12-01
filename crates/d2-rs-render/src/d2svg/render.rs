@@ -430,6 +430,13 @@ pub(crate) fn render_validated(
         }
     }
     buf += &appendix_buf;
+    super::annotation::draw_annotations(
+        &mut buf,
+        diagram,
+        inline_theme,
+        &mut defined,
+        &mut markdown,
+    )?;
     if super::legend::has_items(diagram) {
         let mut legend_buf = String::new();
         super::legend::render_legend(

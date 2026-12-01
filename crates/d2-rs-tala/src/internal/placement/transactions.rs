@@ -14,7 +14,7 @@ use super::model::{
     ProjectedTransactionEdge, ProjectedTransactionNode, ProjectedTransactionState,
     retain_projected_transaction_nodes,
 };
-use super::scoring_context::{ScoreContext, score_interval, score_poll};
+use super::scoring_context::{ScoreContext, score_entry, score_interval, score_poll};
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
 
@@ -325,7 +325,7 @@ impl<'a> IntoIterator for ActiveEdgeIds<'a> {
 /// boxes, and current Node.Edges identities. Keep the same compact state key
 /// for the recovered edgeLengthCache rather than hashing Rust addresses.
 #[derive(Clone, Copy)]
-struct EdgeLengthStateHasher(u64);
+pub(super) struct EdgeLengthStateHasher(u64);
 
 impl EdgeLengthStateHasher {
     fn new() -> Self {
@@ -341,7 +341,7 @@ impl EdgeLengthStateHasher {
         }
     }
 
-    fn write_u64(&mut self, value: u64) {
+    pub(super) fn write_u64(&mut self, value: u64) {
         self.write_bytes(&value.to_le_bytes());
     }
 
@@ -518,7 +518,7 @@ impl EdgeLengthStateHasher {
         });
     }
 
-    fn finish(self) -> u64 {
+    pub(super) fn finish(self) -> u64 {
         self.0
     }
 }
@@ -9312,6 +9312,22 @@ impl ArenaGraph {
         )
     }
 
+    fn edge_length_state_header(&self, flags: u8, costs: (f64, f64, f64)) -> EdgeLengthStateHasher {
+        let mut hasher = EdgeLengthStateHasher::new();
+        hasher.write_bytes(&[flags]);
+        hasher.write_f64(self.cell_size);
+        hasher.write_f64(costs.1);
+        hasher.write_f64(costs.2);
+        hasher.write_f64(costs.0);
+        hasher
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
+    pub(super) fn restored_direction_score_header(&self) -> EdgeLengthStateHasher {
+        // IncludeNodeSizes and PenalizeDirection; no abduction suffix.
+        self.edge_length_state_header(1 | 4, self.raw_routing_costs())
+    }
+
     #[cfg(test)]
     pub(super) fn global_sized_edge_length_with_direction_serial_for_test(
         &self,
@@ -9358,7 +9374,8 @@ impl ArenaGraph {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(GlobalScore);
         let score_context = context.map_or_else(ScoreContext::none, ScoreContext::new);
-        score_poll!(score_context, self, "edge-length-entry", None, None)?;
+        // NodesEdgeLength starts with scoringPoll.entry, which always samples.
+        score_entry!(score_context, self, "edge-length-entry", None, None)?;
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_enabled("TALA_TRACE_EQ_SCORE") {
             eprintln!(
@@ -9713,6 +9730,67 @@ impl ArenaGraph {
         }
     }
 
+    pub(super) fn write_edge_length_key_nodes(
+        &self,
+        nodes: &[NodeId],
+        hasher: &mut EdgeLengthStateHasher,
+        mut capture_geometry: impl FnMut(NodeId, Point, Size),
+    ) -> Option<()> {
+        #[cfg(feature = "diagnostic-traces")]
+        let verify = crate::internal::trace_env_enabled("D2RS_VERIFY_SCORING_VIEW");
+        for &node in nodes {
+            hasher.write_entity_id(self.active_node_tala_id(node));
+            let position = self.active_node_position(node)?;
+            hasher.write_f64(position.x);
+            hasher.write_f64(position.y);
+            let size = self.active_node_size(node);
+            capture_geometry(node, position, size);
+            hasher.write_f64(size.width);
+            hasher.write_f64(size.height);
+            // Go writes each incident edge ID directly, without a length
+            // delimiter. The node order and edge slices already determine
+            // the sequence, so preserve that byte stream exactly and avoid
+            // introducing a Rust-only cache identity component.
+            // Go hashes the pointer-visible Node.Edges slice.  For an active
+            // aggregate the stable arena's carrier slice is only the backing
+            // storage; reconstruct the temporary vessel's incident edges so
+            // cache identity follows the same projected graph surface.
+            #[cfg(feature = "diagnostic-traces")]
+            let mut original =
+                verify.then(|| self.max_edge_length_incident_edges(node).into_iter());
+            let mut write_edge = |edge: &EdgeId| {
+                #[cfg(feature = "diagnostic-traces")]
+                if let Some(original) = &mut original {
+                    assert_eq!(
+                        original.next(),
+                        Some(*edge),
+                        "whole-graph incidence for {node:?}"
+                    );
+                }
+                hasher.write_u64(self.edge_records[edge.0 as usize].tala_id as u64);
+            };
+            if self.active_node_is_aggregate(node) {
+                self.max_edge_length_incident_edges(node)
+                    .iter()
+                    .for_each(write_edge);
+            } else {
+                self.nodes[node.0 as usize]
+                    .edges
+                    .with_header(|edges| edges.for_each_value(&mut write_edge));
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(mut original) = original {
+                assert_eq!(
+                    original.next(),
+                    None,
+                    "whole-graph incidence tail for {node:?}"
+                );
+                crate::internal::call_counts::count!(ScoringViewGlobalIncidenceVerified);
+            }
+        }
+        Some(())
+    }
+
     /// Hash the current active Graph.Nodes scoring surface. The pinned Go
     /// release keys this cache from the visible node IDs, boxes, and edge
     /// slices; Rust keeps some projections in side tables, but those are not
@@ -9726,7 +9804,6 @@ impl ArenaGraph {
         materialized_containers: bool,
         alignment_baseline_flow: bool,
     ) -> Option<u64> {
-        let mut hasher = EdgeLengthStateHasher::new();
         let costs = self.raw_routing_costs();
         if crate::internal::trace_env_enabled("TALA_TRACE_EDGE_LENGTH_CACHE_ORDER") {
             eprintln!(
@@ -9792,33 +9869,10 @@ impl ArenaGraph {
         if alignment_baseline_flow && !go_cache_key {
             flags |= 32;
         }
-        hasher.write_bytes(&[flags]);
-        hasher.write_f64(self.cell_size);
         // RoutingCosts is a raw coherent triple, independent of map occupancy.
         // Reading the key must never materialize any lazy scalar.
-        hasher.write_f64(costs.1);
-        hasher.write_f64(costs.2);
-        hasher.write_f64(costs.0);
-        for node in nodes {
-            hasher.write_entity_id(self.active_node_tala_id(*node));
-            let position = self.active_node_position(*node)?;
-            hasher.write_f64(position.x);
-            hasher.write_f64(position.y);
-            let size = self.active_node_size(*node);
-            hasher.write_f64(size.width);
-            hasher.write_f64(size.height);
-            // Go writes each incident edge ID directly, without a length
-            // delimiter. The node order and edge slices already determine
-            // the sequence, so preserve that byte stream exactly and avoid
-            // introducing a Rust-only cache identity component.
-            // Go hashes the pointer-visible Node.Edges slice.  For an active
-            // aggregate the stable arena's carrier slice is only the backing
-            // storage; reconstruct the temporary vessel's incident edges so
-            // cache identity follows the same projected graph surface.
-            for edge in self.max_edge_length_incident_edges(*node).iter() {
-                hasher.write_u64(self.edge_records[edge.0 as usize].tala_id as u64);
-            }
-        }
+        let mut hasher = self.edge_length_state_header(flags, costs);
+        self.write_edge_length_key_nodes(nodes, &mut hasher, |_, _, _| {})?;
         if go_cache_key {
             // Diagnostic probe for the pinned Go cache identity: its key
             // continues with the option's edge-abduction endpoint IDs, then

@@ -50,7 +50,6 @@ struct ScanEntry {
     kind: ScanKind,
     node: NodeId,
     position: Point,
-    size: crate::Size,
     right: f64,
     bottom: f64,
     reach_right: f64,
@@ -61,9 +60,149 @@ struct ScanEntry {
     delta: [f64; 9],
 }
 
+/// `known` bit 15: `delta[0]` is the spacing for every orientation.
+/// Orientations use bits 0–8.
+const CONSTANT_DELTA: u16 = 1 << 15;
+
+impl ScanEntry {
+    /// Port the counted scan's orientation test using its stored box edges.
+    fn orientation(&self, point: Point, right: f64, bottom: f64) -> super::Orientation {
+        use super::Orientation::{
+            Bottom, BottomLeft, BottomRight, Left, None, Right, Top, TopLeft, TopRight,
+        };
+
+        if bottom < self.position.y {
+            if right < self.position.x {
+                return TopLeft;
+            }
+            if self.right < point.x {
+                return TopRight;
+            }
+            return Top;
+        }
+        if self.bottom < point.y {
+            if right < self.position.x {
+                return BottomLeft;
+            }
+            if self.right < point.x {
+                return BottomRight;
+            }
+            return Bottom;
+        }
+        if self.right < point.x {
+            return Right;
+        }
+        if right < self.position.x {
+            return Left;
+        }
+        None
+    }
+}
+
+/// Union of placed members' reach boxes. A proposal that misses the union
+/// cannot pass the per-entry reach test in `scan_members`, so the scan's
+/// units and exception count are closed form (optimizer_unoccupied.go:251-272
+/// plus the leading unit in evaluate at :525). A non-finite placed box
+/// disables the form and the scan runs.
+#[derive(Clone, Copy, Debug)]
+struct ScanReach {
+    min_left: f64,
+    min_top: f64,
+    max_reach_right: f64,
+    max_reach_bottom: f64,
+    own: u16,
+    placed: bool,
+    closed: bool,
+}
+
+impl Default for ScanReach {
+    fn default() -> Self {
+        Self {
+            min_left: 0.,
+            min_top: 0.,
+            max_reach_right: 0.,
+            max_reach_bottom: 0.,
+            own: 0,
+            placed: false,
+            closed: true,
+        }
+    }
+}
+
+impl ScanReach {
+    /// Full scan. Used until `build` finishes the table.
+    fn open_scan() -> Self {
+        Self {
+            closed: false,
+            ..Self::default()
+        }
+    }
+
+    fn from_entries(entries: &[ScanEntry]) -> Self {
+        let mut reach = Self::default();
+        for entry in entries {
+            if entry.kind == ScanKind::Own {
+                reach.own = reach.own.saturating_add(1);
+                continue;
+            }
+            if entry.kind != ScanKind::Placed {
+                continue;
+            }
+            let left = entry.position.x;
+            let top = entry.position.y;
+            let right = entry.reach_right;
+            let bottom = entry.reach_bottom;
+            if !left.is_finite() || !top.is_finite() || !right.is_finite() || !bottom.is_finite() {
+                reach.closed = false;
+                continue;
+            }
+            if !reach.placed {
+                reach.min_left = left;
+                reach.min_top = top;
+                reach.max_reach_right = right;
+                reach.max_reach_bottom = bottom;
+                reach.placed = true;
+                continue;
+            }
+            reach.min_left = reach.min_left.min(left);
+            reach.min_top = reach.min_top.min(top);
+            reach.max_reach_right = reach.max_reach_right.max(right);
+            reach.max_reach_bottom = reach.max_reach_bottom.max(bottom);
+        }
+        reach
+    }
+
+    /// True when every placed entry fails the scan's reach test. Empty
+    /// placed sets (only self and unplaced) always separate.
+    fn separates(&self, x: f64, y: f64, reach_right: f64, reach_bottom: f64) -> bool {
+        if !self.closed {
+            return false;
+        }
+        if !self.placed {
+            return true;
+        }
+        x > self.max_reach_right
+            || reach_right < self.min_left
+            || y > self.max_reach_bottom
+            || reach_bottom < self.min_top
+    }
+
+    fn closed_answer(self, entries: usize) -> PointAnswer {
+        debug_assert!(entries <= 10_000);
+        debug_assert!(usize::from(self.own) <= entries);
+        PointAnswer {
+            units: 1 + entries as u64,
+            exceptions: (entries as u16) - self.own,
+            blocker: PointBlocker::OPEN,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct UnoccupiedScratch {
     entries: Vec<ScanEntry>,
+    reach: ScanReach,
+    spacing: SpacingEdges,
     // Both consumers use this memo and the dense window. Only their work
     // charges differ when overlap is checked with a self exception.
     memo: std::collections::HashMap<(u64, u64), PointAnswer, CellKeyBuild>,
@@ -76,6 +215,12 @@ pub(super) struct UnoccupiedScratch {
     // The node, receiver and spatial-index generation the scan table
     // describes (optimizer_unoccupied.go preparedFor).
     prepared: Option<(NodeId, OwnerGraphId, u64)>,
+    // Every placed member stores an orientation-independent delta.
+    constant_spacing: bool,
+    // Some, but not every, placed member stores that delta.
+    any_constant: bool,
+    #[cfg(feature = "diagnostic-traces")]
+    verify_spacing: bool,
 }
 
 /// A point's overlap result and charge with no exceptions. The nearest
@@ -429,9 +574,18 @@ impl UnoccupiedScratch {
         count: usize,
     ) -> bool {
         self.entries.clear();
+        // A failed build must not answer from the previous table's window.
+        self.reach = ScanReach::open_scan();
+        self.spacing.begin();
+        #[cfg(feature = "diagnostic-traces")]
+        {
+            self.verify_spacing = crate::internal::trace_env_enabled("D2RS_VERIFY_SCORING_VIEW");
+        }
         self.memo.clear();
         self.inserted.clear();
         self.prepared = None;
+        self.constant_spacing = false;
+        self.any_constant = false;
         self.grid.reset(0, 0, 0, 0);
         self.size = owner.nodes[node.0 as usize].rect.size;
         self.edge_units = owner.owner_node_incident_count(node) as u64;
@@ -457,7 +611,6 @@ impl UnoccupiedScratch {
                 kind,
                 node: other,
                 position,
-                size,
                 right,
                 bottom,
                 reach_right: right + 500.,
@@ -466,6 +619,59 @@ impl UnoccupiedScratch {
                 delta: [0.; 9],
             });
         }
+        // DeltaTo ignores the proposal when gaps, loops and margins do not
+        // depend on orientation. Store that value so the scan skips the
+        // orientation test. The table is rebuilt when those inputs change.
+        // A search node with loops or margins cannot have a constant pair,
+        // so that table keeps the original orientation loop and does not
+        // walk incident edges here.
+        let members = self.entries.len();
+        let search_fixed = spacing_orientation_inputs_fixed(&owner.nodes[node.0 as usize]);
+        let mut all_constant = true;
+        let mut any_constant = false;
+        if search_fixed {
+            for index in 0..members {
+                if self.entries[index].kind != ScanKind::Placed {
+                    continue;
+                }
+                let other = self.entries[index].node;
+                if !spacing_orientation_inputs_fixed(&owner.nodes[other.0 as usize]) {
+                    all_constant = false;
+                    continue;
+                }
+                let edges = self.spacing.maxima(owner, node, other);
+                let Some(delta) = orientation_independent_delta(
+                    &owner.nodes[node.0 as usize],
+                    &owner.nodes[other.0 as usize],
+                    edges,
+                ) else {
+                    all_constant = false;
+                    continue;
+                };
+                self.entries[index].known = CONSTANT_DELTA;
+                self.entries[index].delta[0] = delta;
+                any_constant = true;
+            }
+        } else if self
+            .entries
+            .iter()
+            .any(|entry| entry.kind == ScanKind::Placed)
+        {
+            all_constant = false;
+        }
+        self.constant_spacing = all_constant;
+        self.any_constant = any_constant;
+        #[cfg(feature = "diagnostic-traces")]
+        {
+            if self.constant_spacing {
+                crate::internal::call_counts::count!(UnoccupiedTableConstant);
+            } else if self.any_constant {
+                crate::internal::call_counts::count!(UnoccupiedTableMixed);
+            } else {
+                crate::internal::call_counts::count!(UnoccupiedTableVariable);
+            }
+        }
+        self.reach = ScanReach::from_entries(&self.entries);
         true
     }
 
@@ -539,6 +745,106 @@ impl UnoccupiedScratch {
         let bottom = point.y + self.size.height;
         let reach_right = right + 500.;
         let reach_bottom = bottom + 500.;
+        // optimizer_unoccupied.go:251-272 continues every entry that is self,
+        // unplaced, or outside the +500 reach box. When that is the whole
+        // table, units and the exception count are closed form and the
+        // overlap bit stays clear. Occupancy was already consulted, so an
+        // exact top-left hit still returns above, including a placed box
+        // that does not contain its own top-left.
+        if self
+            .reach
+            .separates(point.x, point.y, reach_right, reach_bottom)
+        {
+            #[cfg(feature = "diagnostic-traces")]
+            {
+                crate::internal::call_counts::count!(UnoccupiedScanSeparated);
+                if self.verify_spacing {
+                    let scanned = self.scan_members(
+                        owner,
+                        node,
+                        point,
+                        right,
+                        bottom,
+                        reach_right,
+                        reach_bottom,
+                    );
+                    let closed = self.reach.closed_answer(self.entries.len());
+                    assert_eq!(scanned.units, closed.units);
+                    assert_eq!(scanned.exceptions, closed.exceptions);
+                    assert_eq!(scanned.blocker.0, closed.blocker.0);
+                }
+            }
+            return Some(self.reach.closed_answer(self.entries.len()));
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(UnoccupiedScan);
+        Some(self.scan_members(owner, node, point, right, bottom, reach_right, reach_bottom))
+    }
+
+    #[inline(always)]
+    fn scan_members(
+        &mut self,
+        owner: &ArenaGraph,
+        node: NodeId,
+        point: Point,
+        right: f64,
+        bottom: f64,
+        reach_right: f64,
+        reach_bottom: f64,
+    ) -> PointAnswer {
+        // One branch per scan, not per entry. An all-constant table reads
+        // the stored delta. An all-variable table keeps the orientation
+        // loop with no extra test. Only a mixed table checks the bit.
+        if self.constant_spacing {
+            self.scan_entries::<true, false>(
+                owner,
+                node,
+                point,
+                right,
+                bottom,
+                reach_right,
+                reach_bottom,
+            )
+        } else if self.any_constant {
+            self.scan_entries::<false, true>(
+                owner,
+                node,
+                point,
+                right,
+                bottom,
+                reach_right,
+                reach_bottom,
+            )
+        } else {
+            self.scan_entries::<false, false>(
+                owner,
+                node,
+                point,
+                right,
+                bottom,
+                reach_right,
+                reach_bottom,
+            )
+        }
+    }
+
+    /// CONSTANT: every placed entry stores delta[0]. MIXED: only some do.
+    #[inline(always)]
+    fn scan_entries<const CONSTANT: bool, const MIXED: bool>(
+        &mut self,
+        owner: &ArenaGraph,
+        node: NodeId,
+        point: Point,
+        right: f64,
+        bottom: f64,
+        reach_right: f64,
+        reach_bottom: f64,
+    ) -> PointAnswer {
+        let mut answer = PointAnswer {
+            units: 1,
+            exceptions: 0,
+            blocker: PointBlocker::OPEN,
+        };
         for entry in &mut self.entries {
             answer.units += 1;
             if entry.kind == ScanKind::Own {
@@ -555,16 +861,45 @@ impl UnoccupiedScratch {
                 continue;
             }
             answer.units += self.edge_units;
-            let orientation = owner
-                .sized_box_orientation((point, self.size), (entry.position, entry.size))
-                as usize;
-            let bit = 1u16 << orientation;
-            if entry.known & bit == 0 {
-                entry.delta[orientation] =
-                    owner_spacing_delta_at(owner, node, entry.node, point, Some(entry.position));
-                entry.known |= bit;
-            }
-            let delta = entry.delta[orientation];
+            // DeltaTo's early return ignores the proposal. The table stored
+            // that value, so the overlap test does not compute orientation.
+            let delta = if CONSTANT {
+                entry.delta[0]
+            } else if MIXED && entry.known & CONSTANT_DELTA != 0 {
+                entry.delta[0]
+            } else {
+                let orientation = entry.orientation(point, right, bottom);
+                let index = orientation as usize;
+                let bit = 1u16 << index;
+                if entry.known & bit == 0 {
+                    // Charge the full edge scan above even though the stable
+                    // table reuses its ordered edge maxima on every miss.
+                    let edges = self.spacing.maxima(owner, node, entry.node);
+                    let first = &owner.nodes[node.0 as usize];
+                    let second = &owner.nodes[entry.node.0 as usize];
+                    let delta = spacing_delta_with_edges(first, second, edges, || orientation);
+                    #[cfg(feature = "diagnostic-traces")]
+                    if self.verify_spacing {
+                        let live = owner.position(entry.node).expect("placed scan member");
+                        assert_eq!(entry.position.x.to_bits(), live.x.to_bits());
+                        assert_eq!(entry.position.y.to_bits(), live.y.to_bits());
+                        assert_eq!(
+                            orientation,
+                            owner.sized_box_orientation(
+                                (point, first.rect.size),
+                                (live, second.rect.size)
+                            )
+                        );
+                        let direct =
+                            owner_spacing_delta_at(owner, node, entry.node, point, Some(live));
+                        assert_eq!(delta.to_bits(), direct.to_bits());
+                        crate::internal::call_counts::count!(ScoringViewCountedSpacingVerified);
+                    }
+                    entry.delta[index] = delta;
+                    entry.known |= bit;
+                }
+                entry.delta[index]
+            };
             if point.x < entry.right + delta
                 && right + delta > entry.position.x
                 && point.y < entry.bottom + delta
@@ -574,7 +909,7 @@ impl UnoccupiedScratch {
                 break;
             }
         }
-        Some(answer)
+        answer
     }
 }
 
@@ -740,13 +1075,14 @@ impl OptimizerSpatialIndex {
         owner: &ArenaGraph,
         node: NodeId,
         point: Point,
+        current: Option<Point>,
         cell: f64,
         full_occupancy_scan: bool,
     ) -> Option<(bool, u64)> {
         if !point.x.is_finite() || !point.y.is_finite() {
             return None;
         }
-        if owner.position(node) == Some(point) {
+        if current == Some(point) {
             return Some((true, 0));
         }
         let scratch = &mut self.unoccupied;
@@ -775,10 +1111,9 @@ impl OptimizerSpatialIndex {
             node_count: self.node_count,
         };
         let answer = scratch.point_answer(owner, node, &occupancy, point, lattice)?;
-        let units = answer.blocker.movement_units(
-            answer.units,
-            full_occupancy_scan.then_some(self.node_count),
-        );
+        let units = answer
+            .blocker
+            .movement_units(answer.units, full_occupancy_scan.then_some(self.node_count));
         Some((!answer.blocker.occupied(), units))
     }
 }
@@ -840,10 +1175,31 @@ mod unoccupied_tests {
     #[test]
     fn round_half_away_matches_round() {
         let mut values = vec![
-            0., -0., 0.5, -0.5, 0.49999999999999994, -0.49999999999999994, 1.5, -1.5, 2.5,
-            -2.5, 4503599627370495.5, 4503599627370496., 9007199254740993., 1e300, -1e300,
-            f64::MIN_POSITIVE, -f64::MIN_POSITIVE, 5e-324, f64::INFINITY, f64::NEG_INFINITY,
-            f64::NAN, f64::MAX, f64::MIN, 0.9999999999999999, 1.0000000000000002,
+            0.,
+            -0.,
+            0.5,
+            -0.5,
+            0.49999999999999994,
+            -0.49999999999999994,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            4503599627370495.5,
+            4503599627370496.,
+            9007199254740993.,
+            1e300,
+            -1e300,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            5e-324,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::MAX,
+            f64::MIN,
+            0.9999999999999999,
+            1.0000000000000002,
         ];
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         for _ in 0..200_000 {
@@ -862,6 +1218,248 @@ mod unoccupied_tests {
         }
     }
 
+    /// A proposal outside every placed reach box has the scan's closed-form
+    /// charge, and that charge matches the live overlap scan. An exact
+    /// occupancy hit still wins when the window would have separated.
+    #[test]
+    fn separated_scan_matches_the_member_loop_and_the_live_charge() {
+        let mut owner = crowded();
+        let receiver = OwnerGraphId(0);
+        let node = NodeId(0);
+        let context = SearchContext {
+            stable: true,
+            polls: Cell::new(0),
+        };
+        let mut index = OptimizerSpatialIndex::default();
+        let mut guard = OptimizationWorkGuard::new(Some(&context), "unoccupied", u64::MAX).unwrap();
+        index.rebuild(&mut owner, receiver, &mut guard).unwrap();
+        assert_eq!(
+            index.prepare_counted_move(&owner, receiver, node, [node].into_iter()),
+            Some(false),
+        );
+        assert!(index.unoccupied.reach.closed);
+        assert!(index.unoccupied.reach.placed);
+        let mut constant = 0;
+        for entry in &index.unoccupied.entries {
+            if entry.kind != ScanKind::Placed {
+                continue;
+            }
+            assert_ne!(
+                entry.known & CONSTANT_DELTA,
+                0,
+                "a plain pair stores one spacing"
+            );
+            let probe = Point {
+                x: entry.right + 10.,
+                y: entry.position.y,
+            };
+            assert_eq!(
+                owner_spacing_delta_at(&owner, node, entry.node, probe, Some(entry.position))
+                    .to_bits(),
+                entry.delta[0].to_bits(),
+            );
+            constant += 1;
+        }
+        assert!(constant > 0);
+        assert!(index.unoccupied.constant_spacing);
+
+        let mut far = 0;
+        let mut near = 0;
+        for x in [-4000., -200., 0., 45., 180., 4000.] {
+            for y in [-4000., -200., 0., 40., 160., 4000.] {
+                let point = Point { x, y };
+                let right = point.x + index.unoccupied.size.width;
+                let bottom = point.y + index.unoccupied.size.height;
+                let reach_right = right + 500.;
+                let reach_bottom = bottom + 500.;
+                let separates =
+                    index
+                        .unoccupied
+                        .reach
+                        .separates(point.x, point.y, reach_right, reach_bottom);
+                let scanned = index.unoccupied.scan_members(
+                    &owner,
+                    node,
+                    point,
+                    right,
+                    bottom,
+                    reach_right,
+                    reach_bottom,
+                );
+                if separates {
+                    let closed = index
+                        .unoccupied
+                        .reach
+                        .closed_answer(index.unoccupied.entries.len());
+                    assert_eq!(scanned.units, closed.units, "{point:?}");
+                    assert_eq!(scanned.exceptions, closed.exceptions, "{point:?}");
+                    assert_eq!(scanned.blocker.0, PointBlocker::OPEN.0, "{point:?}");
+                    far += 1;
+                } else {
+                    near += 1;
+                }
+            }
+        }
+        assert!(far > 0, "a proposal must fall outside every reach box");
+        assert!(near > 0, "a proposal must still walk the member table");
+
+        for point in [
+            Point {
+                x: 4000.,
+                y: -4000.,
+            },
+            Point { x: 20., y: 30. },
+        ] {
+            let (allowed, units) = index
+                .counted_can_move(&owner, node, point, None, 20., false)
+                .unwrap();
+            let before = guard.used();
+            assert_eq!(
+                index
+                    .can_move(&mut owner, receiver, Some(node), Some(&point), &mut guard)
+                    .unwrap(),
+                allowed,
+                "{point:?}"
+            );
+            assert_eq!(guard.used() - before, units, "{point:?}");
+        }
+    }
+
+    /// A margin makes DeltaTo orientation-dependent, so that pair keeps the
+    /// orientation path. The overlap charge still matches the live scan.
+    #[test]
+    fn margin_spacing_keeps_the_orientation_path_and_the_live_charge() {
+        let mut owner = crowded();
+        owner.nodes[1].layout_margins.top = 4.;
+        let receiver = OwnerGraphId(0);
+        let node = NodeId(0);
+        let context = SearchContext {
+            stable: true,
+            polls: Cell::new(0),
+        };
+        let mut index = OptimizerSpatialIndex::default();
+        let mut guard = OptimizationWorkGuard::new(Some(&context), "unoccupied", u64::MAX).unwrap();
+        index.rebuild(&mut owner, receiver, &mut guard).unwrap();
+        assert!(
+            index
+                .unoccupied
+                .build(&owner, receiver, node, index.node_count)
+        );
+        let margined = index
+            .unoccupied
+            .entries
+            .iter()
+            .find(|entry| entry.node == NodeId(1))
+            .expect("placed neighbor");
+        assert_eq!(margined.known & CONSTANT_DELTA, 0);
+        assert!(!index.unoccupied.constant_spacing);
+        assert!(index.unoccupied.any_constant);
+        assert!(
+            index.unoccupied.entries.iter().any(|entry| {
+                entry.kind == ScanKind::Placed && entry.known & CONSTANT_DELTA != 0
+            })
+        );
+        for point in [
+            Point { x: 20., y: 30. },
+            Point {
+                x: 4000.,
+                y: -4000.,
+            },
+        ] {
+            let (allowed, units) = index
+                .counted_can_move(&owner, node, point, None, 20., false)
+                .unwrap();
+            let before = guard.used();
+            assert_eq!(
+                index
+                    .can_move(&mut owner, receiver, Some(node), Some(&point), &mut guard)
+                    .unwrap(),
+                allowed,
+                "{point:?}"
+            );
+            assert_eq!(guard.used() - before, units, "{point:?}");
+        }
+        owner.nodes[0].layout_margins.top = 4.;
+        assert!(
+            index
+                .unoccupied
+                .build(&owner, receiver, node, index.node_count)
+        );
+        assert!(!index.unoccupied.constant_spacing);
+        assert!(!index.unoccupied.any_constant);
+        let point = Point { x: 20., y: 30. };
+        let (allowed, units) = index
+            .counted_can_move(&owner, node, point, None, 20., false)
+            .unwrap();
+        let before = guard.used();
+        assert_eq!(
+            index
+                .can_move(&mut owner, receiver, Some(node), Some(&point), &mut guard)
+                .unwrap(),
+            allowed,
+        );
+        assert_eq!(guard.used() - before, units);
+    }
+
+    #[test]
+    fn occupancy_hit_precedes_a_separating_window() {
+        let mut scratch = UnoccupiedScratch::default();
+        scratch.size = crate::Size {
+            width: 10.,
+            height: 10.,
+        };
+        scratch.entries.push(ScanEntry {
+            kind: ScanKind::Placed,
+            node: NodeId(1),
+            position: Point { x: 0., y: 0. },
+            right: -600.,
+            bottom: -600.,
+            reach_right: -100.,
+            reach_bottom: -100.,
+            known: 0,
+            delta: [0.; 9],
+        });
+        scratch.reach = ScanReach::from_entries(&scratch.entries);
+        assert!(scratch.reach.separates(0., 0., 510., 510.));
+        let point = Point { x: 0., y: 0. };
+        let mut slots = std::collections::HashMap::with_hasher(CellKeyBuild::default());
+        slots.insert(
+            key(point),
+            Occupied {
+                point,
+                graph_index: 3,
+                generation: 1,
+            },
+        );
+        let occupancy = OccupancyLookup {
+            slots: &slots,
+            generation: 1,
+            node_count: 12,
+        };
+        let owner = crowded();
+        let answer = scratch
+            .evaluate(&owner, NodeId(0), &occupancy, point, key(point))
+            .unwrap();
+        assert_eq!(answer.blocker.0, 4);
+        assert_eq!(answer.units, 1);
+        assert_eq!(answer.exceptions, 0);
+
+        let nan = ScanEntry {
+            kind: ScanKind::Placed,
+            node: NodeId(2),
+            position: Point { x: f64::NAN, y: 0. },
+            right: f64::NAN,
+            bottom: 10.,
+            reach_right: f64::NAN,
+            reach_bottom: 510.,
+            known: 0,
+            delta: [0.; 9],
+        };
+        let reach = ScanReach::from_entries(std::slice::from_ref(&nan));
+        assert!(!reach.closed);
+        assert!(!reach.separates(1e9, 1e9, 1e9, 1e9));
+    }
+
     /// The counted walk returns the stepped walk's result, charges its
     /// units and leaves its checked offsets, also when the budget ends the
     /// search part-way (the counted charge is rejected and the stepped walk
@@ -873,8 +1471,20 @@ mod unoccupied_tests {
             for (node, origin, minimize, with_checked, median) in [
                 (0, None, true, true, Point { x: 50., y: 40. }),
                 (0, None, false, false, Point { x: 50., y: 40. }),
-                (5, Some(Point { x: 0., y: 0. }), true, true, Point { x: 10., y: 10. }),
-                (9, Some(Point { x: 40., y: 20. }), true, false, Point { x: 95., y: 81. }),
+                (
+                    5,
+                    Some(Point { x: 0., y: 0. }),
+                    true,
+                    true,
+                    Point { x: 10., y: 10. },
+                ),
+                (
+                    9,
+                    Some(Point { x: 40., y: 20. }),
+                    true,
+                    false,
+                    Point { x: 95., y: 81. },
+                ),
                 (3, None, true, true, Point { x: -0., y: 77. }),
             ] {
                 let outcomes = [false, true].map(|stable| {
@@ -886,7 +1496,9 @@ mod unoccupied_tests {
                     let mut index = OptimizerSpatialIndex::default();
                     let mut guard =
                         OptimizationWorkGuard::new(Some(&context), "unoccupied", u64::MAX).unwrap();
-                    index.rebuild(&mut owner, OwnerGraphId(0), &mut guard).unwrap();
+                    index
+                        .rebuild(&mut owner, OwnerGraphId(0), &mut guard)
+                        .unwrap();
                     guard.set_limit(guard.used().saturating_add(budget));
                     let mut checked = with_checked.then(CheckedOffsets::default);
                     if let Some(checked) = checked.as_mut() {
@@ -908,7 +1520,10 @@ mod unoccupied_tests {
                         keys.sort_unstable();
                         keys
                     });
-                    ((format!("{result:?}"), guard.used(), checked), context.polls.get())
+                    (
+                        (format!("{result:?}"), guard.used(), checked),
+                        context.polls.get(),
+                    )
                 });
                 assert_eq!(outcomes[0].0, outcomes[1].0, "node {node} budget {budget}");
                 if budget == u64::MAX {
@@ -973,7 +1588,7 @@ mod unoccupied_tests {
         // charge including the self exception. The move omits that charge.
         for (point, allowed, units) in points {
             assert_eq!(
-                index.counted_can_move(&owner, node, point, cell, false),
+                index.counted_can_move(&owner, node, point, owner.position(node), cell, false),
                 Some((allowed, units)),
             );
             let before = guard.used();
@@ -984,6 +1599,48 @@ mod unoccupied_tests {
                 allowed,
             );
             assert_eq!(guard.used() - before, units);
+        }
+    }
+
+    #[test]
+    fn counted_spacing_reads_parallel_edges_again_for_each_table() {
+        let mut owner = crowded();
+        let receiver = OwnerGraphId(0);
+        let node = NodeId(0);
+        let other = NodeId(1);
+        let point = Point { x: 0., y: 0. };
+        owner
+            .set_owner_graph_members(receiver, vec![node, other], vec![])
+            .unwrap();
+        owner.set_position(node, Point { x: -100., y: 0. });
+        owner.set_position(other, Point { x: 100., y: 0. });
+
+        let context = SearchContext {
+            stable: true,
+            polls: Cell::new(0),
+        };
+        let mut index = OptimizerSpatialIndex::default();
+        let mut guard = OptimizationWorkGuard::new(Some(&context), "unoccupied", u64::MAX).unwrap();
+        index.rebuild(&mut owner, receiver, &mut guard).unwrap();
+
+        // Two parallel edges to other and two edges to nodes off the table
+        // remain in node's incident header. All four are still charged.
+        for (width, allowed) in [(0., true), (120.25, false), (0., true)] {
+            owner.edge_records[6].min_width = width;
+            assert_eq!(
+                index.prepare_counted_move(&owner, receiver, node, [node].into_iter()),
+                Some(false),
+            );
+            let before = guard.used();
+            assert_eq!(
+                index.can_move(&mut owner, receiver, Some(node), Some(&point), &mut guard),
+                Ok(allowed),
+            );
+            assert_eq!(guard.used() - before, 7);
+            assert_eq!(
+                index.counted_can_move(&owner, node, point, owner.position(node), 10., false),
+                Some((allowed, 7))
+            );
         }
     }
 
@@ -1008,7 +1665,9 @@ mod unoccupied_tests {
         );
         // The same captured child may move when it belongs to an inner
         // scope rather than the receiver's scan.
-        owner.set_owner_graph_members(receiver, (0..11).map(NodeId).collect(), vec![]).unwrap();
+        owner
+            .set_owner_graph_members(receiver, (0..11).map(NodeId).collect(), vec![])
+            .unwrap();
         index.rebuild(&mut owner, receiver, &mut guard).unwrap();
         assert_eq!(
             index.prepare_counted_move(&owner, receiver, node, [node, child].into_iter()),
@@ -1030,7 +1689,7 @@ mod unoccupied_tests {
                 allowed,
             );
             assert_eq!(
-                index.counted_can_move(&owner, node, point, 10., true),
+                index.counted_can_move(&owner, node, point, owner.position(node), 10., true),
                 Some((allowed, guard.used() - before)),
             );
         }
@@ -1038,7 +1697,9 @@ mod unoccupied_tests {
         // A moved child can also mutate a receiver member through a shared
         // TopLeft allocation.
         let shared = owner.allocate_owner_node_point(owner.position(sibling));
-        owner.bind_owner_node_point(sibling, shared.clone()).unwrap();
+        owner
+            .bind_owner_node_point(sibling, shared.clone())
+            .unwrap();
         owner.bind_owner_node_point(child, shared).unwrap();
         index.rebuild(&mut owner, receiver, &mut guard).unwrap();
         assert_eq!(

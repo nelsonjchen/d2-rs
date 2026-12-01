@@ -2378,11 +2378,11 @@ fn is_sequence_group(graph: &Graph, id: NodeId, root: Option<NodeId>) -> bool {
 
 fn validate(graph: &Graph) -> Result<(), LayoutError> {
     for (id, node) in graph.nodes() {
-        if !node.size.width.is_finite()
-            || !node.size.height.is_finite()
-            || node.size.width <= 0.0
-            || node.size.height <= 0.0
-        {
+        // d2sequence has no size gate. Width below MIN_ACTOR_WIDTH, including
+        // 0 and negative, is expanded in the actor walk
+        // (sequence_diagram.go:132). Height 0 is kept. A negative height is
+        // left for d2target.ValidateRenderTarget (render_validation.go:468).
+        if !node.size.width.is_finite() || !node.size.height.is_finite() {
             return Err(LayoutError::InvalidSize {
                 node: id,
                 width: node.size.width,
@@ -2504,6 +2504,50 @@ mod tests {
                         .collect::<Vec<_>>(),
                     vec![b, a]
                 );
+            }
+        }
+    }
+    #[test]
+    fn non_positive_actor_sizes_expand_like_go_sequence() {
+        // sequence_diagram.go:132 expands width < 100, including 0 and
+        // negative, without scaling a rectangle. Height 0 stays 0. Height
+        // -1 is laid out; render validation rejects it later.
+        // (width, height, box width, box height, x, y) with a 80×66 peer.
+        let cases = [
+            (0.0, 66.0, 100.0, 66.0, 12.0, 52.0),
+            (-4.0, 61.0, 100.0, 61.0, 12.0, 57.0),
+            (78.0, 0.0, 100.0, 0.0, 12.0, 118.0),
+            (73.0, -1.0, 100.0, -1.0, 12.0, 119.0),
+        ];
+        for (width, height, expect_w, expect_h, expect_x, expect_y) in cases {
+            let mut graph = Graph::default();
+            graph.root_sequence_diagram = true;
+            let alice = graph.add_node(Node::new("alice", Size { width, height }));
+            let bob = graph.add_node(Node::new(
+                "bob",
+                Size {
+                    width: 80.0,
+                    height: 66.0,
+                },
+            ));
+            graph.sequence_node_lines.insert(alice, 1);
+            graph.sequence_node_lines.insert(bob, 2);
+            for engine in [EngineKind::Dagre, EngineKind::Elk, EngineKind::Tala] {
+                let result = super::LayoutDispatcher
+                    .layout(&graph, engine.clone(), &LayoutOptions::default())
+                    .unwrap_or_else(|err| panic!("{width}x{height} via {engine:?}: {err}"));
+                let placed = &result.boxes[&alice];
+                assert_eq!(
+                    (
+                        placed.size.width,
+                        placed.size.height,
+                        placed.origin.x,
+                        placed.origin.y
+                    ),
+                    (expect_w, expect_h, expect_x, expect_y),
+                    "{width}x{height}"
+                );
+                assert_eq!(result.boxes[&bob].size.width, 100.0);
             }
         }
     }

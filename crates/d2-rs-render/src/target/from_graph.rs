@@ -52,6 +52,8 @@ fn annotation(value: crate::HashAnnotation) -> TargetAnnotation {
         font_color: value.font_color,
         members: value.members.into(),
         cues: value.cues.into(),
+        anchor: None,
+        drawn: None,
     }
 }
 
@@ -160,6 +162,7 @@ fn shape(value: crate::HashShape) -> TargetShape {
         label_position: value.label_position,
         tooltip_position: value.tooltip_position,
         annotation: value.annotation.map(annotation),
+        leaving_annotation: None,
         z_index: value.z_index,
         level: value.level,
         primary_accent_color: accents.primary_accent_color,

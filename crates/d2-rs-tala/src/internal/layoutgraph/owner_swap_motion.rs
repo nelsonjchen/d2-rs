@@ -275,6 +275,16 @@ impl ArenaGraph {
         b: Option<NodeId>,
         guard: &mut OptimizationWorkGuard<'_>,
     ) -> Result<(), OptimizationError> {
+        self.optimizer_swap_positions_with_view(a, b, guard, None)
+    }
+
+    pub(super) fn optimizer_swap_positions_with_view(
+        &mut self,
+        a: Option<NodeId>,
+        b: Option<NodeId>,
+        guard: &mut OptimizationWorkGuard<'_>,
+        view: Option<&mut super::scoring_view::ScoringView>,
+    ) -> Result<(), OptimizationError> {
         let (Some(a), Some(b)) = (a, b) else {
             return Err(invalid(guard, "cannot swap unpositioned nodes"));
         };
@@ -297,6 +307,13 @@ impl ArenaGraph {
             .expect("runtime error: invalid memory address or nil pointer dereference");
         scope.owner.optimizer_move_node_abs(Some(a), old_b, guard)?;
         scope.owner.optimizer_move_node_abs(Some(b), old_a, guard)?;
+        if let Some(view) = view {
+            for saved in &scope.snapshots {
+                view.set_position(saved.node, scope.owner.position(saved.node));
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            view.verify_geometry(scope.owner);
+        }
         scope.complete = true;
         Ok(())
     }
