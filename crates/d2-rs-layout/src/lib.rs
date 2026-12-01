@@ -3063,6 +3063,7 @@ fn tala_grid_router<'a>(
                 graph,
                 result,
                 scope,
+                origin,
                 edges,
                 options,
                 cancellation,
@@ -3081,10 +3082,15 @@ fn tala_grid_router<'a>(
 /// d2grid.PlaceCells receives TALA's RouteEdges from d2cli's RouterResolver.
 /// At that point LayoutNested has extracted every cell's contents, so the
 /// router's graph holds the placed cells as leaves and the direct edges only.
+/// Go routes those cells at the unpadded cursor (`routeCells`, layout.go:51),
+/// then `fitContainer` shifts the cells and the routes together (layout.go:183-186).
+/// The content origin is that later shift. TALA's caption choice is not
+/// translation-invariant, so the router must see the unpadded frame.
 fn route_direct_grid_edges_with_tala(
     graph: &Graph,
     result: &mut LayoutResult,
     scope: Option<NodeId>,
+    origin: Point,
     edges: &[(EdgeId, &d2_rs_core::Edge)],
     options: &LayoutOptions,
     cancellation: Option<&CancellationToken>,
@@ -3104,7 +3110,11 @@ fn route_direct_grid_edges_with_tala(
             continue;
         };
         node.size = rect.size;
-        node.locked_position = node.locked_position.map(|_| rect.origin);
+        let local = Point {
+            x: rect.origin.x - origin.x,
+            y: rect.origin.y - origin.y,
+        };
+        node.locked_position = node.locked_position.map(|_| local);
         if let Some(label) = result.node_labels.get(&id) {
             node.label_position = label.position;
             node.label_size = label.size;
@@ -3116,26 +3126,61 @@ fn route_direct_grid_edges_with_tala(
                     .insert(id, label.font_size);
             }
         }
-        route_graph.set_initial_position(id, Some(rect.origin));
+        route_graph.set_initial_position(id, Some(local));
     }
     for &id in &selected {
         route_graph.set_edge_route(id, Vec::new());
     }
+    // d2grid routeCells restores the full edge slice before the link pass.
+    // Standalone RouteEdges locks every unselected edge that already has a
+    // complete route and rejects one that does not, so the loop pass still
+    // omits ordinary links while the link pass keeps the routed loops.
+    let cell_set = cells.iter().copied().collect::<BTreeSet<_>>();
     let excluded = graph
         .edges()
-        .map(|(id, _)| id)
-        .filter(|id| !selected_set.contains(id))
+        .filter_map(|(id, edge)| {
+            if selected_set.contains(&id) {
+                return None;
+            }
+            let retained = cell_set.contains(&edge.source)
+                && cell_set.contains(&edge.target)
+                && result.routes.get(&id).is_some_and(|route| route.len() >= 2);
+            if !retained {
+                return Some(id);
+            }
+            let route = result.routes[&id]
+                .iter()
+                .map(|point| Point {
+                    x: point.x - origin.x,
+                    y: point.y - origin.y,
+                })
+                .collect();
+            route_graph.set_edge_route(id, route);
+            if let Some(label) = result.edge_labels.get(&id) {
+                route_graph.set_edge_label(id, Some(label.clone()));
+                if result.edge_label_percentage_commits.contains(&id) {
+                    route_graph.set_edge_label_percentage_present(id, true);
+                }
+            }
+            None
+        })
         .collect::<BTreeSet<_>>();
     let (mut projected, _, old_edges) =
-        project_graph_in_edge_order(&route_graph, &cells, false, Some(&selected), &excluded);
+        project_graph_in_edge_order(&route_graph, &cells, false, None, &excluded);
     // The grid graph's root is the grid itself, and its extracted cells have
     // no children left for the router to treat as containers.
     projected.root_grid_rows = None;
     projected.root_grid_columns = None;
     projected.root_sequence_diagram = false;
     projected.container_flags.fill(false);
-    let routed_selected = (0..old_edges.len())
-        .map(|index| EdgeId(index as u32))
+    let projected_of = old_edges
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (*id, EdgeId(index as u32)))
+        .collect::<BTreeMap<_, _>>();
+    let routed_selected = selected
+        .iter()
+        .map(|id| projected_of[id])
         .collect::<Vec<_>>();
     let routed = LayoutDispatcher
         .route_edges_selected_with_cancellation(
@@ -3149,10 +3194,19 @@ fn route_direct_grid_edges_with_tala(
             LayoutDispatchError::Tala(error) | LayoutDispatchError::Elk(error) => error,
             other => CoreLayoutError::EngineValidation(other.to_string()),
         })?;
-    for (edge_id, projected_id) in old_edges.iter().copied().zip(routed_selected) {
+    for (edge_id, projected_id) in selected.iter().copied().zip(routed_selected) {
         if let Some(route) = routed.routes.get(&projected_id) {
             copy_route_kind(result, edge_id, &routed, projected_id);
-            result.routes.insert(edge_id, route.clone());
+            result.routes.insert(
+                edge_id,
+                route
+                    .iter()
+                    .map(|point| Point {
+                        x: point.x + origin.x,
+                        y: point.y + origin.y,
+                    })
+                    .collect(),
+            );
         }
         if let Some(label) = routed.edge_labels.get(&projected_id).cloned() {
             result.edge_labels.insert(edge_id, label);
@@ -4476,9 +4530,14 @@ fn adjust_constant_near_for_label(
         return;
     };
     match label_position {
+        // d2near/layout.go:121-142 matches `_TOP_` before `_LEFT_`.
+        // `BORDER_TOP_LEFT` contains `_TOP_` and not `_LEFT_`, so only Y moves.
         LabelPosition::OutsideTopLeft
         | LabelPosition::OutsideTopCenter
         | LabelPosition::OutsideTopRight
+        | LabelPosition::BorderTopLeft
+        | LabelPosition::BorderTopCenter
+        | LabelPosition::BorderTopRight
             if matches!(
                 position,
                 CanvasPosition::BottomLeft
@@ -4491,6 +4550,9 @@ fn adjust_constant_near_for_label(
         LabelPosition::OutsideLeftTop
         | LabelPosition::OutsideLeftMiddle
         | LabelPosition::OutsideLeftBottom
+        | LabelPosition::BorderLeftTop
+        | LabelPosition::BorderLeftMiddle
+        | LabelPosition::BorderLeftBottom
             if matches!(
                 position,
                 CanvasPosition::TopRight
@@ -4503,6 +4565,9 @@ fn adjust_constant_near_for_label(
         LabelPosition::OutsideRightTop
         | LabelPosition::OutsideRightMiddle
         | LabelPosition::OutsideRightBottom
+        | LabelPosition::BorderRightTop
+        | LabelPosition::BorderRightMiddle
+        | LabelPosition::BorderRightBottom
             if matches!(
                 position,
                 CanvasPosition::TopLeft | CanvasPosition::CenterLeft | CanvasPosition::BottomLeft
@@ -4513,6 +4578,9 @@ fn adjust_constant_near_for_label(
         LabelPosition::OutsideBottomLeft
         | LabelPosition::OutsideBottomCenter
         | LabelPosition::OutsideBottomRight
+        | LabelPosition::BorderBottomLeft
+        | LabelPosition::BorderBottomCenter
+        | LabelPosition::BorderBottomRight
             if matches!(
                 position,
                 CanvasPosition::TopLeft | CanvasPosition::TopCenter | CanvasPosition::TopRight
@@ -5216,6 +5284,62 @@ mod tests {
         assert_eq!(super::near_bounds(&graph, &result).min_y, 0.0);
         result.node_labels.get_mut(&id).unwrap().position = LabelPosition::OutsideTopCenter;
         assert_eq!(super::near_bounds(&graph, &result).min_y, -60.0);
+    }
+
+    #[test]
+    fn border_label_shifts_constant_near_like_go_substring() {
+        // d2near/layout.go:121-142. Border strings contain the same side
+        // tokens as outside strings and do not contain `INSIDE`.
+        // `UNLOCKED_TOP` has no `_TOP_` token.
+        let label = Size {
+            width: 58.0,
+            height: 21.0,
+        };
+        let shift = |position: CanvasPosition, label_position: LabelPosition| {
+            let mut origin = Point { x: 10.0, y: 86.0 };
+            super::adjust_constant_near_for_label(
+                &mut origin,
+                position,
+                label_position,
+                Some(label),
+            );
+            origin
+        };
+        assert_eq!(
+            shift(CanvasPosition::BottomCenter, LabelPosition::BorderTopCenter),
+            Point { x: 10.0, y: 107.0 }
+        );
+        assert_eq!(
+            shift(CanvasPosition::BottomRight, LabelPosition::BorderTopLeft),
+            Point { x: 10.0, y: 107.0 }
+        );
+        assert_eq!(
+            shift(CanvasPosition::CenterRight, LabelPosition::BorderLeftMiddle),
+            Point { x: 68.0, y: 86.0 }
+        );
+        assert_eq!(
+            shift(CanvasPosition::CenterLeft, LabelPosition::BorderRightTop),
+            Point { x: -48.0, y: 86.0 }
+        );
+        assert_eq!(
+            shift(CanvasPosition::TopCenter, LabelPosition::BorderBottomLeft),
+            Point { x: 10.0, y: 65.0 }
+        );
+        assert_eq!(
+            shift(CanvasPosition::BottomCenter, LabelPosition::UnlockedTop),
+            Point { x: 10.0, y: 86.0 }
+        );
+        assert_eq!(
+            shift(CanvasPosition::BottomCenter, LabelPosition::InsideTopCenter),
+            Point { x: 10.0, y: 86.0 }
+        );
+        assert_eq!(
+            shift(
+                CanvasPosition::BottomCenter,
+                LabelPosition::OutsideTopCenter
+            ),
+            Point { x: 10.0, y: 107.0 }
+        );
     }
 
     #[test]

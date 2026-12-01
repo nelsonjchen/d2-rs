@@ -92,6 +92,21 @@ pub fn compute(
         format!("d2svgimport: {source}: element <{name}> has invalid {property}: {reason}")
     };
     let inherit = |value: &str| value.eq_ignore_ascii_case("inherit");
+    // style.go:295 checks overflow before font-family and font-size.
+    // Upstream 8558856dc: these modes have no backdrop effect.
+    if let Some(value) = values.get("overflow") {
+        if value != "visible" || !matches!(name, "use" | "image" | "style") {
+            return Err(error(
+                "overflow",
+                "only overflow=\"visible\" on <use> or <image> is supported".into(),
+            ));
+        }
+    }
+    if let Some(value) = values.get("font-family") {
+        if !value.eq_ignore_ascii_case("inherit") {
+            style.font_family = value.clone();
+        }
+    }
     if let Some(value) = values.get("font-size") {
         if !value.eq_ignore_ascii_case("inherit") {
             let size = svg_length::length(value, true).ok();
@@ -102,20 +117,6 @@ pub fn compute(
                 ));
             }
             style.font_size = size.unwrap();
-        }
-    }
-    if let Some(value) = values.get("font-family") {
-        if !value.eq_ignore_ascii_case("inherit") {
-            style.font_family = value.clone();
-        }
-    }
-    // Upstream 8558856dc style.go: these modes have no backdrop effect.
-    if let Some(value) = values.get("overflow") {
-        if value != "visible" || !matches!(name, "use" | "image" | "style") {
-            return Err(error(
-                "overflow",
-                "only overflow=\"visible\" on <use> or <image> is supported".into(),
-            ));
         }
     }
     for (property, allowed, reason) in [

@@ -958,8 +958,48 @@ pub(super) fn layout_inferred(
     Some(width)
 }
 
-// Original setBaseTeXClass preserves an embellished/mi core; other script
-// bases produce ORD even when the child wrapper has a different class.
+// setBaseTeXClass returns the base TeXAtom when that atom is embellished
+// (its core is an mo). The following sibling then spaces against the
+// TeXAtom's explicit class, so `\mathop{\times}_i x` keeps the OP–ORD thin
+// space. A non-embellished TeXAtom leaves the script node ORD.
+fn operator_core(atom: &Atom) -> bool {
+    match atom {
+        Atom::RawOperator { .. } => true,
+        Atom::Glyph(code)
+        | Atom::LiteralGlyph(code)
+        | Atom::VariantGlyph(code)
+        | Atom::CalligraphicGlyph(code)
+        | Atom::ItalicGlyph(code)
+        | Atom::FontGlyph { original: code, .. } => {
+            super::mathml_node_kind(*code) == "mo" || super::is_large_operator(*code)
+        }
+        Atom::Sequence(v)
+        | Atom::InferredRow(v)
+        | Atom::ExplicitRow(v)
+        | Atom::OperatorToken(v) => {
+            let mut cores = v
+                .iter()
+                .filter(|child| !operator_dictionary::flag_spacelike(child));
+            cores.next().is_some_and(operator_core) && cores.next().is_none()
+        }
+        Atom::Class { body, .. }
+        | Atom::Ord(body)
+        | Atom::Operator(body)
+        | Atom::NamedFunction(body)
+        | Atom::AutoOperator(body)
+        | Atom::MovesScripts(body)
+        | Atom::ScriptPolicy { body, .. }
+        | Atom::Boxed(body)
+        | Atom::Mrow(body)
+        | Atom::CrampedStyle(body, _)
+        | Atom::DeclaredStyle { body, .. }
+        | Atom::DeclaredSize { body, .. }
+        | Atom::Padded { body, .. }
+        | Atom::Phantom(body)
+        | Atom::Color { body, .. } => operator_core(body),
+        _ => false,
+    }
+}
 pub(super) fn script_class(base: &Atom) -> Option<usize> {
     match base {
         Atom::BracketMark { body: a, .. }
@@ -975,6 +1015,7 @@ pub(super) fn script_class(base: &Atom) -> Option<usize> {
                 Some(0)
             }
         }
+        Atom::Class { class, body } if operator_core(body) => Some(*class),
         Atom::Ord(_) | Atom::Class { .. } | Atom::Padded { .. } => {
             if operator_dictionary::embellished(base) {
                 embellished_class(base)

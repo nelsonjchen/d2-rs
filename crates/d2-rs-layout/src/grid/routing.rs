@@ -72,7 +72,7 @@ pub(super) fn route_edges(
                     lanes.first = Some(id);
                 }
             } else {
-                fan_out_caption(graph, result, id, source, target, lanes);
+                fan_out_caption(graph, result, id, source, target, lanes, origin);
             }
         }
         lanes.used += 1;
@@ -268,8 +268,24 @@ fn fan_out_caption(
     source: Rect,
     target: Rect,
     lanes: &Lanes,
+    origin: Point,
 ) {
-    let (a, b) = (source.center(), target.center());
+    // d2grid traces and interpolates while cells still sit at (0, 0), then
+    // shifts by the content origin. Subtracting that origin from a trace of
+    // the already-shifted boxes is not the inverse: 22.2+40 is 62.2, but
+    // 62.2-40 is one ulp above 22.2. Interpolating the recovered point stays
+    // exact, and the exported terminal misses the ulp TruncateDecimals keeps
+    // from the unshifted interpolation (101.2 versus 101.19999999999999).
+    let unshifted = |rect: Rect| Rect {
+        origin: Point {
+            x: rect.origin.x - origin.x,
+            y: rect.origin.y - origin.y,
+        },
+        size: rect.size,
+    };
+    let local_source = unshifted(source);
+    let local_target = unshifted(target);
+    let (a, b) = (local_source.center(), local_target.center());
     let horizontal = (a.x - b.x).abs() >= (a.y - b.y).abs();
     let extent = if horizontal {
         lanes.label_size.height
@@ -280,15 +296,30 @@ fn fan_out_caption(
     if step <= lane_spacing(source, target, lanes.count, horizontal) {
         return;
     }
-    let route = result.routes.get_mut(&id).unwrap();
+    let Some(edge) = graph.edge(id) else {
+        return;
+    };
+    let traced = route(graph, id, edge, local_source, local_target, lanes);
+    let Some(traced) = d2_rs_dagre::trace_placed_edge_polyline(
+        graph,
+        id,
+        local_source,
+        local_target,
+        Some(&result.node_labels),
+        traced,
+    ) else {
+        return;
+    };
     let columns = graph.edge_table_columns(id);
-    if route.len() != 2
-        && !(route.len() == 3 && (columns.source.is_some() || columns.target.is_some()))
+    if traced.len() != 2
+        && !(traced.len() == 3 && (columns.source.is_some() || columns.target.is_some()))
     {
         return;
     }
-    let p = route[0];
-    let q = route[route.len() - 1];
+    let p = traced[0];
+    let q = traced[traced.len() - 1];
+    let start_neighbor = traced[1];
+    let end_neighbor = traced[traced.len() - 2];
     let mut mid = route_label::interpolate(p, q, 0.5);
     let lane = lanes.used as f64 - (lanes.count - 1) as f64 / 2.0;
     if horizontal {
@@ -302,12 +333,17 @@ fn fan_out_caption(
         x: go_fmadd(neighbor.x, 0.15, end.x * 0.85),
         y: go_fmadd(neighbor.y, 0.15, end.y * 0.85),
     };
+    let place = |point: Point| Point {
+        x: point.x + origin.x,
+        y: point.y + origin.y,
+    };
+    let route = result.routes.get_mut(&id).unwrap();
     *route = vec![
-        p,
-        terminal(p, route[1]),
-        mid,
-        terminal(q, route[route.len() - 2]),
-        q,
+        place(p),
+        place(terminal(p, start_neighbor)),
+        place(mid),
+        place(terminal(q, end_neighbor)),
+        place(q),
     ];
     let length = route_label::length(route);
     if length > 0.0 {

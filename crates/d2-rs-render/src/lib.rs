@@ -53,10 +53,7 @@ pub mod go_float {
 }
 
 use base64::Engine as _;
-use d2_rs_core::theme::resolve_color;
-use d2_rs_core::{
-    EdgeId, EdgeStyle, Graph, LabelPosition, Node, NodeId, Point, Rect, ShapeKind, Size, theme,
-};
+use d2_rs_core::{EdgeId, Graph, LabelPosition, Node, NodeId, Point, Rect, ShapeKind, Size, theme};
 use d2_rs_language::compiler::{SourceNodeStyle, SourceSqlColumn, SourceTargetAccents};
 use d2_rs_tala::LayoutResult;
 use d2_rs_text::markdown::{
@@ -3855,6 +3852,11 @@ fn target_hash_shape_for_stage(
             && (stage == TargetShapeStage::Unmeasured || is_sequence_panel(graph, id))
         {
             "sequence_diagram".to_owned()
+        } else if node.force_hierarchy {
+            // toShape writes obj.Shape.Value (d2exporter/export.go). A hierarchy
+            // node is laid out as a rectangle, but the DSL value stays
+            // "hierarchy" and Diagram.Bytes includes it in the SVG class hash.
+            "hierarchy".to_owned()
         } else {
             let shape = if stage == TargetShapeStage::Unmeasured {
                 node.shape
@@ -4888,8 +4890,11 @@ pub fn transition_graph(graph: &Graph) -> target::transitions::TransitionGraph {
         .collect();
     target::transitions::TransitionGraph {
         root_grid: graph.root_grid_rows.is_some() || graph.root_grid_columns.is_some(),
-        root_sequence: graph.is_sequence_diagram(NodeId::ROOT),
-        any_sequence: graph.is_sequence_diagram(NodeId::ROOT)
+        // is_sequence_diagram indexes node storage. NodeId::ROOT is u32::MAX,
+        // so a root sequence diagram is only visible through this flag
+        // (d2graph.Object.IsSequenceDiagram on the graph root).
+        root_sequence: graph.root_sequence_diagram,
+        any_sequence: graph.root_sequence_diagram
             || graph.nodes().any(|(id, _)| graph.is_sequence_diagram(id)),
         layout_continuity: graph.target_layout_continuity,
         objects: graph
@@ -4909,11 +4914,14 @@ pub fn transition_graph(graph: &Graph) -> target::transitions::TransitionGraph {
                     .unwrap_or(&node.external_id);
                 let mut outer = node.parent.unwrap_or(NodeId::ROOT);
                 let outer_sequence = loop {
+                    // OuterSequenceDiagram walks parents and treats the root
+                    // object as a sequence diagram when its shape is one.
+                    // usize::MAX is the root sentinel documented on the field.
+                    if outer == NodeId::ROOT {
+                        break graph.root_sequence_diagram.then_some(usize::MAX);
+                    }
                     if graph.is_sequence_diagram(outer) {
                         break Some(index.get(&outer).copied().unwrap_or(usize::MAX));
-                    }
-                    if outer == NodeId::ROOT {
-                        break None;
                     }
                     outer = graph
                         .node(outer)
@@ -4927,7 +4935,10 @@ pub fn transition_graph(graph: &Graph) -> target::transitions::TransitionGraph {
                     grid: node.grid_rows.is_some() || node.grid_columns.is_some(),
                     constant_near: node.canvas_position.is_some(),
                     outer_sequence,
-                    parent_sequence: graph.is_sequence_diagram(node.parent.unwrap_or(NodeId::ROOT)),
+                    parent_sequence: match node.parent {
+                        Some(parent) => graph.is_sequence_diagram(parent),
+                        None => graph.root_sequence_diagram,
+                    },
                 }
             })
             .collect(),

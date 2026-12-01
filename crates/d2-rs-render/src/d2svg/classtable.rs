@@ -156,7 +156,7 @@ fn icon(w: &mut String, s: &TargetShape, b: &geo::Box) -> Result<(), String> {
         write!(
             w,
             r#"<image href="{}" x="{}" y="{}" width="{size}" height="{size}" />"#,
-            html_escape(&crate::target::url(url)),
+            super::markup::escape_attribute(crate::target::url(url)),
             format_float(tl.x),
             format_float(tl.y)
         )

@@ -270,6 +270,9 @@ fn unescape(text: &str) -> String {
     if !text.contains('&') {
         return text.to_owned();
     }
+    // x/net/html token.go decodes character references without requiring a
+    // semicolon. Goldmark's text decoder is stricter; that path is
+    // unescape_markdown_text, not this tokenizer.
     String::from_utf8_lossy(&crate::markdown::html::unescape_html(text.as_bytes())).into_owned()
 }
 
@@ -583,7 +586,11 @@ impl Builder {
     }
 }
 
-/// html.Parse over a body fragment; returns the tree and its <body>.
+/// html.Parse over Goldmark XHTML. Head-only elements that appear before any
+/// body content follow the "before head"/"in head" insertion modes
+/// (x/net/html parse.go) and land in `<head>`, so `validate_markdown_svg_nodes`
+/// never sees them. A script or style after body content stays in `<body>` and
+/// is still rejected.
 pub fn parse_document(html: &str) -> (Dom, NodeId) {
     let mut dom = Dom::default();
     let document = dom.add(NodeType::Document, String::new(), Vec::new());
@@ -598,40 +605,90 @@ pub fn parse_document(html: &str) -> (Dom, NodeId) {
         stack: vec![html_el, body],
         skip_newline: false,
     };
-    let mut started = false;
+    let mut in_body = false;
+    let mut head_depth = 0usize;
     for token in tokenize(html) {
         match token {
             Token::Text(text) => {
-                // Whitespace before the first body content is dropped by the
-                // "before html"/"before head"/"after head" insertion modes.
-                let text = if started {
-                    text
+                if !in_body && head_depth == 0 {
+                    // Whitespace before the first body content is dropped by
+                    // the "before html"/"before head"/"after head" modes.
+                    let text = text
+                        .trim_start_matches([' ', '\n', '\t', '\r', '\x0c'])
+                        .to_owned();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    in_body = true;
+                    builder.text(text);
                 } else {
-                    text.trim_start_matches([' ', '\n', '\t', '\r', '\x0c'])
-                        .to_owned()
-                };
-                if !text.is_empty() {
-                    started = true;
                     builder.text(text);
                 }
             }
             Token::Comment(comment) => {
                 let id = builder.dom.add(NodeType::Comment, comment, Vec::new());
-                let parent = if started { builder.current() } else { document };
+                let parent = if in_body || head_depth > 0 {
+                    builder.current()
+                } else {
+                    document
+                };
                 builder.dom.append_child(parent, id);
             }
             Token::Start(name, attrs) => {
-                started = true;
+                if !in_body && is_head_element(&name) {
+                    if head_depth == 0 {
+                        builder.stack = vec![html_el, head];
+                    }
+                    let void = is_void(&name);
+                    builder.start(name, attrs);
+                    if void {
+                        if head_depth == 0 {
+                            builder.stack = vec![html_el, body];
+                        }
+                    } else {
+                        head_depth += 1;
+                    }
+                    continue;
+                }
+                if !in_body {
+                    builder.stack = vec![html_el, body];
+                    in_body = true;
+                }
                 builder.start(name, attrs);
             }
             Token::End(name) => {
-                if started {
-                    builder.end(name);
+                if !in_body {
+                    if head_depth > 0 {
+                        builder.end(name);
+                        head_depth = head_depth.saturating_sub(1);
+                        if head_depth == 0 {
+                            builder.stack = vec![html_el, body];
+                        }
+                    }
+                    continue;
                 }
+                builder.end(name);
             }
         }
     }
     (builder.dom, body)
+}
+
+fn is_head_element(name: &str) -> bool {
+    // parse.go "in head" start tags that do not imply </head>.
+    matches!(
+        name,
+        "base"
+            | "basefont"
+            | "bgsound"
+            | "link"
+            | "meta"
+            | "noframes"
+            | "script"
+            | "style"
+            | "title"
+            | "noscript"
+    )
 }
 
 /// Preserve the HTML tree's text-node boundaries in an XML measurement tree.
@@ -840,4 +897,37 @@ pub fn validate_markdown_svg_nodes(dom: &Dom, n: NodeId) -> Result<(), String> {
         validate_markdown_svg_nodes(dom, child)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn child_names(dom: &Dom, id: NodeId) -> Vec<String> {
+        dom.children(id)
+            .map(|child| dom.node(child).data.clone())
+            .collect()
+    }
+
+    #[test]
+    fn leading_script_and_style_stay_in_head() {
+        // x/net/html parse.go "before head" implies <head> for these tags.
+        // D2 measures only <body>, so the paragraph renders and the script
+        // does not trip validate_markdown_svg_nodes.
+        for html in ["<script></script>\n<p>x</p>", "<style></style>\n<p>x</p>"] {
+            let (dom, body) = parse_document(html);
+            let html_el = dom.node(body).parent.expect("html");
+            let head = dom.children(html_el).next().expect("head");
+            assert!(
+                child_names(&dom, head)
+                    .iter()
+                    .any(|name| name == "script" || name == "style"),
+                "{html}"
+            );
+            assert_eq!(child_names(&dom, body), vec!["p".to_owned()]);
+            assert!(validate_markdown_svg_nodes(&dom, body).is_ok());
+        }
+        let (dom, body) = parse_document("<p>x</p><script></script>");
+        assert!(validate_markdown_svg_nodes(&dom, body).is_err());
+    }
 }

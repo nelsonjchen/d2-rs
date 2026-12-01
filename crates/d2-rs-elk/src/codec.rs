@@ -635,13 +635,12 @@ fn source_container_padding(
         return configured_padding.unwrap_or_else(|| Insets::uniform(default_padding));
     };
     let mut padding = configured_padding.unwrap_or_else(|| Insets::uniform(default_padding));
+    // d2graph.HasLabel is a nonempty scalar. A whitespace label measures 0x0
+    // and still adds 2*label.PADDING in adjustPadding (layout.go:1290-1296).
     let has_label = !matches!(
         node.shape,
         ShapeKind::Text | ShapeKind::Class | ShapeKind::SqlTable | ShapeKind::Code
-    ) && labels.get(&id).is_some_and(|text| !text.is_empty())
-        && node
-            .label_size
-            .is_some_and(|size| size.width > 0.0 || size.height > 0.0);
+    ) && labels.get(&id).is_some_and(|text| !text.is_empty());
     let label_position = effective_container_label_position(node, has_label);
     let mut extra = Insets::uniform(0.0);
     if has_label {
@@ -1347,6 +1346,73 @@ mod tests {
             "[top=92,left=50,bottom=50,right=50]"
         );
         assert_eq!(elk.children[0].children[0].id, "aa.bb");
+    }
+
+    #[test]
+    fn whitespace_label_reserves_diamond_container_padding_band() {
+        // HasLabel is true for `" "`. Estimated height is 100+200+10, diamond
+        // inner top is ceil(310/4)=78, so padding top is 88 and bottom is 78.
+        // A rectangle's inner inset is 0, so the 10px band stays under the
+        // default 50.
+        let mut graph = Graph::default();
+        let mut diamond = Node::new(
+            "box",
+            Size {
+                width: 100.0,
+                height: 100.0,
+            },
+        );
+        diamond.shape = ShapeKind::Diamond;
+        diamond.label_size = Some(Size {
+            width: 0.0,
+            height: 0.0,
+        });
+        let diamond = graph.add_node(diamond);
+        graph.set_node_label(diamond, " ");
+        let mut child = Node::new(
+            "box.child",
+            Size {
+                width: 100.0,
+                height: 200.0,
+            },
+        );
+        child.parent = Some(diamond);
+        graph.add_node(child);
+
+        let elk = graph_to_elk_graph(&graph, &BTreeMap::new(), ElkOptions::default());
+        assert_eq!(
+            elk.children[0].layout_options.as_ref().unwrap()["elk.padding"],
+            "[top=88,left=50,bottom=78,right=50]"
+        );
+
+        let mut rectangle = Graph::default();
+        let mut box_node = Node::new(
+            "box",
+            Size {
+                width: 100.0,
+                height: 100.0,
+            },
+        );
+        box_node.label_size = Some(Size {
+            width: 0.0,
+            height: 0.0,
+        });
+        let box_node = rectangle.add_node(box_node);
+        rectangle.set_node_label(box_node, " ");
+        let mut child = Node::new(
+            "box.child",
+            Size {
+                width: 100.0,
+                height: 200.0,
+            },
+        );
+        child.parent = Some(box_node);
+        rectangle.add_node(child);
+        let elk = graph_to_elk_graph(&rectangle, &BTreeMap::new(), ElkOptions::default());
+        assert_eq!(
+            elk.children[0].layout_options.as_ref().unwrap()["elk.padding"],
+            "[top=50,left=50,bottom=50,right=50]"
+        );
     }
 
     #[test]

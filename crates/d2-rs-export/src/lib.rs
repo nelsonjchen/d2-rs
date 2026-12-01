@@ -2039,11 +2039,23 @@ fn pdf_text_width(value: &str, bold: bool) -> f64 {
     if units_per_em == 0 {
         return value.chars().count() as f64 * 7.0;
     }
+    // fpdf.go GetStringSymbolWidth: a rune with no Cw entry uses
+    // Desc.MissingWidth (glyph 0's scaled advance), else 500. A mapped
+    // glyph keeps its own advance, including a zero-width glyph.
+    let missing = face
+        .glyph_hor_advance(ttf_parser::GlyphId(0))
+        .map(|advance| u32::from(pdf_font_width_units(advance, units_per_em)))
+        .filter(|width| *width != 0)
+        .unwrap_or(500);
     let width_units = value
         .chars()
-        .filter_map(|character| face.glyph_index(character))
-        .filter_map(|glyph| face.glyph_hor_advance(glyph))
-        .map(|advance| u32::from(pdf_font_width_units(advance, units_per_em)))
+        .map(|character| match face.glyph_index(character) {
+            Some(glyph) if glyph.0 != 0 => face
+                .glyph_hor_advance(glyph)
+                .map(|advance| u32::from(pdf_font_width_units(advance, units_per_em)))
+                .unwrap_or(missing),
+            _ => missing,
+        })
         .sum::<u32>();
     f64::from(width_units) * 14.0 / 1000.0
 }
@@ -2295,23 +2307,6 @@ pub fn document_link_metadata(
     sketch: bool,
 ) -> Result<Vec<DocumentLinkMetadata>, ExportError> {
     paged_admission::document_links(graph, result, labels, styles, &options, sketch)
-}
-
-fn pdf_literal(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('(');
-    for byte in value.bytes() {
-        match byte {
-            b'(' | b')' | b'\\' => {
-                escaped.push('\\');
-                escaped.push(byte as char);
-            }
-            0x20..=0x7e => escaped.push(byte as char),
-            _ => escaped.push('?'),
-        }
-    }
-    escaped.push(')');
-    escaped
 }
 
 /// Encodes one laid-out graph as a deterministic OOXML PowerPoint package.
@@ -2796,6 +2791,20 @@ fn ascii_target_diagram(
 mod tests {
     use super::*;
     use std::io::Read;
+    #[test]
+    fn pdf_missing_glyph_uses_fpdf_missing_width() {
+        // U+0378 has no Source Sans glyph. fpdf.go GetStringSymbolWidth adds
+        // Desc.MissingWidth (653 units on the regular face) instead of
+        // dropping the rune. 653 * 14 / 1000 = 9.142 pt.
+        let missing = 653.0 * 14.0 / 1000.0;
+        assert_eq!(pdf_text_width("\u{0378}", false), missing);
+        assert_eq!(
+            pdf_text_width("A\u{0378}", false),
+            pdf_text_width("A", false) + missing
+        );
+        assert_eq!(pdf_text_width("\t", false), missing);
+        assert_eq!(pdf_text_width("\n", false), missing);
+    }
 
     #[test]
     fn native_raster_keeps_embedded_raster_images() {

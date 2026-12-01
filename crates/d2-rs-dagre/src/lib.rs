@@ -706,7 +706,7 @@ pub fn layout_with_options_and_rank_trace_with_cancellation(
         // including internal edges of compounds with direct external edges.
         // Rebuilding from the pre-spacing BK model loses legitimate shifts
         // from outside-label or outside-icon margins.
-        curve_fitted_routes(fitted_source_routes.clone(), graph, &boxes)
+        curve_fitted_routes(fitted_source_routes.clone(), graph, &mut boxes)
     } else {
         build_routes(
             graph,
@@ -731,7 +731,7 @@ pub fn layout_with_options_and_rank_trace_with_cancellation(
         // Dagre routes from build_routes, but publish the fitted compound
         // polylines after the same curve conversion used by the expanded
         // source path.
-        let fitted_curves = curve_fitted_routes(fitted_source_routes.clone(), graph, &boxes);
+        let fitted_curves = curve_fitted_routes(fitted_source_routes.clone(), graph, &mut boxes);
         for (edge_id, edge) in graph.edges() {
             let direct_source_compound_external_edge = has_direct_source_compound_external_edge
                 && ((has_rankable_children(graph, edge.source)
@@ -8192,6 +8192,52 @@ fn modifier_trace_box(graph: &Graph, node_id: NodeId, mut rect: Rect, endpoint: 
     rect
 }
 
+/// `layout.go` offsets `Src`, then `Dst`, then undoes `Src` before `Dst`.
+/// A self-loop is one object, so the destination offset composes on the
+/// already-shifted top-left and the later undo publishes that once-shifted
+/// position. `TraceToShape` sees the twice-shifted box. Distinct endpoints
+/// do not share a top-left, so [`modifier_trace_box`] still matches them.
+fn self_loop_modifier_trace_box(
+    graph: &Graph,
+    boxes: &mut BTreeMap<NodeId, Rect>,
+    node_id: NodeId,
+    points: &[Point],
+) -> Rect {
+    let mut published = boxes[&node_id];
+    let node = graph.node(node_id).expect("self-loop endpoint exists");
+    let (dx, dy) = modifier_element_adjustments(node);
+    if (dx == 0.0 && dy == 0.0) || points.len() < 2 {
+        return published;
+    }
+    let start = points[0];
+    let end = points[points.len() - 1];
+    let mut shifted = published;
+    let mut saved_src = None;
+    let mut saved_dst = None;
+    if start.x > shifted.origin.x + dx && start.y < shifted.origin.y + shifted.size.height - dy {
+        saved_src = Some(shifted.origin);
+        shifted.origin.x += dx;
+        shifted.origin.y -= dy;
+    }
+    if end.x > shifted.origin.x + dx && end.y < shifted.origin.y + shifted.size.height - dy {
+        saved_dst = Some(shifted.origin);
+        shifted.origin.x += dx;
+        shifted.origin.y -= dy;
+    }
+    let trace_box = shifted;
+    if let Some(origin) = saved_src {
+        shifted.origin = origin;
+    }
+    if let Some(origin) = saved_dst {
+        shifted.origin = origin;
+    }
+    published.origin = shifted.origin;
+    if let Some(stored) = boxes.get_mut(&node_id) {
+        *stored = published;
+    }
+    trace_box
+}
+
 #[derive(Clone, Copy, Debug)]
 enum FitSide {
     Top,
@@ -8717,7 +8763,7 @@ fn fit_route_points(
 fn curve_fitted_routes(
     routes: BTreeMap<EdgeId, Vec<Point>>,
     graph: &Graph,
-    boxes: &BTreeMap<NodeId, Rect>,
+    boxes: &mut BTreeMap<NodeId, Rect>,
 ) -> BTreeMap<EdgeId, Vec<Point>> {
     routes
         .into_iter()
@@ -8796,23 +8842,26 @@ fn curve_fitted_routes(
                         );
                     }
                     points = extend_short_endpoint_segments_like_d2(points, source, target);
-                    let source = modifier_trace_box(
-                        graph,
-                        edge.source,
-                        source,
-                        points[0],
-                    );
+                    let (source, target) = if edge.source == edge.target {
+                        let trace_box =
+                            self_loop_modifier_trace_box(graph, boxes, edge.source, &points);
+                        (trace_box, trace_box)
+                    } else {
+                        (
+                            modifier_trace_box(graph, edge.source, source, points[0]),
+                            modifier_trace_box(
+                                graph,
+                                edge.target,
+                                target,
+                                points[points.len() - 1],
+                            ),
+                        )
+                    };
                     let source_icon = outside_icon_box(
                         graph,
                         edge.source,
                         source,
                         IconEndpointSide::Source,
-                    );
-                    let target = modifier_trace_box(
-                        graph,
-                        edge.target,
-                        target,
-                        points[points.len() - 1],
                     );
                     let target_icon = outside_icon_box(
                         graph,

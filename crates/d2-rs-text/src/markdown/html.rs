@@ -22,12 +22,22 @@ fn entity(name: &[u8]) -> Option<&'static str> {
 
 /// Decodes HTML5 character references using the Go 1.27 table shared by D2.
 ///
-/// Keeping this at the Markdown boundary is important: Goldmark resolves
-/// references before native text measurement, while URL import validation
-/// needs the same decoding rules. Unknown references remain byte-for-byte
-/// unchanged and malformed numeric values use U+FFFD like Go's
-/// `html.UnescapeString`.
+/// This matches `html.UnescapeString`, including references that omit the
+/// semicolon. Markdown text uses [`unescape_markdown_text`], which follows
+/// Goldmark and requires the semicolon. URL import validation keeps these
+/// permissive rules. Unknown references remain unchanged and malformed
+/// numeric values use U+FFFD.
 pub fn unescape_html(input: &[u8]) -> Vec<u8> {
+    unescape_html_inner(input, false)
+}
+
+/// Goldmark text decoder: a character reference is consumed only when it
+/// ends with `;`. D2's Markdown HTML parse leaves the same bytes literal.
+pub(crate) fn unescape_markdown_text(input: &[u8]) -> Vec<u8> {
+    unescape_html_inner(input, true)
+}
+
+fn unescape_html_inner(input: &[u8], require_semicolon: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut start = 0;
     while start < input.len() {
@@ -50,6 +60,7 @@ pub fn unescape_html(input: &[u8]) -> Vec<u8> {
                 index += 1;
             }
             let mut value = 0i32;
+            let mut terminated = false;
             while index < source.len() {
                 let character = source[index];
                 index += 1;
@@ -66,12 +77,14 @@ pub fn unescape_html(input: &[u8]) -> Vec<u8> {
                         .wrapping_add(digit as i32);
                     continue;
                 }
-                if character != b';' {
+                if character == b';' {
+                    terminated = true;
+                } else {
                     index -= 1;
                 }
                 break;
             }
-            if index <= 3 {
+            if index <= 3 || (require_semicolon && !terminated) {
                 out.push(b'&');
                 start += 1;
                 continue;
@@ -94,16 +107,24 @@ pub fn unescape_html(input: &[u8]) -> Vec<u8> {
             start += index;
             continue;
         }
+        let mut terminated = false;
         while index < source.len() {
             let character = source[index];
             index += 1;
             if character.is_ascii_alphanumeric() {
                 continue;
             }
-            if character != b';' {
+            if character == b';' {
+                terminated = true;
+            } else {
                 index -= 1;
             }
             break;
+        }
+        if require_semicolon && !terminated {
+            out.push(b'&');
+            start += 1;
+            continue;
         }
         let name = &source[1..index];
         if let Some(value) = entity(name) {
@@ -162,7 +183,7 @@ fn escape_text(value: &[u8], output: &mut HtmlBytes) {
     let mut at = 0;
     while at < value.len() {
         if value[at] == b'\\' && value.get(at + 1).is_some_and(u8::is_ascii_punctuation) {
-            escape_raw(&unescape_html(&value[start..at]), output);
+            escape_raw(&unescape_markdown_text(&value[start..at]), output);
             escape_raw(&value[at + 1..at + 2], output);
             at += 2;
             start = at;
@@ -170,7 +191,7 @@ fn escape_text(value: &[u8], output: &mut HtmlBytes) {
             at += 1;
         }
     }
-    escape_raw(&unescape_html(&value[start..]), output);
+    escape_raw(&unescape_markdown_text(&value[start..]), output);
 }
 
 fn escape_raw(value: &[u8], output: &mut HtmlBytes) {
@@ -519,7 +540,10 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
             }
             output.push_bytes(&url_escape(&href.bytes(), false));
             output.push_str("\">");
-            escape_text(&label.bytes(), output);
+            // goldmark renderAutoLink writes Label through textWriter after
+            // IdentityDecoder: HTML-escape only, no entity decode or
+            // backslash-escape stripping.
+            escape_raw(&label.bytes(), output);
             output.push_str("</a>");
         }
         NodeKind::RawHtml { segments } => {
@@ -663,7 +687,7 @@ fn sanitize_links(input: Vec<u8>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::render_html;
+    use super::{render_html, unescape_html, unescape_markdown_text};
 
     #[test]
     fn list_item_first_block_can_be_another_list() {
@@ -790,6 +814,42 @@ mod tests {
             render_html(b"email <test@example.com>"),
             "<p>email <a href=\"mailto:test@example.com\">test@example.com</a></p>\n"
         );
+    }
+    #[test]
+    fn autolink_label_keeps_identity_bytes() {
+        // goldmark parser/auto_link.go binds IdentityDecoder, then
+        // renderer/html textWriter only escapes &, <, >, " and NUL.
+        assert_eq!(
+            render_html(b"<http://x/&amp;>"),
+            "<p><a href=\"http://x/&amp;amp;\">http://x/&amp;amp;</a></p>\n"
+        );
+        assert_eq!(
+            render_html(b"<http://x/\\*>"),
+            "<p><a href=\"http://x/%5C*\">http://x/\\*</a></p>\n"
+        );
+    }
+    #[test]
+    fn blank_line_before_reference_definition_loosens_list() {
+        // goldmark parser/link_ref.go copies the paragraph's blank-line flag
+        // onto the definition. parser/list.go Close reads that flag and
+        // marks the list loose.
+        assert_eq!(
+            render_html(b"- x\n\n  [x]: /x\n"),
+            "<ul>\n<li>\n<p>x</p>\n</li>\n</ul>\n"
+        );
+    }
+
+    #[test]
+    fn unterminated_character_references_stay_literal() {
+        // goldmark text/decoder.go consumes a reference only when it ends
+        // with ';'. html.UnescapeString still decodes the same bytes.
+        assert_eq!(render_html(b"&amp x"), "<p>&amp;amp x</p>\n");
+        assert_eq!(render_html(b"&#65 x"), "<p>&amp;#65 x</p>\n");
+        assert_eq!(render_html(b"&copy;"), "<p>©</p>\n");
+        assert_eq!(unescape_html(b"&amp x"), b"& x");
+        assert_eq!(unescape_markdown_text(b"&amp x"), b"&amp x");
+        assert_eq!(unescape_markdown_text(b"&#65 x"), b"&#65 x");
+        assert_eq!(unescape_markdown_text(b"&amp;"), b"&");
     }
 
     #[test]

@@ -457,198 +457,6 @@ struct TargetLegend {
     #[serde(skip_serializing_if = "empty_slice")]
     connections: Option<GoSlice<TargetConnection>>,
 }
-impl TargetDiagram {
-    /// Decode the public Go JSON boundary without first parsing into Value:
-    /// duplicate fields, nulls and invalid Unicode retain encoding/json v1
-    /// behavior. A null top-level pointer is distinct from an empty diagram.
-    pub fn decode_json(input: &[u8]) -> Result<Option<Self>, serde_json::Error> {
-        serde_json::from_str(&decode::normalize_json(input))
-    }
-    /// Validate the entire supplied target before selecting or dropping boards,
-    /// following d2target.ValidateRenderTarget at the pinned master revision.
-    pub fn validate_render_target(&self) -> Result<(), String> {
-        d2svg::target_validation::validate(self)
-    }
-    /// d2svg link, structure and paint admission without rendering flat SVG.
-    pub fn validate_native_svg(&self, options: &RenderOptions) -> Result<(), String> {
-        d2svg::validate_native_svg(self, options)
-    }
-    /// Direct document admission, retaining absent versus empty overrides and
-    /// exact integer padding. Used by the higher-level isometric dispatcher.
-    pub fn validate_svg_document(&self, options: &crate::SvgRenderOptions) -> Result<(), String> {
-        d2svg::validate_document(self, options)
-    }
-    /// Flat d2svg primitive. Use d2-rs-isometric::svg::render for mode dispatch.
-    pub fn render_flat_svg(&self, options: &crate::SvgRenderOptions) -> Result<Vec<u8>, String> {
-        d2svg::render::render(self, options)
-    }
-    /// d2animate.Wrap: combine supplied SVG frames using the target's bounds,
-    /// fonts and theme. Absent padding follows D2's default padding.
-    pub fn wrap_svg_frames(
-        &self,
-        frames: &[Vec<u8>],
-        options: &crate::SvgRenderOptions,
-        interval_ms: i64,
-    ) -> Result<Vec<u8>, String> {
-        d2svg::animate::wrap(self, frames, options, interval_ms)
-    }
-    /// Isolate isometric resources when authored default widths change crease ink.
-    pub fn isometric_resource_suffix(&self) -> String {
-        let mut marked = String::new();
-        for (i, shape) in self.shapes.iter().flatten().enumerate() {
-            if shape.stroke_width == 2
-                && self.explicit_default_stroke_widths.get(&shape.id) == Some(&true)
-            {
-                use std::fmt::Write;
-                write!(&mut marked, "{i},").unwrap();
-            }
-        }
-        if marked.is_empty() {
-            String::new()
-        } else {
-            format!("{}-", d2svg::render::hash(&marked))
-        }
-    }
-    /// Exact Diagram.Bytes input, including child boards in source traversal
-    /// order. No layout, source reconstruction or SVG parsing participates.
-    pub fn hash_input(&self) -> Result<Vec<u8>, serde_json::Error> {
-        // One scratch buffer serves every section's json.Marshal output.
-        fn section<T: serde::Serialize + ?Sized>(
-            bytes: &mut Vec<u8>,
-            json: &mut Vec<u8>,
-            value: &T,
-        ) -> Result<(), serde_json::Error> {
-            json.clear();
-            serde_json::to_writer(&mut *json, value)?;
-            escape_go_hash_json_into(bytes, json);
-            Ok(())
-        }
-        let mut bytes = Vec::new();
-        let mut json = Vec::new();
-        section(&mut bytes, &mut json, &self.shapes)?;
-        section(&mut bytes, &mut json, &self.connections)?;
-        section(&mut bytes, &mut json, &self.root)?;
-        if let Some(config) = &self.config {
-            section(&mut bytes, &mut json, config)?;
-        }
-        if self.tween_duration_ms != 0 {
-            use std::io::Write as _;
-            write!(bytes, "tween-ms:{}", self.tween_duration_ms).unwrap();
-            for time in self.tween_frame_ends_ms.iter().flatten() {
-                write!(bytes, ",{time}").unwrap();
-            }
-        }
-        for board in self
-            .layers
-            .iter()
-            .chain(self.scenarios.iter())
-            .chain(self.steps.iter())
-            .chain(self.tween_frames.iter())
-            .flatten()
-        {
-            let board = board.as_ref().ok_or_else(|| {
-                serde_json::Error::io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "null target board",
-                ))
-            })?;
-            bytes.extend(board.hash_input()?);
-        }
-        Ok(bytes)
-    }
-    /// Child boards in layers, scenarios, steps order; nil entries are omitted
-    /// here and rejected separately by complete target validation.
-    pub fn children(&self) -> impl Iterator<Item = &TargetDiagram> {
-        self.layers
-            .iter()
-            .chain(self.scenarios.iter())
-            .chain(self.steps.iter())
-            .flatten()
-            .flatten()
-    }
-    #[doc(hidden)]
-    pub fn tween_samples(&self) -> impl Iterator<Item = &TargetDiagram> {
-        self.tween_frames.iter().flatten().flatten()
-    }
-    /// Original GetBoard accepts explicit wrappers and unqualified child names.
-    pub fn get_board(&self, path: &[String]) -> Option<&Self> {
-        let Some((head, tail)) = path.split_first() else {
-            return Some(self);
-        };
-        if tail.is_empty() && self.name == *head {
-            return Some(self);
-        }
-        let group = match head.as_str() {
-            "layers" => Some(&self.layers),
-            "scenarios" => Some(&self.scenarios),
-            "steps" => Some(&self.steps),
-            _ => None,
-        };
-        if let Some(group) = group {
-            if let Some((name, rest)) = tail.split_first() {
-                if let Some(board) = group.iter().flatten().flatten().find(|b| b.name == *name) {
-                    return board.get_board(rest);
-                }
-            }
-        }
-        self.children().find(|b| b.name == *head)?.get_board(tail)
-    }
-    /// Drops descendants before single-board hashing, as Go Render does.
-    pub fn without_children(&self) -> Self {
-        let mut d = self.clone();
-        d.layers = None;
-        d.scenarios = None;
-        d.steps = None;
-        d
-    }
-
-    pub fn is_folder_only(&self) -> bool {
-        self.is_folder_only
-    }
-    /// The child boards of one wrapper (`layers`, `scenarios` or `steps`),
-    /// in order and including nil entries.
-    pub fn wrapper_boards(&self, wrapper: &str) -> &[Option<TargetDiagram>] {
-        match wrapper {
-            "layers" => self.layers.as_deref(),
-            "scenarios" => self.scenarios.as_deref(),
-            "steps" => self.steps.as_deref(),
-            _ => None,
-        }
-        .unwrap_or_default()
-    }
-    /// The fields d2lib.sampleBoardTransitions writes on a board: its sample
-    /// duration, exclusive sample end offsets, grid motion and continuity.
-    pub fn sampled_transition(&self) -> (i64, &[i64], bool, bool) {
-        (
-            self.tween_duration_ms,
-            self.tween_frame_ends_ms.as_deref().unwrap_or_default(),
-            self.grid_motion,
-            self.layout_continuity,
-        )
-    }
-}
-
-fn position(s: &str) -> LabelPosition {
-    serde_json::from_value(Value::String(s.into())).unwrap_or_default()
-}
-fn font(s: &str) -> String {
-    match s {
-        "MONO" => "mono",
-        "HAND_DRAWN" => "hand-drawn",
-        _ => s,
-    }
-    .into()
-}
-fn shape(s: &str) -> Result<ShapeKind, String> {
-    match s {
-        "rectangle" => Ok(ShapeKind::Rectangle),
-        "sql_table" => Ok(ShapeKind::SqlTable),
-        "stored_data" => Ok(ShapeKind::StoredData),
-        "c4-person" => Ok(ShapeKind::C4Person),
-        s => serde_json::from_value(Value::String(s.to_owned()))
-            .map_err(|_| format!("unsupported target shape {s:?}")),
-    }
-}
 /// net/url (Go 1.27) encoding modes used by URL.String.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UrlEncoding {
@@ -827,513 +635,188 @@ fn url(u: &HashUrl) -> String {
     }
     buf
 }
-fn member_name(name: &str, visibility: &str) -> String {
-    format!(
-        "{}{}",
-        match visibility {
-            "private" => "-",
-            "protected" => "#",
-            _ => "+",
-        },
-        name
-    )
-}
-impl TargetText {
-    fn source(&self) -> SourceSqlText {
-        SourceSqlText {
-            label: self.label.clone(),
-            font_size: self.font_size as u32,
-            font_family: self.font_family.clone(),
-            language: self.language.clone(),
-            color: self.color.clone(),
-            italic: self.italic,
-            bold: self.bold,
-            underline: self.underline,
-            label_width: self.label_width as u32,
-            label_height: self.label_height as u32,
-        }
-    }
-}
-impl TargetShape {
-    fn style(&self) -> SourceNodeStyle {
-        SourceNodeStyle {
-            fill: Some(self.fill.clone()),
-            fill_pattern: self.fill_pattern.clone(),
-            stroke: Some(self.stroke.clone()),
-            stroke_width: Some(self.stroke_width.to_string()),
-            opacity: Some(self.opacity.0.to_string()),
-            stroke_dash: Some(self.stroke_dash.0.to_string()),
-            animated: Some(self.animated.to_string()),
-            border_radius: Some(self.border_radius.to_string()),
-            shadow: Some(self.shadow.to_string()),
-            three_dee: Some(self.three_dee.to_string()),
-            multiple: Some(self.multiple.to_string()),
-            double_border: Some(self.double_border.to_string()),
-            font_color: Some(
-                if matches!(self.shape_type.as_str(), "class" | "sql_table")
-                    && resolve_color(theme::palette(0).unwrap(), &self.color).is_some()
-                {
-                    self.stroke.clone()
-                } else {
-                    self.color.clone()
-                },
-            ),
-            bold: self.bold,
-            italic: self.italic,
-            underline: self.underline,
-            font: Some(font(&self.font_family)),
-            font_size: Some(self.font_size as u32),
-            target_font_size: Some(self.font_size as u32),
-            target_accents: Some(SourceTargetAccents {
-                primary_accent_color: self.primary_accent_color.clone(),
-                secondary_accent_color: self.secondary_accent_color.clone(),
-                neutral_accent_color: self.neutral_accent_color.clone(),
-            }),
-            language: Some(self.language.clone()),
-            markdown: self.language == "markdown",
-            class_fields: self
-                .fields
-                .iter()
-                .flatten()
-                .map(|f| (member_name(&f.name, &f.visibility), f.type_text.clone()))
-                .collect(),
-            class_methods: self
-                .methods
-                .iter()
-                .flatten()
-                .map(|f| (member_name(&f.name, &f.visibility), f.return_type.clone()))
-                .collect(),
-            class_field_underlines: self.fields.iter().flatten().map(|f| f.underline).collect(),
-            class_method_underlines: self.methods.iter().flatten().map(|f| f.underline).collect(),
-            table_target_columns: self
-                .columns
-                .iter()
-                .flatten()
-                .map(|c| SourceSqlColumn {
-                    name: c.name.source(),
-                    type_text: c.type_text.source(),
-                    constraint: c.constraint.as_ref().map(|v| v.to_vec()),
-                    reference: c.reference.clone(),
-                })
-                .collect(),
-            table_rows: self
-                .columns
-                .iter()
-                .flatten()
-                .map(|c| {
-                    (
-                        c.name.label.clone(),
-                        c.type_text.label.clone(),
-                        c.constraint
-                            .iter()
-                            .flatten()
-                            .map(|s| match s.as_str() {
-                                "primary_key" => "PK",
-                                "foreign_key" => "FK",
-                                "unique" => "UNQ",
-                                s => s,
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    )
-                })
-                .collect(),
-            table_max_name_width: self
-                .columns
-                .iter()
-                .flatten()
-                .map(|c| c.name.label_width as u32)
-                .max()
-                .unwrap_or(0),
-            link: Some(self.link.clone()),
-            // PrettyLink is already exporter-owned in a public target. An
-            // absent value is the Go zero string, not permission to infer Link.
-            pretty_link: Some(self.pretty_link.clone().unwrap_or_default()),
-            tooltip: Some(self.tooltip.clone()),
-            tooltip_position: self.tooltip_position.clone(),
-            icon: self.icon.as_ref().map(url),
-            icon_border_radius: Some(self.icon_border_radius.to_string()),
-            content_aspect_ratio_bits: self.content_aspect_ratio.as_ref().map(|f| f.0.to_bits()),
-            ..Default::default()
-        }
-    }
-}
-
-/// Raw target paint metadata that cannot be reconstructed from an authored
-/// graph: the diagram's font families.
-pub(super) struct PaintContext<'a> {
-    diagram: &'a TargetDiagram,
-}
-impl PaintContext<'_> {
-    /// Diagram font metadata is independent of RenderOpts.Sketch in Go.
-    pub(super) fn primary_family(&self) -> super::MarkdownFamily {
-        let family = |name: Option<&str>, default| match name {
-            Some("SourceCodePro") => super::BundledFamily::Mono,
-            Some("HandDrawn") => super::BundledFamily::HandDrawn,
-            Some("SourceSansPro") => super::BundledFamily::Sans,
-            _ => default,
-        };
-        super::MarkdownFamily::Pair {
-            primary: family(
-                self.diagram.font_family.as_deref(),
-                super::BundledFamily::Sans,
-            ),
-            mono: family(
-                self.diagram.mono_font_family.as_deref(),
-                super::BundledFamily::Mono,
-            ),
-            mono_label: false,
-        }
-    }
-}
 
 impl TargetDiagram {
-    fn lower_geometry(
+    /// Decode the public Go JSON boundary without first parsing into Value:
+    /// duplicate fields, nulls and invalid Unicode retain encoding/json v1
+    /// behavior. A null top-level pointer is distinct from an empty diagram.
+    pub fn decode_json(input: &[u8]) -> Result<Option<Self>, serde_json::Error> {
+        serde_json::from_str(&decode::normalize_json(input))
+    }
+    /// Validate the entire supplied target before selecting or dropping boards,
+    /// following d2target.ValidateRenderTarget at the pinned master revision.
+    pub fn validate_render_target(&self) -> Result<(), String> {
+        d2svg::target_validation::validate(self)
+    }
+    /// d2svg link, structure and paint admission without rendering flat SVG.
+    pub fn validate_native_svg(&self, options: &RenderOptions) -> Result<(), String> {
+        d2svg::validate_native_svg(self, options)
+    }
+    /// Direct document admission, retaining absent versus empty overrides and
+    /// exact integer padding. Used by the higher-level isometric dispatcher.
+    pub fn validate_svg_document(&self, options: &crate::SvgRenderOptions) -> Result<(), String> {
+        d2svg::validate_document(self, options)
+    }
+    /// Flat d2svg primitive. Use d2-rs-isometric::svg::render for mode dispatch.
+    pub fn render_flat_svg(&self, options: &crate::SvgRenderOptions) -> Result<Vec<u8>, String> {
+        d2svg::render::render(self, options)
+    }
+    /// d2animate.Wrap: combine supplied SVG frames using the target's bounds,
+    /// fonts and theme. Absent padding follows D2's default padding.
+    pub fn wrap_svg_frames(
         &self,
-        allow_unknown_shape: bool,
-    ) -> Result<
-        (
-            Graph,
-            LayoutResult,
-            BTreeMap<NodeId, String>,
-            BTreeMap<NodeId, SourceNodeStyle>,
-        ),
-        String,
-    > {
-        if self
-            .connections
-            .iter()
-            .flatten()
-            .any(|c| c.route.iter().flatten().any(Option::is_none))
-        {
-            return Err("null target route point".into());
-        }
-        let mut graph = Graph::default();
-        graph.target_routes_exported = true;
-        let mut result = LayoutResult {
-            content_aspect_ratios: Default::default(),
-            removed_edges: Default::default(),
-            source_edge_storage: Default::default(),
-            synthetic_root: None,
-            route_curves: BTreeMap::new(),
-            sequence_lifelines: Vec::new(),
-            boxes: BTreeMap::new(),
-            routes: BTreeMap::new(),
-            edge_labels: BTreeMap::new(),
-            edge_label_percentage_commits: BTreeSet::new(),
-            node_labels: BTreeMap::new(),
-            report: d2_rs_core::LayoutReport {
-                selected_seed: 0,
-                selected_pass: 0,
-                score: d2_rs_core::Score::default(),
-                improvement_passes: 0,
-                candidates: Vec::new(),
-                warnings: Vec::new(),
-            },
-        };
-        let mut labels = BTreeMap::new();
-        let mut styles = BTreeMap::new();
-        let mut ids = BTreeMap::new();
-        for s in self.shapes.iter().flatten() {
-            let mut n = Node::new(
-                &s.id,
-                Size {
-                    width: s.width as f64,
-                    height: s.height as f64,
-                },
-            );
-            n.shape = if allow_unknown_shape {
-                shape(&s.shape_type).unwrap_or(ShapeKind::Rectangle)
-            } else {
-                shape(&s.shape_type)?
-            };
-            n.label_size = Some(Size {
-                width: s.label_width as f64,
-                height: s.label_height as f64,
-            });
-            n.font_size = Some(s.font_size as u32);
-            n.label_position = s
-                .label_position
-                .as_deref()
-                .map(position)
-                .unwrap_or_default();
-            n.icon_position = (!s.icon_position.is_empty()).then(|| position(&s.icon_position));
-            n.has_icon = s.icon.is_some();
-            n.is_3d = s.three_dee;
-            n.is_multiple = s.multiple;
-            let id = graph.add_node(n);
-            ids.insert(s.id.clone(), id);
-            labels.insert(id, s.label.clone());
-            graph.set_node_label(id, &s.label);
-            graph.set_node_has_language(id, !s.language.is_empty());
-            graph.target_node_classes.insert(id, s.classes.to_vec());
-            styles.insert(id, s.style());
-            result.boxes.insert(
-                id,
-                Rect {
-                    origin: Point {
-                        x: s.pos.x as f64,
-                        y: s.pos.y as f64,
-                    },
-                    size: Size {
-                        width: s.width as f64,
-                        height: s.height as f64,
-                    },
-                },
-            );
-        }
-        graph.legend = self.legend.as_ref().map(|legend| d2_rs_core::Legend {
-            label: legend.label.clone(),
-            shapes: legend
-                .shapes
-                .iter()
-                .flatten()
-                .map(|s| d2_rs_core::LegendShape {
-                    source_node: None,
-                    font: Some(s.font_family.clone()),
-                    label: s.label.clone(),
-                    shape: ShapeKind::Rectangle,
-                    fill: None,
-                    stroke: None,
-                })
-                .collect(),
-            connections: legend
-                .connections
-                .iter()
-                .flatten()
-                .map(|c| d2_rs_core::LegendConnection {
-                    font: Some(c.font_family.clone()),
-                    label: c.label.clone(),
-                    ..Default::default()
-                })
-                .collect(),
-            source_graph: None,
-        });
-        graph.root_style = Some(d2_rs_core::RootStyle {
-            fill: Some(self.root.fill.clone()),
-            stroke: Some(self.root.stroke.clone()),
-            stroke_width: Some(self.root.stroke_width.to_string()),
-            opacity: Some(self.root.opacity.0.to_string()),
-            stroke_dash: Some(self.root.stroke_dash.0.to_string()),
-            border_radius: Some(self.root.border_radius.to_string()),
-            fill_pattern: self.root.fill_pattern.clone(),
-            double_border: Some(self.root.double_border.to_string()),
-            ..Default::default()
-        });
-        // Go indexes a map of Shape values; missing endpoint IDs resolve to
-        // the zero Shape. Sequence lifeline end IDs intentionally have no
-        // corresponding painted shape. Keep their zero stroke without adding
-        // boxes, labels, hierarchy or layout work.
-        for c in self.connections.iter().flatten() {
-            for endpoint in [&c.src, &c.dst] {
-                if !ids.contains_key(endpoint) {
-                    let id = graph.add_node(Node::new(endpoint, Size::default()));
-                    styles.insert(
-                        id,
-                        SourceNodeStyle {
-                            stroke_width: Some("0".into()),
-                            ..Default::default()
-                        },
-                    );
-                    ids.insert(endpoint.clone(), id);
-                }
+        frames: &[Vec<u8>],
+        options: &crate::SvgRenderOptions,
+        interval_ms: i64,
+    ) -> Result<Vec<u8>, String> {
+        d2svg::animate::wrap(self, frames, options, interval_ms)
+    }
+    /// Isolate isometric resources when authored default widths change crease ink.
+    pub fn isometric_resource_suffix(&self) -> String {
+        let mut marked = String::new();
+        for (i, shape) in self.shapes.iter().flatten().enumerate() {
+            if shape.stroke_width == 2
+                && self.explicit_default_stroke_widths.get(&shape.id) == Some(&true)
+            {
+                use std::fmt::Write;
+                write!(&mut marked, "{i},").unwrap();
             }
         }
-        for c in self.connections.iter().flatten() {
-            let source = *ids
-                .get(&c.src)
-                .ok_or_else(|| format!("target connection {}: missing source {}", c.id, c.src))?;
-            let target = *ids.get(&c.dst).ok_or_else(|| {
-                format!("target connection {}: missing destination {}", c.id, c.dst)
-            })?;
-            let id = graph.add_edge(d2_rs_core::Edge { source, target });
-            graph.target_edge_classes.insert(id, c.classes.to_vec());
-            graph.set_edge_arrows(
-                id,
-                d2_rs_core::EdgeArrows {
-                    source: c.src_arrow != "none" && !c.src_arrow.is_empty(),
-                    target: c.dst_arrow != "none" && !c.dst_arrow.is_empty(),
-                },
-            );
-            graph.set_edge_arrowheads(
-                id,
-                d2_rs_core::EdgeArrowheads {
-                    source: Some(c.src_arrow.clone()),
-                    target: Some(c.dst_arrow.clone()),
-                },
-            );
-            graph.set_edge_is_curve(id, c.is_curve);
-            result.route_curves.insert(id, c.is_curve);
-            result.routes.insert(
-                id,
-                c.route
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .map(|p| Point { x: p.x.0, y: p.y.0 })
-                    .collect(),
-            );
-            let label = d2_rs_core::EdgeLabel {
-                text: c.label.clone(),
-                size: Size {
-                    width: c.label_width as f64,
-                    height: c.label_height as f64,
-                },
-                position: position(&c.label_position),
-                percentage: c.label_percentage.0,
-            };
-            // Original target bounds/paint ignore dimensions when Label is
-            // empty, even if a caller retained nonzero measured dimensions.
-            if !c.label.is_empty() {
-                graph.set_edge_label(id, Some(label.clone()));
-                result.edge_labels.insert(id, label);
+        if marked.is_empty() {
+            String::new()
+        } else {
+            format!("{}-", d2svg::render::hash(&marked))
+        }
+    }
+    /// Exact Diagram.Bytes input, including child boards in source traversal
+    /// order. No layout, source reconstruction or SVG parsing participates.
+    pub fn hash_input(&self) -> Result<Vec<u8>, serde_json::Error> {
+        // One scratch buffer serves every section's json.Marshal output.
+        fn section<T: serde::Serialize + ?Sized>(
+            bytes: &mut Vec<u8>,
+            json: &mut Vec<u8>,
+            value: &T,
+        ) -> Result<(), serde_json::Error> {
+            json.clear();
+            serde_json::to_writer(&mut *json, value)?;
+            escape_go_hash_json_into(bytes, json);
+            Ok(())
+        }
+        let mut bytes = Vec::new();
+        let mut json = Vec::new();
+        section(&mut bytes, &mut json, &self.shapes)?;
+        section(&mut bytes, &mut json, &self.connections)?;
+        section(&mut bytes, &mut json, &self.root)?;
+        if let Some(config) = &self.config {
+            section(&mut bytes, &mut json, config)?;
+        }
+        if self.tween_duration_ms != 0 {
+            use std::io::Write as _;
+            write!(bytes, "tween-ms:{}", self.tween_duration_ms).unwrap();
+            for time in self.tween_frame_ends_ms.iter().flatten() {
+                write!(bytes, ",{time}").unwrap();
             }
-            graph.set_edge_label_percentage_present(id, true);
-            graph.set_edge_font_size(id, c.font_size as u32);
-            graph.set_edge_label_bold(id, c.bold);
-            graph.set_edge_style(
-                id,
-                EdgeStyle {
-                    opacity: Some(c.opacity.0.to_string()),
-                    stroke: Some(c.stroke.clone()),
-                    stroke_width: Some(c.stroke_width.to_string()),
-                    stroke_dash: Some(c.stroke_dash.0.to_string()),
-                    border_radius: Some(c.border_radius.0.to_string()),
-                    animated: Some(c.animated.to_string()),
-                    font_color: Some(c.color.clone()),
-                    font: Some(font(&c.font_family)),
-                    italic: Some(c.italic.to_string()),
-                    underline: Some(c.underline.to_string()),
-                    language: Some(c.language.clone()),
-                    fill: c.fill.clone(),
-                    ..Default::default()
-                },
-            );
-            graph.set_edge_link(id, Some(c.link.clone()));
-            graph.set_edge_tooltip(id, Some(c.tooltip.clone()));
-            graph.set_edge_icon(
-                id,
-                c.icon.as_ref().map(url),
-                c.icon_position.as_deref().map(position),
-                c.icon_border_radius.0,
-            );
-            let arrow_label = |text: &TargetText| d2_rs_core::ArrowheadLabel {
-                text: text.label.clone(),
-                size: Size {
-                    width: text.label_width as f64,
-                    height: text.label_height as f64,
-                },
-                color: (!text.color.is_empty()).then(|| text.color.clone()),
-            };
-            graph.set_edge_arrowhead_labels(
-                id,
-                d2_rs_core::EdgeArrowheadLabels {
-                    source: c.src_label.as_ref().map(arrow_label),
-                    target: c.dst_label.as_ref().map(arrow_label),
-                },
-            );
         }
-        Ok((graph, result, labels, styles))
-    }
-
-    /// Original target-space bounding box, independent of canvas and legend.
-    /// Unknown shape names use Go's default rectangle geometry in this query.
-    pub fn bounding_box(&self) -> Result<[f64; 4], String> {
-        if self.shapes.as_ref().is_none_or(|s| s.is_empty()) {
-            return Ok([0.0; 4]);
-        }
-        let (graph, result, _labels, styles) = self.lower_geometry(true)?;
-        let context = PaintContext { diagram: self };
-        let (left, top, right, bottom) = bounds_with_markdown_family_and_legend(
-            &graph,
-            &result,
-            &BTreeMap::new(),
-            &styles,
-            context.primary_family(),
-            false,
-        );
-        let mut bounds = [left.floor(), top.floor(), right.ceil(), bottom.ceil()];
-        // BoundingBox uses the full target box for every label, including
-        // structured shapes. SVG paint's inner content box is not this query.
-        for shape in self.shapes.iter().flatten().filter(|s| !s.label.is_empty()) {
-            let position = shape
-                .label_position
-                .as_deref()
-                .map(position)
-                .unwrap_or_default();
-            let rect = Rect {
-                origin: Point {
-                    x: shape.pos.x as f64,
-                    y: shape.pos.y as f64,
-                },
-                size: Size {
-                    width: shape.width as f64,
-                    height: shape.height as f64,
-                },
-            };
-            let mut label = if matches!(
-                position,
-                LabelPosition::Unset
-                    | LabelPosition::UnlockedTop
-                    | LabelPosition::UnlockedMiddle
-                    | LabelPosition::UnlockedBottom
-            ) {
-                Rect {
-                    origin: rect.origin,
-                    size: Size {
-                        width: shape.label_width as f64,
-                        height: shape.label_height as f64,
-                    },
-                }
-            } else {
-                node_label_box(
-                    rect,
-                    ShapeKind::Rectangle,
-                    position,
-                    Size {
-                        width: shape.label_width as f64,
-                        height: shape.label_height as f64,
-                    },
-                    None,
-                )
-            };
-            label = target_modifier_label_bounds(
-                label,
-                if shape.shape_type == "hexagon" {
-                    ShapeKind::Hexagon
-                } else {
-                    ShapeKind::Rectangle
-                },
-                position,
-                shape.three_dee,
-            );
-            let (x, y) = (label.origin.x.trunc(), label.origin.y.trunc());
-            bounds[0] = bounds[0].min(x);
-            bounds[1] = bounds[1].min(y);
-            bounds[2] = bounds[2].max(x + shape.label_width as f64);
-            bounds[3] = bounds[3].max(y + shape.label_height as f64);
-        }
-        Ok(bounds)
-    }
-
-    /// Original NestedBoundingBox; descendant boards contribute bounds only.
-    pub fn nested_bounding_box(&self) -> Result<[f64; 4], String> {
-        let mut bounds = self.bounding_box()?;
-        for child in self
+        for board in self
             .layers
             .iter()
-            .flatten()
-            .chain(self.scenarios.iter().flatten())
-            .chain(self.steps.iter().flatten())
+            .chain(self.scenarios.iter())
+            .chain(self.steps.iter())
+            .chain(self.tween_frames.iter())
             .flatten()
         {
-            let other = child.nested_bounding_box()?;
-            bounds[0] = bounds[0].min(other[0]);
-            bounds[1] = bounds[1].min(other[1]);
-            bounds[2] = bounds[2].max(other[2]);
-            bounds[3] = bounds[3].max(other[3]);
+            let board = board.as_ref().ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "null target board",
+                ))
+            })?;
+            bytes.extend(board.hash_input()?);
         }
-        Ok(bounds)
+        Ok(bytes)
+    }
+    /// Child boards in layers, scenarios, steps order; nil entries are omitted
+    /// here and rejected separately by complete target validation.
+    pub fn children(&self) -> impl Iterator<Item = &TargetDiagram> {
+        self.layers
+            .iter()
+            .chain(self.scenarios.iter())
+            .chain(self.steps.iter())
+            .flatten()
+            .flatten()
+    }
+    #[doc(hidden)]
+    pub fn tween_samples(&self) -> impl Iterator<Item = &TargetDiagram> {
+        self.tween_frames.iter().flatten().flatten()
+    }
+    /// Original GetBoard accepts explicit wrappers and unqualified child names.
+    pub fn get_board(&self, path: &[String]) -> Option<&Self> {
+        let Some((head, tail)) = path.split_first() else {
+            return Some(self);
+        };
+        if tail.is_empty() && self.name == *head {
+            return Some(self);
+        }
+        let group = match head.as_str() {
+            "layers" => Some(&self.layers),
+            "scenarios" => Some(&self.scenarios),
+            "steps" => Some(&self.steps),
+            _ => None,
+        };
+        if let Some(group) = group {
+            if let Some((name, rest)) = tail.split_first() {
+                if let Some(board) = group.iter().flatten().flatten().find(|b| b.name == *name) {
+                    return board.get_board(rest);
+                }
+            }
+        }
+        self.children().find(|b| b.name == *head)?.get_board(tail)
+    }
+    /// Drops descendants before single-board hashing, as Go Render does.
+    pub fn without_children(&self) -> Self {
+        let mut d = self.clone();
+        d.layers = None;
+        d.scenarios = None;
+        d.steps = None;
+        d
+    }
+
+    pub fn is_folder_only(&self) -> bool {
+        self.is_folder_only
+    }
+    /// The child boards of one wrapper (`layers`, `scenarios` or `steps`),
+    /// in order and including nil entries.
+    pub fn wrapper_boards(&self, wrapper: &str) -> &[Option<TargetDiagram>] {
+        match wrapper {
+            "layers" => self.layers.as_deref(),
+            "scenarios" => self.scenarios.as_deref(),
+            "steps" => self.steps.as_deref(),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+    /// The fields d2lib.sampleBoardTransitions writes on a board: its sample
+    /// duration, exclusive sample end offsets, grid motion and continuity.
+    pub fn sampled_transition(&self) -> (i64, &[i64], bool, bool) {
+        (
+            self.tween_duration_ms,
+            self.tween_frame_ends_ms.as_deref().unwrap_or_default(),
+            self.grid_motion,
+            self.layout_continuity,
+        )
+    }
+
+    /// Diagram.BoundingBox. ASCII offsets use this integer box, including the
+    /// multiple-shape stack on outside labels. Paint geometry is a different query.
+    pub fn bounding_box(&self) -> Result<[f64; 4], String> {
+        let ((x1, y1), (x2, y2)) = self.go_bounding_box()?;
+        Ok([x1 as f64, y1 as f64, x2 as f64, y2 as f64])
+    }
+
+    /// Diagram.NestedBoundingBox, including tween frames.
+    pub fn nested_bounding_box(&self) -> Result<[f64; 4], String> {
+        let ((x1, y1), (x2, y2)) = self.nested_go_bounding_box()?;
+        Ok([x1 as f64, y1 as f64, x2 as f64, y2 as f64])
     }
 
     /// Render with d2wasm.Render's render/animation error wrappers. The caller

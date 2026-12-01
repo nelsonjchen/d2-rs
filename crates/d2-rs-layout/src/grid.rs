@@ -1766,11 +1766,15 @@ fn shape_inner_box(shape: d2_rs_core::ShapeKind, box_size: Size, content: Size) 
             }
         }
         d2_rs_core::ShapeKind::C4Person => {
+            // c4PersonInnerBox subtracts both insets. `width * 0.9` is one
+            // ulp the other way and exports the child one pixel to the right.
             let head_radius = box_size.width * C4_HEAD_RADIUS_FACTOR;
             let body_top = head_radius + head_radius * C4_BODY_TOP_FACTOR;
+            let horizontal_padding = box_size.width * 0.05;
+            let vertical_padding = box_size.height * 0.03;
             Size {
-                width: box_size.width * 0.9,
-                height: box_size.height - body_top - box_size.height * 0.06,
+                width: box_size.width - horizontal_padding * 2.0,
+                height: box_size.height - body_top - vertical_padding * 2.0,
             }
         }
         d2_rs_core::ShapeKind::Package => Size {
@@ -2199,6 +2203,8 @@ fn has_label(graph: &Graph, id: NodeId) -> bool {
 /// d2graph `Object.GetMargin`. The label branch is gated on `HasLabel` (a
 /// non-empty label value), not on measured dimensions: a whitespace label such
 /// as `" "` measures 0x0 yet still reserves `label.PADDING` of clearance.
+/// Border positions straddle the painted outline and reserve the part of the
+/// label box that falls outside it (`d2graph/layout.go` `GetMargin`).
 fn grid_object_margin(
     node: &d2_rs_core::Node,
     has_label: bool,
@@ -2207,6 +2213,7 @@ fn grid_object_margin(
     object_size: Size,
 ) -> Insets {
     let mut margin = Insets::uniform(0.0);
+    let (dx, dy) = modifier_element_adjustments(node);
     if has_label {
         let label = node.label_size.unwrap_or_default();
         let label_width = label.width + LABEL_PADDING;
@@ -2260,11 +2267,33 @@ fn grid_object_margin(
                 _ => {}
             }
         }
+        if is_border_label(label_position) {
+            // Outline includes 3D/multiple offsets; those offsets are added to
+            // the margin again below, matching GetMargin's order.
+            let outline = Size {
+                width: object_size.width + dx,
+                height: object_size.height + dy,
+            };
+            let point = border_point_on_origin_box(
+                label_position,
+                outline,
+                LABEL_PADDING,
+                label_width,
+                label_height,
+            );
+            margin.left = 0.0_f64.max(-point.x);
+            margin.right = 0.0_f64.max(point.x + label_width - outline.width);
+            margin.top = 0.0_f64.max(-point.y);
+            margin.bottom = 0.0_f64.max(point.y + label_height - outline.height);
+        }
     }
     if node.has_icon
         && node.shape != d2_rs_core::ShapeKind::Image
         && let Some(icon_position) = icon_position
     {
+        // The icon can grow after tracks are stretched. Reserve half of the
+        // maximum size now, not the size it has before stretching.
+        reserve_border_half(&mut margin, icon_position, MAX_ICON_SIZE, MAX_ICON_SIZE);
         let icon_size = MAX_ICON_SIZE + LABEL_PADDING;
         match icon_position {
             LabelPosition::OutsideTopLeft
@@ -2282,19 +2311,8 @@ fn grid_object_margin(
             _ => {}
         }
     }
-    // d2graph `GetModifierElementAdjustments`: a 3D hexagon's dy is the Go
-    // integer constant expression THREE_DEE_OFFSET / 2, which is 7.
-    if node.is_3d {
-        margin.right += 15.0;
-        margin.top += if node.shape == d2_rs_core::ShapeKind::Hexagon {
-            7.0
-        } else {
-            15.0
-        };
-    } else if node.is_multiple {
-        margin.right += 10.0;
-        margin.top += 10.0;
-    }
+    margin.right += dx;
+    margin.top += dy;
     margin
 }
 
@@ -2460,6 +2478,105 @@ fn reserve_border_half(space: &mut Insets, position: LabelPosition, width: f64, 
         | LabelPosition::BorderRightMiddle
         | LabelPosition::BorderRightBottom => space.right = space.right.max(width / 2.0),
         _ => {}
+    }
+}
+fn modifier_element_adjustments(node: &d2_rs_core::Node) -> (f64, f64) {
+    // d2graph `GetModifierElementAdjustments`. A 3D hexagon's dy is the Go
+    // integer constant expression THREE_DEE_OFFSET / 2, which is 7.
+    if node.is_3d {
+        let dy = if node.shape == d2_rs_core::ShapeKind::Hexagon {
+            7.0
+        } else {
+            15.0
+        };
+        (15.0, dy)
+    } else if node.is_multiple {
+        (10.0, 10.0)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn is_border_label(position: LabelPosition) -> bool {
+    matches!(
+        position,
+        LabelPosition::BorderTopLeft
+            | LabelPosition::BorderTopCenter
+            | LabelPosition::BorderTopRight
+            | LabelPosition::BorderLeftTop
+            | LabelPosition::BorderLeftMiddle
+            | LabelPosition::BorderLeftBottom
+            | LabelPosition::BorderRightTop
+            | LabelPosition::BorderRightMiddle
+            | LabelPosition::BorderRightBottom
+            | LabelPosition::BorderBottomLeft
+            | LabelPosition::BorderBottomCenter
+            | LabelPosition::BorderBottomRight
+    )
+}
+
+/// lib/label `GetPointOnBox` for a border position on a box whose top-left is
+/// the origin. `width` and `height` already include one `PADDING`, as
+/// `GetMargin` passes them.
+fn border_point_on_origin_box(
+    position: LabelPosition,
+    outline: Size,
+    padding: f64,
+    width: f64,
+    height: f64,
+) -> Point {
+    let center_x = outline.width / 2.0;
+    let center_y = outline.height / 2.0;
+    match position {
+        LabelPosition::BorderTopLeft => Point {
+            x: padding,
+            y: -height / 2.0,
+        },
+        LabelPosition::BorderTopCenter => Point {
+            x: center_x - width / 2.0,
+            y: -height / 2.0,
+        },
+        LabelPosition::BorderTopRight => Point {
+            x: outline.width - width - padding,
+            y: -height / 2.0,
+        },
+        LabelPosition::BorderLeftTop => Point {
+            x: -width / 2.0,
+            y: padding,
+        },
+        LabelPosition::BorderLeftMiddle => Point {
+            x: -width / 2.0,
+            y: center_y - height / 2.0,
+        },
+        LabelPosition::BorderLeftBottom => Point {
+            x: -width / 2.0,
+            y: outline.height - height - padding,
+        },
+        LabelPosition::BorderRightTop => Point {
+            x: outline.width - width / 2.0,
+            y: padding,
+        },
+        LabelPosition::BorderRightMiddle => Point {
+            x: outline.width - width / 2.0,
+            y: center_y - height / 2.0,
+        },
+        LabelPosition::BorderRightBottom => Point {
+            x: outline.width - width / 2.0,
+            y: outline.height - height - padding,
+        },
+        LabelPosition::BorderBottomLeft => Point {
+            x: padding,
+            y: outline.height - height / 2.0,
+        },
+        LabelPosition::BorderBottomCenter => Point {
+            x: center_x - width / 2.0,
+            y: outline.height - height / 2.0,
+        },
+        LabelPosition::BorderBottomRight => Point {
+            x: outline.width - width - padding,
+            y: outline.height - height / 2.0,
+        },
+        _ => Point::default(),
     }
 }
 
@@ -4085,6 +4202,69 @@ mod tests {
         NodeLabelState, Point, Rect, Score, ShapeKind, Size,
     };
     use std::collections::BTreeMap;
+    #[test]
+    fn border_decorations_reserve_get_margin_protrusion() {
+        let size = Size {
+            width: 140.0,
+            height: 60.0,
+        };
+        let mut node = Node::new("a", size);
+        node.label_size = Some(Size {
+            width: 70.0,
+            height: 20.0,
+        });
+        let margin =
+            super::grid_object_margin(&node, true, LabelPosition::BorderRightMiddle, None, size);
+        assert_eq!(margin.right.to_bits(), 37.5f64.to_bits());
+        assert_eq!(margin.left.to_bits(), 0.0f64.to_bits());
+        assert_eq!(margin.top.to_bits(), 0.0f64.to_bits());
+        assert_eq!(margin.bottom.to_bits(), 0.0f64.to_bits());
+
+        let margin =
+            super::grid_object_margin(&node, true, LabelPosition::BorderTopLeft, None, size);
+        assert_eq!(margin.top.to_bits(), 12.5f64.to_bits());
+        assert_eq!(margin.left.to_bits(), 0.0f64.to_bits());
+        assert_eq!(margin.right.to_bits(), 0.0f64.to_bits());
+
+        node.is_3d = true;
+        let margin =
+            super::grid_object_margin(&node, true, LabelPosition::BorderRightMiddle, None, size);
+        assert_eq!(margin.right.to_bits(), 52.5f64.to_bits());
+        assert_eq!(margin.top.to_bits(), 15.0f64.to_bits());
+
+        node.shape = ShapeKind::Hexagon;
+        let margin =
+            super::grid_object_margin(&node, true, LabelPosition::BorderTopCenter, None, size);
+        assert_eq!(margin.top.to_bits(), 19.5f64.to_bits());
+        assert_eq!(margin.right.to_bits(), 15.0f64.to_bits());
+
+        let mut icon = Node::new("i", size);
+        icon.has_icon = true;
+        let margin = super::grid_object_margin(
+            &icon,
+            false,
+            LabelPosition::Unset,
+            Some(LabelPosition::BorderLeftMiddle),
+            size,
+        );
+        assert_eq!(margin.left.to_bits(), 32.0f64.to_bits());
+        assert_eq!(margin.right.to_bits(), 0.0f64.to_bits());
+
+        let mut labeled = Node::new("o", size);
+        labeled.label_size = Some(Size {
+            width: 70.0,
+            height: 20.0,
+        });
+        let outside = super::grid_object_margin(
+            &labeled,
+            true,
+            LabelPosition::OutsideRightMiddle,
+            None,
+            size,
+        );
+        assert_eq!(outside.right.to_bits(), 75.0f64.to_bits());
+        assert_eq!(outside.left.to_bits(), 0.0f64.to_bits());
+    }
 
     #[test]
     fn fixed_grid_edge_labels_are_centered_in_both_axis_modes() {
@@ -4975,6 +5155,9 @@ mod tests {
         let mut padding = d2_rs_core::Insets::uniform(0.0);
         super::reserve_border_half(&mut padding, LabelPosition::BorderLeftMiddle, 30.0, 10.0);
         assert_eq!((padding.left, padding.top), (15.0, 0.0));
+        let c4_shift = grid_shape_shift(ShapeKind::C4Person, size(158.0, 237.0), size(40.0, 160.0));
+        assert_eq!(c4_shift.x.to_bits(), 0x404d7fffffffffff);
+        assert!(c4_shift.x < 59.0);
     }
 
     #[test]

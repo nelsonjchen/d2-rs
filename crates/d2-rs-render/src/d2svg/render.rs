@@ -1251,7 +1251,7 @@ pub(crate) fn draw_connection(
             write!(
                 w,
                 r#"<image href="{}" x="{}" y="{}" width="{DEFAULT_ICON_SIZE}" height="{DEFAULT_ICON_SIZE}"{clip} />"#,
-                super::classtable::html_escape(&crate::target::url(icon)),
+                super::markup::escape_attribute(crate::target::url(icon)),
                 format_float(position.x),
                 format_float(position.y)
             )
@@ -1363,7 +1363,12 @@ pub(crate) fn draw_connection(
     if !c.label.is_empty() && !c.language.is_empty() {
         let rich_label_link = !c.link.is_empty();
         if rich_label_link {
-            write!(w, r#"<a href="{}" xlink:href="{0}">"#, escape_text(&c.link)).unwrap();
+            write!(
+                w,
+                r#"<a href="{}" xlink:href="{0}">"#,
+                super::markup::escape_attribute(&c.link)
+            )
+            .unwrap();
         }
         match c.language.as_str() {
             "latex" => super::latex::connection_label(w, c, label_tl, theme)?,
@@ -1393,7 +1398,12 @@ pub(crate) fn draw_connection(
         let mut progress = c.underline_progress.map(|value| value.0);
         if !c.link.is_empty() {
             text.class_name += " text-underline text-link";
-            write!(w, r#"<a href="{}" xlink:href="{0}">"#, escape_text(&c.link)).unwrap();
+            write!(
+                w,
+                r#"<a href="{}" xlink:href="{0}">"#,
+                super::markup::escape_attribute(&c.link)
+            )
+            .unwrap();
             progress = None;
         } else {
             text.fill = c.get_font_color();
@@ -1699,7 +1709,12 @@ pub(crate) fn draw_shape(
     let mut label_mask = String::new();
     let mut closing_tag = "</g>".to_owned();
     if !s.link.is_empty() {
-        write!(w, r#"<a href="{}" xlink:href="{0}">"#, escape_text(&s.link)).unwrap();
+        write!(
+            w,
+            r#"<a href="{}" xlink:href="{0}">"#,
+            super::markup::escape_attribute(&s.link)
+        )
+        .unwrap();
         closing_tag += "</a>";
     }
     if s.motion_clip.is_some() {
@@ -2003,7 +2018,7 @@ pub(crate) fn draw_shape(
         write!(
             w,
             r#"<image href="{}" x="{}" y="{}" width="{size}" height="{size}"{clip} />"#,
-            super::classtable::html_escape(&crate::target::url(icon)),
+            super::markup::escape_attribute(crate::target::url(icon)),
             format_float(tl.x),
             format_float(tl.y)
         )

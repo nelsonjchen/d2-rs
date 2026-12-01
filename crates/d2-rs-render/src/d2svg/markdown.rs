@@ -290,38 +290,10 @@ fn md_float(v: f64) -> String {
     format!("{v:.3}")
 }
 
-/// textmeasure.SafeMarkdownLink.
+/// textmeasure.SafeMarkdownLink. The shared classifier unescapes HTML
+/// entities and percent-decodes, up to 8 passes, before Goldmark's check.
 fn safe_markdown_link(link: &str) -> &str {
-    let link = link.trim();
-    if link.is_empty() {
-        return "";
-    }
-    let normalized: String = link
-        .chars()
-        .filter(|&r| !r.is_control() && !r.is_whitespace())
-        .collect();
-    if is_dangerous_url(normalized.as_bytes()) {
-        return "";
-    }
-    link
-}
-
-/// goldmark renderer/html.IsDangerousURL.
-fn is_dangerous_url(url: &[u8]) -> bool {
-    let has_prefix = |s: &[u8], prefix: &[u8]| {
-        s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
-    };
-    if has_prefix(url, b"data:image/") && url.len() >= 11 {
-        let v = &url[11..];
-        return !(has_prefix(v, b"png;")
-            || has_prefix(v, b"gif;")
-            || has_prefix(v, b"jpeg;")
-            || has_prefix(v, b"webp;"));
-    }
-    has_prefix(url, b"javascript:")
-        || has_prefix(url, b"vbscript:")
-        || has_prefix(url, b"file:")
-        || has_prefix(url, b"data:")
+    d2_rs_text::markdown::link_safety::safe_markdown_link(link)
 }
 
 /// MarkdownLayout.SVG with d2svg's role paints and the default font classes.
@@ -569,6 +541,18 @@ mod tests {
             safe_markdown_link(" https://d2lang.com "),
             "https://d2lang.com"
         );
+        assert_eq!(safe_markdown_link("j&#x61;vascript:alert(1)"), "");
+        assert_eq!(safe_markdown_link("java%0Ascript:alert(1)"), "");
+        assert_eq!(safe_markdown_link("java%250Ascript:alert(1)"), "");
+        for label in [
+            "[click](j&#x61;vascript:alert(1))",
+            "[click](java%0Ascript:alert(1))",
+            "[click](java%250Ascript:alert(1))",
+        ] {
+            let (_, svg) = render(label, 16, 80, 24);
+            assert!(!svg.contains("<a "), "{label}");
+            assert!(svg.contains(">click<"), "{label}");
+        }
     }
 
     #[test]

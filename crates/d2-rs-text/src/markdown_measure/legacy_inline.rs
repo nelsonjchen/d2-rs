@@ -254,6 +254,24 @@ impl MarkdownMeasurer<'_> {
                 | "img"
                 | "br"
         ) {
+            // html.Parse puts these in <head>. The measurement wrapper keeps
+            // Goldmark's raw HTML in document order, so they must not abort
+            // the body ruler or contribute width.
+            if matches!(
+                tag,
+                "script"
+                    | "style"
+                    | "title"
+                    | "meta"
+                    | "link"
+                    | "base"
+                    | "basefont"
+                    | "bgsound"
+                    | "noscript"
+                    | "noframes"
+            ) {
+                return Some(Size::default());
+            }
             return None;
         }
         match tag {

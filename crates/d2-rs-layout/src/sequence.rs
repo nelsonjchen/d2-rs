@@ -39,6 +39,19 @@ pub const SPAN_MESSAGE_PAD: f64 = 10.0;
 /// Extra vertical room reserved for a labeled edge group.
 pub const EDGE_GROUP_LABEL_PADDING: f64 = 20.0;
 
+/// `sequence_diagram.go:132-140` scales person, oval, square, and circle.
+/// DSL `square` lowers to `RealSquare`, not the GraphJSON `Square` carrier.
+fn actor_scales_to_min_width(shape: d2_rs_core::ShapeKind) -> bool {
+    matches!(
+        shape,
+        d2_rs_core::ShapeKind::Person
+            | d2_rs_core::ShapeKind::Oval
+            | d2_rs_core::ShapeKind::Square
+            | d2_rs_core::ShapeKind::Circle
+            | d2_rs_core::ShapeKind::RealSquare
+    )
+}
+
 /// Lays out a marked sequence-diagram scope with stable actor and message
 /// ordering.
 ///
@@ -783,13 +796,7 @@ fn layout_inner(
         let mut width = size.width;
         let mut height = size.height;
         if width < MIN_ACTOR_WIDTH {
-            if matches!(
-                actor.shape,
-                d2_rs_core::ShapeKind::Person
-                    | d2_rs_core::ShapeKind::Oval
-                    | d2_rs_core::ShapeKind::Square
-                    | d2_rs_core::ShapeKind::Circle
-            ) {
+            if actor_scales_to_min_width(actor.shape) {
                 let factor = MIN_ACTOR_WIDTH / width.max(1.0);
                 height *= factor;
             }
@@ -864,14 +871,8 @@ fn layout_inner(
         let actor = graph.node(actor_id).expect("actor exists");
         let actor_size = actor_sizes[&actor_id];
         let width = actor_widths[&actor_id];
-        let height = if actor_size.width < MIN_ACTOR_WIDTH
-            && matches!(
-                actor.shape,
-                d2_rs_core::ShapeKind::Person
-                    | d2_rs_core::ShapeKind::Oval
-                    | d2_rs_core::ShapeKind::Square
-                    | d2_rs_core::ShapeKind::Circle
-            ) {
+        let height = if actor_size.width < MIN_ACTOR_WIDTH && actor_scales_to_min_width(actor.shape)
+        {
             actor_size.height * (MIN_ACTOR_WIDTH / actor_size.width.max(1.0))
         } else {
             actor_size.height
@@ -2394,7 +2395,7 @@ fn validate(graph: &Graph) -> Result<(), LayoutError> {
 #[cfg(test)]
 mod tests {
     use super::{EngineKind, MIN_SPAN_HEIGHT, SPAN_BASE_WIDTH, layout, layout_scope};
-    use d2_rs_core::{Edge, EdgeId, Graph, LabelPosition, LayoutOptions, Node, Size};
+    use d2_rs_core::{Edge, EdgeId, Graph, LabelPosition, LayoutOptions, Node, ShapeKind, Size};
 
     #[test]
     fn empty_sequence_descendants_participate_in_note_and_span_layout() {
@@ -3125,6 +3126,63 @@ mod tests {
             assert_eq!(result.boxes[&second].origin.x, expected_second_x);
             assert_eq!(result.boxes[&second].size.width, 100.0);
         }
+    }
+
+    #[test]
+    fn square_actor_scales_height_with_minimum_width() {
+        // sequence_diagram.go:132-140. A 40x40 DSL square becomes 100x100;
+        // a rectangle of the same size only widens. Bottoms share a baseline.
+        let mut graph = Graph::default();
+        let root = graph.add_node(Node::new(
+            "sequence",
+            Size {
+                width: 1.0,
+                height: 1.0,
+            },
+        ));
+        graph.set_sequence_diagram(root, true);
+        let mut square = Node::new(
+            "a",
+            Size {
+                width: 40.0,
+                height: 40.0,
+            },
+        );
+        square.shape = ShapeKind::RealSquare;
+        square.parent = Some(root);
+        let square = graph.add_node(square);
+        let mut plain = Node::new(
+            "b",
+            Size {
+                width: 40.0,
+                height: 40.0,
+            },
+        );
+        plain.parent = Some(root);
+        let plain = graph.add_node(plain);
+        graph.add_edge(Edge {
+            source: square,
+            target: plain,
+        });
+        let result = layout(&graph, &LayoutOptions::default()).unwrap();
+        assert_eq!(
+            result.boxes[&square].size,
+            Size {
+                width: 100.0,
+                height: 100.0,
+            }
+        );
+        assert_eq!(
+            result.boxes[&plain].size,
+            Size {
+                width: 100.0,
+                height: 40.0,
+            }
+        );
+        assert_eq!(
+            result.boxes[&square].bottom(),
+            result.boxes[&plain].bottom()
+        );
     }
 
     #[test]

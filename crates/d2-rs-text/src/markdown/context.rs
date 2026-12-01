@@ -137,6 +137,7 @@ impl Context {
                     blank_previous_lines,
                     ..
                 } => *blank_previous_lines,
+                NodeKind::ReferenceDefinition(definition) => definition.blank_previous_lines,
                 _ => false,
             }
     }
@@ -160,6 +161,9 @@ impl Context {
                 blank_previous_lines,
                 ..
             } => *blank_previous_lines = blank,
+            NodeKind::ReferenceDefinition(definition) => {
+                definition.blank_previous_lines = blank;
+            }
             _ => (),
         }
     }

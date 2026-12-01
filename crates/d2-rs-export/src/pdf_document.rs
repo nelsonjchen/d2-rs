@@ -385,9 +385,10 @@ pub(super) fn encode(
         previous_draw = draw_color;
         let mut dictionary = format!(
             "<</Type /Page\n/Parent 1 0 R\n/MediaBox [0 0 {width:.2} {height:.2}]\n/Resources 2 0 R\n"
-        );
+        )
+        .into_bytes();
         if !annotations[i].is_empty() {
-            dictionary.push_str("/Annots [");
+            dictionary.extend_from_slice(b"/Annots [");
             for annotation in &annotations[i] {
                 let (x0, x1, y0, y1) = if annotation.header {
                     let r = annotation.rect;
@@ -406,26 +407,36 @@ pub(super) fn encode(
                         iy + ih - (r.origin.y + r.size.height).ceil(),
                     )
                 };
-                dictionary.push_str(&format!("<</Type /Annot /Subtype /Link /Rect [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] /Border [0 0 0] "));
+                dictionary.extend_from_slice(
+                    format!("<</Type /Annot /Subtype /Link /Rect [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] /Border [0 0 0] ")
+                        .as_bytes(),
+                );
                 match &annotation.destination {
-                    PdfAnnotationDestination::Page(target) => dictionary.push_str(&format!(
-                        "/Dest [{} 0 R /XYZ 0 {:.2} null]>>",
-                        3 + 2 * target,
-                        sizes[*target].1
-                    )),
-                    PdfAnnotationDestination::Uri(uri) => dictionary.push_str(&format!(
-                        "/A <</S /URI /URI {}>>>>",
-                        super::pdf_literal(uri)
-                    )),
+                    PdfAnnotationDestination::Page(target) => dictionary.extend_from_slice(
+                        format!(
+                            "/Dest [{} 0 R /XYZ 0 {:.2} null]>>",
+                            3 + 2 * target,
+                            sizes[*target].1
+                        )
+                        .as_bytes(),
+                    ),
+                    // gofpdf LinkString writes textstring bytes (fpdf.go:4311).
+                    // Non-ASCII stays raw; only \, (, ), and CR are escaped.
+                    PdfAnnotationDestination::Uri(uri) => {
+                        dictionary.extend_from_slice(b"/A <</S /URI /URI ");
+                        dictionary.extend_from_slice(&literal_bytes(uri.as_bytes()));
+                        dictionary.extend_from_slice(b">>>>");
+                    }
                 }
             }
-            dictionary.push_str("]\n");
+            dictionary.extend_from_slice(b"]\n");
         }
         if transparent {
-            dictionary.push_str("/Group <</Type /Group /S /Transparency /CS /DeviceRGB>>\n");
+            dictionary
+                .extend_from_slice(b"/Group <</Type /Group /S /Transparency /CS /DeviceRGB>>\n");
         }
-        dictionary.push_str(&format!("/Contents {} 0 R>>", 4 + 2 * i));
-        push_pdf_object_at(&mut pdf, &mut offsets, 3 + 2 * i, dictionary.as_bytes());
+        dictionary.extend_from_slice(format!("/Contents {} 0 R>>", 4 + 2 * i).as_bytes());
+        push_pdf_object_at(&mut pdf, &mut offsets, 3 + 2 * i, &dictionary);
         let compressed = d2_rs_goflate::zlib_compress(&content, 1);
         let mut body = format!(
             "<</Filter /FlateDecode /Length {}>>\nstream\n",
@@ -1019,5 +1030,45 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn unicode_uri_keeps_gofpdf_raw_bytes() {
+        use d2_rs_core::{Point, Rect, Size};
+        let page = super::super::PdfRasterPage {
+            width: 1,
+            height: 1,
+            rgb: vec![0, 0, 0],
+            alpha: None,
+            rgb_png_idat: None,
+            streams: None,
+        };
+        let annotations = vec![vec![super::super::PdfAnnotation {
+            rect: Rect {
+                origin: Point { x: 1.0, y: 2.0 },
+                size: Size {
+                    width: 3.0,
+                    height: 4.0,
+                },
+            },
+            destination: super::super::PdfAnnotationDestination::Uri(
+                "https://example.com/詳細".into(),
+            ),
+            header: false,
+        }]];
+        let pdf = super::encode(
+            &[page],
+            &annotations,
+            &[vec!["root".into()]],
+            false,
+            true,
+            &[],
+            "D:20000102030405",
+        )
+        .unwrap();
+        let needle = b"/URI (https://example.com/\xe8\xa9\xb3\xe7\xb4\xb0)";
+        assert!(
+            pdf.windows(needle.len()).any(|window| window == needle),
+            "URI literal must keep the UTF-8 bytes gofpdf writes"
+        );
     }
 }
