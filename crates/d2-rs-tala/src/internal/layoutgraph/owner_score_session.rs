@@ -698,6 +698,10 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
         self.session
     }
 
+    pub(super) fn session_ref(&self) -> &OwnerScoreSession<'owner> {
+        self.session
+    }
+
     pub(super) fn move_abs(
         &mut self,
         point: Point,

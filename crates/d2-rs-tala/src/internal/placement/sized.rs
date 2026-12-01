@@ -1872,6 +1872,20 @@ impl<'a> SizedOptimizer<'a> {
             record_current = false;
             self.current = None;
         }
+        let counted_occupancy_scan = if reuse_frame_validation {
+            movement.as_ref().and_then(|movement| {
+                let session = movement.session_ref();
+                let canonical = session.canonical_node(node).ok()?;
+                self.spatial_index.prepare_counted_move(
+                    session.owner(),
+                    session.current_view(),
+                    canonical,
+                    movement.captured_nodes(),
+                )
+            })
+        } else {
+            None
+        };
         for point_index in 0..points.len() {
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(SizedMovePosition);
@@ -1896,18 +1910,21 @@ impl<'a> SizedOptimizer<'a> {
                 let guard = owner_guard
                     .as_deref_mut()
                     .expect("owner candidate movement guard");
-                // optimizer_move.go: a leaf's check is answered from the
-                // closest-unoccupied search's table and memo, its units
-                // charged with one add; a rejected add leaves the guard
-                // unchanged and the stepped check runs from that state.
-                let counted = self.spatial_index.counted_can_move(
-                    session.owner(),
-                    receiver,
-                    canonical,
-                    point,
-                    self.cell_size,
-                    reuse_frame_validation,
-                );
+                // A prepared scan retains the search's point answers and
+                // the exact work for either indexed or live occupancy.
+                let counted = counted_occupancy_scan.and_then(|full_scan| {
+                    self.spatial_index.counted_can_move(
+                        session.owner(),
+                        canonical,
+                        point,
+                        self.cell_size,
+                        full_scan,
+                    )
+                });
+                #[cfg(feature = "diagnostic-traces")]
+                if counted_occupancy_scan == Some(true) && counted.is_some() {
+                    crate::internal::call_counts::count!(SizedMoveCountedDescendantPosition);
+                }
                 #[allow(unused_mut)]
                 let mut verified = None;
                 #[cfg(feature = "diagnostic-traces")]

@@ -85,7 +85,30 @@ pub(super) struct UnoccupiedScratch {
 struct PointAnswer {
     units: u64,
     exceptions: u16,
-    occupied: bool,
+    blocker: PointBlocker,
+}
+
+/// Zero means open, and the maximum value means an overlap. An exact
+/// occupant stores its one-based member ordinal, which is also the number
+/// of steps a live occupancy scan takes to reach it.
+#[derive(Clone, Copy, Debug, Default)]
+struct PointBlocker(u16);
+
+impl PointBlocker {
+    const OPEN: Self = Self(0);
+    const OVERLAP: Self = Self(u16::MAX);
+
+    fn occupied(self) -> bool {
+        self.0 != 0
+    }
+
+    fn movement_units(self, units: u64, full_scan_count: Option<usize>) -> u64 {
+        match full_scan_count {
+            None => units,
+            Some(count) if self.0 == 0 || self.0 == u16::MAX => (count as u64) + units - 1,
+            Some(_) => u64::from(self.0),
+        }
+    }
 }
 
 struct OccupancyLookup<'a> {
@@ -115,7 +138,7 @@ struct PointCell {
     units: u32,
     generation: u32,
     exceptions: u16,
-    occupied: bool,
+    blocker: PointBlocker,
 }
 
 /// optimizer_unoccupied.go optimizerPointGrid: a dense memo over a window of
@@ -282,7 +305,7 @@ impl CountedWalk<'_> {
             },
         )?;
         self.units += answer.units + u64::from(answer.exceptions);
-        Some(answer.occupied)
+        Some(answer.blocker.occupied())
     }
 
     /// find_unoccupied without the guard.
@@ -463,7 +486,7 @@ impl UnoccupiedScratch {
                 return Some(PointAnswer {
                     units: u64::from(known.units),
                     exceptions: known.exceptions,
-                    occupied: known.occupied,
+                    blocker: known.blocker,
                 });
             }
             let answer = self.evaluate(owner, node, occupancy, point, key(point))?;
@@ -472,7 +495,7 @@ impl UnoccupiedScratch {
                     units,
                     generation,
                     exceptions: answer.exceptions,
-                    occupied: answer.occupied,
+                    blocker: answer.blocker,
                 };
             }
             return Some(answer);
@@ -497,16 +520,20 @@ impl UnoccupiedScratch {
         let mut answer = PointAnswer {
             units: 1,
             exceptions: 0,
-            occupied: false,
+            blocker: PointBlocker::OPEN,
         };
         if let Some(entry) = occupancy
             .slots
             .get(&point_key)
             .filter(|entry| entry.generation == occupancy.generation)
         {
-            answer.occupied = true;
-            // A stale occupancy entry is an error in the stepped check.
-            return (entry.graph_index < occupancy.node_count).then_some(answer);
+            // A stale index is an error in the stepped check. Build bounds
+            // the member count to 10,000.
+            if entry.graph_index >= occupancy.node_count {
+                return None;
+            }
+            answer.blocker = PointBlocker((entry.graph_index + 1) as u16);
+            return Some(answer);
         }
         let right = point.x + self.size.width;
         let bottom = point.y + self.size.height;
@@ -543,7 +570,7 @@ impl UnoccupiedScratch {
                 && point.y < entry.bottom + delta
                 && bottom + delta > entry.position.y
             {
-                answer.occupied = true;
+                answer.blocker = PointBlocker::OVERLAP;
                 break;
             }
         }
@@ -650,52 +677,79 @@ impl OptimizerSpatialIndex {
 }
 
 impl OptimizerSpatialIndex {
-    /// optimizer_unoccupied.go canMove: can_move for a leaf from the scan
-    /// table the closest-unoccupied search left for it (or prepared now),
-    /// with the units the stepped check charges. None where the stepped
-    /// check must run (a path the table does not model).
-    pub(super) fn counted_can_move(
+    /// Prepare once for the candidate sweep. Go reuses the scan table for
+    /// descendant moves if the movement's other nodes are outside the
+    /// receiver. The returned flag selects the live occupancy scan's units.
+    pub(super) fn prepare_counted_move(
         &mut self,
         owner: &ArenaGraph,
         receiver: OwnerGraphId,
         node: NodeId,
-        point: Point,
-        cell: f64,
-        stable: bool,
-    ) -> Option<(bool, u64)> {
-        if !stable
-            || owner.topology_node_owner(node) != Some(receiver)
+        mut moved: impl Iterator<Item = NodeId>,
+    ) -> Option<bool> {
+        if owner.topology_node_owner(node) != Some(receiver)
             || self.graph != owner.topology_arena_id().map(|arena| (arena, receiver))
             || !self.occupancy_usable
             || self.spatial_usable
-            || !point.x.is_finite()
-            || !point.y.is_finite()
         {
             return None;
         }
-        if owner.position(node) == Some(point) {
-            return Some((true, 0));
-        }
-        // can_move's live scan for nodes that move descendants.
-        if owner.nodes[node.0 as usize].is_container
+        let full_occupancy_scan = owner.nodes[node.0 as usize].is_container
             || owner.owner_is_cluster_vessel(node)
-            || !owner
+            || owner
                 .owner_graph_group_entry(
                     receiver,
                     super::owner_groups::OwnerGroupKind::Sequence,
                     Some(node),
                 )
-                .is_ok_and(|entry| entry.flatten().is_none())
+                .ok()?
+                .flatten()
+                .is_some();
+        let scratch = &mut self.unoccupied;
+        if scratch.prepared != Some((node, receiver, self.generation))
+            && !scratch.build(owner, receiver, node, self.node_count)
         {
             return None;
         }
-        let scratch = &mut self.unoccupied;
-        if scratch.prepared != Some((node, receiver, self.generation)) {
-            if !scratch.build(owner, receiver, node, self.node_count) {
-                return None;
-            }
-            scratch.prepared = Some((node, receiver, self.generation));
+        // A move can change the scan's inputs. Only the immediately
+        // preceding search may offer its prepared table to a sweep.
+        scratch.prepared = None;
+        if full_occupancy_scan
+            && moved.any(|moved| {
+                let allocation = owner.owner_bound_point_allocation(moved);
+                if moved == node && allocation.is_none() {
+                    return false;
+                }
+                scratch.entries.iter().any(|entry| {
+                    entry.node != node
+                        && (entry.node == moved
+                            || allocation.is_some_and(|allocation| {
+                                owner.owner_bound_point_allocation(entry.node) == Some(allocation)
+                            }))
+                })
+            })
+        {
+            return None;
         }
+        Some(full_occupancy_scan)
+    }
+
+    /// Answer a proposal using the table admitted for the current sweep.
+    pub(super) fn counted_can_move(
+        &mut self,
+        owner: &ArenaGraph,
+        node: NodeId,
+        point: Point,
+        cell: f64,
+        full_occupancy_scan: bool,
+    ) -> Option<(bool, u64)> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        if owner.position(node) == Some(point) {
+            return Some((true, 0));
+        }
+        let scratch = &mut self.unoccupied;
         // Recover lattice coordinates only for an exact rounded point.
         // Anything else uses the same normalized bit key as occupancy.
         let mut lattice = Point {
@@ -721,7 +775,11 @@ impl OptimizerSpatialIndex {
             node_count: self.node_count,
         };
         let answer = scratch.point_answer(owner, node, &occupancy, point, lattice)?;
-        Some((!answer.occupied, answer.units))
+        let units = answer.blocker.movement_units(
+            answer.units,
+            full_occupancy_scan.then_some(self.node_count),
+        );
+        Some((!answer.blocker.occupied(), units))
     }
 }
 
@@ -901,17 +959,21 @@ mod unoccupied_tests {
                     x: (grid.base_x + x) as f64 * cell,
                     y: (grid.base_y + y) as f64 * cell,
                 };
-                (point, !entry.occupied, u64::from(entry.units))
+                (point, !entry.blocker.occupied(), u64::from(entry.units))
             })
             .collect::<Vec<_>>();
         assert!(points.iter().any(|&(_, allowed, _)| allowed));
         assert!(points.iter().any(|&(_, allowed, _)| !allowed));
 
+        assert_eq!(
+            index.prepare_counted_move(&owner, receiver, node, [node].into_iter()),
+            Some(false),
+        );
         // Compare occupied and open proposals that already have a search
         // charge including the self exception. The move omits that charge.
         for (point, allowed, units) in points {
             assert_eq!(
-                index.counted_can_move(&owner, receiver, node, point, cell, true),
+                index.counted_can_move(&owner, node, point, cell, false),
                 Some((allowed, units)),
             );
             let before = guard.used();
@@ -923,5 +985,65 @@ mod unoccupied_tests {
             );
             assert_eq!(guard.used() - before, units);
         }
+    }
+
+    #[test]
+    fn counted_container_charges_live_occupancy_scan() {
+        let context = SearchContext {
+            stable: true,
+            polls: Cell::new(0),
+        };
+        let mut owner = crowded();
+        let mut index = OptimizerSpatialIndex::default();
+        let mut guard = OptimizationWorkGuard::new(Some(&context), "unoccupied", u64::MAX).unwrap();
+        let receiver = OwnerGraphId(0);
+        let node = NodeId(0);
+        let sibling = NodeId(5);
+        let child = NodeId(11);
+        owner.nodes[node.0 as usize].is_container = true;
+        index.rebuild(&mut owner, receiver, &mut guard).unwrap();
+        assert_eq!(
+            index.prepare_counted_move(&owner, receiver, node, [node, child].into_iter()),
+            None,
+        );
+        // The same captured child may move when it belongs to an inner
+        // scope rather than the receiver's scan.
+        owner.set_owner_graph_members(receiver, (0..11).map(NodeId).collect(), vec![]).unwrap();
+        index.rebuild(&mut owner, receiver, &mut guard).unwrap();
+        assert_eq!(
+            index.prepare_counted_move(&owner, receiver, node, [node, child].into_iter()),
+            Some(true),
+        );
+        owner.set_position(node, Point { x: -100., y: 0. });
+        owner.set_position(child, Point { x: -70., y: 0. });
+        for (point, allowed) in [
+            (owner.position(node).unwrap(), true),
+            (owner.position(sibling).unwrap(), false),
+            (Point { x: 50., y: 40. }, false),
+            (Point { x: 310., y: 300. }, true),
+        ] {
+            let before = guard.used();
+            assert_eq!(
+                index
+                    .can_move(&mut owner, receiver, Some(node), Some(&point), &mut guard)
+                    .unwrap(),
+                allowed,
+            );
+            assert_eq!(
+                index.counted_can_move(&owner, node, point, 10., true),
+                Some((allowed, guard.used() - before)),
+            );
+        }
+
+        // A moved child can also mutate a receiver member through a shared
+        // TopLeft allocation.
+        let shared = owner.allocate_owner_node_point(owner.position(sibling));
+        owner.bind_owner_node_point(sibling, shared.clone()).unwrap();
+        owner.bind_owner_node_point(child, shared).unwrap();
+        index.rebuild(&mut owner, receiver, &mut guard).unwrap();
+        assert_eq!(
+            index.prepare_counted_move(&owner, receiver, node, [node, child].into_iter()),
+            None,
+        );
     }
 }
