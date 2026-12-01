@@ -4,6 +4,7 @@
 
 //! Two facing panels composed into parallel rows, from handoffs.go and
 //! hierarchy/handoffs.go (v0.10.0).
+use super::routing::paint::{node_style, number_or_unset};
 use super::{ArenaGraph, Graph, LabelPosition, NodeId, Point, ShapeKind};
 use crate::{Direction, EdgeId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,7 +83,15 @@ pub(super) fn supports_handoffs(input: &Graph) -> bool {
             || node.grid_rows.is_some()
             || node.grid_columns.is_some()
             || input.node_has_language(id)
-            || node.d2_tala_attributes.is_some_and(|attrs| attrs.opacity)
+            || node_style(node, "opacity").map_or_else(
+                || node.d2_tala_attributes.is_some_and(|attrs| attrs.opacity),
+                |value| {
+                    std::str::from_utf8(value)
+                        .ok()
+                        .and_then(d2_rs_core::parse_d2_float)
+                        != Some(1.0)
+                },
+            )
         {
             return false;
         }
@@ -99,7 +108,10 @@ pub(super) fn supports_handoffs(input: &Graph) -> bool {
             && input
                 .edge_label(id)
                 .is_none_or(|label| label.text.is_empty())
-            && input.edge_style(id).opacity.is_none()
+            && input
+                .edge_styles
+                .get(id.0 as usize)
+                .is_none_or(|style| number_or_unset(style.opacity.as_deref(), 1.0))
     })
 }
 

@@ -2804,6 +2804,44 @@ fn hierarchy_recognition_preserves_distinct_abducted_endpoints() {
 }
 
 #[test]
+fn automatic_hierarchy_retries_when_boundary_flow_makes_it_too_tall() {
+    // D2 v0.10.1 Discovery.build first finds ranks [0, 2, 1, 3, 1, 1],
+    // then accepts the degree-only three-rank layout.
+    let mut input = Graph::default();
+    let nodes = ["a", "b", "c", "d", "e", "f"].map(|id| input.add_node(node(id, 50.0, 30.0)));
+    input.tala_id_overrides = (1..=6).map(Some).collect();
+    let [a, b, c, d, e, f] = nodes;
+    for (source, target) in [
+        (a, c),
+        (c, b),
+        (b, d),
+        (b, c),
+        (a, e),
+        (e, d),
+        (a, f),
+        (f, d),
+    ] {
+        let edge = input.add_edge(Edge { source, target });
+        input.set_edge_arrows(
+            edge,
+            EdgeArrows {
+                source: false,
+                target: true,
+            },
+        );
+    }
+
+    let mut arena = ArenaGraph::from_input(&input);
+    arena.assign_automatic_hierarchies();
+    let levels = nodes.map(|node| {
+        let hierarchy = arena.nodes[node.0 as usize].hierarchy.as_ref().unwrap();
+        assert_eq!(hierarchy.level_count(), 3);
+        hierarchy.level()
+    });
+    assert_eq!(levels, [0, 0, 1, 2, 1, 1]);
+}
+
+#[test]
 fn automatic_hierarchy_density_counts_only_direct_structural_incidences() {
     // Five root nodes in three ranks have a density limit of six. The
     // center's three structural edges still count when it also has loops.

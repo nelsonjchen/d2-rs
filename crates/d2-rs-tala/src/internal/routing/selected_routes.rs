@@ -7,6 +7,7 @@
 //! selected_label_clearance.go, ordinary_detours.go, labeled_lanes.go and
 //! reciprocal_lanes.go. Fan lanes (ordinary_fan_lanes.go) live in
 //! `ordinary_fan_lanes.rs`.
+use super::paint::{CORNER_RADIUS, equivalent_styles, standard_radius, standard_stroke};
 use super::route_stage_guard::{self, RouteAtomicGuard, RouteStageError, RuntimeRouteContext};
 use super::{ArenaGraph, MAX_ROUTE_STAGE_WORK_UNITS, Orientation, RouteStageWork, shortcut};
 use super::{PortSide, ports_with_table_column_count};
@@ -14,8 +15,9 @@ use crate::internal::nodeshape::ports::shape_port_indices;
 use crate::internal::{ArenaEdge, OwnerGraphId, RoutePoints, labels, quality};
 use crate::{EdgeId, LabelPosition, LayoutError, NodeId, Point, Rect, ShapeKind, Size};
 
+mod hierarchy_channels;
+
 const MARKER_PITCH: f64 = 16.0;
-const CORNER_RADIUS: f64 = 10.0;
 const SEGMENT_SPACING_BUFFER: f64 = 40.0;
 const EPSILON: f64 = 1e-6;
 const MIN_ARROWHEAD_CLEARANCE: f64 = 20.0;
@@ -160,7 +162,7 @@ fn arrow(e: &ArenaEdge, target: bool) -> &str {
         .unwrap_or(if enabled { "triangle" } else { "none" })
 }
 
-fn has_arrow(e: &ArenaEdge, target: bool) -> bool {
+pub(in crate::internal) fn has_arrow(e: &ArenaEdge, target: bool) -> bool {
     !matches!(arrow(e, target), "" | "none")
 }
 
@@ -171,11 +173,7 @@ fn has_arrow_to(e: &ArenaEdge, node: NodeId) -> bool {
 
 /// markerClearanceBox; `Err` is Go's unsupported `false`.
 fn marker_box(e: &ArenaEdge, target: bool, tip: Point, next: Point) -> Result<Option<Rect>, ()> {
-    if e.style
-        .stroke_width
-        .as_deref()
-        .is_some_and(|width| width != "2")
-    {
+    if !standard_stroke(e.style.stroke_width.as_deref()) {
         return Err(());
     }
     match arrow(e, target) {
@@ -358,11 +356,11 @@ fn ports_by_orientation(graph: &ArenaGraph, node: NodeId, face: Orientation) -> 
 }
 
 /// labeled_lanes.go routeLabelBox(e, true) on a proposed route.
-fn route_label_box(e: &ArenaEdge, points: &[Point]) -> Option<Rect> {
+fn route_label_box(e: &ArenaEdge, points: &[Point], position: LabelPosition) -> Option<Rect> {
     let label = e.label.as_ref()?;
     let origin = labels::route_label_top_left(
         points,
-        label.position,
+        position,
         label.percentage,
         label.size.width,
         label.size.height,
@@ -383,11 +381,14 @@ fn route_label_box(e: &ArenaEdge, points: &[Point]) -> Option<Rect> {
 
 /// labeled_lanes.go laneBoxes
 fn lane_boxes(e: &ArenaEdge, points: &[Point]) -> Vec<Rect> {
+    lane_boxes_at(e, points, e.label.as_ref().map(|label| label.position))
+}
+
+fn lane_boxes_at(e: &ArenaEdge, points: &[Point], caption: Option<LabelPosition>) -> Vec<Rect> {
     let mut boxes = Vec::new();
-    if e.label
-        .as_ref()
-        .is_some_and(|label| label.position != LabelPosition::Unset)
-        && let Some(rect) = route_label_box(e, points)
+    if let Some(position) = caption
+        && position != LabelPosition::Unset
+        && let Some(rect) = route_label_box(e, points, position)
     {
         boxes.push(rect);
     }
@@ -527,10 +528,7 @@ fn route_obstacles(
         if e.from == e.to
             || e.is_curve
             || !shortcut::orthogonal(&e.route)
-            || e.style
-                .border_radius
-                .as_deref()
-                .is_some_and(|radius| radius != "10")
+            || !standard_radius(e.style.border_radius.as_deref())
         {
             return Ok(None);
         }
@@ -1320,14 +1318,6 @@ fn stable_sort<T: Clone>(
     Ok(())
 }
 
-fn equivalent_styles(a: &ArenaEdge, b: &ArenaEdge) -> bool {
-    a.style.opacity == b.style.opacity
-        && a.style.stroke == b.style.stroke
-        && a.style.stroke_width == b.style.stroke_width
-        && a.style.stroke_dash == b.style.stroke_dash
-        && a.style.animated == b.style.animated
-}
-
 impl Env<'_, '_> {
     /// fanObstacles.refineFace
     fn refine_face(&self, n: NodeId, face: Orientation) -> Result<(), RouteStageError> {
@@ -1358,7 +1348,7 @@ impl Env<'_, '_> {
             if let Some(first) = lanes.first() {
                 let first = &graph.edge_records[first.edge.0 as usize];
                 let toward = |edge: &ArenaEdge| arrow(edge, n != edge.from).to_owned();
-                if toward(e) != toward(first) || !equivalent_styles(e, first) {
+                if toward(e) != toward(first) || !equivalent_styles(&e.style, &first.style) {
                     return Ok(());
                 }
             }
@@ -1631,22 +1621,37 @@ impl Env<'_, '_> {
 struct Ink {
     rect: Rect,
     text: bool,
+    shaft: bool,
 }
 
 fn edge_label_ink(e: &ArenaEdge, p: &[Point]) -> Option<Vec<Ink>> {
-    let mut ink = lane_boxes(e, p)
+    edge_label_ink_at(e, p, e.label.as_ref().map(|label| label.position))
+}
+
+fn edge_label_ink_at(
+    e: &ArenaEdge,
+    p: &[Point],
+    caption: Option<LabelPosition>,
+) -> Option<Vec<Ink>> {
+    let mut ink = lane_boxes_at(e, p, caption)
         .into_iter()
-        .map(|rect| Ink { rect, text: true })
+        .map(|rect| Ink {
+            rect,
+            text: true,
+            shaft: false,
+        })
         .collect::<Vec<_>>();
     for i in 1..p.len() {
         ink.push(Ink {
             rect: strip(p[i - 1], p[i]),
             text: false,
+            shaft: true,
         });
         if let Some(corner) = corner_bounds(p, i) {
             ink.push(Ink {
                 rect: corner,
                 text: false,
+                shaft: false,
             });
         }
     }
@@ -1656,6 +1661,7 @@ fn edge_label_ink(e: &ArenaEdge, p: &[Point]) -> Option<Vec<Ink>> {
             ink.push(Ink {
                 rect: marker,
                 text: false,
+                shaft: false,
             });
         }
     }
@@ -1756,12 +1762,17 @@ fn refine_ordinary_label_routes(graph: &mut ArenaGraph) -> Result<(), LayoutErro
         nodes.push(Ink {
             rect: node_box(graph, n),
             text: false,
+            shaft: false,
         });
         if has_node_label(graph, n)
             && node.label_position != LabelPosition::Unset
             && let Some(rect) = node_text_box(graph, n)
         {
-            nodes.push(Ink { rect, text: true });
+            nodes.push(Ink {
+                rect,
+                text: true,
+                shaft: false,
+            });
             has_labels = has_labels || is_outside(node.label_position);
         }
     }
@@ -1772,7 +1783,7 @@ fn refine_ordinary_label_routes(graph: &mut ArenaGraph) -> Result<(), LayoutErro
             || e.is_curve
             || e.has_table_column()
             || !shortcut::orthogonal(&e.route)
-            || e.style.border_radius.is_some()
+            || !standard_radius(e.style.border_radius.as_deref())
         {
             return crate::internal::check_cancellation();
         }
@@ -2018,8 +2029,8 @@ fn can_refine_labeled_lanes(graph: &ArenaGraph) -> bool {
             || e.is_curve
             || e.has_table_column()
             || (len != 2 && !(reciprocal && len == 4))
-            || e.style.stroke_width.is_some()
-            || e.style.border_radius.is_some()
+            || !standard_stroke(e.style.stroke_width.as_deref())
+            || !standard_radius(e.style.border_radius.as_deref())
         {
             return false;
         }
@@ -2398,13 +2409,14 @@ pub(in crate::internal) fn refine_selected_routes(
             .iter()
             .map(|id| graph.edge_records[id.0 as usize].route.header())
             .collect::<Vec<_>>();
-        let after = quality::inspect_owner(graph, OWNER, &RuntimeRouteContext);
+        let after = quality::inspect_with_terminals(graph, &RuntimeRouteContext);
         restore(graph, &original);
-        let previous = quality::inspect_owner(graph, OWNER, &RuntimeRouteContext);
+        let previous = quality::inspect_with_terminals(graph, &RuntimeRouteContext);
         Ok::<_, LayoutError>(match (after, previous) {
             (Ok(after), Ok(before))
                 if after.crossings <= before.crossings
                     && after.interior_crossings <= before.interior_crossings
+                    && after.hidden_terminals <= before.hidden_terminals
                     && after.route_obstructions <= before.route_obstructions
                     && after.text_occlusions <= before.text_occlusions =>
             {
@@ -2422,7 +2434,11 @@ pub(in crate::internal) fn refine_selected_routes(
         restore(graph, &original);
     }
     crate::internal::check_cancellation()?;
-    Ok(accepted && changed)
+    let mut changed = accepted && changed;
+    if hierarchy {
+        changed |= hierarchy_channels::refine(graph, seed)?;
+    }
+    Ok(changed)
 }
 
 // RefineCrowdedTreeFace (tree_caption_lanes.go, v0.10.0)
@@ -2867,6 +2883,7 @@ mod tests {
         let ink = |x: f64, text: bool| Ink {
             rect: box_at(x, 0.0, 10.0, 10.0),
             text,
+            shaft: false,
         };
         let obstacle = [ink(0.0, false)];
         // Moving a label off an obstacle is one gain.

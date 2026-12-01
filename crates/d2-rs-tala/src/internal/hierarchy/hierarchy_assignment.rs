@@ -398,38 +398,54 @@ impl ArenaGraph {
             .copied()
             .filter(|(from, to, _)| members.contains(from) && members.contains(to))
             .collect::<Vec<_>>();
-        let tie_keys = component
+        let mut tie_keys = component
             .iter()
             .copied()
             .map(|node| (node, self.nodes[node.0 as usize].tala_id))
             .collect::<BTreeMap<_, _>>();
-        let dag = HierarchyDag::from_scope_with_ties(component.to_vec(), &edges, tie_keys)?;
-        let rank = rank_hierarchy_dag(&dag)?;
-        let valid = force || self.hierarchy_is_valid(component, &edges, &rank);
-        if crate::internal::trace_env_enabled("TALA_TRACE_HIERARCHY_ASSIGNMENT") {
-            eprintln!(
-                "HIER_RANK_RUST component={:?} level_count={} levels={:?} edges={:?} valid={}",
-                component
-                    .iter()
-                    .map(|node| self.nodes[node.0 as usize].tala_id)
-                    .collect::<Vec<_>>(),
-                rank.level_count,
-                rank.level
-                    .iter()
-                    .map(|(node, level)| (self.nodes[node.0 as usize].tala_id, *level))
-                    .collect::<Vec<_>>(),
-                edges
-                    .iter()
-                    .map(|(from, to, directed)| (
-                        self.nodes[from.0 as usize].tala_id,
-                        self.nodes[to.0 as usize].tala_id,
-                        *directed
-                    ))
-                    .collect::<Vec<_>>(),
-                valid
-            );
+        for degree_only in [false, true] {
+            let (dag, boundary_tie) = HierarchyDag::from_scope_with_ties(
+                component.to_vec(),
+                &edges,
+                tie_keys,
+                degree_only,
+            )?;
+            let rank = rank_hierarchy_dag(&dag)?;
+            let valid = force || self.hierarchy_is_valid(component, &edges, &rank);
+            if crate::internal::trace_env_enabled("TALA_TRACE_HIERARCHY_ASSIGNMENT") {
+                eprintln!(
+                    "HIER_RANK_RUST component={:?} level_count={} levels={:?} edges={:?} valid={}",
+                    component
+                        .iter()
+                        .map(|node| self.nodes[node.0 as usize].tala_id)
+                        .collect::<Vec<_>>(),
+                    rank.level_count,
+                    rank.level
+                        .iter()
+                        .map(|(node, level)| (self.nodes[node.0 as usize].tala_id, *level))
+                        .collect::<Vec<_>>(),
+                    edges
+                        .iter()
+                        .map(|(from, to, directed)| (
+                            self.nodes[from.0 as usize].tala_id,
+                            self.nodes[to.0 as usize].tala_id,
+                            *directed
+                        ))
+                        .collect::<Vec<_>>(),
+                    valid
+                );
+            }
+            if valid {
+                return Some(rank);
+            }
+            // Entry-aware ranks can make an automatic hierarchy too tall.
+            // Go retries without boundary flow only after encountering a tie.
+            if !boundary_tie {
+                break;
+            }
+            tie_keys = dag.tie_keys;
         }
-        valid.then_some(rank)
+        None
     }
 
     /// Recovered `Hierarchy.isValid`, evaluated against the original arena's

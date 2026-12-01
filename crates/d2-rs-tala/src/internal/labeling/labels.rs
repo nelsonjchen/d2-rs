@@ -66,7 +66,7 @@ fn is_unlocked(position: LabelPosition) -> bool {
     )
 }
 
-fn is_on_edge(position: LabelPosition) -> bool {
+pub(in crate::internal) fn is_on_edge(position: LabelPosition) -> bool {
     matches!(
         position,
         LabelPosition::InsideMiddleLeft

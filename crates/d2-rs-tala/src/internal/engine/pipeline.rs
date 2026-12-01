@@ -8169,12 +8169,12 @@ pub(super) fn stage_maximum(a: f64, b: f64) -> f64 {
     }
 }
 
-impl Pipeline {
+impl ArenaGraph {
     /// `Graph.BoundingBox` consumed by Go's `runAllStages`. Temporary vessels
     /// contribute their own geometry, never the retained carrier's labels,
     /// fixed position, shape modifiers, or hidden member boxes.
-    pub(super) fn stage_graph_bounds(&self) -> Option<(Point, Point)> {
-        let graph = &self.graph;
+    pub(in crate::internal) fn stage_graph_bounds(&self) -> Option<(Point, Point)> {
+        let graph = self;
         let nodes = graph.graph_node_order_cow();
         // runLayout bypasses an empty input graph in the source.
         if nodes.is_empty() {
@@ -8398,6 +8398,12 @@ impl Pipeline {
                 y: high.y.round(),
             },
         ))
+    }
+}
+
+impl Pipeline {
+    pub(super) fn stage_graph_bounds(&self) -> Option<(Point, Point)> {
+        self.graph.stage_graph_bounds()
     }
 
     pub(super) fn check_stage_dimensions(

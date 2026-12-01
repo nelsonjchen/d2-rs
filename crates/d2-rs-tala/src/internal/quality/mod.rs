@@ -12,7 +12,8 @@ use crate::{Point, Rect};
 
 mod owner_inspect;
 pub(super) use owner_inspect::{
-    LoopInspection, inspect_loop_clearance, inspect_owner, owner_ancestry_parent,
+    LoopInspection, inspect_loop_clearance, inspect_owner, inspect_with_terminals,
+    owner_ancestry_parent,
 };
 
 pub(super) struct Node {
@@ -42,6 +43,7 @@ pub(super) struct Metrics {
     pub node_overlaps: u64,
     pub route_obstructions: u64,
     pub text_occlusions: u64,
+    pub hidden_terminals: u64,
     pub interior_crossings: u64,
     pub crossings: f64,
     pub detour: f64,

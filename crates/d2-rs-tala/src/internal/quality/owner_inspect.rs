@@ -8,7 +8,7 @@ use crate::internal::routing::channel_safety::classify_crossing;
 use crate::internal::{ArenaGraph, OwnerGraphId, labels, limits};
 use crate::{EdgeId, LabelPosition, NodeId, ShapeKind};
 use limits::{Context, Error, WorkGuard};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// loop_inspection.go inspectionItem parts.
 const NODE_BODY: u8 = 0;
@@ -459,7 +459,14 @@ pub(in crate::internal) fn inspect_owner(
     receiver: OwnerGraphId,
     context: &dyn Context,
 ) -> Result<Metrics, Error> {
-    inspect_owner_with_issues(graph, receiver, context, None)
+    inspect_owner_with_issues(graph, receiver, context, None, false)
+}
+
+pub(in crate::internal) fn inspect_with_terminals(
+    graph: &ArenaGraph,
+    context: &dyn Context,
+) -> Result<Metrics, Error> {
+    inspect_owner_with_issues(graph, OwnerGraphId(0), context, None, true)
 }
 
 /// loop_inspection.go InspectLoopClearance over the owner graph.
@@ -481,7 +488,7 @@ pub(in crate::internal) fn inspect_loop_clearance(
         }
     }
     let mut result = LoopInspection::default();
-    inspect_owner_with_issues(graph, receiver, context, Some(&mut result))?;
+    inspect_owner_with_issues(graph, receiver, context, Some(&mut result), false)?;
     Ok(result)
 }
 
@@ -490,6 +497,7 @@ fn inspect_owner_with_issues(
     receiver: OwnerGraphId,
     context: &dyn Context,
     mut issues: Option<&mut LoopInspection>,
+    count_terminals: bool,
 ) -> Result<Metrics, Error> {
     validate_positioned(graph, receiver, context)?;
     let mut work = WorkGuard::new(Some(context), "Inspect", 50_000_000)?;
@@ -506,6 +514,7 @@ fn inspect_owner_with_issues(
     }
     scale = maximum(1.0, scale / count.max(1) as f64);
     let mut visible = Vec::new();
+    let mut terminals = count_terminals.then(HashSet::new);
     for edge in view.edges.header().iter_slots().map(Option::unwrap) {
         work.step()?;
         let e = &graph.edge_records[edge.0 as usize];
@@ -521,6 +530,32 @@ fn inspect_owner_with_issues(
             length += go_hypot(b.x - a.x, b.y - a.y);
         }
         score.route_length += length / scale;
+        if let Some(terminals) = &mut terminals
+            && e.route.len() >= 2
+            && !e.is_curve
+        {
+            let last = e.route.len() - 1;
+            for (target, owner, tip, adjacent) in
+                [(false, e.from, 0, 1), (true, e.to, last, last - 1)]
+            {
+                if !crate::internal::routing::has_arrow(e, target) {
+                    continue;
+                }
+                let tip = e.route.point(tip);
+                let adjacent = e.route.point(adjacent);
+                let direction = if tip.x == adjacent.x && tip.y != adjacent.y {
+                    (true, tip.y < adjacent.y)
+                } else if tip.y == adjacent.y && tip.x != adjacent.x {
+                    (false, tip.x < adjacent.x)
+                } else {
+                    continue;
+                };
+                let bits = |value: f64| if value == 0.0 { 0 } else { value.to_bits() };
+                if !terminals.insert((owner, bits(tip.x), bits(tip.y), direction)) {
+                    score.hidden_terminals += 1;
+                }
+            }
+        }
         if e.route.len() < 2 || e.from == e.to {
             continue;
         }
@@ -644,4 +679,62 @@ fn inspect_owner_with_issues(
     }
     work.finish()?;
     Ok(score)
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+    use crate::internal::{RoutePoints, gap_guard};
+    use crate::{Edge, EdgeArrows, Graph, Node, Point, Size};
+
+    #[test]
+    fn coincident_arrowheads_share_a_terminal_only_on_the_same_ray() {
+        // Go inspection_test.go's coincident arrows, with a second approach
+        // to the same tip as a control.
+        let mut input = Graph::default();
+        let size = Size {
+            width: 20.0,
+            height: 20.0,
+        };
+        let source = input.add_node(Node::new("source", size));
+        let target = input.add_node(Node::new("target", size));
+        for _ in 0..2 {
+            let edge = input.add_edge(Edge { source, target });
+            input.set_edge_arrows(
+                edge,
+                EdgeArrows {
+                    source: false,
+                    target: true,
+                },
+            );
+        }
+        let mut graph = ArenaGraph::from_input(&input);
+        let point = |x, y| Point { x, y };
+        graph.set_position(source, point(0.0, 0.0));
+        graph.set_position(target, point(100.0, 0.0));
+        let route = [
+            point(10.0, 20.0),
+            point(10.0, 40.0),
+            point(110.0, 40.0),
+            point(110.0, 20.0),
+        ];
+        for edge in &graph.edge_records {
+            edge.route.replace(RoutePoints::literal(&route));
+        }
+        let context = gap_guard::ActiveContext::new();
+        let inspect = |graph| {
+            inspect_with_terminals(graph, &context)
+                .unwrap()
+                .hidden_terminals
+        };
+        assert_eq!(inspect(&graph), 1);
+        graph.edge_records[1].route.replace(RoutePoints::literal(&[
+            point(10.0, 20.0),
+            point(10.0, 40.0),
+            point(130.0, 40.0),
+            point(130.0, 20.0),
+            point(110.0, 20.0),
+        ]));
+        assert_eq!(inspect(&graph), 0);
+    }
 }

@@ -151,8 +151,6 @@ fn equivalent_branch_slot(
             || edge.source_arrowhead_label.is_some()
             || edge.target_arrowhead_label.is_some()
             || edge.is_invisible()
-            || edge.style.stroke_width.is_some()
-            || edge.style.border_radius.is_some()
             || edge.route.len() < 2
             || hub_level == Some(level)
         {
@@ -202,7 +200,10 @@ pub(super) fn order_equivalent_branch_slots(
     for (id, _) in input.edges() {
         crate::internal::check_cancellation()?;
         let flags = Presentation {
-            decorated: input.edge_icon(id).is_some(),
+            decorated: input.edge_icon(id).is_some()
+                || input.edge_styles.get(id.0 as usize).is_some_and(|style| {
+                    super::routing::paint::has_custom_edge_paint(input, style)
+                }),
             // The seed input already has its endpoints and arrow flags normalized.
             reversed: input.tala_edge_reversed(id),
         };
@@ -234,19 +235,11 @@ pub(super) fn order_equivalent_branch_slots(
         };
         let attrs = source.d2_tala_attributes.unwrap_or_default();
         let geometry = source.d2_authored_geometry.as_deref();
-        let style = geometry
-            .and_then(|geometry| geometry.attributes.as_ref())
-            .map(|attributes| &attributes.attributes.style);
         if parents.contains(&object)
             || attrs.tooltip_position
             || geometry.is_some_and(|geometry| geometry.top.is_some() || geometry.left.is_some())
             || source.d2_near_key.is_some()
-            || attrs.border_radius
-            || style.is_some_and(|style| {
-                ["stroke-width", "double-border", "shadow"]
-                    .iter()
-                    .any(|key| style.contains_key(*key))
-            })
+            || super::routing::paint::has_custom_shape_paint(input, object, source)
         {
             continue;
         }

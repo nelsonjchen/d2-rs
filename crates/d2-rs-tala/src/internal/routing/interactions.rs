@@ -8,6 +8,7 @@
 //! membership, and direction decide whether two edges may share geometry.
 
 use super::ArenaGraph;
+use super::paint::equivalent_styles;
 use crate::NodeId;
 use std::collections::BTreeSet;
 
@@ -153,11 +154,7 @@ pub(super) fn edges_can_overlap_all_with_members_and_style(
                     == arrowhead_identity(other.target_arrow, &other.target_arrowhead)
                 && other.source_arrowhead_label.is_none()
                 && other.target_arrowhead_label.is_none()
-                && edge.style.opacity == style.opacity
-                && edge.style.stroke == style.stroke
-                && edge.style.stroke_width == style.stroke_width
-                && edge.style.stroke_dash == style.stroke_dash
-                && edge.style.animated == style.animated
+                && equivalent_styles(&edge.style, style)
         });
     }
     if edge.source_arrowhead_label.is_some() || edge.target_arrowhead_label.is_some() {
@@ -171,12 +168,7 @@ pub(super) fn edges_can_overlap_all_with_members_and_style(
     }
     if other_indices.iter().any(|index| {
         let other = prior_style_override.unwrap_or(&graph.edge_records[*index].style);
-        // layoutgraph.Edge.EquivalentStyles compares only these fields.
-        edge.style.opacity != other.opacity
-            || edge.style.stroke != other.stroke
-            || edge.style.stroke_width != other.stroke_width
-            || edge.style.stroke_dash != other.stroke_dash
-            || edge.style.animated != other.animated
+        !equivalent_styles(&edge.style, other)
     }) {
         return false;
     }

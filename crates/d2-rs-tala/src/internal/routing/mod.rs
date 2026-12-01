@@ -273,6 +273,7 @@ mod hierarchy;
 mod interactions;
 mod nudge;
 mod ordinary_fan_lanes;
+pub(in crate::internal) mod paint;
 mod priority_queue;
 mod route_directions;
 mod route_geometry;
@@ -323,7 +324,7 @@ pub(super) use search::route_edges_with_cancellation;
 pub(super) use search::{
     initialize_standalone_routing_costs, route_edges, route_edges_with_cancellation_and_aggregate,
 };
-pub(super) use selected_routes::{refine_crowded_tree_face, refine_selected_routes};
+pub(super) use selected_routes::{has_arrow, refine_crowded_tree_face, refine_selected_routes};
 pub(super) use shortcut::shortcut_edge_routes_with_budget;
 pub(super) use simplify::{simplify_edge_routes, simplify_edge_routes_with_budget};
 pub(super) use straight::{straight_edges_fallback, straight_edges_fallback_with_budget};

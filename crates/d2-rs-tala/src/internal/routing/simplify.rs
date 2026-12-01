@@ -186,7 +186,7 @@ pub(super) fn simplify_once_with_budget(
 /// Go's simplify stage only rejects a replacement leg when it enters the
 /// open interior of an unrelated node. Endpoint contact and segments that
 /// merely run along a boundary are legal.
-fn orthogonal_segment_enters_node(rect: Rect, start: Point, end: Point) -> bool {
+pub(super) fn orthogonal_segment_enters_node(rect: Rect, start: Point, end: Point) -> bool {
     const EPSILON: f64 = 1e-6;
     let left = rect.origin.x + EPSILON;
     let right = rect.right() - EPSILON;

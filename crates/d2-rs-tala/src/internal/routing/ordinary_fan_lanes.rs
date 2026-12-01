@@ -3,6 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Selected two-bend arrival lanes from routing/ordinary_fan_lanes.go.
+use super::paint::{
+    CORNER_RADIUS, active_flag, has_custom_edge_paint, has_custom_shape_paint, node_style,
+    standard_radius, standard_stroke,
+};
 use super::route_stage_guard::{self, RouteAtomicGuard, RouteStageError, RuntimeRouteContext};
 use super::{ArenaGraph, MAX_ROUTE_STAGE_WORK_UNITS, Orientation};
 use super::{RouteStageWork, shortcut};
@@ -10,7 +14,6 @@ use crate::internal::{ArenaEdge, OwnerGraphId, RoutePoints};
 use crate::{EdgeId, Graph, LayoutError, NodeId, Point, Rect, ShapeKind, Size};
 use std::collections::BTreeMap;
 
-const CORNER_RADIUS: f64 = 10.0;
 const MARKER_PITCH: f64 = 16.0;
 
 /// selected_routes.go `supportsRouteRefinements`.
@@ -39,10 +42,13 @@ pub(in crate::internal) fn supports_refinement_styles(input: &Graph) -> bool {
             ["icon", "link", "tooltip"]
                 .iter()
                 .any(|key| !attrs[key].is_null())
-                || !attrs["style"]["borderRadius"].is_null()
         }) || source.edges.values().any(|edge| {
             let attrs = &edge["attributes"];
-            !attrs["style"]["shadow"].is_null()
+            let shadow = &attrs["style"]["shadow"];
+            (!shadow.is_null()
+                && shadow["value"]
+                    .as_str()
+                    .is_none_or(|v| active_flag(v.as_bytes())))
                 || ["icon", "tooltip", "link"]
                     .iter()
                     .any(|key| !attrs[key].is_null())
@@ -51,22 +57,16 @@ pub(in crate::internal) fn supports_refinement_styles(input: &Graph) -> bool {
     }) {
         return false;
     }
-    for (_, node) in input.nodes() {
-        let raw = node
-            .d2_authored_geometry
-            .as_ref()
-            .and_then(|geometry| geometry.attributes.as_ref());
+    for (id, node) in input.nodes() {
         if node.has_icon
             || node.is_3d
             || node.is_multiple
             || node
                 .d2_tala_attributes
-                .is_some_and(|attrs| attrs.link || attrs.tooltip || attrs.border_radius)
-            || raw.is_some_and(|raw| {
-                ["double-border", "stroke-width", "shadow", "3d", "multiple"]
-                    .iter()
-                    .any(|key| raw.attributes.style.contains_key(*key))
-            })
+                .is_some_and(|attrs| attrs.link || attrs.tooltip)
+            || has_custom_shape_paint(input, id, node)
+            || node_style(node, "3d").is_some_and(active_flag)
+            || node_style(node, "multiple").is_some_and(active_flag)
         {
             return false;
         }
@@ -82,14 +82,9 @@ pub(in crate::internal) fn supports_refinement_styles(input: &Graph) -> bool {
                 .d2_edge_validation
                 .get(id.0 as usize)
                 .and_then(Option::as_ref)
-                .is_none_or(|validation| !validation.attributes.style.contains_key("shadow"))
-            && style.is_none_or(|style| {
-                style.border_radius.is_none()
-                    && style
-                        .stroke_width
-                        .as_deref()
-                        .is_none_or(|width| width == "2")
-            })
+                .and_then(|validation| validation.attributes.style.get("shadow"))
+                .is_none_or(|shadow| !active_flag(shadow))
+            && style.is_none_or(|style| !has_custom_edge_paint(input, style))
     })
 }
 
@@ -633,14 +628,8 @@ pub(in crate::internal) fn refine_fan_lanes(
                 if e.from == e.to
                     || e.is_curve
                     || !shortcut::orthogonal(&e.route)
-                    || e.style
-                        .border_radius
-                        .as_deref()
-                        .is_some_and(|radius| radius != "10")
-                    || e.style
-                        .stroke_width
-                        .as_deref()
-                        .is_some_and(|width| width != "2")
+                    || !standard_radius(e.style.border_radius.as_deref())
+                    || !standard_stroke(e.style.stroke_width.as_deref())
                     || [false, true]
                         .into_iter()
                         .any(|target| !matches!(arrow(e, target), "" | "none" | "triangle"))
@@ -715,13 +704,18 @@ mod tests {
             )
         }));
         assert!(supports_route_refinements(&input));
-        input
-            .source_metadata_mut()
-            .objects
-            .get_mut(&target)
-            .unwrap()
-            .value["attributes"]["style"]["borderRadius"] = serde_json::json!({"value": "0"});
-        assert!(!supports_route_refinements(&input));
+        // D2 v0.10.1 refinement_style.go refinementShapeStyle treats an
+        // authored zero radius as unset (TestHandoffAndHierarchyEffectiveStyles).
+        for (radius, supported) in [("5", false), ("0", true)] {
+            input
+                .source_metadata_mut()
+                .objects
+                .get_mut(&target)
+                .unwrap()
+                .value["attributes"]["style"]["borderRadius"] =
+                serde_json::json!({"value": radius});
+            assert_eq!(supports_route_refinements(&input), supported);
+        }
     }
 
     #[test]

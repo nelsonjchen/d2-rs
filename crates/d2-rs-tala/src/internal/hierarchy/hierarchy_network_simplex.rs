@@ -56,7 +56,8 @@ impl HierarchyDag {
         mut nodes: Vec<NodeId>,
         edges: &[(NodeId, NodeId, bool)],
         tie_keys: BTreeMap<NodeId, i64>,
-    ) -> Option<Self> {
+        degree_only: bool,
+    ) -> Option<(Self, bool)> {
         nodes.sort_unstable_by_key(|node| {
             (tie_keys.get(node).copied().unwrap_or(node.0 as i64), *node)
         });
@@ -80,16 +81,22 @@ impl HierarchyDag {
             }
         }
 
+        let mut boundary_tie = false;
         let mut topology = RankTopology::new(nodes.len(), &directed);
         if let Some((components, count)) = topology.cyclic_components() {
             let mut internal_edges = vec![Vec::new(); count];
+            let mut boundary_flow = (!degree_only).then(|| vec![0; nodes.len()]);
             for (id, &(from, to)) in directed.iter().enumerate() {
                 if components[from] == components[to] {
                     internal_edges[components[from]].push(id);
+                } else if let Some(flow) = &mut boundary_flow {
+                    flow[from] -= 1;
+                    flow[to] += 1;
                 }
             }
             for ids in internal_edges.iter().filter(|edges| !edges.is_empty()) {
-                reverse_component_feedback(&mut directed, ids);
+                boundary_tie |=
+                    reverse_component_feedback(&mut directed, ids, boundary_flow.as_deref());
             }
             if !neutral.is_empty() {
                 topology = RankTopology::new(nodes.len(), &directed);
@@ -119,11 +126,14 @@ impl HierarchyDag {
                 weight: parallel.len() as i64,
             })
             .collect();
-        Some(Self {
-            nodes,
-            edges,
-            tie_keys,
-        })
+        Some((
+            Self {
+                nodes,
+                edges,
+                tie_keys,
+            },
+            boundary_tie,
+        ))
     }
 
     fn incident(&self, node: NodeId) -> Vec<usize> {
@@ -232,7 +242,11 @@ impl RankTopology {
     }
 }
 
-fn reverse_component_feedback(edges: &mut [(usize, usize)], ids: &[usize]) {
+fn reverse_component_feedback(
+    edges: &mut [(usize, usize)],
+    ids: &[usize],
+    boundary_flow: Option<&[isize]>,
+) -> bool {
     #[derive(Default)]
     struct Incidence {
         incoming: BTreeSet<usize>,
@@ -255,10 +269,11 @@ fn reverse_component_feedback(edges: &mut [(usize, usize)], ids: &[usize]) {
         }
     };
 
-    // Eades feedback selection only sees edges internal to this component.
-    // Edges between components never need reversal and do not affect ties.
+    // Only internal edges can be reversed. Go's feedbackOrder uses flow
+    // across the component boundary to break equal-degree decisions.
     let mut reversed = Vec::new();
     let mut pruned = Vec::new();
+    let mut boundary_tie = false;
     while !nodes.is_empty() {
         for sinks in [true, false] {
             loop {
@@ -278,16 +293,24 @@ fn reverse_component_feedback(edges: &mut [(usize, usize)], ids: &[usize]) {
                 }
             }
         }
-        if let Some((&node, incident)) = nodes.iter().max_by_key(|&(&node, incident)| {
-            let outgoing = incident.outgoing.len();
+        let mut best = None;
+        for (&node, incident) in &nodes {
             let incoming = incident.incoming.len();
-            (
-                outgoing as isize - incoming as isize,
-                outgoing + incoming,
-                Reverse(node),
-            )
-        }) {
-            reversed.extend(incident.incoming.iter().copied());
+            let degree = incident.outgoing.len() as isize - incoming as isize;
+            let flow = boundary_flow.map_or(0, |flow| flow[node]);
+            let score = (degree, flow, incoming);
+            if let Some((_, (best_degree, best_flow, _))) = best
+                && degree == best_degree
+                && flow != best_flow
+            {
+                boundary_tie = true;
+            }
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((node, score));
+            }
+        }
+        if let Some((node, _)) = best {
+            reversed.extend(nodes[&node].incoming.iter().copied());
             remove_node(node, &mut nodes);
         }
     }
@@ -295,6 +318,7 @@ fn reverse_component_feedback(edges: &mut [(usize, usize)], ids: &[usize]) {
         let (from, to) = &mut edges[id];
         std::mem::swap(from, to);
     }
+    boundary_tie
 }
 
 impl NetworkSimplex {
@@ -1261,8 +1285,9 @@ mod tests {
             (b, d, false),
         ];
         let prepared = |nodes, edges: &[_]| {
-            HierarchyDag::from_scope_with_ties(nodes, edges, BTreeMap::new())
+            HierarchyDag::from_scope_with_ties(nodes, edges, BTreeMap::new(), false)
                 .unwrap()
+                .0
                 .edges
                 .into_iter()
                 .map(|edge| (edge.from, edge.to, edge.weight))
@@ -1285,7 +1310,7 @@ mod tests {
         // Go rank_preparation_test.go: TestCycleBreakingPreservesBridgeBetweenCycles.
         let nodes = [NodeId(0), NodeId(1), NodeId(2), NodeId(3)];
         let [a, b, c, d] = nodes;
-        let dag = HierarchyDag::from_scope_with_ties(
+        let (dag, boundary_tie) = HierarchyDag::from_scope_with_ties(
             nodes.to_vec(),
             &[
                 (a, b, true),
@@ -1297,6 +1322,7 @@ mod tests {
                 (a, c, true),
             ],
             BTreeMap::new(),
+            false,
         )
         .unwrap();
         let endpoints: Vec<_> = dag
@@ -1304,14 +1330,40 @@ mod tests {
             .iter()
             .map(|edge| (edge.from, edge.to, edge.weight))
             .collect();
-        assert_eq!(endpoints, [(a, b, 2), (a, c, 1), (c, d, 4)]);
+        // D2 v0.10.1 discovery.go uses the exit at a to break the tie in
+        // the first cycle. The bridge itself still points from a to c.
+        assert!(boundary_tie);
+        assert_eq!(endpoints, [(a, c, 1), (b, a, 2), (c, d, 4)]);
+    }
+
+    #[test]
+    fn rank_preparation_uses_entry_and_exit_of_component() {
+        // D2 v0.10.1 rank_choice_test.go: TestFeedbackUsesEntryAndExitOfComponent.
+        let nodes = [NodeId(0), NodeId(1), NodeId(2), NodeId(3)];
+        let [a, b, c, d] = nodes;
+        let mut edges = [(a, c, true), (c, b, true), (b, d, true), (b, c, true)];
+        for _ in 0..2 {
+            for (degree_only, expected) in [(false, [0, 2, 1, 3]), (true, [0, 0, 1, 1])] {
+                let (dag, boundary_tie) = HierarchyDag::from_scope_with_ties(
+                    nodes.to_vec(),
+                    &edges,
+                    BTreeMap::new(),
+                    degree_only,
+                )
+                .unwrap();
+                let rank = rank_hierarchy_dag(&dag).unwrap();
+                assert_eq!(nodes.map(|node| rank.level[&node]), expected);
+                assert_eq!(boundary_tie, !degree_only);
+            }
+            edges.reverse();
+        }
     }
 
     #[test]
     fn recovered_grid_nested_hierarchy_ranking_matches_pristine_arm64_capture() {
         let nodes = (0..7).map(NodeId).collect::<Vec<_>>();
         // a→b→c→a, d→e→g, d→f→g, b→g.
-        let dag = HierarchyDag::from_scope_with_ties(
+        let (dag, _) = HierarchyDag::from_scope_with_ties(
             nodes,
             &[
                 (NodeId(0), NodeId(1), true),
@@ -1324,6 +1376,7 @@ mod tests {
                 (NodeId(1), NodeId(6), true),
             ],
             BTreeMap::new(),
+            false,
         )
         .expect("prepared DAG");
         let result = rank_hierarchy_dag(&dag).expect("recovered network simplex");

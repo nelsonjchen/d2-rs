@@ -600,6 +600,15 @@ pub(super) fn label_boxes(
     guard: &RouteAtomicGuard<'_>,
     include_paint: bool,
 ) -> Result<Vec<Rect>, RouteStageError> {
+    label_boxes_except(graph, guard, include_paint, None)
+}
+
+pub(super) fn label_boxes_except(
+    graph: &ArenaGraph,
+    guard: &RouteAtomicGuard<'_>,
+    include_paint: bool,
+    except: Option<EdgeId>,
+) -> Result<Vec<Rect>, RouteStageError> {
     let mut boxes = Vec::new();
     let node_count = graph.owner_graph_view(OwnerGraphId(0)).unwrap().nodes.len();
     for node in nodes(graph) {
@@ -621,6 +630,9 @@ pub(super) fn label_boxes(
         }
     }
     for edge in edges(graph) {
+        if Some(edge) == except {
+            continue;
+        }
         let e = &graph.edge_records[edge.0 as usize];
         guard.add((1 + 3 * e.route.len()) as u64)?;
         if e.is_invisible() || e.route.len() < 2 {

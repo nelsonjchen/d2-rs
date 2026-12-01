@@ -2366,6 +2366,12 @@ fn race_seed_layouts(
     }
     if routes_refined || !slot_edges.is_empty() {
         for edge in winner.value.graph.member_edges() {
+            if routes_refined
+                && let Some(positioned) = winner.value.result.edge_labels.get_mut(&edge.input_id)
+                && let Some(label) = &edge.label
+            {
+                positioned.position = label.position;
+            }
             if let Some(route) = winner.value.result.routes.get_mut(&edge.input_id) {
                 let points = edge.route.read();
                 if route.as_slice() != &*points {
