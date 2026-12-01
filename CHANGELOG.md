@@ -10,39 +10,6 @@ Each release names the upstream Go D2 commit it matches, from
 
 ## [Unreleased]
 
-## [0.1.12] - 2026-12-01
-
-Matches Go D2 v0.10.1 (the pin in
-[`reference-manifest.json`](reference-manifest.json)), not the `master`
-commit of earlier releases. Shipped with the known gaps listed below.
-
-### Changed
-
-- Resynced to D2 v0.10.1: the upstream pin, shared SVG serialization,
-  WOFF2 fonts, annotation marks, hyphenated `sql_table`, `stored_data`,
-  primary-key and foreign-key target names, composite primary keys, shared
-  connection shafts and step-shape borders, and highlight link labels.
-- TALA follows v0.10.1: compact placement, hierarchy track separation, the
-  retained predecessor layout and the edge-scoring changes.
-- Animated output follows v0.10.1: one merged video and GIF path, the
-  display clock and RGBA GIF frames; PNG shared strokes.
-- The v2 sequence-diagram layout is ported but not yet dispatched.
-- Performance: lower instruction counts for TALA and for animated exports
-  with byte-identical output.
-
-### Known gaps
-
-- Release e2e: 946/963 exact SVG rows (every applicable row); TALA 314/317.
-- TALA arrowhead_scaling and tpmjs run about 1.3x Go v0.10.1 and the dense
-  case about 1.2x; they were faster than Go v0.10.0.
-- Sequence v2 is not used for layout.
-- Some animated connection icons, 17 source warnings, annotation transitions
-  and video position tweens differ from Go.
-- About 11 CLI and 11 WASM differential mismatches and about 20 oracle-tier
-  failures remain.
-- MP4 and WebM output is unverified on arm64; amd64 v0.10.1 qualification
-  has not been run.
-
 ## [0.1.11] - 2026-11-17
 
 Matches Go D2 `master` at 6a7b48378, as 0.1.0 does. Crates, the npm
@@ -387,7 +354,6 @@ Matches Go D2 `master` at 6a7b48378, as 0.1.0 does.
   path separators in diagnostics and one TALA layout differ in tests.
 
 [Unreleased]: https://github.com/nelsonjchen/d2-rs/commits/main
-[0.1.12]: https://crates.io/crates/d2-rs/0.1.12
 [0.1.11]: https://crates.io/crates/d2-rs/0.1.11
 [0.1.10]: https://github.com/nelsonjchen/d2-rs/releases/tag/v0.1.10
 [0.1.9]: https://crates.io/crates/d2-rs/0.1.9
