@@ -19,6 +19,8 @@ diagnostic-traces = []
 oracle-fixtures = []
 
 [dependencies]
+num-rational.workspace = true
+num-traits = "0.2.19"
 base64.workspace = true
 d2-rs-core.workspace = true
 d2-rs-language.workspace = true

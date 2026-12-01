@@ -23,6 +23,7 @@ pub(crate) mod fonts;
 pub mod markup;
 pub(crate) mod paint_validation;
 pub(crate) mod render;
+pub(crate) mod shared_shaft;
 pub(crate) mod shared_stroke;
 pub(crate) mod stylesheet;
 pub(crate) mod svgframe;

@@ -453,7 +453,7 @@ fn link_primary(compiler: &Compiler, node: IrNodeId) -> Option<IrNodeId> {
                 .and_then(|field| compiler.arena.primary(field))
         })
 }
-fn resolved_link(
+pub(super) fn resolved_link(
     compiler: &Compiler,
     board: IrNodeId,
     node: IrNodeId,

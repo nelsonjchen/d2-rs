@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! TALA sequence-step parity regressions from the wide differential sweep
 //! (seed 12, case 279, and the step-shape cases found while fixing it).
-//! Every expected value is taken from the D2 v0.10.0 release CLI output for
-//! the same input and `--tala-seeds 1` (the older 6a7b4837 values predate
-//! v0.10.0's step-run identification).
+//! Every expected value is taken from the D2 release CLI output for the same
+//! input and `--tala-seeds 1` (the older 6a7b4837 values predate v0.10.0's
+//! step-run identification). The step `shape_paths` are regenerated from the
+//! v0.10.1 release, which also draws each fused step's shared border run
+//! (d2svg/shared_shafts.go) as its own path after the step outline.
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -158,8 +160,11 @@ fn nested_step_vessel_keeps_horizontal_bounds_for_direction_counts() {
         shape_paths(&document),
         [
             "M 60 202 L 127 202 L 162 253 L 127 303 L 60 303 L 95 253 Z",
+            "M 127 303 L 60 303 L 95 253 L 60 202 L 127 202",
             "M 127 202 L 194 202 L 229 253 L 194 303 L 127 303 L 162 253 Z",
+            "M 194 303 L 127 303 L 162 253 L 127 202 L 194 202",
             "M 194 202 L 261 202 L 296 253 L 261 303 L 194 303 L 229 253 Z",
+            "M 261 303 L 194 303 L 229 253 L 194 202 L 261 202",
             "M 261 202 L 328 202 L 363 253 L 328 303 L 261 303 L 296 253 Z",
         ]
     );
@@ -185,6 +190,7 @@ fn balance_symmetry_leaves_a_sequence_vessel_in_place() {
         shape_paths(&document),
         [
             "M 0 0 L 67 0 L 102 51 L 67 101 L 0 101 L 35 51 Z",
+            "M 67 101 L 0 101 L 35 51 L 0 0 L 67 0",
             "M 67 0 L 135 0 L 170 51 L 135 101 L 67 101 L 102 51 Z",
         ]
     );
@@ -274,7 +280,7 @@ fn labeled_step_edges_keep_their_routes_in_a_down_flow() {
 fn fused_step_keeps_explicit_label_position() {
     // labeling.Initialize also fixes the authored positions of a collapsed
     // run's members (v0.10.0 labeling/model.go:84-95), so the final label
-    // pass keeps n3's caption above it. Expected values: v0.10.0 release.
+    // pass keeps n3's caption above it. Expected values: v0.10.1 release.
     let svg = render_tala(
         "n3: { shape: step; label.near: outside-top-center }\nn4.shape: step\nn3 -> n4\n",
     );
@@ -284,6 +290,7 @@ fn fused_step_keeps_explicit_label_position() {
         shape_paths(&document),
         [
             "M 0 0 L 67 0 L 102 51 L 67 101 L 0 101 L 35 51 Z",
+            "M 67 101 L 0 101 L 35 51 L 0 0 L 67 0",
             "M 67 0 L 135 0 L 170 51 L 135 101 L 67 101 L 102 51 Z",
         ]
     );

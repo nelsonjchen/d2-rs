@@ -13,6 +13,7 @@ use super::element::{ThemableElement, Theme, resolve_theme_color};
 use super::geo::{self, Point};
 use super::label::Position;
 use super::markup::{self, attr, float_attr, literal_id, open_element};
+use super::shared_shaft::{ShaftCmd, ShaftLine, ShaftLines, ShaftSpan};
 use super::svgtext::{format_float, svg_id};
 use crate::target::{TargetConnection, TargetShape};
 
@@ -542,7 +543,7 @@ fn shareable_classes(shape: &TargetShape) -> bool {
     shareable_class_values(shape.classes.iter())
 }
 
-fn shareable_class_values<'a>(classes: impl IntoIterator<Item = &'a String>) -> bool {
+pub(super) fn shareable_class_values<'a>(classes: impl IntoIterator<Item = &'a String>) -> bool {
     for value in classes {
         for class in value.split_whitespace() {
             if matches!(
@@ -579,11 +580,11 @@ fn is_theme_class(class: &str) -> bool {
         .is_some_and(super::color::is_theme_color)
 }
 
-fn is_opaque_literal(raw: &str) -> bool {
+pub(super) fn is_opaque_literal(raw: &str) -> bool {
     d2_rs_math::svg_color::parse(raw).is_some_and(|parsed| parsed[3] == 1.0)
 }
 
-fn opaque_stroke_in(stroke: &str, themes: &[Theme]) -> bool {
+pub(super) fn opaque_stroke_in(stroke: &str, themes: &[Theme]) -> bool {
     if !super::color::is_theme_color(stroke) {
         return is_opaque_literal(stroke);
     }
@@ -1328,87 +1329,15 @@ struct BorderPart {
     rect: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct LineKey {
-    axis: u8,
-    at: u64,
-}
-
-fn axis_bits(v: f64) -> u64 {
-    if v == 0.0 {
-        0.0_f64.to_bits()
-    } else {
-        v.to_bits()
-    }
-}
-
 fn point_key(p: Point) -> (u64, u64) {
-    (axis_bits(p.x), axis_bits(p.y))
-}
-
-fn line_coord(line: LineKey, p: Point) -> f64 {
-    if line.axis == b'v' { p.y } else { p.x }
-}
-
-struct LineSpan {
-    lo: Point,
-    hi: Point,
-    index: usize,
-}
-
-/// d2target.shaftLines.add for axis-aligned chords. A non-aligned cubic is a
-/// curve, matching add's false return when controls leave the chord.
-fn add_line(
-    lines: &mut HashMap<LineKey, Vec<LineSpan>>,
-    from: Point,
-    kind: u8,
-    c1: Point,
-    c2: Point,
-    end: Point,
-    index: usize,
-) -> bool {
-    if from == end {
-        return false;
-    }
-    let key = if from.x == end.x {
-        LineKey {
-            axis: b'v',
-            at: axis_bits(from.x),
+    let bits = |v: f64| {
+        if v == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            v.to_bits()
         }
-    } else if from.y == end.y {
-        LineKey {
-            axis: b'h',
-            at: axis_bits(from.y),
-        }
-    } else {
-        return false;
     };
-    let (mut lo, mut hi) = (from, end);
-    if line_coord(key, lo) > line_coord(key, hi) {
-        std::mem::swap(&mut lo, &mut hi);
-    }
-    if kind != b'L' {
-        for p in [c1, c2] {
-            if p == from || p == end {
-                continue;
-            }
-            let on_line = match key.axis {
-                b'v' => p.x == from.x,
-                _ => p.y == from.y,
-            };
-            if !on_line
-                || line_coord(key, p) < line_coord(key, lo)
-                || line_coord(key, p) > line_coord(key, hi)
-            {
-                return false;
-            }
-        }
-    }
-    lines
-        .entry(key)
-        .or_default()
-        .push(LineSpan { lo, hi, index });
-    true
+    (bits(p.x), bits(p.y))
 }
 
 fn claim_free(next: &mut [usize], mut i: usize) -> usize {
@@ -1421,8 +1350,8 @@ fn claim_free(next: &mut [usize], mut i: usize) -> usize {
 
 /// d2target.assignBorderLine.
 fn assign_border_line(
-    line: LineKey,
-    spans: &[LineSpan],
+    line: ShaftLine,
+    spans: &[ShaftSpan],
     pieces: &mut [BorderPiece],
     changed: &mut [bool],
 ) {
@@ -1431,14 +1360,14 @@ fn assign_border_line(
     }
     let mut single = true;
     let mut disjoint = true;
-    let mut end = line_coord(line, spans[0].hi);
+    let mut end = line.coord(spans[0].hi);
     for span in &spans[1..] {
         single = single && pieces[span.index].part == pieces[spans[0].index].part;
-        disjoint = disjoint && line_coord(line, span.lo) >= end;
+        disjoint = disjoint && line.coord(span.lo) >= end;
         if !single && !disjoint {
             break;
         }
-        end = line_coord(line, span.hi);
+        end = line.coord(span.hi);
     }
     if single || disjoint {
         return;
@@ -1449,8 +1378,8 @@ fn assign_border_line(
         points.push(span.hi);
     }
     points.sort_by(|a, b| {
-        line_coord(line, *a)
-            .partial_cmp(&line_coord(line, *b))
+        line.coord(*a)
+            .partial_cmp(&line.coord(*b))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     points.dedup();
@@ -1597,7 +1526,7 @@ fn plan_border_run(
     run: &[usize],
     wires: &[WireSegment],
 ) {
-    let mut lines: HashMap<LineKey, Vec<LineSpan>> = HashMap::new();
+    let mut lines = ShaftLines::default();
     let mut pieces = Vec::new();
     let mut parts = Vec::new();
     let mut curves: HashMap<CurveKey, usize> = HashMap::new();
@@ -1639,8 +1568,16 @@ fn plan_border_run(
                     end: cmd.end,
                     visible: None,
                 });
-                if !add_line(&mut lines, from, cmd.kind, cmd.c1, cmd.c2, cmd.end, idx)
-                    && cmd.kind == b'C'
+                if !lines.add(
+                    from,
+                    &ShaftCmd {
+                        kind: if cmd.kind == b'C' { b'C' } else { b'L' },
+                        c1: cmd.c1,
+                        c2: cmd.c2,
+                        end: cmd.end,
+                    },
+                    idx,
+                ) && cmd.kind == b'C'
                 {
                     let key = CurveKey {
                         pts: cubic_key(from, cmd.c1, cmd.c2, cmd.end),
@@ -1678,15 +1615,13 @@ fn plan_border_run(
         }
     }
     for segment in wires {
-        if add_line(
-            &mut lines,
-            segment.from,
-            segment.kind,
-            segment.c1,
-            segment.c2,
-            segment.end,
-            pieces.len(),
-        ) {
+        let target = ShaftCmd {
+            kind: segment.kind,
+            c1: segment.c1,
+            c2: segment.c2,
+            end: segment.end,
+        };
+        if lines.add(segment.from, &target, pieces.len()) {
             pieces.push(BorderPiece {
                 part: -1,
                 from: Point::default(),
@@ -1698,13 +1633,9 @@ fn plan_border_run(
             });
         }
     }
-    let repeated_lines: Vec<(LineKey, Vec<LineSpan>)> = lines
-        .into_iter()
-        .filter(|(_, spans)| spans.len() >= 2)
-        .collect();
-    for (line, spans) in &repeated_lines {
-        assign_border_line(*line, spans, &mut pieces, &mut changed);
-    }
+    lines.each_repeated_line(|line, spans| {
+        assign_border_line(line, spans, &mut pieces, &mut changed);
+    });
     for (i, part) in parts.iter().enumerate() {
         if !changed[i] {
             continue;

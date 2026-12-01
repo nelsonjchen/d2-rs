@@ -417,6 +417,26 @@ mod tests {
     }
 
     #[test]
+    fn highlight_label_follows_resolved_board_links() {
+        // d2compiler validateEdgeHighlight runs after resolveBoardLink: a link
+        // that resolves to nothing, or an explicit empty label, leaves no label.
+        for script in [
+            "a -> b: { link: steps.missing; annotation.shape: highlight }\n",
+            "layers.self: { a -> b: { link: root.layers.self; annotation.shape: highlight } }\n",
+            "a -> b: \"\" { link: https://example.com; annotation.shape: highlight }\n",
+        ] {
+            let error = compile(script).unwrap_err();
+            assert!(error.contains("runs over a label"), "{script}: {error}");
+        }
+        for script in [
+            "a -> b: { link: https://example.com; annotation.shape: highlight }\n",
+            "a -> b: { link: layers.x; annotation.shape: highlight }; layers.x: { c }\n",
+        ] {
+            compile(script).unwrap_or_else(|error| panic!("{script}: {error}"));
+        }
+    }
+
+    #[test]
     fn class_lasso_groups_applied_shapes() {
         let graph = compile(
             "classes: {\n  c: {\n    annotation: note\n    annotation.shape: lasso\n  }\n}\na.class: c\nb.class: c\n",

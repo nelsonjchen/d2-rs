@@ -389,22 +389,61 @@ pub(crate) fn render_validated(
         shapes,
         !opts.master_id.is_empty(),
     );
+    // d2svg.sharedShaftPaths: only with the default stylesheet and no master.
+    let shafts = if share_themes.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let owned = |i: usize| border_owned.get(i).copied().unwrap_or(false);
+        let commands: Vec<Vec<super::shared_shaft::ShaftCmd>> = connections
+            .iter()
+            .map(|c| {
+                if super::shared_shaft::can_share_shaft(c)
+                    && c.route.as_ref().is_some_and(|route| route.len() >= 2)
+                {
+                    super::shared_shaft::path_commands(&connection_path(c, &id_to_shape))
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        super::shared_shaft::shared_shaft_paths(connections, &commands, |i| {
+            !owned(i)
+                && crossing_effects.get(i).and_then(Option::as_ref).is_none()
+                && !commands[i].is_empty()
+                && super::shared_stroke::shareable_class_values(connections[i].classes.iter())
+                && super::shared_stroke::opaque_stroke_in(&connections[i].stroke, &share_themes)
+        })
+    };
     for object in &objects {
         let label_mask = match object {
-            Object::Connection(index, c) => draw_connection(
-                &mut buf,
-                &isolated_diagram_hash,
-                crossing_effects.get(*index).and_then(Option::as_ref),
-                c,
-                &mut defined,
-                &id_to_shape,
-                sketch,
-                inline_theme,
-                &mut markdown,
-                opts.master_id.is_empty(),
-                true,
-                border_owned.get(*index).copied().unwrap_or(false),
-            )?,
+            Object::Connection(index, c) => {
+                let shaft = shafts.get(index);
+                let shared = shaft.is_some();
+                if let Some(shaft) = shaft.filter(|shaft| !shaft.path.is_empty()) {
+                    // Mask the shaft and its markers together, as SVG does when a
+                    // single path owns both.
+                    write!(buf, r#"<g mask="url(#{isolated_diagram_hash})">"#).unwrap();
+                    super::shared_shaft::draw_shared_shaft(&mut buf, c, &shaft.path, inline_theme);
+                }
+                let label_mask = draw_connection(
+                    &mut buf,
+                    &isolated_diagram_hash,
+                    crossing_effects.get(*index).and_then(Option::as_ref),
+                    c,
+                    &mut defined,
+                    &id_to_shape,
+                    sketch,
+                    inline_theme,
+                    &mut markdown,
+                    opts.master_id.is_empty(),
+                    !shared,
+                    shared || border_owned.get(*index).copied().unwrap_or(false),
+                )?;
+                if shaft.is_some_and(|shaft| shaft.last) {
+                    buf.push_str("</g>");
+                }
+                label_mask
+            }
             Object::Shape(s) => {
                 let plan = border_plans.get(s.id.as_str());
                 draw_shape(

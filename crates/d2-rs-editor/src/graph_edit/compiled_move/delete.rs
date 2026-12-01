@@ -154,7 +154,7 @@ pub(super) fn ensure_node(
     };
     let column = (1..absolute.len()).any(|length| field(arena,root,&absolute[..length])
         .and_then(|f| arena.map(f)).and_then(|m| arena.get_field(m,&[ast::raw_string_box("shape",true)]))
-        .and_then(|f| arena.primary(f)).is_some_and(|s| matches!(arena.node(s),ir::Node::Scalar(s) if ["sql_table","class"].contains(&s.value.scalar_string().as_str()))));
+        .and_then(|f| arena.primary(f)).is_some_and(|s| matches!(arena.node(s),ir::Node::Scalar(s) if matches!(canonical_shape(&s.value.scalar_string()).as_str(), "sql-table" | "class"))));
     if let Some(object) = field(arena, root, &absolute).filter(|_| !column) {
         let persisting = references(arena, object).iter().any(|r| {
             r.edge
@@ -310,7 +310,7 @@ fn is_shape_option_key(boxes: &[Option<Shared<ast::StringBox>>]) -> bool {
         "src" | "fit" | "position" | "primary-key" | "numbered" | "mirrored" | "branched"
     )
 }
-fn canonical_shape(shape: &str) -> String {
+pub(super) fn canonical_shape(shape: &str) -> String {
     match ir::go_lowercase_text(shape).as_str() {
         "sql_table" => "sql-table".to_owned(),
         "stored_data" => "stored-data".to_owned(),
@@ -945,7 +945,7 @@ pub(in crate::graph_edit) fn delete(
         } else {
             let graph = cross_scope::Graph::new(&compiler.arena, selected, base_ast.clone());
             let special = compiler.arena.map(object).and_then(|m| compiler.arena.get_field(m,&[ast::raw_string_box("shape",true)]))
-                .and_then(|f| compiler.arena.primary(f)).is_some_and(|s| matches!(compiler.arena.node(s),ir::Node::Scalar(s) if ["sql_table","class"].contains(&s.value.scalar_string().as_str())));
+                .and_then(|f| compiler.arena.primary(f)).is_some_and(|s| matches!(compiler.arena.node(s),ir::Node::Scalar(s) if matches!(canonical_shape(&s.value.scalar_string()).as_str(), "sql-table" | "class")));
             let excluded = refs
                 .iter()
                 .filter_map(|r| r.edge.clone())

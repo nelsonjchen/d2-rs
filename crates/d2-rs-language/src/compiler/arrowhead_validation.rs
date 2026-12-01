@@ -2330,9 +2330,14 @@ impl ArrowheadValidation<'_> {
         if let Some(label) = self.effective_field(map, board_root, &["label"]) {
             return self.field_text(label).is_some_and(|text| !text.is_empty());
         }
-        // A link with no explicit label becomes the label after this check.
-        self.effective_field(map, board_root, &["link"])
-            .and_then(|field| self.field_text(field))
+        // Go hasPendingLinkLabel: an explicit label, even empty, keeps the link
+        // from becoming the label; the link counts only after board-link
+        // resolution (missing and self board links resolve to none).
+        if self.compiler.arena.primary(edge).is_some() {
+            return false;
+        }
+        let _session = self.compiler.graph_field_session();
+        super::graph::resolved_link(self.compiler, board_root, edge, true)
             .is_some_and(|text| !text.is_empty())
     }
 

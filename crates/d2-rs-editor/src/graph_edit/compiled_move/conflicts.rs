@@ -24,10 +24,12 @@ pub(super) fn rename(
                 ir::Node::Scalar(s) => Some(s.value.scalar_string()),
                 _ => None,
             });
-        if shape
-            .as_deref()
-            .is_some_and(|s| s == "sql_table" || s == "class")
-        {
+        if shape.as_deref().is_some_and(|s| {
+            matches!(
+                super::delete::canonical_shape(s).as_str(),
+                "sql-table" | "class"
+            )
+        }) {
             return Ok(false);
         }
     }
