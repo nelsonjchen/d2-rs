@@ -32,15 +32,16 @@ mod document_links;
 mod gif_delta;
 pub use gif_delta::{PalettedCanvas, encode_opaque_overlay};
 mod gif_encode;
+mod gif_loop;
 mod gif_playback;
 pub use gif_encode::ImageGifEncoder;
 pub use gif_playback::{
     AnimationViewports, admit_gif_frames_per_board, render_target_gif,
     render_target_gif_with_assets,
 };
+pub use gif_progress::{GifRasterMatte, gif_still_hold_frames};
 mod gif_progress;
 mod gif_quantize;
-pub use gif_progress::GifRasterMatte;
 pub use gif_quantize::palette as gif_median_cut_palette;
 mod go_png;
 mod go_zip;
@@ -293,6 +294,11 @@ pub fn export_with_sketch(
 /// Rows may have padding. Preview and document images carry no D2 eXIf chunk.
 pub fn encode_png_frame(frame: &d2_rs_raster::NrgbaImage) -> Result<Vec<u8>, ExportError> {
     go_png::encode_frame(frame).map_err(ExportError::Png)
+}
+
+/// fmt's default `%g` (`strconv.FormatFloat` with prec -1).
+pub fn fmt_g(value: f64) -> String {
+    gif_loop::go_fmt_g(value)
 }
 
 /// Add D2's Make/Model eXIf chunk after IHDR in fresh PNG encoder output.
@@ -677,6 +683,9 @@ pub fn render_animated_gif(
         RenderOptions::default(),
         false,
         interval_ms,
+        true,
+        false,
+        None,
     )
 }
 
@@ -702,7 +711,12 @@ fn has_animated_shapes(styles: &BTreeMap<NodeId, SourceNodeStyle>) -> bool {
         .any(|style| style.animated.as_deref().is_some_and(parse_animation_bool))
 }
 
-/// Encodes an animated graph with explicit canvas and sketch options.
+/// Encodes one board with explicit canvas and sketch options.
+/// `progress` is `ResolveAnimateProgress`: a configured interval paints the
+/// footer on a still hold and on each streaming animated sample. `automatic`
+/// is an unset interval: a steady board replaces it with `automaticGIFLoopMS`
+/// and samples the encoded GIF clock.
+#[allow(clippy::too_many_arguments)]
 pub fn render_animated_gif_with_options(
     graph: &Graph,
     result: &LayoutResult,
@@ -711,9 +725,42 @@ pub fn render_animated_gif_with_options(
     options: RenderOptions,
     sketch: bool,
     interval_ms: u64,
+    progress: bool,
+    automatic: bool,
+    ink: Option<[u8; 3]>,
 ) -> Result<Vec<u8>, ExportError> {
     // raster.go renderGIFWithSession for a one-board schedule.
-    let frames_per_board = admit_gif_frames_per_board(interval_ms)?;
+    let mut interval_ms = interval_ms;
+    let mut encoded_clock = false;
+    if automatic {
+        let target = GifTarget::new(graph, result, labels, styles, &options, sketch)?;
+        match target.automatic_gif_loop_ms() {
+            Ok(Some(ms)) => {
+                interval_ms = ms;
+                encoded_clock = true;
+            }
+            Ok(None) => {}
+            Err(message) => return Err(ExportError::Render(message)),
+        }
+    }
+    let frames_30 = admit_gif_frames_per_board(interval_ms)?;
+    let animated = if automatic {
+        encoded_clock
+    } else {
+        has_animated_content(graph, styles)
+    };
+    // A still past the 30fps count is one hold. An animated board is the
+    // total-frame error, before planning or rendering.
+    if !encoded_clock && animated && frames_30 > 1_800 {
+        return Err(ExportError::Render(
+            "GIF animation exceeds the 1800-frame limit".into(),
+        ));
+    }
+    let frames_per_board = if frames_30 > 1_800 {
+        gif_still_hold_frames(interval_ms)?
+    } else {
+        frames_30
+    };
     let board = plan_gif_board(
         graph,
         result,
@@ -725,13 +772,29 @@ pub fn render_animated_gif_with_options(
         frames_per_board,
     )?;
     let (width, height) = board.size();
-    validate_gif_normalized_footprint(width, height, frames_per_board)?;
-    let animated = has_animated_content(graph, styles);
+    if let Err(error) = validate_gif_normalized_footprint(width, height, frames_per_board) {
+        if encoded_clock {
+            return Err(ExportError::Render(format!(
+                "automatic {interval_ms}ms GIF loop: {error}; reduce --scale or use SVG"
+            )));
+        }
+        return Err(error);
+    }
+    // An unset interval with no paint period is a still hold, even when a
+    // zero-opacity track made has_animated_content true.
+    let streaming = if automatic {
+        encoded_clock
+    } else {
+        has_animated_content(graph, styles)
+    };
     encode_planned_gif_board(
         board,
-        animated,
+        streaming,
         interval_ms,
         Some(gif_board_matte(graph, &options)),
+        progress,
+        encoded_clock,
+        ink,
     )
 }
 
@@ -798,6 +861,12 @@ pub fn plan_video_board(
     sketch: bool,
 ) -> Result<VideoBoard, ExportError> {
     VideoBoard::plan(graph, result, labels, styles, options, sketch)
+}
+
+/// `d2cli.boardRasterMattes` for a diagram root fill. An empty fill is the
+/// theme background.
+pub fn gif_root_fill_matte(fill: &str, options: &RenderOptions) -> GifRasterMatte {
+    gif_fill_matte(fill, options)
 }
 
 pub use paged_admission::VideoBoard;
@@ -869,15 +938,41 @@ pub fn render_planned_gif_board(
     }
     render_gif_board_raster_samples(board, interval_ms)
 }
+/// Still-board pixels in the form the RGB PNG round-trip would decode to.
+///
+/// A motionless board is stored as color-type-2 PNG, and the packager's decode
+/// adds opaque alpha. The following premultiply is then an identity. Returning
+/// that RGBA skips both the encode and the decode.
+pub fn render_still_board_rgba(mut board: GifBoard) -> Result<(u32, u32, Vec<u8>), ExportError> {
+    board.preflight()?;
+    let (width, height, mut rgba) = board.render(0, 0)?;
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    Ok((width, height, rgba))
+}
 
-/// Encodes a single planned board. A motionless board is one still hold plus
-/// the v0.10.1 progress split (`raster.go`, `gif_progress.go`). An animated
-/// board keeps the 30fps sample loop.
+/// RGB PNG a still board's timeline packager expects. Same bytes as
+/// `render_planned_gif_board` writes for a motionless board.
+pub fn encode_still_board_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut stream = go_png::RowStream::new(width, height, 3);
+    stream.push_rows(rgba, 4);
+    stream.finish()
+}
+
+/// Encodes a single planned board. A motionless board is one still hold plus,
+/// when `progress` is set, the v0.10.1 progress split (`raster.go`,
+/// `gif_progress.go`). An automatic hold omits the footer. An animated board
+/// with progress paints that footer on each 30fps sample. `encoded_clock`
+/// samples cumulative encoded delays instead of the 30fps grid.
 pub fn encode_planned_gif_board(
     mut board: GifBoard,
     animated: bool,
     interval_ms: u64,
     matte: Option<GifRasterMatte>,
+    progress: bool,
+    encoded_clock: bool,
+    ink: Option<[u8; 3]>,
 ) -> Result<Vec<u8>, ExportError> {
     if interval_ms == 0 {
         return Err(ExportError::Gif(
@@ -894,15 +989,36 @@ pub fn encode_planned_gif_board(
             None,
             interval_ms,
             mattes.as_ref().map(|mattes| mattes.as_slice()),
+            progress,
+            ink,
         );
     }
     let frame_count = gif_frames_per_board(interval_ms)?;
     let delays = gif_sampled_frame_delays(frame_count, interval_ms)?;
+    let times = gif_sample_times(&delays, encoded_clock)?;
+    if progress {
+        let mut owned = Vec::with_capacity(frame_count);
+        for (frame_index, timestamp) in times.iter().copied().enumerate() {
+            let rendered = board.render(frame_index, timestamp)?;
+            #[cfg(feature = "diagnostic-traces")]
+            if std::env::var_os("D2_RS_GIF_TRACE_FRAMES").is_some() {
+                let mut stream = go_png::RowStream::new(rendered.0, rendered.1, 3);
+                stream.push_rows(&rendered.2, 4);
+                write_gif_trace_frame(frame_index, &stream.finish())?;
+            }
+            owned.push(rendered);
+        }
+        let samples = owned
+            .iter()
+            .map(|(width, height, rgba)| (rgba.as_slice(), *width, *height))
+            .collect::<Vec<_>>();
+        return gif_progress::encode_animated_progress(&samples, &delays, matte, ink);
+    }
     let mut encoder = gif_encode::Encoder::new(frame_count, true);
     let mut quantized = None;
     for (frame_index, delay) in delays.into_iter().enumerate() {
         if animated || quantized.is_none() {
-            let timestamp = gif_animation_frame_time_ns(frame_index)?;
+            let timestamp = times[frame_index];
             let (width, height, rgba) = board.render(frame_index, timestamp)?;
             #[cfg(feature = "diagnostic-traces")]
             if std::env::var_os("D2_RS_GIF_TRACE_FRAMES").is_some() {
@@ -1193,22 +1309,24 @@ pub fn package_gif_samples_with_placements(
 }
 /// Packages motionless boards with the v0.10.1 still-hold schedule.
 ///
-/// Each board is one graphic-control hold plus the progress split, painted on
-/// a shared canvas. Animated samples stay on
-/// [`package_gif_sampled_boards_with_interval`]. `placements` is the measured
-/// camera canvas and per-board offsets; without it, each board is centered on
-/// the largest board.
+/// `progress` paints the footer and splits holds. An automatic interval leaves
+/// it false: one graphic-control hold per board, no footer. A document that
+/// mixes still holds with sampled boards uses [`package_gif_timeline`].
+/// `placements` is the measured camera canvas and per-board offsets; without
+/// it, each board is centered on the largest board.
 pub fn package_static_gif_boards(
     png_boards: &[&[u8]],
     interval_ms: u64,
     placements: Option<([u32; 2], &[[u32; 2]])>,
     mattes: Option<&[GifRasterMatte]>,
+    progress: bool,
+    ink: Option<[u8; 3]>,
 ) -> Result<Vec<u8>, ExportError> {
     let boards = png_boards
         .iter()
         .map(|png| GifBoardSample::Png(png.to_vec()))
         .collect();
-    package_static_gif_board_samples(boards, interval_ms, placements, mattes)
+    package_static_gif_board_samples(boards, interval_ms, placements, mattes, progress, ink)
 }
 
 /// Packages motionless board samples (rasters or PNGs) on the v0.10.1
@@ -1218,6 +1336,8 @@ pub fn package_static_gif_board_samples(
     interval_ms: u64,
     placements: Option<([u32; 2], &[[u32; 2]])>,
     mattes: Option<&[GifRasterMatte]>,
+    progress: bool,
+    ink: Option<[u8; 3]>,
 ) -> Result<Vec<u8>, ExportError> {
     if boards.is_empty() {
         return Err(ExportError::Gif("cannot create an empty GIF".into()));
@@ -1246,15 +1366,121 @@ pub fn package_static_gif_board_samples(
         placements.map(|(_, offsets)| offsets),
         interval_ms,
         mattes,
+        progress,
+        ink,
     )
 }
-/// `d2cli.boardRasterMattes` for one compiled board.
-pub fn gif_board_matte(graph: &Graph, options: &RenderOptions) -> GifRasterMatte {
-    let fill = graph
-        .root_style
-        .as_ref()
-        .and_then(|style| style.fill.as_deref())
-        .unwrap_or("N7");
+/// `package_static_gif_boards` for pixels that already match a decoded RGB PNG.
+pub fn package_static_gif_rgba(
+    boards: &[(&[u8], u32, u32)],
+    interval_ms: u64,
+    placements: Option<([u32; 2], &[[u32; 2]])>,
+    mattes: Option<&[GifRasterMatte]>,
+    progress: bool,
+    ink: Option<[u8; 3]>,
+) -> Result<Vec<u8>, ExportError> {
+    gif_progress::encode_still_boards(
+        boards,
+        placements.map(|(canvas, _)| canvas),
+        placements.map(|(_, offsets)| offsets),
+        interval_ms,
+        mattes,
+        progress,
+        ink,
+    )
+}
+/// Packages a mixed still/animated GIF on one canvas.
+///
+/// A one-frame board is a still hold. A sampled board keeps its frames and
+/// receives that hold distributed by `AppendFrameDelays`. `progress` follows
+/// `Config.ResolveAnimateProgress`.
+pub fn package_gif_timeline(
+    board_frames: Vec<Vec<GifBoardSample>>,
+    interval_ms: u64,
+    placements: Option<([u32; 2], &[[u32; 2]])>,
+    mattes: Option<&[GifRasterMatte]>,
+    progress: bool,
+    ink: Option<[u8; 3]>,
+) -> Result<Vec<u8>, ExportError> {
+    if board_frames.is_empty() {
+        return Err(ExportError::Gif("cannot create an empty GIF".into()));
+    }
+    if let Some((_, offsets)) = placements
+        && offsets.len() != board_frames.len()
+    {
+        return Err(ExportError::Gif("GIF requires one offset per board".into()));
+    }
+    if let Some(mattes) = mattes
+        && mattes.len() != board_frames.len()
+    {
+        return Err(ExportError::Gif("GIF requires one matte per board".into()));
+    }
+    let mut decoded = Vec::with_capacity(board_frames.len());
+    for (board_index, frames) in board_frames.into_iter().enumerate() {
+        if frames.is_empty() {
+            return Err(ExportError::Gif(format!(
+                "GIF board {board_index} has no rendered frames"
+            )));
+        }
+        let mut samples = Vec::with_capacity(frames.len());
+        for sample in frames {
+            samples.push(sample.into_decoded()?);
+        }
+        decoded.push(samples);
+    }
+    let measured = placements.map(|(canvas, _)| canvas).unwrap_or_else(|| {
+        decoded
+            .iter()
+            .flatten()
+            .fold([0, 0], |[width, height], frame| {
+                [width.max(frame.width()), height.max(frame.height())]
+            })
+    });
+    let centered;
+    let offsets: &[[u32; 2]] = if let Some((_, offsets)) = placements {
+        offsets
+    } else {
+        centered = decoded
+            .iter()
+            .map(|frames| {
+                let board_w = frames.iter().map(DecodedFrame::width).max().unwrap_or(0);
+                let board_h = frames.iter().map(DecodedFrame::height).max().unwrap_or(0);
+                [
+                    measured[0].saturating_sub(board_w) / 2,
+                    measured[1].saturating_sub(board_h) / 2,
+                ]
+            })
+            .collect::<Vec<_>>();
+        &centered
+    };
+    let samples = decoded
+        .iter()
+        .map(|frames| {
+            frames
+                .iter()
+                .map(|frame| gif_progress::TimelineSample {
+                    rgba: frame.data(),
+                    width: frame.width(),
+                    height: frame.height(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let boards = samples
+        .iter()
+        .enumerate()
+        .map(|(index, samples)| gif_progress::TimelineBoard {
+            samples,
+            offset: offsets[index],
+            matte: mattes.map(|mattes| mattes[index]),
+        })
+        .collect::<Vec<_>>();
+    gif_progress::encode_timeline(&boards, Some(measured), interval_ms, progress, ink)
+}
+/// `d2cli.boardRasterMattes` for one root fill. An empty fill is the theme
+/// background, matching a compiled board that did not set `style.fill`.
+pub(crate) fn gif_fill_matte(fill: &str, options: &RenderOptions) -> GifRasterMatte {
+    let fill = if fill.is_empty() { "N7" } else { fill };
     let theme = themed_palette(options.theme_id.unwrap_or(0), &options.theme_overrides);
     let board = video_board_matte(theme.as_ref(), fill);
     let footer = if d2_rs_scenebuild::is_gradient(fill) {
@@ -1263,6 +1489,48 @@ pub fn gif_board_matte(graph: &Graph, options: &RenderOptions) -> GifRasterMatte
         board
     };
     GifRasterMatte { board, footer }
+}
+
+/// `d2cli.boardRasterMattes` for one compiled board.
+pub fn gif_board_matte(graph: &Graph, options: &RenderOptions) -> GifRasterMatte {
+    let fill = graph
+        .root_style
+        .as_ref()
+        .and_then(|style| style.fill.as_deref())
+        .unwrap_or("N7");
+    gif_fill_matte(fill, options)
+}
+
+/// `d2animate.ProgressLineHeight`.
+pub fn progress_line_height(width: u32, height: u32) -> u32 {
+    gif_progress::progress_line_height(width, height)
+}
+
+/// Inverse-contrast ink and the 24% track, from `animationProgressInk`.
+/// `color` is `ResolveAnimateProgressColor`; empty keeps inverse contrast.
+/// The track always blends the footer with inverse contrast.
+pub fn progress_ink(footer: [u8; 4]) -> ([u8; 4], [u8; 4]) {
+    progress_ink_with_color(footer, None)
+}
+
+/// `animationProgressInk` with an explicit paint. `None` is inverse contrast.
+pub fn progress_ink_with_color(footer: [u8; 4], color: Option<[u8; 3]>) -> ([u8; 4], [u8; 4]) {
+    let rgb = [footer[0], footer[1], footer[2]];
+    let contrast = gif_progress::inverse_contrast(rgb);
+    let ink = color.unwrap_or(contrast);
+    let track = gif_progress::blend(rgb, contrast, gif_progress::PROGRESS_TRACK_OPACITY);
+    (
+        [ink[0], ink[1], ink[2], 255],
+        [track[0], track[1], track[2], 255],
+    )
+}
+
+/// `d2color.ParseRGBA` for a validated progress paint. Empty stays unset.
+pub fn parse_progress_color(paint: &str) -> Option<[u8; 3]> {
+    if paint.is_empty() {
+        return None;
+    }
+    d2_rs_math::svg_color::parse_rgba(paint).map(|rgba| [rgba[0], rgba[1], rgba[2]])
 }
 
 fn themed_palette(
@@ -1415,6 +1683,15 @@ pub fn package_gif_board_samples(
 }
 
 impl GifBoardSample {
+    /// An opaque RGBA8 raster that equals the decoded form of its PNG.
+    pub fn raster(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self::Raster(GifRasterSample {
+            width,
+            height,
+            rgba,
+        })
+    }
+
     fn into_decoded(self) -> Result<DecodedFrame, ExportError> {
         match self {
             Self::Png(png) => DecodedFrame::decode_png(&png)
@@ -1985,6 +2262,30 @@ fn gif_animation_frame_time_ns(frame_index: usize) -> Result<i64, ExportError> {
         .ok_or_else(|| {
             ExportError::Gif("GIF animation frame time exceeds the duration domain".into())
         })
+}
+
+/// Sample timestamps for one board.
+///
+/// An encoded clock accumulates the centisecond delays the encoder writes
+/// (`raster.go` `sampleGIFClock`). The 30fps grid is `AnimationFrameTime`.
+fn gif_sample_times(delays: &[u16], encoded_clock: bool) -> Result<Vec<i64>, ExportError> {
+    if !encoded_clock {
+        return (0..delays.len()).map(gif_animation_frame_time_ns).collect();
+    }
+    let mut elapsed_cs = 0i64;
+    let mut times = Vec::with_capacity(delays.len());
+    for delay in delays {
+        let elapsed_ms = elapsed_cs.checked_mul(10).ok_or_else(|| {
+            ExportError::Gif("GIF animation frame time exceeds the duration domain".into())
+        })?;
+        times.push(elapsed_ms.checked_mul(1_000_000).ok_or_else(|| {
+            ExportError::Gif("GIF animation frame time exceeds the duration domain".into())
+        })?);
+        elapsed_cs = elapsed_cs.checked_add(i64::from(*delay)).ok_or_else(|| {
+            ExportError::Gif("GIF animation frame time exceeds the duration domain".into())
+        })?;
+    }
+    Ok(times)
 }
 
 fn render_gif_with_options(

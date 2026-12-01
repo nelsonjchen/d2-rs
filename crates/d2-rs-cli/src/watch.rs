@@ -443,7 +443,9 @@ fn compile_and_publish<F>(
     }
     // watch.go:472-475 sends compile's resolved renderOpts.Scale, which
     // source config fills when no flag or $SCALE set it, only with an SVG.
-    let scale = if svg.is_empty() {
+    // main.go:707 nils that pointer when --video-size is set, before the
+    // video preview wrapper. The client multiplies the SVG by this scale.
+    let scale = if svg.is_empty() || video_size_clears_scale(&config.render_args) {
         None
     } else if config.scale_explicit {
         config.scale
@@ -1482,6 +1484,14 @@ fn is_value_flag(flag: &str) -> bool {
     )
 }
 
+fn video_size_clears_scale(render_args: &[String]) -> bool {
+    // main.go:707. A successful compile with this flag is a video export;
+    // a non-video path fails before a preview SVG exists.
+    render_args
+        .iter()
+        .any(|arg| arg == "--video-size" || arg.starts_with("--video-size="))
+}
+
 fn parse_scale_env() -> Result<Option<f64>, String> {
     let Some(value) = super::go_env("SCALE") else {
         return Ok(None);
@@ -1511,6 +1521,24 @@ mod tests {
             websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[test]
+    fn video_size_clears_the_broadcast_scale() {
+        assert!(video_size_clears_scale(&[
+            "in.d2".into(),
+            "--video-size=320x180".into(),
+            "out.mp4".into()
+        ]));
+        assert!(video_size_clears_scale(&[
+            "--video-size".into(),
+            "320x180".into()
+        ]));
+        assert!(!video_size_clears_scale(&[
+            "in.d2".into(),
+            "out.mp4".into()
+        ]));
+        assert!(!video_size_clears_scale(&["--video-quality=high".into()]));
     }
 
     #[test]

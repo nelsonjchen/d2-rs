@@ -54,20 +54,25 @@ fn sampled_gif_distinguishes_scene_and_frame_bounds_errors() {
 
 #[test]
 fn gif_limits_distinguish_a_single_board_from_the_total_frame_count() {
-    const PER_BOARD: &str = "GIF requires 1801 frames per board, exceeding the 1800-frame limit";
+    // d2cli/raster.go v0.10.1: an interval above 1800*65535*10 is a range
+    // error. A still or step board past the 30fps count encodes as holds.
+    // An animated board past 1800 frames is the total-frame error. A
+    // duration on a motionless tree uses that hold schedule, then the
+    // board image error.
     const TOTAL: &str = "GIF animation exceeds the 1800-frame limit";
-    let steps = b"a: \"\" {width: 10; height: 10}\nsteps: {next: {a.style.fill: red}}\n";
+    const RANGE: &str = "GIF board interval 1179630001ms is outside the supported range";
+    const IMAGE: &str = "GIF board 1 scene: scene: shape \"b\" image asset: imageasset: probe \"data:image/png\": unsupported or malformed image with MIME type \"image/png\"";
+    let pulse = b"x: {style.animated: true}\n";
+    let two = b"a: A\nlayers: {second: {b: {style.animated: true}}}\n";
     let broken_image = br#"a: A
 layers: {second: {b: B {shape: image; icon: "data:image/png;base64,YnJva2VuIGZpbGU="}}}
 "#;
-    // raster.go admits the schedule before wrapping board errors or loading
-    // images, including when the animation uses a sampled target tree.
     for (source, interval, duration, error) in [
-        (b"a: A\n".as_slice(), "60001", "0", PER_BOARD),
-        (steps.as_slice(), "60000", "0", TOTAL),
-        (steps.as_slice(), "60001", "0", PER_BOARD),
-        (broken_image.as_slice(), "30001", "43", TOTAL),
-        (broken_image.as_slice(), "60001", "43", PER_BOARD),
+        (pulse.as_slice(), "60001", "0", TOTAL),
+        (two.as_slice(), "60000", "0", TOTAL),
+        (b"a: A\n".as_slice(), "1179630001", "0", RANGE),
+        (broken_image.as_slice(), "30001", "43", IMAGE),
+        (broken_image.as_slice(), "60001", "43", IMAGE),
     ] {
         let output = gif_stdout(
             source,
@@ -82,6 +87,23 @@ layers: {second: {b: B {shape: image; icon: "data:image/png;base64,YnJva2VuIGZpb
         );
         assert_gif_error(output, error);
     }
+    let still = gif_stdout(
+        b"a: A\n",
+        &[
+            "--layout=dagre",
+            "--pad=0",
+            "--animate-interval",
+            "60001",
+            "--animate-duration",
+            "0",
+        ],
+    );
+    assert!(
+        still.status.success(),
+        "{}",
+        String::from_utf8_lossy(&still.stderr)
+    );
+    assert!(still.stdout.starts_with(b"GIF89a"));
 }
 
 #[test]
@@ -109,14 +131,30 @@ fn sampled_tala_gif_keeps_pinned_boards_in_world_coordinates() {
         let mut options = gif::DecodeOptions::new();
         options.set_color_output(gif::ColorOutput::RGBA);
         let mut reader = options.read_info(output.stdout.as_slice()).unwrap();
-        assert_eq!((reader.width(), reader.height()), (54, 15));
+        // v0.10.1 paints the progress footer on a configured interval, so the
+        // canvas is the 15px board plus the 10px footer. Disposal-1 subrects
+        // omit unchanged rows; the world x is read from the composited screen.
+        assert_eq!((reader.width(), reader.height()), (54, 25));
+        let width = usize::from(reader.width());
+        let height = usize::from(reader.height());
+        let mut screen = vec![0_u8; width * height * 4];
+        // 101 ms is 11 cs. A still hold is one graphic-control delay, then
+        // the configured interval's progress footer splits it into [3, 4, 4].
         for x in [0, 36] {
-            for delay in [2, 3, 3, 3] {
+            for delay in [3, 4, 4] {
                 let frame = reader.read_next_frame().unwrap().unwrap();
                 assert_eq!(frame.delay, delay);
+                let frame_width = usize::from(frame.width);
+                let left = usize::from(frame.left);
+                let top = usize::from(frame.top);
+                for row in 0..usize::from(frame.height) {
+                    let src = row * frame_width * 4;
+                    let dst = ((top + row) * width + left) * 4;
+                    screen[dst..dst + frame_width * 4]
+                        .copy_from_slice(&frame.buffer[src..src + frame_width * 4]);
+                }
                 assert_eq!(
-                    frame
-                        .buffer
+                    screen
                         .chunks_exact(4)
                         .position(|pixel| pixel == [255, 0, 0, 255]),
                     Some(x)
@@ -128,7 +166,7 @@ fn sampled_tala_gif_keeps_pinned_boards_in_world_coordinates() {
 }
 
 #[test]
-fn tala_gif_keeps_one_camera_for_pinned_scenarios_and_steps() {
+fn tala_gif_no_duration_uses_the_streaming_schedule() {
     let source = br#"
 a: "" {left: 60; top: 50; width: 30; height: 30; style: {fill: red; stroke-width: 0}}
 layers: {
@@ -154,32 +192,38 @@ steps: {move: {a.left: 160}; hold: {}}
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
     let mut reader = options.read_info(output.stdout.as_slice()).unwrap();
-    // Captured from the D2 v0.10.1 release on arm64: the progress footer adds
-    // 10 rows, and later pictures are encoded as changed rectangles.
+    // v0.10.1 has no duration here, so this is the still/streaming schedule,
+    // not the sampled camera. The release GIF is 170x40: the root and the
+    // move step stay on that canvas, the independent layer and west scenario
+    // are their own 91x40 frames, and the last frame is the progress footer.
     assert_eq!((reader.width(), reader.height()), (170, 40));
-    // d2cli/gif_viewport.go and raster.go place related boards in world
-    // coordinates and center the independent layer in the final GIF.
-    let mut canvas = vec![[0u8; 4]; 170 * 40];
-    for (rect, color, x, y) in [
-        ((0, 0, 170, 40), [255, 0, 0, 255], 40, 0),
-        ((0, 0, 91, 40), [0, 0, 255, 255], 79, 9),
-        ((0, 0, 91, 40), [255, 0, 0, 255], 0, 0),
-        ((0, 0, 170, 40), [255, 0, 0, 255], 140, 0),
-        ((104, 38, 66, 2), [255, 0, 0, 255], 140, 0),
-    ] {
+    let expected = [
+        (0, 0, 170, 40, Some(40), None),
+        (0, 0, 91, 40, None, Some(9 * 91 + 79)),
+        (0, 0, 91, 40, Some(0), None),
+        (0, 0, 170, 40, Some(140), None),
+        (104, 38, 66, 2, None, None),
+    ];
+    for (left, top, width, height, red, blue) in expected {
         let frame = reader.read_next_frame().unwrap().unwrap();
-        assert_eq!((frame.left, frame.top, frame.width, frame.height), rect);
-        assert_eq!(frame.delay, 3);
-        for (index, pixel) in frame.buffer.chunks_exact(4).enumerate() {
-            if pixel[3] != 0 {
-                let row = frame.top as usize + index / frame.width as usize;
-                let column = frame.left as usize + index % frame.width as usize;
-                canvas[row * 170 + column].copy_from_slice(pixel);
-            }
-        }
         assert_eq!(
-            canvas.iter().position(|pixel| *pixel == color),
-            Some(y * 170 + x),
+            (frame.left, frame.top, frame.width, frame.height),
+            (left, top, width, height)
+        );
+        assert_eq!(frame.delay, 3);
+        assert_eq!(
+            frame
+                .buffer
+                .chunks_exact(4)
+                .position(|pixel| pixel == [255, 0, 0, 255]),
+            red
+        );
+        assert_eq!(
+            frame
+                .buffer
+                .chunks_exact(4)
+                .position(|pixel| pixel == [0, 0, 255, 255]),
+            blue
         );
     }
     assert!(reader.read_next_frame().unwrap().is_none());

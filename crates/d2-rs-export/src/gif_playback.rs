@@ -3,7 +3,7 @@
 
 use super::{
     ExportError, GifBoard, GifTarget, RenderOptions, append_gif_frame_delays,
-    gif_animation_frame_time_ns, gif_encode, gif_frames_per_board, gif_quantize,
+    gif_animation_frame_time_ns, gif_encode, gif_frames_per_board, gif_progress, gif_quantize,
     paged_admission::{GifBoardPlanError, Resources},
     validate_gif_normalized_footprint,
 };
@@ -268,42 +268,50 @@ fn motion_frames(frames: &mut Vec<PlaybackFrame<'_>>) {
     frames.push(end);
 }
 
+/// raster.go paintGIFFrames. A 1 cs sample was captured faster than GIF's
+/// 10 ms clock. A long endpoint hold must not stretch those samples: only its
+/// first two ticks are available, and a denser run keeps the 20 ms pictures.
 fn paint_frames(frames: &mut Vec<PlaybackFrame<'_>>, previous: Option<&TargetDiagram>) {
     if !frames.iter().any(|frame| step_delay(*frame) == 1) {
         return;
     }
-    let mut end = *frames.last().expect("step endpoint");
+    let end = *frames.last().expect("step endpoint");
     let slot = end.elapsed_ms + end.duration_ms;
-    let ticks = (slot + 9) / 10;
-    let capacity = (ticks / 2).max(1) as usize;
+    let ticks = ((slot + 9) / 10).min(end.elapsed_ms / 10 + 2);
+    let capacity = (ticks / 2).max(1);
+    if capacity > 2 && frames.len() as i64 > capacity {
+        motion_frames(frames);
+        return;
+    }
     frames.retain(|frame| step_delay(*frame) != 0);
     if capacity == 1 {
         frames.clear();
-        end.elapsed_ms = 0;
-        end.duration_ms = slot;
-        frames.push(end);
+        let mut held = end;
+        held.elapsed_ms = 0;
+        held.duration_ms = slot;
+        frames.push(held);
         return;
     }
-    if frames.len() > capacity
+    if frames.len() as i64 > capacity
         && previous.is_some_and(|board| board.same_gif_appearance(frames[0].diagram))
     {
         // Its starting picture already occupied the previous board slot.
         frames.remove(0);
     }
-    if frames.len() > capacity {
-        let intervals = capacity - 1;
-        for i in 0..capacity {
-            let index = (i * (frames.len() - 1) + intervals / 2) / intervals;
-            frames[i] = frames[index];
-        }
-        frames.truncate(capacity);
+    if frames.len() as i64 > capacity {
+        // Only two pictures fit. Preserve the exact endpoint.
+        frames[1] = end;
+        frames.truncate(2);
     }
     let mut start = 0;
     for i in 0..frames.len() {
-        let next = frames.get(i + 1).map_or(slot, |next| {
+        let next = if i + 1 == frames.len() {
+            slot
+        } else {
             let remaining = (frames.len() - i - 1) as i64;
-            10 * (start / 10 + 2).max((next.elapsed_ms / 10).min(ticks - 2 * remaining))
-        });
+            let native = frames[i + 1].elapsed_ms / 10;
+            10 * (start / 10 + 2).max(native.min(ticks - 2 * remaining))
+        };
         frames[i].elapsed_ms = start;
         frames[i].duration_ms = next - start;
         start = next;
@@ -314,6 +322,7 @@ struct Segment<'a> {
     frame: PlaybackFrame<'a>,
     group: Option<usize>,
     delays: std::ops::Range<usize>,
+    board: usize,
 }
 
 fn timeline<'a>(
@@ -325,7 +334,7 @@ fn timeline<'a>(
     let mut frames = Vec::new();
     let mut timeline = Vec::new();
     let mut previous: Option<&TargetDiagram> = None;
-    for &board in boards {
+    for (board_index, &board) in boards.iter().enumerate() {
         frames.clear();
         frames.extend(board.playback_frames(interval));
         let dense_motion = board.has_layout_continuity()
@@ -344,10 +353,16 @@ fn timeline<'a>(
             if delay == 0 {
                 continue;
             }
+            // raster.go: still holds are one graphic-control delay
+            // (`1 + (delay-1)/MaxUint16`). 30 fps is only for a layer route,
+            // an active icon stream, or a paint period. Routes and icon
+            // departures are not on this diagram; style.animated is the period.
             let mut count = if frame.tween_sample {
                 1
-            } else {
+            } else if frame.diagram.has_paint_animation() {
                 gif_frames_per_board(frame.duration_ms as u64)?
+            } else {
+                1 + (delay - 1) / usize::from(u16::MAX)
             };
             if board.has_tween_samples() || board.has_grid_motion() {
                 count = count.min((delay / 2).max(1));
@@ -363,6 +378,7 @@ fn timeline<'a>(
                 frame,
                 group: cameras.group(frame.diagram),
                 delays: start..delays.len(),
+                board: board_index,
             });
         }
         previous = Some(board);
@@ -401,11 +417,15 @@ fn collect_boards(root: &TargetDiagram) -> Result<Vec<&TargetDiagram>, ExportErr
 
 /// Renders an already laid-out target tree, including supplied tween samples.
 /// The caller supplies the resolved render options and acquired image bytes.
+/// `progress` paints the v0.10.1 footer and delta-encodes a configured
+/// interval. An implicit hold keeps the nil-paint encoder.
 pub fn render_target_gif(
     root: &TargetDiagram,
     options: &RenderOptions,
     sketch: bool,
     interval_ms: u64,
+    progress: bool,
+    ink: Option<[u8; 3]>,
 ) -> Result<Vec<u8>, ExportError> {
     render_target_gif_inner(
         root,
@@ -413,6 +433,8 @@ pub fn render_target_gif(
         sketch,
         interval_ms,
         root.animate_duration().is_some_and(|duration| duration > 0),
+        progress,
+        ink,
         |_| Ok(()),
     )
 }
@@ -426,6 +448,8 @@ pub fn render_target_gif_with_assets(
     sketch: bool,
     interval_ms: u64,
     tween_scenarios: bool,
+    progress: bool,
+    ink: Option<[u8; 3]>,
     load: impl FnOnce(&mut RenderOptions) -> Result<(), String>,
 ) -> Result<Vec<u8>, ExportError> {
     render_target_gif_inner(
@@ -434,19 +458,63 @@ pub fn render_target_gif_with_assets(
         sketch,
         interval_ms,
         tween_scenarios,
+        progress,
+        ink,
         |options| load(options.to_mut()).map_err(ExportError::Render),
     )
 }
 
-/// The per-board frame ceiling applies before collecting boards or loading assets.
+/// `d2cli/raster.go` admits an interval in `1..=1800*65535*10`. The 30fps
+/// count is a planning figure; a motionless board that would exceed 1800
+/// frames is one still hold, not a per-board reject.
 pub fn admit_gif_frames_per_board(interval_ms: u64) -> Result<usize, ExportError> {
-    let frames = gif_frames_per_board(interval_ms)?;
-    if frames > MAX_FRAMES {
+    const GIF_MAX_BOARD_INTERVAL_MS: u64 = 1_800 * 65_535 * 10;
+    if interval_ms > GIF_MAX_BOARD_INTERVAL_MS {
         return Err(ExportError::Render(format!(
-            "GIF requires {frames} frames per board, exceeding the {MAX_FRAMES}-frame limit"
+            "GIF board interval {interval_ms}ms is outside the supported range"
         )));
     }
-    Ok(frames)
+    gif_frames_per_board(interval_ms)
+}
+fn encode_motionless_gif(
+    boards: &[&TargetDiagram],
+    options: &RenderOptions,
+    sketch: bool,
+    interval_ms: u64,
+    progress: bool,
+    ink: Option<[u8; 3]>,
+) -> Result<Vec<u8>, ExportError> {
+    let resources = Resources::for_gif(options)?;
+    let total = boards.len();
+    let mut rendered = Vec::with_capacity(total);
+    let mut scratch = Vec::new();
+    for (index, diagram) in boards.iter().enumerate() {
+        let target = GifTarget::playback_frame(diagram, &mut scratch)
+            .map_err(|error| segment_error(index, error))?;
+        let mut board = GifBoard::plan_target_with_resources(
+            target, options, sketch, total, total, &resources, None,
+        )
+        .map_err(|error| match error {
+            GifBoardPlanError::Scene(error) => {
+                ExportError::Render(format!("GIF board {index} scene: {error}"))
+            }
+            GifBoardPlanError::FrameBounds(error) => segment_error(index, error),
+        })?;
+        board
+            .preflight()
+            .map_err(|error| segment_error(index, error))?;
+        let (width, height, rgba) = board
+            .render(0, 0)
+            .map_err(|error| segment_error(index, error))?;
+        rendered.push((rgba, width, height));
+    }
+    let samples = rendered
+        .iter()
+        .map(|(rgba, width, height)| (rgba.as_slice(), *width, *height))
+        .collect::<Vec<_>>();
+    // Configured interval: paint the footer and split the hold, matching
+    // raster.go once the 30fps product is no longer the admission count.
+    super::gif_progress::encode_still_boards(&samples, None, None, interval_ms, None, progress, ink)
 }
 
 fn render_target_gif_inner(
@@ -455,6 +523,8 @@ fn render_target_gif_inner(
     sketch: bool,
     interval_ms: u64,
     tween_scenarios: bool,
+    progress: bool,
+    ink: Option<[u8; 3]>,
     load: impl FnOnce(&mut Cow<'_, RenderOptions>) -> Result<(), ExportError>,
 ) -> Result<Vec<u8>, ExportError> {
     if interval_ms == 0 {
@@ -462,13 +532,21 @@ fn render_target_gif_inner(
             "GIF animation interval must be positive".into(),
         ));
     }
-    admit_gif_frames_per_board(interval_ms)?;
+    let frames_30 = admit_gif_frames_per_board(interval_ms)?;
     options
         .custom_fonts
         .register()
         .map_err(ExportError::Render)?;
     root.validate_render_target().map_err(ExportError::Render)?;
     let boards = collect_boards(root)?;
+    if frames_30.saturating_mul(boards.len()) > MAX_FRAMES
+        && boards.iter().all(|board| {
+            !board.has_tween_samples() && !board.has_grid_motion() && !board.has_paint_animation()
+        })
+    {
+        load(&mut options)?;
+        return encode_motionless_gif(&boards, &options, sketch, interval_ms, progress, ink);
+    }
     let has_shared_camera = boards
         .iter()
         .any(|board| board.has_grid_motion() || board.has_layout_continuity());
@@ -540,7 +618,7 @@ fn render_target_gif_inner(
         let [w, h] = canvas.map(|value| u32::try_from(value).unwrap_or(u32::MAX));
         validate_gif_normalized_footprint(w, h, delays.len())
             .map_err(|error| segment_error(index, error))?;
-        let frames = render_segment(board, &segment, animated)
+        let frames = render_segment(board, &segment, animated, progress)
             .map_err(|error| segment_error(index, error))?;
         segments.push((bounds, segment, frames));
     }
@@ -551,22 +629,33 @@ fn render_target_gif_inner(
         u16::try_from(canvas[1])
             .map_err(|_| ExportError::Gif("GIF canvas height exceeds 65535 pixels".into()))?,
     ];
+    if progress {
+        let encoded = encode_playback_progress(
+            segments,
+            &cameras,
+            &delays,
+            width,
+            height,
+            options.as_ref(),
+            ink,
+        )?;
+        if encoded.len() >= MAX_ENCODED_BYTES {
+            return Err(ExportError::Gif(format!(
+                "GIF encoded output exceeds the {MAX_ENCODED_BYTES}-byte limit"
+            )));
+        }
+        return Ok(encoded);
+    }
     let mut encoder = gif_encode::Encoder::new(delays.len(), true);
     for (bounds, segment, frames) in segments {
-        let group = segment
-            .group
-            .map_or(bounds, |group| cameras.cameras[group].canvas);
-        let [w, h] = dimensions(group);
-        let offset = [
-            ((i64::from(width) - w) / 2 + bounds[0] - group[0]) as u16,
-            ((i64::from(height) - h) / 2 + bounds[1] - group[1]) as u16,
-        ];
+        let offset = frame_offset(bounds, segment.group, &cameras, width, height);
         let mut frames = frames.into_iter();
-        let mut frame =
-            frames
-                .next()
-                .expect("positive segment count")
-                .normalize([width, height], offset, 0);
+        let mut frame = frames
+            .next()
+            .expect("positive segment count")
+            .quantized
+            .expect("motionless GIF frames are quantized before encoding")
+            .normalize([width, height], offset, 0);
         for &delay in &delays[segment.delays] {
             frame.delay = delay;
             encoder.write_frame(&frame);
@@ -576,7 +665,10 @@ fn render_target_gif_inner(
                 )));
             }
             if let Some(next) = frames.next() {
-                frame = next.normalize([width, height], offset, 0);
+                frame = next
+                    .quantized
+                    .expect("motionless GIF frames are quantized before encoding")
+                    .normalize([width, height], offset, 0);
             }
         }
     }
@@ -587,18 +679,123 @@ fn segment_error(index: usize, error: ExportError) -> ExportError {
     ExportError::Render(format!("GIF board {index}: {error}"))
 }
 
+struct PlaybackRaster {
+    quantized: Option<gif_quantize::QuantizedFrame>,
+    rgba: Option<Vec<u8>>,
+    size: [u32; 2],
+}
+
+fn frame_offset(
+    bounds: Bounds,
+    group: Option<usize>,
+    cameras: &AnimationViewports,
+    width: u16,
+    height: u16,
+) -> [u16; 2] {
+    let group_bounds = group.map_or(bounds, |group| cameras.cameras[group].canvas);
+    let [w, h] = dimensions(group_bounds);
+    [
+        ((i64::from(width) - w) / 2 + bounds[0] - group_bounds[0]) as u16,
+        ((i64::from(height) - h) / 2 + bounds[1] - group_bounds[1]) as u16,
+    ]
+}
+
+struct HeldPose {
+    rgba: Vec<u8>,
+    size: [u32; 2],
+    offset: [u32; 2],
+    matte: gif_progress::GifRasterMatte,
+}
+
+fn encode_playback_progress(
+    segments: Vec<(Bounds, Segment<'_>, Vec<PlaybackRaster>)>,
+    cameras: &AnimationViewports,
+    delays: &[u16],
+    width: u16,
+    height: u16,
+    options: &RenderOptions,
+    ink: Option<[u8; 3]>,
+) -> Result<Vec<u8>, ExportError> {
+    let mut held = Vec::new();
+    let mut owners = Vec::new();
+    let mut starts = Vec::new();
+    let mut elapsed = 0_u64;
+    let mut last_board = None;
+    for (bounds, segment, frames) in segments {
+        if last_board.is_some() && last_board != Some(segment.board) && elapsed > 0 {
+            starts.push(elapsed);
+        }
+        last_board = Some(segment.board);
+        let offset = frame_offset(bounds, segment.group, cameras, width, height);
+        let matte = super::gif_fill_matte(segment.frame.diagram.root_fill(), options);
+        let mut rasters = frames.into_iter();
+        let mut current = rasters.next().expect("positive segment count");
+        let mut fresh = true;
+        for &delay in &delays[segment.delays] {
+            elapsed += u64::from(delay);
+            if fresh {
+                let owner = held.len();
+                held.push(HeldPose {
+                    rgba: current.rgba.take().expect("progress keeps the raster"),
+                    size: current.size,
+                    offset: [u32::from(offset[0]), u32::from(offset[1])],
+                    matte,
+                });
+                owners.push(owner);
+                fresh = false;
+            } else {
+                owners.push(*owners.last().expect("pose"));
+            }
+            if let Some(next) = rasters.next() {
+                current = next;
+                fresh = true;
+            }
+        }
+    }
+    let poses = held
+        .iter()
+        .map(|pose| gif_progress::OverlayPose {
+            rgba: &pose.rgba,
+            width: pose.size[0],
+            height: pose.size[1],
+            offset: pose.offset,
+            matte: Some(pose.matte),
+        })
+        .collect::<Vec<_>>();
+    gif_progress::encode_scheduled_progress(
+        &poses,
+        &owners,
+        delays,
+        [u32::from(width), u32::from(height)],
+        &starts,
+        ink,
+    )
+}
+
 fn render_segment(
     mut board: GifBoard,
     segment: &Segment<'_>,
     animated: bool,
-) -> Result<Vec<gif_quantize::QuantizedFrame>, ExportError> {
+    keep_rgba: bool,
+) -> Result<Vec<PlaybackRaster>, ExportError> {
     board.preflight()?;
     let count = if animated { segment.delays.len() } else { 1 };
     let mut frames = Vec::with_capacity(count);
     for i in 0..count {
         let timestamp = segment.frame.elapsed_ms * 1_000_000 + gif_animation_frame_time_ns(i)?;
-        let (width, _, rgba) = board.render(i, timestamp)?;
-        frames.push(gif_quantize::quantize(&rgba, width as u16));
+        let (width, height, rgba) = board.render(i, timestamp)?;
+        // Progress keeps RGBA and quantizes once in place_board. These indices
+        // are discarded, so building them is a second median cut.
+        let quantized = if keep_rgba {
+            None
+        } else {
+            Some(gif_quantize::quantize(&rgba, width as u16))
+        };
+        frames.push(PlaybackRaster {
+            quantized,
+            rgba: keep_rgba.then_some(rgba),
+            size: [width, height],
+        });
     }
     Ok(frames)
 }
@@ -624,7 +821,7 @@ mod tests {
             pad: 0.0,
             ..Default::default()
         };
-        let result = render_target_gif(root, &options, false, interval).unwrap();
+        let result = render_target_gif(root, &options, false, interval, false, None).unwrap();
         let mut options = gif::DecodeOptions::new();
         options.set_color_output(gif::ColorOutput::RGBA);
         let mut reader = options.read_info(std::io::Cursor::new(result)).unwrap();
@@ -662,12 +859,75 @@ mod tests {
         let red = [255, 0, 0, 255];
         let purple = [128, 0, 128, 255];
         let blue = [0, 0, 255, 255];
-        assert_eq!(
-            colors(&frames),
-            [(2, red), (3, red), (3, purple), (2, blue)]
-        );
+        assert_eq!(colors(&frames), [(5, red), (3, purple), (2, blue)]);
         let (_, selected) = decode(root.steps().next().unwrap(), 50);
         assert_eq!(colors(&selected), [(3, red), (2, blue)]);
+    }
+
+    #[test]
+    fn dense_paint_keeps_twenty_millisecond_samples_and_the_endpoint_hold() {
+        // raster_test.go TestGIFDensePaintKeepsEndpointHold.
+        let sample = json!({"shapes": [swatch("a", "#ff0000", 0)]});
+        let board = target(json!({
+            "shapes": [swatch("a", "#0000ff", 0)],
+            "tweenDurationMS": 1000,
+            "tweenFrames": vec![sample; 60],
+        }));
+        let mut frames: Vec<_> = board.playback_frames(3000).collect();
+        paint_frames(&mut frames, None);
+        assert_eq!(
+            frames.len(),
+            51,
+            "60 paint samples must fit as 50 pictures plus the hold"
+        );
+        for (i, frame) in frames.iter().take(50).enumerate() {
+            assert!(frame.tween_sample);
+            assert_eq!((frame.elapsed_ms, frame.duration_ms), (i as i64 * 20, 20));
+        }
+        let endpoint = frames[50];
+        assert!(!endpoint.tween_sample);
+        assert_eq!((endpoint.elapsed_ms, endpoint.duration_ms), (1000, 2000));
+    }
+
+    #[test]
+    fn sparse_paint_keeps_the_authored_hold() {
+        // raster_test.go TestSparseGIFPaintKeepsHeldPose.
+        let frames = (0..6)
+            .map(|i| json!({"shapes": [swatch("a", "#ff0000", i)]}))
+            .collect::<Vec<_>>();
+        let board = target(json!({
+            "shapes": [swatch("a", "#0000ff", 0)],
+            "tweenDurationMS": 100,
+            "tweenFrameEndsMS": [10, 20, 30, 80, 90, 100],
+            "tweenFrames": frames,
+        }));
+        let samples = board.tween_samples().collect::<Vec<_>>();
+        let mut shown: Vec<_> = board.playback_frames(500).collect();
+        paint_frames(&mut shown, None);
+        let at = |ms: i64| {
+            shown
+                .iter()
+                .find(|frame| frame.elapsed_ms <= ms && ms < frame.elapsed_ms + frame.duration_ms)
+                .map(|frame| frame.diagram)
+        };
+        assert!(std::ptr::eq(at(60).unwrap(), samples[3]));
+    }
+
+    #[test]
+    fn uniform_paint_at_the_interval_keeps_twenty_millisecond_pictures() {
+        // 200 ms at 60 fps is 12 samples. paintGIFFrames keeps ten 20 ms pictures.
+        let sample = json!({"shapes": [swatch("a", "#ff0000", 0)]});
+        let board = target(json!({
+            "shapes": [swatch("a", "#0000ff", 0)],
+            "tweenDurationMS": 200,
+            "tweenFrames": vec![sample; 12],
+        }));
+        let mut frames: Vec<_> = board.playback_frames(200).collect();
+        paint_frames(&mut frames, None);
+        assert_eq!(frames.len(), 10);
+        assert!(frames.iter().all(|frame| frame.duration_ms == 20));
+        assert!(!frames.last().unwrap().tween_sample);
+        assert_eq!(frames.last().unwrap().elapsed_ms, 180);
     }
 
     #[test]
@@ -687,7 +947,7 @@ mod tests {
         assert_eq!(width, 60);
         assert_eq!(
             frames.iter().map(|(delay, _)| *delay).collect::<Vec<_>>(),
-            [3, 3, 2, 2, 2, 3, 3]
+            [6, 2, 2, 2, 6]
         );
         for (_, pixels) in frames {
             assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
@@ -722,5 +982,117 @@ mod tests {
         }));
         let (width, _) = decode(&root, 1000);
         assert_eq!(width, 100);
+    }
+
+    #[test]
+    fn still_hold_is_one_graphic_control_not_thirty_fps() {
+        // raster.go count: no route, no icon stream, rasterMovingUntil == 0.
+        // A 1000 ms root and an 800 ms endpoint must not become 30 fps repeats.
+        let red = swatch("a", "#ff0000", 0);
+        let step = json!({
+            "shapes": [swatch("a", "#0000ff", 0)],
+            "tweenDurationMS": 200,
+            "tweenFrames": vec![json!({"shapes": [red.clone()]}); 5],
+        });
+        let root = target(json!({"shapes": [red], "steps": [step]}));
+        let (_, frames) = decode(&root, 1000);
+        let delays: Vec<_> = frames.iter().map(|(delay, _)| *delay).collect();
+        assert_eq!(delays, [100, 4, 4, 4, 4, 4, 80]);
+    }
+
+    #[test]
+    fn paint_period_hold_uses_the_thirty_fps_schedule() {
+        // rasterMovingUntil stays open for style.animated, so the hold is
+        // AnimationFrameCount rather than one graphic-control delay.
+        let board = target(json!({
+            "shapes": [{
+                "id": "a", "type": "rectangle", "width": 20, "height": 20,
+                "pos": {"x": 0, "y": 0}, "fill": "#ff0000", "opacity": 1,
+                "animated": true
+            }]
+        }));
+        let (_, frames) = decode(&board, 100);
+        let delays: Vec<_> = frames.iter().map(|(delay, _)| *delay).collect();
+        assert_eq!(delays, [3, 3, 4]);
+    }
+
+    #[test]
+    fn progress_paints_the_footer_and_crops_changed_rectangles() {
+        let red = swatch("a", "#ff0000", 0);
+        let step = json!({
+            "root": {"label": "change"},
+            "shapes": [swatch("a", "#0000ff", 0)],
+            "tweenDurationMS": 40,
+            "tweenFrames": [
+                {"shapes": [red.clone()]},
+                {"shapes": [red.clone()]},
+                {"shapes": [red.clone()]},
+                {"shapes": [red.clone()]},
+            ]
+        });
+        let root = target(json!({"shapes": [red.clone()], "steps": [step]}));
+        let options = RenderOptions {
+            pad: 0.0,
+            ..Default::default()
+        };
+        let encoded = render_target_gif(&root, &options, false, 200, true, None).unwrap();
+        let (width, height, frames) = gif_structure(&encoded);
+        assert_eq!((width, height), (20, 30));
+        assert!(frames.iter().any(|frame| frame.disposal == 1));
+        assert!(frames.iter().any(|frame| frame.height < height));
+    }
+
+    struct GifFrame {
+        height: u16,
+        disposal: u8,
+    }
+
+    fn gif_structure(bytes: &[u8]) -> (u16, u16, Vec<GifFrame>) {
+        let width = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let height = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let mut index = 13;
+        if bytes[10] & 0x80 != 0 {
+            index += 3 * (1usize << ((bytes[10] & 7) + 1));
+        }
+        let mut frames = Vec::new();
+        let mut disposal = 0_u8;
+        while index < bytes.len() {
+            match bytes[index] {
+                0x21 => {
+                    if bytes[index + 1] == 0xF9 {
+                        disposal = (bytes[index + 3] >> 2) & 7;
+                    }
+                    index += 2;
+                    loop {
+                        let size = usize::from(bytes[index]);
+                        index += 1 + size;
+                        if size == 0 {
+                            break;
+                        }
+                    }
+                }
+                0x2C => {
+                    frames.push(GifFrame {
+                        height: u16::from_le_bytes([bytes[index + 7], bytes[index + 8]]),
+                        disposal,
+                    });
+                    disposal = 0;
+                    index += 10;
+                    if bytes[index - 1] & 0x80 != 0 {
+                        index += 3 * (1usize << ((bytes[index - 1] & 7) + 1));
+                    }
+                    index += 1;
+                    loop {
+                        let size = usize::from(bytes[index]);
+                        index += 1 + size;
+                        if size == 0 {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        (width, height, frames)
     }
 }

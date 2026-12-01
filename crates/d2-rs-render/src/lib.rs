@@ -24,10 +24,12 @@ mod native_markdown_fonts;
 #[doc(hidden)]
 pub mod sketch_fill;
 pub mod target;
+mod translation;
 pub use target::d2svg::append_cli_appendix as append_d2svg_target_appendix;
 /// Direct d2svg document options. Mode dispatch is provided by
 /// d2-rs-isometric::svg; this crate also exposes the flat-only primitive.
 pub use target::d2svg::render::RenderOpts as SvgRenderOptions;
+pub use translation::{ShapeTranslation, TranslationEasing, TranslationKeyframe};
 
 /// d2svg.ThemeCSS, including direct light and dark override admission.
 pub fn svg_theme_css(hash: &str, options: &SvgRenderOptions) -> Result<String, String> {

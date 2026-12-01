@@ -4300,8 +4300,17 @@ fn render_source_format_with_pixel_scale(
     format: ExportFormat,
     png_pixel_scale: Option<u32>,
 ) -> Result<Vec<u8>, String> {
-    render_source_format_with_preview(input, args, format, png_pixel_scale, None, false, false)
-        .map(|(rendered, _)| rendered)
+    render_source_format_with_preview(
+        input,
+        args,
+        format,
+        png_pixel_scale,
+        None,
+        false,
+        false,
+        false,
+    )
+    .map(|(rendered, _)| rendered)
 }
 
 /// Renders a requested document format and, when watch mode needs it, the SVG
@@ -4311,6 +4320,13 @@ fn render_source_format_with_pixel_scale(
 // Source raster.go and paged.go wrap scene construction at the board boundary.
 // Encoding and source/SVG errors keep their own stage context.
 fn format_scene_error(format: ExportFormat, board: usize, error: String) -> String {
+    if error.starts_with("GIF animation needs ")
+        || error.starts_with("GIF animation periods ")
+        || error.starts_with("GIF animation exceeds ")
+        || error.starts_with("automatic ")
+    {
+        return error;
+    }
     if format == ExportFormat::Gif && error.starts_with("GIF ") && !error.starts_with("GIF board ")
     {
         return format!("GIF board {board}: {error}");
@@ -4333,6 +4349,12 @@ fn format_scene_error(format: ExportFormat, board: usize, error: String) -> Stri
         _ => error,
     }
 }
+fn board_needs_sampled_gif(diagram: &d2_rs_render::target::TargetDiagram) -> bool {
+    diagram.has_tween_samples()
+        || diagram.has_grid_motion()
+        || diagram.has_layout_continuity()
+        || diagram.children().any(board_needs_sampled_gif)
+}
 
 fn render_source_format_with_preview(
     input: &[u8],
@@ -4340,6 +4362,7 @@ fn render_source_format_with_preview(
     format: ExportFormat,
     png_pixel_scale: Option<u32>,
     gif_interval_ms: Option<u64>,
+    gif_progress: bool,
     want_preview: bool,
     preview_appendix: bool,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
@@ -4349,8 +4372,11 @@ fn render_source_format_with_preview(
         format,
         png_pixel_scale,
         gif_interval_ms,
+        gif_progress,
         want_preview,
         preview_appendix,
+        None,
+        false,
         None,
     )
 }
@@ -4361,9 +4387,12 @@ fn render_source_format_with_pptx_properties(
     format: ExportFormat,
     png_pixel_scale: Option<u32>,
     gif_interval_ms: Option<u64>,
+    gif_progress: bool,
     want_preview: bool,
     preview_appendix: bool,
     pptx_properties: Option<&d2_rs_export::PptxDocumentProperties>,
+    gif_automatic: bool,
+    gif_ink: Option<[u8; 3]>,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let bundle = bundle_requested(args)?;
     let (source_args, mut render_options, center_explicit, sketch_explicit) =
@@ -4435,6 +4464,9 @@ fn render_source_format_with_pptx_properties(
             render_options,
             sketch,
             interval_ms,
+            gif_progress,
+            gif_automatic,
+            gif_ink,
         )
         .map_err(|error| error.to_string()),
         _ => match format {
@@ -4579,6 +4611,9 @@ fn render_source_animated_gif(
     input: &[u8],
     args: &[String],
     interval_ms: u64,
+    progress: bool,
+    automatic: bool,
+    ink: Option<[u8; 3]>,
 ) -> Result<Vec<u8>, String> {
     let _bundle = bundle_requested(args)?;
     let (source_args, mut render_options, center_explicit, sketch_explicit) =
@@ -4619,6 +4654,9 @@ fn render_source_animated_gif(
         render_options,
         sketch,
         interval_ms,
+        progress,
+        automatic,
+        ink,
     )
     .map_err(|error| format_scene_error(ExportFormat::Gif, 0, error.to_string()))
 }
@@ -4628,6 +4666,8 @@ fn render_source_animated_gif(
 struct GifSchedule {
     total_boards: usize,
     total_frames: usize,
+    frames_30: usize,
+    hold_frames: usize,
     max_width: u32,
     max_height: u32,
     fonts: d2_rs_export::GifFontResources,
@@ -4636,23 +4676,29 @@ struct GifSchedule {
 impl GifSchedule {
     fn new(interval_ms: u64, total_boards: usize) -> Result<Self, String> {
         const GIF_MAX_FRAMES: usize = 1_800;
-        let frames_per_board = d2_rs_export::admit_gif_frames_per_board(interval_ms)
+        let frames_30 = d2_rs_export::admit_gif_frames_per_board(interval_ms)
             .map_err(|error| error.to_string())?;
+        let hold_frames =
+            d2_rs_export::gif_still_hold_frames(interval_ms).map_err(|error| error.to_string())?;
         // Collect authored boards before admitting the expanded frame schedule.
         if total_boards > GIF_MAX_FRAMES {
             return Err(format!(
                 "GIF board count exceeds the {GIF_MAX_FRAMES}-frame limit"
             ));
         }
-        let total_frames = total_boards * frames_per_board;
-        if total_frames > GIF_MAX_FRAMES {
-            return Err(format!(
-                "GIF animation exceeds the {GIF_MAX_FRAMES}-frame limit"
-            ));
-        }
+        // raster.go charges 30fps only while that product fits. A motionless
+        // board past the count is one hold; an animated board is rejected
+        // later with the total-frame error, not a per-board reject.
+        let planning = if total_boards.saturating_mul(frames_30) <= GIF_MAX_FRAMES {
+            frames_30
+        } else {
+            hold_frames
+        };
         Ok(Self {
             total_boards,
-            total_frames,
+            total_frames: total_boards.saturating_mul(planning),
+            frames_30,
+            hold_frames,
             max_width: 0,
             max_height: 0,
             fonts: d2_rs_export::GifFontResources::new().map_err(|error| error.to_string())?,
@@ -4678,6 +4724,14 @@ enum GifBoardFrames {
         still: bool,
         matte: d2_rs_export::GifRasterMatte,
     },
+    /// Motionless board already in decoded-PNG form. Multi-board progress
+    /// skips the RGB PNG encode and decode.
+    Opaque {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        matte: d2_rs_export::GifRasterMatte,
+    },
 }
 
 struct GifSourceBoard {
@@ -4697,6 +4751,10 @@ impl GifSourceBoard {
             self.options.include_config_in_hash = *include_config;
         }
         Ok(())
+    }
+    fn animated(&self) -> bool {
+        let (graph, _, _, styles) = &self.source.layout;
+        d2_rs_export::has_animated_content(graph, styles)
     }
 
     fn target(&mut self) -> Result<d2_rs_export::GifTarget, String> {
@@ -4740,6 +4798,9 @@ fn render_source_gif_frames(
     mut prepared: GifSourceBoard,
     target: Option<(d2_rs_export::GifTarget, gif_viewport::Bounds)>,
     interval_ms: u64,
+    progress: bool,
+    encoded_clock: bool,
+    ink: Option<[u8; 3]>,
     schedule: &mut GifSchedule,
     viewports: &mut gif_viewport::Viewports,
     index: usize,
@@ -4795,19 +4856,45 @@ fn render_source_gif_frames(
     let origin = minimum.map_or([0, 0], |bounds| {
         board.viewport_offset(bounds, render_options.scale.unwrap_or(1.0))
     });
-    schedule.admit_canvas(viewports.record(index, origin, [width, height])?)?;
+    schedule
+        .admit_canvas(viewports.record(index, origin, [width, height])?)
+        .map_err(|error| {
+            if encoded_clock {
+                format!("automatic {interval_ms}ms GIF loop: {error}; reduce --scale or use SVG")
+            } else {
+                error
+            }
+        })?;
     let matte = d2_rs_export::gif_board_matte(&graph, &render_options);
+    let streaming = if schedule.total_boards == 1 && !progress {
+        encoded_clock
+    } else {
+        d2_rs_export::has_animated_content(&graph, &styles)
+    };
     if schedule.total_boards == 1 {
         return d2_rs_export::encode_planned_gif_board(
             board,
-            d2_rs_export::has_animated_content(&graph, &styles),
+            streaming,
             interval_ms,
             Some(matte),
+            progress,
+            encoded_clock,
+            ink,
         )
         .map(GifBoardFrames::Encoded)
         .map_err(|error| error.to_string());
     }
     let still = !d2_rs_export::has_animated_content(&graph, &styles);
+    if still && progress {
+        return d2_rs_export::render_still_board_rgba(board)
+            .map(|(width, height, rgba)| GifBoardFrames::Opaque {
+                width,
+                height,
+                rgba,
+                matte,
+            })
+            .map_err(|error| error.to_string());
+    }
     d2_rs_export::render_planned_gif_board(
         board,
         &graph,
@@ -5426,6 +5513,8 @@ fn run_multiboard_document(
     preview_path: Option<&str>,
     recursive_target: Option<&str>,
     output_written: &mut bool,
+    gif_progress: bool,
+    progress_ink: Option<[u8; 3]>,
 ) -> Result<Vec<u8>, String> {
     let started = std::time::Instant::now();
     // paged.go renderPDF/renderPPTX return the root board's raster SVG when
@@ -5475,6 +5564,7 @@ fn run_multiboard_document(
             output_format,
             None,
             None,
+            false,
             true,
             true,
         )?;
@@ -5913,72 +6003,83 @@ fn run_multiboard_document(
             transition_graphs,
             transitions,
         )?;
-        let packaged = if sampled_gif {
-            d2_rs_export::render_target_gif_with_assets(
-                &diagram,
-                options,
-                sketch,
-                interval,
-                transition_ms.is_some(),
-                |options| {
-                    if gif_assets.is_empty() {
-                        return Ok(());
-                    }
-                    let base = raster_asset::resolver_base(&source_path_args(input_path));
-                    for (index, batches) in gif_assets {
-                        for inputs in batches {
-                            raster_asset::load_inputs(
-                                &base,
-                                &inputs,
-                                options,
-                                Some(raster_asset::GIF_MAX_DECODED_PIXELS),
-                            )
-                            .map_err(|error| format_scene_error(ExportFormat::Gif, index, error))?;
+        // A duration that produced no tween, grid, or continuity sample is the
+        // still/streaming schedule. Go's GIF for that diagram matches that path.
+        if !sampled_gif || board_needs_sampled_gif(&diagram) {
+            let packaged = if sampled_gif {
+                // raster.go: a configured interval paints the progress footer and
+                // delta-encodes the overlay. An implicit 1000 ms hold does not.
+                d2_rs_export::render_target_gif_with_assets(
+                    &diagram,
+                    options,
+                    sketch,
+                    interval,
+                    transition_ms.is_some(),
+                    gif_progress,
+                    progress_ink,
+                    |options| {
+                        if gif_assets.is_empty() {
+                            return Ok(());
                         }
-                    }
-                    Ok(())
-                },
-            )
-            .map_err(|error| error.to_string())?
-        } else {
-            let board_path = if animation_root_target.is_empty() {
-                Vec::new()
+                        let base = raster_asset::resolver_base(&source_path_args(input_path));
+                        for (index, batches) in gif_assets {
+                            for inputs in batches {
+                                raster_asset::load_inputs(
+                                    &base,
+                                    &inputs,
+                                    options,
+                                    Some(raster_asset::GIF_MAX_DECODED_PIXELS),
+                                )
+                                .map_err(|error| {
+                                    format_scene_error(ExportFormat::Gif, index, error)
+                                })?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(|error| error.to_string())?
             } else {
-                compiled_board_components(animation_root_target)
+                let board_path = if animation_root_target.is_empty() {
+                    Vec::new()
+                } else {
+                    compiled_board_components(animation_root_target)
+                };
+                let packaged = d2_rs_render::render_d2svg_playback_at_path_with(
+                    &diagram,
+                    &options,
+                    sketch,
+                    interval,
+                    svg_playback,
+                    &board_path,
+                    &mut |svg| bundle_animation_board(&source_path_args(input_path), bundle, svg),
+                )?;
+                // d2cli.renderToPaths bundles each rendered frame before
+                // d2animate.Wrap and propagates any resolver error. The native
+                // animation renderer retains image references through wrapping.
+                let (packaged, failures) =
+                    imgbundler_cli::bundle(&source_path_args(input_path), bundle, &packaged);
+                if !failures.is_empty() {
+                    return Err(report_asset_failures(&failures));
+                }
+                finalize_animated_svg_output(packaged, no_xml_tag, omit_version)
             };
-            let packaged = d2_rs_render::render_d2svg_playback_at_path_with(
-                &diagram,
-                &options,
-                sketch,
-                interval,
-                svg_playback,
-                &board_path,
-                &mut |svg| bundle_animation_board(&source_path_args(input_path), bundle, svg),
-            )?;
-            // d2cli.renderToPaths bundles each rendered frame before
-            // d2animate.Wrap and propagates any resolver error. The native
-            // animation renderer retains image references through wrapping.
-            let (packaged, failures) =
-                imgbundler_cli::bundle(&source_path_args(input_path), bundle, &packaged);
-            if !failures.is_empty() {
-                return Err(report_asset_failures(&failures));
+            if requested_output.as_os_str() == "-" {
+                log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
+                return Ok(packaged);
             }
-            finalize_animated_svg_output(packaged, no_xml_tag, omit_version)
-        };
-        if requested_output.as_os_str() == "-" {
+            if let Some(parent) = requested_output
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+            {
+                go_mkdir_all(parent)?;
+            }
+            write_document_file(&requested_output, &packaged, output_format).map_err(|error| {
+                format!("could not write {}: {error}", requested_output.display())
+            })?;
             log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
-            return Ok(packaged);
+            return Ok(Vec::new());
         }
-        if let Some(parent) = requested_output
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-        {
-            go_mkdir_all(parent)?;
-        }
-        write_document_file(&requested_output, &packaged, output_format)
-            .map_err(|error| format!("could not write {}: {error}", requested_output.display()))?;
-        log_compile_success(Path::new(input_path), &requested_output, started.elapsed());
-        return Ok(Vec::new());
     }
     if output_format == ExportFormat::Gif {
         let mut board_frames = Vec::with_capacity(board_targets.len() + 1);
@@ -5988,9 +6089,8 @@ fn run_multiboard_document(
             targets.push(animation_root_target);
         }
         targets.extend(board_targets.iter().map(String::as_str));
-        let interval = animate_interval.unwrap_or(1000);
-        let mut schedule = GifSchedule::new(interval, targets.len())?;
-        let mut viewports = gif_viewport::Viewports::new(targets.len());
+        let mut interval = animate_interval.unwrap_or(1000);
+        let mut encoded_clock = false;
         let scene_error = |index, error| format_scene_error(ExportFormat::Gif, index, error);
         let prepare = |target: &str| {
             let mut render_args = source_path_args(input_path);
@@ -6029,6 +6129,7 @@ fn run_multiboard_document(
             render_args.push(format!("--target={target}"));
             prepare_source_gif_board(input, &render_args)
         };
+        let mut viewports = gif_viewport::Viewports::new(targets.len());
         // A TALA scenario or step can continue its predecessor's layout or
         // share its authored coordinates. The whole group's bounds precede
         // scene planning.
@@ -6047,6 +6148,45 @@ fn run_multiboard_document(
         } else {
             Vec::new()
         };
+        if animate_interval.is_none() && targets.len() == 1 && prepared.is_empty() {
+            prepared.push(prepare(targets[0]).map_err(|error| scene_error(0, error))?);
+        }
+        if animate_interval.is_none() && targets.len() == 1 {
+            let target = prepared[0]
+                .target()
+                .map_err(|error| scene_error(0, error))?;
+            match target.automatic_gif_loop_ms() {
+                Ok(Some(ms)) => {
+                    interval = ms;
+                    encoded_clock = true;
+                }
+                Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut schedule = GifSchedule::new(interval, targets.len())?;
+        if schedule.frames_30.saturating_mul(targets.len()) > 1_800 {
+            if prepared.len() != targets.len() {
+                prepared = targets
+                    .iter()
+                    .enumerate()
+                    .map(|(index, target)| {
+                        prepare(target).map_err(|error| scene_error(index, error))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            let mut charged = 0usize;
+            for board in &prepared {
+                charged = charged.saturating_add(if board.animated() {
+                    schedule.frames_30
+                } else {
+                    schedule.hold_frames
+                });
+                if charged > 1_800 {
+                    return Err("GIF animation exceeds the 1800-frame limit".into());
+                }
+            }
+        }
         let mut group_bounds = BTreeMap::new();
         let exported = prepared
             .iter_mut()
@@ -6068,6 +6208,7 @@ fn run_multiboard_document(
         let mut prepared = prepared.into_iter();
         let mut all_still = true;
         let mut mattes = Vec::new();
+        let mut rgba_boards = Vec::new();
         for (index, target) in targets.into_iter().enumerate() {
             let source = prepared
                 .next()
@@ -6081,6 +6222,9 @@ fn run_multiboard_document(
                 source,
                 target,
                 interval,
+                gif_progress,
+                encoded_clock,
+                progress_ink,
                 &mut schedule,
                 &mut viewports,
                 index,
@@ -6095,6 +6239,17 @@ fn run_multiboard_document(
                 } => {
                     all_still &= still && frames.len() == 1;
                     board_frames.push(frames);
+                    rgba_boards.push(None);
+                    mattes.push(matte);
+                }
+                GifBoardFrames::Opaque {
+                    width,
+                    height,
+                    rgba,
+                    matte,
+                } => {
+                    board_frames.push(Vec::new());
+                    rgba_boards.push(Some((width, height, rgba)));
                     mattes.push(matte);
                 }
             }
@@ -6103,6 +6258,32 @@ fn run_multiboard_document(
             .map_or_else(
                 || {
                     let offsets = viewports.offsets(schedule.max_width, schedule.max_height);
+                    let placements = offsets.as_ref().map(|offsets| {
+                        (
+                            [schedule.max_width, schedule.max_height],
+                            offsets.as_slice(),
+                        )
+                    });
+                    if all_still
+                        && rgba_boards.iter().all(Option::is_some)
+                        && !rgba_boards.is_empty()
+                    {
+                        let boards = rgba_boards
+                            .iter()
+                            .map(|board| {
+                                let (width, height, rgba) = board.as_ref().expect("still rgba");
+                                (rgba.as_slice(), *width, *height)
+                            })
+                            .collect::<Vec<_>>();
+                        return d2_rs_export::package_static_gif_rgba(
+                            &boards,
+                            interval,
+                            placements,
+                            Some(&mattes),
+                            gif_progress,
+                            progress_ink,
+                        );
+                    }
                     if all_still && !board_frames.is_empty() {
                         let boards = board_frames
                             .into_iter()
@@ -6114,28 +6295,30 @@ fn run_multiboard_document(
                                 })
                             })
                             .collect::<Result<Vec<_>, _>>()?;
-                        let placements = offsets.as_ref().map(|offsets| {
-                            (
-                                [schedule.max_width, schedule.max_height],
-                                offsets.as_slice(),
-                            )
-                        });
                         return d2_rs_export::package_static_gif_board_samples(
                             boards,
                             interval,
                             placements,
                             Some(&mattes),
+                            gif_progress,
+                            progress_ink,
                         );
                     }
-                    if let Some(offsets) = offsets {
-                        d2_rs_export::package_gif_board_samples(
-                            board_frames,
-                            interval,
-                            Some(([schedule.max_width, schedule.max_height], &offsets)),
-                        )
-                    } else {
-                        d2_rs_export::package_gif_board_samples(board_frames, interval, None)
+                    for (frames, rgba) in board_frames.iter_mut().zip(rgba_boards) {
+                        if let Some((width, height, rgba)) = rgba {
+                            frames.push(d2_rs_export::GifBoardSample::raster(width, height, rgba));
+                        }
                     }
+                    // A still board stays one hold. Only a board that rendered
+                    // samples keeps the 30 fps clock. Both share one canvas.
+                    d2_rs_export::package_gif_timeline(
+                        board_frames,
+                        interval,
+                        placements,
+                        Some(&mattes),
+                        gif_progress,
+                        progress_ink,
+                    )
                 },
                 Ok,
             )
@@ -6385,8 +6568,11 @@ fn run_multiboard_document(
                 output_format,
                 None,
                 None,
+                false,
                 true,
                 true,
+                None,
+                false,
                 None,
             )?;
             (image, Vec::new(), svg)
@@ -6469,8 +6655,9 @@ fn run_document_with_stdout(
     let mut output_path = None;
     let mut raw_interval = go_env("D2_ANIMATE_INTERVAL").and_then(|s| s.parse::<i64>().ok());
     let mut raw_duration = go_env("D2_ANIMATE_DURATION").and_then(|s| s.parse::<i64>().ok());
-    // d2cli.Run validates the resolved color, including an environment default,
-    // before reading the source. The renderer does not paint the track yet.
+    // d2cli.Run validates the flag color, including an environment default,
+    // before reading the source. Resolution against vars.d2-config happens
+    // after compile, matching ResolveAnimateProgressColor.
     let mut animate_progress_color = go_env("D2_ANIMATE_PROGRESS_COLOR").unwrap_or_default();
     // D2 v0.9.0's document command defaults to Dagre. The source-oriented
     // `layout-source` command keeps its explicit TALA default for diagnostics.
@@ -7159,7 +7346,10 @@ fn run_document_with_stdout(
                 enabled: animate_tweens,
                 duration_ms: raw_duration,
             }),
-            if output_format == ExportFormat::Svg || output_format.is_video() {
+            if output_format == ExportFormat::Svg
+                || output_format == ExportFormat::Gif
+                || output_format.is_video()
+            {
                 compiler::TweenSampling::Display
             } else {
                 compiler::TweenSampling::Legacy
@@ -7279,6 +7469,13 @@ fn run_document_with_stdout(
         } else {
             validate_animate_interval(source_interval, output_format)?
         };
+        // d2target.Config.ResolveAnimateProgress. The video 1000 ms default
+        // is applied later and is not a configured interval. An explicit
+        // flag or vars.d2-config key wins over that interval.
+        let animate_progress = progress.unwrap_or(animate_interval.is_some());
+        // ResolveAnimateProgressColor: empty flag and environment keep the source.
+        let resolved_progress_color = progress_color.clone().unwrap_or_default();
+        let progress_ink = d2_rs_export::parse_progress_color(&resolved_progress_color);
         if scale == Some(f64::INFINITY) {
             let error = if output_format == ExportFormat::Svg {
                 "SVG scale +Inf produces invalid dimensions"
@@ -7467,7 +7664,7 @@ fn run_document_with_stdout(
                     bundle,
                     force_appendix,
                     salt.as_deref(),
-                    animate_interval.or((output_format == ExportFormat::Gif).then_some(1000)),
+                    animate_interval,
                     &svg_playback,
                     timeout,
                     &source_adapter_args,
@@ -7487,6 +7684,8 @@ fn run_document_with_stdout(
                     }),
                     recursive_subtree.map(|_| preview_target.as_str()),
                     &mut partial_written,
+                    animate_progress,
+                    progress_ink,
                 );
             }
             hash_board_targets = Some(board_plan.all_targets);
@@ -7539,6 +7738,19 @@ fn run_document_with_stdout(
             } else {
                 scale.unwrap_or(1.0)
             };
+            let video_options = video::VideoOptions {
+                size: parsed_video_size,
+                quality: video_quality,
+                duration: video_duration,
+                interval_ms: animate_interval
+                    .filter(|interval| *interval > 0)
+                    .unwrap_or(1000),
+                authored_scale,
+                // d2target.Config.ResolveAnimateProgress / ResolveAnimateProgressColor.
+                progress: animate_progress,
+                progress_color: progress_ink,
+                watch_preview: watch_preview.is_some(),
+            };
             let boards = if let Some(targets) = video_boards {
                 let mut sets = Vec::new();
                 for board in targets {
@@ -7554,15 +7766,6 @@ fn run_document_with_stdout(
                 sets
             } else {
                 vec![render_args.clone()]
-            };
-            let video_options = video::VideoOptions {
-                size: parsed_video_size,
-                quality: video_quality,
-                duration: video_duration,
-                interval_ms: animate_interval
-                    .filter(|interval| *interval > 0)
-                    .unwrap_or(1000),
-                authored_scale,
             };
             let selected_path = if let Some(path) = video_subtree {
                 path
@@ -7580,8 +7783,8 @@ fn run_document_with_stdout(
                 &video_options,
                 &output,
                 selected_path,
-                progress.unwrap_or(animate_interval.is_some_and(|interval| interval > 0)),
-                progress_color.as_deref().filter(|color| !color.is_empty()),
+                animate_progress,
+                Some(resolved_progress_color.as_str()).filter(|color| !color.is_empty()),
                 transition_duration,
                 matches!(selected_engine, EngineKind::Tala),
             )? {
@@ -7654,12 +7857,15 @@ fn run_document_with_stdout(
                 output_format,
                 None,
                 gif_interval,
+                animate_progress,
                 true,
                 matches!(
                     output_format,
                     ExportFormat::Png | ExportFormat::Gif | ExportFormat::Pdf | ExportFormat::Pptx
                 ),
                 pptx_properties.as_ref(),
+                output_format == ExportFormat::Gif && animate_interval.is_none(),
+                progress_ink,
             )?;
             if output_format == ExportFormat::Svg {
                 if let Some(interval) = animate_interval {
@@ -7700,6 +7906,9 @@ fn run_document_with_stdout(
                     input.as_slice(),
                     &render_args,
                     animate_interval.unwrap_or(1000),
+                    animate_progress,
+                    animate_interval.is_none(),
+                    progress_ink,
                 )?
             } else if output_format == ExportFormat::Svg {
                 let (svg, failures) = render_source_partial_with_board_targets(
@@ -7718,7 +7927,10 @@ fn run_document_with_stdout(
                     None,
                     false,
                     false,
+                    false,
                     Some(properties),
+                    false,
+                    None,
                 )?
                 .0
             } else {
@@ -12184,7 +12396,7 @@ layers: {
             (250, vec![3, 3, 3, 3, 3, 3, 3, 4]),
             (1000, thousand),
         ] {
-            let bytes = render_source_animated_gif(b"x", &[], interval).unwrap();
+            let bytes = render_source_animated_gif(b"x", &[], interval, true, false, None).unwrap();
             let loops = bytes.windows(11).any(|window| window == b"NETSCAPE2.0");
             assert_eq!(loops, expected.len() > 1);
             let mut decoder = gif::DecodeOptions::new()
@@ -12196,6 +12408,99 @@ layers: {
             }
             assert_eq!(delays, expected);
         }
+    }
+
+    #[test]
+    fn animate_progress_resolution_matches_gif_interval_defaults() {
+        // d2cli/animation_progress_raster_test.go TestGIFProgressIntervalDefaults.
+        // The final composited bar pixel is the resolved ink, or the board
+        // fill when progress stays off.
+        const BOARD: &str =
+            "swatch: \"\" {width: 48; height: 48; style: {fill: white; stroke-width: 0}}\n";
+        fn source(config: &str) -> String {
+            format!(
+                "vars: {{d2-config: {{pad: 0; animate-progress-color: lime{config}}}}}\n{BOARD}"
+            )
+        }
+        fn export(source: &str, flags: &[&str]) -> Vec<u8> {
+            let path = std::env::temp_dir().join(format!(
+                "d2-rs-progress-{}-{}.d2",
+                std::process::id(),
+                flags.join("-").replace(['=', ' '], "-")
+            ));
+            std::fs::write(&path, source).unwrap();
+            let mut args = flags
+                .iter()
+                .map(|flag| (*flag).to_owned())
+                .collect::<Vec<_>>();
+            args.push("--stdout-format=gif".into());
+            args.push(path.to_string_lossy().into_owned());
+            args.push("-".into());
+            let bytes = run_document(&args).unwrap();
+            std::fs::remove_file(path).unwrap();
+            bytes
+        }
+        fn bottom_center(bytes: &[u8]) -> [u8; 4] {
+            let mut options = gif::DecodeOptions::new();
+            options.set_color_output(gif::ColorOutput::RGBA);
+            let mut reader = options.read_info(std::io::Cursor::new(bytes)).unwrap();
+            let width = usize::from(reader.width());
+            let height = usize::from(reader.height());
+            let mut canvas = vec![0_u8; width * height * 4];
+            while let Some(frame) = reader.read_next_frame().unwrap() {
+                let frame_width = usize::from(frame.width);
+                let left = usize::from(frame.left);
+                let top = usize::from(frame.top);
+                for y in 0..usize::from(frame.height) {
+                    for x in 0..frame_width {
+                        let src = (y * frame_width + x) * 4;
+                        if frame.buffer[src + 3] == 0 {
+                            continue;
+                        }
+                        let dst = ((top + y) * width + left + x) * 4;
+                        canvas[dst..dst + 4].copy_from_slice(&frame.buffer[src..src + 4]);
+                    }
+                }
+            }
+            let offset = ((height - 2) * width + width / 2) * 4;
+            canvas[offset..offset + 4].try_into().unwrap()
+        }
+        let lime = [0, 255, 0, 255];
+        let off = export(&source(""), &[]);
+        assert_ne!(bottom_center(&off), lime);
+        assert_eq!(
+            bottom_center(&export(&source("; animate-interval: 100"), &[])),
+            lime
+        );
+        assert_eq!(
+            bottom_center(&export(&source(""), &["--animate-interval=100"])),
+            lime
+        );
+        assert_ne!(
+            bottom_center(&export(
+                &source("; animate-interval: 100; animate-progress: false"),
+                &[]
+            )),
+            lime
+        );
+        assert_eq!(
+            bottom_center(&export(&source(""), &["--animate-progress"])),
+            lime
+        );
+        assert_eq!(
+            bottom_center(&export(
+                &source("; animate-interval: 100"),
+                &["--animate-progress-color=#ff00ff"]
+            )),
+            [255, 0, 255, 255]
+        );
+        assert_ne!(
+            bottom_center(&export(
+                &source("; animate-interval: 100"),
+                &["--animate-progress=false"]
+            )),
+            lime
+        );
     }
 
     #[test]
@@ -13371,6 +13676,7 @@ layers: {
             ExportFormat::Svg,
             None,
             None,
+            false,
             true,
             false,
         )
@@ -13405,6 +13711,7 @@ layers: {
                 ExportFormat::Png,
                 Some(1),
                 None,
+                false,
                 true,
                 false,
             )
@@ -13458,6 +13765,7 @@ layers: {
             None,
             false,
             false,
+            false,
         )
         .unwrap();
         let mut reader = png::Decoder::new(std::io::Cursor::new(png))
@@ -13490,6 +13798,7 @@ layers: {
             ExportFormat::Gif,
             None,
             Some(100),
+            true,
             false,
             false,
         )

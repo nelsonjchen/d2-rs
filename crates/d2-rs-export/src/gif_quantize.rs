@@ -354,6 +354,23 @@ pub(crate) struct QuantizedFrame {
 
 pub(crate) fn quantize(pixels: &[u8], source_width: u16) -> QuantizedFrame {
     let palette = palette(pixels);
+    if let Ok(dir) = std::env::var("K16_DUMP_QUANT") {
+        static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            std::fs::write(format!("{dir}/frame.rgba"), pixels).unwrap();
+            let height = pixels.len() / (usize::from(source_width) * 4);
+            let colors = palette
+                .iter()
+                .map(|color| format!("{:02x}{:02x}{:02x}", color[0], color[1], color[2]))
+                .collect::<Vec<_>>()
+                .join(" ");
+            std::fs::write(
+                format!("{dir}/meta.txt"),
+                format!("{source_width} {height}\n{colors}\n"),
+            )
+            .unwrap();
+        }
+    }
     let channels = palette
         .iter()
         .map(|color| color.map(|value| i32::from(value) * 0x101))

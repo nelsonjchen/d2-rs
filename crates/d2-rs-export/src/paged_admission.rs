@@ -306,6 +306,11 @@ impl GifTarget {
             })
     }
 
+    /// Steady-board `automaticGIFLoopMS`. `Ok(None)` keeps the 1000 ms hold.
+    pub fn automatic_gif_loop_ms(&self) -> Result<Option<u64>, String> {
+        super::gif_loop::automatic_gif_loop_ms(&self.0)
+    }
+
     pub fn bounds(&self) -> [i64; 4] {
         scene::diagram_bounds(&self.0)
     }
@@ -462,6 +467,7 @@ impl GifBoard {
             resources,
             minimum_bounds,
             true,
+            None,
         )
         .map_err(GifBoardPlanError::Scene)?;
         validate_gif_frame_dimensions(document.logical_width, document.logical_height)
@@ -520,6 +526,9 @@ impl GifBoard {
 pub struct VideoBoard {
     document: d2_rs_raster::SceneDocument,
     frame: FrameOptions,
+    /// Shape pulse or moving dash: each video sample renders at its own local
+    /// time instead of holding frame 0.
+    moves_continuously: bool,
 }
 
 fn video_frame_options() -> FrameOptions {
@@ -560,11 +569,27 @@ impl VideoBoard {
         sketch: bool,
     ) -> Result<Self, ExportError> {
         let target = GifTarget::new(graph, result, labels, styles, options, sketch)?;
+        let moves_continuously = super::gif_loop::board_moves_continuously(&target.0);
         let resources = Resources::with_fonts(None)?;
         let frame = video_frame_options();
-        let document =
-            build_target_document(target.0, options, sketch, 1, &frame, &resources, None, true)?;
-        Ok(Self { document, frame })
+        // video_frames.go sets omitAppendix = !forceAppendix. GIF and PNG keep
+        // the appendix; video follows the SVG flag.
+        let document = build_target_document(
+            target.0,
+            options,
+            sketch,
+            1,
+            &frame,
+            &resources,
+            None,
+            options.force_appendix,
+            None,
+        )?;
+        Ok(Self {
+            document,
+            frame,
+            moves_continuously,
+        })
     }
 
     /// Unscaled view box from a scale-1 measurement pass.
@@ -584,6 +609,17 @@ impl VideoBoard {
             rgba.extend_from_slice(&image.pix[start..start + width * 4]);
         }
         Ok((width as u32, height as u32, rgba))
+    }
+
+    /// Same raster as [`render_rgba`] at a sample's local time, in nanoseconds.
+    pub fn render_rgba_at(&mut self, time_ns: i64) -> Result<(u32, u32, Vec<u8>), ExportError> {
+        self.frame.time = time_ns;
+        self.render_rgba()
+    }
+
+    /// Paint animation covers the whole board, so video must not hold frame 0.
+    pub fn moves_continuously(&self) -> bool {
+        self.moves_continuously
     }
 }
 
@@ -626,7 +662,7 @@ fn build_document(
         diagram.root.fill = "transparent".into();
     }
     build_target_document(
-        diagram, options, sketch, count, frame, resources, None, true,
+        diagram, options, sketch, count, frame, resources, None, true, None,
     )
 }
 
@@ -666,6 +702,7 @@ fn build_target_document(
     resources: &Resources,
     minimum_bounds: Option<[i64; 4]>,
     appendix: bool,
+    translations: Option<&std::collections::HashMap<String, d2_rs_render::ShapeTranslation>>,
 ) -> Result<d2_rs_raster::SceneDocument, ExportError> {
     let divide = |value: i64| (value / count).max(1);
     apply_custom_fonts(&mut diagram, &options.custom_fonts)?;
@@ -678,7 +715,7 @@ fn build_target_document(
         serde_json::to_value(overrides).map_err(|error| ExportError::Render(error.to_string()))?,
     )
     .map_err(|error| ExportError::Render(error.to_string()))?;
-    scene::build_with_minimum_bounds(
+    scene::build_translated(
         &diagram,
         &scene::Options {
             pad: Some(options.pad as i64),
@@ -744,6 +781,7 @@ fn build_target_document(
             }),
         },
         minimum_bounds,
+        translations,
     )
     .map_err(|error| ExportError::Render(error.to_string()))
 }
@@ -791,6 +829,7 @@ impl VideoSceneBuilder {
         &mut self,
         board: &d2_rs_render::target::TargetDiagram,
         minimum_bounds: Option<[i64; 4]>,
+        translations: Option<&std::collections::HashMap<String, d2_rs_render::ShapeTranslation>>,
     ) -> Result<VideoScene, ExportError> {
         let target = GifTarget::playback_frame(board, &mut self.scratch)?;
         let animated = target.is_animated();
@@ -825,6 +864,7 @@ impl VideoSceneBuilder {
             &self.resources,
             minimum_bounds,
             options.force_appendix,
+            translations,
         )?;
         Ok(VideoScene {
             document,

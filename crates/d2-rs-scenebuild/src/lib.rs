@@ -250,6 +250,8 @@ pub(crate) struct Builder<'a> {
     pub sketch_operations: i64,
     pub sketch_path_commands: i64,
     pub sketch_streak_patterns: HashMap<String, d2_rs_scene::PatternPaint>,
+    /// d2animate translation tracks for this frame. None keeps the static pose.
+    pub translations: Option<&'a HashMap<String, d2_rs_render::ShapeTranslation>>,
 }
 
 /// Build preflights diagram features and returns a fully resolved,
@@ -264,6 +266,17 @@ pub fn build_with_minimum_bounds(
     diagram: &Diagram,
     options: &Options,
     minimum_bounds: Option<[i64; 4]>,
+) -> Result<Document> {
+    build_translated(diagram, options, minimum_bounds, None)
+}
+
+/// d2scenebuild.Build with d2animate translation tracks. The track wraps the
+/// shape; the clip stays outside it, so the viewport does not move.
+pub fn build_translated<'a>(
+    diagram: &'a Diagram,
+    options: &'a Options,
+    minimum_bounds: Option<[i64; 4]>,
+    translations: Option<&'a HashMap<String, d2_rs_render::ShapeTranslation>>,
 ) -> Result<Document> {
     if let Some(scale) = options.scale {
         if !finite(scale) || scale <= 0.0 {
@@ -337,6 +350,7 @@ pub fn build_with_minimum_bounds(
         sketch_operations: 0,
         sketch_path_commands: 0,
         sketch_streak_patterns: HashMap::new(),
+        translations,
     };
     b.preflight()?;
     b.preflight_assets()?;
@@ -1010,7 +1024,10 @@ impl<'a> Builder<'a> {
             if let Some(s) = object.shape {
                 let borders = self.shared_strokes.borders.get(&s.id).cloned();
                 let built = self.build_shape_with_borders(s, borders.as_ref())?;
-                rendered_objects.push(clip_motion_node(built, s.motion_clip));
+                rendered_objects.push(clip_motion_node(
+                    place_translation(built, &s.id, self.translations),
+                    s.motion_clip,
+                ));
                 positioned_tooltips.push(self.build_positioned_tooltip(s)?);
             } else {
                 let gaps = crossings
@@ -1066,7 +1083,10 @@ impl<'a> Builder<'a> {
             if let Some(s) = object.shape {
                 if let Some(mut tooltip) = positioned_tooltips[index].take() {
                     tooltip.opacity = s.opacity;
-                    metadata_nodes.push(clip_motion_node(tooltip, s.motion_clip));
+                    metadata_nodes.push(clip_motion_node(
+                        place_translation(tooltip, &s.id, self.translations),
+                        s.motion_clip,
+                    ));
                 }
                 let icons = self.build_appendix_icons(
                     appendix_layout.as_ref(),
@@ -1077,7 +1097,10 @@ impl<'a> Builder<'a> {
                 )?;
                 for mut icon in icons {
                     icon.opacity = s.opacity;
-                    metadata_nodes.push(clip_motion_node(icon, s.motion_clip));
+                    metadata_nodes.push(clip_motion_node(
+                        place_translation(icon, &s.id, self.translations),
+                        s.motion_clip,
+                    ));
                 }
             }
         }
@@ -1521,6 +1544,53 @@ fn clip_motion_node(node: Node, clip: Option<d2_rs_target::MotionBox>) -> Node {
         height: c.height as f64,
     }));
     wrapper.children = Some(vec![node]);
+    wrapper
+}
+
+/// placeMotionNode's translation half. A missing or empty track leaves the node.
+fn place_translation(
+    node: Node,
+    id: &str,
+    translations: Option<&HashMap<String, d2_rs_render::ShapeTranslation>>,
+) -> Node {
+    let Some(track) = translations.and_then(|tracks| tracks.get(id)) else {
+        return node;
+    };
+    if track.duration_ns <= 0 || track.keyframes.len() < 2 {
+        return node;
+    }
+    let keyframes = track
+        .keyframes
+        .iter()
+        .map(|key| d2_rs_scene::Keyframe {
+            offset: key.offset,
+            value: shape_effects::transform_value(d2_rs_scene::Matrix::translate(key.x, key.y)),
+            easing: match key.easing {
+                d2_rs_render::TranslationEasing::Linear => d2_rs_scene::Easing {
+                    kind: d2_rs_scene::EasingKind::LINEAR,
+                    ..Default::default()
+                },
+                d2_rs_render::TranslationEasing::Cubic { x1, y1, x2, y2 } => d2_rs_scene::Easing {
+                    kind: d2_rs_scene::EasingKind::CUBIC_BEZIER,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                },
+            },
+        })
+        .collect();
+    let mut wrapper = util::node("", None);
+    wrapper.children = Some(vec![node]);
+    wrapper.animations = Some(vec![d2_rs_scene::Track {
+        property: d2_rs_scene::AnimationProperty::TRANSFORM,
+        target_index: 0,
+        delay: 0,
+        duration: track.duration_ns,
+        repeat: false,
+        phase: 0,
+        keyframes: Some(keyframes),
+    }]);
     wrapper
 }
 

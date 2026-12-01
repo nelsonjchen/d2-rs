@@ -33,6 +33,8 @@ pub(super) struct DisplayRequest<'a> {
 struct Segment {
     /// Index of the built scene for this pose.
     scene: usize,
+    /// Playback frame this pose was planned from.
+    source: usize,
     start_ns: u128,
     end_ns: u128,
     elapsed_ns: u128,
@@ -46,6 +48,8 @@ struct Segment {
     route: Option<d2_rs_render::VideoLayerRoute>,
     route_ns: u128,
     movement_ms: i64,
+    /// Rigid translations of the first sample, when the tween collapsed.
+    translations: Option<std::collections::HashMap<String, d2_rs_render::ShapeTranslation>>,
 }
 
 struct Planned {
@@ -172,6 +176,7 @@ fn plan_segments(
     let mut period_ns = 0_u128;
     let mut owner = 0_usize;
     let mut sample_index = 0_usize;
+    let mut first_tween = 0_usize;
     for (index, frame) in frames.iter().enumerate() {
         let route = departures
             .get(index)
@@ -189,6 +194,20 @@ fn plan_segments(
             .unwrap_or(0);
         let duration_ns = ms_to_ns(frame.duration_ms).max(route_ns);
         let start_ns = period_ns;
+        // d2cli.planVideo: a continuous board's tween samples become one
+        // moving segment when every pose is a rigid translation.
+        if !frame.tween_sample {
+            if segments.len() > first_tween && viewports.group(frame.diagram).is_some() {
+                if let Some(tracks) = frame.diagram.translation_tracks() {
+                    let incoming = &mut segments[first_tween];
+                    incoming.end_ns = start_ns;
+                    incoming.moving_until_ns = incoming.end_ns.saturating_sub(incoming.start_ns);
+                    incoming.translations = Some(tracks);
+                    segments.truncate(first_tween + 1);
+                }
+            }
+            first_tween = segments.len() + 1;
+        }
         let end_ns = start_ns.checked_add(duration_ns).ok_or_else(|| {
             format!(
                 "video timeline duration overflows at segment {}",
@@ -197,6 +216,7 @@ fn plan_segments(
         })?;
         let mut segment = Segment {
             scene: segments.len(),
+            source: index,
             start_ns,
             end_ns,
             elapsed_ns: ms_to_ns(frame.elapsed_ms),
@@ -207,6 +227,7 @@ fn plan_segments(
             route,
             route_ns,
             movement_ms,
+            translations: None,
         };
         period_ns = end_ns;
         if frame.tween_sample {
@@ -262,6 +283,9 @@ fn plan_segments(
     if frame_count == 0 {
         return Err("video renderer produced no frames".into());
     }
+    for (scene, segment) in segments.iter_mut().enumerate() {
+        segment.scene = scene;
+    }
     let last_start_ns = segments.last().map(|segment| segment.start_ns).unwrap_or(0);
     let finish_on_last = requested_ns.is_none_or(|wanted| wanted == period_ns)
         && frame_instant_ns(frame_count - 1) < last_start_ns;
@@ -295,14 +319,15 @@ fn build_scenes(
     let mut options = request.options.clone();
     // Measure in authored coordinates. The delivery scale is applied per pose.
     options.scale = None;
-    let builds = frames.len().max(1);
+    let builds = planned.segments.len().max(1);
     let mut builder = VideoSceneBuilder::new(options, request.sketch, builds)
         .map_err(|error| error.to_string())?;
-    let mut scenes = Vec::with_capacity(frames.len());
-    for (frame, segment) in frames.iter().zip(&planned.segments) {
+    let mut scenes = Vec::with_capacity(planned.segments.len());
+    for segment in &planned.segments {
+        let frame = &frames[segment.source];
         let bounds = viewports.world_bounds(frame.diagram);
         let scene = builder
-            .build(frame.diagram, bounds)
+            .build(frame.diagram, bounds, segment.translations.as_ref())
             .map_err(|error| format!("video segment {}: {error}", segment.scene))?;
         scenes.push(scene);
     }
@@ -1533,5 +1558,56 @@ mod tests {
         let last = planned.segments.last().unwrap();
         assert!(!last.tween_sample);
         assert_eq!(last.end_ns - last.start_ns, (3890 - 400) * NANOS_PER_MILLI);
+    }
+
+    #[test]
+    fn continuous_translation_collapses_tween_samples() {
+        let moving = r#"{
+            "name":"moved",
+            "layoutContinuity":true,
+            "tweenDurationMS":100,
+            "root":{"id":"r","type":"rectangle","width":10,"height":10},
+            "shapes":[{"id":"a","type":"rectangle","pos":{"x":10,"y":0},"width":20,"height":20,"motionOffset":{"x":0,"y":0}}],
+            "tweenFrames":[
+                {"root":{"id":"r","type":"rectangle","width":10,"height":10},"shapes":[{"id":"a","type":"rectangle","pos":{"x":0,"y":0},"width":20,"height":20,"motionOffset":{"x":0,"y":0}}]},
+                {"root":{"id":"r","type":"rectangle","width":10,"height":10},"shapes":[{"id":"a","type":"rectangle","pos":{"x":5,"y":0},"width":20,"height":20,"motionOffset":{"x":0,"y":0}}]}
+            ]
+        }"#;
+        let root = diagram(&format!(
+            r#"{{"root":{{"id":"root","type":"rectangle","width":10,"height":10}},"steps":[{moving}]}}"#
+        ));
+        let frames = board_frames(&root, 1000);
+        let planned = plan_segments(&root, &frames, &[], 0, None).unwrap();
+        assert_eq!(planned.segments.len(), 3, "root, collapsed tween, arrival");
+        let tween = &planned.segments[1];
+        assert!(tween.tween_sample);
+        let track = tween
+            .translations
+            .as_ref()
+            .expect("collapsed")
+            .get("a")
+            .expect("shape");
+        assert_eq!(track.keyframes.last().unwrap().x, 10.0);
+        assert_eq!(tween.end_ns - tween.start_ns, 100 * NANOS_PER_MILLI);
+        assert_eq!(tween.moving_until_ns, 100 * NANOS_PER_MILLI);
+        assert_eq!(tween.source, 1, "first sample remains the scene");
+        let mid = sample(&planned, 63);
+        assert_eq!(mid.segment, 1);
+        assert_eq!(mid.repeats, 1);
+        assert!(mid.local_ns > 0 && mid.local_ns < 100 * NANOS_PER_MILLI);
+
+        let held = diagram(&format!(
+            r#"{{"root":{{"id":"root","type":"rectangle","width":10,"height":10}},"steps":[{}]}}"#,
+            moving.replace("\"layoutContinuity\":true,", "")
+        ));
+        let frames = board_frames(&held, 1000);
+        let planned = plan_segments(&held, &frames, &[], 0, None).unwrap();
+        assert_eq!(planned.segments.len(), 4, "no shared viewport, no collapse");
+        assert!(
+            planned
+                .segments
+                .iter()
+                .all(|segment| segment.translations.is_none())
+        );
     }
 }

@@ -499,6 +499,7 @@ go_struct!(TargetShape{
     "type" => shape_type: normal,
     "sequencerole" => sequence_role: normal,
     "classes" => classes: normal,
+    "motionoffset" => motion_offset: normal,
     "motionscale" => motion_scale: normal,
     "motionclip" => motion_clip: normal,
     "motionlabeltopleft" => motion_label_top_left: normal,
@@ -720,6 +721,7 @@ go_struct!(TargetDiagram{
     "tweenframeendsms" => tween_frame_ends_ms: normal,
     "gridmotion" => grid_motion: normal,
     "layoutcontinuity" => layout_continuity: normal,
+    "canvas" => canvas: normal,
 });
 
 go_struct!(TargetLegend{

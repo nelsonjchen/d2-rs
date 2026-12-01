@@ -194,6 +194,7 @@ impl TargetDiagram {
             connections: self.connections.clone(),
             explicit_default_stroke_widths: self.explicit_default_stroke_widths.clone(),
             root: self.root.clone(),
+            canvas: self.canvas.clone(),
             legend: self.legend.clone(),
             layers: None,
             scenarios: None,

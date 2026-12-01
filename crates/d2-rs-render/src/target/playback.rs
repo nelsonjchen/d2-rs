@@ -93,6 +93,23 @@ impl TargetDiagram {
     pub fn has_grid_motion(&self) -> bool {
         self.grid_motion
     }
+    /// `style.animated` on a shape, connection, root, or legend entry.
+    /// Step tweens and grid motion are separate and use the sampled timeline.
+    pub fn has_paint_animation(&self) -> bool {
+        fn shape_animated(shape: &super::TargetShape) -> bool {
+            shape.animated
+        }
+        fn connection_animated(connection: &super::TargetConnection) -> bool {
+            connection.animated
+        }
+        self.root.animated
+            || self.shapes.iter().flatten().any(shape_animated)
+            || self.connections.iter().flatten().any(connection_animated)
+            || self.legend.as_ref().is_some_and(|legend| {
+                legend.shapes.iter().flatten().any(shape_animated)
+                    || legend.connections.iter().flatten().any(connection_animated)
+            })
+    }
 
     pub fn has_layout_continuity(&self) -> bool {
         self.layout_continuity
@@ -228,6 +245,7 @@ impl TargetShape {
             sequence_role,
             shape_type,
             classes,
+            motion_offset,
             motion_scale,
             motion_clip,
             motion_label_top_left,

@@ -113,6 +113,8 @@ pub(crate) struct TargetShape {
     sequence_role: String,
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     classes: GoSlice<String>,
+    #[serde(rename = "motionOffset", skip_serializing_if = "Option::is_none")]
+    motion_offset: Option<HashPoint>,
     #[serde(rename = "motionScale", skip_serializing_if = "go_float_is_zero")]
     motion_scale: GoFloat,
     #[serde(rename = "motionClip", skip_serializing_if = "Option::is_none")]
@@ -505,6 +507,8 @@ pub struct TargetDiagram {
     grid_motion: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     layout_continuity: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canvas: Option<TargetMotionBox>,
 }
 fn is_zero_int(value: &i64) -> bool {
     *value == 0
@@ -870,6 +874,10 @@ impl TargetDiagram {
             .and_then(|config| config.animate_duration)
     }
 
+    /// Diagram.Root.Fill. Empty means the compiler left the theme background.
+    pub fn root_fill(&self) -> &str {
+        &self.root.fill
+    }
     /// The child boards of one wrapper (`layers`, `scenarios` or `steps`),
     /// in order and including nil entries.
     pub fn wrapper_boards(&self, wrapper: &str) -> &[Option<TargetDiagram>] {
@@ -960,6 +968,276 @@ impl TargetDiagram {
             .try_get_label_top_left(&connection.route_points())
             .map(|point| (point.x, point.y))
     }
+
+    /// d2animate.TranslationTracks. None keeps the render-and-hold sequence.
+    pub fn translation_tracks(
+        &self,
+    ) -> Option<std::collections::HashMap<String, crate::ShapeTranslation>> {
+        translation_tracks(self)
+    }
+}
+
+fn board_shapes(board: &TargetDiagram) -> &[TargetShape] {
+    board.shapes.as_deref().unwrap_or_default()
+}
+
+fn rendered_xy(shape: &TargetShape) -> (f64, f64) {
+    let (mut x, mut y) = (shape.pos.x as f64, shape.pos.y as f64);
+    if let Some(offset) = &shape.motion_offset {
+        x += offset.x.0;
+        y += offset.y.0;
+    }
+    (x, y)
+}
+
+fn ease_in_out(fraction: f64) -> f64 {
+    // lib/animation.EaseInOut. The arm64 compiler fuses the mirrored cube.
+    let t = fraction.min(1.0).max(0.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        let u = 1.0 - t;
+        #[cfg(target_arch = "aarch64")]
+        {
+            d2_rs_core::go_fmsub(4.0 * u * u, u, 1.0)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            1.0 - 4.0 * u * u * u
+        }
+    }
+}
+
+fn append_translation_keyframe(keys: &mut Vec<crate::TranslationKeyframe>, t: f64, x: f64, y: f64) {
+    // Drop a breakpoint that already lies on the straight, uniform span.
+    if keys.len() >= 2 {
+        let n = keys.len();
+        let a = keys[n - 2];
+        let b = keys[n - 1];
+        let f = (b.offset - a.offset) / (t - a.offset);
+        let on_x = (a.x + f * (x - a.x) - b.x).abs() < 1e-9;
+        let on_y = (a.y + f * (y - a.y) - b.y).abs() < 1e-9;
+        if on_x && on_y {
+            keys.pop();
+        }
+    }
+    keys.push(crate::TranslationKeyframe {
+        offset: t,
+        x,
+        y,
+        easing: crate::TranslationEasing::Linear,
+    });
+}
+
+fn cubic_motion_midpoint(count: usize, sample: impl Fn(usize) -> (f64, f64, f64)) -> i64 {
+    if count < 5 {
+        return -1;
+    }
+    let (t0, x0, y0) = sample(0);
+    let (t1, x1, y1) = sample(count - 1);
+    if t0 != 0.0 || t1 != 1.0 || f64::hypot(x1 - x0, y1 - y0) <= 1e-8 {
+        return -1;
+    }
+    let mut mid = -1_i64;
+    let (mut left, mut right) = (false, false);
+    let mut prev = t0;
+    for i in 1..count - 1 {
+        let (t, x, y) = sample(i);
+        if !(t > prev && t < 1.0) {
+            return -1;
+        }
+        let u = ease_in_out(t);
+        let on_x = (x - (x0 + (x1 - x0) * u)).abs() <= 1e-8;
+        let on_y = (y - (y0 + (y1 - y0) * u)).abs() <= 1e-8;
+        if !on_x || !on_y {
+            return -1;
+        }
+        if (t - 0.5).abs() <= 1e-12 {
+            mid = i as i64;
+        } else if t < 0.5 {
+            left = true;
+        } else {
+            right = true;
+        }
+        prev = t;
+    }
+    if !left || !right {
+        return -1;
+    }
+    mid
+}
+
+fn same_artwork(shape: &TargetShape, reference: &TargetShape, translates: bool) -> bool {
+    if !translates {
+        return shape == reference;
+    }
+    let mut adjusted = shape.clone();
+    adjusted.pos = reference.pos.clone();
+    adjusted.motion_offset.clone_from(&reference.motion_offset);
+    adjusted == *reference
+}
+
+/// d2animate.TranslationTracks. A nil result keeps each sample as its own hold.
+fn translation_tracks(
+    board: &TargetDiagram,
+) -> Option<std::collections::HashMap<String, crate::ShapeTranslation>> {
+    let samples = board.tween_frames.as_deref()?;
+    if samples.len() < 2
+        || board
+            .tween_frame_ends_ms
+            .as_ref()
+            .is_some_and(|ends| !ends.is_empty())
+    {
+        return None;
+    }
+    let base = samples.first()?.as_ref()?;
+    let second = samples.get(1)?.as_ref()?;
+    let base_shapes = board_shapes(base);
+    if board_shapes(second).len() != base_shapes.len() {
+        return None;
+    }
+    let duration_ns = board
+        .tween_duration_ms
+        .checked_mul(1_000_000)
+        .filter(|ns| *ns > 0)?;
+    let mut moving: std::collections::HashMap<String, Vec<crate::TranslationKeyframe>> =
+        std::collections::HashMap::new();
+    for (index, shape) in base_shapes.iter().enumerate() {
+        let next_offset = board_shapes(second)[index].motion_offset.is_some();
+        if shape.motion_offset.is_some() || next_offset {
+            if shape.motion_label_box.is_some() || shape.motion_label_top_left.is_some() {
+                return None;
+            }
+            if moving.contains_key(&shape.id) {
+                return None;
+            }
+            moving.insert(shape.id.clone(), Vec::new());
+        }
+        if shape.annotation.is_some() || shape.leaving_annotation.is_some() {
+            return None;
+        }
+    }
+    if moving.is_empty() || base.root.annotation.is_some() || base.root.leaving_annotation.is_some()
+    {
+        return None;
+    }
+    for connection in base.connections.as_deref().unwrap_or_default() {
+        if connection.icon_animation.is_some()
+            || connection.annotation.is_some()
+            || connection.leaving_annotation.is_some()
+        {
+            return None;
+        }
+    }
+    let pose_count = samples.len();
+    for i in 0..=pose_count {
+        let pose = if i < pose_count {
+            samples[i].as_ref()?
+        } else {
+            board
+        };
+        let mut root = pose.root.clone();
+        root.label.clone_from(&base.root.label);
+        if board_shapes(pose).len() != base_shapes.len()
+            || root != base.root
+            || pose.connections != base.connections
+            || pose.legend != base.legend
+            || pose.font_family != base.font_family
+            || pose.mono_font_family != base.mono_font_family
+            || pose.canvas != base.canvas
+        {
+            return None;
+        }
+        for (j, shape) in board_shapes(pose).iter().enumerate() {
+            let reference = &base_shapes[j];
+            let translates = moving.contains_key(&reference.id);
+            if translates {
+                if i > 0 && i < pose_count && shape.motion_offset.is_none() {
+                    return None;
+                }
+                let (x, y) = rendered_xy(shape);
+                let dx = x - reference.pos.x as f64;
+                let dy = y - reference.pos.y as f64;
+                let track = moving.get_mut(&reference.id).expect("moving shape");
+                append_translation_keyframe(track, i as f64 / pose_count as f64, dx, dy);
+            }
+            if !same_artwork(shape, reference, translates) {
+                return None;
+            }
+        }
+    }
+    moving.retain(|_, keys| !(keys.len() == 2 && keys[0].x == keys[1].x && keys[0].y == keys[1].y));
+    if moving.is_empty() {
+        return None;
+    }
+    for connection in base.connections.as_deref().unwrap_or_default() {
+        if moving.contains_key(&connection.src) || moving.contains_key(&connection.dst) {
+            return None;
+        }
+    }
+    let board_shapes_final = board_shapes(board);
+    for (index, shape) in base_shapes.iter().enumerate() {
+        let Some(keys) = moving.get(&shape.id).cloned() else {
+            continue;
+        };
+        if keys.len() < 3 || samples.len() < 5 {
+            continue;
+        }
+        let (from_x, from_y) = rendered_xy(shape);
+        let (to_x, to_y) = rendered_xy(&board_shapes_final[index]);
+        let (dx, dy) = (to_x - from_x, to_y - from_y);
+        if dx == 0.0 && dy == 0.0 {
+            continue;
+        }
+        let midpoint = cubic_motion_midpoint(samples.len() + 1, |j| {
+            if j == samples.len() {
+                (1.0, to_x, to_y)
+            } else {
+                let (x, y) = rendered_xy(&board_shapes(samples[j].as_ref().unwrap())[index]);
+                (j as f64 / samples.len() as f64, x, y)
+            }
+        });
+        if midpoint >= 0 {
+            let first = keys[0];
+            let last = *keys.last().expect("keyframes");
+            let eased = |y1: f64, y2: f64| crate::TranslationEasing::Cubic {
+                x1: 1.0 / 3.0,
+                y1,
+                x2: 2.0 / 3.0,
+                y2,
+            };
+            moving.insert(
+                shape.id.clone(),
+                vec![
+                    crate::TranslationKeyframe {
+                        easing: eased(0.0, 0.0),
+                        ..first
+                    },
+                    crate::TranslationKeyframe {
+                        offset: 0.5,
+                        x: first.x + dx / 2.0,
+                        y: first.y + dy / 2.0,
+                        easing: eased(1.0, 1.0),
+                    },
+                    last,
+                ],
+            );
+        }
+    }
+    Some(
+        moving
+            .into_iter()
+            .map(|(id, keyframes)| {
+                (
+                    id,
+                    crate::ShapeTranslation {
+                        duration_ns,
+                        keyframes,
+                    },
+                )
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

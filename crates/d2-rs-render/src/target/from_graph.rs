@@ -68,6 +68,7 @@ fn shape(value: crate::HashShape) -> TargetShape {
         } else {
             value.classes.into()
         },
+        motion_offset: None,
         motion_scale: GoFloat::default(),
         motion_clip: None,
         motion_label_top_left: None,

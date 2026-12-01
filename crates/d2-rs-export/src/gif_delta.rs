@@ -6,6 +6,8 @@
 //! place. Identical frames still emit a 1x1 patch so the authored delay is
 //! retained. The no-paint path in `gif_encode` is unchanged.
 
+use std::borrow::Cow;
+
 use crate::gif_encode::lzw;
 
 /// One paletted canvas. Indices are row-major; `stride` may exceed `width`.
@@ -32,7 +34,7 @@ impl DeltaState {
 
     /// Returns the patch to encode: the full frame on the first call, otherwise
     /// the changed rectangle (or a 1x1 keep when nothing changed).
-    fn frame(&mut self, canvas: &PalettedCanvas<'_>) -> Patch {
+    fn frame<'a>(&mut self, canvas: &PalettedCanvas<'a>) -> Patch<'a> {
         let w = canvas.width as usize;
         let h = canvas.height as usize;
         let stride = canvas.stride as usize;
@@ -52,14 +54,28 @@ impl DeltaState {
         for y in 0..h {
             let row = &canvas.indices[y * stride..y * stride + w];
             let prev = &mut self.prev[y * w..(y + 1) * w];
-            if !first && !(same_palette && prev == row) {
-                for (x, &index) in row.iter().enumerate() {
-                    if self.rgb[prev[x] as usize] != rgb[index as usize] {
-                        min_x = min_x.min(x);
-                        min_y = min_y.min(y);
-                        max_x = max_x.max(x as isize);
-                        max_y = max_y.max(y as isize);
+            if !first {
+                if same_palette && prev == row {
+                    continue;
+                }
+                // Bounds need only the first and last changed pixel. A pose
+                // change touches both edges; walking the middle does not
+                // move min_x or max_x.
+                let mut left = 0;
+                while left < w && self.rgb[usize::from(prev[left])] == rgb[usize::from(row[left])] {
+                    left += 1;
+                }
+                if left < w {
+                    let mut right = w - 1;
+                    while right > left
+                        && self.rgb[usize::from(prev[right])] == rgb[usize::from(row[right])]
+                    {
+                        right -= 1;
                     }
+                    min_x = min_x.min(left);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(right as isize);
+                    max_y = max_y.max(y as isize);
                 }
             }
             prev.copy_from_slice(row);
@@ -71,9 +87,9 @@ impl DeltaState {
                 top: 0,
                 width: canvas.width,
                 height: canvas.height,
-                indices: canvas.indices[..h * stride].to_vec(),
+                indices: Cow::Borrowed(&canvas.indices[..h * stride]),
                 stride: canvas.stride,
-                palette: canvas.palette.to_vec(),
+                palette: Cow::Borrowed(canvas.palette),
                 full: true,
             };
         }
@@ -91,9 +107,9 @@ impl DeltaState {
                 top: 0,
                 width: canvas.width,
                 height: canvas.height,
-                indices: canvas.indices[..h * stride].to_vec(),
+                indices: Cow::Borrowed(&canvas.indices[..h * stride]),
                 stride: canvas.stride,
-                palette: canvas.palette.to_vec(),
+                palette: Cow::Borrowed(canvas.palette),
                 full: true,
             };
         }
@@ -118,22 +134,22 @@ impl DeltaState {
             top: min_y as u16,
             width: width as u32,
             height: height as u32,
-            indices,
+            indices: Cow::Owned(indices),
             stride: width as u32,
-            palette,
+            palette: Cow::Owned(palette),
             full: false,
         }
     }
 }
 
-struct Patch {
+struct Patch<'a> {
     left: u16,
     top: u16,
     width: u32,
     height: u32,
-    indices: Vec<u8>,
+    indices: Cow<'a, [u8]>,
     stride: u32,
-    palette: Vec<[u8; 4]>,
+    palette: Cow<'a, [[u8; 4]]>,
     full: bool,
 }
 
@@ -186,14 +202,14 @@ pub fn encode_opaque_overlay(
                 top: 0,
                 width,
                 height,
-                indices,
+                indices: Cow::Owned(indices),
                 stride: frame.stride,
-                palette,
+                palette: Cow::Owned(palette),
                 full: true,
             }
         };
         if global.is_none() {
-            global = Some(patch.palette.clone());
+            global = Some(patch.palette.to_vec());
             write_header(
                 &mut output,
                 width,
@@ -204,10 +220,10 @@ pub fn encode_opaque_overlay(
         }
         let local = if patch.full && index == 0 {
             None
-        } else if palettes_match(global.as_ref().unwrap(), &patch.palette) {
+        } else if palettes_match(global.as_ref().unwrap(), patch.palette.as_ref()) {
             None
         } else {
-            Some(patch.palette.as_slice())
+            Some(patch.palette.as_ref())
         };
         let global_size_code = palette_layout(global.as_ref().unwrap().len()).0;
         write_frame(
@@ -221,6 +237,105 @@ pub fn encode_opaque_overlay(
     }
     output.push(0x3b);
     Ok(output)
+}
+/// Borrowed delta encoder for canvases that are already painted.
+///
+/// `encode_opaque_overlay` copies each frame so a paint callback can mutate
+/// it. Progress footers are painted first, so this path borrows the indices.
+/// One frame matches the no-retain overlay: no loop extension, no disposal bit.
+pub(crate) struct RetainedEncoder {
+    deltas: DeltaState,
+    output: Vec<u8>,
+    global: Option<Vec<[u8; 4]>>,
+    width: u32,
+    height: u32,
+    index: usize,
+    frame_count: usize,
+    retain: bool,
+}
+
+impl RetainedEncoder {
+    pub(crate) fn new(width: u32, height: u32, frame_count: usize) -> Result<Self, String> {
+        if frame_count == 0 {
+            return Err("GIF encoding requires at least one frame".into());
+        }
+        if width == 0 || height == 0 || width > 65535 || height > 65535 {
+            return Err("GIF canvas dimensions must be between 1 and 65535".into());
+        }
+        Ok(Self {
+            deltas: DeltaState::new(),
+            output: Vec::new(),
+            global: None,
+            width,
+            height,
+            index: 0,
+            frame_count,
+            retain: frame_count > 1,
+        })
+    }
+
+    pub(crate) fn push(&mut self, canvas: &PalettedCanvas<'_>, delay: u16) -> Result<(), String> {
+        if self.index >= self.frame_count {
+            return Err("GIF encoding received more frames than declared".into());
+        }
+        if canvas.width != self.width || canvas.height != self.height {
+            return Err(format!(
+                "GIF frame {} overlay changed the canvas dimensions",
+                self.index
+            ));
+        }
+        let patch = if self.retain {
+            self.deltas.frame(canvas)
+        } else {
+            Patch {
+                left: 0,
+                top: 0,
+                width: self.width,
+                height: self.height,
+                indices: Cow::Borrowed(canvas.indices),
+                stride: canvas.stride,
+                palette: Cow::Borrowed(canvas.palette),
+                full: true,
+            }
+        };
+        if self.global.is_none() {
+            self.global = Some(patch.palette.to_vec());
+            write_header(
+                &mut self.output,
+                self.width,
+                self.height,
+                self.global.as_ref().unwrap(),
+                self.frame_count > 1,
+            );
+        }
+        let global = self.global.as_ref().unwrap();
+        let local = if patch.full && self.index == 0 {
+            None
+        } else if palettes_match(global, patch.palette.as_ref()) {
+            None
+        } else {
+            Some(patch.palette.as_ref())
+        };
+        let global_size_code = palette_layout(global.len()).0;
+        write_frame(
+            &mut self.output,
+            &patch,
+            delay,
+            self.retain,
+            local,
+            global_size_code,
+        );
+        self.index += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, String> {
+        if self.index != self.frame_count {
+            return Err("GIF encoding did not receive every declared frame".into());
+        }
+        self.output.push(0x3b);
+        Ok(self.output)
+    }
 }
 
 fn palettes_match(global: &[[u8; 4]], local: &[[u8; 4]]) -> bool {
@@ -274,7 +389,7 @@ fn write_palette(output: &mut Vec<u8>, palette: &[[u8; 4]], entries: usize) {
 
 fn write_frame(
     output: &mut Vec<u8>,
-    patch: &Patch,
+    patch: &Patch<'_>,
     delay: u16,
     retain: bool,
     local: Option<&[[u8; 4]]>,
@@ -315,17 +430,16 @@ fn write_frame(
     };
     let _ = table;
     output.push(literal_width);
-    let pixels = if patch.stride == patch.width {
-        patch.indices.clone()
+    let compressed = if patch.stride == patch.width {
+        lzw(&patch.indices, literal_width)
     } else {
         let mut packed = Vec::with_capacity(patch.width as usize * patch.height as usize);
         for y in 0..patch.height as usize {
             let start = y * patch.stride as usize;
             packed.extend_from_slice(&patch.indices[start..start + patch.width as usize]);
         }
-        packed
+        lzw(&packed, literal_width)
     };
-    let compressed = lzw(&pixels, literal_width);
     for chunk in compressed.chunks(255) {
         output.push(chunk.len() as u8);
         output.extend_from_slice(chunk);
@@ -368,6 +482,11 @@ mod tests {
         let encoded =
             encode_opaque_overlay(&frames, &[10, 20, 30], Some(&mut |_indices, _palette| {}))
                 .unwrap();
+        let mut retained = RetainedEncoder::new(4, 4, frames.len()).unwrap();
+        for (frame, delay) in frames.iter().zip([10_u16, 20, 30]) {
+            retained.push(frame, delay).unwrap();
+        }
+        assert_eq!(retained.finish().unwrap(), encoded);
         let parsed = parse_gif(&encoded);
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].disposal, 1);

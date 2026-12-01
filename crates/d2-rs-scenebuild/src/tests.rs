@@ -1298,3 +1298,78 @@ fn shape_and_markdown_gradients_share_the_label_box() {
     walk(md_node, &local, &mut runs);
     assert!(runs >= 2, "markdown label produced {runs} text runs");
 }
+
+#[test]
+fn translation_track_wraps_the_shape_and_leaves_a_static_build_alone() {
+    use std::collections::HashMap;
+
+    let d = diagram(serde_json::json!({
+        "name": "",
+        "root": {"fill": "N7"},
+        "shapes": [{
+            "id": "a", "type": "rectangle",
+            "pos": {"x": 0, "y": 0}, "width": 20, "height": 20,
+            "opacity": 1, "strokeWidth": 2, "fill": "B6", "stroke": "B1",
+            "zIndex": 0, "level": 1
+        }],
+        "connections": []
+    }));
+    let static_document = build(&d, &probe_options()).expect("static");
+    assert!(
+        static_document
+            .root
+            .expect("root")
+            .children()
+            .iter()
+            .all(|node| { node.animations.is_none() })
+    );
+
+    let mut tracks = HashMap::new();
+    tracks.insert(
+        "a".into(),
+        d2_rs_render::ShapeTranslation {
+            duration_ns: 100_000_000,
+            keyframes: vec![
+                d2_rs_render::TranslationKeyframe {
+                    offset: 0.0,
+                    x: 0.0,
+                    y: 0.0,
+                    easing: d2_rs_render::TranslationEasing::Linear,
+                },
+                d2_rs_render::TranslationKeyframe {
+                    offset: 1.0,
+                    x: 8.0,
+                    y: 0.0,
+                    easing: d2_rs_render::TranslationEasing::Linear,
+                },
+            ],
+        },
+    );
+    let document =
+        crate::build_translated(&d, &probe_options(), None, Some(&tracks)).expect("translated");
+    let root = document.root.expect("root");
+    let wrapper = root
+        .children()
+        .iter()
+        .find(|node| {
+            node.animations.as_ref().is_some_and(|tracks| {
+                tracks
+                    .iter()
+                    .any(|track| track.property == d2_rs_scene::AnimationProperty::TRANSFORM)
+            })
+        })
+        .expect("translation wrapper");
+    let track = &wrapper.animations.as_ref().unwrap()[0];
+    assert_eq!(track.duration, 100_000_000);
+    assert!(!track.repeat);
+    let frames = track.keyframes.as_ref().expect("keyframes");
+    assert_eq!(frames[1].value.transform.e, 8.0);
+    assert_eq!(
+        wrapper
+            .children()
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a"]
+    );
+}
