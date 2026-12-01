@@ -96,10 +96,11 @@ impl ArenaGraph {
             .topology_node(node)
             .ok_or(OwnerTopologyError::UnknownNode(node))?;
         if let Some(group) = self.shared_topology.node_groups.get(&(node, kind)) {
+            // require_owner_group and owner_group in one lookup.
             return group
-                .map(|group| {
-                    self.require_owner_group(group)?;
-                    Ok(self.owner_group(group).expect("validated group").vessel())
+                .map(|group| match self.owner_group(group) {
+                    Some(record) => Ok(record.vessel()),
+                    None => self.require_owner_group(group).map(|()| unreachable!()),
                 })
                 .transpose();
         }

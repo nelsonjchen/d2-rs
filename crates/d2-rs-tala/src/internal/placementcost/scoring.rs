@@ -2275,10 +2275,12 @@ impl<T: ScoringScratchElement> std::ops::DerefMut for ScoringScratchVec<T> {
 }
 impl<T: ScoringScratchElement> Drop for ScoringScratchVec<T> {
     fn drop(&mut self) {
-        // Clear old endpoint identities and used flags before retention. Unlike
-        // Go's uncapped replacement buffers, native per-thread retention is
-        // bounded; this changes allocation retention only, never scoring work.
-        self.0.fill(T::default());
+        // Unlike Go's uncapped replacement buffers, native per-thread
+        // retention is bounded; this changes allocation retention only, never
+        // scoring work. The elements are plain Copy ids and flags that hold
+        // no references, and take() hands the buffer out empty (resize and
+        // push write every element read later), so stale values need no
+        // clearing as Go's pointer slices do.
         self.0.clear();
         if self.0.capacity() > MAX_SCORING_SCRATCH_ENTRIES {
             return;
@@ -8032,6 +8034,12 @@ impl ArenaGraph {
         // the outer one.  The previous Rust shortcut used `any(...)`, which
         // charged a direction cost for a directed carrier even when TALA's
         // selected outer replacement was an undirected projection.
+        //
+        // Every answer below is a lookup in one of the two direction maps,
+        // so without any direction it is false whichever node is outer.
+        if self.scoring_directions.is_empty() && self.scoring_directions_by_tala.is_empty() {
+            return false;
+        }
         let node_container = projected_node
             .map(|projected| projected.container_tala_id)
             .unwrap_or(self.nodes[node.0 as usize].scoring_container_parent);

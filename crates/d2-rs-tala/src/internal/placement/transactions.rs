@@ -424,6 +424,16 @@ impl ProjectedOverlapPairs {
 pub(super) enum ActiveEdgeIds<'a> {
     Borrowed(&'a [EdgeId]),
     Owned(Vec<EdgeId>),
+    // A small Node.Edges image held in place (most nodes have few edges).
+    Inline(InlineEdgeIds),
+}
+
+const INLINE_EDGE_IDS: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(super) struct InlineEdgeIds {
+    len: u8,
+    edges: [EdgeId; INLINE_EDGE_IDS],
 }
 
 impl ActiveEdgeIds<'_> {
@@ -431,6 +441,20 @@ impl ActiveEdgeIds<'_> {
         match self {
             Self::Borrowed(edges) => edges.to_vec(),
             Self::Owned(edges) => edges,
+            Self::Inline(inline) => inline.edges[..usize::from(inline.len)].to_vec(),
+        }
+    }
+
+    /// The value image of a live Node.Edges field (`IncidentEdges::read`),
+    /// held in place when it is small.
+    pub(super) fn of_incident(edges: &super::incident_edges::IncidentEdges) -> Self {
+        let mut buffer = [EdgeId(0); INLINE_EDGE_IDS];
+        match edges.read_inline(&mut buffer) {
+            Some(len) => Self::Inline(InlineEdgeIds {
+                len: len as u8,
+                edges: buffer,
+            }),
+            None => Self::Owned(edges.read()),
         }
     }
 }
@@ -442,6 +466,7 @@ impl std::ops::Deref for ActiveEdgeIds<'_> {
         match self {
             Self::Borrowed(edges) => edges,
             Self::Owned(edges) => edges,
+            Self::Inline(inline) => &inline.edges[..usize::from(inline.len)],
         }
     }
 }
@@ -449,6 +474,7 @@ impl std::ops::Deref for ActiveEdgeIds<'_> {
 pub(super) enum ActiveEdgeIdsIter<'a> {
     Borrowed(std::iter::Copied<std::slice::Iter<'a, EdgeId>>),
     Owned(std::vec::IntoIter<EdgeId>),
+    Inline(std::iter::Take<std::array::IntoIter<EdgeId, INLINE_EDGE_IDS>>),
 }
 
 impl Iterator for ActiveEdgeIdsIter<'_> {
@@ -458,6 +484,7 @@ impl Iterator for ActiveEdgeIdsIter<'_> {
         match self {
             Self::Borrowed(iter) => iter.next(),
             Self::Owned(iter) => iter.next(),
+            Self::Inline(iter) => iter.next(),
         }
     }
 
@@ -465,6 +492,7 @@ impl Iterator for ActiveEdgeIdsIter<'_> {
         match self {
             Self::Borrowed(iter) => iter.size_hint(),
             Self::Owned(iter) => iter.size_hint(),
+            Self::Inline(iter) => iter.size_hint(),
         }
     }
 }
@@ -479,6 +507,9 @@ impl<'a> IntoIterator for ActiveEdgeIds<'a> {
         match self {
             Self::Borrowed(edges) => ActiveEdgeIdsIter::Borrowed(edges.iter().copied()),
             Self::Owned(edges) => ActiveEdgeIdsIter::Owned(edges.into_iter()),
+            Self::Inline(inline) => {
+                ActiveEdgeIdsIter::Inline(inline.edges.into_iter().take(usize::from(inline.len)))
+            }
         }
     }
 }
@@ -4733,7 +4764,7 @@ impl ArenaGraph {
             if let Some(vessel) =
                 self.topology_vessel_node(TopologyVessel::Sequence(sequence_index))
             {
-                return ActiveEdgeIds::Owned(self.nodes[vessel.0 as usize].edges.read());
+                return ActiveEdgeIds::of_incident(&self.nodes[vessel.0 as usize].edges);
             }
             return ActiveEdgeIds::Owned(
                 self.member_edge_entries()
@@ -4745,7 +4776,7 @@ impl ArenaGraph {
                     .collect(),
             );
         }
-        ActiveEdgeIds::Owned(self.nodes[node.0 as usize].edges.read())
+        ActiveEdgeIds::of_incident(&self.nodes[node.0 as usize].edges)
     }
 
     /// Length-only view of active_edge_ids. Aggregate reconstruction can scan

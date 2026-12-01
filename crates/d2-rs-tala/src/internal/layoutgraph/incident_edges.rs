@@ -53,6 +53,22 @@ impl IncidentEdges {
     pub(super) fn read(&self) -> Vec<EdgeId> {
         self.0.read()
     }
+    /// `read` into a fixed buffer when the slice fits in it: the same values
+    /// in the same order under one read guard, without a heap image. None
+    /// (nothing read) when it does not fit.
+    pub(super) fn read_inline<const N: usize>(&self, buffer: &mut [EdgeId; N]) -> Option<usize> {
+        self.with_header(|header| {
+            if header.len() > N {
+                return None;
+            }
+            let mut len = 0;
+            header.for_each_value(|edge| {
+                buffer[len] = *edge;
+                len += 1;
+            });
+            Some(len)
+        })
+    }
     pub(super) fn len(&self) -> usize {
         self.0.len()
     }
