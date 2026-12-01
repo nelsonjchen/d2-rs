@@ -3457,14 +3457,42 @@ fn source_render_layout_uncached(
     } else {
         None
     };
+    // The traversal lays out boards in preorder, so a predecessor is usually
+    // already retained under its own argument order and target spelling.
+    // A traversal keys its boards by their own argument order; swap only the
+    // target in place.
+    let retained_predecessor = |previous_target: &str| {
+        if previous_target.is_empty() {
+            [String::new(), "*".to_owned()]
+        } else {
+            [previous_target.to_owned(), format!("{previous_target}.*")]
+        }
+        .into_iter()
+        .find_map(|target| {
+            let retained_args = args
+                .iter()
+                .map(|argument| {
+                    if argument.starts_with("--target=") {
+                        format!("--target={target}")
+                    } else {
+                        argument.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            retained_board_layout(input, &retained_args, requested_theme_id, requested_sketch)
+        })
+    };
     let previous = match predecessor_target.as_deref() {
         Some(previous_target) if engine == EngineKind::Tala => {
-            Some(source_render_layout_with_theme(
-                input,
-                &predecessor_args(previous_target),
-                requested_theme_id,
-                requested_sketch,
-            )?)
+            match retained_predecessor(previous_target) {
+                Some(retained) => Some(retained),
+                None => Some(source_render_layout_with_theme(
+                    input,
+                    &predecessor_args(previous_target),
+                    requested_theme_id,
+                    requested_sketch,
+                )?),
+            }
         }
         _ => None,
     };
@@ -3477,33 +3505,7 @@ fn source_render_layout_uncached(
         reuse_cell
             .get_or_init(|| {
                 let previous_target = predecessor_target.as_deref()?;
-                let retained = if previous_target.is_empty() {
-                    [String::new(), "*".to_owned()]
-                } else {
-                    [previous_target.to_owned(), format!("{previous_target}.*")]
-                }
-                .into_iter()
-                .find_map(|target| {
-                    // A traversal keys its boards by their own argument
-                    // order; swap only the target in place.
-                    let retained_args = args
-                        .iter()
-                        .map(|argument| {
-                            if argument.starts_with("--target=") {
-                                format!("--target={target}")
-                            } else {
-                                argument.clone()
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    retained_board_layout(
-                        input,
-                        &retained_args,
-                        requested_theme_id,
-                        requested_sketch,
-                    )
-                });
-                retained.or_else(|| {
+                retained_predecessor(previous_target).or_else(|| {
                     source_render_layout_with_theme(
                         input,
                         &predecessor_args(previous_target),
@@ -5080,12 +5082,31 @@ fn default_output_path(input: &str) -> Option<PathBuf> {
     Some(path.with_file_name(format!("{stem}.svg")))
 }
 
+// Parsed components of each board target. The parse is pure, and the output
+// planners ask for the same few targets many times per document.
+thread_local! {
+    static COMPILED_BOARD_COMPONENTS: std::cell::RefCell<
+        std::collections::HashMap<String, Vec<String>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Targets here come from compiler::board_targets or validated --target.
 fn compiled_board_components(target: &str) -> Vec<String> {
-    d2_rs_language::parse_key(target.as_bytes())
-        .expect("validated board target")
-        .string_ida()
-        .expect("concrete board target")
+    COMPILED_BOARD_COMPONENTS.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if let Some(parts) = memo.get(target) {
+            return parts.clone();
+        }
+        let parts = d2_rs_language::parse_key(target.as_bytes())
+            .expect("validated board target")
+            .string_ida()
+            .expect("concrete board target");
+        if memo.len() >= 4096 {
+            memo.clear();
+        }
+        memo.insert(target.to_owned(), parts.clone());
+        parts
+    })
 }
 
 /// Return renderable ancestors in tree order, preserving their original key
@@ -5205,13 +5226,17 @@ fn board_output_path(target: Option<&str>, suffix: &str, board_targets: &[String
     // more than one collection kind. Reconstruct that path from the compiled
     // target list so nested output remains stable without a second board AST.
     let components = compiled_board_components(target);
+    // Parse each candidate once per call; the loops below reuse these parts.
+    let candidate_parts = board_targets
+        .iter()
+        .map(|candidate| compiled_board_components(candidate))
+        .collect::<Vec<_>>();
     let mut output = PathBuf::new();
     let mut offset = 0;
     while offset + 1 < components.len() {
         let parent = &components[..offset];
         let mut wrappers = std::collections::BTreeSet::new();
-        for candidate in board_targets {
-            let candidate_parts = compiled_board_components(candidate);
+        for candidate_parts in &candidate_parts {
             if candidate_parts.len() > offset && candidate_parts[..offset] == *parent {
                 wrappers.insert(candidate_parts[offset].clone());
             }
@@ -5226,10 +5251,10 @@ fn board_output_path(target: Option<&str>, suffix: &str, board_targets: &[String
         .expect("portable board output component stays contained");
         offset += 2;
     }
-    if board_targets.iter().any(|candidate| {
-        let parts = compiled_board_components(candidate);
-        parts.len() > components.len() && parts.starts_with(&components)
-    }) {
+    if candidate_parts
+        .iter()
+        .any(|parts| parts.len() > components.len() && parts.starts_with(&components))
+    {
         output.push("index");
     }
     // A dot in the literal board name is not an existing file extension.

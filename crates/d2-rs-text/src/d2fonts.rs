@@ -118,7 +118,7 @@ pub fn font_face(font: Font) -> &'static [u8] {
     }
 }
 /// `bundledfont.Is`: the same static backing array, not a copy of its bytes.
-fn bundled_face(face: &[u8]) -> Option<&'static [u8]> {
+pub(crate) fn bundled_face(face: &[u8]) -> Option<&'static [u8]> {
     const FACES: &[&[u8]] = &[
         SOURCE_SANS_PRO_REGULAR,
         SOURCE_SANS_PRO_BOLD,

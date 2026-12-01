@@ -35,7 +35,8 @@
 //! writes are reproduced here ([`OutTable::Input`], [`Utf8FontFile::get_metrics`])
 //! so later reads observe the same bytes Go observes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
 
 // flags (subsetFont.go)
 const SYMBOL_WORDS: i64 = 1 << 0;
@@ -120,13 +121,19 @@ impl LocaOffsets {
     }
 }
 
+/// Char-to-symbol maps of static bundled faces, keyed by face address.
+static BUNDLED_CHAR_SYMBOL_DICTIONARIES: LazyLock<Mutex<HashMap<usize, Arc<BTreeMap<i64, i64>>>>> =
+    LazyLock::new(Default::default);
+
 /// `utf8FontFile` (subsetFont.go).
 struct Utf8FontFile {
     file_reader: FileReader,
     table_descriptions: BTreeMap<Vec<u8>, TableDescription>,
     out_tables_data: BTreeMap<String, OutTable>,
     symbol_offsets: LocaOffsets,
-    char_symbol_dictionary: BTreeMap<i64, i64>,
+    char_symbol_dictionary: Arc<BTreeMap<i64, i64>>,
+    /// Address of the static bundled face this file cuts, if it is one.
+    bundled_face_address: Option<usize>,
     mode: SubsetMode,
     /// `bundledfont.Is`: compact subsets of a static bundled face only.
     bundled: bool,
@@ -146,7 +153,8 @@ fn new_utf8_font(reader: FileReader, mode: SubsetMode, bundled: bool) -> Utf8Fon
         table_descriptions: BTreeMap::new(),
         out_tables_data: BTreeMap::new(),
         symbol_offsets: LocaOffsets::default(),
-        char_symbol_dictionary: BTreeMap::new(),
+        char_symbol_dictionary: Arc::new(BTreeMap::new()),
+        bundled_face_address: None,
         mode,
         bundled,
     }
@@ -524,7 +532,27 @@ impl Utf8FontFile {
         self.skip(4);
         let mut num_symbols = self.read_uint16()?;
 
-        self.char_symbol_dictionary = self.generate_cmap()??;
+        self.char_symbol_dictionary = match self.bundled_face_address {
+            Some(address) => {
+                let cached = BUNDLED_CHAR_SYMBOL_DICTIONARIES
+                    .lock()
+                    .unwrap()
+                    .get(&address)
+                    .cloned();
+                match cached {
+                    Some(dictionary) => dictionary,
+                    None => {
+                        let dictionary = Arc::new(self.generate_cmap()??);
+                        BUNDLED_CHAR_SYMBOL_DICTIONARIES
+                            .lock()
+                            .unwrap()
+                            .insert(address, Arc::clone(&dictionary));
+                        dictionary
+                    }
+                }
+            }
+            None => Arc::new(self.generate_cmap()??),
+        };
 
         self.parse_loca_table(loca_format, num_symbols)?;
 
@@ -1071,6 +1099,9 @@ fn cut_font(in_buf: &[u8], cutset: &str, mode: SubsetMode, bundled: bool) -> Opt
         mode,
         bundled,
     );
+    // Only a static bundled face has a stable address; its char-to-symbol map
+    // is a pure function of those bytes and is decoded once per process.
+    f.bundled_face_address = crate::d2fonts::bundled_face(in_buf).map(|face| face.as_ptr().addr());
     // Go keys the runes by byte index; only the set of values is observable.
     let runes: Vec<i64> = cutset.chars().map(|r| r as i64).collect();
     f.generate_cut_font(&runes)
