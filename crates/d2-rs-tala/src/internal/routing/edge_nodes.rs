@@ -349,8 +349,7 @@ impl PortBuild {
                         continue;
                     }
                     let (by_x, by_y) = index.owners_at(point);
-                    let (unobstructed, more) =
-                        view.unobstructed_counted(graph, point, by_x, by_y, 1);
+                    let (unobstructed, more) = view.unobstructed_counted(point, by_x, by_y, 1);
                     budget.step_n(units + more)?;
                     if unobstructed {
                         self.add_point(point, budget)?;

@@ -336,6 +336,10 @@ impl VisibilityGraph {
                     SEARCH_NODE_CENTER
                 } else {
                     0
+                } | if record.is_tunnel() {
+                    SEARCH_NODE_TUNNEL
+                } else {
+                    0
                 },
             ));
         }
@@ -614,6 +618,22 @@ mod canonical_tests {
             node.set_container(None);
             node.set_node_center(false);
             node.owners = Default::default();
+        }
+        view.refresh_canonical();
+        assert_eq!(view.search_nodes()[local_index].flags(), 0);
+        {
+            let mut node = view.canonical.as_mut().unwrap().build.nodes[local].write();
+            node.set_tunnel();
+        }
+        view.refresh_canonical();
+        assert_eq!(
+            view.search_nodes()[local_index].flags(),
+            SEARCH_NODE_TUNNEL,
+            "OVGNode.IsTunnel is a search-node flag, not a point-set probe"
+        );
+        {
+            let mut node = view.canonical.as_mut().unwrap().build.nodes[local].write();
+            node.clear_tunnel();
         }
         view.refresh_canonical();
         let view = view.into_shared();

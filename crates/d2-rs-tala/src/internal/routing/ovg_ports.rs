@@ -195,8 +195,11 @@ impl PortNode {
     pub(super) fn is_tunnel(&self) -> bool {
         self.index_flags & PORT_NODE_TUNNEL != 0
     }
-    fn set_tunnel(&mut self) {
+    pub(super) fn set_tunnel(&mut self) {
         self.index_flags |= PORT_NODE_TUNNEL;
+    }
+    pub(super) fn clear_tunnel(&mut self) {
+        self.index_flags &= !PORT_NODE_TUNNEL;
     }
     pub(super) fn container(&self) -> Option<NodeId> {
         self.container.map(|owner| NodeId(owner.get() - 1))

@@ -402,7 +402,7 @@ impl PortBuild {
         fn values<T>(map: &AxisMap<Vec<T>>, value: f64) -> &[T] {
             map.get(value).map_or(&[][..], Vec::as_slice)
         }
-        let mut view = PortView::new(index, self, graph);
+        let view = PortView::new(index, self, graph);
         let rows = y_order
             .iter()
             .map(|&y| (values(&index.x_by_y, y), values(&index.owners_by_y, y)))
@@ -412,18 +412,12 @@ impl PortBuild {
             near.extend(values(proximity, x).iter().map(|&id| rect(graph, id)));
             (values(&index.y_by_x, x), values(&index.owners_by_x, x))
         };
-        // Workers keep their own sequence caches; the view's tables are shared.
-        let mut sequences = std::mem::take(&mut view.sequences);
+        // Sequence identity is snapshotted on the view, so workers share its
+        // tables and do not keep a per-node cache.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(results) = evaluate_candidates_parallel(
-            graph,
-            x_order,
-            y_order,
-            &rows,
-            &view.parts(),
-            sequences.len(),
-            &column,
-        ) {
+        if let Some(results) =
+            evaluate_candidates_parallel(x_order, y_order, &rows, &view.parts(), &column)
+        {
             for (i, &x) in x_order.iter().enumerate() {
                 for (j, &y) in y_order.iter().enumerate() {
                     let result = results[i * y_order.len() + j];
@@ -439,17 +433,8 @@ impl PortBuild {
         for &x in x_order {
             let (column_ys, column_owners) = column(x, &mut near);
             for (&y, &row) in y_order.iter().zip(&rows) {
-                let (add, units) = evaluate_candidate(
-                    graph,
-                    x,
-                    y,
-                    column_ys,
-                    column_owners,
-                    row,
-                    &near,
-                    &view.parts(),
-                    &mut sequences,
-                );
+                let (add, units) =
+                    evaluate_candidate(x, y, column_ys, column_owners, row, &near, &view.parts());
                 budget.step_n(units)?;
                 if add {
                     self.add_point(Point { x, y }, budget)?;
@@ -491,12 +476,10 @@ fn parallel_candidate_threshold() -> usize {
 /// the sequential loop runs (and panics where the stepped loop would).
 #[cfg(not(target_arch = "wasm32"))]
 fn evaluate_candidates_parallel<'a, C>(
-    graph: &ArenaGraph,
     x_order: &[f64],
     y_order: &[f64],
     rows: &[(&[f64], &[usize])],
     parts: &PortViewParts<'_>,
-    node_count: usize,
     column: &C,
 ) -> Option<Vec<u64>>
 where
@@ -515,7 +498,6 @@ where
     let panicked = AtomicBool::new(false);
     let work = || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut sequences = vec![None; node_count];
             let mut near = Vec::new();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -526,17 +508,8 @@ where
                 let (column_ys, column_owners) = column(x, &mut near);
                 let out = &results[i * y_order.len()..(i + 1) * y_order.len()];
                 for ((slot, &y), &row) in out.iter().zip(y_order).zip(rows) {
-                    let (add, units) = evaluate_candidate(
-                        graph,
-                        x,
-                        y,
-                        column_ys,
-                        column_owners,
-                        row,
-                        &near,
-                        parts,
-                        &mut sequences,
-                    );
+                    let (add, units) =
+                        evaluate_candidate(x, y, column_ys, column_owners, row, &near, parts);
                     slot.store(units << 1 | u64::from(add), Ordering::Relaxed);
                 }
             }
@@ -563,9 +536,7 @@ where
 /// with the same early exits, without the guard. Returns whether the
 /// candidate is added and the steps the stepped loop charges before adding
 /// it.
-#[allow(clippy::too_many_arguments)]
 fn evaluate_candidate(
-    graph: &ArenaGraph,
     x: f64,
     y: f64,
     column_ys: &[f64],
@@ -573,7 +544,6 @@ fn evaluate_candidate(
     (row_xs, row_owners): (&[f64], &[usize]),
     near: &[Rect],
     view: &PortViewParts<'_>,
-    sequences: &mut [Option<Option<super::ovg_groups::Group>>],
 ) -> (bool, u64) {
     // portIndex.tooClose
     let (mut close, mut units) = coordinate_within_counted(row_xs, x);
@@ -597,14 +567,8 @@ fn evaluate_candidate(
             return (false, units);
         }
     }
-    let (unobstructed, more) = view.unobstructed_counted(
-        graph,
-        sequences,
-        Point { x, y },
-        column_owners,
-        row_owners,
-        2,
-    );
+    let (unobstructed, more) =
+        view.unobstructed_counted(Point { x, y }, column_owners, row_owners, 2);
     (unobstructed, units + more)
 }
 
@@ -630,14 +594,25 @@ fn coordinate_within_counted(values: &[f64], coordinate: f64) -> (bool, u64) {
 }
 
 struct ViewOwner {
+    /// Go's ovgPortViewOwner left/right/top/bottom: owner.TopLeft and size,
+    /// read once when the view is built.
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
     id: NodeId,
-    rect: Option<Rect>,
     invisible: bool,
+    /// Go's ovgPortViewOwner.sequence, snapshotted at construction.
+    sequence: Option<super::ovg_groups::Group>,
     ports: std::ops::Range<usize>,
 }
 
 struct ViewPort {
-    point: Option<Point>,
+    /// Go's ovgPortViewPort.x/y. Axis checks use these, not a point unwrap.
+    x: f64,
+    y: f64,
+    /// Go's ovgPortViewPort.point, passed to the segment-box test.
+    point: Point,
     /// Blocker lists (indexes into PortView::blockers) of the port's row and
     /// column; 0 is the absent list.
     horizontal: usize,
@@ -646,6 +621,9 @@ struct ViewPort {
 
 struct ViewBlocker {
     id: NodeId,
+    /// Go reads otherGNode.Sequence in the blocker loop. The sweep does not
+    /// rebind groups, so the view stores that pointer identity once.
+    sequence: Option<super::ovg_groups::Group>,
     segment_box: super::route_geometry::SegmentBox,
 }
 
@@ -653,14 +631,13 @@ struct ViewBlocker {
 /// PortIndex::unobstructed makes per candidate (each owner's ports in
 /// ovg.Ports order with the blockers of both port axes, and the owner fields
 /// the predicate reads). Valid while neither the ports nor the graph
-/// geometry change, which holds during one counted sweep.
+/// geometry change, which holds during one counted sweep. Sequence identity
+/// is part of that snapshot: Go stores owner.Sequence on the view and reads
+/// the blocker's Sequence field, and neither changes during the sweep.
 pub(super) struct PortView {
     owners: Vec<ViewOwner>,
     ports: Vec<ViewPort>,
     blockers: Vec<Vec<ViewBlocker>>,
-    /// Lazily resolved sequence group per arena node, as the stepped scan
-    /// resolves it only for the blockers it reaches.
-    sequences: Vec<Option<Option<super::ovg_groups::Group>>>,
 }
 
 impl PortView {
@@ -684,6 +661,7 @@ impl PortView {
                             ids.iter()
                                 .map(|&id| ViewBlocker {
                                     id,
+                                    sequence: group(graph, id, Sequence),
                                     segment_box: graph.position(id).map_or(
                                         super::route_geometry::SegmentBox::NEVER,
                                         |origin| {
@@ -710,44 +688,50 @@ impl PortView {
                 .map(PortList::nodes)
                 .unwrap_or_default()
             {
+                // Go reads port.X at view construction (ovg_node.go embeds
+                // *geo.Point), so a nil port point panics here.
                 let point = node
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .point_ref
                     .as_ref()
-                    .map(|p| p.get());
-                let (horizontal, vertical) = point.map_or((0, 0), |point| {
-                    (
-                        list(&index.horizontal, &mut horizontal_lists, point.y),
-                        list(&index.vertical, &mut vertical_lists, point.x),
-                    )
-                });
+                    .expect("runtime error: invalid memory address or nil pointer dereference")
+                    .get();
                 ports.push(ViewPort {
+                    x: point.x,
+                    y: point.y,
                     point,
-                    horizontal,
-                    vertical,
+                    horizontal: list(&index.horizontal, &mut horizontal_lists, point.y),
+                    vertical: list(&index.vertical, &mut vertical_lists, point.x),
                 });
             }
+            // Go reads owner.TopLeft.X at view construction and panics on nil.
+            let position = graph
+                .position(owner)
+                .expect("runtime error: invalid memory address or nil pointer dereference");
+            let size = graph.nodes[owner.0 as usize].rect.size;
             owners.push(ViewOwner {
+                left: position.x,
+                right: position.x + size.width,
+                top: position.y,
+                bottom: position.y + size.height,
                 id: owner,
-                rect: graph.position(owner).map(|origin| Rect {
-                    origin,
-                    size: graph.nodes[owner.0 as usize].rect.size,
-                }),
                 invisible: graph.nodes[owner.0 as usize].is_invisible,
+                sequence: group(graph, owner, Sequence),
                 ports: start..ports.len(),
             });
         }
-        Self {
+        let view = Self {
             owners,
             ports,
             blockers,
-            sequences: vec![None; graph.nodes.len()],
-        }
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        verify_resolved_port_view(graph, &view);
+        view
     }
 
-    /// The view without its sequence cache, shareable between workers that
-    /// each keep their own cache.
+    /// The view's read-only tables, shareable between workers.
     pub(super) fn parts(&self) -> PortViewParts<'_> {
         PortViewParts {
             owners: &self.owners,
@@ -761,19 +745,62 @@ impl PortView {
     /// filters, blocker order and early exits, plus the number of steps the
     /// stepped scan charges. Its polls are not counted; they charge nothing.
     pub(super) fn unobstructed_counted(
-        &mut self,
-        graph: &ArenaGraph,
+        &self,
         point: Point,
         by_x: &[usize],
         by_y: &[usize],
         required: usize,
     ) -> (bool, u64) {
-        let parts = PortViewParts {
-            owners: &self.owners,
-            ports: &self.ports,
-            blockers: &self.blockers,
-        };
-        parts.unobstructed_counted(graph, &mut self.sequences, point, by_x, by_y, required)
+        self.parts()
+            .unobstructed_counted(point, by_x, by_y, required)
+    }
+}
+
+/// `D2RS_VERIFY_PORT_VIEW=1` (diagnostic builds) re-reads owner edges and
+/// sequence identity and asserts they match the view snapshot.
+#[cfg(feature = "diagnostic-traces")]
+fn verify_resolved_port_view(graph: &ArenaGraph, view: &PortView) {
+    if !crate::internal::trace_env_enabled("D2RS_VERIFY_PORT_VIEW") {
+        return;
+    }
+    let nil = "runtime error: invalid memory address or nil pointer dereference";
+    for owner in &view.owners {
+        let position = graph.position(owner.id).expect(nil);
+        let size = graph.nodes[owner.id.0 as usize].rect.size;
+        assert_eq!(
+            owner.left.to_bits(),
+            position.x.to_bits(),
+            "D2RS_VERIFY_PORT_VIEW: owner left"
+        );
+        assert_eq!(
+            owner.right.to_bits(),
+            (position.x + size.width).to_bits(),
+            "D2RS_VERIFY_PORT_VIEW: owner right"
+        );
+        assert_eq!(
+            owner.top.to_bits(),
+            position.y.to_bits(),
+            "D2RS_VERIFY_PORT_VIEW: owner top"
+        );
+        assert_eq!(
+            owner.bottom.to_bits(),
+            (position.y + size.height).to_bits(),
+            "D2RS_VERIFY_PORT_VIEW: owner bottom"
+        );
+        assert_eq!(
+            owner.sequence,
+            group(graph, owner.id, Sequence),
+            "D2RS_VERIFY_PORT_VIEW: owner sequence"
+        );
+    }
+    for list in &view.blockers {
+        for blocker in list {
+            assert_eq!(
+                blocker.sequence,
+                group(graph, blocker.id, Sequence),
+                "D2RS_VERIFY_PORT_VIEW: blocker sequence"
+            );
+        }
     }
 }
 
@@ -785,11 +812,10 @@ pub(super) struct PortViewParts<'a> {
 }
 
 impl PortViewParts<'_> {
-    /// PortView::unobstructed_counted with a caller-owned sequence cache.
+    /// PortView::unobstructed_counted. Axis checks and sequence identity use
+    /// the snapshot fields, matching ovg_fastpath.go unobstructedCounted.
     fn unobstructed_counted(
         &self,
-        graph: &ArenaGraph,
-        sequences: &mut [Option<Option<super::ovg_groups::Group>>],
         point: Point,
         mut by_x: &[usize],
         mut by_y: &[usize],
@@ -800,12 +826,11 @@ impl PortViewParts<'_> {
             ports,
             blockers,
         } = self;
-        let mut sequence = |id: NodeId| {
-            *sequences[id.0 as usize].get_or_insert_with(|| group(graph, id, Sequence))
-        };
         let mut units = 0;
         let aligned = !by_x.is_empty() || !by_y.is_empty();
         let mut distinct = 0;
+        let px = point.x;
+        let py = point.y;
         loop {
             units += 1;
             if by_x.is_empty() && by_y.is_empty() {
@@ -827,22 +852,16 @@ impl PortViewParts<'_> {
             let owner = &owners[index];
             for port_view in &ports[owner.ports.clone()] {
                 units += 1;
-                let port = port_view
-                    .point
-                    .expect("runtime error: invalid memory address or nil pointer dereference");
-                if port.x != point.x && port.y != point.y {
+                if port_view.x != px && port_view.y != py {
                     continue;
                 }
-                let r = owner
-                    .rect
-                    .expect("runtime error: invalid memory address or nil pointer dereference");
-                if port.x == point.x && (port.x == r.origin.x || port.x == r.right()) {
+                if port_view.x == px && (port_view.x == owner.left || port_view.x == owner.right) {
                     continue;
                 }
-                if port.y == point.y && (port.y == r.origin.y || port.y == r.bottom()) {
+                if port_view.y == py && (port_view.y == owner.top || port_view.y == owner.bottom) {
                     continue;
                 }
-                let list = if port.x == point.x {
+                let list = if port_view.x == px {
                     port_view.vertical
                 } else {
                     port_view.horizontal
@@ -853,12 +872,10 @@ impl PortViewParts<'_> {
                     if owner.id == blocker.id || owner.invisible {
                         continue;
                     }
-                    if let Some(owner_sequence) = sequence(owner.id)
-                        && Some(owner_sequence) == sequence(blocker.id)
-                    {
+                    if owner.sequence.is_some() && owner.sequence == blocker.sequence {
                         continue;
                     }
-                    if blocker.segment_box.intersects(port, point) {
+                    if blocker.segment_box.intersects(port_view.point, point) {
                         direct = false;
                         break;
                     }

@@ -373,17 +373,17 @@ impl PreparedRouteSearch {
 }
 
 /// The node fields read together by a search hop. Go reads these directly
-/// from OVGNode (routing/ovg_node.go); this immutable adapter needs only the
-/// search index, three flags and a nullable arena owner. The OVG node limit
-/// is 200,000, so the flags fit above a 29-bit index. A one-based container
-/// uses the zero niche, keeping the whole record to eight bytes.
+/// from OVGNode (routing/ovg_node.go), including `IsTunnel`. This adapter
+/// keeps the search index, four flags and a nullable arena owner. The OVG
+/// node limit is 200,000, so the flags fit above a 28-bit index. A one-based
+/// container uses the zero niche, keeping the whole record to eight bytes.
 #[derive(Clone, Copy, Debug)]
 struct SearchNode {
     index_flags: u32,
     container: Option<std::num::NonZeroU32>,
 }
 
-const SEARCH_NODE_INDEX_BITS: u32 = 29;
+const SEARCH_NODE_INDEX_BITS: u32 = 28;
 const SEARCH_NODE_INDEX_MASK: u32 = (1 << SEARCH_NODE_INDEX_BITS) - 1;
 
 impl SearchNode {
@@ -420,6 +420,7 @@ impl SearchNode {
 const SEARCH_NODE_PORT_OWNED: u8 = 1;
 const SEARCH_NODE_NEAR_PORT: u8 = 2;
 const SEARCH_NODE_CENTER: u8 = 4;
+const SEARCH_NODE_TUNNEL: u8 = 8;
 
 #[derive(Clone, Copy, Debug)]
 struct QueueState {
@@ -1808,6 +1809,10 @@ impl VisibilityGraph {
                         SEARCH_NODE_CENTER
                     } else {
                         0
+                    } | if self.is_tunnel_point(self.point(index)) {
+                        SEARCH_NODE_TUNNEL
+                    } else {
+                        0
                     },
                 )
             })
@@ -2904,11 +2909,12 @@ impl VisibilityGraph {
             }
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(RouteExpand);
-            // The pop's pointToRoute lookup also answers each hop's occupied
+            // The pop's routesAtNode lookup also answers each hop's occupied
             // routes while the entry point's key is unchanged.
             let mut occupied_memo: super::search::OccupiedMemo<'_> = None;
             interaction_index.charge_occupied_routes_for_edge(
                 (entry.node != source_index).then_some(self.point(entry.node)),
+                Some(entry.node),
                 budget,
                 &mut occupied_memo,
                 edge_index.is_some_and(|id| {
@@ -3342,8 +3348,11 @@ impl VisibilityGraph {
                             .map(|slots| Self::canonical_slot_edge(slots, adjacency));
                         // Prohibited sharing replaces TALA's accumulated base
                         // hop cost; crossing merely adds to it.
-                        let occupied =
-                            interaction_index.occupied_routes_memo(entry_point, &mut occupied_memo);
+                        let occupied = interaction_index.occupied_routes_memo(
+                            entry_point,
+                            Some(entry.node),
+                            &mut occupied_memo,
+                        );
                         hop_cost = interaction_index.apply_route_interaction_cost_with_occupied(
                             graph,
                             edge_index,
@@ -3351,6 +3360,8 @@ impl VisibilityGraph {
                             hop_cost,
                             edge_key,
                             occupied,
+                            Some(next),
+                            Some((next_node.flags() & SEARCH_NODE_TUNNEL) != 0),
                             Some(budget),
                         )?;
                     }

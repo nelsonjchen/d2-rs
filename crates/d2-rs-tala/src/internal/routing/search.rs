@@ -433,6 +433,55 @@ fn mirrored_center_port_coordinate_is_used(
         })
 }
 
+/// Distinct points of one OVG. Two nodes share a class exactly when their
+/// points are equal map keys. Read-only after construction.
+/// Pinned `routing/route_search_index.go` `ovgPointClasses`.
+#[derive(Default)]
+struct PointClasses {
+    node_class: Vec<i32>,
+    class_of: crate::internal::FloatKeyHashMap<PointKey, i32>,
+}
+impl PointClasses {
+    fn from_shared(points: &[Option<crate::internal::owner_points::SharedOwnerPoint>]) -> Self {
+        let mut class_of = crate::internal::FloatKeyHashMap::default();
+        let mut node_class = Vec::with_capacity(points.len());
+        for slot in points {
+            let class = match slot {
+                Some(point) => {
+                    let key = interaction_point_key(point.get());
+                    if let Some(&existing) = class_of.get(&key) {
+                        existing
+                    } else {
+                        let class = i32::try_from(class_of.len()).expect("point class");
+                        class_of.insert(key, class);
+                        class
+                    }
+                }
+                None => -1,
+            };
+            node_class.push(class);
+        }
+        Self {
+            node_class,
+            class_of,
+        }
+    }
+    fn class_count(&self) -> usize {
+        self.class_of.len()
+    }
+    #[inline]
+    fn class_of_node(&self, index: usize) -> i32 {
+        self.node_class.get(index).copied().unwrap_or(-1)
+    }
+    #[inline]
+    fn class_of_point(&self, point: Point) -> i32 {
+        self.class_of
+            .get(&interaction_point_key(point))
+            .copied()
+            .unwrap_or(-1)
+    }
+}
+
 /// Incremental translation of TALA's `ovgEdgeRouter.addRoute` indexes.
 ///
 /// TALA performs the geometric comparisons once after accepting a route.
@@ -452,6 +501,14 @@ pub(super) struct RouteInteractionIndex {
     route_centers: Vec<Option<(Point, Point)>>,
     tunnel_points: crate::internal::FloatKeyHashSet<PointKey>,
     point_to_routes: crate::internal::FloatKeyHashMap<PointKey, Vec<usize>>,
+    /// Go `classSlot`/`classRoutes`: classified points are absent from
+    /// `point_to_routes`. `class_slot` holds 1+ the `class_routes` index, or 0.
+    point_classes: PointClasses,
+    class_slot: Vec<i32>,
+    class_routes: Vec<Vec<usize>>,
+    /// Old map, written only while `D2RS_VERIFY_ROUTE_POINT_CLASS` compares it.
+    #[cfg(feature = "diagnostic-traces")]
+    verify_point_routes: crate::internal::FloatKeyHashMap<PointKey, Vec<usize>>,
     /// Each append is a distinct Go Route object, even for the same GEdge.
     /// Point/overlap maps below contain indices into this retained inventory.
     routes: Vec<super::published_route::PublishedRoute>,
@@ -557,12 +614,7 @@ impl RouteInteractionIndex {
         let mut state = UsedPortState::default();
         for center in [source_center, target_center] {
             step()?;
-            for &other_index in self
-                .point_to_routes
-                .get(&interaction_point_key(center))
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
-            {
+            for &other_index in self.routes_at_point(center) {
                 step()?;
                 let published = &self.routes[other_index];
                 let other = &graph.edge_records[published.edge];
@@ -695,6 +747,9 @@ impl RouteInteractionIndex {
             .filter(|point| visibility.is_tunnel_point(*point))
             .map(interaction_point_key)
             .collect::<crate::internal::FloatKeyHashSet<_>>();
+        let shared_points = visibility.shared_route_points();
+        let point_classes = PointClasses::from_shared(&shared_points);
+        let class_slot = vec![0; point_classes.class_count()];
         Self {
             #[cfg(feature = "diagnostic-traces")]
             trace_flavor: None,
@@ -711,9 +766,13 @@ impl RouteInteractionIndex {
                 .collect(),
             tunnel_points,
             point_to_routes: Default::default(),
-
+            point_classes,
+            class_slot,
+            class_routes: Vec::new(),
+            #[cfg(feature = "diagnostic-traces")]
+            verify_point_routes: Default::default(),
             routes: Vec::new(),
-            shared_points: visibility.shared_route_points(),
+            shared_points,
             canonical_nodes: visibility.route_node_identities(),
             accepted_edge_order: Vec::new(),
 
@@ -1076,15 +1135,10 @@ impl RouteInteractionIndex {
                 return Err(RoutePublicationError::WorkLimit);
             }
             let point = point_at(point_index);
-            let routes = self
-                .point_to_routes
-                .entry(interaction_point_key(point))
-                .or_default();
-            // `pointToRoute` is a map of slices in Go, and addRoute appends
-            // for every OVG node occurrence. Repeated occurrences are
-            // observable to used-port scans and work accounting, so preserve
-            // them instead of treating the value as a set.
-            routes.push(route_id);
+            // addRouteAtPoint appends every OVG-node occurrence, including
+            // repeats. Used-port scans and work accounting observe that
+            // multiplicity, so this is not a set.
+            self.record_route_at_point(point, route_id);
             if point_index > 0 && point_index < route_nodes.len().saturating_sub(2) {
                 #[cfg(test)]
                 let segment = [point, point_at(point_index + 1)];
@@ -1233,20 +1287,12 @@ impl RouteInteractionIndex {
             if !budget.is_none_or(|guard| guard.step().is_ok()) {
                 return None;
             }
-            let from_routes = self
-                .point_to_routes
-                .get(&interaction_point_key(edge.from.point()))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let from_routes = self.routes_at_point(edge.from.point());
             for route_from in from_routes {
                 if !budget.is_none_or(|guard| guard.step().is_ok()) {
                     return None;
                 }
-                let to_routes = self
-                    .point_to_routes
-                    .get(&interaction_point_key(edge.to.point()))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+                let to_routes = self.routes_at_point(edge.to.point());
                 for route_to in to_routes {
                     if !budget.is_none_or(|guard| guard.step().is_ok()) {
                         return None;
@@ -1263,7 +1309,7 @@ impl RouteInteractionIndex {
     #[cfg(test)]
     pub(super) fn publication_counts(&self) -> (usize, usize, usize, usize) {
         (
-            self.point_to_routes.len(),
+            self.recorded_point_count(),
             self.routed_segments.len(),
             self.static_index.nearby.len(),
             self.static_index.overlapping.len(),
@@ -1383,16 +1429,19 @@ impl RouteInteractionIndex {
         budget: &LocalRouteSearchWork,
         memo: &mut OccupiedMemo<'a>,
     ) -> Option<()> {
-        self.charge_occupied_routes_for_edge(point, budget, memo, false)
+        self.charge_occupied_routes_for_edge(point, None, budget, memo, false)
     }
     pub(super) fn charge_occupied_routes_for_edge<'a>(
         &'a self,
         point: Option<Point>,
+        node: Option<usize>,
         budget: &LocalRouteSearchWork,
         memo: &mut OccupiedMemo<'a>,
         directed: bool,
     ) -> Option<()> {
-        let count = point.map_or(0, |point| self.occupied_routes_memo(point, memo).len());
+        let count = point.map_or(0, |point| {
+            self.occupied_routes_memo(point, node, memo).len()
+        });
         for _ in 0..count {
             budget.step().ok()?;
         }
@@ -1452,12 +1501,150 @@ impl RouteInteractionIndex {
             .ok()
     }
 
-    /// `point_to_routes[point]`, reusing `memo` when it holds this point's
-    /// key. The map changes only through `&mut self`, so a lookup memoized
-    /// earlier in a search remains the answer for an equal key.
+    /// `addRouteAtPoint`: class list when the point is an OVG node point,
+    /// otherwise `pointToRoute`.
+    fn record_route_at_point(&mut self, point: Point, route_id: usize) {
+        let key = interaction_point_key(point);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_ROUTE_POINT_CLASS") {
+            self.verify_point_routes
+                .entry(key)
+                .or_default()
+                .push(route_id);
+        }
+        let class = self.point_classes.class_of.get(&key).copied().unwrap_or(-1);
+        if class < 0 {
+            self.point_to_routes.entry(key).or_default().push(route_id);
+            return;
+        }
+        self.append_class_route(class, route_id);
+    }
+    fn append_class_route(&mut self, class: i32, route_id: usize) {
+        let class = class as usize;
+        let mut slot = self.class_slot[class];
+        if slot == 0 {
+            self.class_routes.push(Vec::new());
+            slot = i32::try_from(self.class_routes.len()).expect("class route slot");
+            self.class_slot[class] = slot;
+        }
+        self.class_routes[(slot - 1) as usize].push(route_id);
+    }
+    #[inline]
+    fn routes_at_class(&self, class: i32) -> &[usize] {
+        let slot = self.class_slot[class as usize];
+        if slot == 0 {
+            return &[];
+        }
+        &self.class_routes[(slot - 1) as usize]
+    }
+    /// `routesAtNode` when `index` is the OVG node at that index.
+    #[inline]
+    fn routes_at_node(&self, index: usize, point: Point) -> &[usize] {
+        let class = self.point_classes.class_of_node(index);
+        if class >= 0 {
+            let routes = self.routes_at_class(class);
+            self.verify_class_routes(point, routes);
+            return routes;
+        }
+        self.routes_from_map(point)
+    }
+    /// `classOfPoint` then the class list, else `pointToRoute`.
+    pub(super) fn routes_at_point(&self, point: Point) -> &[usize] {
+        let class = self.point_classes.class_of_point(point);
+        if class >= 0 {
+            let routes = self.routes_at_class(class);
+            self.verify_class_routes(point, routes);
+            return routes;
+        }
+        self.routes_from_map(point)
+    }
+    #[inline]
+    fn routes_from_map(&self, point: Point) -> &[usize] {
+        self.point_to_routes
+            .get(&interaction_point_key(point))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    /// `len(routesAtNode) > 0` without hashing a classified node.
+    #[inline]
+    fn on_route_at_node(&self, index: usize, point: Point) -> bool {
+        let class = self.point_classes.class_of_node(index);
+        if class >= 0 {
+            let on_route = self.class_slot[class as usize] != 0;
+            self.verify_on_route(point, on_route);
+            return on_route;
+        }
+        self.point_to_routes
+            .contains_key(&interaction_point_key(point))
+    }
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_class_routes(&self, point: Point, got: &[usize]) {
+        if !crate::internal::trace_env_enabled("D2RS_VERIFY_ROUTE_POINT_CLASS") {
+            return;
+        }
+        let expected = self
+            .verify_point_routes
+            .get(&interaction_point_key(point))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        assert_eq!(
+            got, expected,
+            "D2RS_VERIFY_ROUTE_POINT_CLASS: class routes diverged"
+        );
+    }
+    #[cfg(not(feature = "diagnostic-traces"))]
+    #[inline(always)]
+    fn verify_class_routes(&self, _point: Point, _got: &[usize]) {}
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_on_route(&self, point: Point, on_route: bool) {
+        if !crate::internal::trace_env_enabled("D2RS_VERIFY_ROUTE_POINT_CLASS") {
+            return;
+        }
+        let expected = self
+            .verify_point_routes
+            .contains_key(&interaction_point_key(point));
+        assert_eq!(
+            on_route, expected,
+            "D2RS_VERIFY_ROUTE_POINT_CLASS: class occupancy diverged"
+        );
+    }
+    #[cfg(not(feature = "diagnostic-traces"))]
+    #[inline(always)]
+    fn verify_on_route(&self, _point: Point, _on_route: bool) {}
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_tunnel_slot(&self, point: Point, got: bool) {
+        if !crate::internal::trace_env_enabled("D2RS_VERIFY_TUNNEL_SLOT") {
+            return;
+        }
+        let expected = self.tunnel_points.contains(&interaction_point_key(point));
+        assert_eq!(
+            got, expected,
+            "D2RS_VERIFY_TUNNEL_SLOT: search-node tunnel flag diverged from the point set"
+        );
+    }
+    #[cfg(not(feature = "diagnostic-traces"))]
+    #[inline(always)]
+    fn verify_tunnel_slot(&self, _point: Point, _got: bool) {}
+    fn recorded_point_count(&self) -> usize {
+        self.class_slot.iter().filter(|&&slot| slot != 0).count() + self.point_to_routes.len()
+    }
+    fn recorded_occurrence_count(&self) -> usize {
+        self.class_routes.iter().map(Vec::len).sum::<usize>()
+            + self.point_to_routes.values().map(Vec::len).sum::<usize>()
+    }
+    fn clear_recorded_point_routes(&mut self) {
+        self.point_to_routes.clear();
+        self.class_slot.fill(0);
+        self.class_routes.clear();
+        #[cfg(feature = "diagnostic-traces")]
+        self.verify_point_routes.clear();
+    }
+
+    /// `routesAtNode` / `pointToRoute`, reusing `memo` for this point's hops.
     pub(super) fn occupied_routes_memo<'a>(
         &'a self,
         point: Point,
+        node: Option<usize>,
         memo: &mut OccupiedMemo<'a>,
     ) -> &'a [usize] {
         let key = interaction_point_key(point);
@@ -1466,11 +1653,10 @@ impl RouteInteractionIndex {
         {
             return routes;
         }
-        let routes = self
-            .point_to_routes
-            .get(&key)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let routes = match node {
+            Some(index) => self.routes_at_node(index, point),
+            None => self.routes_at_point(point),
+        };
         *memo = Some((key, routes));
         routes
     }
@@ -1486,13 +1672,17 @@ impl RouteInteractionIndex {
         current_cost: f64,
         static_edge: Option<usize>,
         occupied_edges: &[usize],
+        adjacent_node: Option<usize>,
+        adjacent_is_tunnel: Option<bool>,
         budget: Option<&LocalRouteSearchWork>,
     ) -> Option<f64> {
-        let adjacent_key = interaction_point_key(candidate_segment[1]);
         let edge_key = static_edge.or_else(|| self.static_index.edge_at(candidate_segment));
         // Accepted-route maps and the tunnel inventory change only through
         // `&mut self` publication, so these reads are poll-independent.
-        let adjacent_is_on_route = || self.point_to_routes.contains_key(&adjacent_key);
+        let adjacent_is_on_route = || match adjacent_node {
+            Some(index) => self.on_route_at_node(index, candidate_segment[1]),
+            None => !self.routes_at_point(candidate_segment[1]).is_empty(),
+        };
         // The occupied-route verdict is consumed only by the crossing case of
         // an occupied current point whose adjacent point is off-route. Read
         // it at its original position, before any overlap charge.
@@ -1510,7 +1700,16 @@ impl RouteInteractionIndex {
             .unwrap_or(&[]);
         let directed = graph.edge_records[edge_index].source_arrow
             != graph.edge_records[edge_index].target_arrow;
-        let adjacent_is_tunnel = self.tunnel_points.contains(&adjacent_key);
+        // Go reads OVGNode.IsTunnel (ovg_edge_router.go routesBlockTraversal).
+        // The search node carries that flag; a hop without a node falls back
+        // to the point set.
+        let adjacent_is_tunnel = if let Some(flag) = adjacent_is_tunnel {
+            self.verify_tunnel_slot(candidate_segment[1], flag);
+            flag
+        } else {
+            self.tunnel_points
+                .contains(&interaction_point_key(candidate_segment[1]))
+        };
         // Collect shareability first; geometric checks are only needed for
         // routes that can overlap (ovg_edge_router.go, 64288a936).
         for _ in overlapping_edges {
@@ -5056,7 +5255,7 @@ impl RouteInteractionIndex {
         static_edge: Option<usize>,
         budget: Option<&LocalRouteSearchWork>,
     ) -> Option<f64> {
-        let occupied_edges = self.occupied_routes_memo(candidate_segment[0], &mut None);
+        let occupied_edges = self.occupied_routes_memo(candidate_segment[0], None, &mut None);
         self.apply_route_interaction_cost_with_occupied(
             graph,
             edge_index,
@@ -5064,6 +5263,8 @@ impl RouteInteractionIndex {
             current_cost,
             static_edge,
             occupied_edges,
+            None,
+            None,
             budget,
         )
     }
@@ -6140,15 +6341,8 @@ mod tests {
         assert_eq!(index.routes[0].endpoints, Some(a));
         assert_eq!(index.routes[1].endpoints, Some(b));
         assert_eq!(index.routes[2].endpoints, Some(a));
-        assert_eq!(
-            index.point_to_routes[&interaction_point_key(a[0])],
-            vec![0, 2]
-        );
-        assert!(
-            !index
-                .point_to_routes
-                .contains_key(&interaction_point_key(changed))
-        );
+        assert_eq!(index.routes_at_point(a[0]), &[0, 2]);
+        assert!(index.routes_at_point(changed).is_empty());
         let ports = BTreeMap::from([(source, Vec::new()), (target, Vec::new())]);
         let used = index
             .used_ports(
@@ -6306,16 +6500,8 @@ mod tests {
         );
         assert_eq!(identities.as_ref().unwrap(), &imported.nodes);
         assert_eq!(interactions.routes[0].endpoints, Some(original));
-        assert!(
-            interactions
-                .point_to_routes
-                .contains_key(&interaction_point_key(changed))
-        );
-        assert!(
-            !interactions
-                .point_to_routes
-                .contains_key(&interaction_point_key(original[0]))
-        );
+        assert!(!interactions.routes_at_point(changed).is_empty());
+        assert!(interactions.routes_at_point(original[0]).is_empty());
         let ports = BTreeMap::from([(source, Vec::new()), (target, Vec::new())]);
         let used = interactions
             .used_ports(
@@ -6485,10 +6671,7 @@ mod tests {
         let first = context
             .visibility
             .point(context.existing_routes[0].nodes[0]);
-        assert_eq!(
-            interactions.point_to_routes[&interaction_point_key(first)],
-            vec![0, 1, 2]
-        );
+        assert_eq!(interactions.routes_at_point(first), &[0, 1, 2]);
         assert_eq!(
             interactions
                 .routes
@@ -6560,7 +6743,7 @@ mod tests {
             .edge_at(route)
             .unwrap_or_else(|| index.static_index.append_value(route));
         index.static_index.overlapping.insert(key, vec![0]);
-        index.point_to_routes.clear();
+        index.clear_recorded_point_routes();
         index.static_index.nearby.insert(key);
         let guard = LocalRouteSearchWork::new(11);
         assert_eq!(
@@ -6581,9 +6764,9 @@ mod tests {
         let (graph, visibility, _, _) = route_interaction_fixture();
         let mut index = RouteInteractionIndex::new(&visibility, &graph);
         let point = Point { x: 12.0, y: 34.0 };
-        index
-            .point_to_routes
-            .insert(interaction_point_key(point), vec![0, 0, 0]);
+        index.record_route_at_point(point, 0);
+        index.record_route_at_point(point, 0);
+        index.record_route_at_point(point, 0);
         let guard = LocalRouteSearchWork::new(33);
         assert_eq!(index.charge_occupied_routes(Some(point), &guard), Some(()));
         assert_eq!(guard.used(), 33);
@@ -6701,12 +6884,7 @@ mod tests {
         // matches the source center, but upstream keeps both OVG nodes in
         // Route.OVGNodes and appends the edge twice to pointToRoute.
         assert!(interactions.add_route_with_budget(&graph, 0, &route, "test", None));
-        assert_eq!(
-            interactions
-                .point_to_routes
-                .get(&interaction_point_key(source_center)),
-            Some(&vec![0, 0])
-        );
+        assert_eq!(interactions.routes_at_point(source_center), &[0, 0]);
         assert_eq!(
             interactions.routes[0].segment_endpoints(),
             Some(route.to_vec())
@@ -7076,6 +7254,11 @@ mod tests {
             route_centers: Vec::new(),
             tunnel_points: Default::default(),
             point_to_routes: Default::default(),
+            point_classes: PointClasses::default(),
+            class_slot: Vec::new(),
+            class_routes: Vec::new(),
+            #[cfg(feature = "diagnostic-traces")]
+            verify_point_routes: Default::default(),
 
             routes: Vec::new(),
             shared_points: Vec::new().into(),
@@ -7127,6 +7310,11 @@ mod tests {
             ))],
             tunnel_points: Default::default(),
             point_to_routes: Default::default(),
+            point_classes: PointClasses::default(),
+            class_slot: Vec::new(),
+            class_routes: Vec::new(),
+            #[cfg(feature = "diagnostic-traces")]
+            verify_point_routes: Default::default(),
 
             routes: Vec::new(),
             shared_points: Vec::new().into(),
@@ -7314,14 +7502,7 @@ mod tests {
         // before continuing pointToRoute publication or the later nearby scan.
         assert_eq!(crowded.routed_segments, base.routed_segments[..1]);
         assert_eq!(crowded.routed_set.len(), 2);
-        assert_eq!(
-            crowded
-                .point_to_routes
-                .values()
-                .map(Vec::len)
-                .sum::<usize>(),
-            3
-        );
+        assert_eq!(crowded.recorded_occurrence_count(), 3);
         assert!(limited_work.exhausted());
     }
 
@@ -7426,11 +7607,7 @@ mod tests {
             .add_generated_route_with_node_ids(&graph, 0, &[from, to], &ids, None, "test", None)
             .unwrap();
         let source_center = index.route_centers[0].unwrap().0;
-        index
-            .point_to_routes
-            .get_mut(&interaction_point_key(source_center))
-            .unwrap()
-            .push(0);
+        index.record_route_at_point(source_center, 0);
         let expected = 2 + 3 + 3 * 4 * (1 + ports[&source].len() + ports[&target].len());
         let work = LocalRouteSearchWork::new(expected as u64);
         let state = index
@@ -7684,20 +7861,14 @@ mod tests {
                 assert_eq!(index.accepted_edge_order, vec![0]);
                 assert_eq!(index.routes[0].len(), 3);
             }
-            assert_eq!(index.point_to_routes.len(), point_count);
+            assert_eq!(index.recorded_point_count(), point_count);
             let route_nodes = [
                 Point { x: 10.0, y: 10.0 },
                 route[0],
                 Point { x: 110.0, y: 10.0 },
             ];
             for point in route_nodes.into_iter().take(point_count) {
-                assert_eq!(
-                    index
-                        .point_to_routes
-                        .get(&interaction_point_key(point))
-                        .map(Vec::as_slice),
-                    Some([0].as_slice())
-                );
+                assert_eq!(index.routes_at_point(point), [0].as_slice());
             }
         }
     }
