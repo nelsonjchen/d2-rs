@@ -4672,7 +4672,7 @@ impl GifSchedule {
 enum GifBoardFrames {
     Encoded(Vec<u8>),
     Samples {
-        frames: Vec<Vec<u8>>,
+        frames: Vec<d2_rs_export::GifBoardSample>,
         still: bool,
         matte: d2_rs_export::GifRasterMatte,
     },
@@ -6079,35 +6079,37 @@ fn run_multiboard_document(
                 || {
                     let offsets = viewports.offsets(schedule.max_width, schedule.max_height);
                     if all_still && !board_frames.is_empty() {
-                        let pngs = board_frames
-                            .iter()
-                            .map(|frames| frames[0].as_slice())
-                            .collect::<Vec<_>>();
+                        let boards = board_frames
+                            .into_iter()
+                            .map(|frames| {
+                                frames.into_iter().next().ok_or_else(|| {
+                                    d2_rs_export::ExportError::Gif(
+                                        "static GIF board has no frame".into(),
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
                         let placements = offsets.as_ref().map(|offsets| {
                             (
                                 [schedule.max_width, schedule.max_height],
                                 offsets.as_slice(),
                             )
                         });
-                        return d2_rs_export::package_static_gif_boards(
-                            &pngs,
+                        return d2_rs_export::package_static_gif_board_samples(
+                            boards,
                             interval,
                             placements,
                             Some(&mattes),
                         );
                     }
                     if let Some(offsets) = offsets {
-                        d2_rs_export::package_gif_samples_with_placements(
-                            &board_frames,
+                        d2_rs_export::package_gif_board_samples(
+                            board_frames,
                             interval,
-                            [schedule.max_width, schedule.max_height],
-                            &offsets,
+                            Some(([schedule.max_width, schedule.max_height], &offsets)),
                         )
                     } else {
-                        d2_rs_export::package_gif_sampled_boards_with_interval(
-                            &board_frames,
-                            interval,
-                        )
+                        d2_rs_export::package_gif_board_samples(board_frames, interval, None)
                     }
                 },
                 Ok,

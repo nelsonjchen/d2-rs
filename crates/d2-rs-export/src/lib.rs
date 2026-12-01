@@ -860,16 +860,14 @@ pub fn render_planned_gif_board(
     _options: RenderOptions,
     _sketch: bool,
     interval_ms: u64,
-) -> Result<Vec<Vec<u8>>, ExportError> {
+) -> Result<Vec<GifBoardSample>, ExportError> {
     board.preflight()?;
     if !has_animated_content(graph, styles) {
         let mut board = board;
         let (width, height, rgba) = board.render(0, 0)?;
-        let mut stream = go_png::RowStream::new(width, height, 3);
-        stream.push_rows(&rgba, 4);
-        return Ok(vec![stream.finish()]);
+        return Ok(vec![opaque_raster_sample(width, height, rgba)]);
     }
-    render_gif_board_samples(board, interval_ms)
+    render_gif_board_raster_samples(board, interval_ms)
 }
 
 /// Encodes a single planned board. A motionless board is one still hold plus
@@ -1017,6 +1015,65 @@ fn render_gif_board_samples(
     Ok(frames)
 }
 
+/// Samples the prepared scene at 30 fps as RGBA8 rasters.
+///
+/// The PNG sample path stores RGB only (a 3-channel RowStream drops alpha) and
+/// decode_png restores alpha 255, where tiny-skia premultiplication is the
+/// identity. The raster returned here carries exactly those decoded bytes, so
+/// the quantizer receives the same pixels without the PNG encode and decode.
+fn render_gif_board_raster_samples(
+    mut board: GifBoard,
+    interval_ms: u64,
+) -> Result<Vec<GifBoardSample>, ExportError> {
+    if interval_ms == 0 {
+        return Err(ExportError::Gif(
+            "GIF animation interval must be positive".into(),
+        ));
+    }
+    let frame_count = gif_frames_per_board(interval_ms)?;
+    let mut frames = Vec::with_capacity(frame_count);
+    for frame_index in 0..frame_count {
+        let timestamp = gif_animation_frame_time_ns(frame_index)?;
+        let (width, height, rgba) = board.render(frame_index, timestamp)?;
+        #[cfg(feature = "diagnostic-traces")]
+        {
+            let mut stream = go_png::RowStream::new(width, height, 3);
+            stream.push_rows(&rgba, 4);
+            write_gif_trace_frame(frame_index, &stream.finish())?;
+        }
+        frames.push(opaque_raster_sample(width, height, rgba));
+    }
+    Ok(frames)
+}
+
+/// The RGBA8 raster a board's PNG decodes to: alpha is forced to 255 because
+/// the PNG keeps RGB only.
+fn opaque_raster_sample(width: u32, height: u32, mut rgba: Vec<u8>) -> GifBoardSample {
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    GifBoardSample::Raster(GifRasterSample {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// One sampled frame of a multiboard GIF board.
+pub enum GifBoardSample {
+    /// A still board's PNG, as the raster path renders it.
+    Png(Vec<u8>),
+    /// An animated sample's raster, equal to what decoding its PNG yields.
+    Raster(GifRasterSample),
+}
+
+/// An opaque RGBA8 frame that is the decoded form of an animated sample.
+pub struct GifRasterSample {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
 #[cfg(feature = "diagnostic-traces")]
 fn write_gif_trace_frame(frame_index: usize, frame: &[u8]) -> Result<(), ExportError> {
     if let Some(dump_dir) = std::env::var_os("D2_RS_GIF_TRACE_FRAMES") {
@@ -1147,26 +1204,37 @@ pub fn package_static_gif_boards(
     placements: Option<([u32; 2], &[[u32; 2]])>,
     mattes: Option<&[GifRasterMatte]>,
 ) -> Result<Vec<u8>, ExportError> {
-    if png_boards.is_empty() {
+    let boards = png_boards
+        .iter()
+        .map(|png| GifBoardSample::Png(png.to_vec()))
+        .collect();
+    package_static_gif_board_samples(boards, interval_ms, placements, mattes)
+}
+
+/// Packages motionless board samples (rasters or PNGs) on the v0.10.1
+/// still-hold schedule; see [`package_static_gif_boards`].
+pub fn package_static_gif_board_samples(
+    boards: Vec<GifBoardSample>,
+    interval_ms: u64,
+    placements: Option<([u32; 2], &[[u32; 2]])>,
+    mattes: Option<&[GifRasterMatte]>,
+) -> Result<Vec<u8>, ExportError> {
+    if boards.is_empty() {
         return Err(ExportError::Gif("cannot create an empty GIF".into()));
     }
     if let Some((_, offsets)) = placements
-        && offsets.len() != png_boards.len()
+        && offsets.len() != boards.len()
     {
         return Err(ExportError::Gif("GIF requires one offset per board".into()));
     }
     if let Some(mattes) = mattes
-        && mattes.len() != png_boards.len()
+        && mattes.len() != boards.len()
     {
         return Err(ExportError::Gif("GIF requires one matte per board".into()));
     }
-    let mut decoded = Vec::with_capacity(png_boards.len());
-    for png in png_boards {
-        decoded.push(
-            DecodedFrame::decode_png(png).map_err(|error| {
-                ExportError::Gif(format!("could not decode PNG frame: {error}"))
-            })?,
-        );
+    let mut decoded = Vec::with_capacity(boards.len());
+    for board in boards {
+        decoded.push(board.into_decoded()?);
     }
     let boards = decoded
         .iter()
@@ -1254,6 +1322,30 @@ fn package_gif_sampled_boards(
     interval_ms: u64,
     placements: Option<([u32; 2], &[[u32; 2]])>,
 ) -> Result<Vec<u8>, ExportError> {
+    let owned: Vec<Vec<GifBoardSample>> = board_frames
+        .iter()
+        .map(|frames| {
+            frames
+                .iter()
+                .map(|png| GifBoardSample::Png(png.clone()))
+                .collect()
+        })
+        .collect();
+    package_gif_board_samples(owned, interval_ms, placements)
+}
+
+/// Packages sampled boards using D2's multiboard GIF schedule.
+///
+/// A board may provide one sample, repeated for its full sample interval, or
+/// exactly the 30-fps sample count. Every frame is centered on the largest
+/// board canvas, or placed at the measured offsets. Raster samples are
+/// quantized directly; PNG samples are decoded first. Both produce the same
+/// RGBA8 pixels, so the GIF bytes do not depend on the sample form.
+pub fn package_gif_board_samples(
+    board_frames: Vec<Vec<GifBoardSample>>,
+    interval_ms: u64,
+    placements: Option<([u32; 2], &[[u32; 2]])>,
+) -> Result<Vec<u8>, ExportError> {
     if board_frames.is_empty() {
         return Err(ExportError::Gif("cannot create an empty GIF".into()));
     }
@@ -1264,38 +1356,92 @@ fn package_gif_sampled_boards(
     }
     let frames_per_board = gif_frames_per_board(interval_ms)?;
     let delays = gif_sampled_frame_delays(frames_per_board, interval_ms)?;
-    let mut frames = Vec::with_capacity(board_frames.len() * frames_per_board);
-    for (board_index, samples) in board_frames.iter().enumerate() {
+    let board_count = board_frames.len();
+    let mut pixmaps: Vec<DecodedFrame> = Vec::new();
+    let mut sources = Vec::with_capacity(board_count * frames_per_board);
+    for (board_index, samples) in board_frames.into_iter().enumerate() {
         if samples.is_empty() {
             return Err(ExportError::Gif(format!(
                 "GIF board {board_index} has no rendered frames"
             )));
         }
-        if samples.len() == 1 {
-            frames.extend(std::iter::repeat_n(samples[0].as_slice(), frames_per_board));
-        } else if samples.len() == frames_per_board {
-            frames.extend(samples.iter().map(Vec::as_slice));
+        let sample_count = samples.len();
+        if sample_count == 1 {
+            let mut samples = samples.into_iter();
+            let Some(sample) = samples.next() else {
+                unreachable!("one sample was counted")
+            };
+            let index = push_pixmap(
+                &mut pixmaps,
+                sources.last().copied(),
+                sample.into_decoded()?,
+            );
+            sources.extend(std::iter::repeat_n(index, frames_per_board));
+        } else if sample_count == frames_per_board {
+            for sample in samples {
+                let index = push_pixmap(
+                    &mut pixmaps,
+                    sources.last().copied(),
+                    sample.into_decoded()?,
+                );
+                sources.push(index);
+            }
         } else {
             return Err(ExportError::Gif(format!(
-                "GIF board {board_index} has {} frames; expected one or {frames_per_board}",
-                samples.len()
+                "GIF board {board_index} has {sample_count} frames; expected one or {frames_per_board}"
             )));
         }
     }
-    let frame_delays = (0..frames.len())
+    let frame_delays = (0..sources.len())
         .map(|index| delays[index % frames_per_board])
         .collect();
     if let Some((canvas, board_offsets)) = placements {
-        if board_offsets.len() != board_frames.len() {
+        if board_offsets.len() != board_count {
             return Err(ExportError::Gif("GIF requires one offset per board".into()));
         }
         let offsets: Vec<_> = board_offsets
             .iter()
             .flat_map(|&offset| std::iter::repeat_n(offset, frames_per_board))
             .collect();
-        return package_gif_frames_on_canvas(&frames, frame_delays, true, Some((canvas, &offsets)));
+        return encode_gif_pixmaps(
+            &pixmaps,
+            &sources,
+            frame_delays,
+            true,
+            Some((canvas, &offsets)),
+        );
     }
-    package_gif_frames_encoded(&frames, frame_delays, true)
+    encode_gif_pixmaps(&pixmaps, &sources, frame_delays, true, None)
+}
+
+impl GifBoardSample {
+    fn into_decoded(self) -> Result<DecodedFrame, ExportError> {
+        match self {
+            Self::Png(png) => DecodedFrame::decode_png(&png)
+                .map_err(|error| ExportError::Gif(format!("could not decode PNG frame: {error}"))),
+            Self::Raster(raster) => Ok(DecodedFrame {
+                width: raster.width,
+                height: raster.height,
+                data: raster.rgba,
+            }),
+        }
+    }
+}
+
+/// Appends a decoded frame unless it repeats the previous source's pixels, in
+/// which case the previous index is reused (the quantized result is identical).
+fn push_pixmap(
+    pixmaps: &mut Vec<DecodedFrame>,
+    previous: Option<usize>,
+    pixmap: DecodedFrame,
+) -> usize {
+    if let Some(previous) = previous
+        && pixmaps[previous].same_pixels(&pixmap)
+    {
+        return previous;
+    }
+    pixmaps.push(pixmap);
+    pixmaps.len() - 1
 }
 
 /// Packages rendered board SVGs as D2's multiboard animated SVG.
@@ -1636,6 +1782,16 @@ fn package_gif_frames_on_canvas<P: AsRef<[u8]>>(
         );
         sources.push(pixmaps.len() - 1);
     }
+    encode_gif_pixmaps(&pixmaps, &sources, delays, opaque, placements)
+}
+
+fn encode_gif_pixmaps(
+    pixmaps: &[DecodedFrame],
+    sources: &[usize],
+    delays: Vec<u16>,
+    opaque: bool,
+    placements: Option<([u32; 2], &[[u32; 2]])>,
+) -> Result<Vec<u8>, ExportError> {
     let [width, height] = placements.map_or_else(
         || {
             pixmaps.iter().fold([0, 0], |[width, height], frame| {
@@ -1654,7 +1810,7 @@ fn package_gif_frames_on_canvas<P: AsRef<[u8]>>(
         && pixmaps
             .iter()
             .all(|pixmap| pixmap.data().chunks_exact(4).all(|pixel| pixel[3] == 255));
-    let mut encoder = gif_encode::Encoder::new(png_frames.len(), opaque);
+    let mut encoder = gif_encode::Encoder::new(sources.len(), opaque);
     let mut quantized: Option<(_, gif::Frame<'static>)> = None;
     for (frame_index, &source) in sources.iter().enumerate() {
         let pixmap = &pixmaps[source];
@@ -1706,6 +1862,10 @@ struct DecodedFrame {
 }
 
 impl DecodedFrame {
+    fn same_pixels(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.data == other.data
+    }
+
     fn decode_png(png: &[u8]) -> Result<Self, String> {
         let mut decoder = png::Decoder::new(Cursor::new(png));
         decoder.set_transformations(
@@ -4731,3 +4891,25 @@ mod markdown_document_link_source_contract {
 
 #[doc(hidden)]
 pub mod raster_asset_validation;
+
+#[cfg(test)]
+mod gif_raster_sample_tests {
+    use super::*;
+
+    #[test]
+    fn raster_sample_equals_the_decoded_png_sample_for_any_alpha() {
+        let (width, height) = (7_u32, 5_u32);
+        let rgba: Vec<u8> = (0..width * height * 4)
+            .map(|index| (index.wrapping_mul(37) ^ (index >> 3)) as u8)
+            .collect();
+        let mut stream = go_png::RowStream::new(width, height, 3);
+        stream.push_rows(&rgba, 4);
+        let decoded = DecodedFrame::decode_png(&stream.finish()).expect("sample PNG decodes");
+        let GifBoardSample::Raster(raster) = opaque_raster_sample(width, height, rgba) else {
+            panic!("opaque_raster_sample returns a raster");
+        };
+        assert_eq!(decoded.width, raster.width);
+        assert_eq!(decoded.height, raster.height);
+        assert_eq!(decoded.data, raster.rgba);
+    }
+}
