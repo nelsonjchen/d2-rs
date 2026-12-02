@@ -1341,6 +1341,9 @@ impl ArenaGraph {
                 .then(|| nodes.iter().map(|node| node.position).collect::<Vec<_>>());
         let trace_reconcile = crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE");
         let changed = std::cell::Cell::new(false);
+        // A child outside this summary has no live position here, so no
+        // projection of it can change (exact: absent bits mean absent keys).
+        let positions_bloom = super::model::projection_positions_bloom(positions);
         let offset_for_owner = |owner: NodeId, child: Point| {
             let index = owner.0 as usize;
             let offset = nodes
@@ -1361,6 +1364,22 @@ impl ArenaGraph {
             offset
         };
         let reconcile = |projected: &mut ProjectedAdjacent| {
+            if !trace_reconcile
+                && !super::model::projection_bloom_may_contain(positions_bloom, projected.tala_id)
+            {
+                #[cfg(feature = "diagnostic-traces")]
+                if verify_external_reconcile() {
+                    assert!(
+                        positions
+                            .get(&projected.tala_id)
+                            .copied()
+                            .flatten()
+                            .is_none(),
+                        "projection summary skipped a child with a live position"
+                    );
+                }
+                return;
+            }
             let Some(child_position) = positions.get(&projected.tala_id).copied().flatten() else {
                 return;
             };
@@ -1412,7 +1431,11 @@ impl ArenaGraph {
         let reconcile_inventory = |inventory: &mut OrderedObstructionInventory| {
             if trace_reconcile {
                 inventory.update_projections(reconcile);
-            } else if inventory.reconcile_offsets_for_positions(positions, &offset_for_owner) {
+            } else if inventory.reconcile_offsets_for_positions(
+                positions,
+                positions_bloom,
+                &offset_for_owner,
+            ) {
                 changed.set(true);
             }
         };
@@ -1441,7 +1464,11 @@ impl ArenaGraph {
         for projections in self.sized_projected_obstructions.values_mut() {
             if trace_reconcile {
                 projections.update_projections(reconcile);
-            } else if projections.reconcile_offsets_for_positions(positions, &offset_for_owner) {
+            } else if projections.reconcile_offsets_for_positions(
+                positions,
+                positions_bloom,
+                &offset_for_owner,
+            ) {
                 changed.set(true);
             }
         }

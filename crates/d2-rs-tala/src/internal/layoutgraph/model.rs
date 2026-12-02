@@ -1460,7 +1460,45 @@ impl AbductionCurrentNodeRef {
 }
 
 /// Immutable projection locations, shared independently of geometry snapshots.
-type ProjectionIndex<T> = Arc<std::sync::OnceLock<IdHashMap<i64, Vec<T>>>>;
+type ProjectionIndex<T> = Arc<std::sync::OnceLock<ProjectionIdIndex<T>>>;
+
+/// A projection list's child-identity index, with a one-word summary of its
+/// keys. Built and invalidated together, so the summary is exact for the
+/// index it describes: a key set disjoint from the summary has no slot.
+#[derive(Debug)]
+pub(super) struct ProjectionIdIndex<T> {
+    bloom: u64,
+    slots: IdHashMap<i64, Vec<T>>,
+}
+
+fn projection_bloom_bit(tala_id: i64) -> u64 {
+    1 << ((tala_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+}
+
+impl<T> ProjectionIdIndex<T> {
+    fn new(slots: IdHashMap<i64, Vec<T>>) -> Self {
+        let bloom = slots
+            .keys()
+            .fold(0, |bloom, &tala_id| bloom | projection_bloom_bit(tala_id));
+        Self { bloom, slots }
+    }
+}
+
+/// The key summary of the children that have a live position: the only
+/// entries a reconcile can update.
+pub(super) fn projection_positions_bloom(positions: &IdHashMap<i64, Option<Point>>) -> u64 {
+    positions
+        .iter()
+        .filter(|(_, position)| position.is_some())
+        .fold(0, |bloom, (&tala_id, _)| {
+            bloom | projection_bloom_bit(tala_id)
+        })
+}
+
+/// Whether `tala_id` can be among the keys summarized by `bloom`.
+pub(super) fn projection_bloom_may_contain(bloom: u64, tala_id: i64) -> bool {
+    bloom & projection_bloom_bit(tala_id) != 0
+}
 
 /// The slot lists of the projections whose child has a live position. Walk
 /// the smaller map and carry the position into the slot loop so that every
@@ -1554,6 +1592,7 @@ impl SharedProjections {
     pub(super) fn reconcile_offsets_for_positions(
         &mut self,
         positions: &IdHashMap<i64, Option<Point>>,
+        positions_bloom: u64,
         offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
     ) -> bool {
         #[cfg(feature = "diagnostic-traces")]
@@ -1564,16 +1603,19 @@ impl SharedProjections {
             for (slot, projection) in self.0.iter().enumerate() {
                 index.entry(projection.tala_id).or_default().push(slot);
             }
-            index
+            ProjectionIdIndex::new(index)
         });
         let mut changed = false;
-        for (position, slots) in projection_slots_for_positions(index, positions) {
-            for &slot in slots {
-                if let Some(offset) =
-                    changed_projection_offset(&self.0[slot], position, offset_for_owner)
-                {
-                    Arc::make_mut(&mut self.0)[slot].offset = offset;
-                    changed = true;
+        // A summary disjoint from the live children has no slot to update.
+        if index.bloom & positions_bloom != 0 {
+            for (position, slots) in projection_slots_for_positions(&index.slots, positions) {
+                for &slot in slots {
+                    if let Some(offset) =
+                        changed_projection_offset(&self.0[slot], position, offset_for_owner)
+                    {
+                        Arc::make_mut(&mut self.0)[slot].offset = offset;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -1787,6 +1829,7 @@ impl OrderedObstructionInventory {
     pub(super) fn reconcile_offsets_for_positions(
         &mut self,
         positions: &IdHashMap<i64, Option<Point>>,
+        positions_bloom: u64,
         offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
     ) -> bool {
         #[cfg(feature = "diagnostic-traces")]
@@ -1804,25 +1847,28 @@ impl OrderedObstructionInventory {
                     }
                 }
             }
-            index
+            ProjectionIdIndex::new(index)
         });
         let mut changed = false;
-        for (position, slots) in projection_slots_for_positions(index, positions) {
-            for &(set_slot, item_slot) in slots {
-                let item = &self.sets[set_slot].items.as_ref().unwrap()[item_slot];
-                if let Some(projection) = &item.projection
-                    && let Some(offset) =
-                        changed_projection_offset(projection, position, offset_for_owner)
-                {
-                    Arc::make_mut(&mut self.sets)[set_slot]
-                        .items
-                        .as_mut()
-                        .unwrap()[item_slot]
-                        .projection
-                        .as_mut()
-                        .unwrap()
-                        .offset = offset;
-                    changed = true;
+        // A summary disjoint from the live children has no slot to update.
+        if index.bloom & positions_bloom != 0 {
+            for (position, slots) in projection_slots_for_positions(&index.slots, positions) {
+                for &(set_slot, item_slot) in slots {
+                    let item = &self.sets[set_slot].items.as_ref().unwrap()[item_slot];
+                    if let Some(projection) = &item.projection
+                        && let Some(offset) =
+                            changed_projection_offset(projection, position, offset_for_owner)
+                    {
+                        Arc::make_mut(&mut self.sets)[set_slot]
+                            .items
+                            .as_mut()
+                            .unwrap()[item_slot]
+                            .projection
+                            .as_mut()
+                            .unwrap()
+                            .offset = offset;
+                        changed = true;
+                    }
                 }
             }
         }
