@@ -7144,10 +7144,9 @@ impl ArenaGraph {
                 && other_position.y < node_position.y + node_size.height + delta;
             if bad && crate::internal::trace_env_enabled("TALA_TRACE_BAD_STATE") {
                 eprintln!(
-                    "BAD_STATE_PAIR_RUST containers_only={} node_is_container={} other_in_graph={} node={} other={} prior_overlap={} desc={} delta={} node_box={:?}/{:?} other_box={:?}/{:?}",
+                    "BAD_STATE_PAIR_RUST containers_only={} node_is_container={} other_in_graph=true node={} other={} prior_overlap={} desc={} delta={} node_box={:?}/{:?} other_box={:?}/{:?}",
                     containers_only,
                     self.containers.contains_key(&Some(node)),
-                    true,
                     self.nodes[node.0 as usize].tala_id,
                     self.nodes[other.0 as usize].tala_id,
                     prior_overlap,
@@ -7782,7 +7781,7 @@ impl ArenaGraph {
             let memoized = if trace_wrap {
                 None
             } else {
-                self.active_wrap_lookup(container, &children)
+                self.active_wrap_lookup(container, children)
             };
             #[cfg(not(target_arch = "wasm32"))]
             let verify_wrap = {
@@ -7819,7 +7818,7 @@ impl ArenaGraph {
             #[cfg(not(target_arch = "wasm32"))]
             let wrap_inputs = memoized
                 .is_some()
-                .then(|| self.active_wrap_inputs(container, &children));
+                .then(|| self.active_wrap_inputs(container, children));
             if trace_wrap {
                 eprintln!(
                     "WRAP_CHILDREN_RUST children container={} {:?}",
@@ -7847,7 +7846,7 @@ impl ArenaGraph {
                 );
             }
             let Some((mut top_left, mut bottom_right)) =
-                self.transaction_container_bounds(&children)
+                self.transaction_container_bounds(children)
             else {
                 continue;
             };
