@@ -378,6 +378,124 @@ fn transaction_overlap_prefilter_excludes_pair(
         || node_position.y + node_size.height + MAX_SAFE_DELTA < other_position.y
 }
 
+/// transaction.go buildPostStateOverlapCandidates: visit every unordered
+/// pair `(first, second)` of positioned boxes that
+/// `transaction_overlap_prefilter_excludes_pair` keeps, restricted to pairs
+/// with a dirty member when `dirty` is given, until `visit` returns true.
+/// Returns whether it did. Each pair is visited once; the caller checks both
+/// directions. The visit order is unspecified, so `visit` must be a pure
+/// predicate whose disjunction is the caller's answer.
+///
+/// Like Go, a sparse dirty set scans changed nodes against the graph; any
+/// other set sweeps the boxes by left edge and drops a box from the window
+/// once its right edge plus the 500-unit bound is strictly left of the
+/// current box, exactly the prefilter's first rejection. Boxes whose left
+/// edge is NaN cannot be ordered and are paired with every box instead.
+fn transaction_broad_phase_pairs(
+    boxes: &[Option<(Point, Size)>],
+    dirty: Option<&[bool]>,
+    scratch: &mut Vec<usize>,
+    mut visit: impl FnMut(usize, usize) -> bool,
+) -> bool {
+    let found = transaction_broad_phase_pairs_unverified(boxes, dirty, scratch, &mut visit);
+    #[cfg(feature = "diagnostic-traces")]
+    if crate::internal::trace_env_enabled("D2RS_VERIFY_BROAD_PHASE") {
+        // Every pair, in index order, through the same prefilter.
+        let mut expected = false;
+        'pairs: for first in 0..boxes.len() {
+            for second in first + 1..boxes.len() {
+                let (Some((a, a_size)), Some((b, b_size))) = (boxes[first], boxes[second]) else {
+                    continue;
+                };
+                if dirty.is_none_or(|dirty| dirty[first] || dirty[second])
+                    && !transaction_overlap_prefilter_excludes_pair(a, a_size, b, b_size)
+                    && visit(first, second)
+                {
+                    expected = true;
+                    break 'pairs;
+                }
+            }
+        }
+        assert_eq!(found, expected, "transaction broad phase changed the answer");
+    }
+    found
+}
+
+fn transaction_broad_phase_pairs_unverified(
+    boxes: &[Option<(Point, Size)>],
+    dirty: Option<&[bool]>,
+    scratch: &mut Vec<usize>,
+    mut visit: impl FnMut(usize, usize) -> bool,
+) -> bool {
+    const MAX_SAFE_DELTA: f64 = 500.0;
+    let kept = |first: usize, second: usize| {
+        let (Some((first_position, first_size)), Some((second_position, second_size))) =
+            (boxes[first], boxes[second])
+        else {
+            return false;
+        };
+        dirty.is_none_or(|dirty| dirty[first] || dirty[second])
+            && !transaction_overlap_prefilter_excludes_pair(
+                first_position,
+                first_size,
+                second_position,
+                second_size,
+            )
+    };
+    if let Some(dirty) = dirty {
+        let changed = dirty.iter().filter(|&&dirty| dirty).count();
+        if changed * 4 < boxes.len() {
+            for first in (0..boxes.len()).filter(|&index| dirty[index]) {
+                for second in 0..boxes.len() {
+                    // A pair of changed boxes is visited from its lower index.
+                    if second == first || (dirty[second] && second < first) {
+                        continue;
+                    }
+                    if kept(first, second) && visit(first, second) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    scratch.clear();
+    scratch.extend(
+        (0..boxes.len()).filter(|&index| boxes[index].is_some_and(|(p, _)| !p.x.is_nan())),
+    );
+    scratch.sort_unstable_by(|&a, &b| {
+        let (a, b) = (boxes[a].unwrap().0.x, boxes[b].unwrap().0.x);
+        a.partial_cmp(&b).expect("ordered left edges")
+    });
+    let mut window = Vec::new();
+    for &current in scratch.iter() {
+        let current_x = boxes[current].unwrap().0.x;
+        window.retain(|&other: &usize| {
+            let (other_position, other_size) = boxes[other].unwrap();
+            !(current_x > other_position.x + other_size.width + MAX_SAFE_DELTA)
+        });
+        for &other in &window {
+            if kept(other, current) && visit(other, current) {
+                return true;
+            }
+        }
+        window.push(current);
+    }
+    for first in (0..boxes.len()).filter(|&index| boxes[index].is_some_and(|(p, _)| p.x.is_nan())) {
+        for second in 0..boxes.len() {
+            // Two unordered boxes meet once, from the lower index.
+            let second_unordered = boxes[second].is_some_and(|(p, _)| p.x.is_nan());
+            if second == first || (second_unordered && second < first) {
+                continue;
+            }
+            if kept(first, second) && visit(first, second) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Membership view of a projected state's existing overlap index pairs.
 /// Small states use a dense `left * len + right` bitset instead of hashing
 /// every probed pair; larger ones keep the hash set.
@@ -5964,17 +6082,17 @@ impl ArenaGraph {
         }
     }
 
-    fn projected_transaction_node_is_bad(
+    /// Graph.IsBadState's per-node structural checks for one projected
+    /// node: `None` when the node is no overlap receiver (a cluster member or
+    /// unpositioned), else whether it is structurally bad.
+    fn projected_transaction_node_structure_is_bad(
         &self,
         state: &ProjectedTransactionState,
         node_index: usize,
         state_geometry: &[(Option<Point>, Size)],
         geometry: &IdHashMap<i64, (Option<Point>, Size)>,
-        dirty_flags: Option<&[bool]>,
         fixed_origins: &BTreeMap<Option<i64>, Point>,
-        dirty_indices: Option<&[usize]>,
-        existing_overlaps: &ProjectedOverlapPairs,
-    ) -> bool {
+    ) -> Option<bool> {
         let node = &state.nodes[node_index];
         // Keep structural validation keyed by the real container pointers.
         // `container_tala_id` and `ancestor_tala_ids` intentionally use the
@@ -5983,15 +6101,14 @@ impl ArenaGraph {
         // descendants.  Canonicalizing that parent to a cluster vessel makes
         // a child appear outside the wrong box during speculative moves.
         let structural_container_tala_id = node.structural_container_tala_id;
-        let structural_ancestor_tala_ids = &node.structural_ancestor_tala_ids;
         // Graph.IsBadState returns immediately for real cluster members.
         // Active members are absent from the carrier and a fresh synthetic
         // vessel has its inherited stable-member backlink cleared above.
         if node.node.cluster.is_some() {
-            return false;
+            return None;
         }
         let (Some(position), size) = state_geometry[node_index] else {
-            return false;
+            return None;
         };
         if let Some(container_tala_id) = structural_container_tala_id
             && let Some((Some(container_position), container_size)) =
@@ -6001,7 +6118,7 @@ impl ArenaGraph {
                 && position.x + size.width < container_position.x + container_size.width
                 && position.y + size.height < container_position.y + container_size.height)
         {
-            return true;
+            return Some(true);
         }
         if node.node.is_container {
             for child_tala_id in &node.child_tala_ids {
@@ -6014,84 +6131,77 @@ impl ArenaGraph {
                     && child_position.x + child_size.width < position.x + size.width
                     && child_position.y + child_size.height < position.y + size.height)
                 {
-                    return true;
+                    return Some(true);
                 }
             }
         }
         let fixed_origin = fixed_origins.get(&structural_container_tala_id).copied();
         if fixed_origin.is_some_and(|origin| origin.x > position.x || origin.y > position.y) {
-            return true;
+            return Some(true);
         }
         if node.node.fixed_top_left.is_some()
             && state.original_geometry[node_index].0 != Some(position)
         {
-            return true;
+            return Some(true);
         }
-        let node_is_dirty = dirty_flags.is_none_or(|dirty| dirty[node_index]);
-        let (dirty_partners, all_partners) = match dirty_indices {
-            Some(dirty) if !node_is_dirty => (dirty, 0..0),
-            _ => (&[][..], 0..state.nodes.len()),
+        Some(false)
+    }
+
+    /// The receiver `node_index`'s overlap check against `other_index`, a
+    /// partner the 500-unit broad phase keeps (and, with a dirty set, a pair
+    /// with a dirty member).
+    fn projected_transaction_pair_is_bad(
+        &self,
+        state: &ProjectedTransactionState,
+        node_index: usize,
+        other_index: usize,
+        state_geometry: &[(Option<Point>, Size)],
+        existing_overlaps: &ProjectedOverlapPairs,
+    ) -> bool {
+        let node = &state.nodes[node_index];
+        let (Some(position), size) = state_geometry[node_index] else {
+            return false;
         };
-        for other_index in dirty_partners.iter().copied().chain(all_partners) {
-            // Every skip below is a pure `continue`, so test the cheap box
-            // prefilter first; the ancestry scans and the overlap lookup only
-            // run for partners within the safe delta.
-            let (Some(other_position), other_size) = state_geometry[other_index] else {
-                continue;
-            };
-            if transaction_overlap_prefilter_excludes_pair(
-                position,
-                size,
-                other_position,
-                other_size,
-            ) {
-                continue;
-            }
-            let other = &state.nodes[other_index];
-            let other_structural_ancestor_tala_ids = &other.structural_ancestor_tala_ids;
-            if other_index == node_index
-                || structural_ancestor_tala_ids.contains(&other.node.tala_id)
-                || other_structural_ancestor_tala_ids.contains(&node.node.tala_id)
-            {
-                continue;
-            }
-            // Go's transaction overlap pass is dirty-node based. Unchanged
-            // pairs are deliberately left alone, even when their spacing
-            // boundary is visible in the projected aggregate geometry. The
-            // stable arena keeps temporary vessel boxes in the validation
-            // snapshot, so checking every pair here would reject a candidate
-            // that upstream accepts because an unrelated vessel is exactly
-            // at its existing minimum gap.
-            if dirty_flags.is_some_and(|dirty| !dirty[node_index] && !dirty[other_index]) {
-                continue;
-            }
-            let pair = if node_index < other_index {
-                (node_index, other_index)
-            } else {
-                (other_index, node_index)
-            };
-            if existing_overlaps.contains(&pair) {
-                continue;
-            }
-            let delta = self.projected_transaction_spacing_delta(
-                node,
-                position,
-                size,
-                other,
-                other_position,
-                other_size,
-            );
-            if Self::projected_transaction_boxes_overlap(
-                position,
-                size,
-                other_position,
-                other_size,
-                delta,
-            ) {
-                return true;
-            }
+        let (Some(other_position), other_size) = state_geometry[other_index] else {
+            return false;
+        };
+        let other = &state.nodes[other_index];
+        if node.structural_ancestor_tala_ids.contains(&other.node.tala_id)
+            || other.structural_ancestor_tala_ids.contains(&node.node.tala_id)
+        {
+            return false;
         }
-        false
+        // Go's transaction overlap pass is dirty-node based. Unchanged
+        // pairs are deliberately left alone, even when their spacing
+        // boundary is visible in the projected aggregate geometry. The
+        // stable arena keeps temporary vessel boxes in the validation
+        // snapshot, so checking every pair here would reject a candidate
+        // that upstream accepts because an unrelated vessel is exactly
+        // at its existing minimum gap. (The broad phase applies the dirty
+        // restriction.)
+        let pair = if node_index < other_index {
+            (node_index, other_index)
+        } else {
+            (other_index, node_index)
+        };
+        if existing_overlaps.contains(&pair) {
+            return false;
+        }
+        let delta = self.projected_transaction_spacing_delta(
+            node,
+            position,
+            size,
+            other,
+            other_position,
+            other_size,
+        );
+        Self::projected_transaction_boxes_overlap(
+            position,
+            size,
+            other_position,
+            other_size,
+            delta,
+        )
     }
 
     pub(super) fn projected_transaction_nodes_are_valid(
@@ -6151,9 +6261,11 @@ impl ArenaGraph {
                 },
             );
         }
-        // With a dirty set, a pair is checked only when either node is dirty,
-        // so a clean node needs only the dirty partners. All checks are pure;
-        // visiting fewer pairs cannot change the result.
+        // With a dirty set, a pair is checked only when either node is dirty.
+        // Every check is pure and the answer is their disjunction, so the
+        // structural checks run first and the overlap pairs come from the
+        // broad phase (transaction.go buildPostStateOverlapCandidates)
+        // instead of a scan of every receiver against every partner.
         let dirty_flags = dirty_nodes.map(|dirty| {
             state
                 .nodes
@@ -6161,27 +6273,52 @@ impl ArenaGraph {
                 .map(|entry| dirty.contains(&entry.node.tala_id))
                 .collect::<Vec<_>>()
         });
-        let dirty_indices = dirty_flags.as_ref().map(|flags| {
-            (0..flags.len())
-                .filter(|&index| flags[index])
-                .collect::<Vec<_>>()
-        });
-        // Per-pair membership view of the existing overlaps.
-        let existing_overlaps =
-            ProjectedOverlapPairs::new(state.nodes.len(), &state.existing_overlaps);
-        state.nodes.iter().enumerate().all(|(index, _)| {
-            let bad = self.projected_transaction_node_is_bad(
+        let mut receivers = vec![false; state.nodes.len()];
+        for (index, receiver) in receivers.iter_mut().enumerate() {
+            match self.projected_transaction_node_structure_is_bad(
                 state,
                 index,
                 &state_geometry,
                 &geometry,
-                dirty_flags.as_deref(),
                 &fixed_origins,
-                dirty_indices.as_deref(),
-                &existing_overlaps,
-            );
-            !bad
-        })
+            ) {
+                Some(true) => return false,
+                Some(false) => *receiver = true,
+                None => {}
+            }
+        }
+        // Per-pair membership view of the existing overlaps.
+        let existing_overlaps =
+            ProjectedOverlapPairs::new(state.nodes.len(), &state.existing_overlaps);
+        let boxes = state_geometry
+            .iter()
+            .map(|&(position, size)| position.map(|position| (position, size)))
+            .collect::<Vec<_>>();
+        let mut scratch = Vec::new();
+        let bad = transaction_broad_phase_pairs(
+            &boxes,
+            dirty_flags.as_deref(),
+            &mut scratch,
+            |first, second| {
+                (receivers[first]
+                    && self.projected_transaction_pair_is_bad(
+                        state,
+                        first,
+                        second,
+                        &state_geometry,
+                        &existing_overlaps,
+                    ))
+                    || (receivers[second]
+                        && self.projected_transaction_pair_is_bad(
+                            state,
+                            second,
+                            first,
+                            &state_geometry,
+                            &existing_overlaps,
+                        ))
+            },
+        );
+        !bad
     }
 
     /// Return the current Graph.Nodes identities whose boxes changed from a
@@ -7099,8 +7236,11 @@ impl ArenaGraph {
         existing_overlaps: &BTreeSet<(NodeId, NodeId)>,
         current_vessel_edges: bool,
     ) -> bool {
-        let nodes = self.graph_node_order();
-        let geometry = nodes
+        // A pure disjunction over (receiver, partner) pairs: visit only the
+        // pairs the 500-unit broad phase keeps (transaction.go
+        // buildPostStateOverlapCandidates' sweep) and check both directions.
+        let nodes = self.graph_node_order_cow();
+        let boxes = nodes
             .iter()
             .copied()
             .map(|node| {
@@ -7108,79 +7248,70 @@ impl ArenaGraph {
                     .map(|position| (position, self.active_node_size(node)))
             })
             .collect::<Vec<_>>();
-        for (node_index, node) in nodes.iter().copied().enumerate() {
+        let pair_is_bad = |node_index: usize, other_index: usize| -> bool {
+            let (node, other) = (nodes[node_index], nodes[other_index]);
             // Keep the recovered IsBadState cluster-member short circuit in
             // the full validation path as well.
-            if self.nodes[node.0 as usize].cluster.is_some() {
-                continue;
+            if other == node || self.nodes[node.0 as usize].cluster.is_some() {
+                return false;
             }
-            let Some((node_position, node_size)) = geometry[node_index] else {
-                continue;
+            let (Some((node_position, node_size)), Some((other_position, other_size))) =
+                (boxes[node_index], boxes[other_index])
+            else {
+                return false;
             };
-            for (other_index, other) in nodes.iter().copied().enumerate() {
-                if other == node {
-                    continue;
-                }
-                let Some((other_position, other_size)) = geometry[other_index] else {
-                    continue;
-                };
-                if transaction_overlap_prefilter_excludes_pair(
-                    node_position,
-                    node_size,
-                    other_position,
-                    other_size,
-                ) {
-                    continue;
-                }
-                if self.active_is_descendant_of(other, node)
-                    || self.active_is_descendant_of(node, other)
-                {
-                    continue;
-                }
-                let pair = if node < other {
-                    (node, other)
-                } else {
-                    (other, node)
-                };
-                if existing_overlaps.contains(&pair) {
-                    continue;
-                }
-                let delta = if current_vessel_edges {
-                    self.transaction_spacing_delta(node, other, node_position)
-                } else {
-                    self.spacing_delta_with_loops(node, other, node_position)
-                };
-                let overlap = node_position.x < other_position.x + other_size.width + delta
-                    && node_position.x + node_size.width + delta > other_position.x
-                    && node_position.y < other_position.y + other_size.height + delta
-                    && node_position.y + node_size.height + delta > other_position.y;
-                if overlap {
-                    if crate::internal::trace_env_enabled("TALA_TRACE_BAD_STATE_PAIR") {
-                        eprintln!(
-                            "BAD_STATE_PAIR_RUST node={} other={} delta={} existing={} nodeBox={:?},{:?} otherBox={:?},{:?} node_container={:?} other_container={:?} descendants={} reverse={}",
-                            self.nodes[node.0 as usize].tala_id,
-                            self.nodes[other.0 as usize].tala_id,
-                            delta,
-                            existing_overlaps.contains(&pair),
-                            node_position,
-                            node_size,
-                            other_position,
-                            other_size,
-                            self.nodes[node.0 as usize]
-                                .container
-                                .map(|parent| self.nodes[parent.0 as usize].tala_id),
-                            self.nodes[other.0 as usize]
-                                .container
-                                .map(|parent| self.nodes[parent.0 as usize].tala_id),
-                            self.is_descendant_of(node, other),
-                            self.is_descendant_of(other, node),
-                        );
-                    }
-                    return true;
-                }
+            if self.active_is_descendant_of(other, node)
+                || self.active_is_descendant_of(node, other)
+            {
+                return false;
             }
-        }
-        false
+            let pair = if node < other {
+                (node, other)
+            } else {
+                (other, node)
+            };
+            if existing_overlaps.contains(&pair) {
+                return false;
+            }
+            let delta = if current_vessel_edges {
+                self.transaction_spacing_delta(node, other, node_position)
+            } else {
+                self.spacing_delta_with_loops(node, other, node_position)
+            };
+            let overlap = node_position.x < other_position.x + other_size.width + delta
+                && node_position.x + node_size.width + delta > other_position.x
+                && node_position.y < other_position.y + other_size.height + delta
+                && node_position.y + node_size.height + delta > other_position.y;
+            if overlap {
+                if crate::internal::trace_env_enabled("TALA_TRACE_BAD_STATE_PAIR") {
+                    eprintln!(
+                        "BAD_STATE_PAIR_RUST node={} other={} delta={} existing={} nodeBox={:?},{:?} otherBox={:?},{:?} node_container={:?} other_container={:?} descendants={} reverse={}",
+                        self.nodes[node.0 as usize].tala_id,
+                        self.nodes[other.0 as usize].tala_id,
+                        delta,
+                        existing_overlaps.contains(&pair),
+                        node_position,
+                        node_size,
+                        other_position,
+                        other_size,
+                        self.nodes[node.0 as usize]
+                            .container
+                            .map(|parent| self.nodes[parent.0 as usize].tala_id),
+                        self.nodes[other.0 as usize]
+                            .container
+                            .map(|parent| self.nodes[parent.0 as usize].tala_id),
+                        self.is_descendant_of(node, other),
+                        self.is_descendant_of(other, node),
+                    );
+                }
+                return true;
+            }
+            false
+        };
+        let mut scratch = Vec::new();
+        transaction_broad_phase_pairs(&boxes, None, &mut scratch, |first, second| {
+            pair_is_bad(first, second) || pair_is_bad(second, first)
+        })
     }
 
     pub(super) fn transaction_containment_is_valid(&self) -> bool {
