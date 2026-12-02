@@ -10031,7 +10031,6 @@ impl ArenaGraph {
                 self.ordered_global_scoring_result_sum(
                     &nodes,
                     force_serial,
-                    true,
                     memo_slots,
                     |node, memo| compute(node, ScoreContext::none(), memo),
                 )?
@@ -10040,7 +10039,6 @@ impl ArenaGraph {
                 Some(shared) => self.ordered_global_scoring_result_sum(
                     &nodes,
                     force_serial,
-                    false,
                     0,
                     |node, memo| compute(node, ScoreContext::new(shared), memo),
                 )?,
@@ -10169,15 +10167,12 @@ impl ArenaGraph {
         nodes: &[NodeId],
     ) -> Vec<(f64, super::edge_length_session::RouteReads)> {
         let materialized = self.materialized_ordinary_container_scoring();
-        let capture = |&node| self.swap_session_capture_length(node, true, materialized);
-        #[cfg(not(target_arch = "wasm32"))]
-        if nodes.len().saturating_add(self.edge_order.len()) >= EDGE_LENGTH_PARALLEL_MIN_WORK
-            && let Some(pool) = scoring_pool_for(nodes.len(), false, false)
-        {
-            use rayon::prelude::*;
-            return pool.install(|| nodes.par_iter().map(capture).collect());
-        }
-        nodes.iter().map(capture).collect()
+        // Go's EdgeLengthSession builds its terms serially on the caller
+        // (edge_length_session.go evaluateTerms); only EdgeLength shares.
+        nodes
+            .iter()
+            .map(|&node| self.swap_session_capture_length(node, true, materialized))
+            .collect()
     }
 
     #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
@@ -10548,7 +10543,6 @@ impl ArenaGraph {
         &self,
         nodes: &[NodeId],
         force_serial: bool,
-        allow_inline: bool,
         symmetry_memo_slots: usize,
         compute: F,
     ) -> Result<f64, limits::Error>
@@ -10573,28 +10567,44 @@ impl ArenaGraph {
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pool) = scoring_pool_for(nodes.len(), force_serial, tracing_enabled) {
-            // Go's edgeLengthHelpers (edge_length_fanout.go) runs below
-            // 128 nodes plus edges on the caller. Keep checked scoring's
-            // existing worker traversal and cancellation observations.
-            if !allow_inline
-                || nodes.len().saturating_add(self.edge_order.len())
-                    >= EDGE_LENGTH_PARALLEL_MIN_WORK
-            {
-                return scoring_result_sum_in_pool(pool, nodes, symmetry_memo_slots, compute);
+            // Go's sumNodeEdgeLengths (edge_length_fanout.go:85) shares the
+            // evaluation only when edgeLengthHelpers grants a helper, for
+            // checked and unchecked callers alike.
+            let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), pool);
+            if helpers > 0 {
+                return scoring_result_sum_shared(
+                    pool,
+                    helpers,
+                    nodes,
+                    symmetry_memo_slots,
+                    compute,
+                );
             }
-            // This graph used workers before the cutoff. Preserve their
-            // panic boundary on the caller, as Go does in its inline sum.
+            // This graph used workers below the cutoff. Preserve their panic
+            // boundary on the caller, as Go does in its inline sum.
             let inline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(sum_inline))
                 .unwrap_or_else(|_| panic!("TALA EdgeLength worker invariant failure"));
             #[cfg(feature = "diagnostic-traces")]
             {
                 crate::internal::call_counts::count!(ScoringBelowWorkerCutoff);
-                if crate::internal::trace_env_enabled("D2RS_VERIFY_SCORING_WORKER_CUTOFF") {
-                    let worker =
-                        scoring_result_sum_in_pool(pool, nodes, symmetry_memo_slots, compute);
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_SCORING_WORKER_CUTOFF")
+                    && let Ok(inline) = inline.as_ref()
+                {
+                    let helpers = nodes
+                        .len()
+                        .div_ceil(EDGE_LENGTH_CHUNK_NODES)
+                        .saturating_sub(1)
+                        .min(pool.current_num_threads());
+                    let worker = scoring_result_sum_shared(
+                        pool,
+                        helpers,
+                        nodes,
+                        symmetry_memo_slots,
+                        compute,
+                    );
                     assert_eq!(
-                        inline.as_ref().expect("unchecked inline score").to_bits(),
-                        worker.expect("unchecked worker score").to_bits(),
+                        inline.to_bits(),
+                        worker.expect("worker score").to_bits(),
                         "scoring worker cutoff changed the ordered node sum"
                     );
                     crate::internal::call_counts::count!(ScoringWorkerCutoffVerified);
@@ -10602,7 +10612,7 @@ impl ArenaGraph {
             }
             return inline;
         }
-        let _ = (force_serial, allow_inline, tracing_enabled);
+        let _ = (force_serial, tracing_enabled);
         sum_inline()
     }
 
@@ -10622,10 +10632,23 @@ impl ArenaGraph {
             || crate::internal::trace_env_enabled("TALA_TRACE_SIZED_DETAIL_POSITION");
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pool) = scoring_pool_for(nodes.len(), force_serial, tracing_enabled) {
-            return scoring_result_sum_in_pool(pool, nodes, 0, |node, _| {
-                Ok::<_, limits::Error>(compute(node))
-            })
-            .expect("infallible scoring terms");
+            // Same sharing rule as the checked sum: edgeLengthHelpers.
+            let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), pool);
+            if helpers > 0 {
+                return scoring_result_sum_shared(pool, helpers, nodes, 0, |node, _| {
+                    Ok::<_, limits::Error>(compute(node))
+                })
+                .expect("infallible scoring terms");
+            }
+            let inline = || {
+                nodes
+                    .iter()
+                    .copied()
+                    .map(&compute)
+                    .fold(0.0, |sum, term| sum + term)
+            };
+            return std::panic::catch_unwind(std::panic::AssertUnwindSafe(inline))
+                .unwrap_or_else(|_| panic!("TALA EdgeLength worker invariant failure"));
         }
 
         let _ = (force_serial, tracing_enabled);
@@ -10642,13 +10665,15 @@ impl ArenaGraph {
     // Right, Bottom, Left, Top order.
 }
 
-/// Match EdgeLength's worker-strided traversal, join and ordered reduction.
-/// One worker's error stops that worker; other workers still join normally.
-/// A captured, shared context reaches this helper through `compute`, rather
-/// than reading a request token from the Rayon worker's thread-local storage.
+/// Go's sumNodeEdgeLengthsShared (edge_length_fanout.go:146): the caller and
+/// `helpers` pool workers claim chunks of consecutive nodes until none are
+/// left. Each term lands in its node's slot and the sum is formed in node
+/// order, so which participant evaluates a node cannot change the result. A
+/// chunk's error stops only that chunk; the first error in chunk order wins.
 #[cfg(not(target_arch = "wasm32"))]
-fn scoring_result_sum_in_pool<F>(
+fn scoring_result_sum_shared<F>(
     pool: &rayon::ThreadPool,
+    helpers: usize,
     nodes: &[NodeId],
     symmetry_memo_slots: usize,
     compute: F,
@@ -10656,47 +10681,50 @@ fn scoring_result_sum_in_pool<F>(
 where
     F: Fn(NodeId, &mut [Option<f64>]) -> Result<f64, limits::Error> + Send + Sync,
 {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    let worker_count = nodes.len().min(pool.current_num_threads());
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    let chunks = nodes.len().div_ceil(EDGE_LENGTH_CHUNK_NODES);
     let costs = nodes.iter().map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
-    let first_error = std::sync::Mutex::new(None);
-    let worker_panicked = AtomicBool::new(false);
-    let run_stripe = |worker: usize| {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut memo = vec![None; symmetry_memo_slots];
-            for index in (worker..nodes.len()).step_by(worker_count) {
-                match compute(nodes[index], &mut memo) {
-                    Ok(value) => costs[index].store(value.to_bits(), Ordering::Relaxed),
-                    Err(error) => {
-                        first_error
-                            .lock()
-                            .expect("edge-length error mutex poisoned")
-                            .get_or_insert(error);
-                        return;
+    let errors = (0..chunks)
+        .map(|_| std::sync::OnceLock::new())
+        .collect::<Vec<std::sync::OnceLock<limits::Error>>>();
+    let next = AtomicUsize::new(0);
+    let panicked = AtomicBool::new(false);
+    let work = || {
+        let mut memo = vec![None; symmetry_memo_slots];
+        loop {
+            let chunk = next.fetch_add(1, Ordering::Relaxed);
+            if chunk >= chunks {
+                return;
+            }
+            let start = chunk * EDGE_LENGTH_CHUNK_NODES;
+            let end = (start + EDGE_LENGTH_CHUNK_NODES).min(nodes.len());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for index in start..end {
+                    match compute(nodes[index], &mut memo) {
+                        Ok(value) => costs[index].store(value.to_bits(), Ordering::Relaxed),
+                        Err(error) => {
+                            let _ = errors[chunk].set(error);
+                            return;
+                        }
                     }
                 }
+            }));
+            if result.is_err() {
+                panicked.store(true, Ordering::Relaxed);
             }
-        }));
-        if result.is_err() {
-            worker_panicked.store(true, Ordering::Relaxed);
         }
     };
-    // The caller takes the first stripe, as one of EdgeLength's workers,
-    // instead of blocking idle while the pool runs every stripe.
     pool.in_place_scope(|scope| {
-        let run_stripe = &run_stripe;
-        for worker in 1..worker_count {
-            scope.spawn(move |_| run_stripe(worker));
+        let work = &work;
+        for _ in 0..helpers {
+            scope.spawn(move |_| work());
         }
-        run_stripe(0);
+        work();
     });
-    if worker_panicked.load(Ordering::Relaxed) {
+    if panicked.load(Ordering::Relaxed) {
         panic!("TALA EdgeLength worker invariant failure");
     }
-    if let Some(error) = first_error
-        .into_inner()
-        .expect("edge-length error mutex poisoned")
-    {
+    if let Some(error) = errors.into_iter().find_map(std::sync::OnceLock::into_inner) {
         return Err(error);
     }
     Ok(costs.iter().fold(0.0, |total, cost| {
@@ -10704,8 +10732,30 @@ where
     }))
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
-pub(super) const EDGE_LENGTH_PARALLEL_MIN_WORK: usize = 128;
+/// Go's edgeLengthHelpers (edge_length_fanout.go:35), with the scoring pool's
+/// thread count standing in for GOMAXPROCS. Callers have already applied
+/// edgeLengthWorkerCount's more-than-ten-nodes rule.
+#[cfg(not(target_arch = "wasm32"))]
+fn edge_length_helpers(node_count: usize, edge_count: usize, pool: &rayon::ThreadPool) -> usize {
+    let work = node_count.saturating_add(edge_count);
+    if work < EDGE_LENGTH_PARALLEL_MIN_WORK {
+        return 0;
+    }
+    let chunks = node_count.div_ceil(EDGE_LENGTH_CHUNK_NODES);
+    (work / EDGE_LENGTH_WORK_PER_HELPER)
+        .min(pool.current_num_threads().saturating_sub(1))
+        .min(chunks.saturating_sub(1))
+}
+
+/// edgeLengthWorkPerHelper and edgeLengthChunkNodes (edge_length_fanout.go).
+#[cfg(not(target_arch = "wasm32"))]
+const EDGE_LENGTH_WORK_PER_HELPER: usize = 96;
+#[cfg(not(target_arch = "wasm32"))]
+const EDGE_LENGTH_CHUNK_NODES: usize = 8;
+
+/// edgeLengthParallelMinWork (edge_length_fanout.go).
+#[cfg(not(target_arch = "wasm32"))]
+const EDGE_LENGTH_PARALLEL_MIN_WORK: usize = 128;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn scoring_pool_for(
@@ -10752,44 +10802,47 @@ mod checked_scoring_worker_tests {
     use super::*;
 
     #[test]
-    fn worker_error_joins_other_stripes_before_returning() {
+    fn chunk_error_stops_only_its_chunk_and_first_chunk_error_wins() {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
             .unwrap();
-        let nodes = (0..12).map(NodeId).collect::<Vec<_>>();
+        let nodes = (0..20).map(NodeId).collect::<Vec<_>>();
         let visited = std::sync::Mutex::new(Vec::new());
-        let result = scoring_result_sum_in_pool(&pool, &nodes, 0, |node, _| {
+        let error = |location: &str| limits::Error::Context {
+            location: location.into(),
+            cause: limits::ContextError::Cancelled,
+        };
+        let result = scoring_result_sum_shared(&pool, 1, &nodes, 0, |node, _| {
             visited.lock().unwrap().push(node.0);
-            if node.0 == 0 {
-                return Err(limits::Error::Context {
-                    location: "EdgeLength".into(),
-                    cause: limits::ContextError::Cancelled,
-                });
+            match node.0 {
+                1 => Err(error("first")),
+                17 => Err(error("third")),
+                _ => Ok(f64::from(node.0)),
             }
-            Ok(f64::from(node.0))
         });
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "EdgeLength: context canceled"
-        );
-        let visited = visited.into_inner().unwrap();
-        assert_eq!(
-            visited
-                .iter()
-                .filter(|node| **node % 2 == 0)
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![0]
-        );
-        assert_eq!(
-            visited
-                .iter()
-                .filter(|node| **node % 2 == 1)
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![1, 3, 5, 7, 9, 11]
-        );
+        assert_eq!(result.unwrap_err().to_string(), "first: context canceled");
+        let mut visited = visited.into_inner().unwrap();
+        visited.sort_unstable();
+        // Chunks hold eight consecutive nodes: chunk 0 stops after node 1,
+        // chunk 1 completes, chunk 2 stops after node 17.
+        let expected = [0, 1].into_iter().chain(8..18).collect::<Vec<_>>();
+        assert_eq!(visited, expected);
+    }
+
+    #[test]
+    fn helpers_follow_go_edge_length_helpers() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .build()
+            .unwrap();
+        // Below 128 nodes plus edges the caller evaluates alone.
+        assert_eq!(edge_length_helpers(60, 67, &pool), 0);
+        assert_eq!(edge_length_helpers(64, 64, &pool), 1);
+        assert_eq!(edge_length_helpers(100, 300, &pool), 4);
+        // Bounded by chunks - 1 and by the pool's GOMAXPROCS stand-in - 1.
+        assert_eq!(edge_length_helpers(16, 400, &pool), 1);
+        assert_eq!(edge_length_helpers(400, 4000, &pool), 5);
     }
 
     #[test]
@@ -10801,14 +10854,13 @@ mod checked_scoring_worker_tests {
         let nodes = (0..12).map(NodeId).collect::<Vec<_>>();
         let mut terms = [1.0; 12];
         terms[0] = 1e16;
-        terms[2] = -1e16;
+        terms[8] = -1e16;
         let result =
-            scoring_result_sum_in_pool(&pool, &nodes, 0, |node, _| Ok(terms[node.0 as usize]))
+            scoring_result_sum_shared(&pool, 1, &nodes, 0, |node, _| Ok(terms[node.0 as usize]))
                 .unwrap();
         let ordered = terms.iter().fold(0.0, |sum, term| sum + term);
-        let stripe_sum =
-            terms.iter().step_by(2).sum::<f64>() + terms.iter().skip(1).step_by(2).sum::<f64>();
-        assert_ne!(ordered.to_bits(), stripe_sum.to_bits());
+        let chunk_sum = terms[..8].iter().sum::<f64>() + terms[8..].iter().sum::<f64>();
+        assert_ne!(ordered.to_bits(), chunk_sum.to_bits());
         assert_eq!(result.to_bits(), ordered.to_bits());
     }
 }
