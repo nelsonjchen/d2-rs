@@ -12,8 +12,10 @@ nothing this script writes is kept: the profile is rebuilt by every release
         print how many inputs were found per source
     pgo-train.py train --corpus D2_CHECKOUT --binary INSTRUMENTED
         render every input with TALA, dagre and ELK as SVG, plus every 8th
-        input with dagre as PNG, PDF and PPTX; nonzero exits are expected
-        for upstream's error cases and are only counted
+        input with dagre as PNG, PDF and PPTX; fails if a probe render
+        fails, if more than 10% of renders exit nonzero (upstream's error
+        cases are about 3.5%), or if LLVM_PROFILE_FILE is set and its
+        directory holds no .profraw file afterwards
     pgo-train.py compare --corpus D2_CHECKOUT --plain A --candidate B
         render every 4th input with every engine as SVG with both binaries
         and fail unless exit codes and every output byte are equal
@@ -58,21 +60,22 @@ def collect_inputs(corpus: Path) -> list[tuple[str, str]]:
     return [(name, source) for name, source in inputs if source.strip()]
 
 
-def render(binary: str, source: str, engine: str, fmt: str, work: Path) -> tuple[object, bytes]:
-    """Exit code and the output bytes (every file the run wrote, in path order)."""
+def render(binary: str, source: str, engine: str, fmt: str, work: Path, env=None) -> tuple[object, bytes, bytes]:
+    """Exit code, the output bytes (every file the run wrote, in path order) and stderr."""
     work.mkdir(parents=True)
     (work / "in.d2").write_text(source, encoding="utf-8")
     out = work / "out"
     out.mkdir()
     try:
-        code = subprocess.run([binary, f"--layout={engine}", str(work / "in.d2"), str(out / f"out.{fmt}")],
-                              capture_output=True, cwd=work, timeout=900).returncode
+        run = subprocess.run([binary, f"--layout={engine}", str(work / "in.d2"), str(out / f"out.{fmt}")],
+                             capture_output=True, cwd=work, timeout=900, env=env)
+        code, stderr = run.returncode, run.stderr
     except subprocess.TimeoutExpired:
-        code = "timeout"
+        code, stderr = "timeout", b""
     data = b"".join(str(f.relative_to(out)).encode() + b"\0" + f.read_bytes()
                     for f in sorted(out.rglob("*")) if f.is_file())
     shutil.rmtree(work)
-    return code, data
+    return code, data, stderr
 
 
 def run_all(jobs, worker):
@@ -103,9 +106,34 @@ def main() -> int:
         jobs = [(source, engine, "svg") for _, source in inputs for engine in ENGINES]
         jobs += [(source, "dagre", fmt) for _, source in inputs[::8] for fmt in ("png", "pdf", "pptx")]
         binary = os.path.abspath(args.binary)
-        results = run_all(jobs, lambda i, job, work: render(binary, *job, work)[0])
-        failed = sum(code != 0 for code in results)
-        print(f"trained on {len(jobs)} renders of {len(inputs)} inputs; {failed} exited nonzero")
+        pattern = os.environ.get("LLVM_PROFILE_FILE")
+        if pattern:
+            Path(pattern).parent.mkdir(parents=True, exist_ok=True)
+        # Fail before the full run if the binary cannot render at all, and
+        # say whether the profile file pattern is what breaks it.
+        with tempfile.TemporaryDirectory(prefix="d2-pgo-probe-") as tmp:
+            code, _, stderr = render(binary, "a -> b\n", "dagre", "svg", Path(tmp) / "probe")
+            if code != 0:
+                print(f"probe render failed (exit {code}) with LLVM_PROFILE_FILE={pattern!r}:")
+                print(stderr.decode(errors="replace")[-2000:])
+                for variant in (str(Path(tmp) / "probe-%p.profraw"), None):
+                    env = {k: v for k, v in os.environ.items() if k != "LLVM_PROFILE_FILE"}
+                    if variant:
+                        env["LLVM_PROFILE_FILE"] = variant
+                    code, _, stderr = render(binary, "a -> b\n", "dagre", "svg", Path(tmp) / "variant", env)
+                    print(f"  with LLVM_PROFILE_FILE={variant!r}: exit {code}",
+                          stderr.decode(errors="replace").strip()[-500:])
+                sys.exit("the instrumented binary cannot render; see above")
+        results = run_all(jobs, lambda i, job, work: render(binary, *job, work))
+        failed = [(job, code, stderr) for job, (code, _, stderr) in zip(jobs, results) if code != 0]
+        print(f"trained on {len(jobs)} renders of {len(inputs)} inputs; {len(failed)} exited nonzero")
+        for (_, engine, fmt), code, stderr in failed[:5]:
+            print(f"  exit {code} ({engine}/{fmt}): {stderr.decode(errors='replace').strip()[-300:]}")
+        # Upstream's error cases account for about 3.5% of renders.
+        if len(failed) > len(jobs) // 10:
+            sys.exit(f"{len(failed)} of {len(jobs)} training renders failed")
+        if pattern and not any(Path(pattern).parent.glob("*.profraw")):
+            sys.exit(f"training wrote no profiles to {Path(pattern).parent}")
         return 0
 
     jobs = [(name, source, engine) for name, source in inputs[::4] for engine in ENGINES]
@@ -113,8 +141,8 @@ def main() -> int:
 
     def both(index, job, work):
         _, source, engine = job
-        return (render(plain, source, engine, "svg", work / "a"),
-                render(candidate, source, engine, "svg", work / "b"))
+        return (render(plain, source, engine, "svg", work / "a")[:2],
+                render(candidate, source, engine, "svg", work / "b")[:2])
 
     mismatches = [job[0] + " " + job[2] for job, (a, b) in zip(jobs, run_all(jobs, both)) if a != b]
     print(f"{len(jobs) - len(mismatches)}/{len(jobs)} renders identical")

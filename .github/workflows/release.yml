@@ -109,6 +109,7 @@ jobs:
           profdata=$(python -c 'import os; print(os.path.abspath("pgo.profdata"))')
           RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-generate=$profiles" \
             cargo build --release --locked -p d2-rs --target "$target" --target-dir target-pgo-generate
+          "target-pgo-generate/$target/release/$exe" --version
           LLVM_PROFILE_FILE="$profiles/d2-%4m.profraw" \
             python scripts/pgo-train.py train --corpus pgo-corpus --binary "target-pgo-generate/$target/release/$exe"
           "$bin/llvm-profdata" merge -o "$profdata" "$profiles"
