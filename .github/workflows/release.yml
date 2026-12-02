@@ -43,7 +43,10 @@ jobs:
           # Ubuntu 22.04 keeps the glibc floor at 2.35.
           - { os: linux, arch: amd64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, pgo: true }
           - { os: linux, arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, pgo: true }
-          - { os: macos, arch: arm64, runner: macos-latest, target: aarch64-apple-darwin, pgo: true }
+          # No PGO yet: the instrumented fat-LTO binary segfaults at exit on
+          # aarch64-apple-darwin, while the profile runtime writes its data
+          # (exit 139 after printing --version; release run 46855629374).
+          - { os: macos, arch: arm64, runner: macos-latest, target: aarch64-apple-darwin, pgo: false }
           # GitHub has no Intel macOS runner left; cross-compile on arm64.
           # Profiles must be collected natively, so this build has no PGO.
           - { os: macos, arch: amd64, runner: macos-latest, target: x86_64-apple-darwin, pgo: false }
