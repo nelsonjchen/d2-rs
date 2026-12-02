@@ -3642,6 +3642,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: [
                 (
@@ -3805,6 +3806,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: BTreeMap::from([
                 (
@@ -5001,6 +5003,7 @@ mod positioned_tooltip_admission_source_contract {
                 synthetic_root: None,
                 route_curves: Default::default(),
                 sequence_lifelines: Vec::new(),
+                sequence_v2: Default::default(),
                 boxes: BTreeMap::from([(id, rect)]),
                 routes: BTreeMap::new(),
                 edge_labels: BTreeMap::new(),
@@ -5095,6 +5098,7 @@ mod markdown_document_link_source_contract {
                 synthetic_root: None,
                 route_curves: Default::default(),
                 sequence_lifelines: Vec::new(),
+                sequence_v2: Default::default(),
                 boxes: BTreeMap::from([(
                     id,
                     Rect {

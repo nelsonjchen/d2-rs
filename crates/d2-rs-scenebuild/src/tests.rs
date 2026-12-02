@@ -155,6 +155,82 @@ fn shape_label_viewport_uses_painted_outline_and_rounds_border_labels_outward() 
 }
 
 #[test]
+fn moving_connection_icons_sample_a_steady_stream() {
+    // d2scenebuild.TestConnectionIconStreamSamples: the painted route starts
+    // at x=22 and runs to x=78, with one launch every 200 ms.
+    let shape = |id, x| {
+        serde_json::json!({
+            "id": id, "type": "rectangle", "pos": {"x": x, "y": 0},
+            "width": 20, "height": 20, "opacity": 1,
+            "fill": "#fff", "stroke": "#000", "strokeWidth": 2
+        })
+    };
+    let d = diagram(serde_json::json!({
+        "root": {"fill": "#fff"},
+        "shapes": [shape("a", 0), shape("b", 80)],
+        "connections": [{
+            "id": "a-b", "src": "a", "dst": "b", "srcArrow": "none", "dstArrow": "none",
+            "route": [{"x": 20, "y": 10}, {"x": 80, "y": 10}],
+            "stroke": "#f00", "strokeWidth": 2, "borderRadius": 10, "opacity": 1,
+            "iconShape": "circle", "iconAnimation": {"rate": 5}
+        }]
+    }));
+    let document = build(&d, &probe_options()).unwrap();
+    let frame = d2_rs_raster::FrameOptions {
+        scale: 1.0,
+        max_width: 256,
+        max_height: 256,
+        max_pixels: 65_536,
+        max_nodes: 100,
+        max_depth: 32,
+        max_path_commands: 1000,
+        max_animation_tracks: 4,
+        max_animation_keyframes: 8,
+        max_text_runes_per_run: 100,
+        max_font_faces_per_text: 4,
+        max_text_coverage_checks: 100,
+        max_text_shaping_runs: 100,
+        max_assets: 4,
+        max_asset_bytes: 10_000,
+        max_decoded_asset_bytes: 10_000,
+        max_import_depth: 32,
+        max_offscreen_bytes: 1_000_000,
+        max_even_odd_clip_work: 1_000_000,
+        max_scanline_work: 1_000_000,
+        ..Default::default()
+    };
+    for (time, dots, clear) in [
+        (0, &[22, 58][..], &[40][..]),
+        (50_000_000, &[31, 67][..], &[45][..]),
+        (150_000_000, &[49][..], &[30, 70][..]),
+        (200_000_000, &[22, 58][..], &[40][..]),
+    ] {
+        let image = d2_rs_raster::render(
+            &document,
+            &d2_rs_raster::FrameOptions {
+                time,
+                ..frame.clone()
+            },
+        )
+        .unwrap();
+        let green = |x: i64| {
+            let x = (x - document.view_box.x as i64) as usize;
+            let y = (13 - document.view_box.y as i64) as usize;
+            image.pix[y * image.stride + x * 4 + 1]
+        };
+        for &x in dots {
+            assert!(green(x) <= 10, "expected red dot at {x} at {time} ns");
+        }
+        for &x in clear {
+            assert!(
+                green(x) >= 240,
+                "expected clear background at {x} at {time} ns"
+            );
+        }
+    }
+}
+
+#[test]
 fn horizontal_gradient_connection_paints_the_shaft_and_arrowhead_in_route_space() {
     // Pinned v0.10.0 d2scenebuild.TestConnectionPulsePaintsShaftAndArrowheadOnce.
     let d = diagram(serde_json::json!({

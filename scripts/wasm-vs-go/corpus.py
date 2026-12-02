@@ -176,4 +176,18 @@ classes: {
                      source="a.shape: sequence_diagram\nn.near: top-left\n",
                      options={"layout": "dagre", "themeID": 0, "sketch": False,
                               "pad": 20}))
+    # TestCaptionsShareOneLowerThird in d2lib/annotation_transitions_test.go,
+    # with no tween duration to isolate board inheritance.
+    jobs.append(dict(name="fixed:step-caption-inheritance", mutation="original",
+                     source="""a -> b
+steps: {
+  one: {annotation: Short board.}
+  two: {b -> c -> d -> e; annotation: Tall board.}
+  three: {a.annotation: no caption here}
+}
+""",
+                     options={"layout": "dagre", "pad": 0, "target": "steps.three"}))
+    jobs.append(dict(name="fixed:source-animation-progress-options", mutation="original",
+                     source='vars.d2-config: {animate-progress: false; animate-progress-color: "#abc"}\na -> b\n',
+                     options={"layout": "dagre", "animateProgressColor": ""}))
     print(json.dumps(jobs, ensure_ascii=False))

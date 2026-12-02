@@ -314,7 +314,11 @@ pub(crate) fn write_font_css(
             let mono_class = class.starts_with("text-mono");
             let custom = family == if mono_class { "customMono" } else { "custom" };
             let custom_subset = if custom {
-                custom_fonts.get_encoded_subset(mono_class, style, chosen)?
+                if compact {
+                    custom_fonts.get_svg_encoded_subset(mono_class, style, chosen)?
+                } else {
+                    custom_fonts.get_encoded_subset(mono_class, style, chosen)?
+                }
             } else {
                 None
             };

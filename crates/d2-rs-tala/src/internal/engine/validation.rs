@@ -326,7 +326,7 @@ fn validate_inner(graph: &Graph, require_position: bool) -> Result<(), LayoutErr
                     .as_ref()
                     .and_then(|a| a.shape.as_deref())
                     .map_or(node.shape == d2_rs_core::ShapeKind::SqlTable, |s| {
-                        s == b"sql_table"
+                        s == b"sql-table"
                     });
                 if !exact_table_shape {
                     return Err(LayoutError::D2AttributeValidation(format!(

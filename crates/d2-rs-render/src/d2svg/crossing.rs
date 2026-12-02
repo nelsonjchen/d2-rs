@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Port of D2 v0.10.1 d2renderers/d2svg/connection_crossings.go:
 // planCrossings, writeCrossings and canClip. Gap discovery stays in
-// connection/crossings.rs. Sequence lifeline label gaps are not on the
-// target yet, so this is the empty-labelGaps path.
+// connection/crossings.rs and sequence.rs.
 
 use std::fmt::Write as _;
 
@@ -22,6 +21,7 @@ pub(crate) struct CrossingEffect {
     pub(crate) mask: bool,
     /// The crossing mask covers the board, so the empty board mask is omitted.
     pub(crate) replaces_empty_mask: bool,
+    label_gaps: Vec<super::sequence::LabelGap>,
 }
 
 #[derive(Clone, Copy)]
@@ -32,13 +32,14 @@ pub(crate) struct Viewport {
     pub(crate) height: i64,
 }
 
-pub(crate) fn plan_crossings(
+pub(super) fn plan_crossings(
     viewport: Viewport,
     board_id: &str,
     crossings: &[Vec<ConnectionGap>],
     connections: &[TargetConnection],
     shapes: &[TargetShape],
     frame: bool,
+    mut label_gaps: Vec<Vec<super::sequence::LabelGap>>,
 ) -> Vec<Option<CrossingEffect>> {
     let default_styles = super::stylesheet::uses_default_stylesheet();
     let mut elements = 0usize;
@@ -52,7 +53,7 @@ pub(crate) fn plan_crossings(
             .get(i)
             .is_some_and(|connection| connection.animated);
     }
-    if elements == 0 {
+    if elements == 0 && label_gaps.iter().all(Vec::is_empty) {
         return Vec::new();
     }
     let use_clips = default_styles && (animated || elements > STATIC_CROSSING_MASK_ELEMENTS);
@@ -63,7 +64,11 @@ pub(crate) fn plan_crossings(
             .any(|connection| has_label(connection) || has_static_icon(connection));
     let mut effects = vec![None; connections.len().max(crossings.len())];
     for (i, gaps) in crossings.iter().enumerate() {
-        if gaps.is_empty() {
+        let label_gaps = label_gaps
+            .get_mut(i)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        if gaps.is_empty() && label_gaps.is_empty() {
             continue;
         }
         let id = if default_styles {
@@ -73,8 +78,9 @@ pub(crate) fn plan_crossings(
         };
         effects[i] = Some(CrossingEffect {
             id,
-            mask: !use_clips || !viewport.can_clip(gaps),
+            mask: !label_gaps.is_empty() || !use_clips || !viewport.can_clip(gaps),
             replaces_empty_mask: empty_mask,
+            label_gaps,
         });
     }
     effects
@@ -125,6 +131,21 @@ pub(crate) fn write_crossings(
                     format_float(gap.radius)
                 )
                 .unwrap();
+            }
+            for gap in &effect.label_gaps {
+                write!(
+                    buf,
+                    r#"<rect x="{}" y="{}" width="{}" height="{}" fill="black""#,
+                    format_float(gap.x),
+                    format_float(gap.y),
+                    format_float(gap.width),
+                    format_float(gap.height)
+                )
+                .unwrap();
+                if gap.opacity != 1.0 {
+                    write!(buf, r#" opacity="{}""#, format_float(gap.opacity)).unwrap();
+                }
+                buf.push_str("/>");
             }
             buf.push_str("</mask>");
             continue;
@@ -227,7 +248,7 @@ fn has_border_label(shape: &TargetShape) -> bool {
 }
 
 fn has_label(connection: &TargetConnection) -> bool {
-    !connection.label.is_empty()
+    !connection.label.is_empty() || connection.sequence_number > 0
 }
 
 fn has_static_icon(connection: &TargetConnection) -> bool {
@@ -293,6 +314,7 @@ mod tests {
                 &connections,
                 &[],
                 false,
+                Vec::new(),
             );
             let effect = effects[0].as_ref().unwrap_or_else(|| panic!("{name}"));
             assert_eq!(effect.mask, want_mask, "{name}");
@@ -343,6 +365,7 @@ mod tests {
             &[labeled],
             &[],
             false,
+            Vec::new(),
         );
         let effect = effects[0].as_ref().unwrap();
         assert!(!effect.replaces_empty_mask);

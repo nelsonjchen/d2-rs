@@ -1,0 +1,273 @@
+[
+  {
+    "name": "TestChronologyAndAfterGap",
+    "source": "shape: sequence-diagram\na -> b: first {vertical-gap: 0}; b -> c: simultaneous; a.n: Note {shape: page}; c -> a: last"
+  },
+  {
+    "name": "TestExplicitGapOverridesAutomaticOverlap",
+    "source": "shape: sequence-diagram\na -> b: one {vertical-gap: 13}; b -> a: two"
+  },
+  {
+    "name": "TestCompactHeadersAndMessageRows",
+    "source": "shape: sequence-diagram\na: API\nb: \"Long\\nparticipant\"\nc: Wide {width: 135}\nd: Tall {height: 71}\na -> b: Read\nb -> c\nc -> d: Write\nd -> a: \"Two\\nlines\"\n"
+  },
+  {
+    "name": "TestMixedSharedRowReservesTallestEvent",
+    "source": "shape: sequence-diagram\nvars: {together: 0}\nclasses: {simultaneous: {vertical-gap: ${together}}}\na; b; c; d; e; f\nf.vertical-gap: 1\na -> b: Before\na.note: Make key {shape: page; class: simultaneous}\nb.ready: Ready {shape: diamond; height: 240; vertical-gap: 0}\nc.again: {shape: actor; vertical-gap: 0}\nd -> e: Exchange {vertical-gap: 0}\nf.again: {shape: actor}\ne -> f: After"
+  },
+  {
+    "name": "TestEventGapAndSelfMessageReturn",
+    "source": "shape: sequence-diagram\na -> a: Work {vertical-gap: 0}\nb.note: Done {shape: page; vertical-gap: 19}\nb -> c: Report"
+  },
+  {
+    "name": "TestSelfMessagesNestedSpansAndNotes",
+    "source": "shape: sequence-diagram\na -> b.work: request\n b.work: Processing {label.near: top-right}\n b.work.inner -> b.work.inner: self\n b.note: A rather wide explanatory note {shape: page}\n b.work.inner -> a: reply\n unused: {span}\n "
+  },
+  {
+    "name": "TestGroupsMirrorsAndIdentity",
+    "source": "shape: sequence-diagram\nshape.mirrored: true\n participants: {shape: actor-group; a; b}\n exchange: {shape: edge-group; participants.a -> participants.b: start; nested: {shape: edge-group; participants.b -> participants.a: done}}\n participants.a.again: {shape: actor}\n empty: {shape: edge-group}\n "
+  },
+  {
+    "name": "TestCheckpointRepeatsEveryParticipantOnOneRow",
+    "source": "shape: sequence-diagram\nshape.numbered: true\nshape.mirrored: true\nteam: {shape: actor-group; a: Alice {shape: person}; db: Database {shape: sql-table; id: int}}\nteam.a.phase: {shape: actor}\nteam.a -> team.db: First\ndecision: {shape: edge-group {branched: true}; yes: {phase: {shape: sequence-diagram-checkpoint}}}\nteam.db -> audit: Second"
+  },
+  {
+    "name": "TestWideParticipantGroupsDoNotOverlap",
+    "source": "shape: sequence-diagram\nproducers: A very wide participant group name {shape: actor-group; inner: {shape: actor-group; a}}\n consumers: Another wide participant group name {shape: actor-group; inner: {shape: actor-group; b}}\n producers.inner.a -> consumers.inner.b: message"
+  },
+  {
+    "name": "TestQuotedMirrorIdentity",
+    "source": "shape: sequence-diagram\nshape.mirrored: true\n \"a.b\" -> \"with spaces\": message"
+  },
+  {
+    "name": "TestNestedSpanLabelsStayBelowHeaders",
+    "source": "shape: sequence-diagram\na; b\n a.outer: Outer activation {label.near: top-right}\n a.outer.inner: Inner activation {label.near: top-right}\n b -> a.outer.inner: Start"
+  },
+  {
+    "name": "TestEmptyGroupOccupiesItsTextualTime",
+    "source": "shape: sequence-diagram\na -> b: before\n empty: {shape: edge-group}\n a.note: Note {shape: page}\n b -> a: after"
+  },
+  {
+    "name": "TestSelfMessageTravelsOutsideWideActivation",
+    "source": "shape: sequence-diagram\na.work: A deliberately wide activation label {label.near: top-right}\n a.work -> a.work: Recurse"
+  },
+  {
+    "name": "TestUndeclaredActorsFollowEndpointOrderWithinGroup",
+    "source": "shape: sequence-diagram\nrequest: {\n shape: edge-group\n client -> server: Request\n processing: {shape: edge-group; server.work -> database.query: Read}\n }"
+  },
+  {
+    "name": "TestDefaultMessageAndActivationLabels",
+    "source": "shape: sequence-diagram\na -> b.work: request\nb.work: A long activation label\nb.work -> b.work: validate\nb.work -> a: reply\na -> b: on shaft {label.near: center-center}"
+  },
+  {
+    "name": "TestInsideNestedSpanLabelIsVisibleAboveEvents",
+    "source": "shape: sequence-diagram\nclient -> server.work: Start\n server.work: Processing {label.near: top-right}\n server.work.inner: Transaction {label.near: top-left}\n server.work.inner -> server.work.inner: Validate\n server.status: Waiting {shape: page}\n server.checkpoint: Checkpoint {shape: diamond}\n server.work.inner -> client: Finished"
+  },
+  {
+    "name": "TestMirroredSQLTableRecreatesChildMap",
+    "source": "shape: sequence-diagram\nshape.mirrored: true\n a: {shape: sql-table; id: int}\n a -> b"
+  },
+  {
+    "name": "TestMessageLabelNear",
+    "source": "shape: sequence-diagram\na; b\nvars: {place: outside-top-center}\nframe: {\n  shape: edge-group\n  a -> b: request {label.near: ${place}; style.stroke-width: 12}\n  b -> a: reply with a long label anchored toward the left end of the arrow {label.near: outside-top-left}\n  b -> b: self above {label.near: outside-top-center}\n  b -> b: self below {label.near: outside-bottom-center}\n  a -> b: last\n}\nframe.(a -> b)[1].label.near: center-right\n"
+  },
+  {
+    "name": "TestSharedRowsStayInsideTheirBranch",
+    "source": "shape: sequence-diagram\na; b; c\nc.before: Previous {shape: page; height: 100; vertical-gap: 0}\nframe: {shape: edge-group {branched: true}\n  yes: {a -> b: Yes {vertical-gap: 0}; c.yes: OK {shape: page; height: 100; vertical-gap: 0}}\n  no: {a -> b: No {vertical-gap: 0}; c.no: Retry {shape: page; height: 100; vertical-gap: 0}}\n}\nc.after: Next {shape: page; height: 100}"
+  },
+  {
+    "name": "TestWideActivationKeepsMessageDirectionAndLabelSpace",
+    "source": "shape: sequence-diagram\na; b\na.work: {width: 600}\nb.task: {width: 420}\na.work -> b.task: request\nb.task -> a.work: a return with a very long label anchored to the left {label.near: outside-top-left}"
+  },
+  {
+    "name": "TestZeroGapClearsNestedFrameBoundaries",
+    "source": "shape: sequence-diagram\na; b\na.pre: Before {shape: page; height: 150; vertical-gap: 0}\nframe: F {shape: edge-group; inner: {shape: edge-group; a -> b: request {vertical-gap: 0}}}\na.post: After {shape: page; height: 150}"
+  },
+  {
+    "name": "TestEmptyActorGroupsGetOwnColumns",
+    "source": "shape: sequence-diagram\nfirst: {shape: actor-group}\na; nested: {shape: actor-group; blank: {shape: actor-group}}; b\na -> b"
+  },
+  {
+    "name": "TestArrowheadCaptionsStayInFrameAndClearAdjacentRows",
+    "source": "shape: sequence-diagram\na; b\nframe: F {shape: edge-group\na -> b: request {label.near: outside-top-left; source-arrowhead: A long description on the source side; target-arrowhead: An equally long destination caption}\nb -> a: reply {target-arrowhead: return caption}\na -> a: self {source-arrowhead: outgoing caption; target-arrowhead: returning caption}\n}"
+  },
+  {
+    "name": "TestSequenceSpreadUsesTimelineOccurrence",
+    "source": "shape: sequence-diagram\n\nshape.numbered: true\nvars: {retry: {c -> a: Retry; a.pause: Pause {shape: page}}}\na -> b: First\n...${retry}\nb -> c: Last\n"
+  },
+  {
+    "name": "TestFixedHeightActivationClearsLaterRows",
+    "source": "shape: sequence-diagram\na; b\na.outer.inner: {height: 450}\na.outer -> a.outer.inner: start\na.outer.inner -> b: finish\na.note: Follow-up {shape: page}"
+  },
+  {
+    "name": "TestBranchStyleOverridesKeepNoteInDeclaringFrame",
+    "source": "shape: sequence-diagram\na; b; c\nouter: {shape: edge-group {branched: true}\n one: {a.note: Remember {shape: page}; a -> b: First}\n two: {b -> c: Second; a.note.style.fill: yellow; a -> b: Third}\n}"
+  },
+  {
+    "name": "TestFrameCaptionOverlaysActiveBarAndEmptyBranchUsesSiblingLanes",
+    "source": "shape: sequence-diagram\na: Client; b: Service; c; d\na.work: Processing\nc -> a.work: start\ncheck: Retry on failure {shape: edge-group {branched: true}\n yes: Approved {a.work -> b: retry}\n no: No {}\n}\nreference: X {shape: edge-group; a.work -> b: retry}\na.work -> c: done"
+  },
+  {
+    "name": "TestNoteClearsActivationAndNeighbor",
+    "source": "shape: sequence-diagram\na; b; c\na -> b.work: start\nb.work: Working\nb.n: A long note beside the active span {shape: page; vertical-gap: 0}\nc.n: Also a note {shape: page}\nb.work -> a: end"
+  },
+  {
+    "name": "TestNestedFramesUseThemeFillsAndVisibleLifelines",
+    "source": "shape: sequence-diagram\na\ngroup: {shape: actor-group; b}\nf: {shape: edge-group; nested: {shape: edge-group; a -> group.b: x}}\ngroup.b.event: done {shape: diamond}"
+  },
+  {
+    "name": "TestNestedFrameFitsLongBranchGuards-first",
+    "source": "shape: sequence-diagram\na; b\nouter: {shape: edge-group\n  inner: Retry {shape: edge-group {branched: true}\n    first: Yes {a -> b}\n    second: No {b -> a}\n  }\n}\nouter.inner.first.label: The customer has requested another verification attempt"
+  },
+  {
+    "name": "TestNestedFrameFitsLongBranchGuards-second",
+    "source": "shape: sequence-diagram\na; b\nouter: {shape: edge-group\n  inner: Retry {shape: edge-group {branched: true}\n    first: Yes {a -> b}\n    second: No {b -> a}\n  }\n}\nouter.inner.second.label: The customer has requested another verification attempt"
+  },
+  {
+    "name": "TestFrameGap-empty",
+    "source": "shape: sequence-diagram\na; b\ng: {shape: edge-group; vertical-gap: 83; }\na.n: after {shape: page}"
+  },
+  {
+    "name": "TestFrameGap-message",
+    "source": "shape: sequence-diagram\na; b\ng: {shape: edge-group; vertical-gap: 83; a -> b: inside}\na.n: after {shape: page}"
+  },
+  {
+    "name": "TestFrameGap-blank",
+    "source": "shape: sequence-diagram\n"
+  },
+  {
+    "name": "TestFrameGap-empty-group",
+    "source": "shape: sequence-diagram\ng: {shape: edge-group}"
+  },
+  {
+    "name": "TestFrameGap-empty-branch",
+    "source": "shape: sequence-diagram\ng: {shape: edge-group {branched: true}; empty: {}}"
+  },
+  {
+    "name": "TestImportedTimelineUsesImportSite",
+    "source": "shape: sequence-diagram\nfirst; a; b\na -> b: before\n...@part\nc -> a: after",
+    "files": {
+      "part.d2": "a.note: Imported note {shape: page}\n b -> c: imported"
+    }
+  },
+  {
+    "name": "TestCheckpointWithoutParticipants-bare",
+    "source": "shape: sequence-diagram\ncheckpoint: {shape: sequence-diagram-checkpoint}"
+  },
+  {
+    "name": "TestCheckpointWithoutParticipants-branched",
+    "source": "shape: sequence-diagram\nf: {shape: edge-group {branched: true}; guard: {checkpoint: {shape: sequence-diagram-checkpoint}}}"
+  },
+  {
+    "name": "TestRepeatedStructuredActor-script",
+    "source": "shape: sequence-diagram\na: {shape: class}\na.again: {shape: actor}"
+  },
+  {
+    "name": "TestCodeBlockFitsPageNote",
+    "source": "shape: sequence-diagram\na.n: |json\n  {\n    \"id\": 42,\n    \"items\": [1, 2]\n  }\n| {shape: page}"
+  },
+  {
+    "name": "icon-default",
+    "source": "shape: sequence-diagram\na: Client {icon: ./x.png}\nb: Service\na -> b: hello"
+  },
+  {
+    "name": "icon-outside",
+    "source": "shape: sequence-diagram\na: Client {\n  icon: ./x.png\n  icon.near: outside-left-center\n}\nb\na -> b: hello"
+  },
+  {
+    "name": "icon-inside",
+    "source": "shape: sequence-diagram\na: Client {\n  icon: ./x.png\n  icon.near: top-center\n}\nb\na -> b: hello"
+  },
+  {
+    "name": "icon-mirror",
+    "source": "shape: sequence-diagram\nshape.mirrored: true\na: Client {icon: ./x.png}\nb\na -> b"
+  },
+  {
+    "name": "icon-image",
+    "source": "shape: sequence-diagram\na: Shot {shape: image; icon: ./x.png}\nb\na -> b"
+  },
+  {
+    "name": "icon-person",
+    "source": "shape: sequence-diagram\na: {shape: person; icon: ./x.png}\nb\na -> b"
+  },
+  {
+    "name": "icon-outside-bottom",
+    "source": "shape: sequence-diagram\na: Client {\n  icon: ./x.png\n  icon.near: outside-bottom-center\n}\nb\na -> b"
+  },
+  {
+    "name": "icon-outside-right",
+    "source": "shape: sequence-diagram\na: Client {\n  icon: ./x.png\n  icon.near: outside-right-center\n}\nb\na -> b"
+  },
+  {
+    "name": "icon-inside-left",
+    "source": "shape: sequence-diagram\na: Client {\n  icon: ./x.png\n  icon.near: center-left\n}\nb\na -> b"
+  },
+  {
+    "name": "icon-repeat",
+    "source": "shape: sequence-diagram\na: {icon: https://icons.terrastruct.com/essentials/004-picture.svg; icon.near: outside-left-center}\nb\na.again: {shape: actor}\na -> b: later"
+  },
+  {
+    "name": "dee-repeat",
+    "source": "shape: sequence-diagram\na: {style.3d: true}\nb\na.again: {shape: actor}\na -> b: later"
+  },
+  {
+    "name": "multi-repeat",
+    "source": "shape: sequence-diagram\na: {style.multiple: true}\nb\na.again: {shape: actor}\na -> b: later"
+  },
+  {
+    "name": "stroke-repeat",
+    "source": "shape: sequence-diagram\na: {style.stroke: \"#f00\"; style.stroke-dash: 4}\nb\na.again: {shape: actor}\na -> b: later"
+  },
+  {
+    "name": "person-repeat",
+    "source": "shape: sequence-diagram\na: Alice {shape: person; icon: https://icons.terrastruct.com/essentials/004-picture.svg}\nb\na.again: {shape: actor}\na -> b: later"
+  },
+  {
+    "name": "attr-repeat",
+    "source": "shape: sequence-diagram\na: Wide {width: 180; height: 50; horizontal-gap: 40; vertical-gap: 3}\nb\na.again: {shape: actor; vertical-gap: 9; width: 20}\na -> b: later"
+  },
+  {
+    "name": "mirror-attr",
+    "source": "shape: sequence-diagram\nshape.mirrored: true\na: Wide {width: 180; style.3d: true; style.stroke: \"#0f0\"}\nb\na -> b"
+  },
+  {
+    "name": "unfilled-triangle",
+    "source": "shape: sequence-diagram\na -> b: msg {\n  target-arrowhead: {label: dst; shape: triangle; style.filled: false}\n}\n"
+  },
+  {
+    "name": "diamond-filled",
+    "source": "shape: sequence-diagram\na -> b: x {target-arrowhead: {shape: diamond; style.filled: true; label: D}}\n"
+  },
+  {
+    "name": "width-zero",
+    "source": "shape: sequence-diagram\na: {width: 0; height: 0}\na -> b\n"
+  },
+  {
+    "name": "src-arrow-only",
+    "source": "shape: sequence-diagram\na <- b: back {target-arrowhead.label: here}\n"
+  },
+  {
+    "name": "default-unfilled",
+    "source": "shape: sequence-diagram\na -> b: msg {target-arrowhead: {label: dst; style.filled: false}}\n"
+  },
+  {
+    "name": "both-ends-mixed",
+    "source": "shape: sequence-diagram\na -> b: msg {\n  source-arrowhead: {label: src; shape: diamond}\n  target-arrowhead: {label: dst; shape: triangle; style.filled: false}\n}\n"
+  },
+  {
+    "name": "hex-actor",
+    "source": "shape: sequence-diagram\na: Hex {shape: hexagon; style.3d: true}\nb: Box {style.3d: true}\na.again: {shape: actor}\na -> b: go"
+  },
+  {
+    "name": "hex-both",
+    "source": "shape: sequence-diagram\na.e: Both {shape: hexagon; style.3d: true; style.multiple: true}\nb.e: Multi {shape: rectangle; style.multiple: true}\na -> b: go"
+  },
+  {
+    "name": "hex-actor-label",
+    "source": "shape: sequence-diagram\na: WideHexName {shape: hexagon; style.3d: true; label.near: outside-top-center}\nb\na -> b: hi"
+  },
+  {
+    "name": "event-shapes",
+    "source": "shape: sequence-diagram\na.e1: {shape: diamond}\na.e2: {shape: hexagon; style.3d: true}\na.e3: {shape: oval}\na.e4: {shape: cloud}\na.e5: {shape: callout}\na.e6: {shape: queue}\na.e7: {shape: step}\na.e8: {shape: stored-data}\nb\na -> b: after"
+  }
+]

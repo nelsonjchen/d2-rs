@@ -345,6 +345,7 @@ mod tests {
                 synthetic_root: None,
                 route_curves: Default::default(),
                 sequence_lifelines: Vec::new(),
+                sequence_v2: Default::default(),
                 boxes: BTreeMap::new(),
                 routes: BTreeMap::new(),
                 edge_labels: BTreeMap::new(),
@@ -367,7 +368,9 @@ mod tests {
                         height: n["H"].as_f64().unwrap(),
                     },
                 );
-                node.shape = serde_json::from_value(n["Shape"].clone()).unwrap();
+                // The fixture authors raw d2graph.Object.Shape values.
+                node.shape =
+                    d2_rs_core::ShapeKind::from_d2_graph_shape(n["Shape"].as_str().unwrap());
                 node.is_3d = n["ThreeD"].as_bool().unwrap();
                 node.is_multiple = n["Multiple"].as_bool().unwrap();
                 let size = node.size;

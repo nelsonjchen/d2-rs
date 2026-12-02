@@ -223,23 +223,26 @@ fn add_legend_shape_animation(n: &mut Node) {
         duration: 1_000_000_000,
         repeat: true,
         phase: 0,
-        keyframes: Some(vec![
-            Keyframe {
-                offset: 0.0,
-                value: shadow_value(transparent),
-                easing: linear(),
-            },
-            Keyframe {
-                offset: 0.5,
-                value: shadow_value(middle),
-                easing: linear(),
-            },
-            Keyframe {
-                offset: 1.0,
-                value: shadow_value(transparent),
-                ..Default::default()
-            },
-        ]),
+        keyframes: Some(
+            vec![
+                Keyframe {
+                    offset: 0.0,
+                    value: shadow_value(transparent),
+                    easing: linear(),
+                },
+                Keyframe {
+                    offset: 0.5,
+                    value: shadow_value(middle),
+                    easing: linear(),
+                },
+                Keyframe {
+                    offset: 1.0,
+                    value: shadow_value(transparent),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+        ),
     };
     n.animations.get_or_insert_with(Vec::new).extend([
         Track {
@@ -249,23 +252,26 @@ fn add_legend_shape_animation(n: &mut Node) {
             duration: 1_000_000_000,
             repeat: true,
             phase: 0,
-            keyframes: Some(vec![
-                Keyframe {
-                    offset: 0.0,
-                    value: transform_value(Matrix::identity()),
-                    easing: linear(),
-                },
-                Keyframe {
-                    offset: 0.5,
-                    value: transform_value(Matrix::translate(0.0, -4.0)),
-                    easing: linear(),
-                },
-                Keyframe {
-                    offset: 1.0,
-                    value: transform_value(Matrix::identity()),
-                    ..Default::default()
-                },
-            ]),
+            keyframes: Some(
+                vec![
+                    Keyframe {
+                        offset: 0.0,
+                        value: transform_value(Matrix::identity()),
+                        easing: linear(),
+                    },
+                    Keyframe {
+                        offset: 0.5,
+                        value: transform_value(Matrix::translate(0.0, -4.0)),
+                        easing: linear(),
+                    },
+                    Keyframe {
+                        offset: 1.0,
+                        value: transform_value(Matrix::identity()),
+                        ..Default::default()
+                    },
+                ]
+                .into(),
+            ),
         },
         shadow_track(
             0,

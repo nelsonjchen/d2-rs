@@ -242,7 +242,7 @@ fn field_label(compiler: &Compiler, field: NodeId) -> String {
 
 // SequenceEndpointOnly: every reference is an edge endpoint, not a declaration
 // of the field itself. Such a field beside a branch is not a branch.
-fn endpoint_only(compiler: &Compiler, field: NodeId) -> bool {
+pub(super) fn endpoint_only(compiler: &Compiler, field: NodeId) -> bool {
     let IrNode::Field(node) = compiler.arena.node(field) else {
         return false;
     };

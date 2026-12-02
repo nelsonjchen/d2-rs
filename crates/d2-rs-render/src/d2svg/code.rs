@@ -219,9 +219,14 @@ pub(crate) fn shape_code(
         )
         .unwrap();
         let mut rect = ThemableElement::new("rect", theme);
-        rect.width = s.width as f64;
-        rect.height = s.height as f64;
-        rect.stroke.clone_from(&s.stroke);
+        if s.sequence_role == "note" {
+            rect.width = b.width;
+            rect.height = b.height;
+        } else {
+            rect.width = s.width as f64;
+            rect.height = s.height as f64;
+            rect.stroke.clone_from(&s.stroke);
+        }
         rect.class_name = "shape".into();
         rect.style = format!(
             "fill:{};stroke-width:{};",

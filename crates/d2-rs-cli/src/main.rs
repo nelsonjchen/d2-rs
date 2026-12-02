@@ -3834,6 +3834,7 @@ fn render_source_partial_with_board_targets(
             source_config,
         )
     })?;
+    finish_compile_progress();
     let unbundled = d2_rs_render::render_d2svg_with_source_config(
         &graph,
         &result,
@@ -4194,7 +4195,7 @@ fn render_source_png_with_links(
     input: &[u8],
     args: &[String],
     frame_budget: &mut d2_rs_export::PagedFrameBudget,
-    page_fill: bool,
+    last_board: bool,
 ) -> Result<
     (
         Vec<u8>,
@@ -4207,7 +4208,8 @@ fn render_source_png_with_links(
         input,
         args,
         frame_budget,
-        page_fill,
+        false,
+        last_board,
         d2_rs_export::render_paged_png_with_links,
     )
 }
@@ -4218,6 +4220,7 @@ fn render_source_pdf_page_with_links(
     input: &[u8],
     args: &[String],
     frame_budget: &mut d2_rs_export::PagedFrameBudget,
+    last_board: bool,
 ) -> Result<
     (
         d2_rs_export::PdfPage,
@@ -4231,6 +4234,7 @@ fn render_source_pdf_page_with_links(
         args,
         frame_budget,
         true,
+        last_board,
         d2_rs_export::render_paged_pdf_page_with_links,
     )
 }
@@ -4242,6 +4246,7 @@ fn render_source_paged_frame_with_links<T>(
     args: &[String],
     frame_budget: &mut d2_rs_export::PagedFrameBudget,
     page_fill: bool,
+    last_board: bool,
     render_frame: d2_rs_export::PagedFrameRenderer<T>,
 ) -> Result<(T, Vec<d2_rs_export::DocumentLinkMetadata>, Option<[u8; 3]>), String> {
     let _bundle = bundle_requested(args)?;
@@ -4267,6 +4272,9 @@ fn render_source_paged_frame_with_links<T>(
     let (target_root_label, include_config_in_hash) = target_metadata?;
     render_options.target_root_label = target_root_label;
     render_options.include_config_in_hash = include_config_in_hash;
+    if last_board {
+        finish_compile_progress();
+    }
     // Documents are self-contained. Match the existing raster path by
     // resolving local and remote assets even when SVG bundling was explicitly disabled.
     raster_asset::load_into_options(&source_args, &graph, &styles, &mut render_options, None)?;
@@ -4417,6 +4425,7 @@ fn render_source_format_with_pptx_properties(
     let (target_root_label, include_config_in_hash) = target_metadata?;
     render_options.target_root_label = target_root_label;
     render_options.include_config_in_hash = include_config_in_hash;
+    finish_compile_progress();
     if let (ExportFormat::Gif, Some(interval_ms)) = (format, gif_interval_ms) {
         d2_rs_export::admit_gif_frames_per_board(interval_ms).map_err(|error| error.to_string())?;
     }
@@ -4635,6 +4644,7 @@ fn render_source_animated_gif(
         layout: (graph, result, labels, styles),
         ..
     } = source_render_layout_with_theme(input, &source_args, render_options.theme_id, sketch)?;
+    finish_compile_progress();
     d2_rs_export::admit_gif_frames_per_board(interval_ms).map_err(|error| error.to_string())?;
     // GIF is a self-contained raster package, so local and remote assets must be
     // resolved even when the caller disabled SVG bundling.
@@ -5658,6 +5668,7 @@ fn run_multiboard_document(
             })
             .collect::<Vec<_>>();
         let mut frame_budget = d2_rs_export::PagedFrameBudget::new(targets.len());
+        let num_boards = targets.len();
         for target in targets {
             let mut render_args = source_path_args(input_path);
             render_args.push(format!("--ascii-mode={ascii_mode}"));
@@ -5693,9 +5704,13 @@ fn run_multiboard_document(
             }
             render_args.extend(source_adapter_args.iter().cloned());
             render_args.push(format!("--target={target}"));
-            let (slide, links, _) =
-                render_source_png_with_links(input, &render_args, &mut frame_budget, false)
-                    .map_err(|error| format_scene_error(ExportFormat::Pptx, slides.len(), error))?;
+            let (slide, links, _) = render_source_png_with_links(
+                input,
+                &render_args,
+                &mut frame_budget,
+                slides.len() + 1 == num_boards,
+            )
+            .map_err(|error| format_scene_error(ExportFormat::Pptx, slides.len(), error))?;
             slides.push(slide);
             slide_links.push(links);
         }
@@ -5820,6 +5835,7 @@ fn run_multiboard_document(
             })
             .collect::<Vec<_>>();
         let mut frame_budget = d2_rs_export::PagedFrameBudget::new(targets.len());
+        let num_boards = targets.len();
         for target in targets {
             let mut render_args = source_path_args(input_path);
             render_args.push(format!("--ascii-mode={ascii_mode}"));
@@ -5855,9 +5871,13 @@ fn run_multiboard_document(
             }
             render_args.extend(source_adapter_args.iter().cloned());
             render_args.push(format!("--target={target}"));
-            let (page, links, fill) =
-                render_source_pdf_page_with_links(input, &render_args, &mut frame_budget)
-                    .map_err(|error| format_scene_error(ExportFormat::Pdf, pages.len(), error))?;
+            let (page, links, fill) = render_source_pdf_page_with_links(
+                input,
+                &render_args,
+                &mut frame_budget,
+                pages.len() + 1 == num_boards,
+            )
+            .map_err(|error| format_scene_error(ExportFormat::Pdf, pages.len(), error))?;
             pages.push(page);
             page_fills.push(fill.unwrap_or([255; 3]));
             page_links.push(links);
@@ -6410,6 +6430,7 @@ fn run_multiboard_document(
         let sketch = hydrate_render_sketch(input, &source_args, sketch_explicit)?;
         source_render_layout_with_theme(input, &source_args, theme, sketch)?.target_metadata?;
     }
+    finish_compile_progress();
     // main.go skips the workspace for stdout. planBoardOutput then appends a
     // named recursive target before testing for stdout (board_output.go:159),
     // so these boards are ordinary extensionless files below the literal '-'.
@@ -8266,10 +8287,6 @@ thread_local! {
     /// The running document's compile ticker: d2cli.compile's `cancel`.
     static ACTIVE_COMPILE_PROGRESS: std::cell::RefCell<Option<CompileProgress>> =
         const { std::cell::RefCell::new(None) };
-    /// Whether the ticker was still running when a path began rendering.
-    #[cfg(test)]
-    static RENDER_STARTED_WITH_PROGRESS: std::cell::Cell<Option<bool>> =
-        const { std::cell::Cell::new(None) };
 }
 
 /// Owns the document's ticker for the thread compiling it and stops it on
@@ -8290,24 +8307,11 @@ impl Drop for ActiveCompileProgress {
     }
 }
 
-/// d2cli/main.go:548 calls `cancel()` once d2lib.Compile and the option checks
-/// return, so rendering and encoding never report "compiling & running layout
-/// algorithms". Stops and joins the ticker; later calls do nothing.
+/// d2cli/main.go:712 cancels the ticker after d2lib.Compile and option
+/// resolution. Stop and join it once the last required layout is ready.
 fn finish_compile_progress() {
     let progress = ACTIVE_COMPILE_PROGRESS.with(|active| active.borrow_mut().take());
     drop(progress);
-}
-
-/// A path whose boards are all laid out starts rendering: the compile phase
-/// and its ticker end here.
-#[cfg(test)]
-fn begin_render() {
-    finish_compile_progress();
-    RENDER_STARTED_WITH_PROGRESS.with(|started| {
-        started.set(Some(
-            ACTIVE_COMPILE_PROGRESS.with(|active| active.borrow().is_some()),
-        ))
-    });
 }
 
 /// imgbundler.BundleWithResolver's returned error: the worker context's
@@ -8543,8 +8547,9 @@ fn collect_validation_errors(
             return Ok((errors, Vec::new()));
         }
     }
+    let ast = Shared::new(parsed.map);
     let (compiler, root) = compile_ir_with_native_imports(
-        Shared::new(parsed.map),
+        ast.clone(),
         compiler::CompileOptions {
             import_opener: Some(filesystem_import_opener()),
             ..Default::default()
@@ -8572,12 +8577,16 @@ fn collect_validation_errors(
             .to_owned(),
     };
     match compiler.validate_graph_materialization(root) {
-        Ok(()) => Ok((
-            Vec::new(),
-            visible_source_warnings(&compiler)
+        Ok(()) => {
+            let grid_warnings = compiler
+                .grid_gap_warnings(root, &ast)
+                .map_err(|error| error.to_string())?;
+            let warnings = visible_source_warnings(&compiler)
+                .chain(&grid_warnings)
                 .map(warning_diagnostic)
-                .collect(),
-        )),
+                .collect();
+            Ok((Vec::new(), warnings))
+        }
         Err(compiler::GraphCompileError::InvalidAttributes(errors)) => {
             // emitWarnings with graph errors keeps only facts established by
             // the compiled IR and authored literals, minus warnings whose
@@ -9567,7 +9576,7 @@ mod tests {
     }
 
     #[test]
-    fn finishing_the_compile_phase_stops_the_progress_ticker() {
+    fn final_pdf_page_stops_compile_progress_before_rendering() {
         let (send, receive) = std::sync::mpsc::channel();
         let guard = ActiveCompileProgress::start(CompileProgress::start_with(
             std::time::Duration::from_millis(1),
@@ -9580,14 +9589,28 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(1))
                 .is_ok()
         );
-        begin_render();
+        let input = b"a -> b\n";
+        let mut budget = d2_rs_export::PagedFrameBudget::new(2);
+        render_source_pdf_page_with_links(input, &[], &mut budget, false).unwrap();
+        assert!(ACTIVE_COMPILE_PROGRESS.with(|active| active.borrow().is_some()));
+        render_source_paged_frame_with_links(
+            input,
+            &[],
+            &mut budget,
+            true,
+            true,
+            |_, _, _, _, _, _, _, _| {
+                assert!(ACTIVE_COMPILE_PROGRESS.with(|active| active.borrow().is_none()));
+                Ok(((), Vec::new()))
+            },
+        )
+        .unwrap();
         while receive.try_recv().is_ok() {}
         assert!(
             receive
                 .recv_timeout(std::time::Duration::from_millis(20))
                 .is_err()
         );
-        assert_eq!(RENDER_STARTED_WITH_PROGRESS.with(|s| s.get()), Some(false));
         drop(guard);
     }
 
@@ -10074,12 +10097,18 @@ mod tests {
 
     #[test]
     fn svg_embeds_custom_faces_without_leaking_into_later_renders() {
-        use d2_rs_text::d2fonts::{FontFamily, FontStyle};
+        use d2_rs_text::d2fonts::{CustomFonts, FontStyle};
         let custom = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../d2-rs-text/assets/SourceCodePro-Regular.ttf");
-        let expected = FontFamily::SourceCodePro
-            .font(FontStyle::Regular)
-            .get_encoded_subset("custom")
+        // d2fonts_common.go:encodedSubset checks the face's backing array
+        // with bundledfont.Is. Bytes read from a file use the custom WOFF path.
+        let mut registered = CustomFonts::default();
+        registered
+            .regular
+            .insert(FontStyle::Regular, std::fs::read(&custom).unwrap());
+        let expected = registered
+            .get_encoded_subset(false, FontStyle::Regular, "custom")
+            .unwrap()
             .unwrap();
         for (flag, style) in [
             ("font-regular", "style.bold: false"),

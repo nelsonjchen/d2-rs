@@ -156,6 +156,12 @@ pub(super) fn edge(
     let size = label.map(|v| v.size).unwrap_or_default();
     value["attributes"]["label"] = json!({"value":unmeasured_label(compiler, field)});
     value["attributes"]["labelDimensions"] = json!({"width":size.width,"height":size.height});
+    // validateBoardLinks writes the resolved link back to the compiled edge.
+    if let Some(link) = graph.edge_link(id) {
+        value["attributes"]["link"] = json!({"value":link});
+    } else {
+        value["attributes"].as_object_mut().unwrap().remove("link");
+    }
     if let IrNode::Edge(edge) = compiler.arena.node(field) {
         let refs = edge.references.iter().flatten().map(|reference|json!({
             "map_key_edge_index":reference.read().context.as_ref().expect("compiled edge context").read().edge_index()

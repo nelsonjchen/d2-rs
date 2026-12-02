@@ -561,6 +561,12 @@ go_struct!(TargetShape{
     "neutralaccentcolor" => neutral_accent_color: normal,
 });
 
+go_struct!(TargetIconAnimation{
+    "rate" => rate: normal,
+    "durationms" => duration_ms: normal,
+    "previousid" => previous_id: normal,
+});
+
 go_struct!(TargetConnection{
     "id" => id: normal,
     "sequencenumber" => sequence_number: normal,
@@ -609,6 +615,8 @@ go_struct!(TargetConnection{
     "icon" => icon: normal,
     "iconposition" => icon_position: scalar_option,
     "iconborderradius" => icon_border_radius: normal,
+    "iconshape" => icon_shape: normal,
+    "iconanimation" => icon_animation: normal,
     "annotation" => annotation: normal,
     "leavingannotation" => leaving_annotation: normal,
     "zindex" => z_index: normal,
@@ -664,6 +672,8 @@ go_struct!(TargetClassMethod{
 });
 
 go_struct!(TargetConfig{
+    "animateprogress" => animate_progress: normal,
+    "animateprogresscolor" => animate_progress_color: normal,
     "animateinterval" => animate_interval: normal,
     "animateduration" => animate_duration: normal,
     "scale" => scale: normal,

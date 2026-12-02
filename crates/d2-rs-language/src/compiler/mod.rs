@@ -31,6 +31,7 @@ mod late_validation;
 #[cfg(test)]
 mod master_internal;
 mod near_validation;
+mod object_warnings;
 mod recursive_edge_selector;
 mod scheduler;
 mod sequence_diagrams;

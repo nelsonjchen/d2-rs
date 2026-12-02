@@ -412,12 +412,13 @@ impl Arena {
         }
         None
     }
-    pub fn get_field_indexed(&mut self, mut map: NodeId, mut path: &[StringBox]) -> Option<NodeId> {
-        while path.first().is_some_and(underscore) {
-            map = self.parent_map(map)?;
-            path = &path[1..];
-        }
+    pub fn get_field_indexed(&mut self, map: NodeId, path: &[StringBox]) -> Option<NodeId> {
         let (name, rest) = path.split_first()?;
+        // Go's indexed lookup climbs to the root without consuming "_" and
+        // returns nil on reaching the map with no parent (d2ir.go:1333).
+        if underscore(name) {
+            return None;
+        }
         let field = if self.literal_field_name(map, name) {
             let literal = crate::ast::DoubleQuotedString::flat(name.scalar_bytes());
             let literal = StringBox {

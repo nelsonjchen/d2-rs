@@ -281,6 +281,7 @@ mod tests {
                 synthetic_root: None,
                 route_curves: Default::default(),
                 sequence_lifelines: Vec::new(),
+                sequence_v2: Default::default(),
                 boxes: BTreeMap::new(),
                 routes: BTreeMap::new(),
                 edge_labels: BTreeMap::new(),
@@ -301,7 +302,9 @@ mod tests {
                     height: n["H"].as_f64().unwrap(),
                 };
                 let mut node = Node::new(format!("node{i}"), size);
-                node.shape = serde_json::from_value(n["Shape"].clone()).unwrap();
+                // The fixture authors raw d2graph.Object.Shape values.
+                node.shape =
+                    d2_rs_core::ShapeKind::from_d2_graph_shape(n["Shape"].as_str().unwrap());
                 node.has_icon = n["Icon"].as_bool().unwrap();
                 let id = graph.add_node(node);
                 graph.set_node_label(id, n["Label"].as_str().unwrap());

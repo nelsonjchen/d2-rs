@@ -5,7 +5,10 @@
 //! refX for target arrows (441) and diamonds (539/541) and the crow's-foot
 //! offset (601); the others multiply by powers of two.
 
-use d2_rs_render::connection::{ConnectionPath, PathCommand as RouteCommand, Point as RoutePoint};
+use d2_rs_render::connection::{
+    ConnectionPath, IconMotionPath, MAX_MOVING_ICONS, PathCommand as RouteCommand,
+    Point as RoutePoint, flatten_icon_motion_path,
+};
 use d2_rs_scene::{
     AnimationProperty, Easing, EasingKind, Ellipse, Keyframe, LineCap, LineJoin, Mask, Matrix,
     Node, Paint, PaintUnits, Path, PathCommand, PathCommandKind, Point, Primitive, Stroke, Track,
@@ -14,7 +17,7 @@ use d2_rs_target::{Connection, Shape};
 
 use crate::golib::geo::{self, go_fmadd, go_fmsub, gomath};
 use crate::golib::svgpath;
-use crate::shape_effects::number_value;
+use crate::shape_effects::{number_value, transform_value};
 use crate::target_ext::*;
 use crate::util::*;
 use crate::{Builder, validate_dash};
@@ -81,8 +84,15 @@ impl Builder<'_> {
         group.classes = c.classes.clone().filter(|v| !v.is_empty());
         group.opacity = c.opacity;
         let mut group_children = Vec::new();
-        if let Some(icon) = self.build_connection_icon(c)? {
-            group_children.push(icon);
+        if let Some(top_left) = connection_icon_position(c) {
+            let radius = c.icon_size() as f64 / 2.0;
+            let center = Point::new(top_left.x + radius, top_left.y + radius);
+            group_children.push(self.connection_icon(
+                c,
+                format!("{}:icon", c.id),
+                center,
+                stroke_paint.clone(),
+            )?);
         }
         let mut src_arrow_node = None;
         let mut dst_arrow_node = None;
@@ -172,6 +182,9 @@ impl Builder<'_> {
                     .map_err(|e| Error(format!("scene: connection {} gradient: {e}", q(&c.id))))?;
             }
         }
+        if c.icon_animation.is_some() {
+            self.add_moving_connection_icons(c, &geometry, stroke_paint, &mut geometry_children)?;
+        }
         match &self.connection_mask {
             Some(mask) if shared_commands.is_none() => {
                 let mut geometry = node(format!("{}:geometry", c.id), None);
@@ -184,6 +197,97 @@ impl Builder<'_> {
         group_children.extend(self.build_connection_labels(c)?);
         append_children(&mut group, group_children);
         Ok(group)
+    }
+
+    /// d2scenebuild.addMovingConnectionIcons for a standalone native scene.
+    fn add_moving_connection_icons(
+        &mut self,
+        c: &Connection,
+        centerline: &ConnectionPath<'_, impl Fn(usize) -> RoutePoint>,
+        fill: Option<Paint>,
+        children: &mut Vec<Node>,
+    ) -> Result<()> {
+        let animation = c.icon_animation.as_ref().expect("moving connection icon");
+        let path = flatten_icon_motion_path(centerline);
+        if path.length() <= 0.0 {
+            return Ok(());
+        }
+        let travel = path.transit_duration(animation.duration_ms);
+        let period = IconMotionPath::launch_period(travel, animation.rate);
+        if !period.is_finite() || period <= 0.0 {
+            return Ok(());
+        }
+        let slots = MAX_MOVING_ICONS.min((travel / period).ceil().max(1.0) as usize);
+        let loop_seconds = period * slots as f64;
+        let max_seconds =
+            (i64::MAX / 1_000_000_000) as f64 + (i64::MAX % 1_000_000_000) as f64 / 1e9;
+        let repeat = loop_seconds < max_seconds;
+        let duration = icon_duration(loop_seconds);
+        let seconds = (duration / 1_000_000_000) as f64 + (duration % 1_000_000_000) as f64 / 1e9;
+        let active = (travel / seconds).min(1.0);
+        let positions = path
+            .points
+            .iter()
+            .zip(&path.distances)
+            .map(|(point, distance)| Keyframe {
+                offset: distance / path.length() * active,
+                value: transform_value(Matrix::translate(point.x, point.y)),
+                ..Default::default()
+            })
+            .collect();
+        let motion = Track {
+            property: AnimationProperty::TRANSFORM,
+            duration,
+            repeat,
+            keyframes: Some(positions),
+            ..Default::default()
+        };
+        let opacity = (active < 1.0 || !repeat).then(|| Track {
+            property: AnimationProperty::OPACITY,
+            duration,
+            repeat,
+            keyframes: Some(
+                vec![
+                    Keyframe {
+                        value: number_value(1.0),
+                        easing: Easing {
+                            kind: EasingKind::STEP_END,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    Keyframe {
+                        offset: active,
+                        value: number_value(0.0),
+                        ..Default::default()
+                    },
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        });
+        for i in 0..slots {
+            let phase = ((i as f64 * period * 1e9).round() as i64).min(duration - 1);
+            let mut tracks = vec![Track {
+                phase,
+                ..motion.clone()
+            }];
+            if let Some(opacity) = &opacity {
+                tracks.push(Track {
+                    phase,
+                    ..opacity.clone()
+                });
+            }
+            let mut icon = self.connection_icon(
+                c,
+                format!("{}:icon:{i}", c.id),
+                Point::default(),
+                fill.clone(),
+            )?;
+            icon.animations = Some(tracks);
+            children.push(icon);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -640,6 +744,10 @@ fn animated_connection_timing(c: &Connection) -> std::result::Result<(f64, i64),
     Ok((base_offset, duration))
 }
 
+fn icon_duration(seconds: f64) -> i64 {
+    ((seconds * 1e9).round() as i64).max(1)
+}
+
 fn animated_connection_track(base_offset: f64, duration: i64, reverse: bool) -> Track {
     let (mut start, mut end) = (0.0, base_offset);
     if reverse {
@@ -652,21 +760,24 @@ fn animated_connection_track(base_offset: f64, duration: i64, reverse: bool) -> 
         duration,
         repeat: true,
         phase: 0,
-        keyframes: Some(vec![
-            Keyframe {
-                offset: 0.0,
-                value: number_value(start),
-                easing: Easing {
-                    kind: EasingKind::LINEAR,
+        keyframes: Some(
+            vec![
+                Keyframe {
+                    offset: 0.0,
+                    value: number_value(start),
+                    easing: Easing {
+                        kind: EasingKind::LINEAR,
+                        ..Default::default()
+                    },
+                },
+                Keyframe {
+                    offset: 1.0,
+                    value: number_value(end),
                     ..Default::default()
                 },
-            },
-            Keyframe {
-                offset: 1.0,
-                value: number_value(end),
-                ..Default::default()
-            },
-        ]),
+            ]
+            .into(),
+        ),
     }
 }
 

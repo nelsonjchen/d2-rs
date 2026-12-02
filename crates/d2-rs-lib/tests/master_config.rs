@@ -80,3 +80,28 @@ fn sketch_controls_the_default_font() {
     resolve_config(None, &mut c, &mut r).unwrap();
     assert_eq!(c.font_family.as_deref(), Some("custom"));
 }
+
+#[test]
+fn source_progress_and_scale_fill_unset_render_options() {
+    let source: LibraryConfig = serde_json::from_value(json!({
+        "animateProgress": true,
+        "animateProgressColor": "navy",
+        "scale": 0.5,
+    }))
+    .unwrap();
+    let mut compile = LibraryCompileOptions::default();
+    let mut render: LibraryRenderOptions =
+        serde_json::from_value(json!({"AnimateProgressColor": null})).unwrap();
+    apply_configs(Some(&source), &mut compile, &mut render);
+    assert_eq!(render.animate_progress, Some(true));
+    assert_eq!(render.animate_progress_color, "navy");
+    assert_eq!(render.scale, Some(0.5));
+
+    render.animate_progress = Some(false);
+    render.animate_progress_color = "red".into();
+    render.scale = Some(2.0);
+    apply_configs(Some(&source), &mut compile, &mut render);
+    assert_eq!(render.animate_progress, Some(false));
+    assert_eq!(render.animate_progress_color, "red");
+    assert_eq!(render.scale, Some(2.0));
+}

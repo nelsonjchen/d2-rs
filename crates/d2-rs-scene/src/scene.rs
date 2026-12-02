@@ -358,7 +358,7 @@ pub struct Track {
     /// copies share immutable keyframes and the same clock. Zero preserves
     /// the pre-v0.10.1 first-keyframe hold.
     pub phase: i64,
-    pub keyframes: Option<Vec<Keyframe>>,
+    pub keyframes: Option<std::sync::Arc<[Keyframe]>>,
 }
 
 // ----------------------------------------------------------- primitive.go

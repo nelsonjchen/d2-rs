@@ -526,12 +526,7 @@ fn layout_document_with_cancellation(
                 .and_then(|attributes| attributes.get("shape"))
                 .and_then(|shape| shape.get("value"))
                 .and_then(Value::as_str);
-            if has_label
-                && !matches!(
-                    shape,
-                    Some("text" | "sql_table" | "sql-table" | "code" | "class")
-                )
-            {
+            if has_label && !matches!(shape, Some("text" | "sql-table" | "code" | "class")) {
                 object.insert(
                     "labelPosition".into(),
                     Value::String(
@@ -1035,10 +1030,7 @@ fn decode_graph(document: &Value, lock_existing: bool) -> Result<DecodedGraph, D
             .and_then(Value::as_str)
             .is_some_and(|label| !label.is_empty());
         let label_size = (has_label_text
-            && !matches!(
-                shape,
-                Some("text" | "code" | "class" | "sql_table" | "sql-table")
-            ))
+            && !matches!(shape, Some("text" | "code" | "class" | "sql-table")))
         .then(|| {
             attributes
                 .and_then(|value| value.get("labelDimensions"))
@@ -1204,7 +1196,7 @@ fn decode_graph(document: &Value, lock_existing: bool) -> Result<DecodedGraph, D
                 == Some("true"),
             // Graph JSON retains its source objects in source_metadata.
             d2_tala_attributes: None,
-            shape: parse_shape(shape),
+            shape: shape.map_or(ShapeKind::Rectangle, ShapeKind::from_d2_graph_shape),
         });
         graph.set_node_has_language(
             id,
@@ -2311,38 +2303,6 @@ fn parse_direction_value(value: &str) -> Option<Direction> {
         "up" => Some(Direction::Up),
         "down" => Some(Direction::Down),
         _ => None,
-    }
-}
-
-fn parse_shape(value: Option<&str>) -> ShapeKind {
-    // adapter.go uses IsShape (EqualFold) followed by the lowercased DSL map.
-    let normalized = value.map(str::to_lowercase);
-    match normalized.as_deref() {
-        // D2's public `square` maps to the unit-aspect RealSquare shape;
-        // `Square` is the ordinary rectangle carrier in GraphJSON.
-        Some("square") => ShapeKind::RealSquare,
-        Some("parallelogram") => ShapeKind::Parallelogram,
-        Some("document") => ShapeKind::Document,
-        Some("cylinder") => ShapeKind::Cylinder,
-        Some("queue") => ShapeKind::Queue,
-        Some("page") => ShapeKind::Page,
-        Some("package") => ShapeKind::Package,
-        Some("step") => ShapeKind::Step,
-        Some("callout") => ShapeKind::Callout,
-        Some("stored_data" | "stored-data") => ShapeKind::StoredData,
-        Some("person") => ShapeKind::Person,
-        Some("c4-person") => ShapeKind::C4Person,
-        Some("diamond") => ShapeKind::Diamond,
-        Some("oval") => ShapeKind::Oval,
-        Some("circle") => ShapeKind::Circle,
-        Some("hexagon") => ShapeKind::Hexagon,
-        Some("cloud") => ShapeKind::Cloud,
-        Some("sql_table" | "sql-table") => ShapeKind::SqlTable,
-        Some("class") => ShapeKind::Class,
-        Some("text") => ShapeKind::Text,
-        Some("code") => ShapeKind::Code,
-        Some("image") => ShapeKind::Image,
-        _ => ShapeKind::Rectangle,
     }
 }
 
@@ -3466,7 +3426,15 @@ mod tests {
 
     #[test]
     fn content_rendered_shapes_do_not_decode_a_tala_node_label() {
-        let shapes = ["text", "code", "class", "sql_table", "rectangle"];
+        // d2graph.Object.HasLabel excludes only the canonical table spelling.
+        let shapes = [
+            "text",
+            "code",
+            "class",
+            "sql-table",
+            "sql_table",
+            "rectangle",
+        ];
         let objects = shapes
             .iter()
             .map(|shape| {
@@ -3493,13 +3461,15 @@ mod tests {
         for shape in &shapes[..4] {
             assert_eq!(graph.node(ids[*shape]).unwrap().label_size, None);
         }
-        assert_eq!(
-            graph.node(ids["rectangle"]).unwrap().label_size,
-            Some(Size {
-                width: 40.0,
-                height: 20.0
-            })
-        );
+        for shape in &shapes[4..] {
+            assert_eq!(
+                graph.node(ids[*shape]).unwrap().label_size,
+                Some(Size {
+                    width: 40.0,
+                    height: 20.0
+                })
+            );
+        }
     }
 
     #[test]

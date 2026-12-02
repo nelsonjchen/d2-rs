@@ -301,6 +301,34 @@ fn animated_document_from_stdin_writes_one_svg_to_stdout() {
     assert!(empty.stdout.is_empty());
 }
 
+#[test]
+fn stopped_connection_icon_finishes_its_trip_on_the_next_step() {
+    // d2animate/icon_timeline.go transfers the live icon with its original
+    // 750 ms transit. The next step stops launching icons after 500 ms.
+    let source = "a -> b: {icon.shape: circle; icon.style.animated: 750ms}\n\
+                  steps.stop: {(a -> b)[0].icon.style.animated: 0/s}";
+    let output = run_animation(&[], "-", "-", Some(source));
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(svg.matches(r#"class="d2-icon-tour-clock""#).count(), 2);
+    assert!(svg.contains("--d2-icon-film-ms:1000ms;--d2-icon-start:0.5;"));
+    assert!(svg.contains(r#"style="--d2-icon-origin:-0.5;--d2-icon-transit:0.75""#));
+    assert_eq!(svg.matches("--d2-icon-phase:mod(").count(), 1);
+}
+
+#[test]
+fn grid_step_keeps_fractional_shape_translation() {
+    // d2lib/grid_motion.go keeps the movement between the integer anchors
+    // and d2svg/d2svg.go applies it to the cell's group.
+    let source = "vars.d2-config.animate-duration: 120ms\n\
+                  pool: {grid-rows: 1; a: {width: 100; height: 50}; b: {width: 50; height: 50}}\n\
+                  steps.shift: {pool.a.width: 50; pool.b.width: 100}";
+    let output = run_animation(&[], "-", "-", Some(source));
+    assert!(output.status.success(), "{output:?}");
+    let svg = String::from_utf8(output.stdout).unwrap();
+    assert!(svg.contains(r#"<g class="cG9vbC5i" transform="translate(-0.390625 0)">"#));
+}
+
 #[cfg(feature = "oracle-fixtures")]
 #[test]
 fn animated_destination_matches_upstream_cli_exit_status() {

@@ -24,6 +24,7 @@ pub mod markup;
 pub(crate) mod paint_validation;
 pub mod png_strokes;
 pub(crate) mod render;
+mod sequence;
 pub(crate) mod shared_shaft;
 pub(crate) mod shared_stroke;
 pub(crate) mod stylesheet;
@@ -196,12 +197,17 @@ pub fn render_cli_animated_target_with(
     }
     opts.master_id = diagram.hash_id(opts.salt.as_deref())?;
     let timeline = animate::timeline(diagram, interval_ms, true);
+    let schedules = animate::icon_schedules(diagram, board_path, &timeline, playback)?;
     let mut boards = Vec::with_capacity(timeline.len());
     let mut durations = Vec::with_capacity(timeline.len());
-    for frame in &timeline {
+    for (i, frame) in timeline.iter().enumerate() {
         let board = frame.diagram;
         paint_validation::links(board)?;
-        let mut svg = process(render::render_validated(board, &opts)?)?;
+        let mut svg = process(render::render_validated_with_icons(
+            board,
+            &opts,
+            schedules.get(i).and_then(Option::as_ref),
+        )?)?;
         if options.force_appendix {
             svg = self::appendix::append(board, &opts.master_id, &svg, opts.scale, true)?;
         }
@@ -253,6 +259,7 @@ pub(crate) fn render_wasm(
         interval_ms,
         descendants,
         false,
+        None,
     )
 }
 
@@ -267,6 +274,7 @@ pub(crate) fn render_wasm_api(
     no_xml_tag: bool,
     interval_ms: u64,
     descendants: bool,
+    playback: Option<(&crate::SvgPlaybackOptions, &[String])>,
 ) -> Result<Vec<u8>, String> {
     render_wasm_impl(
         diagram,
@@ -276,6 +284,29 @@ pub(crate) fn render_wasm_api(
         interval_ms,
         descendants,
         true,
+        playback,
+    )
+}
+
+/// `render_wasm` with the display timeline and playback footer.
+pub(crate) fn render_wasm_with_playback(
+    diagram: &TargetDiagram,
+    options: &crate::RenderOptions,
+    sketch: bool,
+    no_xml_tag: bool,
+    interval_ms: u64,
+    descendants: bool,
+    playback: &crate::SvgPlaybackOptions,
+) -> Result<Vec<u8>, String> {
+    render_wasm_impl(
+        diagram,
+        options,
+        sketch,
+        no_xml_tag,
+        interval_ms,
+        descendants,
+        false,
+        Some((playback, &[])),
     )
 }
 
@@ -287,6 +318,7 @@ fn render_wasm_impl(
     interval_ms: u64,
     descendants: bool,
     api_errors: bool,
+    playback: Option<(&crate::SvgPlaybackOptions, &[String])>,
 ) -> Result<Vec<u8>, String> {
     let mut opts = cli_opts(options, sketch);
     opts.no_xml_tag = Some(no_xml_tag);
@@ -302,10 +334,11 @@ fn render_wasm_impl(
         opts: &render::RenderOpts,
         appendix: bool,
         api_errors: bool,
+        schedules: Option<&animate::icon_timeline::Schedules<'_>>,
     ) -> Result<Vec<u8>, String> {
         let rendered = (|| {
             paint_validation::links(diagram)?;
-            render::render_validated(diagram, opts)
+            render::render_validated_with_icons(diagram, opts, schedules)
         })();
         let svg = rendered.map_err(|error| {
             if api_errors {
@@ -332,7 +365,7 @@ fn render_wasm_impl(
             output.extend(boards(child, opts, appendix, api_errors)?);
         }
         if !diagram.is_folder_only {
-            output.insert(0, single(diagram, opts, appendix, api_errors)?);
+            output.insert(0, single(diagram, opts, appendix, api_errors, None)?);
         }
         Ok(output)
     }
@@ -343,20 +376,37 @@ fn render_wasm_impl(
         if timeline.is_empty() {
             return Ok(Vec::new());
         }
+        let (playback_options, board_path) =
+            playback.map_or((None, &[][..]), |(opts, path)| (Some(opts), path));
+        let schedules = animate::icon_schedules(diagram, board_path, &timeline, playback_options)
+            .map_err(|error| {
+            if api_errors {
+                format!("invalid timeline: {error}")
+            } else {
+                error
+            }
+        })?;
         let mut boards = Vec::with_capacity(timeline.len());
         let mut durations = Vec::with_capacity(timeline.len());
-        for frame in &timeline {
+        for (i, frame) in timeline.iter().enumerate() {
             boards.push(single(
                 frame.diagram,
                 &opts,
                 options.force_appendix,
                 api_errors,
+                schedules.get(i).and_then(Option::as_ref),
             )?);
             durations.push(frame.duration_ms);
         }
-        // d2wasm.render composes frames with d2animate.WrapTimed, which shares
-        // repeated artwork like the CLI (d2js/d2wasm/functions.go:648).
-        return animate::wrap_timed(diagram, &boards, &opts, &durations, true).map_err(|error| {
+        // d2wasm.render composes frames with d2animate.WrapTimeline (the CLI's
+        // display timeline), including the progress footer and layer links.
+        let wrapped = match playback {
+            Some((playback, board_path)) => animate::wrap_timeline(
+                diagram, &boards, &opts, &durations, &timeline, playback, board_path,
+            ),
+            None => animate::wrap_timed(diagram, &boards, &opts, &durations, true),
+        };
+        return wrapped.map_err(|error| {
             if api_errors {
                 format!("animation failed: {error}")
             } else {
@@ -367,7 +417,13 @@ fn render_wasm_impl(
     let boards = if descendants {
         boards(diagram, &opts, options.force_appendix, api_errors)?
     } else {
-        vec![single(diagram, &opts, options.force_appendix, api_errors)?]
+        vec![single(
+            diagram,
+            &opts,
+            options.force_appendix,
+            api_errors,
+            None,
+        )?]
     };
     Ok(boards.into_iter().next().unwrap_or_default())
 }

@@ -275,6 +275,11 @@ fn restore_layout_result(graph: &Graph, cached: &CachedLayoutResult) -> Option<L
             Some(line)
         })
         .collect();
+    remap_sequence_v2(
+        &mut result.sequence_v2,
+        |id| node_ids.get(cached.node_ids.get(id.0 as usize)?).copied(),
+        |id| edge_ids.get(cached.edge_ids.get(id.0 as usize)?).copied(),
+    );
     result.routes = cached
         .result
         .routes
@@ -1570,7 +1575,7 @@ fn layout_nested_grid_cells(
                     }
                 }
             }
-            rebase_routing_identities(&mut projected, &parent.external_id)?;
+            rebase_routing_identities(&mut projected, Some(&parent.external_id))?;
         }
         // Resolve nested sequence diagrams before Dagre measures this cell.
         // LayoutNested extracts their contents first and presents each
@@ -2173,6 +2178,7 @@ fn collapse_nested_grid_scopes(
         result.sequence_lifelines.push(line);
     }
     result.removed_edges.extend(&nested.removed_edges);
+    result.sequence_v2.extend(nested.sequence_v2.clone());
     result
         .content_aspect_ratios
         .extend(&nested.content_aspect_ratios);
@@ -2559,6 +2565,7 @@ fn layout_tala_with_nested_grids(
     // The containing LayoutNested boundary restores constant-near diagrams
     // before routing all of its crossings together. A temporary base graph
     // must not commit routes or label state for that enclosing callback.
+    result.sequence_v2.extend(nested.sequence_v2);
     if !defer_parent_routing {
         reroute_reinserted_grid_edges(graph, &mut result, options, EngineKind::Tala, cancellation)?;
     }
@@ -2612,7 +2619,7 @@ fn reroute_sequence_actor_crossings(
         .and_then(|id| result.boxes.get(&id))
         .map_or(Point::default(), |rect| rect.origin);
     if let Some(root_node) = root.and_then(|id| graph.node(id)) {
-        rebase_routing_identities(&mut local_graph, &root_node.external_id)?;
+        rebase_routing_identities(&mut local_graph, Some(&root_node.external_id))?;
         let prefix = format!("{}.", root_node.external_id);
         for node in &mut local_graph.nodes {
             if let Some(name) = node.external_id.strip_prefix(&prefix) {
@@ -2723,7 +2730,7 @@ fn reroute_sequence_external_edges(
     engine: EngineKind,
     cancellation: Option<&CancellationToken>,
 ) -> Result<(), LayoutDispatchError> {
-    let selected = graph
+    let mut selected = graph
         .edges()
         .filter_map(|(id, edge)| {
             let source = outermost_sequence_scope(graph, edge.source);
@@ -2731,6 +2738,9 @@ fn reroute_sequence_external_edges(
             (source != target && (source.is_some() || target.is_some())).then_some(id)
         })
         .collect::<Vec<_>>();
+    if matches!(engine, EngineKind::Tala) && !result.sequence_v2.is_empty() {
+        order_extracted_edges(graph, &mut selected);
+    }
     reroute_selected_grid_edges(graph, result, options, engine, cancellation, &selected)
 }
 
@@ -2920,7 +2930,8 @@ fn grid_routing_edge_order(graph: &Graph, selected: &[EdgeId]) -> Vec<EdgeId> {
 /// those new edges, the core sequence's own lifelines precede InjectNested's
 /// child graphs, and those graphs follow the LayoutNested queue (not the order
 /// in which the native pre-sizing passes happen to finish).
-fn sequence_injection_order(graph: &Graph) -> Vec<Option<NodeId>> {
+#[doc(hidden)]
+pub fn sequence_injection_order(graph: &Graph) -> Vec<Option<NodeId>> {
     fn collect(
         graph: &Graph,
         root: Option<NodeId>,
@@ -3002,12 +3013,12 @@ fn sequence_injection_order(graph: &Graph) -> Vec<Option<NodeId>> {
     )
 }
 
-fn append_fixed_sequence_lifelines(
+fn append_fixed_sequence_lifelines<'a>(
     route_graph: &mut Graph,
-    lines: &[d2_rs_core::SequenceLifeline],
+    lines: impl IntoIterator<Item = &'a d2_rs_core::SequenceLifeline>,
 ) {
     let scope_order = sequence_injection_order(route_graph);
-    let mut lines = lines.iter().collect::<Vec<_>>();
+    let mut lines = lines.into_iter().collect::<Vec<_>>();
     lines.sort_by_key(|line| {
         let scope = nearest_sequence_scope(route_graph, line.actor);
         scope_order
@@ -3022,10 +3033,8 @@ fn append_fixed_sequence_lifelines(
             source: actor,
             target: actor,
         });
-        let node = route_graph
-            .node(actor)
-            .expect("lifeline actor exists")
-            .clone();
+        route_graph.set_edge_index(id, 0);
+        let node = route_graph.node(actor).expect("lifeline actor exists");
         let parent = node.parent.and_then(|id| route_graph.node(id));
         let prefix = parent.map_or(String::new(), |node| format!("{}.", node.external_id));
         let local = node
@@ -3038,7 +3047,6 @@ fn append_fixed_sequence_lifelines(
         let hash = identity.bytes().fold(2_166_136_261u32, |h, b| {
             (h ^ u32::from(b)).wrapping_mul(16_777_619)
         });
-        route_graph.tala_edge_ids[id.0 as usize] = Some(i64::from(hash));
         #[cfg(feature = "diagnostic-traces")]
         if diagnostic_env_enabled("D2_TRACE_LIFELINE_CONTEXT") {
             eprintln!(
@@ -3052,11 +3060,104 @@ fn append_fixed_sequence_lifelines(
                     .join(";")
             );
         }
+        route_graph.tala_edge_ids[id.0 as usize] = Some(i64::from(hash));
         route_graph.set_edge_route(id, route);
         // translateGraph reserves twice lib/label.PADDING even for an
         // unlabeled lifeline.
         route_graph.set_edge_min_dimensions(id, Some(10.0), Some(10.0));
     }
+}
+
+/// LayoutNested injects generated v2 headers, dividers and lifelines with the
+/// authored objects and messages before giving the full graph to TALA.
+fn append_fixed_sequence_v2_geometry(
+    graph: &mut Graph,
+    layout: &LayoutResult,
+    node: impl Fn(NodeId) -> Option<NodeId>,
+) -> bool {
+    let counts = (graph.nodes.len(), graph.edges.len());
+    for scope in layout.sequence_v2.values() {
+        for repeat in scope.repeats.iter().filter(|repeat| repeat.generated) {
+            let Some(actor) = node(repeat.actor) else {
+                continue;
+            };
+            let Some(origin) = graph
+                .initial_positions
+                .get(actor.0 as usize)
+                .copied()
+                .flatten()
+            else {
+                continue;
+            };
+            let mut header = graph.node(actor).expect("repeat actor").clone();
+            let position = Point {
+                x: origin.x + repeat.rect.origin.x,
+                y: origin.y + repeat.rect.origin.y,
+            };
+            header.external_id.clone_from(&repeat.id);
+            header.size = repeat.rect.size;
+            header.parent = Some(actor);
+            header.locked_position = header.locked_position.map(|_| position);
+            // The adapter maps the generated 'actor' shape to SQUARE_TYPE.
+            header.shape = d2_rs_core::ShapeKind::Rectangle;
+            header.person = false;
+            let id = graph.add_node(header);
+            graph
+                .hierarchy_children_order
+                .entry(Some(actor))
+                .or_default()
+                .push(id);
+            graph.container_flags[actor.0 as usize] = true;
+            graph.set_initial_position(id, Some(position));
+            if let Some(label) = graph.node_labels.get(&actor).cloned() {
+                graph.set_node_label(id, label);
+            }
+        }
+        for line in &scope.lines {
+            let Some(source) = node(line.source) else {
+                continue;
+            };
+            let target = match line.target {
+                Some(target) => {
+                    let Some(target) = node(target) else { continue };
+                    target
+                }
+                // d2TALAEdgeAbsID and translateGraph replace the synthetic
+                // destination with the owning actor.
+                None => source,
+            };
+            let Some(origin) = graph
+                .initial_positions
+                .get(source.0 as usize)
+                .copied()
+                .flatten()
+            else {
+                continue;
+            };
+            let id = graph.add_edge(d2_rs_core::Edge { source, target });
+            graph.set_edge_index(id, line.index);
+            graph.set_edge_style(
+                id,
+                d2_rs_core::EdgeStyle {
+                    stroke: line.stroke.clone(),
+                    stroke_width: line.stroke_width.map(|width| width.to_string()),
+                    stroke_dash: line.stroke_dash.clone(),
+                    ..Default::default()
+                },
+            );
+            graph.set_edge_route(
+                id,
+                line.route
+                    .iter()
+                    .map(|point| Point {
+                        x: origin.x + point.x,
+                        y: origin.y + point.y,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    counts != (graph.nodes.len(), graph.edges.len())
 }
 
 fn tala_grid_router<'a>(
@@ -3258,7 +3359,9 @@ fn reroute_selected_grid_edges(
             continue;
         };
         node.size = rect.size;
-        if let Some(shape) = sequence::routing_shape(graph, id) {
+        if graph.sequence_v2_owner(id).is_none()
+            && let Some(shape) = sequence::routing_shape(graph, id)
+        {
             node.shape = shape;
         }
         // Retained routing geometry is not a new fixed-position constraint.
@@ -3297,7 +3400,15 @@ fn reroute_selected_grid_edges(
     }
 
     if matches!(engine, EngineKind::Tala) {
-        append_fixed_sequence_lifelines(&mut route_graph, &result.sequence_lifelines);
+        append_fixed_sequence_lifelines(
+            &mut route_graph,
+            result.sequence_lifelines.iter().filter(|line| {
+                result.sequence_v2.is_empty() || graph.sequence_v2_owner(line.actor).is_none()
+            }),
+        );
+        if append_fixed_sequence_v2_geometry(&mut route_graph, result, Some) {
+            rebase_routing_identities(&mut route_graph, None)?;
+        }
         // LayoutNested retains grid-owned edges, then InjectNested appends
         // each child graph, then restores external edges. The routing graph
         // must carry that order with all dense-indexed metadata permuted.
@@ -3413,28 +3524,30 @@ fn order_grid_crossings(graph: &Graph, scope: Option<NodeId>, edges: &mut [EdgeI
     });
 }
 
-/// Allocate IDs under an empty-ID extracted root while retaining public names.
+/// Allocate routing IDs, optionally under an empty-ID extracted root.
 fn rebase_routing_identities(
     graph: &mut Graph,
-    scope_name: &str,
+    scope_name: Option<&str>,
 ) -> Result<(), LayoutDispatchError> {
-    let prefix = format!("{scope_name}.");
-    let mut identity_graph = graph.clone();
-    for node in &mut identity_graph.nodes {
-        if let Some(local) = node.external_id.strip_prefix(&prefix) {
-            node.external_id = local.to_owned();
+    let prefix = scope_name.map(|name| format!("{name}."));
+    let mut identity_graph = Cow::Borrowed(&*graph);
+    if let Some(prefix) = &prefix {
+        for node in &mut identity_graph.to_mut().nodes {
+            if let Some(local) = node.external_id.strip_prefix(prefix) {
+                node.external_id = local.to_owned();
+            }
         }
     }
     let names = identity_graph
         .nodes()
-        .map(|(_, node)| node.external_id.clone())
+        .map(|(_, node)| node.external_id.as_str())
         .collect::<Vec<_>>();
-    graph.tala_id_overrides = d2_rs_core::identity::allocate(
+    let object_ids = d2_rs_core::identity::allocate(
         &names.iter().map(|name| name.as_bytes()).collect::<Vec<_>>(),
     )
     .map_err(|index| LayoutDispatchError::RepeatedIdentity {
         kind: "object",
-        identity: names[index].clone(),
+        identity: names[index].to_owned(),
     })?
     .into_iter()
     .map(Some)
@@ -3442,10 +3555,22 @@ fn rebase_routing_identities(
     let names = identity_graph
         .edges()
         .map(|(id, _)| {
+            if let Some(key) = identity_graph
+                .sequence_v2
+                .as_ref()
+                .and_then(|data| data.edges.get(&id))
+                .map(|message| message.source_key.as_str())
+                .filter(|key| !key.is_empty())
+            {
+                // ExtractSubgraph reparents endpoints, but AbsID formats the
+                // unchanged SequenceKey of a materialized v2 message.
+                return Ok(key.to_owned());
+            }
             d2_rs_core::edge_abs_id(&identity_graph, id)
                 .ok_or(CoreLayoutError::MissingEndpoint { edge: id })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    graph.tala_id_overrides = object_ids;
     graph.tala_edge_ids = d2_rs_core::identity::allocate(
         &names.iter().map(|name| name.as_bytes()).collect::<Vec<_>>(),
     )
@@ -3542,7 +3667,7 @@ fn reroute_grid_scope_crossings(
         let (mut route_graph, node_ids, edge_ids) = project_graph(graph, &members, false);
         if let Some(scope) = scope {
             if let Some(node) = graph.node(scope) {
-                rebase_routing_identities(&mut route_graph, &node.external_id)?;
+                rebase_routing_identities(&mut route_graph, Some(&node.external_id))?;
             }
             route_graph.root_grid_rows = None;
             route_graph.root_grid_columns = None;
@@ -3564,10 +3689,20 @@ fn reroute_grid_scope_crossings(
             };
             let route_node = &mut route_graph.nodes[index];
             route_node.size = rect.size;
-            if let Some(shape) = sequence::routing_shape(graph, original_id) {
+            if graph.sequence_v2_owner(original_id).is_none()
+                && let Some(shape) = sequence::routing_shape(graph, original_id)
+            {
                 route_node.shape = shape;
             }
-            if let Some(label) = result.node_labels.get(&original_id) {
+            // The grid's cell pass sets placeholder label positions. Go's
+            // InjectNested restores the fitted sequence root before RouteEdges.
+            let sequence_root_label = result
+                .sequence_v2
+                .get(&original_id)
+                .and_then(|sequence| sequence.root_label.as_ref());
+            if let Some(label) =
+                sequence_root_label.or_else(|| result.node_labels.get(&original_id))
+            {
                 route_node.label_position = label.position;
                 route_node.label_size = label.size;
                 route_node.font_size = label.font_size;
@@ -3629,6 +3764,9 @@ fn reroute_grid_scope_crossings(
         let local_lifelines = result
             .sequence_lifelines
             .iter()
+            .filter(|line| {
+                result.sequence_v2.is_empty() || graph.sequence_v2_owner(line.actor).is_none()
+            })
             .filter_map(|line| {
                 let mut local = line.clone();
                 local.actor = *projected_nodes.get(&line.actor)?;
@@ -3640,10 +3778,14 @@ fn reroute_grid_scope_crossings(
             })
             .collect::<Vec<_>>();
         append_fixed_sequence_lifelines(&mut route_graph, &local_lifelines);
-        if let Some(scope) = scope {
-            if let Some(node) = graph.node(scope) {
-                rebase_routing_identities(&mut route_graph, &node.external_id)?;
-            }
+        let generated = append_fixed_sequence_v2_geometry(&mut route_graph, result, |id| {
+            projected_nodes.get(&id).copied()
+        });
+        let scope_name = scope
+            .and_then(|id| graph.node(id))
+            .map(|node| node.external_id.as_str());
+        if generated || scope_name.is_some() {
+            rebase_routing_identities(&mut route_graph, scope_name)?;
         }
         // InjectNested appends fixed child edges first, then restored crossings
         // in first-extraction order. Reproject metadata alongside dense IDs.
@@ -3771,7 +3913,8 @@ fn is_sequence_descendant(graph: &Graph, id: NodeId) -> bool {
     nearest_sequence_scope(graph, id).is_some()
 }
 
-fn nearest_sequence_scope(graph: &Graph, id: NodeId) -> Option<NodeId> {
+#[doc(hidden)]
+pub fn nearest_sequence_scope(graph: &Graph, id: NodeId) -> Option<NodeId> {
     let mut parent = graph.node(id).and_then(|node| node.parent);
     while let Some(candidate) = parent {
         if graph.is_sequence_diagram(candidate) {
@@ -3790,6 +3933,7 @@ fn empty_layout_result(options: &LayoutOptions) -> LayoutResult {
         synthetic_root: None,
         route_curves: Default::default(),
         sequence_lifelines: Vec::new(),
+        sequence_v2: Default::default(),
         edge_label_percentage_commits: Default::default(),
         boxes: BTreeMap::new(),
         routes: BTreeMap::new(),
@@ -4005,6 +4149,37 @@ fn project_graph_in_edge_order(
         .enumerate()
         .map(|(index, id)| (*id, EdgeId(index as u32)))
         .collect::<BTreeMap<_, _>>();
+    if let Some(data) = projected.sequence_v2.as_mut() {
+        data.scopes = std::mem::take(&mut data.scopes)
+            .into_iter()
+            .filter_map(|(id, scope)| {
+                let id = if id == NodeId::ROOT && !constant_scope {
+                    id
+                } else {
+                    *node_map.get(&id)?
+                };
+                Some((id, scope))
+            })
+            .collect();
+        data.nodes = std::mem::take(&mut data.nodes)
+            .into_iter()
+            .filter_map(|(id, mut node)| {
+                node.declaration_scope = node
+                    .declaration_scope
+                    .and_then(|id| node_map.get(&id).copied());
+                Some((*node_map.get(&id)?, node))
+            })
+            .collect();
+        data.edges = std::mem::take(&mut data.edges)
+            .into_iter()
+            .filter_map(|(id, mut edge)| {
+                edge.declaration_scope = edge
+                    .declaration_scope
+                    .and_then(|id| node_map.get(&id).copied());
+                Some((*edge_map.get(&id)?, edge))
+            })
+            .collect();
+    }
     projected.edges = edge_ids
         .iter()
         .filter_map(|id| source.edges.get(id.0 as usize).cloned())
@@ -4149,6 +4324,11 @@ fn remap_result(
     node_ids: &[NodeId],
     edge_ids: &[EdgeId],
 ) -> LayoutResult {
+    remap_sequence_v2(
+        &mut result.sequence_v2,
+        |id| node_ids.get(id.0 as usize).copied(),
+        |id| edge_ids.get(id.0 as usize).copied(),
+    );
     result.sequence_lifelines = result
         .sequence_lifelines
         .into_iter()
@@ -4200,6 +4380,25 @@ fn remap_result(
     result
 }
 
+fn remap_sequence_v2(
+    scopes: &mut BTreeMap<NodeId, d2_rs_core::SequenceV2Layout>,
+    node: impl Fn(NodeId) -> Option<NodeId>,
+    edge: impl Fn(EdgeId) -> Option<EdgeId>,
+) {
+    *scopes = std::mem::take(scopes)
+        .into_iter()
+        .filter_map(|(root, mut scope)| {
+            let root = if root == NodeId::ROOT {
+                root
+            } else {
+                node(root)?
+            };
+            scope.remap(&node, &edge);
+            Some((root, scope))
+        })
+        .collect();
+}
+
 fn copy_route_kind(
     result: &mut LayoutResult,
     id: EdgeId,
@@ -4215,11 +4414,17 @@ fn copy_route_kind(
 
 fn merge_nested_result(
     result: &mut LayoutResult,
-    nested: LayoutResult,
+    mut nested: LayoutResult,
     node_ids: &[NodeId],
     edge_ids: &[EdgeId],
     delta: Point,
 ) {
+    remap_sequence_v2(
+        &mut nested.sequence_v2,
+        |id| node_ids.get(id.0 as usize).copied(),
+        |id| edge_ids.get(id.0 as usize).copied(),
+    );
+    result.sequence_v2.extend(nested.sequence_v2);
     result.removed_edges.extend(
         nested
             .removed_edges
@@ -5241,7 +5446,7 @@ mod tests {
             source: a,
             target: b,
         });
-        super::rebase_routing_identities(&mut graph, "scope").unwrap();
+        super::rebase_routing_identities(&mut graph, Some("scope")).unwrap();
         let expected = d2_rs_core::identity::allocate(&[b"(\"a.b\" -- target)[0]"]).unwrap();
         assert_eq!(graph.tala_edge_ids[edge.0 as usize], Some(expected[0]));
         assert_eq!(graph.node(a).unwrap().external_id, "scope.\"a.b\"");

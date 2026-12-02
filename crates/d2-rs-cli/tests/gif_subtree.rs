@@ -94,17 +94,20 @@ fn gif_subtrees_and_stdio_match_original_go_frames() {
             assert!(bytes.ends_with(b";"), "{name}: incomplete GIF");
             let mut options = gif::DecodeOptions::new();
             options.set_color_output(gif::ColorOutput::RGBA);
+            options.check_frame_consistency(true);
             let mut decoder = options.read_info(Cursor::new(bytes)).unwrap();
             let canvas = (decoder.width(), decoder.height());
             let repeat = decoder.repeat();
             let mut frames = Vec::new();
             while let Some(frame) = decoder.read_next_frame().unwrap() {
-                assert_eq!(
+                // Go's lib/xgif/delta.go emits the changed rectangle after
+                // the first opaque frame. Compare the patch and its placement.
+                frames.push((
                     (frame.left, frame.top, frame.width, frame.height),
-                    (0, 0, canvas.0, canvas.1),
-                    "{name}: full-canvas frame contract"
-                );
-                frames.push((frame.delay, frame.buffer.to_vec()));
+                    frame.delay,
+                    frame.dispose,
+                    frame.buffer.to_vec(),
+                ));
             }
             assert!(!frames.is_empty(), "{name}: missing frames");
             (canvas, repeat, frames)

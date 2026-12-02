@@ -51,9 +51,11 @@ pub(super) struct Board<'a> {
     objects: Vec<Object>,
     edges: Vec<Connection>,
     active: HashSet<NodeId>,
+    gap_fields: Option<HashMap<usize, [Option<NodeId>; 3]>>,
 }
 
 pub(super) type HierarchyOrder = Vec<(Vec<u8>, Vec<Vec<u8>>)>;
+pub(super) const GAP_NAMES: [&str; 3] = ["grid-gap", "horizontal-gap", "vertical-gap"];
 
 pub(super) fn validate(
     compiler: &Compiler,
@@ -549,7 +551,52 @@ impl<'a> Board<'a> {
             objects: vec![Object::default()],
             edges: Vec::new(),
             active: HashSet::new(),
+            gap_fields: None,
         }
+    }
+
+    /// Collect the final graph settings after class and object fields have
+    /// been applied in compileMap order.
+    pub(super) fn gap_settings(
+        mut self,
+        root: NodeId,
+        mut visit: impl FnMut(&'static str, Shared<ast::Key>, bool),
+    ) {
+        self.gap_fields = Some(HashMap::new());
+        self.compile_map(0, root);
+        for (id, fields) in self.gap_fields.take().unwrap_or_default() {
+            let obj = &self.objects[id];
+            if id != 0 && !obj.alive {
+                continue;
+            }
+            let container = obj.grid_rows.is_some() || obj.grid_columns.is_some() || self.is_v2(id);
+            for (index, field) in fields.into_iter().enumerate() {
+                let Some(key) = field.and_then(|field| self.compiler.arena.last_primary_key(field))
+                else {
+                    continue;
+                };
+                let used = container || (index == 2 && self.uses_sequence_vertical_gap(id));
+                visit(GAP_NAMES[index], key, used);
+            }
+        }
+    }
+
+    fn uses_sequence_vertical_gap(&self, id: usize) -> bool {
+        let mut child = id;
+        while let Some(parent) = self.graph_parent(child) {
+            if self.is_any_sequence(parent) {
+                return self.is_v2(parent)
+                    && !self.constant_near(child)
+                    && (self.is_note(id)
+                        || self.is_event(id)
+                        || self.is_repeat(id)
+                        || self.is_checkpoint(id)
+                        || self.is_group(id)
+                        || self.is_branch(id));
+            }
+            child = parent;
+        }
+        false
     }
     /// compileField/compileEdge materialize reference ScopeObj through
     /// Root.EnsureChild(BoardIDA), even before that scope's own field visit.
@@ -624,6 +671,9 @@ impl<'a> Board<'a> {
     }
     pub(super) fn set_label(&mut self, obj: usize, field: NodeId) {
         self.label(obj, field);
+    }
+    pub(super) fn set_shape(&mut self, obj: usize, field: NodeId) {
+        self.reserved(obj, field, "shape");
     }
     pub(super) fn finish_fields(&mut self, obj: usize) {
         if matches!(self.objects[obj].shape.as_slice(), b"class" | b"sql_table") {
@@ -873,6 +923,13 @@ impl<'a> Board<'a> {
                         self.objects[obj].grid_columns_key =
                             self.compiler.arena.last_primary_key(field);
                     }
+                }
+            }
+            "grid-gap" | "horizontal-gap" | "vertical-gap" => {
+                if let Some(fields) = &mut self.gap_fields
+                    && let Some(index) = GAP_NAMES.iter().position(|gap| *gap == name)
+                {
+                    fields.entry(obj).or_default()[index] = Some(field);
                 }
             }
             "top" | "left" if scalar.value.scalar_string().parse::<i64>().is_ok() => {

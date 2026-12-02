@@ -584,6 +584,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: Default::default(),
             routes: Default::default(),

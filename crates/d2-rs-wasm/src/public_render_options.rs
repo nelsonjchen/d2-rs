@@ -17,8 +17,7 @@ pub(super) const FIELDS: [&str; 17] = [
     "target",
     "animateInterval",
     // d2js RenderOptions order. The boolean is always present (nil -> null).
-    // The color is omitempty. Source fill waits until the compiler accepts
-    // animate-progress; applyConfigs only copies a set config pointer.
+    // The color is omitempty.
     "animateProgress",
     "animateProgressColor",
     "salt",
@@ -70,7 +69,12 @@ pub(super) fn project(
     let mut output = Map::with_capacity(FIELDS.len());
     for field in FIELDS {
         if field == "animateProgressColor" {
-            if let Some(color) = nonempty_progress_color(options.get(field)) {
+            if let Some(color) = nonempty_progress_color(options.get(field)).or_else(|| {
+                config
+                    .and_then(|config| config.animate_progress_color.as_deref())
+                    .filter(|color| !color.is_empty())
+                    .map(|color| Value::String(color.to_owned()))
+            }) {
                 output.insert(field.to_owned(), color);
             }
             continue;
@@ -99,6 +103,7 @@ pub(super) fn project(
             "scale" => json!(config.and_then(|config| config.scale)),
             "forceAppendix" => json!(config.and_then(|config| config.force_appendix)),
             "animateInterval" => json!(config.and_then(|config| config.animate_interval)),
+            "animateProgress" => json!(config.and_then(|config| config.animate_progress)),
             _ => Value::Null,
         };
         output.insert(field.to_owned(), value);
@@ -122,7 +127,8 @@ fn project_with_defaults(
             let value = options.get(key).cloned().unwrap_or(Value::Null);
             // Map::remove is swap_remove and would reorder the tail.
             if key == "animateProgressColor" && nonempty_progress_color(Some(&value)).is_none() {
-                return None;
+                let color = config?.animate_progress_color.as_deref()?;
+                return (!color.is_empty()).then(|| (key.to_owned(), json!(color)));
             }
             Some((key.to_owned(), value))
         })
@@ -140,6 +146,7 @@ fn project_with_defaults(
         ("scale", json!(config.scale)),
         ("forceAppendix", json!(config.force_appendix)),
         ("animateInterval", json!(config.animate_interval)),
+        ("animateProgress", json!(config.animate_progress)),
     ] {
         if output[key].is_null() {
             output.insert(key.to_owned(), value);

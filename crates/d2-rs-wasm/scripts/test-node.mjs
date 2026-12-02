@@ -167,6 +167,23 @@ try {
 if (standardCompileWarnings.length !== 0) {
   throw new Error("standard D2.compile emitted a warning for an internal compatibility helper");
 }
+const warningFacade = new BrowserFacadeD2(() => runtime);
+const compileWarnings = [];
+const deprecatedShape = "a.shape: stored_data\n";
+const deprecatedShapeWarning = 'index:1:10: shape "stored_data" is deprecated and will be removed in D2 1.0. Use "stored-data" instead.';
+try {
+  console.warn = (message) => compileWarnings.push(message);
+  await warningFacade.compile(deprecatedShape);
+  // Go still emits unrelated deprecations on graph errors.
+  await rejects(() => warningFacade.compile(deprecatedShape + "b.shape: bogus\n"));
+  // An IR error stops compilation before the graph compiler emits warnings.
+  await rejects(() => warningFacade.compile(deprecatedShape + "b: ${missing}\n"));
+  await warningFacade.renderSVG(deprecatedShape);
+} finally {
+  console.warn = originalStandardCompileWarn;
+  await warningFacade.dispose();
+}
+deepStrictEqual(compileWarnings, Array(3).fill(deprecatedShapeWarning));
 const compiled = await d2.compile(source, { layout: "tala" });
 if (!compiled.diagram || compiled.diagram.shapes.length !== 2) {
   throw new Error("D2.compile did not return the source diagram projection");
@@ -200,7 +217,8 @@ const nestedWhitespaceCloud = `A\nlayers: { good: { ok }; bad: { ${whitespaceClo
 await rejects(() => d2.renderSVG(nestedWhitespaceCloud, { target: "layers.good" }), {
   message: "invalid diagram: render target root.layers[1].shapes[1].contentAspectRatio has invalid value NaN: must be finite and greater than zero",
 });
-// The interpolated class adds an explicit width only in the middle sample.
+// Go d2target.TweenFrameCount gives 80 ms five samples. The interpolated
+// class first adds an explicit width in the third sample.
 const tweenWhitespaceCloud = `vars: { n: 1 }
 classes: { "1": {}; "2": { width: 60 }; "3": {} }
 A -> B
@@ -213,7 +231,7 @@ await rejects(() => d2.compile(tweenWhitespaceCloud, tweenCloudOptions), {
   message: "Unexpected end of JSON input",
 });
 await rejects(() => d2.renderSVG(tweenWhitespaceCloud, tweenCloudOptions), {
-  message: "invalid diagram: render target root.steps[0].tweenFrames[1].shapes[1].contentAspectRatio has invalid value NaN: must be finite and greater than zero",
+  message: "invalid diagram: render target root.steps[0].tweenFrames[2].shapes[1].contentAspectRatio has invalid value NaN: must be finite and greater than zero",
 });
 if (!compiled.graph || !Array.isArray(compiled.graph.nodes) ||
     !Array.isArray(compiled.graph.edges) || !Array.isArray(compiled.graph.objects) ||

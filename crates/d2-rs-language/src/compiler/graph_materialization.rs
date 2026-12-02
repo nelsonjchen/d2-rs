@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! d2compiler/compile.go:113–225 and d2ir/expansion.go:180–265.
 use super::{CompileContext, Compiler, GraphCompileError, expansion};
-use d2_rs_core::{LayoutError, ast, ir};
+use d2_rs_core::{LayoutError, ir};
 
 pub(super) struct GraphContext {
     check: Option<CompileContext>,
@@ -101,9 +101,21 @@ impl Compiler {
     pub(super) fn has_graph_board_fields(&self, root: ir::NodeId) -> bool {
         ["layers", "scenarios", "steps"].iter().any(|name| {
             self.arena
-                .get_field(root, &[ast::raw_string_box(*name, true)])
+                .get_field(root, &[d2_rs_core::ast::raw_string_box(*name, true)])
                 .is_some()
         })
+    }
+    /// compileIR: building each authored board's AST materializes aliased
+    /// subtrees, so bound those extra occurrences once, before any board is
+    /// traversed (d2ir.ReserveVariableExpansionAliases).
+    pub(super) fn reserve_graph_aliases(&self, root: ir::NodeId) -> Result<(), GraphCompileError> {
+        if !self.arena.root(root) || !self.has_graph_board_fields(root) {
+            return Ok(());
+        }
+        self.reserve_variable_expansion_aliases(root, None)
+            .map_err(|_| {
+                GraphCompileError::VariableExpansionLimit(self.variable_expansion.limit.get())
+            })
     }
     pub(super) fn prepare_graph_board(
         &mut self,

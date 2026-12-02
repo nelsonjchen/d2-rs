@@ -52,7 +52,7 @@ impl Builder<'_> {
             ));
         }
         for c in self.diagram.connections() {
-            if c.opacity == 0.0 || c.text.label.is_empty() && c.icon.is_none() {
+            if c.opacity == 0.0 || c.text.label.is_empty() && !c.has_static_icon() {
                 continue;
             }
             let hole_box;
@@ -68,9 +68,9 @@ impl Builder<'_> {
                 };
                 let mut x = top_left.x.round() - 2.0;
                 let mut width = c.text.label_width + 4;
-                if c.icon.is_some() {
-                    x -= (CONNECTION_ICON_LABEL_GAP + DEFAULT_ICON_SIZE) as f64;
-                    width += CONNECTION_ICON_LABEL_GAP + DEFAULT_ICON_SIZE;
+                if c.has_static_icon() {
+                    x -= (CONNECTION_ICON_LABEL_GAP + c.icon_size()) as f64;
+                    width += CONNECTION_ICON_LABEL_GAP + c.icon_size();
                 }
                 hole_box = SceneBox {
                     x,
@@ -91,8 +91,8 @@ impl Builder<'_> {
                 hole_box = SceneBox {
                     x: top_left.x - 2.0,
                     y: top_left.y,
-                    width: (DEFAULT_ICON_SIZE + 4) as f64,
-                    height: DEFAULT_ICON_SIZE as f64,
+                    width: (c.icon_size() + 4) as f64,
+                    height: c.icon_size() as f64,
                 };
             }
             let mut hole = node(

@@ -23,7 +23,7 @@ pub(super) struct Link {
     inner: Option<usize>,
     pub legs: Vec<FrameLeg>,
     cameras: Vec<String>,
-    duration_ms: i64,
+    pub duration_ms: i64,
 }
 
 #[derive(Default)]
@@ -76,51 +76,7 @@ pub(super) fn bind<'a, 'b>(
     let mut updated = Vec::new();
     let mut next_route = 0;
     for (i, frame) in frames.iter().enumerate() {
-        let mut candidates = Vec::new();
-        let mut add = |id: &str, href, shape: Option<&TargetShape>| {
-            let Some(board) = nav.destination(href) else {
-                return;
-            };
-            let Some(to) = nav.frame(board) else { return };
-            let mut legs = nav.route_to(i, to);
-            if let ([leg], Some(shape)) = (legs.as_mut_slice(), shape)
-                && leg.zoom.inward
-            {
-                if shape.width > 0 && shape.height > 0 {
-                    leg.zoom = Zoom::new(shape, true);
-                } else {
-                    legs.clear();
-                }
-            }
-            let inner = legs
-                .last()
-                .and_then(|leg| nav.frame_layer(if leg.zoom.inward { to } else { i }));
-            if movement_ms == 0 {
-                legs.clear();
-            }
-            let duration_ms = RouteTiming::new(&legs, movement_ms).duration_ms();
-            candidates.push(Candidate {
-                class: base64_class(id),
-                opening: anchor(href),
-                connection: shape.is_none(),
-                link: Link {
-                    id: format!("d2-layer-link-{hash}-{next_route}"),
-                    from: i,
-                    to,
-                    inner,
-                    legs,
-                    cameras: Vec::new(),
-                    duration_ms,
-                },
-            });
-            next_route += 1;
-        };
-        for shape in frame.diagram.shapes.iter().flatten() {
-            add(&shape.id, &shape.link, Some(shape));
-        }
-        for edge in frame.diagram.connections.iter().flatten() {
-            add(&edge.id, &edge.link, None);
-        }
+        let candidates = candidates(nav, frame, hash, movement_ms, i, &mut next_route);
         if candidates.is_empty() {
             continue;
         }
@@ -156,6 +112,79 @@ pub(super) fn bind<'a, 'b>(
         artwork: updated,
         links: bound,
     }
+}
+
+pub(super) fn planned_links<'a>(
+    nav: &mut Navigation<'a>,
+    frames: &[PlaybackFrame<'a>],
+    movement_ms: i64,
+) -> Vec<Link> {
+    let mut next_route = 0;
+    frames
+        .iter()
+        .enumerate()
+        .flat_map(|(i, frame)| {
+            candidates(nav, frame, "", movement_ms, i, &mut next_route)
+                .into_iter()
+                .map(|candidate| candidate.link)
+        })
+        .collect()
+}
+
+fn candidates<'a>(
+    nav: &mut Navigation<'a>,
+    frame: &PlaybackFrame<'a>,
+    hash: &str,
+    movement_ms: i64,
+    i: usize,
+    next_route: &mut usize,
+) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    let mut add = |id: &str, href, shape: Option<&TargetShape>| {
+        let Some(board) = nav.destination(href) else {
+            return;
+        };
+        let Some(to) = nav.frame(board) else { return };
+        let mut legs = nav.route_to(i, to);
+        if let ([leg], Some(shape)) = (legs.as_mut_slice(), shape)
+            && leg.zoom.inward
+        {
+            if shape.width > 0 && shape.height > 0 {
+                leg.zoom = Zoom::new(shape, true);
+            } else {
+                legs.clear();
+            }
+        }
+        let inner = legs
+            .last()
+            .and_then(|leg| nav.frame_layer(if leg.zoom.inward { to } else { i }));
+        if movement_ms == 0 {
+            legs.clear();
+        }
+        let duration_ms = RouteTiming::new(&legs, movement_ms).duration_ms();
+        candidates.push(Candidate {
+            class: base64_class(id),
+            opening: anchor(href),
+            connection: shape.is_none(),
+            link: Link {
+                id: format!("d2-layer-link-{hash}-{}", *next_route),
+                from: i,
+                to,
+                inner,
+                legs,
+                cameras: Vec::new(),
+                duration_ms,
+            },
+        });
+        *next_route += 1;
+    };
+    for shape in frame.diagram.shapes.iter().flatten() {
+        add(&shape.id, &shape.link, Some(shape));
+    }
+    for edge in frame.diagram.connections.iter().flatten() {
+        add(&edge.id, &edge.link, None);
+    }
+    candidates
 }
 
 // Inspect the renderer's wrapper groups without rewriting anchors inside rich
@@ -252,7 +281,7 @@ impl Link {
 
     pub fn sequence(&self, slots: &[LayerSlot]) -> Option<LayerSlot> {
         let slot = *slots.get(self.to)?;
-        (self.inner.is_some() && slot.count > 1).then_some(slot)
+        ((self.has_camera() || self.inner.is_some()) && slot.count > 1).then_some(slot)
     }
 }
 

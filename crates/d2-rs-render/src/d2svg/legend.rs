@@ -222,6 +222,7 @@ pub(crate) fn render_legend(
             None,
             None,
             &[],
+            None,
         )?;
         write!(
             buf,
@@ -324,6 +325,7 @@ fn legend_connection_icon(
         false,
         false,
         false,
+        None,
     )?;
     Ok(format!(
         r#"<g transform="translate({x}, {y}) scale({})">{out}</g>"#,

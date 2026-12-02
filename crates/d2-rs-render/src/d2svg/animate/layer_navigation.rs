@@ -129,6 +129,12 @@ impl<'a> Navigation<'a> {
         self.exact[board]
     }
 
+    pub(super) fn has_layer_portal(&self) -> bool {
+        self.focus
+            .keys()
+            .any(|&(from, to)| self.zoom(from, to).is_some())
+    }
+
     fn zoom(&self, from: BoardId, to: BoardId) -> Option<Zoom> {
         let mut a = &self.boards[from];
         let mut b = &self.boards[to];

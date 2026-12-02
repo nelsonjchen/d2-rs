@@ -441,7 +441,7 @@ fn preserve_permissions(staged: &Path, info: &std::fs::Metadata) {
 enum CopyStatus {
     Done,
     Failed {
-        #[cfg_attr(not(test), allow(dead_code))]
+        #[cfg_attr(not(all(test, unix)), allow(dead_code))]
         opened: bool,
         error: String,
     },
@@ -634,6 +634,7 @@ fn wait_writable(fd: i32, path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(unix)]
 fn sleep_cancellable(total: Duration) -> Result<(), String> {
     let step = Duration::from_millis(2);
     let mut left = total;
@@ -2224,17 +2225,14 @@ fn is_executable(path: &Path) -> bool {
     let Ok(info) = std::fs::metadata(path) else {
         return false;
     };
-    if !info.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        info.permissions().mode() & 0o111 != 0
+        info.is_file() && info.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        info.is_file()
     }
 }
 
@@ -3030,13 +3028,12 @@ mod tests {
         };
         assert_eq!(error, expected);
         let _ = std::fs::remove_dir_all(&dir);
-        if super::look_path("ffmpeg").is_err() {
-            // Every destination check below sits behind the same LookPath.
-            return;
-        }
 
         #[cfg(unix)]
         {
+            if super::look_path("ffmpeg").is_err() {
+                return;
+            }
             let case = CaseDir::new("loop");
             let link_a = case.path().join("a.mp4");
             let link_b = case.path().join("b.mp4");

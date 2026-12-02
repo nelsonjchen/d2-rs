@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Compiled source graph metadata, distinct from the rendered target root.
-use d2_rs_core::{Graph, LayoutResult, Node, NodeId, NodeLabelState, Point, Size};
+use d2_rs_core::{
+    Graph, GraphAnnotation, LayoutResult, Node, NodeId, NodeLabelState, Point, SequenceV2Scope,
+    Size,
+};
 use serde_json::{Map, Value, json};
 
 /// Formatting Graph.AST populates source-spelling caches on Go's shared AST
@@ -79,6 +82,16 @@ pub(super) fn apply_formatted_reference_spellings(parts: &mut GraphParts, ast: &
 
 pub(super) fn root(graph: &Graph, layout: &LayoutResult) -> Value {
     let mut root = graph.source_root.clone().unwrap_or(Value::Null);
+    if let Some(annotation) = &graph.root_annotation {
+        root["attributes"]["annotation"] = source_annotation(annotation);
+    }
+    if let Some(scope) = graph
+        .sequence_v2
+        .as_ref()
+        .and_then(|v2| v2.scopes.get(&NodeId::ROOT))
+    {
+        root["attributes"]["sequence"] = sequence_options(scope);
+    }
     if let Some(rows_first) = graph.root_grid_row_directed {
         root["attributes"]["gridRowsFirst"] = Value::from(rows_first);
     }
@@ -95,6 +108,36 @@ pub(super) fn root(graph: &Graph, layout: &LayoutResult) -> Value {
         }
     }
     root
+}
+
+fn source_annotation(annotation: &GraphAnnotation) -> Value {
+    let mut value = json!({
+        "label": {"value": annotation.label.as_deref().unwrap_or_default()},
+        "labelDimensions": {
+            "width": annotation.label_width.unwrap_or_default(),
+            "height": annotation.label_height.unwrap_or_default()
+        }
+    });
+    for (key, scalar) in [
+        ("shape", &annotation.shape),
+        ("position", &annotation.position),
+        ("stroke", &annotation.stroke),
+        ("fontColor", &annotation.font_color),
+    ] {
+        if let Some(scalar) = scalar {
+            value[key] = json!({"value": scalar});
+        }
+    }
+    if !annotation.group.is_empty() {
+        value["group"] = json!(annotation.group);
+    }
+    if !annotation.cues.is_empty() {
+        value["cues"] = json!(annotation.cues);
+    }
+    if let Some(text) = annotation.text.as_ref().filter(|text| !text.is_empty()) {
+        value["text"] = json!(text);
+    }
+    value
 }
 
 /// The embedded geo.Box has the same wire representation on the root and objects.
@@ -199,6 +242,9 @@ fn objects(
                 serde_json::to_value(&source.references).expect("source references are JSON");
         }
         debug_assert_eq!(value, source.to_json());
+        if let Some(annotation) = graph.node_annotations.get(&id) {
+            value["attributes"]["annotation"] = source_annotation(annotation);
+        }
         if let Some(rows_first) = graph
             .grid_row_directed
             .get(id.0 as usize)
@@ -219,7 +265,32 @@ fn objects(
         let size = rect.map(|r| r.size).unwrap_or(node.size);
         value["box"] = graph_box(rect.map(|r| r.origin), size);
         let state = layout.node_labels.get(&id);
-        let (span_scalars, sequence_actor, z_index) = if has_sequence {
+        let v2 = graph.sequence_v2.as_ref().and_then(|data| {
+            if let Some(scope) = data.scopes.get(&id) {
+                value["attributes"]["sequence"] = sequence_options(scope);
+            }
+            let owner = graph.sequence_v2_owner(id)?;
+            let position = layout.sequence_v2.get(&owner)?.nodes.get(&id)?;
+            if let Some(source) = data.nodes.get(&id) {
+                let attributes = &mut value["attributes"];
+                set_declaration_order(attributes, &source.order, source.declaration_index);
+                attributes["shape"]["value"] = json!(source.shape);
+                if source.has_branch_options {
+                    attributes["sequence"] = if source.branched {
+                        json!({"branched":true})
+                    } else {
+                        json!({})
+                    };
+                }
+                if let Some(fill) = &source.label_fill {
+                    value["labelFill"] = json!({"value":fill});
+                }
+            }
+            Some(*position)
+        });
+        let (span_scalars, sequence_actor, z_index) = if let Some(z_index) = v2 {
+            (false, false, z_index)
+        } else if has_sequence && !graph.is_sequence_v2(Some(id)) {
             apply_sequence_object(graph, id, node, &mut value)
         } else {
             // d2layouts invokes d2sequence only for a sequence scope. The
@@ -252,7 +323,9 @@ fn objects(
         #[cfg(debug_assertions)]
         assert_eq!(value["attributes"].to_string(), previous_font.to_string());
         // Clearing a span's text does not clear an authored position pointer.
-        if (has_label
+        if (v2.is_some()
+            || graph.is_sequence_v2(Some(id))
+            || has_label
             || sequence_actor
             || (span_scalars && node.label_position != LabelPosition::Unset))
             && position != LabelPosition::Unset
@@ -275,6 +348,7 @@ fn objects(
         value["zIndex"] = Value::from(z_index);
         rows.push(value);
     }
+    publish_sequence_repeats(graph, layout, object_order, &mut rows);
     Ok(
         if rows.is_empty()
             && (document_root
@@ -288,6 +362,112 @@ fn objects(
             Value::Array(rows)
         },
     )
+}
+
+fn sequence_options(scope: &SequenceV2Scope) -> Value {
+    let mut options = json!({});
+    if scope.mirrored {
+        options["mirrored"] = Value::Bool(true);
+    }
+    if scope.numbered {
+        options["numbered"] = Value::Bool(true);
+    }
+    options
+}
+
+fn set_declaration_order(attributes: &mut Value, order: &[u64], index: usize) {
+    if !order.is_empty() {
+        attributes["sequenceOrder"] = json!(order);
+    }
+    if index != 0 {
+        attributes["sequenceDeclarationIndex"] = json!(index);
+    }
+}
+
+fn publish_sequence_repeats(
+    graph: &Graph,
+    layout: &LayoutResult,
+    object_order: &[NodeId],
+    rows: &mut Vec<Value>,
+) {
+    if !layout
+        .sequence_v2
+        .values()
+        .any(|scope| !scope.repeats.is_empty())
+    {
+        return;
+    }
+    let mut indices = vec![None; graph.nodes.len()];
+    for (index, id) in object_order.iter().enumerate() {
+        indices[id.0 as usize] = Some(index);
+    }
+    let mut generated = Vec::new();
+    for root in d2_rs_layout::sequence_injection_order(graph) {
+        let Some(scope) = layout.sequence_v2.get(&root.unwrap_or(NodeId::ROOT)) else {
+            continue;
+        };
+        for repeat in &scope.repeats {
+            let Some(actor_index) = indices[repeat.actor.0 as usize] else {
+                continue;
+            };
+            let actor = &rows[actor_index];
+            let origin = layout.boxes[&repeat.actor].origin;
+            let mut value = if repeat.generated {
+                let mut value = actor.clone();
+                value["id"] = json!(repeat.local_id);
+                value["id_val"] = json!(repeat.name);
+                value.as_object_mut().unwrap().remove("references");
+                value
+            } else {
+                let Some(index) = scope.nodes.keys().find_map(|&id| {
+                    (graph.node(id)?.external_id == repeat.id)
+                        .then_some(indices[id.0 as usize])
+                        .flatten()
+                }) else {
+                    continue;
+                };
+                let mut value = rows[index].clone();
+                let mut attributes = actor["attributes"].clone();
+                for key in ["sequenceOrder", "sequenceDeclarationIndex", "verticalGap"] {
+                    copy_field(&value["attributes"], &mut attributes, key);
+                }
+                value["attributes"] = attributes;
+                for key in [
+                    "labelPosition",
+                    "iconPosition",
+                    "class",
+                    "sql_table",
+                    "contentAspectRatio",
+                ] {
+                    copy_field(actor, &mut value, key);
+                }
+                value["attributes"]["shape"]["value"] = json!("actor");
+                rows[index] = value;
+                continue;
+            };
+            value["attributes"]["shape"]["value"] = json!("actor");
+            value["box"] = graph_box(
+                Some(Point {
+                    x: origin.x + repeat.rect.origin.x,
+                    y: origin.y + repeat.rect.origin.y,
+                }),
+                repeat.rect.size,
+            );
+            value["zIndex"] = json!(repeat.z);
+            generated.push(value);
+        }
+    }
+    // SaveOrder gives generated objects the same rank as the first authored object.
+    let at = rows.len().min(1);
+    rows.splice(at..at, generated);
+}
+
+fn copy_field(source: &Value, target: &mut Value, key: &str) {
+    if let Some(value) = source.get(key) {
+        target[key] = value.clone();
+    } else {
+        target.as_object_mut().unwrap().remove(key);
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -377,6 +557,9 @@ fn edges(graph: &Graph, layout: &LayoutResult, has_sequence: bool) -> Result<Val
             .and_then(|m| m.edges.get(&id))
             .ok_or_else(|| format!("compiled edge has no source metadata: {id:?}"))?
             .clone();
+        if let Some(annotation) = graph.edge_annotation(id) {
+            value["attributes"]["annotation"] = source_annotation(annotation);
+        }
         value["index"] = json!(
             graph
                 .edge_index(id)
@@ -426,17 +609,63 @@ fn edges(graph: &Graph, layout: &LayoutResult, has_sequence: bool) -> Result<Val
         if let Some(column) = columns.target {
             value["dstTableColumnIndex"] = Value::from(column);
         }
-        let z_index = if has_sequence {
+        let message = graph
+            .sequence_v2
+            .as_ref()
+            .and_then(|data| data.edges.get(&id));
+        let z_index = if let Some(message) = message {
+            let attributes = &mut value["attributes"];
+            set_declaration_order(attributes, &message.order, message.declaration_index);
+            if let Some(label) = label {
+                attributes["labelDimensions"] = json!({
+                    "width": label.size.width as i64,
+                    "height": label.size.height as i64,
+                });
+            }
+            if message.number != 0 {
+                value["sequenceNumber"] = json!(message.number);
+            }
+            if message.number_width != 0 {
+                value["sequenceNumberWidth"] = json!(message.number_width);
+            }
+            graph
+                .sequence_v2_owner(edge.source)
+                .and_then(|owner| layout.sequence_v2.get(&owner))
+                .and_then(|scope| scope.edges.get(&id))
+                .copied()
+                .unwrap_or_default()
+        } else if has_sequence
+            && graph.sequence_v2_owner(edge.source).is_none()
+            && graph.sequence_v2_owner(edge.target).is_none()
+        {
             d2_rs_render::source_graph_edge_z_index(graph, edge)
         } else {
-            debug_assert_eq!(d2_rs_render::source_graph_edge_z_index(graph, edge), 0);
             0
         };
         value["zIndex"] = Value::from(z_index);
         rows.push(value);
     }
-    for line in &layout.sequence_lifelines {
-        rows.push(sequence_lifeline(graph, line)?);
+    if layout.sequence_v2.is_empty() {
+        for line in &layout.sequence_lifelines {
+            rows.push(sequence_lifeline(graph, line)?);
+        }
+    } else {
+        for root in d2_rs_layout::sequence_injection_order(graph) {
+            if let Some(scope) = layout.sequence_v2.get(&root.unwrap_or(NodeId::ROOT)) {
+                rows.extend(
+                    scope
+                        .lines
+                        .iter()
+                        .map(|line| sequence_v2_line(layout, line)),
+                );
+            } else {
+                for line in &layout.sequence_lifelines {
+                    if d2_rs_layout::nearest_sequence_scope(graph, line.actor) == root {
+                        rows.push(sequence_lifeline(graph, line)?);
+                    }
+                }
+            }
+        }
     }
     Ok(
         if rows.is_empty() && layout.source_edge_storage != d2_rs_core::SourceEdgeStorage::Allocated
@@ -446,6 +675,29 @@ fn edges(graph: &Graph, layout: &LayoutResult, has_sequence: bool) -> Result<Val
             Value::Array(rows)
         },
     )
+}
+
+fn sequence_v2_line(layout: &LayoutResult, line: &d2_rs_core::SequenceV2Line) -> Value {
+    let origin = layout.boxes[&line.source].origin;
+    let route = line
+        .route
+        .iter()
+        .map(|point| Point {
+            x: origin.x + point.x,
+            y: origin.y + point.y,
+        })
+        .collect::<Vec<_>>();
+    let mut style = json!({});
+    if let Some(stroke) = &line.stroke {
+        style["stroke"] = json!({"value":stroke});
+    }
+    if let Some(width) = line.stroke_width {
+        style["strokeWidth"] = json!({"value":width.to_string()});
+    }
+    if let Some(dash) = &line.stroke_dash {
+        style["strokeDash"] = json!({"value":dash});
+    }
+    generated_line(line.index, line.z, &route, style)
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -461,11 +713,13 @@ fn sequence_lifeline(graph: &Graph, line: &d2_rs_core::SequenceLifeline) -> Resu
             style[name] = value.clone();
         }
     }
-    Ok(
-        json!({"index":0,"isCurve":false,"route":line.route,"src_arrow":false,"dst_arrow":false,
+    Ok(generated_line(0, 1, &line.route, style))
+}
+
+fn generated_line(index: usize, z_index: i32, route: &[Point], style: Value) -> Value {
+    json!({"index":index,"isCurve":false,"route":route,"src_arrow":false,"dst_arrow":false,
         "attributes":{"label":{"value":""},"labelDimensions":{"width":0,"height":0},"style":style,
-        "iconStyle":{},"near_key":null,"shape":{"value":""},"direction":{"value":""},"constraint":null},"zIndex":1}),
-    )
+        "iconStyle":{},"near_key":null,"shape":{"value":""},"direction":{"value":""},"constraint":null},"zIndex":z_index})
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -482,6 +736,7 @@ fn legend(legend: &d2_rs_core::Legend) -> Result<Value, String> {
         synthetic_root: None,
         route_curves: Default::default(),
         sequence_lifelines: Vec::new(),
+        sequence_v2: Default::default(),
         boxes: Default::default(),
         routes: Default::default(),
         edge_labels: Default::default(),

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! d2lib/d2.go:108–140,289–354: caller/source/default precedence.
+//! d2lib/d2.go:368–427: caller/source/default precedence.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,6 +22,18 @@ pub struct LibraryConfig {
     pub pad: Option<i64>,
     /// Source centering, before defaults.
     pub center: Option<bool>,
+    /// Source progress line selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_progress: Option<bool>,
+    /// Source progress line color. Empty leaves it unset.
+    #[serde(
+        deserialize_with = "deserialize_progress_color",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub animate_progress_color: String,
+    /// Source SVG scale, before defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
     /// Source layout, before defaults.
     pub layout_engine: Option<String>,
     /// Source light overrides.
@@ -55,6 +67,11 @@ pub struct LibraryRenderOptions {
     pub theme_overrides: Option<Palette>,
     /// Caller dark overrides; Some(empty) still takes precedence.
     pub dark_theme_overrides: Option<Palette>,
+    /// Explicit selection for the animation progress line.
+    pub animate_progress: Option<bool>,
+    /// Explicit progress line color. Empty uses the source color.
+    #[serde(deserialize_with = "deserialize_progress_color")]
+    pub animate_progress_color: String,
     /// Output font name.
     pub font: String,
     /// Optional SVG scale.
@@ -81,6 +98,12 @@ pub struct LibraryCompileOptions {
     pub font_family: Option<String>,
 }
 
+fn deserialize_progress_color<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Fill absent caller options from source configuration (d2lib.applyConfigs).
 pub fn apply_configs(
     config: Option<&LibraryConfig>,
@@ -100,9 +123,16 @@ pub fn apply_configs(
         sketch,
         pad,
         center,
+        animate_progress,
+        scale,
         theme_overrides,
         dark_theme_overrides
     );
+    if render.animate_progress_color.is_empty() {
+        render
+            .animate_progress_color
+            .clone_from(&config.animate_progress_color);
+    }
 }
 
 /// Apply upstream defaults after source precedence (d2lib.applyDefaults).
@@ -154,6 +184,9 @@ impl From<&d2_rs_language::compiler::DiagramConfig> for LibraryConfig {
             dark_theme_id: config.dark_theme_id,
             pad: config.pad,
             center: config.center,
+            animate_progress: config.animate_progress,
+            animate_progress_color: config.animate_progress_color.clone().unwrap_or_default(),
+            scale: config.scale,
             layout_engine: config.layout_engine.clone(),
             theme_overrides: palette(&config.theme_overrides),
             dark_theme_overrides: palette(&config.dark_theme_overrides),

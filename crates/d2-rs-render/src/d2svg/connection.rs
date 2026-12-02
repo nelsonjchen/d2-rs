@@ -6,6 +6,9 @@ mod crossings;
 pub use super::geo::Point;
 pub use crossings::{ConnectionGap, CrossingConnection, connection_crossings, paint_visible};
 
+pub use super::connection_icons::{
+    IconMotionPath, MAX_MOVING_ICONS, connection_icon_polygon, flatten_icon_motion_path,
+};
 use super::geo::{euclidean_distance, go_fmadd};
 
 /// Borrow the route and the endpoint widths needed for the rendered centerline.

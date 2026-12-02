@@ -9,6 +9,7 @@ use super::shape::{self, Shape as _};
 use super::svgpath::get_stroke_dash_attributes;
 use super::svgtext::format_float;
 use crate::target::{TargetConnection, TargetDiagram, TargetShape};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub(crate) const DEFAULT_ICON_SIZE: i64 = 32;
@@ -253,6 +254,17 @@ impl TargetShape {
 }
 
 impl TargetConnection {
+    /// d2target.NumberedCaption for painting and font subsetting.
+    pub(crate) fn numbered_caption(&self) -> Cow<'_, str> {
+        if self.sequence_number <= 0 {
+            Cow::Borrowed(&self.label)
+        } else if self.label.is_empty() {
+            Cow::Owned(self.sequence_number.to_string())
+        } else {
+            Cow::Owned(format!("{}. {}", self.sequence_number, self.label))
+        }
+    }
+
     pub(crate) fn rendered_stroke_width(&self) -> f64 {
         self.stroke_width as f64 + self.stroke_width_offset.0
     }
@@ -326,10 +338,77 @@ impl TargetConnection {
     }
 
     pub(crate) fn try_get_label_top_left(&self, route: &[Point]) -> Option<Point> {
+        self.label_top_left_with_widths(route, |_| 0.0)
+    }
+
+    pub(super) fn label_top_left_with_widths(
+        &self,
+        route: &[Point],
+        stroke_width: impl FnMut(&str) -> f64,
+    ) -> Option<Point> {
+        use d2_rs_core::{LabelPosition, Size, connection_icon};
+
         if let Some(caption) = &self.motion_label {
             return Some(Point::new(caption.x as f64, caption.y as f64));
         }
-        Position::from_string(&self.label_position)
+        let position = Position::from_string(&self.label_position);
+        if let Some(animation) = &self.icon_animation
+            && !position.is_on_edge()
+            && let Some(position) = match position {
+                Position::OutsideTopLeft => Some(LabelPosition::OutsideTopLeft),
+                Position::OutsideTopCenter => Some(LabelPosition::OutsideTopCenter),
+                Position::OutsideTopRight => Some(LabelPosition::OutsideTopRight),
+                Position::OutsideBottomLeft => Some(LabelPosition::OutsideBottomLeft),
+                Position::OutsideBottomCenter => Some(LabelPosition::OutsideBottomCenter),
+                Position::OutsideBottomRight => Some(LabelPosition::OutsideBottomRight),
+                Position::UnlockedTop => Some(LabelPosition::UnlockedTop),
+                Position::UnlockedBottom => Some(LabelPosition::UnlockedBottom),
+                _ => None,
+            }
+        {
+            let footprint = connection_icon::ConnectionIcon {
+                url: self.icon.as_ref().map(|icon| icon.path.as_str()),
+                shape: Some(&self.icon_shape),
+                animation: Some(connection_icon::ConnectionIconAnimation {
+                    rate: animation.rate.map(|rate| rate.0),
+                    duration_ms: animation.duration_ms,
+                }),
+            }
+            .moving_footprint();
+            let stroke = self.rendered_stroke_width();
+            let mut stroke_width = stroke_width;
+            let insets = if route.len() > 2 {
+                connection_icon::endpoint_insets(
+                    stroke,
+                    stroke_width(&self.src),
+                    stroke_width(&self.dst),
+                    self.src_arrow != "none",
+                    self.dst_arrow != "none",
+                )
+            } else {
+                [0.0; 2]
+            };
+            let route: Vec<_> = route
+                .iter()
+                .map(|pt| d2_rs_core::Point { x: pt.x, y: pt.y })
+                .collect();
+            return connection_icon::label_top_left(
+                &route,
+                position,
+                stroke,
+                self.label_percentage.0,
+                Size {
+                    width: self.label_width as f64,
+                    height: self.label_height as f64,
+                },
+                footprint,
+                self.border_radius.0,
+                self.is_curve,
+                insets,
+            )
+            .map(|pt| Point::new(pt.x, pt.y));
+        }
+        position
             .try_get_point_on_route(
                 route,
                 self.rendered_stroke_width(),
@@ -519,6 +598,12 @@ impl TargetDiagram {
             &mut x2,
             &mut y2,
         );
+        if let Some(canvas) = &self.canvas {
+            x1 = x1.min(canvas.x);
+            y1 = y1.min(canvas.y);
+            x2 = x2.max(canvas.x.wrapping_add(canvas.width));
+            y2 = y2.max(canvas.y.wrapping_add(canvas.height));
+        }
         Ok(((x1, y1), (x2, y2)))
     }
 
@@ -528,15 +613,13 @@ impl TargetDiagram {
         if shapes.is_empty() {
             return Ok(((0, 0), (0, 0)));
         }
-        let (mut x1, mut y1) = (i64::from(i32::MAX), i64::from(i32::MAX));
-        let (mut x2, mut y2) = (i64::from(i32::MIN), i64::from(i32::MIN));
+        let (mut min_x, mut min_y) = (i64::from(i32::MAX), i64::from(i32::MAX));
+        let (mut max_x, mut max_y) = (i64::from(i32::MIN), i64::from(i32::MIN));
         for s in shapes {
             let stroke = stroke_width_extent(s.stroke_width, s.stroke_width_offset.0);
             let half = half_ceil(stroke);
-            x1 = x1.min(s.pos.x - half);
-            y1 = y1.min(s.pos.y - half);
-            x2 = x2.max(s.pos.x + s.width + half);
-            y2 = y2.max(s.pos.y + s.height + half);
+            let (mut x1, mut y1) = (s.pos.x - half, s.pos.y - half);
+            let (mut x2, mut y2) = (s.pos.x + s.width + half, s.pos.y + s.height + half);
             if s.shape_type == "c4-person" {
                 let head_radius = (s.width as f64 * 0.22) as i64;
                 let head_center_y = (s.height as f64 * 0.18) as i64;
@@ -601,9 +684,28 @@ impl TargetDiagram {
                 x2 = x2.max(right);
                 y2 = y2.max(bottom);
             }
+            if let Some(offset) = &s.motion_offset {
+                x1 += offset.x.0.floor() as i64;
+                y1 += offset.y.0.floor() as i64;
+                x2 += offset.x.0.ceil() as i64;
+                y2 += offset.y.0.ceil() as i64;
+            }
+            min_x = min_x.min(x1);
+            min_y = min_y.min(y1);
+            max_x = max_x.max(x2);
+            max_y = max_y.max(y2);
         }
+        let (mut x1, mut y1, mut x2, mut y2) = (min_x, min_y, max_x, max_y);
+        let mut endpoint_widths = None;
         for c in self.connections_slice() {
             let half = half_ceil(stroke_width_extent(c.stroke_width, c.stroke_width_offset.0));
+            // Reserve the full icon footprint along the route so the viewport
+            // remains constant as the clock advances.
+            let half = if c.icon_animation.is_some() {
+                half.max(c.icon_size() / 2)
+            } else {
+                half
+            };
             let route = c.route_points();
             for point in &route {
                 x1 = x1.min(point.x.floor() as i64 - half);
@@ -612,7 +714,17 @@ impl TargetDiagram {
                 y2 = y2.max(point.y.ceil() as i64 + half);
             }
             if !c.label.is_empty() {
-                let tl = c.try_get_label_top_left(&route).unwrap_or_default();
+                let tl = c
+                    .label_top_left_with_widths(&route, |id| {
+                        let widths = endpoint_widths.get_or_insert_with(|| {
+                            shapes
+                                .iter()
+                                .map(|shape| (shape.id.as_str(), shape.rendered_stroke_width()))
+                                .collect::<HashMap<_, _>>()
+                        });
+                        widths.get(id).copied().unwrap_or_default()
+                    })
+                    .unwrap_or_default();
                 x1 = x1.min(tl.x as i64);
                 y1 = y1.min(tl.y as i64);
                 x2 = x2.max(tl.x as i64 + c.label_width);
@@ -724,7 +836,7 @@ impl TargetDiagram {
             }
         }
         for c in self.connections_slice() {
-            corpus += &c.label;
+            corpus += &c.numbered_caption();
             if let Some(annotation) = &c.annotation {
                 corpus += &annotation.label;
             }
@@ -748,7 +860,7 @@ impl TargetDiagram {
                 corpus += &s.label;
             }
             for c in legend.connections.iter().flatten() {
-                corpus += &c.label;
+                corpus += &c.numbered_caption();
             }
         }
         Ok(corpus)

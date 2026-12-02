@@ -490,11 +490,44 @@ pub struct Connection {
     pub icon_position: String,
     #[serde(rename = "iconBorderRadius", skip_serializing_if = "is_zero_f64")]
     pub icon_border_radius: f64,
+    #[serde(rename = "iconShape", skip_serializing_if = "String::is_empty")]
+    pub icon_shape: String,
+    #[serde(rename = "iconAnimation", skip_serializing_if = "Option::is_none")]
+    pub icon_animation: Option<ConnectionIconAnimation>,
     #[serde(rename = "zIndex")]
     pub z_index: i64,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ConnectionIconAnimation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
+    #[serde(rename = "durationMs", skip_serializing_if = "is_zero_i64")]
+    pub duration_ms: i64,
+    #[serde(rename = "previousID", skip_serializing_if = "Option::is_none")]
+    pub previous_id: Option<String>,
+}
+
 impl Connection {
+    pub fn has_static_icon(&self) -> bool {
+        self.icon_animation.is_none() && (self.icon.is_some() || !self.icon_shape.is_empty())
+    }
+
+    pub fn icon_size(&self) -> i64 {
+        d2_rs_core::connection_icon::ConnectionIcon {
+            url: self.icon.as_ref().map(|_| ""),
+            shape: Some(&self.icon_shape),
+            animation: self.icon_animation.as_ref().map(|animation| {
+                d2_rs_core::connection_icon::ConnectionIconAnimation {
+                    rate: animation.rate,
+                    duration_ms: animation.duration_ms,
+                }
+            }),
+        }
+        .size() as i64
+    }
+
     /// Connection.RenderedStrokeWidth.
     pub fn rendered_stroke_width(&self) -> f64 {
         self.stroke_width as f64 + self.stroke_width_offset

@@ -72,7 +72,11 @@ fn deadline_precedes_attribute_errors_and_never_publishes_a_graph() {
 #[test]
 fn repeated_graph_calls_share_the_original_ir_copy_budget() {
     for context_api in [false, true] {
-        let (c, root, ast) = compile("layers: {one: {a}}", 120);
+        // v0.10.1 compileBoard no longer copies the board; only class
+        // applications charge the shared budget on every graph call.
+        let source = "classes.c: {tooltip: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}; a.class: c; layers: {one: {b}}";
+        let allowance = compile(source, 0).0.variable_expansion_usage().1 as i64 + 120;
+        let (c, root, ast) = compile(source, allowance);
         let mut passed = 0;
         loop {
             let result = if context_api {
@@ -82,7 +86,11 @@ fn repeated_graph_calls_share_the_original_ir_copy_budget() {
             };
             match result {
                 Ok(_) => passed += 1,
-                Err(compiler::GraphCompileError::VariableExpansionLimit(120)) => break,
+                Err(compiler::GraphCompileError::VariableExpansionLimit(limit))
+                    if limit as i64 == allowance =>
+                {
+                    break;
+                }
                 Err(error) => panic!("unexpected error: {error}"),
             }
             assert!(passed < 20, "graph calls reset the compilation budget");

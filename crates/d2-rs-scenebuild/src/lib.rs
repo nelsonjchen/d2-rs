@@ -694,7 +694,7 @@ impl<'a> Builder<'a> {
                 ));
             }
         }
-        if c.icon.is_some() {
+        if c.has_static_icon() {
             if c.text.label.is_empty()
                 && !Position::from_string(&c.icon_position).is_edge_position()
             {
@@ -714,17 +714,18 @@ impl<'a> Builder<'a> {
                     "must resolve to a finite point on the route",
                 ));
             }
-            if !self
+        }
+        if c.icon.is_some()
+            && !self
                 .options
                 .assets
                 .as_ref()
                 .is_some_and(AssetOptions::has_resolver)
-            {
-                return Err(unsupported(
-                    &object,
-                    "icon asset without a configured resolver",
-                ));
-            }
+        {
+            return Err(unsupported(
+                &object,
+                "icon asset without a configured resolver",
+            ));
         }
         for (name, text) in [("srcLabel", &c.src_label), ("dstLabel", &c.dst_label)] {
             let Some(text) = text.as_ref().filter(|t| !t.label.is_empty()) else {
@@ -1559,7 +1560,7 @@ fn place_translation(
     if track.duration_ns <= 0 || track.keyframes.len() < 2 {
         return node;
     }
-    let keyframes = track
+    let keyframes: Vec<_> = track
         .keyframes
         .iter()
         .map(|key| d2_rs_scene::Keyframe {
@@ -1589,7 +1590,7 @@ fn place_translation(
         duration: track.duration_ns,
         repeat: false,
         phase: 0,
-        keyframes: Some(keyframes),
+        keyframes: Some(keyframes.into()),
     }]);
     wrapper
 }

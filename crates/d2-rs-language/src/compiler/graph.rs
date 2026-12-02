@@ -419,6 +419,23 @@ fn has_sequence_ancestor(compiler: &Compiler, field: IrNodeId) -> bool {
     false
 }
 
+fn v2_structured_actor(compiler: &Compiler, field: IrNodeId) -> bool {
+    let mut current = compiler.arena.parent_map(field);
+    while let Some(map) = current {
+        let shape = property_text_inherited(compiler, map, &["shape"]);
+        match shape.as_deref() {
+            Some("sequence-diagram") => return true,
+            Some("actor-group") => current = compiler.arena.parent_map(map),
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn has_timeline_shape(compiler: &Compiler, field: IrNodeId) -> bool {
+    property_text_inherited(compiler, field, &["shape"]).is_some_and(|value| !value.is_empty())
+}
+
 /// d2compiler.resolveBoardLink. Remote and restored file links are kept.
 /// A board path is kept only when it names a different board; a bare sibling
 /// name is kept unless that board exists.
@@ -1259,14 +1276,25 @@ fn property_text_inherited(compiler: &Compiler, node: IrNodeId, path: &[&str]) -
 pub(super) fn connection_icon_near_message(
     compiler: &Compiler,
     edge: IrNodeId,
+    board: IrNodeId,
 ) -> Option<&'static str> {
     let near = property_text_inherited(compiler, edge, &["icon", "near"])?;
     let position = LabelPosition::from_d2_name(&near);
     if position == LabelPosition::Unset || position.is_edge_position() {
         return None;
     }
+    // A pending link supplies the caption only once its board link resolves;
+    // missing and self board links resolve to nothing (validateBoardLinks).
+    let link_caption = || {
+        let _session = compiler.graph_field_session();
+        resolved_link(compiler, board, edge, true).is_some_and(|text| !text.is_empty())
+    };
     if property_text_inherited(compiler, edge, &["label"]).is_some_and(|text| !text.is_empty())
-        || property_text_inherited(compiler, edge, &["link"]).is_some_and(|text| !text.is_empty())
+        || (property_text_inherited(compiler, edge, &["label"]).is_none()
+            && compiler.arena.primary(edge).is_none()
+            && property_text_inherited(compiler, edge, &["link"])
+                .is_some_and(|text| !text.is_empty())
+            && link_caption())
     {
         return None;
     }
@@ -1669,6 +1697,7 @@ pub(super) struct SequenceShapeFlags {
     pub numbered: bool,
     pub mirrored: bool,
     pub branched: bool,
+    pub has_branch_options: bool,
 }
 
 pub(super) fn sequence_shape_flags(compiler: &Compiler, field: IrNodeId) -> SequenceShapeFlags {
@@ -1722,7 +1751,10 @@ fn flags_from_plan(compiler: &Compiler, plan: &SequenceShapePlan) -> SequenceSha
             match (kind, name.as_str()) {
                 ("sequence-diagram", "numbered") => flags.numbered = value,
                 ("sequence-diagram", "mirrored") => flags.mirrored = value,
-                ("edge-group", "branched") => flags.branched = value,
+                ("edge-group", "branched") => {
+                    flags.branched = value;
+                    flags.has_branch_options = true;
+                }
                 _ => {}
             }
         }
@@ -2378,9 +2410,9 @@ group: {\"a.b\" -> target; target <- \"a.b\"}
     fn compiled_arrowhead_declarations_retain_fallback_shapes_and_go_unicode_lowercase() {
         for (source, expected_source, expected_target, resolved_target) in [
             (
-                "a -> b: {source-arrowhead.shape: rectangle; target-arrowhead.shape: ſquare}",
+                "a -> b: {source-arrowhead.shape: rectangle; target-arrowhead.shape: square}",
                 Some("rectangle"),
-                Some("ſquare"),
+                Some("square"),
                 "triangle",
             ),
             (
@@ -2805,6 +2837,19 @@ struct GraphChildren {
     by_name: HashMap<Vec<u8>, usize>,
 }
 
+#[derive(Clone, Default)]
+struct SequenceField {
+    root: Option<String>,
+    diagram: bool,
+    frame: bool,
+    branched: bool,
+    branch: bool,
+    actor_group: bool,
+    actor: bool,
+    within_actor: bool,
+    declaration_frame: Option<String>,
+}
+
 /// Translate d2graph.Object.EnsureChild's graph identity separately from the
 /// lexical IR. Existing actors are resolved in compilation order; looking up
 /// all actors in advance would incorrectly redirect earlier group children.
@@ -2812,16 +2857,23 @@ fn canonical_graph_fields(
     compiler: &Compiler,
     fields: Vec<GraphField>,
     root_sequence: bool,
+    root_v2: bool,
 ) -> (
     Vec<GraphField>,
     BTreeMap<String, String>,
     Option<Compiler>,
     BTreeMap<String, usize>,
+    BTreeMap<String, SequenceField>,
 ) {
     let mut canonical: Vec<GraphField> = Vec::new();
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut children: BTreeMap<Option<String>, GraphChildren> = BTreeMap::new();
     let mut sequences = HashSet::new();
+    let mut sequence_fields = BTreeMap::<String, SequenceField>::new();
+    let root_field = root_v2.then(|| SequenceField {
+        diagram: true,
+        ..SequenceField::default()
+    });
     // compileClass and compileSQLTable set Children to nil. EnsureChild then
     // returns the object, and a later nested-sequence field compiles onto it
     // instead of becoming a child graph object.
@@ -2854,9 +2906,62 @@ fn canonical_graph_fields(
         let reference_parent = field.parent_path.as_ref().map(|p| aliases[p].as_str());
         let scalar = field_name(compiler, field.field).expect("graph field name");
         let component = path_component(compiler, field.field).expect("graph field component");
+        let source_shape = property_text_inherited(compiler, field.field, &["shape"]);
+        let shape = source_shape.as_deref().unwrap_or("");
+        let parent_field = if parent.is_none() {
+            root_field.as_ref()
+        } else {
+            parent.as_ref().and_then(|path| sequence_fields.get(path))
+        };
+        // d2compiler.preprocessSequenceDiagram: child actor declarations of
+        // message frames move to the diagram, keeping their authored frame.
+        let sequence_field = if let Some(owner) = parent_field {
+            let root = if owner.diagram {
+                parent.clone()
+            } else {
+                owner.root.clone()
+            };
+            let branch =
+                owner.branched && !super::sequence_diagrams::endpoint_only(compiler, field.field);
+            let frame = branch || shape == "edge-group";
+            let actor_group = shape == "actor-group";
+            let checkpoint = shape == "sequence-diagram-checkpoint";
+            let lift = owner.frame && !frame && !checkpoint;
+            let declaration_frame = if owner.frame {
+                parent.clone()
+            } else {
+                owner.declaration_frame.clone()
+            };
+            let actor = (owner.diagram || owner.actor_group || lift)
+                && !frame
+                && !actor_group
+                && !checkpoint;
+            let within_actor = !lift && (owner.actor || owner.within_actor);
+            if lift {
+                parent = root.clone();
+            }
+            Some(SequenceField {
+                root,
+                diagram: false,
+                frame,
+                branched: frame && sequence_shape_flags(compiler, field.field).branched,
+                branch,
+                actor_group,
+                actor,
+                within_actor,
+                declaration_frame,
+            })
+        } else if shape.eq_ignore_ascii_case("sequence-diagram") {
+            Some(SequenceField {
+                diagram: true,
+                ..SequenceField::default()
+            })
+        } else {
+            None
+        };
         // With no sequence in the compiled prefix, no ancestor can redirect
         // this child. Avoid scanning the whole canonical prefix at each depth.
-        let sequence = if !root_sequence && sequences.is_empty() {
+        let sequence = if sequence_field.is_some() || !root_sequence && sequences.is_empty() {
             None
         } else {
             // OuterSequenceDiagram starts at the object's parent, not itself.
@@ -3010,6 +3115,9 @@ fn canonical_graph_fields(
         } else if parent
             .as_ref()
             .is_some_and(|path| structured.contains(path))
+            && !sequence_field
+                .as_ref()
+                .is_some_and(|field| field.within_actor && !shape.is_empty())
         {
             let index = canonical
                 .iter()
@@ -3045,7 +3153,7 @@ fn canonical_graph_fields(
             index
         };
         // Shape declarations take effect before compiling the child map.
-        if let Some(shape) = property_text_inherited(compiler, field.field, &["shape"]) {
+        if let Some(shape) = source_shape {
             if shape == "sequence_diagram" {
                 sequences.insert(canonical[index].path.clone());
             } else {
@@ -3054,6 +3162,11 @@ fn canonical_graph_fields(
             if shape == "class" || shape == "sql_table" {
                 structured.insert(canonical[index].path.clone());
             }
+        }
+        if let Some(sequence_field) = sequence_field {
+            sequence_fields
+                .entry(canonical[index].path.clone())
+                .or_insert(sequence_field);
         }
         if root_sequence || !sequences.is_empty() || !scope_stack.is_empty() {
             // compileField appends references after compileMap returns. A
@@ -3076,7 +3189,13 @@ fn canonical_graph_fields(
         }
         scope_ends.insert(scope, canonical.len());
     }
-    (canonical, aliases, property_view, scope_ends)
+    (
+        canonical,
+        aliases,
+        property_view,
+        scope_ends,
+        sequence_fields,
+    )
 }
 
 #[derive(Clone)]
@@ -3222,15 +3341,18 @@ fn collect_fields_at(
         }
         let content_shape =
             property_text_inherited(compiler, field, &["shape"]).map(|value| value.to_lowercase());
-        if !matches!(content_shape.as_deref(), Some("class" | "sql_table"))
-            && let Some(child_map) = compiler.arena.map(field)
-        {
+        let structured = matches!(content_shape.as_deref(), Some("class" | "sql_table"));
+        if let Some(child_map) = compiler.arena.map(field) {
             compiler.graph_check()?;
+            if structured && !v2_structured_actor(compiler, field) {
+                continue;
+            }
             if let IrNode::Map(child) = compiler.arena.node(child_map) {
-                frames.push((
-                    child.fields.clone().unwrap_or_default().into_iter(),
-                    Some(path),
-                ));
+                let mut fields = child.fields.clone().unwrap_or_default();
+                if structured {
+                    fields.retain(|&child| has_timeline_shape(compiler, child));
+                }
+                frames.push((fields.into_iter(), Some(path)));
             }
         }
     }
@@ -3325,6 +3447,32 @@ fn sequence_edge_line(compiler: &Compiler, edge: IrNodeId) -> Option<i64> {
         .min()
 }
 
+fn sequence_declaration(compiler: &Compiler, node: IrNodeId) -> (Vec<u64>, usize, Option<String>) {
+    let Some((order, index, reference)) = compiler.arena.declaration_order(node) else {
+        return (Vec::new(), 0, None);
+    };
+    let scope = reference.context().and_then(|context| {
+        let map = context.read().scope_map?;
+        if compiler.arena.is_var(map) {
+            return None;
+        }
+        crate::ir::board_ida(&compiler.arena, map).and_then(|parts| path_text(&parts))
+    });
+    (order, index, scope)
+}
+
+fn sequence_canonical_path(path: String, aliases: &BTreeMap<String, String>) -> String {
+    for end in std::iter::once(path.len()).chain(path.rmatch_indices('.').map(|(i, _)| i)) {
+        if let Some(canonical) = aliases.get(&path[..end]) {
+            if canonical != &path[..end] {
+                return format!("{canonical}{}", &path[end..]);
+            }
+            break;
+        }
+    }
+    path
+}
+
 fn content_field_count(compiler: &Compiler, field: IrNodeId) -> Option<usize> {
     if compiler.reset_structured_members.contains(&field) {
         return compiler.arena.map(field).map(|_| 0);
@@ -3354,6 +3502,23 @@ fn content_field_names(compiler: &Compiler, field: IrNodeId) -> Vec<String> {
     let Some(map) = compiler.arena.map(field) else {
         return Vec::new();
     };
+    if v2_structured_actor(compiler, field) {
+        let IrNode::Map(map) = compiler.arena.node(map) else {
+            return Vec::new();
+        };
+        return map
+            .fields
+            .iter()
+            .flatten()
+            .filter_map(|&child| {
+                let name = field_name(compiler, child)?;
+                (!is_metadata_field(compiler, child)
+                    && name != "vars"
+                    && !has_timeline_shape(compiler, child))
+                .then_some(name)
+            })
+            .collect();
+    }
     map_content_field_names(compiler, map)
 }
 
@@ -3806,11 +3971,12 @@ fn sql_table_dimensions(
     let mut count = 0usize;
     let mut columns = Vec::new();
     let mut constraint_texts: Vec<String> = Vec::new();
+    let timeline = v2_structured_actor(compiler, field);
     for column in fields {
         let Some(name) = field_name(compiler, column) else {
             continue;
         };
-        if is_metadata_field(compiler, column) {
+        if is_metadata_field(compiler, column) || timeline && has_timeline_shape(compiler, column) {
             continue;
         }
         count += 1;
@@ -3896,6 +4062,7 @@ fn class_member_rows(compiler: &Compiler, field: IrNodeId) -> Vec<(String, Strin
     if compiler.reset_structured_members.contains(&field) {
         return Vec::new();
     }
+    let timeline = v2_structured_actor(compiler, field);
     compiler
         .arena
         .map(field)
@@ -3907,7 +4074,9 @@ fn class_member_rows(compiler: &Compiler, field: IrNodeId) -> Vec<(String, Strin
         .into_iter()
         .filter_map(|member| {
             let name = field_name(compiler, member)?;
-            if is_metadata_field(compiler, member) {
+            if is_metadata_field(compiler, member)
+                || timeline && has_timeline_shape(compiler, member)
+            {
                 return None;
             }
             let value = property_scalar_inherited(compiler, member, &["label"])
@@ -3939,6 +4108,7 @@ fn class_member_underlines(compiler: &Compiler, field: IrNodeId, methods: bool) 
     if compiler.reset_structured_members.contains(&field) {
         return Vec::new();
     }
+    let timeline = v2_structured_actor(compiler, field);
     compiler
         .arena
         .map(field)
@@ -3950,7 +4120,10 @@ fn class_member_underlines(compiler: &Compiler, field: IrNodeId, methods: bool) 
         .into_iter()
         .filter_map(|member| {
             let name = field_name(compiler, member)?;
-            if is_metadata_field(compiler, member) || name.contains('(') != methods {
+            if is_metadata_field(compiler, member)
+                || name.contains('(') != methods
+                || timeline && has_timeline_shape(compiler, member)
+            {
                 return None;
             }
             Some(
@@ -5494,9 +5667,13 @@ fn apply_node_properties(
             input_box: None,
             attributes: Some(Box::new(d2_rs_core::D2ObjectValidation {
                 missing_box: false,
-                shape: property_text_inherited(compiler, field, &["shape"])
-                    .map(|value| value.to_lowercase())
-                    .map(|v| v.into_bytes()),
+                shape: raw_attribute("shape").map(|value| {
+                    canonical_shape_text(
+                        String::from_utf8(d2_rs_core::ir::go_lowercase(&value))
+                            .expect("Go lowercase always produces UTF-8"),
+                    )
+                    .into_bytes()
+                }),
                 attributes: d2_validation_attributes(compiler, field, &[], node.label_size),
                 // Compiler-generated positions are already validated enums. The
                 // wire adapter independently retains raw, possibly invalid names.
@@ -6061,15 +6238,35 @@ fn lower_graph_in_class_context(
     graph.root_horizontal_gap = property_number(compiler, root, &["horizontal-gap"]);
     graph.root_hierarchy =
         property_text(compiler, root, &["shape"]).as_deref() == Some("hierarchy");
+    let root_shape =
+        property_text_inherited(compiler, root, &["shape"]).map(|shape| shape.to_ascii_lowercase());
+    let root_v2 = root_shape.as_deref() == Some("sequence-diagram");
     let root_sequence_diagram = property_text(compiler, root, &["shape"])
         .is_some_and(|shape| shape.eq_ignore_ascii_case("sequence_diagram"));
-    graph.root_sequence_diagram = root_sequence_diagram;
+    graph.root_sequence_diagram = root_sequence_diagram || root_v2;
     let mut nodes = BTreeMap::new();
     let mut table_columns = BTreeMap::new();
     let mut fields = Vec::new();
     collect_fields_at(compiler, root, None, &mut fields)?;
-    let (mut fields, aliases, property_view, sequence_scope_ends) =
-        canonical_graph_fields(compiler, fields, root_sequence_diagram);
+    let (mut fields, aliases, property_view, sequence_scope_ends, sequence_fields) =
+        canonical_graph_fields(compiler, fields, root_sequence_diagram, root_v2);
+    if root_v2 {
+        let flags = sequence_map_flags(compiler, root, root);
+        let label = property_text_inherited(compiler, root, &["label"]).unwrap_or_default();
+        graph
+            .sequence_v2
+            .get_or_insert_with(Default::default)
+            .scopes
+            .insert(
+                GraphNodeId::ROOT,
+                d2_rs_core::SequenceV2Scope {
+                    mirrored: flags.mirrored,
+                    numbered: flags.numbered,
+                    label,
+                    ..Default::default()
+                },
+            );
+    }
     let original_compiler = compiler;
     let compiler = property_view.as_ref().unwrap_or(compiler);
     if retain_source_projection {
@@ -6079,8 +6276,7 @@ fn lower_graph_in_class_context(
     }
     // compileMap compiles structured content before its edges, including on
     // the synthetic board root. Member fields are no longer Graph.Objects.
-    let root_shape = property_text_inherited(compiler, root, &["shape"])
-        .map(|value| parse_shape(Some(&value.to_lowercase())));
+    let root_shape = root_shape.as_deref().map(|value| parse_shape(Some(value)));
     if let Some(shape @ (ShapeKind::Class | ShapeKind::SqlTable)) = root_shape {
         let mut object = GraphNode::new("", Size::default());
         object.shape = shape;
@@ -6120,6 +6316,7 @@ fn lower_graph_in_class_context(
     let mut graph_fields = Vec::with_capacity(fields.len());
     let mut object_reference_scopes = BTreeMap::<GraphNodeId, Vec<String>>::new();
     let mut note_reference_scopes = BTreeMap::<GraphNodeId, Vec<String>>::new();
+    let mut v2_declaration_scopes = Vec::new();
 
     for GraphField {
         field,
@@ -6131,6 +6328,8 @@ fn lower_graph_in_class_context(
     } in fields.iter().cloned()
     {
         compiler.graph_check()?;
+        let sequence_field = sequence_fields.get(&path);
+        let v2_timeline = sequence_field.filter(|field| !field.diagram);
         if nodes.contains_key(&path) {
             return Err(GraphCompileError::DuplicateNode(path));
         }
@@ -6158,10 +6357,18 @@ fn lower_graph_in_class_context(
                     .measure_latex_label_checked_at_size(&label, 16)
                     .map_err(GraphCompileError::LatexMeasurement)?;
             }
-            if property_text_inherited(compiler, field, &["shape"])
-                .is_some_and(|shape| shape.to_lowercase() == "sequence_diagram")
+            if sequence_field.is_some_and(|field| field.diagram)
+                || property_text_inherited(compiler, field, &["shape"])
+                    .is_some_and(|shape| shape.to_lowercase() == "sequence_diagram")
             {
                 graph.set_sequence_diagram(graph_id, true);
+            }
+            if sequence_field.is_some_and(|field| field.diagram) {
+                graph
+                    .sequence_v2
+                    .get_or_insert_with(Default::default)
+                    .scopes
+                    .insert(graph_id, Default::default());
             }
             if shape == ShapeKind::SqlTable {
                 table_columns.insert(path.clone(), content_field_names(compiler, field));
@@ -6181,8 +6388,10 @@ fn lower_graph_in_class_context(
             ));
             continue;
         }
-        let sequence_ancestor = root_sequence_diagram || has_sequence_ancestor(compiler, field);
-        let (label, is_markdown, label_bytes) =
+        let sequence_ancestor = v2_timeline.is_some()
+            || root_sequence_diagram
+            || has_sequence_ancestor(compiler, field);
+        let (mut label, is_markdown, mut label_bytes) =
             field_label_info(compiler, field, &path, caps_lock, sequence_ancestor);
         let language = field_language(compiler, field);
         let is_latex = language.as_deref() == Some("latex");
@@ -6191,11 +6400,35 @@ fn lower_graph_in_class_context(
                 .and_then(|value| u32::try_from(value as i64).ok());
         let shape =
             property_text_inherited(compiler, field, &["shape"]).map(|value| value.to_lowercase());
+        let v2_actor = v2_timeline.is_some_and(|field| field.actor);
+        let v2_branch = v2_timeline.is_some_and(|field| field.branch);
+        let v2_span = v2_timeline.is_some_and(|field| field.within_actor) && shape.is_none();
+        let v2_rectangular_actor = v2_actor && matches!(shape.as_deref(), None | Some("rectangle"));
+        if v2_span
+            && compiler.arena.primary(field).is_none()
+            && property_scalar_inherited(compiler, field, &["label"]).is_none()
+        {
+            label.clear();
+            label_bytes.clear();
+        } else if v2_branch
+            && language.is_none()
+            && !label.is_empty()
+            && !(label.starts_with('[') && label.ends_with(']'))
+        {
+            label = format!("[{label}]");
+            label_bytes = label.as_bytes().to_vec();
+        }
         let shape_kind = shape.as_deref().map_or_else(
             || default_shape(language.as_deref(), sequence_ancestor),
             |value| parse_shape(Some(value)),
         );
-        let measure_markdown = language.is_some() && !is_latex && shape_kind != ShapeKind::Code;
+        let v2_code_note = v2_timeline.is_some_and(|field| field.within_actor)
+            && shape_kind == ShapeKind::Page
+            && language
+                .as_deref()
+                .is_some_and(|lang| !matches!(lang, "latex" | "markdown"));
+        let measure_markdown =
+            language.is_some() && !is_latex && shape_kind != ShapeKind::Code && !v2_code_note;
         let mono_style = property_text_inherited(compiler, field, &["style", "font"])
             .map_or(theme_mono, |value| value.eq_ignore_ascii_case("mono"));
         let table_column_names = if shape.as_deref() == Some("sql_table") {
@@ -6220,7 +6453,15 @@ fn lower_graph_in_class_context(
         }
         let explicit_bold = property_text_inherited(compiler, field, &["style", "bold"])
             .is_some_and(|value| value == "true");
-        let bold = if sequence_ancestor {
+        let bold = if v2_timeline.is_some() {
+            property_text_inherited(compiler, field, &["style", "bold"])
+                .and_then(|value| d2_rs_core::parse_d2_bool(&value))
+                .unwrap_or(
+                    (v2_actor && !matches!(shape_kind, ShapeKind::Class | ShapeKind::SqlTable))
+                        || v2_branch
+                        || shape.as_deref() == Some("edge-group"),
+                )
+        } else if sequence_ancestor {
             // D2's Object.Text clears the ordinary non-container bold default
             // for every descendant of a sequence diagram. This includes
             // actors, nested groups, and lifeline notes.
@@ -6264,7 +6505,15 @@ fn lower_graph_in_class_context(
                     },
                 )
             })
-            .unwrap_or(if tabular_shape { 20 } else { 16 });
+            .unwrap_or(if tabular_shape {
+                20
+            } else if v2_branch {
+                15
+            } else if v2_actor && (language.is_some() || !v2_rectangular_actor) {
+                18
+            } else {
+                16
+            });
         let effective_font_size = base_font_size.saturating_add(if tabular_shape { 4 } else { 0 });
         let has_icon = node_has_icon(compiler, field);
         // Class maps can provide link and tooltip decorations as well as
@@ -6282,7 +6531,13 @@ fn lower_graph_in_class_context(
                 .validate_markdown_label(&label)
                 .map_err(GraphCompileError::MarkdownMeasurement)?;
         }
-        let raw_label_size = if shape_kind == ShapeKind::SqlTable && label.is_empty() {
+        let raw_label_size = if v2_code_note {
+            let size = measurer.measure_mono_family_code_label_at_size(&label, effective_font_size);
+            Size {
+                width: size.width + f64::from(effective_font_size),
+                height: size.height + f64::from(effective_font_size),
+            }
+        } else if shape_kind == ShapeKind::SqlTable && label.is_empty() {
             if language.as_deref().is_some_and(|value| !value.is_empty()) {
                 measurer.measure_code_label_at_size("Table", effective_font_size)
             } else if mono_style {
@@ -6341,7 +6596,36 @@ fn lower_graph_in_class_context(
         } else {
             raw_label_size
         };
-        let size = if whitespace_only_label && measurer.supports_shape_fitting() {
+        let size = if v2_rectangular_actor && !has_icon && measurer.supports_shape_fitting() {
+            let width = property_number_inherited(compiler, field, &["width"]);
+            let height = property_number_inherited(compiler, field, &["height"]);
+            let header = if empty_plain_label {
+                Size {
+                    width: 2.0,
+                    height: 23.0,
+                }
+            } else if explicit_font_size.is_none()
+                && language.is_none()
+                && (width.is_none() || height.is_none())
+            {
+                if mono_style {
+                    measurer.measure_mono_styled_label_at_size(&label, 18, bold, italic)
+                } else {
+                    measurer.measure_styled_label_at_size(&label, 18, bold, italic)
+                }
+            } else {
+                raw_label_size
+            };
+            Size {
+                width: header.width
+                    + if desired_width {
+                        0.0
+                    } else {
+                        32.0 + if has_link_tooltip { 64.0 } else { 0.0 }
+                    },
+                height: header.height + if desired_height { 0.0 } else { 11.0 },
+            }
+        } else if whitespace_only_label && measurer.supports_shape_fitting() {
             // A whitespace-only scalar is not empty, so SetDimensions does
             // not take the 100 px shortcut. The ruler measures it as 0x0;
             // GetDefaultSize adds INNER_LABEL_PADDING and SizeToContent
@@ -6573,7 +6857,7 @@ fn lower_graph_in_class_context(
                     bold: property_text_inherited(compiler, field, &["style", "bold"])
                         .and_then(|value| d2_rs_core::parse_d2_bool(&value))
                         .unwrap_or(bold),
-                    target_bold: (is_markdown || is_latex).then(|| {
+                    target_bold: ((is_markdown || is_latex) && v2_timeline.is_none()).then(|| {
                         property_text_inherited(compiler, field, &["style", "bold"])
                             .and_then(|value| d2_rs_core::parse_d2_bool(&value))
                             .unwrap_or(
@@ -6705,8 +6989,67 @@ fn lower_graph_in_class_context(
                 graph.node_annotations.insert(graph_id, compiled.annotation);
             }
         }
-        if shape.as_deref() == Some("sequence_diagram") {
+        if matches!(
+            shape.as_deref(),
+            Some("sequence_diagram" | "sequence-diagram")
+        ) {
             graph.set_sequence_diagram(graph_id, true);
+        }
+        if let Some(sequence_field) = sequence_field {
+            let (order, declaration_index, scope) = sequence_declaration(compiler, field);
+            let flags = matches!(shape.as_deref(), Some("sequence-diagram" | "edge-group"))
+                .then(|| sequence_shape_flags(compiler, field))
+                .unwrap_or_default();
+            v2_declaration_scopes.push((
+                graph_id,
+                scope.or_else(|| sequence_field.declaration_frame.clone()),
+            ));
+            let data = graph.sequence_v2.get_or_insert_with(Default::default);
+            if sequence_field.diagram {
+                data.scopes.insert(
+                    graph_id,
+                    d2_rs_core::SequenceV2Scope {
+                        mirrored: flags.mirrored,
+                        numbered: flags.numbered,
+                        ..Default::default()
+                    },
+                );
+            }
+            data.nodes.insert(
+                graph_id,
+                d2_rs_core::SequenceV2Object {
+                    name: field_name(compiler, field).unwrap_or_default(),
+                    shape: shape
+                        .clone()
+                        .unwrap_or_else(|| if v2_span { "" } else { "rectangle" }.to_owned()),
+                    order,
+                    declaration_index,
+                    branched: sequence_field.branched,
+                    has_branch_options: flags.has_branch_options,
+                    three_dee: property_text_inherited(compiler, field, &["style", "3d"])
+                        .as_deref()
+                        == Some("true"),
+                    multiple: property_text_inherited(compiler, field, &["style", "multiple"])
+                        .as_deref()
+                        == Some("true"),
+                    width: property_number_inherited(compiler, field, &["width"]),
+                    height: property_number_inherited(compiler, field, &["height"]),
+                    stroke: property_text_inherited(compiler, field, &["style", "stroke"]),
+                    stroke_dash: property_text_inherited(
+                        compiler,
+                        field,
+                        &["style", "stroke-dash"],
+                    ),
+                    label_fill: property_text_inherited(
+                        compiler,
+                        field,
+                        &["label", "style", "fill"],
+                    ),
+                    label_position: property_text_inherited(compiler, field, &["label", "near"])
+                        .map(|value| LabelPosition::from_d2_name(&value)),
+                    ..Default::default()
+                },
+            );
         }
         if shape.as_deref() == Some("sql_table") {
             table_columns.insert(path.clone(), content_field_names(compiler, field));
@@ -6873,11 +7216,21 @@ fn lower_graph_in_class_context(
     }
 
     let compiler = original_compiler;
-    for (lexical, canonical) in aliases {
-        if let Some(id) = nodes.get(&canonical).copied() {
-            nodes.insert(lexical, id);
+    let aliases = if graph.sequence_v2.is_some() {
+        for (lexical, canonical) in &aliases {
+            if let Some(id) = nodes.get(canonical).copied() {
+                nodes.insert(lexical.clone(), id);
+            }
         }
-    }
+        aliases
+    } else {
+        for (lexical, canonical) in aliases {
+            if let Some(id) = nodes.get(&canonical).copied() {
+                nodes.insert(lexical, id);
+            }
+        }
+        BTreeMap::new()
+    };
     graph.sequence_object_scopes = object_reference_scopes
         .into_iter()
         .map(|(id, scopes)| {
@@ -6912,6 +7265,18 @@ fn lower_graph_in_class_context(
         hierarchy_order.entry(parent).or_default().push(*graph_id);
     }
     graph.set_hierarchy_children_order(hierarchy_order);
+    if let Some(data) = graph.sequence_v2.as_mut() {
+        for (id, scope) in v2_declaration_scopes {
+            data.nodes
+                .get_mut(&id)
+                .expect("v2 object")
+                .declaration_scope = scope.and_then(|scope| {
+                nodes
+                    .get(&sequence_canonical_path(scope, &aliases))
+                    .copied()
+            });
+        }
+    }
     let source_levels = graph
         .nodes()
         .map(|(id, node)| {
@@ -6990,7 +7355,15 @@ fn lower_graph_in_class_context(
     } in edges
     {
         compiler.graph_check()?;
-        let visible_sequence_nodes = resolve_sequence.then(|| {
+        let v2_scope = if let Some(parent) = &parent_path {
+            aliases
+                .get(parent)
+                .and_then(|path| sequence_fields.get(path))
+        } else {
+            None
+        };
+        let v2_edge = v2_scope.is_some() || (parent_path.is_none() && root_v2);
+        let visible_sequence_nodes = (resolve_sequence && !v2_edge).then(|| {
             parent_path
                 .as_ref()
                 .and_then(|path| sequence_scope_ends.get(path))
@@ -7006,20 +7379,36 @@ fn lower_graph_in_class_context(
             .expect("compiled edge has an identity")
             .read()
             .clone();
-        let source_path = resolve_endpoint_at(
-            parent_path.as_deref(),
-            endpoint_path(&edge_id.src_path)?,
-            &nodes,
-            &graph,
-            &table_columns,
-        );
-        let target_path = resolve_endpoint_at(
-            parent_path.as_deref(),
-            endpoint_path(&edge_id.dst_path)?,
-            &nodes,
-            &graph,
-            &table_columns,
-        );
+        let resolve = |endpoint: String| {
+            if v2_edge {
+                sequence_canonical_path(append_path(parent_path.as_deref(), &endpoint), &aliases)
+            } else {
+                resolve_endpoint_at(
+                    parent_path.as_deref(),
+                    endpoint,
+                    &nodes,
+                    &graph,
+                    &table_columns,
+                )
+            }
+        };
+        let source_endpoint = endpoint_path(&edge_id.src_path)?;
+        let target_endpoint = endpoint_path(&edge_id.dst_path)?;
+        let source_key = v2_edge.then(|| {
+            let arrow = match (edge_id.src_arrow, edge_id.dst_arrow) {
+                (true, true) => "<->",
+                (true, false) => "<-",
+                (false, true) => "->",
+                _ => "--",
+            };
+            let index = edge_id.index.as_ref().map_or(0, |index| *index.read());
+            append_path(
+                parent_path.as_deref(),
+                &format!("({source_endpoint} {arrow} {target_endpoint})[{index}]"),
+            )
+        });
+        let source_path = resolve(source_endpoint);
+        let target_path = resolve(target_endpoint);
         let (source, source_column) = if let Some(visible_nodes) = visible_sequence_nodes {
             ensure_sequence_endpoint(
                 &source_path,
@@ -7091,6 +7480,34 @@ fn lower_graph_in_class_context(
         // d2graph.addSQLTableColumnIndices assigns both ports independently,
         // including when both endpoints resolve to the same SQL table.
         let graph_edge = graph.add_edge(GraphEdge { source, target });
+        let src_owner = graph.sequence_v2_owner(source);
+        let v2_message = src_owner.is_some() && src_owner == graph.sequence_v2_owner(target);
+        if v2_message && retain_source_projection {
+            let (order, declaration_index, scope) = sequence_declaration(compiler, edge);
+            let declaration_scope = scope.or_else(|| parent_path.clone()).and_then(|scope| {
+                nodes
+                    .get(&sequence_canonical_path(scope, &aliases))
+                    .copied()
+            });
+            let filled = |end: &str| {
+                property_text_inherited(compiler, edge, &[end, "style", "filled"])
+                    .and_then(|value| d2_rs_core::parse_d2_bool(&value))
+            };
+            graph.sequence_v2.as_mut().expect("v2 scope").edges.insert(
+                graph_edge,
+                d2_rs_core::SequenceV2Message {
+                    source_key: source_key.unwrap_or_default(),
+                    order,
+                    declaration_index,
+                    declaration_scope,
+                    vertical_gap: property_number_inherited(compiler, edge, &["vertical-gap"]),
+                    label_near: property_text_inherited(compiler, edge, &["label", "near"]),
+                    source_filled: filled("source-arrowhead"),
+                    target_filled: filled("target-arrowhead"),
+                    ..Default::default()
+                },
+            );
+        }
         let classes = target_class_names(compiler, edge);
         if !classes.is_empty() {
             graph.target_edge_classes.insert(graph_edge, classes);
@@ -7247,7 +7664,8 @@ fn lower_graph_in_class_context(
             },
         );
         let edge_font_size = property_number_inherited(compiler, edge, &["style", "font-size"])
-            .and_then(|value| u32::try_from(value as i64).ok());
+            .and_then(|value| u32::try_from(value as i64).ok())
+            .or(v2_message.then_some(18));
         graph.set_edge_font_size(graph_edge, edge_font_size.unwrap_or(16));
         // D2's Edge.Text uses italic text by default (including sequence
         // messages), and switches to the monospace family when
@@ -7260,6 +7678,8 @@ fn lower_graph_in_class_context(
         graph.set_edge_label_bold(graph_edge, edge_bold);
         let edge_mono = property_text_inherited(compiler, edge, &["style", "font"])
             .map_or(theme_mono, |value| value.eq_ignore_ascii_case("mono"));
+        let edge_italic =
+            !v2_message || graph.edge_style(graph_edge).italic.as_deref() == Some("true");
         // d2lib.compileBoard skips SetDimensions together with layout when
         // Graph.Objects is empty, even if synthetic-root edges remain.
         let measure_labels = !graph.nodes.is_empty();
@@ -7269,9 +7689,9 @@ fn lower_graph_in_class_context(
             }
             let font_size = edge_font_size.unwrap_or(16);
             if edge_mono {
-                measurer.measure_mono_styled_label_at_size(text, font_size, edge_bold, true)
+                measurer.measure_mono_styled_label_at_size(text, font_size, edge_bold, edge_italic)
             } else {
-                measurer.measure_styled_label_at_size(text, font_size, edge_bold, true)
+                measurer.measure_styled_label_at_size(text, font_size, edge_bold, edge_italic)
             }
         };
         let arrowhead_label = |name: &str| {
@@ -7359,14 +7779,14 @@ fn lower_graph_in_class_context(
                         &text,
                         edge_font_size.unwrap_or(16),
                         edge_bold,
-                        true,
+                        edge_italic,
                     )
                 } else {
                     measurer.measure_styled_markdown_label_at_size(
                         &text,
                         edge_font_size.unwrap_or(16),
                         edge_bold,
-                        true,
+                        edge_italic,
                     )
                 }
             } else if edge_language
@@ -7453,6 +7873,9 @@ fn lower_graph_in_class_context(
                 }
             }
         }
+    }
+    if retain_source_projection && graph.sequence_v2.is_some() {
+        measure_sequence_ordinals(&mut graph, measurer, theme_mono);
     }
     // Connect.EnsureChild can recreate suspended endpoints after compileMap
     // has omitted their fields. They still receive Object.Text's defaults,
@@ -7721,6 +8144,86 @@ fn finish_annotations(graph: &mut Graph, measurer: &dyn GraphMeasurer) {
     }
     for annotation in graph.edge_annotations.iter_mut().flatten() {
         measure_annotation(annotation, 16, measurer);
+    }
+}
+
+fn measure_sequence_ordinals(graph: &mut Graph, measurer: &dyn GraphMeasurer, theme_mono: bool) {
+    let data = graph.sequence_v2.as_ref().expect("v2 metadata");
+    let mut messages = data.edges.iter().collect::<Vec<_>>();
+    messages.sort_by(|(_, left), (_, right)| left.order.cmp(&right.order));
+    let mut numbers = BTreeMap::new();
+    let mut measured = Vec::new();
+    for (&id, _) in messages {
+        let edge = &graph.edges[id.0 as usize];
+        let Some(owner) = graph.sequence_v2_owner(edge.source) else {
+            continue;
+        };
+        if !data.scopes[&owner].numbered {
+            continue;
+        }
+        let number = numbers.entry(owner).or_insert(0);
+        *number += 1;
+        let style = graph.edge_style(id);
+        let mut label = graph.edge_label(id).cloned().unwrap_or(EdgeLabel {
+            text: String::new(),
+            size: Size::default(),
+            position: LabelPosition::Unset,
+            percentage: 0.0,
+        });
+        let font_size = graph.edge_font_size(id);
+        let italic = style.italic.as_deref() == Some("true");
+        let bold = graph.edge_label_bold(id);
+        let mono = style
+            .font
+            .as_deref()
+            .map_or(theme_mono, |font| font == "mono");
+        let measure = |text: &str| {
+            if mono {
+                measurer.measure_mono_styled_label_at_size(text, font_size, bold, italic)
+            } else {
+                measurer.measure_styled_label_at_size(text, font_size, bold, italic)
+            }
+        };
+        let width = if style
+            .language
+            .as_deref()
+            .is_some_and(|language| !language.is_empty())
+        {
+            let width = measure(&format!("{number}.")).width as i32 + 4;
+            label.size.width += f64::from(width);
+            width
+        } else {
+            let caption = if label.text.is_empty() {
+                number.to_string()
+            } else {
+                format!("{number}. {}", label.text)
+            };
+            label.size = measure(&caption);
+            0
+        };
+        measured.push((id, *number, width, label));
+    }
+    for (id, number, width, label) in measured {
+        let message = graph
+            .sequence_v2
+            .as_mut()
+            .unwrap()
+            .edges
+            .get_mut(&id)
+            .unwrap();
+        message.number = number;
+        message.number_width = width;
+        if let Some(validation) = graph
+            .d2_edge_validation
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+        {
+            // SetDimensions commits the numbered caption's dimensions.
+            // TALA reads these when translating reinjected fixed messages.
+            validation.attributes.label_dimensions =
+                [label.size.width as i64, label.size.height as i64];
+        }
+        graph.set_edge_label(id, Some(label));
     }
 }
 

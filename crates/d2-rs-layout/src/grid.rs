@@ -3889,6 +3889,7 @@ pub(crate) fn layout_with_cancellation(
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes,
             routes: BTreeMap::new(),
@@ -3989,6 +3990,7 @@ pub(crate) fn layout_with_cancellation(
         synthetic_root: None,
         route_curves: Default::default(),
         sequence_lifelines: Vec::new(),
+        sequence_v2: Default::default(),
         edge_label_percentage_commits: Default::default(),
         boxes,
         routes: BTreeMap::new(),
@@ -4482,6 +4484,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -4537,6 +4540,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: graph
                 .nodes()
@@ -4694,6 +4698,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -4835,6 +4840,7 @@ mod tests {
                 synthetic_root: None,
                 route_curves: Default::default(),
                 sequence_lifelines: Vec::new(),
+                sequence_v2: Default::default(),
                 edge_label_percentage_commits: Default::default(),
                 boxes,
                 routes: BTreeMap::new(),
@@ -4946,6 +4952,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: BTreeMap::from([
                 (scope, Rect::default()),
@@ -5388,6 +5395,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: [
                 (root, Rect::default()),

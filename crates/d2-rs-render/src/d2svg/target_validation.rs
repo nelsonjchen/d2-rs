@@ -290,6 +290,16 @@ fn validate_motion_clip(clip: Option<&TargetMotionBox>, path: &str) -> Result<()
 }
 
 fn shape_numbers(s: &TargetShape, path: &str) -> Result<(), String> {
+    if let Some(offset) = &s.motion_offset
+        && !(offset.x.0.abs() < 1.0 && offset.y.0.abs() < 1.0)
+    {
+        return Err(invalid(
+            path,
+            "motionOffset",
+            format_args!("&{{{} {}}}", number(offset.x.0), number(offset.y.0)),
+            "must be a finite subpixel translation",
+        ));
+    }
     if !(0.0..=1.0).contains(&s.motion_scale.0) {
         return Err(invalid(
             path,
@@ -583,18 +593,22 @@ fn connection_numbers(c: &TargetConnection, path: &str) -> Result<(), String> {
     }
     stroke_offset(path, c.stroke_width, c.stroke_width_offset.0)?;
     dash(path, c.stroke_dash.0, c.rendered_stroke_width())?;
-    for (field, value) in [
-        ("borderRadius", c.border_radius.0),
-        ("iconBorderRadius", c.icon_border_radius.0),
-    ] {
-        if !value.is_finite() || value < 0.0 {
-            return Err(invalid(
-                path,
-                field,
-                number(value),
-                "must be finite and non-negative",
-            ));
-        }
+    if !c.border_radius.0.is_finite() || c.border_radius.0 < 0.0 {
+        return Err(invalid(
+            path,
+            "borderRadius",
+            number(c.border_radius.0),
+            "must be finite and non-negative",
+        ));
+    }
+    validate_icon_motion(c, path)?;
+    if !c.icon_border_radius.0.is_finite() || c.icon_border_radius.0 < 0.0 {
+        return Err(invalid(
+            path,
+            "iconBorderRadius",
+            number(c.icon_border_radius.0),
+            "must be finite and non-negative",
+        ));
     }
     if !c.label_percentage.0.is_finite() || !(0.0..=1.0).contains(&c.label_percentage.0) {
         return Err(invalid(
@@ -621,6 +635,67 @@ fn connection_numbers(c: &TargetConnection, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_icon_motion(c: &TargetConnection, path: &str) -> Result<(), String> {
+    if !c.icon_shape.is_empty() {
+        if !matches!(
+            c.icon_shape.as_str(),
+            "circle" | "square" | "triangle" | "diamond"
+        ) {
+            return Err(invalid(
+                path,
+                "iconShape",
+                &c.icon_shape,
+                "must be one of circle, square, triangle, diamond",
+            ));
+        }
+        if c.icon.is_some() {
+            return Err(invalid(
+                path,
+                "iconShape",
+                &c.icon_shape,
+                "cannot be combined with an image URL",
+            ));
+        }
+    }
+    if c.has_static_icon() && c.label.is_empty() {
+        let position = c.icon_position.as_deref().unwrap_or_default();
+        if !Position::from_string(position).is_edge_position() {
+            return Err(invalid(
+                path,
+                "iconPosition",
+                position,
+                "must identify a connection icon position",
+            ));
+        }
+    }
+    if let Some(animation) = &c.icon_animation {
+        if let Some(rate) = animation.rate
+            && (!rate.0.is_finite() || rate.0 < 0.0)
+        {
+            return Err(invalid(
+                path,
+                "iconAnimation.rate",
+                number(rate.0),
+                "must be finite and non-negative",
+            ));
+        }
+        if !(0..=i64::MAX / 1_000_000).contains(&animation.duration_ms) {
+            return Err(invalid(
+                path,
+                "iconAnimation.durationMs",
+                animation.duration_ms,
+                "must be a non-negative representable duration in milliseconds",
+            ));
+        }
+        if animation.rate.is_some() && animation.duration_ms > 0 {
+            return Err(format!(
+                "render target {path}.iconAnimation: specify either rate or durationMs"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_connection(c: &TargetConnection, path: &str) -> Result<(), String> {
     connection_numbers(c, path)?;
     arrow(&c.src_arrow, &format!("{path}.srcArrow"))?;
@@ -637,6 +712,11 @@ fn validate_connection(c: &TargetConnection, path: &str) -> Result<(), String> {
         ));
     }
     let mut previous = None;
+    let mut route_extent = c.rendered_stroke_width();
+    if c.icon_animation.is_some() {
+        route_extent = route_extent.max(c.icon_size() as f64);
+    }
+    let half_stroke = (route_extent / 2.0).ceil();
     for (i, point) in route.iter().enumerate() {
         let point = point
             .as_ref()
@@ -646,7 +726,6 @@ fn validate_connection(c: &TargetConnection, path: &str) -> Result<(), String> {
                 "render target {path}.route[{i}] must contain finite coordinates"
             ));
         }
-        let half_stroke = (c.rendered_stroke_width() / 2.0).ceil();
         for (field, value) in [("x", point.x.0), ("y", point.y.0)] {
             if value.floor() - half_stroke <= i64::MIN as f64
                 || value.ceil() + half_stroke >= i64::MAX as f64

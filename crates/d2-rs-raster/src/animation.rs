@@ -284,35 +284,38 @@ mod tests {
             duration: 1_000_000_000,
             phase,
             repeat,
-            keyframes: Some(vec![
-                Keyframe {
-                    offset: 0.0,
-                    value: AnimationValue {
-                        kind: AnimationValueKind::NUMBER,
-                        number: 0.0,
-                        ..AnimationValue::default()
+            keyframes: Some(
+                vec![
+                    Keyframe {
+                        offset: 0.0,
+                        value: AnimationValue {
+                            kind: AnimationValueKind::NUMBER,
+                            number: 0.0,
+                            ..AnimationValue::default()
+                        },
+                        ..Keyframe::default()
                     },
-                    ..Keyframe::default()
-                },
-                Keyframe {
-                    offset: 0.5,
-                    value: AnimationValue {
-                        kind: AnimationValueKind::NUMBER,
-                        number: 40.0,
-                        ..AnimationValue::default()
+                    Keyframe {
+                        offset: 0.5,
+                        value: AnimationValue {
+                            kind: AnimationValueKind::NUMBER,
+                            number: 40.0,
+                            ..AnimationValue::default()
+                        },
+                        ..Keyframe::default()
                     },
-                    ..Keyframe::default()
-                },
-                Keyframe {
-                    offset: 1.0,
-                    value: AnimationValue {
-                        kind: AnimationValueKind::NUMBER,
-                        number: 100.0,
-                        ..AnimationValue::default()
+                    Keyframe {
+                        offset: 1.0,
+                        value: AnimationValue {
+                            kind: AnimationValueKind::NUMBER,
+                            number: 100.0,
+                            ..AnimationValue::default()
+                        },
+                        ..Keyframe::default()
                     },
-                    ..Keyframe::default()
-                },
-            ]),
+                ]
+                .into(),
+            ),
             ..Track::default()
         }
     }

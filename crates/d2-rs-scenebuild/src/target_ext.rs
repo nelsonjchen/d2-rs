@@ -189,28 +189,27 @@ fn connection_label_on_route(c: &Connection, route: &[Point]) -> Option<Point> {
 
 /// Connection.GetIconPosition.
 pub(crate) fn connection_icon_position(c: &Connection) -> Option<Point> {
-    c.icon.as_ref()?;
+    if !c.has_static_icon() {
+        return None;
+    }
     connection_icon_on_route(c, &route_points(c))
 }
 
 fn connection_icon_on_route(c: &Connection, route: &[Point]) -> Option<Point> {
-    c.icon.as_ref()?;
+    if !c.has_static_icon() {
+        return None;
+    }
+    let size = c.icon_size() as f64;
     if !c.text.label.is_empty() {
         if let Some(tl) = connection_label_on_route(c, route) {
             return Some(Point::new(
-                tl.x - CONNECTION_ICON_LABEL_GAP as f64 - DEFAULT_ICON_SIZE as f64,
-                tl.y + c.text.label_height as f64 / 2.0 - (DEFAULT_ICON_SIZE / 2) as f64,
+                tl.x - CONNECTION_ICON_LABEL_GAP as f64 - size,
+                tl.y + c.text.label_height as f64 / 2.0 - size / 2.0,
             ));
         }
     }
     Position::from_string(&c.icon_position)
-        .try_get_point_on_route(
-            route,
-            c.rendered_stroke_width(),
-            -1.0,
-            DEFAULT_ICON_SIZE as f64,
-            DEFAULT_ICON_SIZE as f64,
-        )
+        .try_get_point_on_route(route, c.rendered_stroke_width(), -1.0, size, size)
         .map(|(p, _)| p)
 }
 
@@ -510,6 +509,11 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
             c.stroke_width,
             c.stroke_width_offset,
         ));
+        let half = if c.icon_animation.is_some() {
+            half.max(c.icon_size() / 2)
+        } else {
+            half
+        };
         let route = route_points(c);
         for point in &route {
             x1 = x1.min(point.x.floor() as i64 - half);
@@ -529,8 +533,8 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
         if let Some(icon) = connection_icon_on_route(c, &route) {
             x1 = x1.min(icon.x.floor() as i64);
             y1 = y1.min(icon.y.floor() as i64);
-            x2 = x2.max(icon.x.ceil() as i64 + DEFAULT_ICON_SIZE);
-            y2 = y2.max(icon.y.ceil() as i64 + DEFAULT_ICON_SIZE);
+            x2 = x2.max(icon.x.ceil() as i64 + c.icon_size());
+            y2 = y2.max(icon.y.ceil() as i64 + c.icon_size());
         }
         for (is_dst, text) in [(false, &c.src_label), (true, &c.dst_label)] {
             if let Some(text) = text.as_ref().filter(|text| !text.label.is_empty()) {

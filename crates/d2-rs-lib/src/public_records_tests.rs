@@ -84,5 +84,7 @@ fn complete_public_records_source_contract() {
         differences.len(),
         differences.join("\n")
     );
-    assert_eq!(successes, 1445);
+    // Pinned Go raw graph capture, with exact SQL-table payload admission
+    // in d2layouts/d2talalayout/adapter_validate.go:177.
+    assert_eq!(successes, 1205);
 }

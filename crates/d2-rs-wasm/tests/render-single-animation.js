@@ -21,13 +21,16 @@ export async function checkSingleBoardAnimation(createD2, cases) {
       }
       // Retain the full nested SVG label content when wrapping the board.
       const ordinary = await d2.render(diagram, { ...c.options, animateInterval: 0 });
+      // The playback footer (animateProgress, on by default for animations)
+      // adds its own bar; compare the board content without it.
+      const bare = await d2.render(diagram, { ...c.options, animateProgress: false });
       // d2animate.Wrap adds shared sketch pattern definitions. Compare the
       // painted content; its extra definition paths are not lost board paths.
       // Pinned Go sketch control: 11 total animated paths, 8 ordinary paths.
       const painted = value => value.replace(/<defs\b[^>]*>[\s\S]*?<\/defs>/g, "");
       for (const tag of ["svg", "text", "foreignObject", "path", "rect"]) {
         const count = value => (painted(value).match(new RegExp(`<${tag}\\b`, "g")) || []).length;
-        if (count(svg) !== count(ordinary)) throw new Error(`incomplete ${tag} inventory: ${c.name}`);
+        if (count(bare) !== count(ordinary)) throw new Error(`incomplete ${tag} inventory: ${c.name}`);
       }
       if (typeof DOMParser !== "undefined" &&
           new DOMParser().parseFromString(svg, "image/svg+xml").querySelector("parsererror")) {

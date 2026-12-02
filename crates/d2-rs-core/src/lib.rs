@@ -381,6 +381,37 @@ pub enum ShapeKind {
 }
 
 impl ShapeKind {
+    /// The geometry of a raw Go graph shape attribute, after the lookup in
+    /// d2target.DSL_SHAPE_TO_SHAPE_TYPE. Source-level aliases have already
+    /// been canonicalized by the compiler, before a graph reaches this API.
+    pub fn from_d2_graph_shape(name: &str) -> Self {
+        match ir::go_lowercase(name.as_bytes()).as_slice() {
+            b"square" => Self::RealSquare,
+            b"parallelogram" => Self::Parallelogram,
+            b"document" => Self::Document,
+            b"cylinder" => Self::Cylinder,
+            b"queue" => Self::Queue,
+            b"page" => Self::Page,
+            b"package" => Self::Package,
+            b"step" => Self::Step,
+            b"callout" => Self::Callout,
+            b"stored-data" => Self::StoredData,
+            b"person" => Self::Person,
+            b"c4-person" => Self::C4Person,
+            b"diamond" => Self::Diamond,
+            b"oval" => Self::Oval,
+            b"circle" => Self::Circle,
+            b"hexagon" => Self::Hexagon,
+            b"cloud" => Self::Cloud,
+            b"sql-table" => Self::SqlTable,
+            b"class" => Self::Class,
+            b"text" => Self::Text,
+            b"code" => Self::Code,
+            b"image" => Self::Image,
+            _ => Self::Rectangle,
+        }
+    }
+
     /// Whether this shape requires equal width and height during layout.
     pub fn has_unit_aspect_ratio(self) -> bool {
         matches!(self, Self::RealSquare | Self::Circle)
@@ -2078,6 +2109,10 @@ pub struct Graph {
     #[doc(hidden)]
     #[serde(skip)]
     pub sequence_diagram_nodes: Vec<bool>,
+    /// Source measurements and declarations used by sequence layout v2.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub sequence_v2: Option<Box<SequenceV2>>,
     /// Resolved `style.stroke-width` for layout endpoint clearance.
     /// `None` means the style map omitted it, so [`Graph::shape_stroke_width`]
     /// applies the shape default. The pair is `Atoi` plus the tween residual.
@@ -2290,6 +2325,58 @@ impl Graph {
             .get(id.0 as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// The v2 sequence diagram immediately outside this object's hierarchy.
+    pub fn sequence_v2_owner(&self, id: NodeId) -> Option<NodeId> {
+        let sequence = self.sequence_v2.as_ref()?;
+        let mut parent = self.node(id)?.parent;
+        while let Some(id) = parent {
+            if self.is_sequence_diagram(id) {
+                return sequence.scopes.contains_key(&id).then_some(id);
+            }
+            parent = self.node(id)?.parent;
+        }
+        (self.root_sequence_diagram && sequence.scopes.contains_key(&NodeId::ROOT))
+            .then_some(NodeId::ROOT)
+    }
+
+    pub fn is_sequence_v2(&self, root: Option<NodeId>) -> bool {
+        if root.is_none() && !self.root_sequence_diagram {
+            return false;
+        }
+        self.sequence_v2
+            .as_ref()
+            .is_some_and(|data| data.scopes.contains_key(&root.unwrap_or(NodeId::ROOT)))
+    }
+
+    /// The participant whose timeline contains this object, if any.
+    pub fn sequence_v2_actor(&self, id: NodeId) -> Option<NodeId> {
+        let scope = self.sequence_v2_owner(id)?;
+        let nodes = &self.sequence_v2.as_ref()?.nodes;
+        let mut current = Some(id);
+        while let Some(id) = current.filter(|&id| id != scope) {
+            let node = self.node(id)?;
+            let parent = node.parent.unwrap_or(NodeId::ROOT);
+            if parent == scope
+                || nodes
+                    .get(&parent)
+                    .is_some_and(|node| node.shape == "actor-group")
+            {
+                if node.canvas_position.is_none()
+                    && nodes.get(&id).is_none_or(|node| {
+                        !matches!(
+                            node.shape.as_str(),
+                            "edge-group" | "actor-group" | "sequence-diagram-checkpoint"
+                        )
+                    })
+                {
+                    return Some(id);
+                }
+            }
+            current = node.parent;
+        }
+        None
     }
 
     /// Records `Atoi(style.stroke-width)` and its tween residual.
@@ -3297,6 +3384,135 @@ impl SourceEdgeStorage {
     }
 }
 
+/// Source metadata for the v2 sequence engine, keyed by graph arena IDs.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct SequenceV2 {
+    pub scopes: BTreeMap<NodeId, SequenceV2Scope>,
+    pub nodes: BTreeMap<NodeId, SequenceV2Object>,
+    pub edges: BTreeMap<EdgeId, SequenceV2Message>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct SequenceV2Scope {
+    pub mirrored: bool,
+    pub numbered: bool,
+    pub label: String,
+    pub label_size: Size,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct SequenceV2Object {
+    pub name: String,
+    pub shape: String,
+    pub order: Vec<u64>,
+    pub declaration_index: usize,
+    pub declaration_scope: Option<NodeId>,
+    pub branched: bool,
+    pub has_branch_options: bool,
+    pub three_dee: bool,
+    pub multiple: bool,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub stroke: Option<String>,
+    pub stroke_dash: Option<String>,
+    pub label_fill: Option<String>,
+    pub label_position: Option<LabelPosition>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct SequenceV2Message {
+    pub source_key: String,
+    pub order: Vec<u64>,
+    pub declaration_index: usize,
+    pub declaration_scope: Option<NodeId>,
+    pub vertical_gap: Option<f64>,
+    pub label_near: Option<String>,
+    pub source_filled: Option<bool>,
+    pub target_filled: Option<bool>,
+    pub number: i32,
+    pub number_width: i32,
+}
+
+/// Geometry and generated records of one laid-out v2 sequence scope.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct SequenceV2Layout {
+    pub root_label: Option<NodeLabelState>,
+    pub nodes: BTreeMap<NodeId, i32>,
+    pub edges: BTreeMap<EdgeId, i32>,
+    pub repeats: Vec<SequenceV2Repeat>,
+    pub lines: Vec<SequenceV2Line>,
+}
+
+impl SequenceV2Layout {
+    pub fn remap(
+        &mut self,
+        node: impl Fn(NodeId) -> Option<NodeId>,
+        edge: impl Fn(EdgeId) -> Option<EdgeId>,
+    ) {
+        self.nodes = std::mem::take(&mut self.nodes)
+            .into_iter()
+            .filter_map(|(id, z)| Some((node(id)?, z)))
+            .collect();
+        self.edges = std::mem::take(&mut self.edges)
+            .into_iter()
+            .filter_map(|(id, z)| Some((edge(id)?, z)))
+            .collect();
+        self.repeats.retain_mut(|repeat| {
+            let Some(actor) = node(repeat.actor) else {
+                return false;
+            };
+            repeat.actor = actor;
+            true
+        });
+        self.lines.retain_mut(|line| {
+            let Some(source) = node(line.source) else {
+                return false;
+            };
+            line.source = source;
+            if let Some(target) = line.target {
+                let Some(target) = node(target) else {
+                    return false;
+                };
+                line.target = Some(target);
+            }
+            true
+        });
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct SequenceV2Repeat {
+    pub actor: NodeId,
+    pub id: String,
+    pub local_id: String,
+    pub name: String,
+    /// Offset from the actor, which may later move with an extracted scope.
+    pub rect: Rect,
+    pub z: i32,
+    pub generated: bool,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct SequenceV2Line {
+    pub source: NodeId,
+    pub target: Option<NodeId>,
+    pub lifeline_id: String,
+    pub index: usize,
+    /// Points relative to the source object.
+    pub route: Vec<Point>,
+    pub z: i32,
+    pub stroke: Option<String>,
+    pub stroke_width: Option<i32>,
+    pub stroke_dash: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 /// Geometry and diagnostics produced by the layout engine.
 pub struct LayoutResult {
@@ -3318,6 +3534,9 @@ pub struct LayoutResult {
     /// Synthetic lifelines in sequence layout/restoration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sequence_lifelines: Vec<SequenceLifeline>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub sequence_v2: BTreeMap<NodeId, SequenceV2Layout>,
     /// Final node rectangles keyed by input node ID.
     pub boxes: BTreeMap<NodeId, Rect>,
     /// Final source-to-target edge routes keyed by input edge ID.

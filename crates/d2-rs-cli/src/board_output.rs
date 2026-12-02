@@ -806,16 +806,19 @@ fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
 
 /// A syscall.Errno's text: the C library message with Go's lower-case
 /// first letter.
+#[cfg(not(windows))]
 pub(crate) fn go_errno_text(error: &std::io::Error) -> String {
-    #[cfg(windows)]
-    return d2_rs_core::windows_io::error_message(error);
-    #[cfg(not(windows))]
     let text = error.to_string();
     let text = text.split(" (os error ").next().unwrap_or(&text);
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| {
         first.to_lowercase().chain(chars).collect::<String>()
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn go_errno_text(error: &std::io::Error) -> String {
+    d2_rs_core::windows_io::error_message(error)
 }
 
 /// os.MkdirAll(dir, 0o755): a PathError naming the directory that failed.
@@ -833,13 +836,14 @@ pub(crate) fn go_mkdir_all(path: &std::path::Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         go_mkdir_all(parent)?;
     }
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o755);
-    }
-    match builder.create(path) {
+        std::fs::DirBuilder::new().mode(0o755).create(path)
+    };
+    #[cfg(not(unix))]
+    let created = std::fs::create_dir(path);
+    match created {
         Ok(()) => Ok(()),
         // Mkdir lost a race, or the path is a directory reached another way.
         Err(_) if path.is_dir() => Ok(()),

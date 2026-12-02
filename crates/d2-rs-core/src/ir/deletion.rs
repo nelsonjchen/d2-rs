@@ -91,13 +91,42 @@ impl Arena {
                 }),
             );
         };
-        let Node::Map(m) = self.node(map) else {
-            panic!("expected IR map")
+        let (base, boards) = self.base_copy_fields(map);
+        self.copy_selected_base(map, new_parent, base, boards)
+    }
+
+    /// Copy a base after the caller has reserved work for its selected fields.
+    /// `base` and `boards` come from `base_copy_fields(map)`.
+    pub fn copy_selected_base(
+        &mut self,
+        map: NodeId,
+        new_parent: Option<NodeId>,
+        mut base: Vec<NodeId>,
+        boards: [Option<NodeId>; 3],
+    ) -> NodeId {
+        for board in boards.into_iter().flatten() {
+            self.delete_edges_for_field_references(map, board);
+        }
+        let Node::Map(m) = self.node_mut(map) else {
+            unreachable!()
         };
-        let fields = m.fields.clone().unwrap_or_default();
-        let mut base = Vec::new();
+        m.fields = Some(base.clone());
+        let copy = self.copy(map, new_parent);
+        base.extend(boards.into_iter().flatten());
+        let Node::Map(m) = self.node_mut(map) else {
+            unreachable!()
+        };
+        m.fields = Some(base);
+        self.field_indexes.remove(&map);
+        copy
+    }
+
+    /// Partition the source fields the same way for a base copy and its budget.
+    pub fn base_copy_fields(&self, map: NodeId) -> (Vec<NodeId>, [Option<NodeId>; 3]) {
+        let fields = self.map_fields(map);
+        let mut base = Vec::with_capacity(fields.len());
         let mut boards = [None; 3];
-        for id in fields {
+        for &id in fields {
             let Node::Field(f) = self.node(id) else {
                 panic!("expected IR field")
             };
@@ -115,20 +144,6 @@ impl Arena {
                 base.push(id);
             }
         }
-        for board in boards.into_iter().flatten() {
-            self.delete_edges_for_field_references(map, board);
-        }
-        let Node::Map(m) = self.node_mut(map) else {
-            unreachable!()
-        };
-        m.fields = Some(base.clone());
-        let copy = self.copy(map, new_parent);
-        base.extend(boards.into_iter().flatten());
-        let Node::Map(m) = self.node_mut(map) else {
-            unreachable!()
-        };
-        m.fields = Some(base);
-        self.field_indexes.remove(&map);
-        copy
+        (base, boards)
     }
 }

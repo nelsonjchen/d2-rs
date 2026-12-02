@@ -82,6 +82,9 @@ pub fn validate_sequence_actors(
     root_node: Option<NodeId>,
     live: &[NodeId],
 ) -> Result<(), String> {
+    if graph.is_sequence_v2(root_node) {
+        return Ok(());
+    }
     let mut visible = live.to_vec();
     if let Some(root) = root_node {
         visible.push(root);
@@ -217,6 +220,7 @@ pub fn apply_projection_locals(
     locals: BTreeMap<NodeId, LayoutResult>,
 ) -> LayoutResult {
     for (root, local) in locals {
+        result.sequence_v2.extend(local.sequence_v2);
         result.removed_edges.extend(&local.removed_edges);
         let Some(local_root) = local.boxes.get(&root).copied() else {
             continue;
@@ -594,6 +598,9 @@ fn layout_inner(
     cancellation: Option<&CancellationToken>,
 ) -> Result<LayoutResult, LayoutError> {
     validate(graph)?;
+    if graph.is_sequence_v2(root_node) {
+        return super::sequence2::layout_scope(graph, options, root_node, cancellation);
+    }
     if layout_nested_actors {
         // LayoutNested walks through ordinary actors to extract special
         // descendants before the enclosing sequence partitions notes/spans.
@@ -1519,6 +1526,7 @@ fn layout_inner(
             })
             .collect(),
         sequence_lifelines: Vec::new(),
+        sequence_v2: Default::default(),
         edge_label_percentage_commits: Default::default(),
         boxes,
         routes,
@@ -1950,6 +1958,7 @@ pub fn apply_nested_scopes_with_cancellation(
     for root in roots {
         let local =
             layout_scope_with_cancellation(graph, options, root, engine.clone(), cancellation)?;
+        result.sequence_v2.extend(local.sequence_v2);
         result.removed_edges.extend(&local.removed_edges);
         let Some(local_root) = local.boxes.get(&root).copied() else {
             continue;

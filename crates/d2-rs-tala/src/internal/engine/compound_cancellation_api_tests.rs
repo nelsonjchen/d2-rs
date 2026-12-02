@@ -41,6 +41,7 @@ fn winner(graph: ArenaGraph) -> SeedCandidate<SeedLayout> {
                 synthetic_root: None,
                 route_curves: Default::default(),
                 sequence_lifelines: Vec::new(),
+                sequence_v2: Default::default(),
                 boxes: Default::default(),
                 routes: Default::default(),
                 edge_labels: Default::default(),

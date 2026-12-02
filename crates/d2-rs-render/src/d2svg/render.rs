@@ -169,14 +169,19 @@ enum Object<'a> {
     Connection(usize, &'a TargetConnection),
 }
 
+impl Object<'_> {
+    fn z_index(&self) -> i64 {
+        match self {
+            Self::Shape(shape) => shape.z_index,
+            Self::Connection(_, connection) => connection.z_index,
+        }
+    }
+}
+
 /// d2svg.sortObjects (sort.SliceStable).
 fn sort_objects(objects: &mut [Object<'_>]) {
     objects.stable_sort_by(|a, b| {
-        let z = |o: &Object<'_>| match o {
-            Object::Shape(s) => s.z_index,
-            Object::Connection(_, c) => c.z_index,
-        };
-        let (za, zb) = (z(a), z(b));
+        let (za, zb) = (a.z_index(), b.z_index());
         if za != zb {
             return za.cmp(&zb);
         }
@@ -228,6 +233,14 @@ pub(crate) fn render(diagram: &TargetDiagram, opts: &RenderOpts) -> Result<Vec<u
 pub(crate) fn render_validated(
     diagram: &TargetDiagram,
     opts: &RenderOpts,
+) -> Result<Vec<u8>, String> {
+    render_validated_with_icons(diagram, opts, None)
+}
+
+pub(super) fn render_validated_with_icons(
+    diagram: &TargetDiagram,
+    opts: &RenderOpts,
+    icon_schedules: Option<&super::animate::icon_timeline::Schedules<'_>>,
 ) -> Result<Vec<u8>, String> {
     super::paint_validation::validate(diagram, opts)?;
     let (tl, br) = diagram.go_bounding_box()?;
@@ -301,6 +314,7 @@ pub(crate) fn render_validated(
 
     let mut appendix_buf = String::new();
     let mut label_masks = Vec::new();
+    let mut moving_masks = Vec::new();
     let mut light_theme = Theme::find(theme_id);
     light_theme.apply_overrides(opts.theme_overrides.as_ref());
     let dark_theme = dark_theme_id.map(|id| {
@@ -319,6 +333,13 @@ pub(crate) fn render_validated(
         } else {
             Vec::new()
         };
+    let paint_visible = |raw: &str| {
+        connection::paint_visible(resolve_theme_color(&light_theme, raw))
+            && (!color::is_theme_color(raw)
+                || dark_theme
+                    .as_ref()
+                    .is_none_or(|theme| connection::paint_visible(resolve_theme_color(theme, raw))))
+    };
     let crossings = connection::connection_crossings(
         connections.iter().map(|c| CrossingConnection {
             path: connection_path(c, &id_to_shape),
@@ -329,14 +350,10 @@ pub(crate) fn render_validated(
             animated: c.animated,
         }),
         sketch,
-        |raw| {
-            connection::paint_visible(resolve_theme_color(&light_theme, raw))
-                && (!color::is_theme_color(raw)
-                    || dark_theme.as_ref().is_none_or(|theme| {
-                        connection::paint_visible(resolve_theme_color(theme, raw))
-                    }))
-        },
+        paint_visible,
     );
+    let lifeline_gaps =
+        super::sequence::lifeline_label_gaps(shapes, connections, sketch, paint_visible);
     let mut markdown = super::markdown::MarkdownRenderer::new(
         diagram.font_family.as_deref(),
         diagram.mono_font_family.as_deref(),
@@ -389,6 +406,7 @@ pub(crate) fn render_validated(
         connections,
         shapes,
         !opts.master_id.is_empty(),
+        lifeline_gaps,
     );
     // d2svg.sharedShaftPaths: only with the default stylesheet and no master.
     let shafts = if share_themes.is_empty() {
@@ -415,7 +433,15 @@ pub(crate) fn render_validated(
                 && super::shared_stroke::opaque_stroke_in(&connections[i].stroke, &share_themes)
         })
     };
+    let has_activations = shapes
+        .iter()
+        .any(|shape| shape.sequence_role == "span" && shape.opacity.0 > 0.0);
+    let mut captions = String::new();
     for object in &objects {
+        if !captions.is_empty() && object.z_index() > 4 {
+            buf.push_str(&captions);
+            captions.clear();
+        }
         let label_mask = match object {
             Object::Connection(index, c) => {
                 let shaft = shafts.get(index);
@@ -439,15 +465,20 @@ pub(crate) fn render_validated(
                     opts.master_id.is_empty(),
                     !shared,
                     shared || border_owned.get(*index).copied().unwrap_or(false),
+                    icon_schedules,
                 )?;
                 if shaft.is_some_and(|shaft| shaft.last) {
                     buf.push_str("</g>");
                 }
-                label_mask
+                if super::sequence::label_masks_stroke(c, paint_visible) {
+                    label_mask
+                } else {
+                    String::new()
+                }
             }
             Object::Shape(s) => {
                 let plan = border_plans.get(s.id.as_str());
-                draw_shape(
+                let label_mask = draw_shape(
                     &mut buf,
                     &mut appendix_buf,
                     &diagram_hash,
@@ -462,13 +493,27 @@ pub(crate) fn render_validated(
                     plan.and_then(|plan| plan.region.as_ref()),
                     plan.and_then(|plan| plan.residual.as_ref()),
                     plan.map(|plan| plan.contours.as_slice()).unwrap_or(&[]),
-                )?
+                    (has_activations && super::sequence::overlay_caption(s, shapes, sketch))
+                        .then_some(&mut captions),
+                )?;
+                if !label_mask.is_empty()
+                    && let Some(offset) = shape_offset(s)
+                {
+                    moving_masks.push((s.id.as_str(), offset));
+                    format!(
+                        "<g{}>{label_mask}</g>",
+                        motion_translation(offset.x.0, offset.y.0)
+                    )
+                } else {
+                    label_mask
+                }
             }
         };
         if !label_mask.is_empty() {
             label_masks.push(label_mask);
         }
     }
+    buf.push_str(&captions);
     buf += &appendix_buf;
     super::annotation::draw_annotations(
         &mut buf,
@@ -492,7 +537,10 @@ pub(crate) fn render_validated(
 
     // Border labels and legend connections can reference the mask on an
     // otherwise edgeless board.
-    if !connections.is_empty() || buf.contains(&format!("url(#{isolated_diagram_hash})")) {
+    if !connections.is_empty()
+        || !moving_masks.is_empty()
+        || buf.contains(&format!("url(#{isolated_diagram_hash})"))
+    {
         write!(
             buf,
             r#"<mask id="{isolated_diagram_hash}" maskUnits="userSpaceOnUse" x="{left}" y="{top}" width="{w}" height="{h}"><rect x="{left}" y="{top}" width="{w}" height="{h}" fill="white"/>"#
@@ -502,6 +550,14 @@ pub(crate) fn render_validated(
             buf.push_str(&label_mask);
         }
         buf.push_str("</mask>");
+        for (id, offset) in moving_masks {
+            let mask = moving_border_mask_id(&isolated_diagram_hash, id);
+            let translation = motion_translation(-offset.x.0, -offset.y.0);
+            write!(
+                buf,
+                r#"<mask id="{mask}" maskUnits="userSpaceOnUse" x="{left}" y="{top}" width="{w}" height="{h}"><rect x="{left}" y="{top}" width="{w}" height="{h}" fill="white"{translation} mask="url(#{isolated_diagram_hash})"/></mask>"#
+            ).unwrap();
+        }
     }
     super::crossing::write_crossings(&mut buf, &crossing_effects, &crossings, crossing_viewport);
 
@@ -1397,7 +1453,7 @@ fn with_connection_gradient_angles(c: &TargetConnection) -> Cow<'_, TargetConnec
 
 /// d2svg.drawConnection.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_connection(
+pub(super) fn draw_connection(
     w: &mut String,
     diagram_hash: &str,
     crossing: Option<&super::crossing::CrossingEffect>,
@@ -1410,8 +1466,12 @@ pub(crate) fn draw_connection(
     compact_markers: bool,
     board_mask: bool,
     hide_shaft: bool,
+    icon_schedules: Option<&super::animate::icon_timeline::Schedules<'_>>,
 ) -> Result<String, String> {
-    let resolved = with_connection_gradient_angles(c);
+    let mut resolved = with_connection_gradient_angles(c);
+    if c.sequence_number > 0 && c.language.is_empty() {
+        resolved.to_mut().label = c.numbered_caption().into_owned();
+    }
     let c = resolved.as_ref();
     if let Some(clip) = &c.motion_clip {
         open_motion_viewport(w, clip);
@@ -1562,7 +1622,13 @@ pub(crate) fn draw_connection(
             }
             .to_string());
         }
-        label_tl = c.get_label_top_left();
+        label_tl = c
+            .label_top_left_with_widths(&c.route_points(), |id| {
+                id_to_shape
+                    .get(id)
+                    .map_or(0.0, |shape| shape.rendered_stroke_width())
+            })
+            .unwrap_or_default();
         label_tl.x = label_tl.x.round();
         label_tl.y = label_tl.y.round();
         let mut mask_tl = label_tl;
@@ -1683,7 +1749,9 @@ pub(crate) fn draw_connection(
             id_to_shape,
             stroke,
             theme,
-            Some(diagram_hash),
+            board_mask.then_some(diagram_hash),
+            icon_schedules.and_then(|schedules| schedules.get(c.id.as_str())),
+            icon_schedules.is_some(),
         );
     }
     let motion_caption = c.motion_label.as_ref().filter(|_| !c.label.is_empty());
@@ -1700,10 +1768,24 @@ pub(crate) fn draw_connection(
             )
             .unwrap();
         }
+        let mut rich = Cow::Borrowed(c);
+        let mut rich_tl = label_tl;
+        if c.sequence_number > 0 {
+            let mut number = ThemableElement::new("text", theme);
+            number.x = label_tl.x;
+            number.y = label_tl.y + c.font_size as f64;
+            number.class_name = font_class(&c.font_family, c.bold, c.italic, false);
+            number.style = format!("font-size:{}px", c.font_size);
+            number.fill = c.get_font_color();
+            number.content = format!("{}.", c.sequence_number);
+            w.push_str(&number.render());
+            rich_tl.x += c.sequence_number_width as f64;
+            rich.to_mut().label_width -= c.sequence_number_width;
+        }
         match c.language.as_str() {
-            "latex" => super::latex::connection_label(w, c, label_tl, theme)?,
-            "markdown" => w.push_str(&markdown.render_connection_label(c, label_tl, defined)?),
-            _ => super::code::connection_label(w, c, label_tl, theme, defined, markdown)?,
+            "latex" => super::latex::connection_label(w, &rich, rich_tl, theme)?,
+            "markdown" => w.push_str(&markdown.render_connection_label(&rich, rich_tl, defined)?),
+            _ => super::code::connection_label(w, &rich, rich_tl, theme, defined, markdown)?,
         }
         if rich_label_link {
             w.push_str("</a>");
@@ -2033,6 +2115,25 @@ fn render_3d_hexagon(diagram_hash: &str, s: &TargetShape, theme: Option<&Theme>)
     border_mask + &main_rendered + &side.render() + &rendered_border
 }
 
+fn motion_translation(x: f64, y: f64) -> String {
+    format!(
+        r#" transform="translate({} {})""#,
+        format_float(x),
+        format_float(y)
+    )
+}
+
+fn shape_offset(shape: &TargetShape) -> Option<&crate::target::HashPoint> {
+    shape
+        .motion_offset
+        .as_ref()
+        .filter(|p| p.x.0 != 0.0 || p.y.0 != 0.0)
+}
+
+fn moving_border_mask_id(hash: &str, shape_id: &str) -> String {
+    format!("{hash}-moving-border-{}", svg_id(shape_id))
+}
+
 /// d2svg.drawShape.
 pub(crate) fn draw_shape(
     w: &mut String,
@@ -2049,8 +2150,20 @@ pub(crate) fn draw_shape(
     region: Option<&super::shared_stroke::RectRegion>,
     residual: Option<&super::shared_stroke::ResidualBorder>,
     contours: &[Option<super::shared_stroke::ResidualBorder>],
+    captions: Option<&mut String>,
 ) -> Result<String, String> {
-    let resolved = with_shape_gradient_angles(s);
+    let mut resolved = with_shape_gradient_angles(s);
+    if s.sequence_role == "group"
+        && !s.blend
+        && s.fill == "N5"
+        && s.label_fill.as_deref().is_some_and(|fill| !fill.is_empty())
+    {
+        let shape = resolved.to_mut();
+        shape.fill = "N5N7".to_owned();
+        if shape.label_fill.as_deref() == Some("N5") {
+            shape.label_fill = Some("N5N7".to_owned());
+        }
+    }
     let s = resolved.as_ref();
     if let Some(clip) = &s.motion_clip {
         open_motion_viewport(w, clip);
@@ -2060,10 +2173,19 @@ pub(crate) fn draw_shape(
     if !s.link.is_empty() {
         write!(
             w,
-            r#"<a href="{}" xlink:href="{0}">"#,
+            r#"<a href="{}" xlink:href="{0}""#,
             super::markup::escape_attribute(&s.link)
         )
         .unwrap();
+        if captions.is_some() {
+            write!(
+                w,
+                r#" aria-label="{}""#,
+                super::markup::escape_attribute(&s.label)
+            )
+            .unwrap();
+        }
+        w.push('>');
         closing_tag += "</a>";
     }
     if s.motion_clip.is_some() {
@@ -2097,12 +2219,18 @@ pub(crate) fn draw_shape(
         classes.push("animated-shape".into());
     }
     classes.extend(s.classes.iter().cloned());
-    write!(
-        w,
-        r#"<g class="{}"{opacity_style}>"#,
-        super::markup::escape_attribute(classes.join(" "))
-    )
-    .unwrap();
+    let mut translation = String::new();
+    if let Some(offset) = shape_offset(s) {
+        translation = motion_translation(offset.x.0, offset.y.0);
+        if s.animated || !s.classes.is_empty() {
+            // Compose the position outside the group's authored CSS transform.
+            write!(w, "<g{translation}>").unwrap();
+            closing_tag.insert_str(0, "</g>");
+            translation.clear();
+        }
+    }
+    let classes = super::markup::escape_attribute(classes.join(" "));
+    write!(w, r#"<g class="{classes}"{translation}{opacity_style}>"#).unwrap();
     let tl = s.top_left();
     let (width, height) = (s.width as f64, s.height as f64);
     let (fill, stroke) = shape_theme(s);
@@ -2125,6 +2253,11 @@ pub(crate) fn draw_shape(
     ]));
     let border_label =
         !s.label.is_empty() && Position::from_string(s.label_position_str()).is_border();
+    let mask_hash = if border_label && shape_offset(s).is_some() {
+        Cow::Owned(moving_border_mask_id(resource_hash, &s.id))
+    } else {
+        Cow::Borrowed(resource_hash)
+    };
     let fill_pattern = s.fill_pattern_str();
     match s.shape_type.as_str() {
         "class" | "sql-table" => {
@@ -2190,7 +2323,7 @@ pub(crate) fn draw_shape(
                     ));
                 }
                 if sketch {
-                    w.push_str(&super::sketch::double_oval(s, resource_hash)?);
+                    w.push_str(&super::sketch::double_oval(s, &mask_hash)?);
                 } else {
                     w.push_str(&render_double_oval(
                         tl,
@@ -2217,7 +2350,7 @@ pub(crate) fn draw_shape(
                     ));
                 }
                 if sketch {
-                    w.push_str(&super::sketch::oval(s, resource_hash)?);
+                    w.push_str(&super::sketch::oval(s, &mask_hash)?);
                 } else if let Some(residual) = residual {
                     let mut el = ThemableElement::new("ellipse", theme);
                     el.rx = width / 2.;
@@ -2303,7 +2436,7 @@ pub(crate) fn draw_shape(
                         w.push_str(&rect(x + 10., y - 10., width, height, &fill, "").render());
                     }
                     if sketch {
-                        w.push_str(&super::sketch::rect(s, resource_hash)?);
+                        w.push_str(&super::sketch::rect(s, &mask_hash)?);
                     } else {
                         let mut el = rect(x, y, width, height, &fill, fill_pattern);
                         if let Some(residual) = residual {
@@ -2320,7 +2453,7 @@ pub(crate) fn draw_shape(
                                 el.add_attributes([super::markup::attr("stroke-opacity", "0")]);
                             }
                             if border_label {
-                                el.set_mask_url(resource_hash);
+                                el.set_mask_url(&mask_hash);
                             }
                             w.push_str(&el.render());
                         }
@@ -2343,7 +2476,7 @@ pub(crate) fn draw_shape(
                         );
                     }
                     if sketch {
-                        w.push_str(&super::sketch::double_rect(s, resource_hash)?);
+                        w.push_str(&super::sketch::double_rect(s, &mask_hash)?);
                     } else {
                         w.push_str(&rect(x, y, width, height, &fill, fill_pattern).render());
                         w.push_str(
@@ -2379,7 +2512,7 @@ pub(crate) fn draw_shape(
             if sketch {
                 w.push_str(&super::sketch::paths(
                     s,
-                    resource_hash,
+                    &mask_hash,
                     &sh.get_svg_path_data(),
                 )?);
             } else {
@@ -2390,7 +2523,7 @@ pub(crate) fn draw_shape(
                 el.style.clone_from(&style);
                 // drawShape's hexagon branch never masks border labels.
                 if border_label && s.shape_type != "hexagon" {
-                    el.set_mask_url(resource_hash);
+                    el.set_mask_url(&mask_hash);
                 }
                 let paths = sh.get_svg_path_data();
                 for (index, d) in paths.iter().enumerate() {
@@ -2437,6 +2570,24 @@ pub(crate) fn draw_shape(
         .unwrap();
     }
     if !s.label.is_empty() && s.opacity.0 != 0.0 {
+        let overlay = captions.is_some();
+        let w = if let Some(caption) = captions {
+            if let Some(clip) = &s.motion_clip {
+                open_motion_viewport(caption, clip);
+            }
+            if !s.link.is_empty() {
+                write!(
+                    caption,
+                    r#"<a href="{}" xlink:href="{0}" tabindex="-1" aria-hidden="true">"#,
+                    super::markup::escape_attribute(&s.link)
+                )
+                .unwrap();
+            }
+            write!(caption, r#"<g class="{classes}"{opacity_style}>"#).unwrap();
+            caption
+        } else {
+            &mut *w
+        };
         let mut position = Position::from_string(s.label_position_str());
         // The foreignObject-era Markdown renderer defaulted an unset position
         // to the middle of the shape; the native renderer keeps that.
@@ -2462,22 +2613,30 @@ pub(crate) fn draw_shape(
                 shape_pos,
             );
         }
+        if let Some(label_fill) = s.label_fill.as_deref().filter(|fill| {
+            !fill.is_empty() && (s.language.is_empty() || s.sequence_role == "group")
+        }) {
+            let pad = super::sequence::caption_padding(s);
+            let mut rect = ThemableElement::new("rect", theme);
+            rect.x = label_tl.x - pad;
+            rect.y = label_tl.y - pad;
+            rect.width = s.label_width as f64 + 2.0 * pad;
+            rect.height = s.label_height as f64 + 2.0 * pad;
+            rect.fill = label_fill.to_owned();
+            w.push_str(&rect.render());
+        }
         if s.language == "latex" {
             super::latex::shape_label(w, s, sh.as_ref(), theme)?;
         } else if s.language == "markdown" {
             w.push_str(&markdown.render_shape_label(s, label_tl, sketch, defined)?);
         } else if !s.language.is_empty() {
-            super::code::shape_code(w, s, &b, theme, defined, markdown)?;
+            let bounds = if s.sequence_role == "note" && position != Position::Unset {
+                geo::Box::new(label_tl, s.label_width as f64, s.label_height as f64)
+            } else {
+                b
+            };
+            super::code::shape_code(w, s, &bounds, theme, defined, markdown)?;
         } else {
-            if let Some(label_fill) = s.label_fill.as_deref().filter(|f| !f.is_empty()) {
-                let mut rect = ThemableElement::new("rect", theme);
-                rect.x = label_tl.x;
-                rect.y = label_tl.y;
-                rect.width = s.label_width as f64;
-                rect.height = s.label_height as f64;
-                rect.fill = label_fill.to_owned();
-                w.push_str(&rect.render());
-            }
             let mut text = ThemableElement::new("text", theme);
             text.x = label_tl.x + s.label_width as f64 / 2.;
             text.y = label_tl.y + s.font_size as f64;
@@ -2513,6 +2672,9 @@ pub(crate) fn draw_shape(
                     false,
                 );
             }
+        }
+        if overlay {
+            w.push_str(&closing_tag);
         }
     }
     if !s.tooltip.is_empty() && s.tooltip_position_str().is_empty() {
@@ -2610,6 +2772,10 @@ fn add_appendix_items(
     if let Some(clip) = &s.motion_clip {
         open_motion_viewport(w, clip);
     }
+    let translation = shape_offset(s);
+    if let Some(offset) = translation {
+        write!(w, "<g{}>", motion_translation(offset.x.0, offset.y.0)).unwrap();
+    }
     if s.opacity.0 != 1.0 {
         write!(w, r#"<g opacity="{}">"#, format_float(s.opacity.0)).unwrap();
     }
@@ -2681,6 +2847,9 @@ fn add_appendix_items(
         .unwrap();
     }
     if s.opacity.0 != 1.0 {
+        w.push_str("</g>");
+    }
+    if translation.is_some() {
         w.push_str("</g>");
     }
     if s.motion_clip.is_some() {

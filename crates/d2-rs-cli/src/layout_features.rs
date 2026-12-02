@@ -32,6 +32,7 @@ pub fn check(name: &str, graph: &Graph) -> Result<(), String> {
             && containers.contains(&id)
             && node.grid_rows.is_none()
             && node.grid_columns.is_none()
+            && graph.sequence_v2_actor(id).is_none()
         {
             return Err(format!(
                 "Object \"{}\" has attribute \"width\" and/or \"height\" set, but layout engine \"{name}\" does not support dimensions set on containers. See https://d2lang.com/tour/layouts/#layout-specific-functionality for more.",

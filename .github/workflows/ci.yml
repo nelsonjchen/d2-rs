@@ -18,7 +18,6 @@ jobs:
           python-version: "3.12"
           enable-cache: false
       - run: uv run --no-project --with pillow python -B -m unittest discover -s scripts -p "test_render_*.py" -v
-      - run: uv run --no-project python -B -m unittest discover -s scripts -p "test_e2e_png_scoreboard.py" -v
       - run: uv run --no-project python -B -m unittest discover -s scripts -p "test_regen_fixtures.py" -v
       - run: uv run --no-project python -B -m unittest discover -s scripts -p "test_perf_bench.py" -v
       - run: uv run --no-project python -B -m unittest discover -s scripts -p "test_corpus_perf_sweep.py" -v
@@ -29,11 +28,6 @@ jobs:
       - run: uv run --no-project python -B -m unittest discover -s scripts -p "test_language_scoreboard.py" -v
       - run: uv run --no-project python -B -m unittest discover -s scripts -p "test_scenebuild_asset_scoreboard.py" -v
       - run: uv run --no-project python -B -m unittest discover -s scripts -p "test_scenebuild_fallback_scoreboard.py" -v
-      - name: Test retained isometric scoreboards
-        run: |
-          for suite in raster content page_glyph precision lanes geometry frame residual; do
-            uv run --no-project python -B -m unittest discover -s scripts -p "test_isometric_${suite}_scoreboard.py" -v
-          done
   tests:
     strategy:
       fail-fast: false

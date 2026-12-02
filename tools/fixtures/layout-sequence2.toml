@@ -1,0 +1,10 @@
+[[recipe]]
+name = "layout-sequence2"
+kind = "go-test-hook"
+description = "Measured sequence v2 inputs and complete geometry after the Go sequence layout pass"
+package = "d2layouts/d2sequence2"
+hooks = ["tools/fixtures/hooks/layout-sequence2/d2rs_sequence2_test.go"]
+test = "TestD2RSCaptureSequence2"
+inputs = ["tools/fixtures/seeds/layout-sequence2.json"]
+outputs = ["crates/d2-rs-layout/tests/fixtures/sequence2-v0.10.1.json"]
+key_deps.upstream_paths = ["d2ast", "d2compiler", "d2exporter", "d2format", "d2graph", "d2ir", "d2layouts/d2sequence", "d2layouts/d2sequence2", "d2parser", "d2renderers/d2fonts", "d2target", "d2themes", "lib", "go.mod", "go.sum"]

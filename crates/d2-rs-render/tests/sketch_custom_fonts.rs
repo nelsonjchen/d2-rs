@@ -8,7 +8,9 @@ fn sketch_markdown_uses_custom_family_fallback_metrics() {
     // Pinned d2cli.loadFonts -> d2fonts.AddFontFamily fills unsupplied
     // styles with SourceSansPro, and d2lib.applyDefaults keeps that family
     // under --sketch. The empty-heading rules and baseline below match
-    // Go for `a: |md\n#\n\n##\n\ntext\n|` with a bold/italic override.
+    // Go v0.10.1 for `a: |md\n#\n\n##\n\ntext\n|` with a bold/italic
+    // override. d2svg/markdown.go renders those primitives with compact SVG
+    // numbers.
     let mut input = serde_json::json!({
         "shapes": [{
             "id": "a", "type": "text", "pos": {"x": 0, "y": 0},
@@ -26,6 +28,7 @@ fn sketch_markdown_uses_custom_family_fallback_metrics() {
         synthetic_root: None,
         route_curves: Default::default(),
         sequence_lifelines: Vec::new(),
+        sequence_v2: Default::default(),
         boxes: Default::default(),
         routes: Default::default(),
         edge_labels: Default::default(),
@@ -79,14 +82,8 @@ fn sketch_markdown_uses_custom_family_fallback_metrics() {
             ..Default::default()
         };
         let svg = String::from_utf8(target.render_flat_svg(&options).unwrap()).unwrap();
-        assert!(
-            svg.contains("width=\"27.000\" height=\"1.000\""),
-            "{role:?}"
-        );
-        assert!(svg.contains("y=\"76.800\""), "{role:?}");
-        assert!(
-            !svg.contains("width=\"34.000\" height=\"1.000\""),
-            "{role:?}"
-        );
+        assert!(svg.contains("width=\"27\" height=\"1\""), "{role:?}");
+        assert!(svg.contains("y=\"76.8\""), "{role:?}");
+        assert!(!svg.contains("width=\"34\" height=\"1\""), "{role:?}");
     }
 }

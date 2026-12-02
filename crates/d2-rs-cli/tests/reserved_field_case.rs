@@ -95,7 +95,8 @@ const DIAGNOSTICS: &[(&str, &str)] = &[
     ),
     (
         "Width: { x }; Shape: { y }\n",
-        "-:1:15: reserved field shape does not accept composite\nerr: -:1:1: reserved field Width does not accept composite\n",
+        // d2compiler/compile.go:663 validates map-shaped options after fields.
+        "-:1:1: reserved field Width does not accept composite\nerr: -:1:15: reserved field shape does not accept composite\n",
     ),
     ("Label: { x }\n", "-:1:10: unexpected field x\n"),
     (
@@ -114,7 +115,8 @@ const DIAGNOSTICS: &[(&str, &str)] = &[
         "Near: { x }\n",
         "-:1:1: reserved field Near does not accept composite\n",
     ),
-    ("Icon: { x }\n", "-:1:9: unexpected field x\n"),
+    // d2compiler/connection_icon.go:130 identifies the icon scope.
+    ("Icon: { x }\n", "-:1:9: unexpected field x in icon\n"),
     ("Tooltip: { x }\n", "-:1:12: unexpected field x\n"),
     (
         "Link: { x }\n",

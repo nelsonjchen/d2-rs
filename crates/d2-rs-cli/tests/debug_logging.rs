@@ -18,6 +18,10 @@ fn workspace(name: &str, source: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("input.d2"), source).unwrap();
+    // The CLI resolves diagnostics from the child process's working directory.
+    // On macOS the temporary directory can be reached through a symlink.
+    #[cfg(unix)]
+    let root = fs::canonicalize(root).unwrap();
     root
 }
 

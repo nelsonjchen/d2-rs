@@ -59,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             boxes: BTreeMap::from([(id, rect)]),
             routes: BTreeMap::new(),
             edge_labels: BTreeMap::new(),

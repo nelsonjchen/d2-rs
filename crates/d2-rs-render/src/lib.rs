@@ -3223,6 +3223,7 @@ struct HashPoint {
 /// Go's `encoding/json` writes an integral `float64` as `1`, while Rust's
 /// default serializer preserves the decimal marker as `1.0`. Target hashes
 /// include these bytes, so retain the v0.9.0 number spelling at this boundary.
+#[derive(Default)]
 struct GoFloat(f64);
 
 impl Serialize for GoFloat {
@@ -3322,6 +3323,8 @@ struct HashShape {
     id: String,
     #[serde(rename = "type")]
     shape_type: String,
+    #[serde(rename = "sequenceRole", skip_serializing_if = "str::is_empty")]
+    sequence_role: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     classes: Vec<String>,
     pos: HashIntPoint,
@@ -3415,9 +3418,15 @@ struct HashIconAnimation {
     duration_ms: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct HashConnection {
     id: String,
+    #[serde(rename = "sequenceNumber", skip_serializing_if = "i64_is_zero")]
+    sequence_number: i64,
+    #[serde(rename = "sequenceNumberWidth", skip_serializing_if = "i64_is_zero")]
+    sequence_number_width: i64,
+    #[serde(rename = "sequenceRole", skip_serializing_if = "str::is_empty")]
+    sequence_role: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     classes: Vec<String>,
     src: String,
@@ -3841,7 +3850,220 @@ fn target_hash_shape(
     styles: &BTreeMap<NodeId, SourceNodeStyle>,
     id: NodeId,
 ) -> Option<HashShape> {
-    target_hash_shape_for_stage(graph, result, labels, styles, id, TargetShapeStage::LaidOut)
+    let role = sequence_v2_role(graph, id);
+    if role == "checkpoint" {
+        return None;
+    }
+    if role == "repeat" {
+        let owner = graph.sequence_v2_owner(id)?;
+        let name = &graph.node(id)?.external_id;
+        let repeat = result
+            .sequence_v2
+            .get(&owner)?
+            .repeats
+            .iter()
+            .find(|repeat| &repeat.id == name)?;
+        return target_sequence_repeat(graph, result, labels, styles, repeat);
+    }
+    let mut shape =
+        target_hash_shape_for_stage(graph, result, labels, styles, id, TargetShapeStage::LaidOut)?;
+    if !role.is_empty() {
+        apply_sequence_v2_shape(graph, result, styles, id, role, &mut shape);
+    }
+    Some(shape)
+}
+
+fn sequence_v2_role(graph: &Graph, id: NodeId) -> &'static str {
+    if graph.is_sequence_v2(Some(id)) {
+        return "container";
+    }
+    let Some(owner) = graph.sequence_v2_owner(id) else {
+        return "";
+    };
+    let nodes = &graph.sequence_v2.as_ref().unwrap().nodes;
+    let source = nodes.get(&id);
+    let shape = source.map_or("rectangle", |node| node.shape.as_str());
+    match shape {
+        "sequence-diagram-checkpoint" => return "checkpoint",
+        "edge-group" | "actor-group" => return "group",
+        _ => {}
+    }
+    let Some(node) = graph.node(id) else {
+        return "";
+    };
+    if node.canvas_position.is_some() {
+        return "";
+    }
+    if node.parent == (owner != NodeId::ROOT).then_some(owner) {
+        return "actor";
+    }
+    if let Some(parent) = node.parent.and_then(|id| nodes.get(&id)) {
+        if parent.branched {
+            return "branch";
+        }
+        if parent.shape == "actor-group" {
+            return "actor";
+        }
+    }
+    match shape {
+        "" => "span",
+        "actor" => "repeat",
+        "page" => "note",
+        _ => "event",
+    }
+}
+
+fn apply_sequence_v2_shape(
+    graph: &Graph,
+    result: &LayoutResult,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    id: NodeId,
+    role: &'static str,
+    shape: &mut HashShape,
+) {
+    let data = graph.sequence_v2.as_ref().unwrap();
+    let source = data.nodes.get(&id);
+    let original_shape = source.map_or("rectangle", |node| node.shape.as_str());
+    let style = styles.get(&id);
+    let owner = graph.sequence_v2_owner(id).unwrap_or(id);
+    let rules = target_theme_rules(graph);
+    shape.sequence_role = role;
+    shape.shape_type = match role {
+        "container" | "group" => "rectangle",
+        "branch" => "text",
+        "span" => "",
+        _ => target_shape_name(graph.node(id).expect("sequence shape").shape),
+    }
+    .to_owned();
+    shape.z_index = result
+        .sequence_v2
+        .get(&owner)
+        .and_then(|scope| scope.nodes.get(&id))
+        .map_or(0, |&z| i64::from(z));
+    shape.blend = original_shape == "edge-group" && style.is_some_and(|style| style.fill.is_some());
+    shape.label_fill = if original_shape == "edge-group" && shape.label_position.is_some() {
+        source.and_then(|node| node.label_fill.clone()).or_else(|| {
+            Some(if style.is_some_and(|style| style.fill.is_some()) {
+                shape.fill.clone()
+            } else {
+                "B4".to_owned()
+            })
+        })
+    } else {
+        None
+    };
+    let parents = std::iter::successors(graph.node(id).and_then(|node| node.parent), |&id| {
+        graph.node(id).and_then(|node| node.parent)
+    });
+    if style.is_none_or(|style| style.fill.is_none()) && !rules.c4 {
+        shape.fill = match role {
+            "container" | "note" => "N7",
+            "group" if original_shape == "edge-group" => {
+                let depth = parents
+                    .clone()
+                    .take_while(|&id| id != owner)
+                    .filter(|id| {
+                        data.nodes
+                            .get(id)
+                            .is_some_and(|node| node.shape == "edge-group")
+                    })
+                    .count();
+                if depth % 2 == 0 { "N6" } else { "N5" }
+            }
+            "actor" if original_shape == "rectangle" => "B6",
+            "actor" if matches!(original_shape, "class" | "sql-table" | "sql_table") => "N1",
+            "group" | "actor" | "event"
+                if !matches!(original_shape, "class" | "sql-table" | "sql_table" | "text") =>
+            {
+                "B5"
+            }
+            "span" => match parents
+                .take_while(|&id| sequence_v2_role(graph, id) == "span")
+                .count()
+            {
+                0 => "B4",
+                1 => "B5",
+                2 => "N6",
+                _ => "N7",
+            },
+            _ => &shape.fill,
+        }
+        .to_owned();
+    }
+    if role == "branch" {
+        shape.stroke_width = 0;
+        if style.is_none_or(|style| style.fill.is_none()) {
+            shape.fill = "transparent".to_owned();
+        }
+    } else if style.is_none_or(|style| style.stroke_width.is_none()) {
+        shape.stroke_width = match role {
+            "container" => 0,
+            "span" => 1,
+            "group" if original_shape == "edge-group" => 1,
+            _ => 2,
+        };
+    }
+    if style.is_none_or(|style| style.stroke.is_none()) && !rules.c4 {
+        if role == "span" {
+            shape.stroke = "N2".to_owned();
+        } else if original_shape == "edge-group" {
+            shape.stroke = "N3".to_owned();
+        }
+    }
+}
+
+fn target_sequence_repeat(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    repeat: &d2_rs_core::SequenceV2Repeat,
+) -> Option<HashShape> {
+    let mut shape = target_hash_shape(graph, result, labels, styles, repeat.actor)?;
+    let actor = result.boxes.get(&repeat.actor)?.origin;
+    shape.id.clone_from(&repeat.id);
+    shape.sequence_role = "repeat";
+    shape.pos.x = (actor.x + repeat.rect.origin.x) as i64;
+    shape.pos.y = (actor.y + repeat.rect.origin.y) as i64;
+    shape.width = repeat.rect.size.width as i64;
+    shape.height = repeat.rect.size.height as i64;
+    shape.z_index = i64::from(repeat.z);
+    shape.level += 1;
+    Some(shape)
+}
+
+fn append_sequence_repeats(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    shapes: &mut Vec<HashShape>,
+) {
+    if result.sequence_v2.is_empty() {
+        return;
+    }
+    // LayoutNested.SaveOrder gives new objects the same rank as the first
+    // authored object. Its stable sort keeps the generated headers together.
+    let first = graph
+        .node_order_override
+        .first()
+        .copied()
+        .or_else(|| graph.nodes().next().map(|(id, _)| id));
+    let at = usize::from(
+        first
+            .and_then(|id| graph.node(id))
+            .zip(shapes.first())
+            .is_some_and(|(node, shape)| node.external_id == shape.id),
+    );
+    shapes.splice(
+        at..at,
+        result
+            .sequence_v2
+            .values()
+            .flat_map(|scope| &scope.repeats)
+            .filter(|repeat| repeat.generated)
+            .filter_map(|repeat| target_sequence_repeat(graph, result, labels, styles, repeat)),
+    );
 }
 
 fn hash_annotation(
@@ -4002,6 +4224,8 @@ fn target_hash_shape_for_stage(
             style.fill_pattern = Some("paper".into());
         }
     }
+    // d2exporter reads CodeFontColor from the authored style before applyTheme.
+    let authored_font_color = style.font_color.is_some();
     if rules.c4 {
         let implicit_text_fill = node.shape == ShapeKind::Text && style.fill.is_none();
         apply_c4_node_style(
@@ -4025,6 +4249,7 @@ fn target_hash_shape_for_stage(
         .or(node.label_size)
         .unwrap_or_default();
     let label_text = if stage == TargetShapeStage::LaidOut
+        && graph.sequence_v2_owner(id).is_none()
         && source_graph_object_has_sequence_span_scalars(graph, id)
     {
         String::new()
@@ -4142,9 +4367,10 @@ fn target_hash_shape_for_stage(
         .or_else(|| style.link.clone())
         .filter(|value| !value.is_empty());
     let shape_language = style.language.clone().unwrap_or_default();
-    let code_font_color = style.font_color.is_some() && uses_syntax_highlighting(&shape_language);
+    let code_font_color = authored_font_color && uses_syntax_highlighting(&shape_language);
     Some(HashShape {
         id: node.external_id.clone(),
+        sequence_role: "",
         classes: graph
             .target_node_classes
             .get(&id)
@@ -4296,6 +4522,7 @@ pub fn target_legend_metadata(
         synthetic_root: None,
         route_curves: Default::default(),
         sequence_lifelines: Vec::new(),
+        sequence_v2: Default::default(),
         edge_label_percentage_commits: Default::default(),
         boxes: graph
             .nodes()
@@ -4395,11 +4622,12 @@ pub fn target_shapes_metadata(
     labels: &BTreeMap<NodeId, String>,
     styles: &BTreeMap<NodeId, SourceNodeStyle>,
 ) -> Result<Vec<Value>, serde_json::Error> {
-    target_node_ids(graph)
+    let mut shapes = target_node_ids(graph)
         .into_iter()
         .filter_map(|id| target_hash_shape(graph, result, labels, styles, id))
-        .map(serde_json::to_value)
-        .collect()
+        .collect();
+    append_sequence_repeats(graph, result, labels, styles, &mut shapes);
+    shapes.into_iter().map(serde_json::to_value).collect()
 }
 
 fn target_hash_connection(
@@ -4414,6 +4642,10 @@ fn target_hash_connection(
     let source = graph.endpoint_node(edge.source)?.external_id.clone();
     let target = graph.endpoint_node(edge.target)?.external_id.clone();
     let style = graph.edge_style(id).clone();
+    let message = graph
+        .sequence_v2
+        .as_ref()
+        .and_then(|data| data.edges.get(&id));
     let label = graph.edge_label(id);
     let laid_out_label = result.edge_labels.get(&id);
     let route = result.routes.get(&id).cloned().unwrap_or_default();
@@ -4448,7 +4680,13 @@ fn target_hash_connection(
     let code_font_color =
         style.font_color.is_some() && uses_syntax_highlighting(&connection_language);
     Some(HashConnection {
-        id: edge_svg_id(graph, id)?,
+        id: message
+            .filter(|message| !message.source_key.is_empty())
+            .map(|message| message.source_key.clone())
+            .or_else(|| edge_svg_id(graph, id))?,
+        sequence_number: message.map_or(0, |message| i64::from(message.number)),
+        sequence_number_width: message.map_or(0, |message| i64::from(message.number_width)),
+        sequence_role: if message.is_some() { "message" } else { "" },
         classes: graph
             .target_edge_classes
             .get(&id)
@@ -4484,7 +4722,8 @@ fn target_hash_connection(
         font_family: style.font.unwrap_or_else(|| target_default_font(graph)),
         language: connection_language,
         color: style.font_color.unwrap_or_else(|| {
-            if rules.c4
+            if message.is_some()
+                || rules.c4
                 || style
                     .italic
                     .as_deref()
@@ -4502,7 +4741,7 @@ fn target_hash_connection(
             .italic
             .as_deref()
             .and_then(d2_rs_core::parse_d2_bool)
-            .unwrap_or(true),
+            .unwrap_or(message.is_none()),
         bold: graph.edge_label_bold(id),
         underline: style
             .underline
@@ -4559,7 +4798,16 @@ fn target_hash_connection(
         annotation: graph
             .edge_annotation(id)
             .and_then(|annotation| hash_annotation(annotation, "trace")),
-        z_index: i64::from(sequence_connection_z_index(graph, edge)),
+        z_index: i64::from(if message.is_some() {
+            graph
+                .sequence_v2_owner(edge.source)
+                .and_then(|owner| result.sequence_v2.get(&owner))
+                .and_then(|scope| scope.edges.get(&id))
+                .copied()
+                .unwrap_or_default()
+        } else {
+            sequence_connection_z_index(graph, edge)
+        }),
     })
 }
 
@@ -4600,13 +4848,17 @@ fn target_hash_lifelines(
     } else {
         &result.sequence_lifelines
     };
-    lines
+    let legacy = lines
         .iter()
+        .filter(|line| graph.sequence_v2_owner(line.actor).is_none())
         .map(|line| {
             let actor = graph.node(line.actor).expect("lifeline actor exists");
             let style = styles.get(&line.actor);
             let rules = target_theme_rules(graph);
             HashConnection {
+                sequence_number: 0,
+                sequence_number_width: 0,
+                sequence_role: "",
                 classes: Vec::new(),
                 src_label: None,
                 dst_label: None,
@@ -4665,8 +4917,99 @@ fn target_hash_lifelines(
                 annotation: None,
                 z_index: 1,
             }
-        })
+        });
+    legacy
+        .chain(
+            result
+                .sequence_v2
+                .values()
+                .flat_map(|scope| &scope.lines)
+                .filter_map(|line| target_sequence_line(graph, result, line)),
+        )
         .collect()
+}
+
+fn target_sequence_line(
+    graph: &Graph,
+    result: &LayoutResult,
+    line: &d2_rs_core::SequenceV2Line,
+) -> Option<HashConnection> {
+    let node = graph.node(line.source)?;
+    let src = node.external_id.clone();
+    let rect = result.boxes.get(&line.source)?;
+    let (id, dst, role, route) = if let Some(target) = line.target {
+        let dst = graph.node(target)?.external_id.clone();
+        let (prefix, from, to) = node.parent.and_then(|parent| graph.node(parent)).map_or(
+            (String::new(), src.as_str(), dst.as_str()),
+            |parent| {
+                let from = src
+                    .strip_prefix(&parent.external_id)
+                    .and_then(|v| v.strip_prefix('.'))
+                    .unwrap_or(&src);
+                let to = dst
+                    .strip_prefix(&parent.external_id)
+                    .and_then(|v| v.strip_prefix('.'))
+                    .unwrap_or(&dst);
+                (format!("{}.", parent.external_id), from, to)
+            },
+        );
+        let id = format!("{prefix}({from} -- {to})[{}]", line.index);
+        let x = rect.origin.x.trunc();
+        let y = result.boxes.get(&target)?.origin.y.trunc();
+        (
+            id,
+            dst,
+            "divider",
+            vec![
+                Point { x, y },
+                Point {
+                    x: x + rect.size.width.trunc(),
+                    y,
+                },
+            ],
+        )
+    } else {
+        let id = format!("({src} -- )[{}]", line.index);
+        let route = line
+            .route
+            .iter()
+            .map(|point| Point {
+                x: point.x + rect.origin.x,
+                y: point.y + rect.origin.y,
+            })
+            .collect();
+        (id, line.lifeline_id.clone(), "lifeline", route)
+    };
+    let rules = target_theme_rules(graph);
+    Some(HashConnection {
+        id,
+        src,
+        dst,
+        sequence_role: role,
+        src_arrow: "none".to_owned(),
+        dst_arrow: "none".to_owned(),
+        opacity: GoFloat(1.0),
+        stroke_dash: GoFloat(parse_hash_f64(line.stroke_dash.as_deref(), 0.0)),
+        stroke_width: i64::from(line.stroke_width.unwrap_or(2)),
+        stroke: line
+            .stroke
+            .clone()
+            .unwrap_or_else(|| if rules.c4 { "AA4" } else { "N3" }.to_owned()),
+        border_radius: GoFloat(if rules.no_corner_radius { 0.0 } else { 10.0 }),
+        font_size: 16,
+        font_family: target_default_font(graph),
+        color: "N2".to_owned(),
+        italic: true,
+        route: route
+            .into_iter()
+            .map(|p| HashPoint {
+                x: target_hash_route_float(p.x),
+                y: target_hash_route_float(p.y),
+            })
+            .collect(),
+        z_index: i64::from(line.z),
+        ..Default::default()
+    })
 }
 
 fn target_hash_root(graph: &Graph, options: &RenderOptions) -> HashShape {
@@ -4674,6 +5017,11 @@ fn target_hash_root(graph: &Graph, options: &RenderOptions) -> HashShape {
         classes: Vec::new(),
         id: String::new(),
         shape_type: String::new(),
+        sequence_role: if graph.is_sequence_v2(None) {
+            "container"
+        } else {
+            ""
+        },
         pos: HashIntPoint { x: 0, y: 0 },
         width: 0,
         height: 0,
@@ -4869,6 +5217,7 @@ pub fn target_hash_input_with_source_config(
         .into_iter()
         .filter_map(|id| target_hash_shape(graph, result, labels, styles, id))
         .collect::<Vec<_>>();
+    append_sequence_repeats(graph, result, labels, styles, &mut shapes);
     let mut connections = graph
         .edges()
         .filter_map(|(id, _)| target_hash_connection(graph, result, id))
@@ -5043,6 +5392,7 @@ fn export_target_diagram_json(
             Some(shape)
         })
         .collect::<Vec<_>>();
+    append_sequence_repeats(graph, result, labels, styles, &mut shapes);
     let mut connections = graph
         .edges()
         .filter_map(|(id, _)| {
@@ -5949,6 +6299,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: BTreeMap::from([
                 (
@@ -6040,6 +6391,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -6088,6 +6440,7 @@ mod tests {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: Vec::new(),
+            sequence_v2: Default::default(),
             edge_label_percentage_commits: Default::default(),
             boxes: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -6209,6 +6562,7 @@ mod tooltip_target_handoff_source_contract {
                 synthetic_root: None,
                 route_curves: Default::default(),
                 sequence_lifelines: Vec::new(),
+                sequence_v2: Default::default(),
                 boxes: BTreeMap::new(),
                 routes: BTreeMap::new(),
                 edge_labels: BTreeMap::new(),
@@ -6692,6 +7046,7 @@ mod lifeline_source_order_fallback_contract {
                 synthetic_root: None,
                 route_curves: Default::default(),
                 sequence_lifelines: Vec::new(),
+                sequence_v2: Default::default(),
                 edge_label_percentage_commits: Default::default(),
                 edge_labels: Default::default(),
                 node_labels: Default::default(),
@@ -6890,6 +7245,7 @@ mod empty_config_target_bytes_source_contract {
                     synthetic_root: None,
                     route_curves: Default::default(),
                     sequence_lifelines: Vec::new(),
+                    sequence_v2: Default::default(),
                     boxes: BTreeMap::new(),
                     routes: BTreeMap::new(),
                     edge_labels: BTreeMap::new(),

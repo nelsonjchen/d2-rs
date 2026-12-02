@@ -11,6 +11,7 @@ use crate::target::{TargetDiagram, playback::PlaybackFrame};
 
 mod compact;
 mod frame_xml;
+pub(super) mod icon_timeline;
 mod layer_camera;
 mod layer_links;
 mod layer_navigation;
@@ -20,6 +21,10 @@ mod native_motion;
 mod progress;
 mod static_shapes;
 pub(super) mod underline;
+
+pub(crate) fn has_layer_portal(root: &TargetDiagram) -> bool {
+    layer_navigation::Navigation::new(root, &[], &[]).has_layer_portal()
+}
 
 fn percentage(milliseconds: i64, total_ms: i64, uniform_start_ms: Option<f64>) -> String {
     let mut percent =
@@ -126,6 +131,25 @@ pub(crate) fn wrap_timed(
     wrap_frames(root, svgs, opts, durations_ms, share_artwork, None)
 }
 
+fn layer_duration(root: &TargetDiagram, playback: Option<&SvgPlaybackOptions>) -> i64 {
+    playback.map_or(0, |playback| {
+        playback
+            .layer_duration_ms
+            .or_else(|| root.config.as_ref()?.animate_duration)
+            .unwrap_or_default()
+    })
+}
+
+pub(super) fn icon_schedules<'a>(
+    root: &'a TargetDiagram,
+    board_path: &[String],
+    frames: &[PlaybackFrame<'a>],
+    playback: Option<&SvgPlaybackOptions>,
+) -> Result<Vec<Option<icon_timeline::Schedules<'a>>>, String> {
+    let movement_ms = layer_duration(root, playback);
+    icon_timeline::plan(root, board_path, frames, movement_ms)
+}
+
 pub(crate) fn wrap_timeline(
     root: &TargetDiagram,
     svgs: &[Vec<u8>],
@@ -167,17 +191,7 @@ fn wrap_frames(
     if svgs.len() != durations_ms.len() {
         return Err("animation requires one duration per SVG frame".into());
     }
-    let movement_ms = timeline.as_ref().map_or(0, |timeline| {
-        timeline
-            .playback
-            .layer_duration_ms
-            .or_else(|| {
-                root.config
-                    .as_ref()
-                    .and_then(|config| config.animate_duration)
-            })
-            .unwrap_or_default()
-    });
+    let movement_ms = layer_duration(root, timeline.as_ref().map(|timeline| timeline.playback));
     if !(0..=d2_rs_language::compiler::MAX_TWEEN_DURATION_MS).contains(&movement_ms) {
         return Err(format!("invalid layer transition duration {movement_ms}ms"));
     }
@@ -531,6 +545,7 @@ fn wrap_frames(
         opts,
         &transitions,
     )?;
+    let has_icon_clocks = svgs_str.contains(r#"class="d2-icon-tour-clock""#);
     drop(svgs_str);
     if !links.is_empty() {
         layer_links::write_navigation(
@@ -544,6 +559,11 @@ fn wrap_frames(
         if progress.is_none() {
             layer_links::write_targets(&mut buf, &diagram_hash, &links);
         }
+    }
+
+    if has_icon_clocks {
+        let outer_fragments = progress.is_some() && !links.is_empty();
+        icon_timeline::write_clocks(&mut buf, &diagram_hash, &links, &slots, outer_fragments);
     }
 
     let style_prefix = format!(r#"<g style="animation: d2Transition-{diagram_hash}-"#);

@@ -470,23 +470,26 @@ fn shape_effect_track(
         duration: ANIMATED_SHAPE_DURATION,
         repeat: true,
         phase: 0,
-        keyframes: Some(vec![
-            Keyframe {
-                offset: 0.0,
-                value: start,
-                ..Default::default()
-            },
-            Keyframe {
-                offset: 0.5,
-                value: midpoint,
-                ..Default::default()
-            },
-            Keyframe {
-                offset: 1.0,
-                value: end,
-                ..Default::default()
-            },
-        ]),
+        keyframes: Some(
+            vec![
+                Keyframe {
+                    offset: 0.0,
+                    value: start,
+                    ..Default::default()
+                },
+                Keyframe {
+                    offset: 0.5,
+                    value: midpoint,
+                    ..Default::default()
+                },
+                Keyframe {
+                    offset: 1.0,
+                    value: end,
+                    ..Default::default()
+                },
+            ]
+            .into(),
+        ),
     }
 }
 

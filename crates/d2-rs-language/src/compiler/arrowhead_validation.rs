@@ -81,6 +81,13 @@ fn validate_with_copies(
         on_connection: false,
         edge_source: None,
     };
+    if validation.charge_copies
+        && let Err(error) = compiler.reserve_graph_aliases(root)
+    {
+        compiler.fail_graph_copy(error);
+        compiler.graph_copies_accounted.set(true);
+        return (Vec::new(), None, Vec::new());
+    }
     let hierarchy = validation.board(root, retain_hierarchy);
     compiler.graph_copies_accounted.set(true);
     let mut errors = Vec::new();
@@ -128,6 +135,10 @@ pub(super) fn validate_arrowhead_attributes_memoized(
             // A complete preflight already reserved every board's copies.
             // Otherwise replay the ordered work in this fresh lowering session.
             if !compiler.graph_copies_accounted.replace(true) {
+                if let Err(error) = compiler.reserve_graph_aliases(root) {
+                    compiler.fail_graph_copy(error);
+                    return retained(&result);
+                }
                 for copy in &result.2 {
                     if let Err(error) = compiler.reserve_graph_copy(*copy) {
                         compiler.fail_graph_copy(error);
@@ -151,8 +162,8 @@ pub(super) fn validate_arrowhead_attributes_memoized(
     }
 }
 
-/// compileLegend calls compileMap, not compileBoard: construction diagnostics
-/// apply, but validateKeys/labels/near/edges/positions and child boards do not.
+/// compileLegend runs key validation after a successful construction, without
+/// the board's other late validation passes or child board traversal.
 pub(super) fn validate_legend_attributes(
     compiler: &Compiler,
     legend: NodeId,
@@ -175,6 +186,9 @@ pub(super) fn validate_legend_attributes(
         edge_source: None,
     };
     validation.scope(legend, board_root);
+    if validation.errors.is_empty() {
+        validation.validate_keys(legend, board_root);
+    }
     let mut errors = Vec::new();
     for error in validation.errors {
         if !errors.contains(&error) {
@@ -214,6 +228,7 @@ struct ScopeFrame {
     parent_shape: Option<String>,
     after_child: Option<(usize, NodeId)>,
     compile_edges: bool,
+    unsupported_shape_options: Option<NodeId>,
 }
 
 struct KeyFrame {
@@ -270,13 +285,9 @@ impl ArrowheadValidation<'_> {
             self.errors.extend(preprocess);
             return None;
         }
-        // d2compiler.compileBoard copies before class lookup and once more
-        // after child boards for its CopyBase folder comparison.
-        if (!self.compiler.arena.root(map) || self.compiler.has_graph_board_fields(map))
-            && !self.copy(map)
-        {
-            return None;
-        }
+        // v0.10.1 compileBoard no longer copies the board IR: class lookup
+        // follows boardRoot, and aliases are charged once in compileIR
+        // (ReserveVariableExpansionAliases).
         self.states
             .push(super::late_validation::Board::new(self.compiler, map));
         let outer_object = std::mem::replace(&mut self.object, 0);
@@ -309,7 +320,6 @@ impl ArrowheadValidation<'_> {
         }
         // compileBoard delays boards until after this board's graph and
         // legend, in wrapper order rather than declaration-position order.
-        let mut has_children = false;
         let mut board_names = HashSet::new();
         for wrapper in ["layers", "scenarios", "steps"] {
             let Some(boards) = self.field_map(map, &[wrapper]) else {
@@ -322,18 +332,12 @@ impl ArrowheadValidation<'_> {
                     self.errors.push(error);
                     continue;
                 }
+                // Scalar boards compile as empty graphs too.
                 if let Some(board) = self.compiler.arena.map(field) {
-                    has_children = true;
                     self.board(board, false);
-                } else {
-                    // Scalar boards compile as empty graphs too.
-                    has_children = true;
                 }
                 self.markdown_label(field, false);
             }
-        }
-        if has_children {
-            self.copy(map);
         }
         self.states.pop();
         self.object = outer_object;
@@ -578,7 +582,16 @@ impl ArrowheadValidation<'_> {
             let Some(field) = frame.fields.next() else {
                 let map = frame.map;
                 let compile_edges = frame.compile_edges;
+                let unsupported_shape_options = frame.unsupported_shape_options;
                 frames.pop();
+                if let Some(field) = unsupported_shape_options {
+                    if let Some(node) = self.dotted_shape_key(field) {
+                        self.errors
+                            .push(error(&node, "\"shape\" must be the last part of the key"));
+                    } else {
+                        self.reject_shape_composite(field);
+                    }
+                }
                 if !self.active_class_maps.contains(&map) {
                     self.validate_applied_annotation(map, board_root, false);
                 }
@@ -657,7 +670,7 @@ impl ArrowheadValidation<'_> {
                 }
             }
         }
-        self.object_shape(map, board_root);
+        let unsupported_shape_options = self.object_shape(map, board_root);
         let shape = self.object_shape_value(map, board_root);
         Some(ScopeFrame {
             map,
@@ -666,6 +679,7 @@ impl ArrowheadValidation<'_> {
             parent_shape,
             after_child: None,
             compile_edges,
+            unsupported_shape_options,
         })
     }
 
@@ -733,7 +747,7 @@ impl ArrowheadValidation<'_> {
             if !self.active_class_maps.contains(&edge) {
                 self.validate_applied_annotation(edge, board_root, true);
             }
-            self.connection_icon_near_position(edge);
+            self.connection_icon_near_position(edge, board_root);
             self.states.last_mut().unwrap().reference_scopes(edge);
             self.edge_source = None;
             self.object = parent;
@@ -764,7 +778,7 @@ impl ArrowheadValidation<'_> {
                 continue;
             }
             if name == "icon" {
-                self.connection_icon(field);
+                self.icon(field, true);
                 continue;
             }
             if SIMPLE_RESERVED_KEYWORDS.contains(&name) {
@@ -791,19 +805,20 @@ impl ArrowheadValidation<'_> {
         }
     }
 
-    fn connection_icon(&mut self, field: NodeId) {
-        let has_primary = self.compiler.arena.primary(field).is_some();
-        if has_primary {
-            let _ = self.reserved_scalar(field, "icon");
+    fn icon(&mut self, field: NodeId, connection: bool) {
+        let Node::Field(icon) = self.compiler.arena.node(field) else {
+            unreachable!()
+        };
+        let has_primary = icon.primary.is_some();
+        let has_composite = icon.composite.is_some();
+        let has_url = icon.primary.is_some_and(|primary| {
+            matches!(self.compiler.arena.node(primary), Node::Scalar(scalar) if scalar.value.null.is_none())
+        });
+        if has_primary && !self.reserved_scalar(field, "icon") {
+            return;
         }
-        self.errors.extend(
-            self.states
-                .last_mut()
-                .unwrap()
-                .security(self.object, field, "icon"),
-        );
         let Some(map) = self.compiler.arena.map(field) else {
-            if !has_primary {
+            if !has_primary || has_composite {
                 self.field_error(
                     field,
                     "icon requires an image URL or a map of icon properties",
@@ -819,9 +834,12 @@ impl ArrowheadValidation<'_> {
         }
         for child in self.fields(map) {
             match self.field_keyword(child) {
-                Some("near") => self.connection_icon_near_syntax(child),
-                Some("shape") => self.connection_icon_shape(child, has_primary),
-                Some("style") => self.connection_icon_style_map(child),
+                Some("near") => self.icon_near_syntax(child),
+                Some("shape") if connection => self.connection_icon_shape(child, has_url),
+                Some("shape") => {
+                    self.field_error(child, "icon.shape is only supported on connections");
+                }
+                Some("style") => self.icon_style_map(child, connection),
                 _ => {
                     let spelling = match self.compiler.arena.node(child) {
                         Node::Field(node) => node.name.scalar_string(),
@@ -833,7 +851,7 @@ impl ArrowheadValidation<'_> {
         }
     }
 
-    fn connection_icon_near_syntax(&mut self, child: NodeId) {
+    fn icon_near_syntax(&mut self, child: NodeId) {
         let valid = self.compiler.arena.primary(child).is_some_and(|primary| {
             let Node::Scalar(scalar) = self.compiler.arena.node(primary) else {
                 return false;
@@ -844,7 +862,7 @@ impl ArrowheadValidation<'_> {
             ast::keywords::label_position(&scalar.value.scalar_string()).is_some()
         });
         if !valid {
-            self.key_error(child, "invalid \"near\" field");
+            self.field_error(child, "invalid \"near\" field");
         }
     }
 
@@ -884,7 +902,7 @@ impl ArrowheadValidation<'_> {
         }
     }
 
-    fn connection_icon_style_map(&mut self, child: NodeId) {
+    fn icon_style_map(&mut self, child: NodeId, connection: bool) {
         let Some(style) = self
             .compiler
             .arena
@@ -894,13 +912,15 @@ impl ArrowheadValidation<'_> {
             self.field_error(child, "icon.style requires a map of styles");
             return;
         };
-        self.connection_icon_style = true;
+        self.connection_icon_style = connection;
         self.style(style);
         self.connection_icon_style = false;
     }
 
-    fn connection_icon_near_position(&mut self, edge: NodeId) {
-        let Some(message) = super::graph::connection_icon_near_message(self.compiler, edge) else {
+    fn connection_icon_near_position(&mut self, edge: NodeId, board_root: NodeId) {
+        let Some(message) =
+            super::graph::connection_icon_near_message(self.compiler, edge, board_root)
+        else {
             return;
         };
         let icon_map = self.compiler.arena.map(edge);
@@ -953,6 +973,10 @@ impl ArrowheadValidation<'_> {
     }
 
     fn compile_reserved(&mut self, field: NodeId, name: &str) {
+        if name == "icon" {
+            self.icon(field, false);
+            return;
+        }
         if name == "annotation" {
             self.validate_annotation(field);
             return;
@@ -965,21 +989,13 @@ impl ArrowheadValidation<'_> {
             return;
         }
         if !self.reserved_scalar(field, name) {
-            if self.compiler.arena.primary(field).is_none()
-                && matches!(name, "label" | "icon" | "tooltip")
-            {
+            if self.compiler.arena.primary(field).is_none() && matches!(name, "label" | "tooltip") {
                 self.position(field, name);
             }
-            if name == "icon" {
-                self.icon_nested_style(field);
-            }
             return;
         }
-        if matches!(name, "label" | "icon" | "tooltip") {
+        if matches!(name, "label" | "tooltip") {
             self.position(field, name);
-        }
-        if name == "icon" && self.icon_nested_style(field) {
-            return;
         }
         self.errors.extend(
             self.states
@@ -987,32 +1003,6 @@ impl ArrowheadValidation<'_> {
                 .unwrap()
                 .security(self.object, field, name),
         );
-    }
-
-    fn icon_nested_style(&mut self, field: NodeId) -> bool {
-        let Some(map) = self.compiler.arena.map(field) else {
-            return false;
-        };
-        for child in self.fields(map) {
-            if self.field_keyword(child) != Some("style") {
-                continue;
-            }
-            if let Some(style) = self
-                .compiler
-                .arena
-                .map(child)
-                .filter(|map| !self.fields(*map).is_empty())
-            {
-                self.style(style);
-            } else if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
-                self.errors.push(error(
-                    &node,
-                    "\"style\" expected to be set to a map of key-values, or contain an additional keyword like \"style.opacity: 0.4\"",
-                ));
-                return true;
-            }
-        }
-        false
     }
 
     fn reserved_scalar(&mut self, field: NodeId, name: &str) -> bool {
@@ -1217,7 +1207,9 @@ impl ArrowheadValidation<'_> {
                 self.errors
                     .push(error(&node, format!("unknown shape {quoted}")));
             }
-            return valid_shape(&go_lowercase(&scalar.value.scalar_bytes()));
+            // compileReserved still runs its link and tooltip checks after
+            // compileShape reports an unknown scalar.
+            return true;
         }
         let Node::Field(field_node) = self.compiler.arena.node(field) else {
             return false;
@@ -1365,29 +1357,33 @@ impl ArrowheadValidation<'_> {
             .next_back()
     }
 
-    fn object_shape(&mut self, map: NodeId, board_root: NodeId) {
+    fn object_shape(&mut self, map: NodeId, board_root: NodeId) -> Option<NodeId> {
         // compileMap validates shape before the other fields. Class bodies
         // accumulate options; the applying object validates them.
         let in_class = self.active_class_maps.contains(&map);
         if let Some(field) = self.compiler.graph_field(map, &["shape"]) {
             if self.shape_composite_kind(field) == Some("array") {
                 self.reject_shape_composite(field);
-                return;
+                return None;
             }
             if self.sql_table_shape_field(field) {
                 // The scalar is still the shape. Options are a composite on
                 // that field; skipping the scalar leaves columns as rectangles.
                 self.object_style_field(field, "shape");
                 self.validate_sql_shape_options(map, field);
-                return;
+                return None;
             }
             if self.shape_composite_kind(field) == Some("map") {
                 if self.image_shape_composite(map, field, board_root) {
-                    self.object_style_field(field, "shape");
+                    // A primary-less map only adds options to the shape an
+                    // applied class declared (compileMapFields appends it).
+                    if self.compiler.arena.primary(field).is_some() {
+                        self.object_style_field(field, "shape");
+                    }
                     if !in_class {
                         self.validate_image_shape_options(map, board_root);
                     }
-                    return;
+                    return None;
                 }
                 if self.sequence_shape_composite(map, field, board_root) {
                     // compileShape accepts the scalar and keeps the composite.
@@ -1399,15 +1395,19 @@ impl ArrowheadValidation<'_> {
                     if !in_class {
                         self.validate_sequence_shape_options(map, board_root);
                     }
-                    return;
+                    return None;
                 }
-                if let Some(node) = self.dotted_shape_key(field) {
-                    self.errors
-                        .push(error(&node, "\"shape\" must be the last part of the key"));
-                    return;
+                if let Some(value) = self.field_text(field) {
+                    if !valid_shape(&super::graph::canonical_internal_shape(value.as_bytes())) {
+                        self.shape(field);
+                        return None;
+                    }
+                    self.states
+                        .last_mut()
+                        .unwrap()
+                        .set_shape(self.object, field);
                 }
-                self.reject_shape_composite(field);
-                return;
+                return Some(field);
             }
             self.object_style_field(field, "shape");
         }
@@ -1415,6 +1415,7 @@ impl ArrowheadValidation<'_> {
             self.validate_image_shape_options(map, board_root);
             self.validate_sequence_shape_options(map, board_root);
         }
+        None
     }
 
     fn shape_composite_kind(&self, field: NodeId) -> Option<&'static str> {
@@ -1945,8 +1946,6 @@ impl ArrowheadValidation<'_> {
                         self.errors.push(error(&node, "invalid \"near\" field"));
                     }
                 }
-            } else if name == "icon" && self.field_keyword(child) == Some("shape") {
-                self.field_error(child, "icon.shape is only supported on connections");
             } else if let Some(node) = self
                 .compiler
                 .arena
@@ -2690,12 +2689,10 @@ pub(super) fn valid_shape(shape: &[u8]) -> bool {
         "cf-one-required",
         "cf-many-required",
     ];
-    // IsShape uses EqualFold, but the Arrowheads map lookup is exact after
-    // strings.ToLower. In particular, long-s is valid in square, not cross.
+    // d2target.IsShape and the Arrowheads map use exact comparisons after
+    // canonicalization (d2target.go:1830).
     shape.is_empty()
-        || SHAPES
-            .iter()
-            .any(|known| equal_fold(shape, known.as_bytes()))
+        || SHAPES.iter().any(|known| shape == known.as_bytes())
         || ARROWHEADS.iter().any(|known| shape == known.as_bytes())
 }
 
@@ -3507,20 +3504,21 @@ mod tests {
     }
 
     #[test]
-    fn unicode_shapes_use_go_lowercase_and_shape_specific_case_folding() {
+    fn unicode_shapes_use_go_lowercase() {
         for source in [
             "a -> b: {target-arrowhead.shape: cİrcle}\n",
             "a -> b: {target-arrowhead.shape: trİangle}\n",
-            "a -> b: {target-arrowhead.shape: ſquare}\n",
         ] {
             assert!(diagnostics(source).is_empty(), "{source}");
         }
-        let errors = diagnostics("a -> b: {target-arrowhead.shape: croſſ}\n");
-        assert_eq!(errors.len(), 1);
-        assert_eq!(
-            errors[0].message,
-            "validation.d2:1:34: unknown shape \"croſſ\""
-        );
+        for shape in ["ſquare", "croſſ"] {
+            let errors = diagnostics(&format!("a -> b: {{target-arrowhead.shape: {shape}}}\n"));
+            assert_eq!(errors.len(), 1);
+            assert_eq!(
+                errors[0].message,
+                format!("validation.d2:1:34: unknown shape \"{shape}\"")
+            );
+        }
     }
 
     #[test]

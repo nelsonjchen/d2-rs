@@ -286,6 +286,26 @@ pub fn sample_board_transitions_with_fonts(
     )
 }
 
+/// Sample compiled SDK boards at d2target.TweenFrameCount's display cadence.
+pub fn sample_display_board_transitions(
+    root: &mut TargetDiagram,
+    graph: &TransitionGraph,
+    options: &crate::BoardTransitions,
+) -> Result<(), String> {
+    sample_board_transitions_with_timing(
+        root,
+        graph,
+        TransitionTiming {
+            duration: options.duration_ms,
+            board_limit: MAX_RENDER_TARGET_BOARDS,
+            sampling: TweenSampling::Display,
+        },
+        options.sketch,
+        options.structural,
+        &options.custom_fonts,
+    )
+}
+
 pub(crate) fn sample_board_transitions_with_timing(
     root: &mut TargetDiagram,
     graph: &TransitionGraph,

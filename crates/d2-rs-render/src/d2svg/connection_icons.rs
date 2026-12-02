@@ -16,7 +16,23 @@ use crate::target::{TargetConnection, TargetShape};
 const SHAPE_SIZE: f64 = 10.0;
 const TALL_SIZE: f64 = 16.0;
 const MOTION_SPEED: f64 = 180.0;
-const MAX_MOVING: f64 = 64.0;
+pub const MAX_MOVING_ICONS: usize = 64;
+
+pub(super) struct IconSchedule {
+    pub fixed_layer: bool,
+    pub start_ms: i64,
+    pub duration_ms: i64,
+    pub film_ms: i64,
+    pub transit: f64,
+    pub first: f64,
+    pub period: f64,
+    pub carried: Vec<IconTrip>,
+}
+
+pub(super) struct IconTrip {
+    pub progress: f64,
+    pub transit: f64,
+}
 
 /// d2svg.drawConnectionIcon. Artwork is centered on `center`.
 pub(crate) fn draw_connection_icon(
@@ -29,7 +45,7 @@ pub(crate) fn draw_connection_icon(
     let size = c.icon_size();
     let radius = size as f64 / 2.0;
     if c.icon.is_none() {
-        if let Some(points) = icon_polygon(c, center) {
+        if let Some(points) = connection_icon_polygon(&c.icon_shape, center) {
             let mut polygon = ThemableElement::new("polygon", theme);
             polygon.points = points
                 .iter()
@@ -68,8 +84,9 @@ pub(crate) fn draw_connection_icon(
     w.push_str("/>");
 }
 
-/// d2svg.drawMovingConnectionIcons for a single-board looping stream.
-pub(crate) fn draw_moving_connection_icons(
+/// d2svg.drawMovingConnectionIcons for a continuous stream or timeline picture.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_moving_connection_icons(
     w: &mut String,
     scope: &str,
     c: &TargetConnection,
@@ -77,32 +94,72 @@ pub(crate) fn draw_moving_connection_icons(
     fill: &str,
     theme: Option<&Theme>,
     mask_id: Option<&str>,
+    schedule: Option<&IconSchedule>,
+    scheduled_frame: bool,
 ) {
     let Some(animation) = c.icon_animation.as_ref() else {
         return;
     };
-    let path = icon_motion_path(c, shapes);
-    let period = path.launch_period(animation);
-    if path.length() <= 0.0 || period.is_infinite() || !(period > 0.0) {
-        return;
-    }
+    // The renderer scopes the label mask outside the scheduled artwork,
+    // including a stopped stream whose clock has no remaining trips.
     if let Some(id) = mask_id {
         write!(w, r#"<g mask="url(#{id})">"#).unwrap();
     }
-    let id = scoped_id(&format!("{scope}-flow-"), &c.id, "-icon");
+    if !scheduled_frame || schedule.is_some() {
+        draw_icon_stream(w, scope, c, shapes, fill, theme, animation, schedule);
+    }
+    if mask_id.is_some() {
+        w.push_str("</g>");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_stream(
+    w: &mut String,
+    scope: &str,
+    c: &TargetConnection,
+    shapes: &std::collections::HashMap<&str, &TargetShape>,
+    fill: &str,
+    theme: Option<&Theme>,
+    animation: &crate::target::TargetIconAnimation,
+    schedule: Option<&IconSchedule>,
+) {
+    if schedule.is_some_and(|s| {
+        s.carried.is_empty()
+            && (!s.period.is_finite() || !s.fixed_layer && s.first >= s.duration_ms as f64 / 1000.0)
+    }) {
+        return;
+    }
+    let path = icon_motion_path(c, shapes);
+    let travel = path.transit_duration(animation.duration_ms);
+    let period = IconMotionPath::launch_period(travel, animation.rate.map(|rate| rate.0));
+    if path.length() <= 0.0 || schedule.is_none() && (!period.is_finite() || period <= 0.0) {
+        return;
+    }
+    let scope = match schedule {
+        Some(s) => format!("{scope}-t{}-flow-", s.start_ms),
+        None => format!("{scope}-flow-"),
+    };
+    let id = scoped_id(&scope, &c.id, "-icon");
     write!(w, r#"<defs><g id="{id}">"#).unwrap();
     draw_connection_icon(w, c, Point::default(), fill, theme);
     w.push_str("</g>");
-    let route_id = scoped_id(&format!("{scope}-flow-"), &c.id, "-path");
+    let route_id = scoped_id(&scope, &c.id, "-path");
     let line = path_commands(&path);
-    write!(
-        w,
-        r#"<path id="{route_id}" d="{}"/></defs>"#,
-        super::markup::escape_attribute(&line)
-    )
-    .unwrap();
-    w.push_str(r#"<g class="d2-moving-icons" pointer-events="none">"#);
-    draw_looping_icons(w, path.transit_duration(animation), period, &id, &route_id);
+    if schedule.is_none() {
+        write!(
+            w,
+            r#"<path id="{route_id}" d="{}"/>"#,
+            super::markup::escape_attribute(&line)
+        )
+        .unwrap();
+    }
+    w.push_str(r#"</defs><g class="d2-moving-icons" pointer-events="none">"#);
+    if let Some(s) = schedule {
+        draw_scheduled_icons(w, s, &id, &line, &path);
+    } else {
+        draw_looping_icons(w, travel, period, &id, &route_id);
+    }
     w.push_str(r#"</g><g class="d2-still-icon" pointer-events="none">"#);
     let mid = path.point_at(path.length() / 2.0);
     write!(
@@ -112,13 +169,85 @@ pub(crate) fn draw_moving_connection_icons(
         format_float(mid.y)
     )
     .unwrap();
-    if mask_id.is_some() {
-        w.push_str("</g>");
+}
+
+/// d2svg/scheduled_icons.go.
+fn draw_scheduled_icons(
+    w: &mut String,
+    s: &IconSchedule,
+    id: &str,
+    line: &str,
+    path: &IconMotionPath,
+) {
+    use super::geo::go_format_v as num;
+
+    let mut shape = String::new();
+    for (i, point) in path.points.iter().enumerate() {
+        let command = if i == 0 { "from " } else { ",line to " };
+        write!(
+            shape,
+            "{command}{}px {}px",
+            format_float(point.x),
+            format_float(point.y)
+        )
+        .unwrap();
     }
+    let film = num(s.film_ms as f64 / 1000.0);
+    let start = num(s.start_ms as f64 / 1000.0);
+    let hold = num(s.duration_ms as f64 / 1000.0);
+    let transit = num(s.transit);
+    write!(w,
+        r#"<g class="d2-icon-tour-clock" style="--d2-icon-film-ms:{}ms;--d2-icon-start:{start};--d2-icon-film:{film};--d2-icon-hold:{hold};--d2-icon-route:path('{line}');--d2-icon-shape:shape({shape}) view-box;--d2-icon-transit:{transit}"><g class="d2-icon-layer-clock"><g class="d2-icon-trips">"#,
+        s.film_ms,
+    ).unwrap();
+    let mut track = |delay: f64, initial: f64, cycle: f64, transit: f64| {
+        if !s.fixed_layer && delay >= s.duration_ms as f64 / 1000.0 {
+            return;
+        }
+        let offset = initial * transit;
+        let origin = d2_rs_core::go_fmsub(initial, transit, delay);
+        write!(w, r#"<g style="--d2-icon-origin:{}"#, num(origin)).unwrap();
+        if transit != s.transit {
+            write!(w, ";--d2-icon-transit:{}", num(transit)).unwrap();
+        }
+        if s.fixed_layer {
+            if cycle.is_infinite() {
+                write!(w,
+                    ";--d2-icon-offset:{};--d2-icon-end:{};--d2-icon-free-duration:{}s;--d2-icon-fill:both;--d2-icon-alive:max(0,sign(1 - var(--d2-icon-free-phase)))",
+                    num(offset), num(transit), num((1.0 - initial) * transit),
+                ).unwrap();
+            } else {
+                let cycle = num(cycle);
+                write!(w,
+                    ";--d2-icon-end:{cycle};--d2-icon-free-duration:{cycle}s;--d2-icon-delay:{}s;--d2-icon-count:infinite",
+                    num(delay),
+                ).unwrap();
+            }
+        }
+        if !cycle.is_infinite() {
+            write!(w, ";--d2-icon-phase:mod(var(--d2-icon-age),{})", num(cycle)).unwrap();
+        }
+        write!(w, r##""><use href="#{id}"/></g>"##).unwrap();
+    };
+    for trip in &s.carried {
+        track(0.0, trip.progress, f64::INFINITY, trip.transit);
+    }
+    if !s.period.is_infinite() {
+        let slots = MAX_MOVING_ICONS.min((s.transit / s.period).ceil().max(1.0) as usize);
+        for i in 0..slots {
+            track(
+                d2_rs_core::go_fmadd(i as f64, s.period, s.first),
+                0.0,
+                slots as f64 * s.period,
+                s.transit,
+            );
+        }
+    }
+    w.push_str("</g></g></g>");
 }
 
 fn draw_looping_icons(w: &mut String, travel: f64, period: f64, id: &str, route_id: &str) {
-    let slots = MAX_MOVING.min((travel / period).ceil().max(1.0)) as i32;
+    let slots = MAX_MOVING_ICONS.min((travel / period).ceil().max(1.0) as usize) as i32;
     let slots = slots.max(1);
     let loop_s = period * f64::from(slots);
     let active = 1.0_f64.min(travel / loop_s);
@@ -177,14 +306,11 @@ fn path_commands(path: &IconMotionPath) -> String {
     line
 }
 
-fn icon_polygon(c: &TargetConnection, center: Point) -> Option<Vec<Point>> {
-    if c.icon.is_some() {
-        return None;
-    }
+pub fn connection_icon_polygon(shape: &str, center: Point) -> Option<Vec<Point>> {
     let (x, y) = (center.x, center.y);
     let tip = TALL_SIZE / 2.0;
     let r = SHAPE_SIZE / 2.0;
-    match c.icon_shape.as_str() {
+    match shape {
         "square" => Some(vec![
             Point::new(x - r, y - r),
             Point::new(x + r, y - r),
@@ -206,13 +332,13 @@ fn icon_polygon(c: &TargetConnection, center: Point) -> Option<Vec<Point>> {
     }
 }
 
-struct IconMotionPath {
-    points: Vec<Point>,
-    distances: Vec<f64>,
+pub struct IconMotionPath {
+    pub points: Vec<Point>,
+    pub distances: Vec<f64>,
 }
 
 impl IconMotionPath {
-    fn length(&self) -> f64 {
+    pub fn length(&self) -> f64 {
         self.distances.last().copied().unwrap_or(0.0)
     }
 
@@ -246,37 +372,34 @@ impl IconMotionPath {
         self.points[i - 1].interpolate(&self.points[i], frac)
     }
 
-    fn transit_duration(&self, animation: &crate::target::TargetIconAnimation) -> f64 {
-        if self.length() > 0.0 && animation.duration_ms > 0 {
-            return animation.duration_ms as f64 / 1000.0;
+    pub fn transit_duration(&self, duration_ms: i64) -> f64 {
+        if self.length() > 0.0 && duration_ms > 0 {
+            return duration_ms as f64 / 1000.0;
         }
+        self.default_transit()
+    }
+
+    pub(super) fn default_transit(&self) -> f64 {
         self.length() / MOTION_SPEED
     }
 
-    fn launch_period(&self, animation: &crate::target::TargetIconAnimation) -> f64 {
-        let transit = self.transit_duration(animation);
+    pub fn launch_period(transit: f64, rate: Option<f64>) -> f64 {
         if transit <= 0.0 {
             return f64::INFINITY;
         }
-        match animation.rate {
+        match rate {
             None => transit,
             Some(rate) if rate <= 0.0 => f64::INFINITY,
-            Some(rate) => (f64::MAX.min(1.0 / rate)).max(transit / MAX_MOVING),
+            Some(rate) => (f64::MAX.min(1.0 / rate)).max(transit / MAX_MOVING_ICONS as f64),
         }
     }
 }
 
-fn icon_motion_path(
+pub(super) fn icon_motion_path(
     c: &TargetConnection,
     shapes: &std::collections::HashMap<&str, &TargetShape>,
 ) -> IconMotionPath {
     let route = c.route.as_ref().map_or(&[][..], |route| &route[..]);
-    if route.len() < 2 {
-        return IconMotionPath {
-            points: Vec::new(),
-            distances: Vec::new(),
-        };
-    }
     let stroke_width = |id: &str| {
         shapes
             .get(id)
@@ -299,6 +422,19 @@ fn icon_motion_path(
         dst_width: stroke_width(c.dst.as_str()),
         motion_tip: c.motion_tip.as_str(),
     };
+    flatten_icon_motion_path(&geometry)
+}
+
+/// Flatten the rendered centerline in launch direction for SVG and native scenes.
+pub fn flatten_icon_motion_path(
+    geometry: &ConnectionPath<'_, impl Fn(usize) -> Point>,
+) -> IconMotionPath {
+    if geometry.len < 2 {
+        return IconMotionPath {
+            points: Vec::new(),
+            distances: Vec::new(),
+        };
+    }
     let mut path = IconMotionPath {
         points: Vec::new(),
         distances: Vec::new(),
@@ -321,7 +457,7 @@ fn icon_motion_path(
         }
         true
     });
-    if c.src_arrow != "none" && c.dst_arrow == "none" {
+    if geometry.src_arrow != "none" && geometry.dst_arrow == "none" {
         let length = path.length();
         path.points.reverse();
         path.distances.reverse();

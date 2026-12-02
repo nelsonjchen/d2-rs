@@ -62,7 +62,7 @@ fn shape(value: crate::HashShape) -> TargetShape {
     TargetShape {
         id: value.id,
         shape_type: value.shape_type,
-        sequence_role: String::new(),
+        sequence_role: value.sequence_role.to_owned(),
         classes: if value.classes.is_empty() {
             GoSlice::default()
         } else {
@@ -180,6 +180,9 @@ fn shape(value: crate::HashShape) -> TargetShape {
 fn connection(value: crate::HashConnection) -> TargetConnection {
     TargetConnection {
         id: value.id,
+        sequence_number: value.sequence_number,
+        sequence_number_width: value.sequence_number_width,
+        sequence_role: value.sequence_role.to_owned(),
         motion_clip: None,
         motion_label: None,
         motion_tip: String::new(),
@@ -196,8 +199,9 @@ fn connection(value: crate::HashConnection) -> TargetConnection {
             .icon_animation
             .clone()
             .map(|anim| super::TargetIconAnimation {
-                rate: anim.rate,
+                rate: anim.rate.map(GoFloat),
                 duration_ms: anim.duration_ms,
+                previous_id: None,
             }),
         src_label: value.src_label.map(text),
         dst: value.dst,
@@ -284,6 +288,7 @@ pub(crate) fn export(
             Some(exported)
         })
         .collect::<Vec<_>>();
+    crate::append_sequence_repeats(graph, result, labels, styles, &mut shapes);
     let mut connections = graph
         .edges()
         .filter_map(|(id, _)| crate::target_hash_connection(graph, result, id))
@@ -376,6 +381,7 @@ mod crease_metadata_contract {
             synthetic_root: None,
             route_curves: Default::default(),
             sequence_lifelines: vec![],
+            sequence_v2: Default::default(),
             boxes: graph
                 .nodes()
                 .map(|(id, node)| {

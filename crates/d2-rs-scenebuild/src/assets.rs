@@ -4,7 +4,8 @@
 //! SVG imports use the bounded native importer through svgimport.rs.
 
 use d2_rs_scene::{
-    AspectAlign, AspectFit, AspectRatio, Asset, Box as SceneBox, Image, Node, Primitive,
+    AspectAlign, AspectFit, AspectRatio, Asset, Box as SceneBox, Ellipse, Image, Node, Paint,
+    Point, Primitive,
 };
 use d2_rs_target::{Connection, Shape};
 use sha2::{Digest, Sha256};
@@ -327,33 +328,50 @@ impl Builder<'_> {
         .map(Some)
     }
 
-    /// buildConnectionIcon.
-    pub(crate) fn build_connection_icon(&mut self, c: &Connection) -> Result<Option<Node>> {
-        let Some(icon) = &c.icon else { return Ok(None) };
-        let object = format!("connection {}", q(&c.id));
-        let Some(top_left) = connection_icon_position(c) else {
-            return Err(invalid_field(
-                &object,
-                "iconPosition",
-                Some(&c.icon_position),
-                "does not resolve on the route",
-            ));
+    /// Paint upright artwork around the supplied center.
+    pub(crate) fn connection_icon(
+        &mut self,
+        c: &Connection,
+        id: String,
+        center: Point,
+        fill: Option<Paint>,
+    ) -> Result<Node> {
+        let size = c.icon_size() as f64;
+        let radius = size / 2.0;
+        if let Some(icon) = &c.icon {
+            return self.build_image_node(
+                &format!("connection {}", q(&c.id)),
+                &id,
+                &icon.string(),
+                SceneBox {
+                    x: center.x - radius,
+                    y: center.y - radius,
+                    width: size,
+                    height: size,
+                },
+                c.icon_border_radius,
+                false,
+            );
+        }
+        let route_center = d2_rs_render::connection::Point {
+            x: center.x,
+            y: center.y,
         };
-        let size = DEFAULT_ICON_SIZE as f64;
-        self.build_image_node(
-            &object,
-            &format!("{}:icon", c.id),
-            &icon.string(),
-            SceneBox {
-                x: top_left.x,
-                y: top_left.y,
-                width: size,
-                height: size,
-            },
-            c.icon_border_radius,
-            false,
-        )
-        .map(Some)
+        let artwork =
+            match d2_rs_render::connection::connection_icon_polygon(&c.icon_shape, route_center) {
+                Some(points) => {
+                    let points: Vec<_> = points.into_iter().map(|p| Point::new(p.x, p.y)).collect();
+                    Primitive::Path(crate::shape_effects::polygon_path(&points, fill, None))
+                }
+                None => Primitive::Ellipse(Ellipse {
+                    center,
+                    radius_x: radius,
+                    radius_y: radius,
+                    fill,
+                    ..Default::default()
+                }),
+            };
+        Ok(node(id, Some(artwork)))
     }
 }
 

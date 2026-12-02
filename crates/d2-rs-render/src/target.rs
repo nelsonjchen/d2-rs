@@ -6,6 +6,7 @@
 use super::*;
 use d2_rs_core::SourceSqlText;
 use serde::Deserialize;
+mod annotation_canvas;
 #[path = "d2svg/mod.rs"]
 pub(crate) mod d2svg;
 mod decode;
@@ -311,7 +312,7 @@ pub(crate) struct TargetConnection {
     icon_border_radius: GoFloat,
     #[serde(rename = "iconShape", skip_serializing_if = "String::is_empty")]
     icon_shape: String,
-    #[serde(skip)]
+    #[serde(rename = "iconAnimation", skip_serializing_if = "Option::is_none")]
     icon_animation: Option<TargetIconAnimation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     annotation: Option<TargetAnnotation>,
@@ -321,10 +322,29 @@ pub(crate) struct TargetConnection {
     z_index: i64,
 }
 
+/// d2target.ConnectionIconAnimation as it enters the diagram hash.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TargetIconAnimation {
-    pub(crate) rate: Option<f64>,
-    pub(crate) duration_ms: i64,
+    rate: Option<GoFloat>,
+    duration_ms: i64,
+    previous_id: Option<String>,
+}
+
+impl Serialize for TargetIconAnimation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(rate) = self.rate {
+            map.serialize_entry("rate", &rate)?;
+        }
+        if self.duration_ms != 0 {
+            map.serialize_entry("durationMs", &self.duration_ms)?;
+        }
+        if let Some(previous_id) = &self.previous_id {
+            map.serialize_entry("previousID", previous_id)?;
+        }
+        map.end()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -421,6 +441,10 @@ struct TargetClassMethod {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct TargetConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animate_progress: Option<bool>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    animate_progress_color: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     animate_interval: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -923,8 +947,63 @@ impl TargetDiagram {
         interval_ms: u64,
         descendants: bool,
     ) -> Result<Vec<u8>, String> {
-        let svg =
-            d2svg::render_wasm_api(self, options, sketch, no_xml_tag, interval_ms, descendants)?;
+        self.render_wasm_svg_with_playback(
+            options,
+            sketch,
+            no_xml_tag,
+            interval_ms,
+            descendants,
+            None,
+        )
+    }
+
+    /// Render the selected board with its public WASM playback options.
+    pub fn render_wasm_svg_with_playback(
+        &self,
+        options: &RenderOptions,
+        sketch: bool,
+        no_xml_tag: bool,
+        interval_ms: u64,
+        descendants: bool,
+        playback: Option<(&crate::SvgPlaybackOptions, &[String])>,
+    ) -> Result<Vec<u8>, String> {
+        let svg = d2svg::render_wasm_api(
+            self,
+            options,
+            sketch,
+            no_xml_tag,
+            interval_ms,
+            descendants,
+            playback,
+        )?;
+        Ok(bundle_svg_images(&svg, &options.asset_data))
+    }
+
+    /// `render_d2svg` composing animations with d2animate.WrapTimeline and the
+    /// default playback footer (animateProgress is on whenever an interval is set).
+    pub fn render_d2svg_with_progress(
+        &self,
+        options: &RenderOptions,
+        sketch: bool,
+        no_xml_tag: bool,
+        interval_ms: u64,
+        descendants: bool,
+        show_progress: Option<bool>,
+    ) -> Result<Vec<u8>, String> {
+        let playback = crate::SvgPlaybackOptions {
+            show_progress: show_progress.unwrap_or(interval_ms > 0),
+            progress_color: String::new(),
+            layer_duration_ms: None,
+        };
+        let svg = d2svg::render_wasm_with_playback(
+            self,
+            options,
+            sketch,
+            no_xml_tag,
+            interval_ms,
+            descendants,
+            &playback,
+        )?;
         Ok(bundle_svg_images(&svg, &options.asset_data))
     }
 

@@ -8,12 +8,11 @@
 //! (`0efc17b2d`). Participant placement, the source-ordered timeline,
 //! activation extents, and frame geometry stay separate passes, as in Go.
 //!
-//! `lib.rs` does not call this module yet. The hyphenated shape needs a v2
-//! bit the compiler lane owns; folding it into `is_sequence_diagram` would
-//! send v2 boards through `sequence.rs`.
-#![allow(dead_code)]
-
-use d2_rs_core::LabelPosition;
+use d2_rs_core::{
+    CancellationToken, EdgeLabel, Graph, LabelPosition, LayoutError, LayoutOptions, LayoutResult,
+    NodeId, NodeLabelState, Point, Rect, SequenceLifeline, SequenceV2Layout, SequenceV2Line,
+    SequenceV2Repeat, Size, SyntheticRootState,
+};
 use std::collections::HashMap;
 
 const PADDING: f64 = 24.0;
@@ -48,11 +47,308 @@ const SHAPE_HEXAGON: &str = "hexagon";
 
 type Id = usize;
 
+/// Run the v2 kernel on the measured objects of one LayoutNested scope.
+pub(crate) fn layout_scope(
+    graph: &Graph,
+    options: &LayoutOptions,
+    root: Option<NodeId>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<LayoutResult, LayoutError> {
+    let scope_id = root.unwrap_or(NodeId::ROOT);
+    let data = graph.sequence_v2.as_ref().expect("v2 sequence graph");
+    let scope = &data.scopes[&scope_id];
+    let root_node = root.and_then(|id| graph.node(id));
+    let root_spacing = root
+        .map(|id| graph.grid_spacing(id))
+        .unwrap_or(d2_rs_core::GridSpacing {
+            grid_gap: graph.root_grid_gap,
+            vertical_gap: graph.root_vertical_gap,
+            horizontal_gap: graph.root_horizontal_gap,
+        });
+    let root_label = root
+        .and_then(|id| graph.node_labels.get(&id))
+        .unwrap_or(&scope.label);
+    let root_label_size = root_node
+        .and_then(|node| node.label_size)
+        .unwrap_or(scope.label_size);
+    let mut diagram = Diagram::new(
+        root_label,
+        root_label_size.width as i32,
+        root_label_size.height as i32,
+        scope.mirrored,
+        root_spacing.horizontal_gap,
+        root_spacing.vertical_gap,
+        root_spacing.grid_gap,
+    );
+    if let Some(root) = root {
+        diagram.objects[0].label_pos = data.nodes[&root].label_position;
+        diagram.objects[0].icon_pos = root_node.and_then(|node| node.icon_position);
+    }
+    let ids: Vec<_> =
+        std::iter::once(scope_id)
+            .chain(graph.nodes().filter_map(|(id, _)| {
+                (graph.sequence_v2_owner(id) == Some(scope_id)).then_some(id)
+            }))
+            .collect();
+    let indices: HashMap<_, _> = ids
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| (id, index))
+        .collect();
+    for &id in &ids[1..] {
+        let node = graph.node(id).expect("sequence object");
+        let mut obj = Obj::blank(&node.external_id);
+        obj.id = node
+            .parent
+            .and_then(|id| graph.node(id))
+            .and_then(|parent| node.external_id.strip_prefix(&parent.external_id))
+            .and_then(|name| name.strip_prefix('.'))
+            .unwrap_or(&node.external_id)
+            .to_owned();
+        obj.parent = Some(
+            node.parent
+                .and_then(|id| indices.get(&id).copied())
+                .unwrap_or(0),
+        );
+        if let Some(source) = data.nodes.get(&id) {
+            obj.id_val.clone_from(&source.name);
+            obj.shape.clone_from(&source.shape);
+            obj.order.clone_from(&source.order);
+            obj.ref_scopes.push(
+                source
+                    .declaration_scope
+                    .and_then(|id| indices.get(&id).copied()),
+            );
+            obj.w_attr = source.width;
+            obj.h_attr = source.height;
+            obj.branched = source.branched;
+            obj.is_3d = source.three_dee;
+            obj.multiple = source.multiple;
+            obj.stroke.clone_from(&source.stroke);
+            obj.stroke_dash.clone_from(&source.stroke_dash);
+            obj.label_pos = source.label_position;
+        }
+        let spacing = graph.grid_spacing(id);
+        obj.hgap = spacing.horizontal_gap;
+        obj.vgap = spacing.vertical_gap;
+        obj.ggap = spacing.grid_gap;
+        obj.w = node.size.width;
+        obj.h = node.size.height;
+        obj.icon = node.has_icon;
+        obj.icon_pos = node.icon_position;
+        if let Some(label) = graph.node_labels.get(&id) {
+            obj.label.clone_from(label);
+        }
+        if let Some(size) = node.label_size {
+            obj.lw = size.width as i32;
+            obj.lh = size.height as i32;
+        }
+        diagram.objects.push(obj);
+    }
+    for index in 1..diagram.objects.len() {
+        let parent = diagram.objects[index]
+            .parent
+            .expect("sequence object parent");
+        let key = diagram.objects[index].id.to_lowercase();
+        diagram.objects[parent].children.push(index);
+        diagram.objects[parent].child_keys.push(key);
+    }
+    let mut edges = Vec::new();
+    for (id, edge) in graph.edges() {
+        let Some(source) = data.edges.get(&id) else {
+            continue;
+        };
+        let (Some(&src), Some(&dst)) = (indices.get(&edge.source), indices.get(&edge.target))
+        else {
+            continue;
+        };
+        let mut message = Edg::blank(src, Some(dst));
+        message.index = graph.edge_index(id).unwrap_or_default();
+        message.order.clone_from(&source.order);
+        message.ref_scopes.push(
+            source
+                .declaration_scope
+                .and_then(|id| indices.get(&id).copied()),
+        );
+        message.number = source.number;
+        message.vgap = source.vertical_gap;
+        message.near_keyword.clone_from(&source.label_near);
+        let arrows = graph.edge_arrows(id);
+        message.src_arrow = arrows.source;
+        message.dst_arrow = arrows.target;
+        let declarations = graph.edge_arrowhead_declarations(id);
+        message.src_arrow_shape = declarations.source.unwrap_or_default();
+        message.dst_arrow_shape = declarations.target.unwrap_or_default();
+        message.src_filled = source.source_filled;
+        message.dst_filled = source.target_filled;
+        let arrow_labels = graph.edge_arrowhead_labels(id);
+        if let Some(label) = arrow_labels.source {
+            message.src_label = label.text;
+            message.src_lw = label.size.width as i32;
+            message.src_lh = label.size.height as i32;
+        }
+        if let Some(label) = arrow_labels.target {
+            message.dst_label = label.text;
+            message.dst_lw = label.size.width as i32;
+            message.dst_lh = label.size.height as i32;
+        }
+        if let Some(label) = graph.edge_label(id) {
+            message.label.clone_from(&label.text);
+            message.lw = label.size.width as i32;
+            message.lh = label.size.height as i32;
+            message.label_pos = (label.position != LabelPosition::Unset).then_some(label.position);
+            message.label_pct = graph
+                .edge_label_percentage_present(id)
+                .then_some(label.percentage);
+        }
+        let style = graph.edge_style(id);
+        message.stroke_width = style
+            .stroke_width
+            .as_deref()
+            .map(|width| width.parse().unwrap_or_default());
+        message.stroke.clone_from(&style.stroke);
+        message.stroke_dash.clone_from(&style.stroke_dash);
+        edges.push(id);
+        diagram.edges.push(message);
+    }
+    diagram
+        .layout(|| cancellation.is_some_and(CancellationToken::is_cancelled))
+        .map_err(LayoutError::SequenceDiagram)?;
+
+    let mut result = super::empty_layout_result(options);
+    let mut presentation = SequenceV2Layout::default();
+    let rect = |object: &Obj| Rect {
+        origin: Point {
+            x: object.x,
+            y: object.y,
+        },
+        size: Size {
+            width: object.w,
+            height: object.h,
+        },
+    };
+    for (index, (id, object)) in ids.iter().copied().zip(&diagram.objects).enumerate() {
+        let bounds = rect(object);
+        if id == NodeId::ROOT {
+            result.synthetic_root = Some(SyntheticRootState {
+                top_left: Some(bounds.origin),
+                size: bounds.size,
+                label_position: object.label_pos,
+                icon_position: object.icon_pos,
+            });
+            continue;
+        }
+        result.boxes.insert(id, bounds);
+        let label = NodeLabelState {
+            size: Some(Size {
+                width: f64::from(object.lw),
+                height: f64::from(object.lh),
+            }),
+            font_size: graph.node(id).and_then(|node| node.font_size),
+            position: object.label_pos.unwrap_or_default(),
+            icon_position: object.icon_pos,
+            ..Default::default()
+        };
+        if id == scope_id {
+            presentation.root_label = Some(label);
+        }
+        result.node_labels.insert(id, label);
+        if object.shape == SHAPE_ACTOR {
+            let actor = diagram.sequence_actor(index).expect("repeat actor");
+            let mut bounds = bounds;
+            bounds.origin.x -= diagram.objects[actor].x;
+            bounds.origin.y -= diagram.objects[actor].y;
+            presentation.repeats.push(SequenceV2Repeat {
+                actor: ids[actor],
+                id: object.abs.clone(),
+                local_id: object.id.clone(),
+                name: object.id_val.clone(),
+                rect: bounds,
+                z: object.z,
+                generated: false,
+            });
+        }
+        presentation.nodes.insert(id, object.z);
+    }
+    for object in &diagram.objects[ids.len()..] {
+        let actor = object.parent.expect("generated repeat actor");
+        let mut bounds = rect(object);
+        bounds.origin.x -= diagram.objects[actor].x;
+        bounds.origin.y -= diagram.objects[actor].y;
+        presentation.repeats.push(SequenceV2Repeat {
+            actor: ids[actor],
+            id: object.abs.clone(),
+            local_id: object.id.clone(),
+            name: object.id_val.clone(),
+            rect: bounds,
+            z: object.z,
+            generated: true,
+        });
+    }
+    for (index, edge) in diagram.edges.into_iter().enumerate() {
+        let route: Vec<_> = edge
+            .route
+            .into_iter()
+            .map(|(x, y)| Point { x, y })
+            .collect();
+        if let Some(&id) = edges.get(index) {
+            result.routes.insert(id, route);
+            result.route_curves.insert(id, false);
+            if let Some(position) = edge.label_pos {
+                result.edge_labels.insert(
+                    id,
+                    EdgeLabel {
+                        text: edge.label,
+                        size: Size {
+                            width: f64::from(edge.lw),
+                            height: f64::from(edge.lh),
+                        },
+                        position,
+                        percentage: edge.label_pct.unwrap_or_default(),
+                    },
+                );
+                if edge.label_pct.is_some() {
+                    result.edge_label_percentage_commits.insert(id);
+                }
+            }
+            presentation.edges.insert(id, edge.z);
+        } else {
+            let source = ids[edge.src];
+            if edge.lifeline {
+                result.sequence_lifelines.push(SequenceLifeline {
+                    actor: source,
+                    target_id: edge.lifeline_id.clone(),
+                    route: route.clone(),
+                });
+            }
+            let origin = result.boxes[&source].origin;
+            presentation.lines.push(SequenceV2Line {
+                source,
+                target: edge.dst.map(|id| ids[id]),
+                lifeline_id: edge.lifeline_id,
+                index: edge.index,
+                route: route
+                    .into_iter()
+                    .map(|p| Point {
+                        x: p.x - origin.x,
+                        y: p.y - origin.y,
+                    })
+                    .collect(),
+                z: edge.z,
+                stroke: edge.stroke,
+                stroke_width: edge.stroke_width,
+                stroke_dash: edge.stroke_dash,
+            });
+        }
+    }
+    result.sequence_v2.insert(scope_id, presentation);
+    Ok(result)
+}
+
 /// One measured sequence-diagram graph, in the shape `Layout` mutates.
 ///
-/// The compiler adapter fills this from a D2 graph. Tests build it from a
-/// captured pre-layout snapshot. `layout` then writes the same boxes, routes,
-/// and generated lifelines Go writes.
+/// `layout` takes measured objects and writes boxes, routes, and generated
+/// lifelines. Oracle tests supply the objects as measured by Go.
 pub(crate) struct Diagram {
     pub(crate) objects: Vec<Obj>,
     pub(crate) edges: Vec<Edg>,
@@ -123,6 +419,7 @@ pub(crate) struct Edg {
     pub(crate) dst: Option<Id>,
     pub(crate) lifeline: bool,
     pub(crate) lifeline_id: String,
+    pub(crate) index: usize,
     pub(crate) order: Vec<u64>,
     pub(crate) decl: i64,
     pub(crate) number: i32,
@@ -1304,41 +1601,14 @@ impl Diagram {
                 x += f64::from(self.objects[frame].lw) + FRAME_PADDING;
                 y = self.objects[frame].y;
             } else if i > 0 {
-                dividers.push(Edg {
-                    src: frame,
-                    dst: Some(branch),
-                    lifeline: false,
-                    lifeline_id: String::new(),
-                    order: Vec::new(),
-                    decl: 0,
-                    number: 0,
-                    vgap: None,
-                    label: String::new(),
-                    lw: 0,
-                    lh: 0,
-                    near_keyword: None,
-                    label_pos: None,
-                    label_pct: None,
-                    src_arrow: false,
-                    dst_arrow: false,
-                    src_arrow_shape: String::new(),
-                    dst_arrow_shape: String::new(),
-                    src_filled: None,
-                    dst_filled: None,
-                    src_label: String::new(),
-                    dst_label: String::new(),
-                    src_lw: 0,
-                    src_lh: 0,
-                    dst_lw: 0,
-                    dst_lh: 0,
-                    ref_scopes: Vec::new(),
-                    route: vec![(x, y), (x + self.objects[frame].w, y)],
-                    z: 3,
-                    stroke_width: Some(1),
-                    stroke_width_offset: 0.0,
-                    stroke: self.objects[frame].stroke.clone(),
-                    stroke_dash: Some("5".to_owned()),
-                });
+                let mut divider = Edg::blank(frame, Some(branch));
+                divider.dst_arrow = false;
+                divider.route = vec![(x, y), (x + self.objects[frame].w, y)];
+                divider.z = 3;
+                divider.stroke_width = Some(1);
+                divider.stroke = self.objects[frame].stroke.clone();
+                divider.stroke_dash = Some("5".to_owned());
+                dividers.push(divider);
             }
             self.objects[branch].x = x;
             self.objects[branch].y = y;
@@ -1463,8 +1733,8 @@ impl Diagram {
             }
         }
         end += go_max(self.vgap, SPAN_PADDING);
-        let actors = self.actors.clone();
-        for a in actors {
+        for actor_index in 0..self.actors.len() {
+            let a = self.actors[actor_index];
             let b = self.object_bounds(a);
             let x = self.center_x(a);
             let line_end = end;
@@ -1474,7 +1744,7 @@ impl Diagram {
                 self.objects[clone].y = end + margin.top;
             }
             let mut interruptions = Vec::new();
-            for o in self.events.clone() {
+            for &o in &self.events {
                 if self.owner.get(&o) == Some(&a) {
                     let body = self.object_bounds(o);
                     if body.min_x <= x && x <= body.max_x {
@@ -1488,66 +1758,31 @@ impl Diagram {
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             let mut start = b.max_y;
-            let mut index = 0i32;
-            let stroke = self.objects[a]
-                .stroke
-                .clone()
-                .unwrap_or_else(|| N3.to_owned());
-            let dash = self.objects[a]
-                .stroke_dash
-                .clone()
-                .unwrap_or_else(|| "5".to_owned());
+            let mut index = 0;
+            let stroke = self.objects[a].stroke.as_deref().unwrap_or(N3);
+            let dash = self.objects[a].stroke_dash.as_deref().unwrap_or("5");
             let lifeline_id = lifeline_end_id(&self.objects[a].id);
-            let mut segments = Vec::new();
-            for gap in &interruptions {
-                let stop = go_min(line_end, gap.min_y - LABEL_PADDING);
+            let mut segment = |start, stop| {
                 if stop > start {
-                    segments.push((start, stop, index));
+                    let mut edge = Edg::blank(a, None);
+                    edge.lifeline = true;
+                    edge.lifeline_id = lifeline_id.clone();
+                    edge.index = index;
+                    edge.dst_arrow = false;
+                    edge.route = vec![(x, start), (x, stop)];
+                    edge.z = 2;
+                    edge.stroke_width = Some(1);
+                    edge.stroke = Some(stroke.to_owned());
+                    edge.stroke_dash = Some(dash.to_owned());
+                    self.edges.push(edge);
                     index += 1;
                 }
+            };
+            for gap in &interruptions {
+                segment(start, go_min(line_end, gap.min_y - LABEL_PADDING));
                 start = go_max(start, gap.max_y + LABEL_PADDING);
             }
-            if line_end > start {
-                segments.push((start, line_end, index));
-            }
-            for (start, stop, index) in segments {
-                let _ = index;
-                self.edges.push(Edg {
-                    src: a,
-                    dst: None,
-                    lifeline: true,
-                    lifeline_id: lifeline_id.clone(),
-                    order: Vec::new(),
-                    decl: 0,
-                    number: 0,
-                    vgap: None,
-                    label: String::new(),
-                    lw: 0,
-                    lh: 0,
-                    near_keyword: None,
-                    label_pos: None,
-                    label_pct: None,
-                    src_arrow: false,
-                    dst_arrow: false,
-                    src_arrow_shape: String::new(),
-                    dst_arrow_shape: String::new(),
-                    src_filled: None,
-                    dst_filled: None,
-                    src_label: String::new(),
-                    dst_label: String::new(),
-                    src_lw: 0,
-                    src_lh: 0,
-                    dst_lw: 0,
-                    dst_lh: 0,
-                    ref_scopes: Vec::new(),
-                    route: vec![(x, start), (x, stop)],
-                    z: 2,
-                    stroke_width: Some(1),
-                    stroke_width_offset: 0.0,
-                    stroke: Some(stroke.clone()),
-                    stroke_dash: Some(dash.clone()),
-                });
-            }
+            segment(start, line_end);
         }
     }
 
@@ -1923,6 +2158,7 @@ impl Edg {
             dst,
             lifeline: false,
             lifeline_id: String::new(),
+            index: 0,
             order: Vec::new(),
             decl: 0,
             number: 0,
@@ -2624,37 +2860,33 @@ mod tests {
         assert_eq!(lifeline_end_id("b"), "b-lifeline-end-668380428");
         assert_eq!(lifeline_end_id("c"), "c-lifeline-end-955173837");
     }
+}
+
+#[cfg(all(test, feature = "oracle-fixtures"))]
+mod oracle_tests {
+    use super::*;
 
     #[test]
     fn v0_10_1_geometry_matches_go() {
-        let mut cases: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../tests/fixtures/sequence2-v0.10.1.json"))
-                .expect("fixture");
-        let icons: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../tests/fixtures/sequence2-icon-v0.10.1.json"
+        let cases: Vec<serde_json::Value> = serde_json::from_str(d2_rs_testdata::oracle_fixture!(
+            "tests/fixtures/sequence2-v0.10.1.json"
         ))
-        .expect("icon fixture");
-        cases.extend(icons);
-        let repeats: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../tests/fixtures/sequence2-repeat-v0.10.1.json"
-        ))
-        .expect("repeat fixture");
-        cases.extend(repeats);
-        let arrows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../tests/fixtures/sequence2-arrow-v0.10.1.json"
-        ))
-        .expect("arrow fixture");
-        cases.extend(arrows);
-        let hexagons: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../tests/fixtures/sequence2-hexagon-v0.10.1.json"
-        ))
-        .expect("hexagon fixture");
-        cases.extend(hexagons);
+        .expect("sequence v2 fixture");
         let mut failures = Vec::new();
         for case in cases {
             let name = case["name"].as_str().unwrap().to_owned();
             let mut diagram = load_case(&case);
             diagram.layout(|| false).unwrap();
+            let objects = json_arr(&case["after_objects"]);
+            assert!(
+                diagram
+                    .objects
+                    .iter()
+                    .skip(1)
+                    .map(|obj| obj.abs.as_str())
+                    .eq(objects.iter().map(|obj| obj["abs"].as_str().unwrap())),
+                "{name}: object inventory/order differs",
+            );
             if let Some(diff) = diff_case(&name, &diagram, &case) {
                 failures.push(diff);
             }
@@ -2722,23 +2954,23 @@ mod tests {
             } else {
                 index.get(parent).copied()
             };
-            if parent.is_empty() {
-                diagram.objects[0].children.push(id);
-            }
-            for child in o["children"].as_array().unwrap() {
-                let child_abs = child.as_str().unwrap();
-                if let Some(child_id) = index.get(child_abs).copied() {
-                    diagram.objects[id].children.push(child_id);
-                    let key = diagram.objects[child_id].id.to_lowercase();
-                    diagram.objects[id].child_keys.push(key);
-                }
+            for child in json_arr(&o["children"]) {
+                let child_id = index[child.as_str().unwrap()];
+                diagram.objects[id].children.push(child_id);
+                let key = diagram.objects[child_id].id.to_lowercase();
+                diagram.objects[id].child_keys.push(key);
             }
             diagram.objects[id].ref_scopes = scopes(&o["refs"], &index);
         }
+        diagram.objects[0].children = json_arr(&case["children"])
+            .iter()
+            .map(|child| index[child.as_str().unwrap()])
+            .collect();
         for e in json_arr(&case["edges"]) {
             let src = index[e["src"].as_str().unwrap()];
             let dst = index[e["dst"].as_str().unwrap()];
             let mut edge = Edg::blank(src, Some(dst));
+            edge.index = e["index"].as_u64().unwrap() as usize;
             edge.order = u64s(&e["order"]);
             edge.decl = e["decl"].as_i64().unwrap_or(0);
             edge.number = e["num"].as_i64().unwrap_or(0) as i32;
@@ -2771,10 +3003,12 @@ mod tests {
         diagram
     }
 
+    #[derive(Debug)]
     struct EdgeSnap {
         src: String,
         dst: String,
         life: bool,
+        index: usize,
         z: i32,
         route: Vec<(f64, f64)>,
         pos: String,
@@ -2797,14 +3031,70 @@ mod tests {
                 "{name} root.near got {got_near} want {want_near}\n"
             ));
         }
-        let mut seen = std::collections::HashSet::new();
-        for want in json_arr(&case["after_objects"]) {
-            let abs = want["abs"].as_str().unwrap();
-            seen.insert(abs.to_owned());
-            let Some(obj) = diagram.objects.iter().find(|o| o.abs == abs) else {
-                out.push_str(&format!("{name} missing object {abs}\n"));
-                continue;
-            };
+        for (obj, want) in diagram
+            .objects
+            .iter()
+            .skip(1)
+            .zip(json_arr(&case["after_objects"]))
+        {
+            let abs = &obj.abs;
+            let parent = obj
+                .parent
+                .map(|id| diagram.objects[id].abs.as_str())
+                .unwrap_or("");
+            for (field, value) in [
+                ("id", obj.id.as_str()),
+                ("id_val", obj.id_val.as_str()),
+                ("parent", parent),
+                ("shape", obj.shape.as_str()),
+                ("label", obj.label.as_str()),
+                (
+                    "near",
+                    obj.label_pos.map(LabelPosition::d2_name).unwrap_or(""),
+                ),
+                (
+                    "icon_near",
+                    obj.icon_pos.map(LabelPosition::d2_name).unwrap_or(""),
+                ),
+            ] {
+                let expected = want[field].as_str().unwrap_or("");
+                if value != expected {
+                    out.push_str(&format!(
+                        "{name} {abs}.{field} got {value:?} want {expected:?}\n"
+                    ));
+                }
+            }
+            for (field, value) in [("lw", obj.lw), ("lh", obj.lh), ("z", obj.z)] {
+                if Some(i64::from(value)) != want[field].as_i64() {
+                    out.push_str(&format!(
+                        "{name} {abs}.{field} got {value} want {}\n",
+                        want[field]
+                    ));
+                }
+            }
+            for (field, value) in [
+                ("is_3d", obj.is_3d),
+                ("multiple", obj.multiple),
+                ("icon", obj.icon),
+                ("branched", obj.branched),
+            ] {
+                if Some(value) != want[field].as_bool() {
+                    out.push_str(&format!(
+                        "{name} {abs}.{field} got {value} want {}\n",
+                        want[field]
+                    ));
+                }
+            }
+            if !obj
+                .children
+                .iter()
+                .map(|&id| diagram.objects[id].abs.as_str())
+                .eq(json_arr(&want["children"])
+                    .iter()
+                    .map(|child| child.as_str().unwrap()))
+            {
+                out.push_str(&format!("{name} {abs}.children differs\n"));
+            }
             push_num(
                 &mut out,
                 name,
@@ -2833,47 +3123,6 @@ mod tests {
                 obj.h,
                 want["h"].as_f64().unwrap(),
             );
-            if obj.z != want["z"].as_i64().unwrap_or(0) as i32 {
-                out.push_str(&format!(
-                    "{name} {abs}.z got {} want {}\n",
-                    obj.z, want["z"]
-                ));
-            }
-            let want_near = want["near"].as_str().unwrap_or("");
-            let got_near = obj.label_pos.map(|p| p.d2_name()).unwrap_or("");
-            if got_near != want_near && !(want_near.is_empty() && got_near.is_empty()) {
-                out.push_str(&format!(
-                    "{name} {abs}.near got {got_near} want {want_near}\n"
-                ));
-            }
-            let want_icon = want["icon_near"].as_str().unwrap_or("");
-            let got_icon = obj.icon_pos.map(|p| p.d2_name()).unwrap_or("");
-            if got_icon != want_icon && !(want_icon.is_empty() && got_icon.is_empty()) {
-                out.push_str(&format!(
-                    "{name} {abs}.icon got {got_icon} want {want_icon}\n"
-                ));
-            }
-            if obj.label != want["label"].as_str().unwrap_or("") {
-                out.push_str(&format!(
-                    "{name} {abs}.label got {:?} want {:?}\n",
-                    obj.label,
-                    want["label"].as_str().unwrap_or("")
-                ));
-            }
-            if obj.is_3d != want["is_3d"].as_bool().unwrap_or(false) {
-                out.push_str(&format!(
-                    "{name} {abs}.3d got {} want {}\n",
-                    obj.is_3d,
-                    want["is_3d"].as_bool().unwrap_or(false)
-                ));
-            }
-            if obj.multiple != want["multiple"].as_bool().unwrap_or(false) {
-                out.push_str(&format!(
-                    "{name} {abs}.multiple got {} want {}\n",
-                    obj.multiple,
-                    want["multiple"].as_bool().unwrap_or(false)
-                ));
-            }
             let want_stroke = want["stroke"].as_str().map(str::to_owned);
             if obj.stroke != want_stroke {
                 out.push_str(&format!(
@@ -2917,20 +3166,13 @@ mod tests {
                 &want["vgap"],
             );
         }
-        for obj in diagram.objects.iter().skip(1) {
-            if !seen.contains(&obj.abs) {
-                out.push_str(&format!(
-                    "{name} extra object {} {:.3},{:.3} {:.3}x{:.3} z{}\n",
-                    obj.abs, obj.x, obj.y, obj.w, obj.h, obj.z
-                ));
-            }
-        }
         let mut want_edges = Vec::new();
         for e in json_arr(&case["after_edges"]) {
             want_edges.push(EdgeSnap {
                 src: e["src"].as_str().unwrap().to_owned(),
                 dst: e["dst"].as_str().unwrap().to_owned(),
                 life: e["life"].as_bool().unwrap(),
+                index: e["index"].as_u64().unwrap() as usize,
                 z: e["z"].as_i64().unwrap_or(0) as i32,
                 route: e["route"]
                     .as_array()
@@ -2960,6 +3202,7 @@ mod tests {
                 src,
                 dst,
                 life: e.lifeline,
+                index: e.index,
                 z: e.z,
                 route: e.route.clone(),
                 pos: e
@@ -2979,84 +3222,56 @@ mod tests {
                 want_edges.len()
             ));
         }
-        let mut used = vec![false; got_edges.len()];
-        for want in &want_edges {
-            let found = got_edges.iter().enumerate().find(|(i, got)| {
-                !used[*i]
-                    && got.src == want.src
-                    && got.dst == want.dst
-                    && got.life == want.life
-                    && got.z == want.z
-                    && routes_close(&got.route, &want.route)
-            });
-            if let Some((i, got)) = found {
-                used[i] = true;
-                if got.pos != want.pos {
-                    out.push_str(&format!(
-                        "{name} edge {} -> {} pos got {} want {}\n",
-                        want.src, want.dst, got.pos, want.pos
-                    ));
-                }
-                match (got.pct, want.pct) {
-                    (Some(g), Some(w)) if (g - w).abs() > 1e-6 => {
-                        out.push_str(&format!(
-                            "{name} edge {} -> {} pct got {g} want {w}\n",
-                            want.src, want.dst
-                        ));
-                    }
-                    (None, Some(w)) => out.push_str(&format!(
-                        "{name} edge {} -> {} pct got none want {w}\n",
-                        want.src, want.dst
-                    )),
-                    (Some(g), None) => out.push_str(&format!(
-                        "{name} edge {} -> {} pct got {g} want none\n",
-                        want.src, want.dst
-                    )),
-                    _ => {}
-                }
-                if got.stroke != want.stroke
-                    || got.dash != want.dash
-                    || got.stroke_width != want.stroke_width
-                {
-                    out.push_str(&format!(
-                        "{name} edge {} -> {} style got {:?}/{:?}/{:?} want {:?}/{:?}/{:?}\n",
-                        want.src,
-                        want.dst,
-                        got.stroke,
-                        got.dash,
-                        got.stroke_width,
-                        want.stroke,
-                        want.dash,
-                        want.stroke_width
-                    ));
-                }
-            } else {
+        for (i, (got, want)) in got_edges.iter().zip(&want_edges).enumerate() {
+            if got.src != want.src
+                || got.dst != want.dst
+                || got.life != want.life
+                || got.index != want.index
+                || got.z != want.z
+                || !routes_equal(&got.route, &want.route)
+            {
+                out.push_str(&format!("{name} edge {i} got {got:?} want {want:?}\n"));
+                continue;
+            }
+            if got.pos != want.pos {
                 out.push_str(&format!(
-                    "{name} missing edge {} -> {} life {} z {} {:?}\n",
-                    want.src, want.dst, want.life, want.z, want.route
+                    "{name} edge {i} pos got {} want {}\n",
+                    got.pos, want.pos
                 ));
             }
-        }
-        for (i, got) in got_edges.iter().enumerate() {
-            if !used[i] {
+            if got.pct.map(f64::to_bits) != want.pct.map(f64::to_bits) {
                 out.push_str(&format!(
-                    "{name} extra edge {} -> {} life {} z {} {:?}\n",
-                    got.src, got.dst, got.life, got.z, got.route
+                    "{name} edge {i} pct got {:?} want {:?}\n",
+                    got.pct, want.pct
+                ));
+            }
+            if got.stroke != want.stroke
+                || got.dash != want.dash
+                || got.stroke_width != want.stroke_width
+            {
+                out.push_str(&format!(
+                    "{name} edge {i} style got {:?}/{:?}/{:?} want {:?}/{:?}/{:?}\n",
+                    got.stroke,
+                    got.dash,
+                    got.stroke_width,
+                    want.stroke,
+                    want.dash,
+                    want.stroke_width
                 ));
             }
         }
         if out.is_empty() { None } else { Some(out) }
     }
 
-    fn routes_close(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
+    fn routes_equal(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
         a.len() == b.len()
             && a.iter()
                 .zip(b)
-                .all(|(p, q)| (p.0 - q.0).abs() <= 1e-6 && (p.1 - q.1).abs() <= 1e-6)
+                .all(|(p, q)| p.0.to_bits() == q.0.to_bits() && p.1.to_bits() == q.1.to_bits())
     }
 
     fn push_num(out: &mut String, name: &str, field: &str, got: f64, want: f64) {
-        if (got - want).abs() > 1e-6 {
+        if got.to_bits() != want.to_bits() {
             out.push_str(&format!("{name} {field} got {got} want {want}\n"));
         }
     }
@@ -3070,7 +3285,7 @@ mod tests {
     ) {
         let want = opt_f64(want);
         match (got, want) {
-            (Some(g), Some(w)) if (g - w).abs() > 1e-6 => {
+            (Some(g), Some(w)) if g.to_bits() != w.to_bits() => {
                 out.push_str(&format!("{name} {field} got {g} want {w}\n"));
             }
             (None, Some(w)) => {
@@ -3089,7 +3304,7 @@ mod tests {
     }
 
     fn json_arr(v: &serde_json::Value) -> &[serde_json::Value] {
-        v.as_array().map(Vec::as_slice).unwrap_or(&[])
+        v.as_array().expect("fixture array")
     }
 
     fn u64s(v: &serde_json::Value) -> Vec<u64> {
@@ -3099,17 +3314,11 @@ mod tests {
     }
 
     fn scopes(v: &serde_json::Value, index: &HashMap<String, Id>) -> Vec<Option<Id>> {
-        v.as_array()
-            .unwrap()
+        json_arr(v)
             .iter()
             .map(|r| {
-                let scope = r["scope"].as_str().unwrap_or("");
-                if scope.is_empty() || scope == "<nil>" || scope.starts_with('/') {
-                    None
-                } else {
-                    let abs = scope.split('/').next().unwrap();
-                    index.get(abs).copied()
-                }
+                let scope = r["scope"].as_str().unwrap();
+                (!scope.is_empty()).then(|| index[scope])
             })
             .collect()
     }

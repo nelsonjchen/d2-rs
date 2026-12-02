@@ -233,8 +233,20 @@ fn render_prepared(
         d2_rs_language::compiler::validate_animate_progress_color(color)
             .map_err(|error| RenderError::bad_request(format!("animateProgressColor: {error}")))?;
     }
+    // d2wasm.render resolves progress through the saved Config: an explicit
+    // option wins, then the source setting, then whether an interval is set.
+    let saved_progress = config.get("animateProgress").and_then(Value::as_bool);
+    let saved_progress_color = config
+        .get("animateProgressColor")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let layer_duration_ms = config
+        .get("animateDuration")
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
     for (key, value) in config {
-        if !value.is_null() {
+        if !value.is_null() && key != "animateProgress" && key != "animateProgressColor" {
             options.entry(key).or_insert(value);
         }
     }
@@ -339,13 +351,36 @@ fn render_prepared(
     }
 
     let no_xml = options.get("noXMLTag") == Some(&Value::Bool(true));
+    let playback = d2_rs_render::SvgPlaybackOptions {
+        show_progress: options
+            .get("animateProgress")
+            .and_then(Value::as_bool)
+            .or(saved_progress)
+            .unwrap_or(interval > 0),
+        progress_color: options
+            .get("animateProgressColor")
+            .and_then(Value::as_str)
+            .filter(|color| !color.is_empty())
+            .map_or(saved_progress_color, str::to_owned),
+        layer_duration_ms: Some(layer_duration_ms),
+    };
     let options = RenderOptions {
         custom_fonts: fonts,
         ..native_options(&options)
     };
     let bytes = board
-        .render_wasm_svg(&options, sketch, no_xml, interval as u64, descendants)
+        .render_wasm_svg_with_playback(
+            &options,
+            sketch,
+            no_xml,
+            interval as u64,
+            descendants,
+            Some((&playback, &path)),
+        )
         .map_err(|message| {
+            if message.starts_with("invalid timeline: ") {
+                return RenderError::bad_request(message);
+            }
             // The renderer wraps frame errors twice. Go's renderSingleBoard
             // wraps them once and passes other stage errors through unchanged.
             let message = match message.strip_prefix("render failed: render failed: ") {
@@ -435,10 +470,12 @@ impl<'de> Visitor<'de> for SavedRenderConfig<'_> {
                 "animateinterval" => ("animateInterval", json!(saved_config_integer(&mut map)?)),
                 "forceappendix" => ("forceAppendix", json!(map.next_value::<Option<bool>>()?)),
                 "scale" => ("scale", json!(map.next_value::<Option<f64>>()?)),
-                "animateduration" => {
-                    saved_config_integer(&mut map)?;
-                    continue;
-                }
+                "animateduration" => ("animateDuration", json!(saved_config_integer(&mut map)?)),
+                "animateprogress" => ("animateProgress", json!(map.next_value::<Option<bool>>()?)),
+                "animateprogresscolor" => (
+                    "animateProgressColor",
+                    json!(map.next_value::<Option<String>>()?),
+                ),
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                     continue;

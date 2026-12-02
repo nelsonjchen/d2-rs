@@ -488,6 +488,27 @@ impl CustomFonts {
         style: FontStyle,
         corpus: &str,
     ) -> Result<Option<String>, String> {
+        self.encoded_subset(mono, style, corpus, false)
+    }
+
+    /// `GetSVGEncodedSubset` uses WOFF2 for the bundled face that fills an
+    /// unsupplied style in a custom family.
+    pub fn get_svg_encoded_subset(
+        &self,
+        mono: bool,
+        style: FontStyle,
+        corpus: &str,
+    ) -> Result<Option<String>, String> {
+        self.encoded_subset(mono, style, corpus, true)
+    }
+
+    fn encoded_subset(
+        &self,
+        mono: bool,
+        style: FontStyle,
+        corpus: &str,
+        svg: bool,
+    ) -> Result<Option<String>, String> {
         let faces = if mono { &self.mono } else { &self.regular };
         if faces.is_empty() {
             return Ok(None);
@@ -499,7 +520,9 @@ impl CustomFonts {
                 .ok()
                 .map(|woff| encode_data_uri(&woff))
         } else {
-            fallback.get_encoded_subset(corpus)
+            fallback
+                .encoded_subset_shared(corpus, svg)
+                .map(Arc::unwrap_or_clone)
         };
         encoded
             .map(Some)

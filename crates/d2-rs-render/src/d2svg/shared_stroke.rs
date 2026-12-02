@@ -2106,6 +2106,7 @@ mod tests {
             true,
             true,
             true,
+            None,
         )
         .unwrap();
         let marker_start = out.find("marker-start=").expect("marker kept");

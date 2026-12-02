@@ -855,7 +855,7 @@ fn step_changes(
                                     *property,
                                     &name,
                                     bindings,
-                                    &mut changes.values,
+                                    &mut changes,
                                 );
                             }
                         }
@@ -991,14 +991,7 @@ fn append_dimensions(
     }
     for (property, start, finish) in [("width", old_width, width), ("height", old_height, height)] {
         if let Some(finish) = finish {
-            append_direct_change(
-                arena,
-                start,
-                finish,
-                property,
-                bindings,
-                &mut changes.values,
-            );
+            append_direct_change(arena, start, finish, property, bindings, changes);
         }
     }
 }
@@ -1036,7 +1029,7 @@ fn variable_changes(
             .find_map(|scope| arena.get_field(*scope, path))
             && let Some((scalar, start, end)) = endpoints(arena, old, *id)
             && let Some(change) =
-                Change::number(&start, &end).or_else(|| Change::paint(&start, &end))
+                Change::number(&start, &end).or_else(|| Change::paint(&start, &end, false))
         {
             changes.insert(scalar, change);
         }
@@ -1059,24 +1052,31 @@ fn append_direct_change(
     end: NodeId,
     name: &str,
     bindings: &Bindings,
-    changes: &mut HashMap<NodeId, Change>,
+    changes: &mut StepChanges,
 ) {
     let Some(start) = start else { return };
     let Some((scalar, from, to)) = endpoints(arena, start, end) else {
         return;
     };
-    if tween_binding(arena, bindings, scalar).is_some()
-        && let (Some(a), Some(b)) = (arena.last_primary_ref(start), arena.last_primary_ref(end))
-        && a.context()
-            .and_then(|context| context.read().key.clone())
-            .zip(b.context().and_then(|context| context.read().key.clone()))
-            .is_some_and(|(a, b)| a.ptr_eq(&b))
-    {
+    let inherited = tween_binding(arena, bindings, scalar).is_some()
+        && arena
+            .last_primary_ref(start)
+            .and_then(|reference| reference.context()?.read().key.clone())
+            .zip(
+                arena
+                    .last_primary_ref(end)
+                    .and_then(|reference| reference.context()?.read().key.clone()),
+            )
+            .is_some_and(|(a, b)| a.ptr_eq(&b));
+    let geometry = matches!(name, "width" | "height");
+    // Go appendGeometryChange samples resolved dimensions even when the
+    // authored binding is shared by both endpoints.
+    let samples_geometry = geometry && matches!(changes.sampling, TweenSampling::Display);
+    if inherited && !samples_geometry && !matches!(name, "fill" | "stroke" | "font-color") {
         return;
     }
-    let geometry = matches!(name, "width" | "height");
     let change = match name {
-        "fill" | "stroke" | "font-color" => Change::paint(&from, &to),
+        "fill" | "stroke" | "font-color" => Change::paint(&from, &to, inherited),
         "opacity" => Change::number(&from, &to).and_then(|mut change| {
             let Value::Number {
                 unit, precision, ..
@@ -1113,7 +1113,7 @@ fn append_direct_change(
     };
     if let Some(mut change) = change {
         change.geometry = geometry;
-        changes.insert(scalar, change);
+        changes.values.insert(scalar, change);
     }
 }
 
@@ -1144,7 +1144,11 @@ enum Value {
     },
     LargeInteger(i64, i64),
     Color([u8; 4], [u8; 4]),
-    Gradient(Gradient, Gradient),
+    Gradient {
+        from: Gradient,
+        to: Gradient,
+        inherited: bool,
+    },
 }
 
 impl Change {
@@ -1184,18 +1188,35 @@ impl Change {
         })
     }
 
-    fn paint(start: &str, end: &str) -> Option<Self> {
+    fn paint(start: &str, end: &str, inherited: bool) -> Option<Self> {
         if start.trim().contains("-gradient(") || end.trim().contains("-gradient(") {
             let from = Gradient::parse(start)?;
             let to = Gradient::parse(end)?;
-            return from.compatible(&to).then(|| Self {
+            if !from.compatible(&to)
+                || (inherited
+                    && !from
+                        .stops
+                        .iter()
+                        .zip(&to.stops)
+                        .any(|(a, b)| a.offset != b.offset))
+            {
+                return None;
+            }
+            return Some(Self {
                 start: start.into(),
                 end: end.into(),
-                value: Value::Gradient(from, to),
+                value: Value::Gradient {
+                    from,
+                    to,
+                    inherited,
+                },
                 geometry: false,
             });
         }
-        if !super::style_colors::valid_color(start) || !super::style_colors::valid_color(end) {
+        if inherited
+            || !super::style_colors::valid_color(start)
+            || !super::style_colors::valid_color(end)
+        {
             return None;
         }
         let from = rgba(start)?;
@@ -1258,7 +1279,11 @@ impl Change {
                 result.to_string()
             }
             Value::Color(from, to) => mix_color(from, to, fraction),
-            Value::Gradient(ref from, ref to) => to.sample(from, fraction),
+            Value::Gradient {
+                ref from,
+                ref to,
+                inherited,
+            } => to.sample(from, fraction, inherited),
         }
     }
 }
@@ -1307,13 +1332,18 @@ fn mix_color(from: [u8; 4], to: [u8; 4], fraction: f64) -> String {
 struct Gradient {
     kind: &'static str,
     direction: String,
-    stops: Vec<([u8; 4], f64)>,
+    stops: Vec<GradientStop>,
+}
+
+struct GradientStop {
+    spelling: String,
+    color: [u8; 4],
+    offset: f64,
 }
 
 impl Gradient {
     fn parse(css: &str) -> Option<Self> {
         let (kind, direction, stops) = super::style_colors::gradient_parts(css.trim())?;
-        let mut previous = 0.0f64;
         let total = stops.len();
         let stops = stops
             .into_iter()
@@ -1327,10 +1357,13 @@ impl Gradient {
                         index as f64 / (total - 1) as f64
                     }
                 } else {
-                    super::style_colors::parse_gradient_position(position)?.min(1.0)
+                    super::style_colors::parse_gradient_position(position)?
                 };
-                previous = previous.max(offset);
-                Some((rgba(color)?, previous))
+                Some(GradientStop {
+                    spelling: color.into(),
+                    color: rgba(color)?,
+                    offset,
+                })
             })
             .collect::<Option<_>>()?;
         Some(Self {
@@ -1343,7 +1376,7 @@ impl Gradient {
     fn compatible(&self, other: &Self) -> bool {
         if self.kind != other.kind
             || self.stops.len() != other.stops.len()
-            || self.stops == other.stops
+            || self.same_visible_stops(other)
         {
             return false;
         }
@@ -1357,29 +1390,44 @@ impl Gradient {
             return false;
         };
         let (x, y) = (c - a, d - b);
+        if (x * y).abs() > 1e-12
+            && self.direction.ends_with("deg") != other.direction.ends_with("deg")
+        {
+            return false;
+        }
         (x - (g - e)).abs() < 1e-12
             && (y - (h - f)).abs() < 1e-12
-            && go_fmadd(y, b - f, x * (a - e)).abs() < 1e-12
+            && go_fmadd(x, a - e, y * (b - f)).abs() < 1e-12
     }
 
-    fn sample(&self, previous: &Self, fraction: f64) -> String {
+    fn same_visible_stops(&self, other: &Self) -> bool {
+        let mut previous = 0.0;
+        self.stops.iter().zip(&other.stops).all(|(a, b)| {
+            let from = a.offset.clamp(previous, 1.0);
+            let to = b.offset.clamp(previous, 1.0);
+            previous = from;
+            a.color == b.color && from == to
+        })
+    }
+
+    fn sample(&self, previous: &Self, fraction: f64, inherited: bool) -> String {
         use std::fmt::Write as _;
         let mut result = format!("{}-gradient(", self.kind);
         if !self.direction.is_empty() {
             write!(result, "{}, ", self.direction).unwrap();
         }
-        for (index, (&(from, a), &(to, b))) in previous.stops.iter().zip(&self.stops).enumerate() {
+        for (index, (from, to)) in previous.stops.iter().zip(&self.stops).enumerate() {
             if index > 0 {
                 result.push_str(", ");
             }
-            let offset = go_fmadd(b - a, fraction, a) * 100.0;
-            write!(
-                result,
-                "{} {}%",
-                mix_color(from, to, fraction),
-                general_15(offset)
-            )
-            .unwrap();
+            if inherited && from.color == to.color {
+                result.push_str(&from.spelling);
+            } else {
+                result.push_str(&mix_color(from.color, to.color, fraction));
+            }
+            let offset =
+                go_fmadd(1.0 - fraction, from.offset, fraction * to.offset).clamp(0.0, 1.0) * 100.0;
+            write!(result, " {}%", general_15(offset)).unwrap();
         }
         result.push(')');
         result

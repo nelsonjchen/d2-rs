@@ -311,6 +311,41 @@ impl Compiler {
         }
         true
     }
+    pub(super) fn reserve_board_copy(
+        &mut self,
+        source: &ast::Child,
+        root: NodeId,
+        base_fields: Option<&[NodeId]>,
+    ) -> bool {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if self.stopped() {
+                return false;
+            }
+            let mut units = node_units(&self.arena, node);
+            if let Some(fields) = base_fields.filter(|_| node == root) {
+                let Node::Map(map) = self.arena.node(root) else {
+                    unreachable!()
+                };
+                units -= (map.fields.as_ref().map_or(0, Vec::len) - fields.len()) as u64;
+                stack.extend(map.edges.iter().flatten().rev().copied());
+                stack.extend(fields.iter().rev().copied());
+            } else {
+                stack.extend(children(&self.arena, node).into_iter().rev());
+            }
+            if let Err(VariableExpansionError::Limit(limit)) =
+                self.variable_expansion.reserve(units)
+            {
+                let message =
+                    format!("board inheritance expansion exceeds limit of {limit} work units");
+                self.errors.push(error(source, message.clone()));
+                self.variable_expansion_error = Some(message);
+                self.halted = true;
+                return false;
+            }
+        }
+        true
+    }
     pub(super) fn visit_substitution_node(
         &mut self,
         node: NodeId,

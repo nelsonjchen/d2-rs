@@ -252,6 +252,9 @@ impl Compiler {
         map
     }
     fn field_path_map(&mut self, field: NodeId, query: &FieldQuery) -> Option<NodeId> {
+        if !query.create && self.arena.map(field).is_none() {
+            return None;
+        }
         if query.glob.is_some() && self.awaits_glob_step_base(field) {
             return None;
         }
@@ -320,7 +323,7 @@ impl Compiler {
             order: context.read().order.clone(),
         }));
     }
-    fn parent_shape(&self, mut node: NodeId) -> Vec<u8> {
+    fn parent_shape(&self, mut node: NodeId) -> String {
         loop {
             if matches!(self.arena.node(node), Node::Field(_))
                 && let Some(map) = self.arena.map(node)
@@ -330,10 +333,12 @@ impl Compiler {
                 && let Some(primary) = self.arena.primary(shape)
                 && let Node::Scalar(s) = self.arena.node(primary)
             {
-                return s.value.scalar_bytes();
+                return super::graph::canonical_shape_text(go_lowercase_text(
+                    &s.value.scalar_string(),
+                ));
             }
             let Some(parent) = self.arena.parent(node) else {
-                return Vec::new();
+                return String::new();
             };
             node = parent;
         }
@@ -613,6 +618,9 @@ impl Compiler {
             {
                 return Err(error("cannot index into array".into()));
             }
+            if !q.create && self.arena.map(field).is_none() {
+                return Ok(());
+            }
             // d2ir.go ensureField: re-entering a board group replays rules;
             // creating one applies them only to the new board field.
             self.apply_board_entry_globs(field, false);
@@ -626,7 +634,10 @@ impl Compiler {
         }
         if !reserved
             && !self.glob_ref_context_stack.is_empty()
-            && matches!(self.parent_shape(map).as_slice(), b"class" | b"sql_table")
+            && matches!(self.parent_shape(map).as_str(), "class" | "sql-table")
+            && !self.arena.parent(map).is_some_and(|parent| {
+                matches!(self.arena.node(parent), Node::Field(field) if super::keyword(&field.name) == Some("shape"))
+            })
         {
             return Ok(());
         }

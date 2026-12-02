@@ -352,7 +352,7 @@ fn poll_write(file: &File, bytes: &[u8], path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn poll_write(file: &File, bytes: &[u8], path: &Path) -> Result<(), String> {
+fn poll_write(mut file: &File, bytes: &[u8], path: &Path) -> Result<(), String> {
     file.write_all(bytes)
         .map_err(|error| path_error("write", path, &error))
 }
@@ -391,8 +391,10 @@ fn is_symlink(metadata: &std::fs::Metadata) -> bool {
 }
 
 fn is_not_exist(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::NotFound
-        || cfg!(unix) && error.raw_os_error() == Some(libc::ENOENT)
+    let not_found = error.kind() == std::io::ErrorKind::NotFound;
+    #[cfg(unix)]
+    let not_found = not_found || error.raw_os_error() == Some(libc::ENOENT);
+    not_found
 }
 
 fn unix_perm(metadata: &std::fs::Metadata) -> u32 {
@@ -455,6 +457,7 @@ fn touched(message: impl Into<String>) -> StagedWriteError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
 
     fn scratch() -> PathBuf {
@@ -468,6 +471,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::symlink_metadata(path)
             .unwrap()
@@ -476,10 +480,12 @@ mod tests {
             & 0o777
     }
 
+    #[cfg(unix)]
     fn followed_mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)]
     #[test]
     fn new_png_is_private_and_existing_owner_writable_mode_is_kept() {
         let dir = scratch();
@@ -514,6 +520,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_is_preserved_and_directory_targets_are_rejected() {
         let dir = scratch();
@@ -577,6 +584,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn fifo_and_devnull_are_not_replaced() {
         let dir = scratch();
@@ -603,6 +611,7 @@ mod tests {
         let nested = dir.join("nested/new.png");
         write_png_file(&nested, b"nested").unwrap();
         assert_eq!(std::fs::read(&nested).unwrap(), b"nested");
+        #[cfg(unix)]
         assert_eq!(mode(&nested), 0o600);
 
         let existing = dir.join("kept.png");

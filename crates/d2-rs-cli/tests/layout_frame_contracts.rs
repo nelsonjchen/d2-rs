@@ -48,6 +48,79 @@ fn stroked_rectangles(svg: &str) -> Vec<(i32, i32, i32, i32)> {
 }
 
 #[test]
+fn sequence_v2_dispatch_preserves_numbered_mirrored_targets() {
+    // v0.10.1 d2layouts.LayoutNested (d2layouts.go:308) dispatches both
+    // roots to sequence2 before invoking a core engine. Apply the same
+    // fixed seed and target options when checking the release hashes.
+    let cases = [
+        (
+            "shape: sequence-diagram {numbered: true; mirrored: true}\na -> b: Request\na -> b: Response\n",
+            "2150870626",
+        ),
+        (
+            "grid-columns: 1\nexchange: {\n  shape: sequence-diagram {numbered: true; mirrored: true}\n  a -> b: Request\n  a -> b: Response\n}\ndone\n",
+            "54151583",
+        ),
+    ];
+    for engine in ["dagre", "elk", "tala"] {
+        for (source, expected) in cases {
+            let svg = render_with(engine, source, &["--tala-seeds=1"]);
+            assert!(
+                svg.contains(&format!(r#"class="d2-{expected} d2-svg""#)),
+                "{engine}: {source}"
+            );
+            assert!(
+                svg.contains(">1. Request<") && svg.contains(">2. Response<"),
+                "{engine}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tala_routes_crossings_with_reinjected_sequence_v2_geometry() {
+    // v0.10.1 d2exporter/sequence_external_test.go exercises external
+    // connections to numbered, mirrored sequence actors and actor groups.
+    let source = r#"direction: right
+checkout: {
+  shape: sequence-diagram {numbered: true; mirrored: true}
+  client: Client
+  services: {shape: actor-group; api: API}
+  client -> services.api.work: Request
+  handling: {shape: edge-group {branched: true}; accepted: {
+    worker -> _._._.queue: Schedule
+    _._._.queue -> worker: Dispatch
+  }}
+  services.api.work -> client: Acknowledge
+}
+queue: Queue
+billing: {shape: sequence-diagram; processor: Processor}
+queue -> checkout.services.api: Deliver
+checkout.services.api -> queue: Enqueue
+checkout.services.api <-> billing.processor: Reconcile
+"#;
+    let segmented = source.replace(
+        "client -> services.api.work: Request",
+        "client -> services.api.work: Request\n  client.event: {shape: page; label: Ready}",
+    );
+    let nested_grid = format!(
+        "frame: {{\n  grid-columns: 2\n  {}\n}}\ncontrol -> frame.checkout.services.api: cross\n",
+        source.trim_end().replace('\n', "\n  ")
+    );
+    for (source, hash) in [
+        (source, "3779776103"),
+        (&segmented, "3740422050"),
+        (&nested_grid, "2311787024"),
+    ] {
+        let svg = render_with("tala", source, &["--tala-seeds=1"]);
+        assert!(
+            svg.contains(&format!(r#"class="d2-{hash} d2-svg""#)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn dagre_compound_translation_precedes_origin_rounding() {
     // dagro layout.go translateGraph subtracts the fractional minimum
     // (here a 166 px self-loop dummy leaves the rank-0 leaf at 30.5) before

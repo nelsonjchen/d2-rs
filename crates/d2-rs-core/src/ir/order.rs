@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Declaration order across spreads and imports from pinned d2ir/field_order.go.
 use super::{Arena, Node, NodeId};
-use crate::ast::Shared;
+use crate::ast::{Node as _, Shared};
 use std::{cmp::Ordering, rc::Rc};
 
 /// Go fieldOrder: a sequence number within an optional chain of enclosing
@@ -83,6 +83,63 @@ impl Ordered for super::EdgeReference {
 }
 
 impl Arena {
+    /// d2ir.DeclarationOrder, including the reference that introduced it.
+    pub fn declaration_order(&self, node: NodeId) -> Option<(Vec<u64>, usize, super::Reference)> {
+        let references: Vec<_> = match self.node(node) {
+            Node::Field(field) => field
+                .references
+                .iter()
+                .flatten()
+                .cloned()
+                .map(super::Reference::Field)
+                .collect(),
+            Node::Edge(edge) => edge
+                .references
+                .iter()
+                .flatten()
+                .cloned()
+                .map(super::Reference::Edge)
+                .collect(),
+            _ => return None,
+        };
+        let mut best = None;
+        for (index, reference) in references.into_iter().enumerate() {
+            let Some(context) = reference.context() else {
+                continue;
+            };
+            let context = context.read();
+            let (Some(key), Some(ast)) = (context.key.as_ref(), reference.ast()) else {
+                continue;
+            };
+            let authored = !reference.due_to_glob() && key.read().edge_index.is_none();
+            let position = ast.range().start;
+            let order = match &reference {
+                super::Reference::Field(field) => field.read().order.clone(),
+                super::Reference::Edge(edge) => edge.read().order.clone(),
+            };
+            if best.as_ref().is_none_or(
+                |(best_authored, best_order, best_position, ..): &(
+                    bool,
+                    FieldOrder,
+                    crate::ast::Position,
+                    usize,
+                    _,
+                )| {
+                    (authored && !best_authored)
+                        || (authored == *best_authored
+                            && (order.before(best_order)
+                                || (!best_order.before(&order) && position.before(*best_position))))
+                },
+            ) {
+                best = Some((authored, order, position, index, reference));
+            }
+        }
+        let (_, order, position, index, reference) = best?;
+        let mut path = order.path();
+        path.extend([0, position.line as u64, position.column as u64]);
+        Some((path, index, reference))
+    }
+
     fn nest_scalar_order(&mut self, scalar: Option<NodeId>, site: &FieldOrder) {
         if let Some(id) = scalar.filter(|&id| !self.is_nil_scalar(id))
             && let Node::Scalar(s) = self.node_mut(id)

@@ -623,11 +623,14 @@ impl Compiler {
             self.halted = true;
             return;
         };
-        if !self.reserve_variable_copy(&source, base) {
+        let (base_fields, board_fields) = self.arena.base_copy_fields(base);
+        if !self.reserve_board_copy(&source, base, Some(&base_fields)) {
             return;
         }
         self.inherit_glob_applications(base, field);
-        let copy = self.arena.copy_base(Some(base), Some(field));
+        let copy = self
+            .arena
+            .copy_selected_base(base, Some(field), base_fields, board_fields);
         let Node::Map(board) = self.arena.node(copy) else {
             unreachable!()
         };
@@ -648,7 +651,8 @@ impl Compiler {
             self.arena.delete_edges_for_field_references(copy, label);
             self.arena.remove_field(copy, index);
         }
-        if !self.reserve_variable_copy(&source, existing) {
+        self.delete_inherited_annotations(copy);
+        if !self.reserve_board_copy(&source, existing, None) {
             return;
         }
         self.arena.overlay_map(copy, existing, true);
@@ -656,6 +660,53 @@ impl Compiler {
         self.arena.set_composite(field, Some(copy));
         if self.arena.board_kind(field) == "step" {
             self.save_step_globs(base, copy);
+        }
+    }
+
+    // Go d2ir.Map.deleteAnnotations keeps declarations under reserved keys
+    // and annotations supplied exclusively by globs.
+    fn delete_inherited_annotations(&mut self, map: NodeId) {
+        let Node::Map(board) = self.arena.node(map) else {
+            unreachable!()
+        };
+        let field_count = board.fields.as_ref().map_or(0, Vec::len);
+        for index in (0..field_count).rev() {
+            let Node::Map(board) = self.arena.node(map) else {
+                unreachable!()
+            };
+            let field = board.fields.as_ref().unwrap()[index];
+            let Node::Field(node) = self.arena.node(field) else {
+                unreachable!()
+            };
+            match super::keyword(&node.name) {
+                Some("annotation") => {
+                    let from_glob = node.references.as_ref().is_some_and(|references| {
+                        !references.is_empty() && references.iter().all(|r| r.read().due_to_glob)
+                    });
+                    if !from_glob {
+                        self.arena.delete_field_node(map, field);
+                    }
+                }
+                None => {
+                    if let Some(child) = self.arena.map(field) {
+                        self.delete_inherited_annotations(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Node::Map(board) = self.arena.node(map) else {
+            unreachable!()
+        };
+        let edge_count = board.edges.as_ref().map_or(0, Vec::len);
+        for index in 0..edge_count {
+            let Node::Map(board) = self.arena.node(map) else {
+                unreachable!()
+            };
+            let edge = board.edges.as_ref().unwrap()[index];
+            if let Some(child) = self.arena.map(edge) {
+                self.delete_inherited_annotations(child);
+            }
         }
     }
 
