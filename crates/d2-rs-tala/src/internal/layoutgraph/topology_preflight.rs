@@ -301,10 +301,30 @@ impl<'a, 'b> Preflight<'a, 'b> {
     fn node_slot(&self, node: NodeId) -> Option<usize> {
         self.scratch.nodes.slot(node.0 as usize)
     }
+    /// `queue` for a node. Most references name a node already in the
+    /// inventory: that case (count the reference, charge its unit, stop)
+    /// runs inline, with the same checks in the same order.
+    #[inline]
     fn node(&mut self, node: Option<NodeId>, required: bool, kind: &str) -> Result<(), Error> {
+        if let Some(id) = node
+            && self.references < MAX_REFERENCES
+            && self.scratch.nodes.contains(id.0 as usize)
+        {
+            self.references += 1;
+            return self.guard.step();
+        }
         self.queue(node.map(Entity::Node), required, kind)
     }
+    /// `queue` for an edge, with the same inline already-seen case.
+    #[inline]
     fn edge(&mut self, edge: Option<EdgeId>, required: bool, kind: &str) -> Result<(), Error> {
+        if let Some(id) = edge
+            && self.references < MAX_REFERENCES
+            && self.scratch.edges.contains(id.0 as usize)
+        {
+            self.references += 1;
+            return self.guard.step();
+        }
         self.queue(edge.map(Entity::Edge), required, kind)
     }
     fn spare(&mut self, kind: &str, len: usize, cap: usize) -> Result<(), Error> {
@@ -446,9 +466,8 @@ impl<'a, 'b> Preflight<'a, 'b> {
                     for edge in edges.slice.borrowed_slots() {
                         self.edge(edge, true, "node edge")?;
                     }
-                    for near in node.nears.raw_keys() {
-                        self.node(near, true, "near node")?;
-                    }
+                    node.nears
+                        .try_for_each_raw_key(|near| self.node(near, true, "near node"))?;
                     if let Some(requirements) = self
                         .graph
                         .shared_topology

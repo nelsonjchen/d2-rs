@@ -182,6 +182,21 @@ impl NodeNearMap {
         })
     }
 
+    /// `raw_keys()` visited in place, stopping at the first error.
+    pub(super) fn try_for_each_raw_key<E>(
+        &self,
+        mut visit: impl FnMut(Option<NodeId>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(storage) = self.storage.as_ref() else {
+            return Ok(());
+        };
+        let storage = storage.read().expect("near map read");
+        for key in storage.slots.iter().filter_map(|slot| *slot) {
+            visit(key)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn any_node(&self, predicate: impl FnMut(NodeId) -> bool) -> bool {
         self.storage.as_ref().is_some_and(|storage| {
             storage
