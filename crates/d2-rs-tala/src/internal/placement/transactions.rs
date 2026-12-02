@@ -4062,6 +4062,10 @@ impl ArenaGraph {
                     .collect::<Vec<_>>()
             );
         }
+        #[cfg(feature = "diagnostic-traces")]
+        let verify_closure = crate::internal::trace_env_enabled("D2RS_VERIFY_TRANSLATE_CLOSURE")
+            .then(|| (moved.clone(), moved_tala_ids.clone()));
+        let mut external_frontier = moved_tala_ids.iter().copied().collect::<Vec<_>>();
         loop {
             let mut changed = false;
             for (cluster_index, cluster) in self.clusters.iter().enumerate() {
@@ -4093,7 +4097,11 @@ impl ArenaGraph {
                 moved_cluster_vessels.insert(cluster_index);
                 for member in &cluster.members {
                     changed |= moved.insert(*member);
-                    changed |= moved_tala_ids.insert(self.nodes[member.0 as usize].tala_id);
+                    let member_tala_id = self.nodes[member.0 as usize].tala_id;
+                    if moved_tala_ids.insert(member_tala_id) {
+                        changed = true;
+                        external_frontier.push(member_tala_id);
+                    }
                     // AddClusters can absorb an already-materialized sequence
                     // vessel as one cluster member. Go's independent cluster
                     // and sequence passes then recurse through that vessel as
@@ -4102,8 +4110,11 @@ impl ArenaGraph {
                     if let Some(sequence_index) = self.active_sequence_index(*member)
                         && self.sequences[sequence_index].members.first() == Some(member)
                     {
-                        changed |=
-                            moved_tala_ids.insert(self.sequences[sequence_index].vessel_tala_id);
+                        let vessel_tala_id = self.sequences[sequence_index].vessel_tala_id;
+                        if moved_tala_ids.insert(vessel_tala_id) {
+                            changed = true;
+                            external_frontier.push(vessel_tala_id);
+                        }
                     }
                 }
             }
@@ -4122,36 +4133,39 @@ impl ArenaGraph {
                 }
                 for member in &sequence.members {
                     changed |= moved.insert(*member);
-                    changed |= moved_tala_ids.insert(self.nodes[member.0 as usize].tala_id);
-                }
-            }
-            for (&container_tala_id, children) in &self.transaction_external_container_children {
-                if !moved_tala_ids.contains(&container_tala_id) {
-                    continue;
-                }
-                for child in children {
-                    changed |= moved_tala_ids.insert(child.tala_id);
-                    if let Some(stable) = self
-                        .nodes
-                        .iter()
-                        .position(|candidate| candidate.tala_id == child.tala_id)
-                    {
-                        changed |= moved.insert(NodeId(stable as u32));
+                    let member_tala_id = self.nodes[member.0 as usize].tala_id;
+                    if moved_tala_ids.insert(member_tala_id) {
+                        changed = true;
+                        external_frontier.push(member_tala_id);
                     }
                 }
             }
-            for (&container_tala_id, children) in &self.transaction_external_aggregate_children {
-                if !moved_tala_ids.contains(&container_tala_id) {
-                    continue;
-                }
-                for child in children {
-                    changed |= moved_tala_ids.insert(child.tala_id);
-                    if let Some(stable) = self
-                        .nodes
-                        .iter()
-                        .position(|candidate| candidate.tala_id == child.tala_id)
-                    {
-                        changed |= moved.insert(NodeId(stable as u32));
+            // Every rule of this closure only adds members, so its least fixed
+            // point does not depend on evaluation order. Expand each external
+            // container once, when its TALA ID first joins the set, instead
+            // of rescanning both maps on every pass.
+            while let Some(container_tala_id) = external_frontier.pop() {
+                for children in [
+                    self.transaction_external_container_children
+                        .get(&container_tala_id),
+                    self.transaction_external_aggregate_children
+                        .get(&container_tala_id),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for child in children {
+                        if moved_tala_ids.insert(child.tala_id) {
+                            changed = true;
+                            external_frontier.push(child.tala_id);
+                        }
+                        if let Some(stable) = self
+                            .nodes
+                            .iter()
+                            .position(|candidate| candidate.tala_id == child.tala_id)
+                        {
+                            changed |= moved.insert(NodeId(stable as u32));
+                        }
                     }
                 }
             }
@@ -4170,6 +4184,14 @@ impl ArenaGraph {
                         .collect::<Vec<_>>()
                 );
             }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some((initial_moved, initial_tala_ids)) = verify_closure {
+            self.verify_translate_closure(
+                (initial_moved, initial_tala_ids),
+                &aggregate_descendant_proxies,
+                (&moved, &moved_tala_ids, &moved_cluster_vessels),
+            );
         }
         // Diagnostic-only witness for parity investigations.  The Go
         // implementation moves the receiver and the exact descendant walk
@@ -4338,6 +4360,96 @@ impl ArenaGraph {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    /// Verify mode for the translate closure: the frontier walk must reach
+    /// the same sets as rescanning every rule until nothing changes.
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_translate_closure(
+        &self,
+        (mut moved, mut moved_tala_ids): (IdHashSet<NodeId>, IdHashSet<i64>),
+        aggregate_descendant_proxies: &IdHashSet<NodeId>,
+        (expected_moved, expected_tala_ids, expected_vessels): (
+            &IdHashSet<NodeId>,
+            &IdHashSet<i64>,
+            &IdHashSet<usize>,
+        ),
+    ) {
+        let mut moved_cluster_vessels = IdHashSet::default();
+        loop {
+            let mut changed = false;
+            for (cluster_index, cluster) in self.clusters.iter().enumerate() {
+                let owner_is_descendant = cluster
+                    .members
+                    .first()
+                    .is_some_and(|owner| aggregate_descendant_proxies.contains(owner));
+                let vessel_is_pending = self
+                    .pending_cluster_vessel_positions
+                    .contains_key(&cluster_index);
+                if !(moved_tala_ids.contains(&cluster.vessel_tala_id)
+                    || owner_is_descendant
+                        && (self.cluster_is_active(cluster) || vessel_is_pending))
+                {
+                    continue;
+                }
+                moved_cluster_vessels.insert(cluster_index);
+                for member in &cluster.members {
+                    changed |= moved.insert(*member);
+                    changed |= moved_tala_ids.insert(self.nodes[member.0 as usize].tala_id);
+                    if let Some(sequence_index) = self.active_sequence_index(*member)
+                        && self.sequences[sequence_index].members.first() == Some(member)
+                    {
+                        changed |=
+                            moved_tala_ids.insert(self.sequences[sequence_index].vessel_tala_id);
+                    }
+                }
+            }
+            for sequence in &self.sequences {
+                if !(moved_tala_ids.contains(&sequence.vessel_tala_id)
+                    || self.sequence_is_active(sequence)
+                        && sequence
+                            .members
+                            .first()
+                            .is_some_and(|owner| aggregate_descendant_proxies.contains(owner)))
+                {
+                    continue;
+                }
+                for member in &sequence.members {
+                    changed |= moved.insert(*member);
+                    changed |= moved_tala_ids.insert(self.nodes[member.0 as usize].tala_id);
+                }
+            }
+            for map in [
+                &self.transaction_external_container_children,
+                &self.transaction_external_aggregate_children,
+            ] {
+                for (&container_tala_id, children) in map {
+                    if !moved_tala_ids.contains(&container_tala_id) {
+                        continue;
+                    }
+                    for child in children {
+                        changed |= moved_tala_ids.insert(child.tala_id);
+                        if let Some(stable) = self
+                            .nodes
+                            .iter()
+                            .position(|candidate| candidate.tala_id == child.tala_id)
+                        {
+                            changed |= moved.insert(NodeId(stable as u32));
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        assert!(
+            &moved == expected_moved
+                && &moved_tala_ids == expected_tala_ids
+                && &moved_cluster_vessels == expected_vessels,
+            "translate closure differs from the full rescan"
+        );
+        crate::internal::call_counts::count!(TranslateClosureVerified);
     }
 
     /// Translate one cluster member box without walking flattened descendants.

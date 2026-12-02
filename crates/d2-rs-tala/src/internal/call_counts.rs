@@ -188,6 +188,7 @@ pub(crate) enum Counter {
     SwapPassBaselineVerified,
     TrialRestoreVerified,
     AlignPassStateVerified,
+    TranslateClosureVerified,
     Count,
 }
 const NAMES: &[&str] = &[
@@ -357,6 +358,7 @@ const NAMES: &[&str] = &[
     "swap_pass_baseline_verified",
     "trial_restore_verified",
     "align_pass_state_verified",
+    "translate_closure_verified",
 ];
 static COUNTS: [AtomicU64; Counter::Count as usize] = [const { AtomicU64::new(0) }; NAMES.len()];
 
