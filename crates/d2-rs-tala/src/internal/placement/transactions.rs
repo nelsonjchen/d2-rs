@@ -6911,182 +6911,187 @@ impl ArenaGraph {
         moved: &BTreeSet<NodeId>,
         containers_only: bool,
     ) -> bool {
-        // Both sets in ascending id order, as the BTreeSets they replace.
-        let mut graph_node_set = self.graph_node_order();
-        graph_node_set.sort_unstable();
-        graph_node_set.dedup();
-        let nodes = if containers_only {
-            // Go's Commit validates every Graph.Containers key, including
-            // containers temporarily absent from Graph.Nodes while an
-            // aggregate vessel is active. Keep the stable arena identity and
-            // add those keys to the pre-SyncClusters candidate set.
-            let mut nodes = graph_node_set.clone();
-            nodes.extend(self.containers.keys().flatten());
-            nodes.sort_unstable();
-            nodes.dedup();
-            nodes
-        } else {
-            graph_node_set.clone()
-        };
-        #[cfg(feature = "diagnostic-traces")]
-        if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
-            let reference_graph = self.graph_node_order().into_iter().collect::<BTreeSet<_>>();
-            let mut reference = reference_graph.clone();
-            if containers_only {
-                reference.extend(self.containers.keys().flatten());
+        // The result is a pure disjunction over (receiver, partner) pairs, so
+        // the order pairs are visited in cannot change it (Go's Commit stops
+        // at its first bad pair as well). Like transaction.go's dirty
+        // validation, read Graph.Nodes in place, resolve every box once and
+        // mark the moved nodes in a dense per-node table, instead of sorting
+        // copies of the node order and probing the moved set per node.
+        let graph_nodes = self.graph_node_order_cow();
+        let mut moved_flags = vec![false; self.nodes.len()];
+        for node in moved {
+            if let Some(flag) = moved_flags.get_mut(node.0 as usize) {
+                *flag = true;
             }
-            assert_eq!(
-                reference_graph.into_iter().collect::<Vec<_>>(),
-                graph_node_set
-            );
-            assert_eq!(reference.into_iter().collect::<Vec<_>>(), nodes);
         }
-        // A validation call observes one immutable candidate geometry.  The
-        // recovered pair scan is quadratic, so resolving aggregate positions,
-        // aggregate sizes, and moved membership inside both loops repeats the
-        // same work O(nodes²) times.  Materialize those values once while
-        // retaining the original Graph.Nodes pair order and directional
-        // spacing predicate below.
-        let geometry = nodes
+        // A validation call observes one immutable candidate geometry.
+        let partners = graph_nodes
             .iter()
             .copied()
             .map(|node| {
                 (
+                    node,
                     self.active_node_position(node)
                         .map(|position| (position, self.active_node_size(node))),
-                    moved.contains(&node),
+                    moved_flags[node.0 as usize],
                 )
             })
             .collect::<Vec<_>>();
-        // Go transaction.go:900 enumerates only pairs incident to dirty
-        // nodes. Keep receivers in their original order and both directional
-        // checks, but a clean receiver needs only the ordered moved partners.
-        let moved_indices = geometry
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &(_, moved))| moved.then_some(index))
-            .collect::<Vec<_>>();
-        for (node_index, node) in nodes.iter().copied().enumerate() {
-            // Commit checks every retained Containers key before SyncClusters.
-            // This pass uses only the container as the directional receiver.
-            if containers_only && !self.containers.contains_key(&Some(node)) {
-                continue;
+        let pair_is_bad = |node: NodeId,
+                               (node_position, node_size): (Point, Size),
+                               node_moved: bool,
+                               other: NodeId,
+                               other_geometry: Option<(Point, Size)>,
+                               other_moved: bool|
+         -> bool {
+            if other == node {
+                return false;
             }
-
-            // Graph.IsBadState returns immediately for cluster members; the
-            // cluster vessel owns their overlap validity during Commit.
-            if self.nodes[node.0 as usize].cluster.is_some() {
-                continue;
-            }
-            // The spacing delta is directional: Graph.IsBadState checks the
-            // current node as the receiver, so a moved node can change the
-            // result even when it appears as `other` in an unchanged node's
-            // pass. Skip only pairs where neither endpoint moved, retaining
-            // both orientations for every affected pair.
-            let Some((node_position, node_size)) = geometry[node_index].0 else {
-                continue;
+            let Some((other_position, other_size)) = other_geometry else {
+                return false;
             };
-            let node_moved = geometry[node_index].1;
-            let (moved_partners, all_partners) = if !containers_only && !node_moved {
-                (moved_indices.as_slice(), 0..0)
+            if transaction_overlap_prefilter_excludes_pair(
+                node_position,
+                node_size,
+                other_position,
+                other_size,
+            ) {
+                return false;
+            }
+            let reverse_descendant = self.active_is_descendant_of(other, node);
+            let forward_descendant = self.active_is_descendant_of(node, other);
+            let pair = if node < other {
+                (node, other)
             } else {
-                (&[][..], 0..nodes.len())
+                (other, node)
             };
-            for other_index in moved_partners.iter().copied().chain(all_partners) {
-                let other = nodes[other_index];
-                if other == node {
-                    continue;
+            let prior_overlap = existing_overlaps.contains(&pair);
+            if crate::internal::trace_env_enabled("TALA_TRACE_SWAP_PAIRS") {
+                let ids = (
+                    self.nodes[node.0 as usize].tala_id,
+                    self.nodes[other.0 as usize].tala_id,
+                );
+                if ids.0 == 3159886487
+                    || ids.1 == 3159886487
+                    || ids.0 == 2414116196
+                    || ids.1 == 2414116196
+                    || ids.0 == 3193441725
+                    || ids.1 == 3193441725
+                {
+                    eprintln!(
+                        "SWAP_PAIR_RUST node={} other={} moved={} prior={} desc={} node_pos={:?} other_pos={:?}",
+                        ids.0,
+                        ids.1,
+                        node_moved || other_moved,
+                        prior_overlap,
+                        reverse_descendant || forward_descendant,
+                        Some((node_position, node_size)),
+                        other_geometry
+                    );
                 }
-                // Graph.isBadState checks a container receiver against
-                // Graph.Nodes. Containers that are temporarily retained in
-                // the stable arena are valid receivers, but they are not
-                // additional comparison candidates. Including hidden
-                // containers here makes Rust reject a trial against a box
-                // that the Go graph never visits.
-                if containers_only && graph_node_set.binary_search(&other).is_err() {
-                    continue;
-                }
-                let Some((other_position, other_size)) = geometry[other_index].0 else {
-                    continue;
-                };
-                if transaction_overlap_prefilter_excludes_pair(
+            }
+            if reverse_descendant || forward_descendant {
+                return false;
+            }
+            // Graph.isBadState passes PriorGraphState.existingOverlaps
+            // through to doesOverlapWithDimensionsContext even during
+            // the pre-SyncClusters container pass. Retain an overlap
+            // that was already present before this trial in both paths.
+            if prior_overlap {
+                return false;
+            }
+            let delta = self.spacing_delta_with_loops(node, other, node_position);
+            let bad = node_position.x < other_position.x + other_size.width + delta
+                && other_position.x < node_position.x + node_size.width + delta
+                && node_position.y < other_position.y + other_size.height + delta
+                && other_position.y < node_position.y + node_size.height + delta;
+            if bad && crate::internal::trace_env_enabled("TALA_TRACE_BAD_STATE") {
+                eprintln!(
+                    "BAD_STATE_PAIR_RUST containers_only={} node_is_container={} other_in_graph={} node={} other={} prior_overlap={} desc={} delta={} node_box={:?}/{:?} other_box={:?}/{:?}",
+                    containers_only,
+                    self.containers.contains_key(&Some(node)),
+                    true,
+                    self.nodes[node.0 as usize].tala_id,
+                    self.nodes[other.0 as usize].tala_id,
+                    prior_overlap,
+                    reverse_descendant || forward_descendant,
+                    delta,
                     node_position,
                     node_size,
                     other_position,
                     other_size,
-                ) {
-                    continue;
-                }
-                let reverse_descendant = self.active_is_descendant_of(other, node);
-                let forward_descendant = self.active_is_descendant_of(node, other);
-                let pair = if node < other {
-                    (node, other)
-                } else {
-                    (other, node)
-                };
-                let prior_overlap = existing_overlaps.contains(&pair);
-                if crate::internal::trace_env_enabled("TALA_TRACE_SWAP_PAIRS") {
-                    let ids = (
-                        self.nodes[node.0 as usize].tala_id,
-                        self.nodes[other.0 as usize].tala_id,
-                    );
-                    if ids.0 == 3159886487
-                        || ids.1 == 3159886487
-                        || ids.0 == 2414116196
-                        || ids.1 == 2414116196
-                        || ids.0 == 3193441725
-                        || ids.1 == 3193441725
-                    {
-                        eprintln!(
-                            "SWAP_PAIR_RUST node={} other={} moved={} prior={} desc={} node_pos={:?} other_pos={:?}",
-                            ids.0,
-                            ids.1,
-                            node_moved || geometry[other_index].1,
-                            prior_overlap,
-                            reverse_descendant || forward_descendant,
-                            geometry[node_index].0,
-                            geometry[other_index].0
-                        );
-                    }
-                }
-                if reverse_descendant || forward_descendant {
-                    continue;
-                }
-                // Graph.isBadState passes PriorGraphState.existingOverlaps
-                // through to doesOverlapWithDimensionsContext even during
-                // the pre-SyncClusters container pass. Retain an overlap
-                // that was already present before this trial in both paths.
-                if prior_overlap {
-                    continue;
-                }
-                let delta = self.spacing_delta_with_loops(node, other, node_position);
-                if node_position.x < other_position.x + other_size.width + delta
-                    && other_position.x < node_position.x + node_size.width + delta
-                    && node_position.y < other_position.y + other_size.height + delta
-                    && other_position.y < node_position.y + node_size.height + delta
-                {
-                    if crate::internal::trace_env_enabled("TALA_TRACE_BAD_STATE") {
-                        eprintln!(
-                            "BAD_STATE_PAIR_RUST containers_only={} node_is_container={} other_in_graph={} node={} other={} prior_overlap={} desc={} delta={} node_box={:?}/{:?} other_box={:?}/{:?}",
-                            containers_only,
-                            self.containers.contains_key(&Some(node)),
-                            graph_node_set.contains(&other),
-                            self.nodes[node.0 as usize].tala_id,
-                            self.nodes[other.0 as usize].tala_id,
-                            prior_overlap,
-                            reverse_descendant || forward_descendant,
-                            delta,
-                            node_position,
-                            node_size,
-                            other_position,
-                            other_size,
-                        );
-                    }
-                    return true;
-                }
+                );
             }
+            bad
+        };
+        if containers_only {
+            // Go's Commit validates every Graph.Containers key, including
+            // containers temporarily absent from Graph.Nodes while an
+            // aggregate vessel is active, as the directional receiver.
+            // Its comparison candidates are Graph.Nodes only: a container
+            // retained in the stable arena but hidden from Graph.Nodes is
+            // never a partner.
+            return self.containers.keys().flatten().any(|node| {
+                // Graph.IsBadState returns immediately for cluster members.
+                if self.nodes[node.0 as usize].cluster.is_some() {
+                    return false;
+                }
+                let Some(node_geometry) = self
+                    .active_node_position(node)
+                    .map(|position| (position, self.active_node_size(node)))
+                else {
+                    return false;
+                };
+                let node_moved = moved_flags[node.0 as usize];
+                partners.iter().any(|&(other, other_geometry, other_moved)| {
+                    pair_is_bad(
+                        node,
+                        node_geometry,
+                        node_moved,
+                        other,
+                        other_geometry,
+                        other_moved,
+                    )
+                })
+            });
         }
-        false
+        // Go transaction.go:900 enumerates only pairs incident to dirty
+        // nodes. Keep both directional checks: a clean receiver needs only
+        // the moved partners, a moved receiver every partner.
+        let moved_partners = partners
+            .iter()
+            .copied()
+            .filter(|&(_, _, moved)| moved)
+            .collect::<Vec<_>>();
+        partners
+            .iter()
+            .any(|&(node, node_geometry, node_moved)| {
+                // Graph.IsBadState returns immediately for cluster members;
+                // the cluster vessel owns their overlap validity in Commit.
+                if self.nodes[node.0 as usize].cluster.is_some() {
+                    return false;
+                }
+                let Some(node_geometry) = node_geometry else {
+                    return false;
+                };
+                let candidates = if node_moved {
+                    &partners[..]
+                } else {
+                    &moved_partners[..]
+                };
+                candidates
+                    .iter()
+                    .any(|&(other, other_geometry, other_moved)| {
+                        pair_is_bad(
+                            node,
+                            node_geometry,
+                            node_moved,
+                            other,
+                            other_geometry,
+                            other_moved,
+                        )
+                    })
+            })
     }
 
     fn transaction_has_bad_state_overlap_mode(
@@ -7179,7 +7184,12 @@ impl ArenaGraph {
     }
 
     pub(super) fn transaction_containment_is_valid(&self) -> bool {
-        self.containers.iter().all(|(container, _children)| {
+        // Every check is pure and the result is their conjunction, so the
+        // first escape decides (Go's Commit stops at the first bad
+        // container). A child repeated in a slice is the same check twice,
+        // so no seen set is needed, and nothing is copied: the keys are read
+        // once and each child slice is visited in place.
+        self.containers.keys().all(|container| {
             let Some(raw_container) = container else {
                 return true;
             };
@@ -7196,14 +7206,8 @@ impl ArenaGraph {
                 return true;
             };
             let outer_size = self.active_node_size(container);
-            let mut seen = BTreeSet::new();
-            self.container_node_order(Some(container))
-                .into_iter()
-                .all(|child| {
+            self.container_node_order_all(Some(container), |child| {
                     let child = self.active_aggregate_owner(child);
-                    if !seen.insert(child) {
-                        return true;
-                    }
                     let Some(inner) = self.active_node_position(child) else {
                         return true;
                     };

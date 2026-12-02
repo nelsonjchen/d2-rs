@@ -299,6 +299,16 @@ impl SharedNodeSlice {
         }
     }
 
+    /// `copied_nodes().into_iter().all(keep)` in place: stops at the first
+    /// rejection, and a nil slot panics as `copied_nodes` does once reached.
+    pub(super) fn all_nodes(&self, mut keep: impl FnMut(NodeId) -> bool) -> bool {
+        let Some(backing) = &self.backing else {
+            return true;
+        };
+        (self.start..self.start + self.len)
+            .all(|index| keep(backing.slots.load(index).expect("nil container child")))
+    }
+
     /// `copied_nodes` filtered and mapped by `keep`, without the
     /// intermediate copy. `keep` must be pure: it may run on earlier slots
     /// before a later nil slot panics exactly as `copied_nodes` does.

@@ -258,38 +258,83 @@ impl ArenaGraph {
             .unwrap_or(node)
     }
 
+    /// A sequence whose vessel replaces its members in `scope`'s
+    /// `container_node_order` slice.
+    fn container_order_absorbs_sequence(&self, sequence: &SequenceState, scope: Option<NodeId>) -> bool {
+        sequence.container == scope
+            && sequence.members.len() > 1
+            && sequence
+                .members
+                .iter()
+                .skip(1)
+                .any(|member| !self.node_order_contains(*member))
+    }
+
+    /// A cluster whose vessel replaces its members in `scope`'s
+    /// `container_node_order` slice.
+    fn container_order_absorbs_cluster(&self, cluster: &ClusterState, scope: Option<NodeId>) -> bool {
+        cluster.members.len() > 1
+            && cluster
+                .members
+                .iter()
+                .all(|member| self.nodes[member.0 as usize].container == scope)
+            && cluster
+                .members
+                .iter()
+                .skip(1)
+                .any(|member| !self.node_order_contains(*member))
+    }
+
+    /// `container_node_order(scope).into_iter().all(keep)` without building
+    /// the slice when no aggregate vessel replaces members of `scope`: the
+    /// retained Containers slice is visited in place, with the same filter
+    /// and numerical mapping, and the walk stops at the first rejection.
+    /// `keep` must be pure and must not touch the Containers map.
+    pub(super) fn container_node_order_all(
+        &self,
+        scope: Option<NodeId>,
+        mut keep: impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        let aggregate = crate::internal::trace_env_enabled("TALA_TRACE_CONTAINER_ORDER")
+            || self
+                .sequences
+                .iter()
+                .any(|sequence| self.container_order_absorbs_sequence(sequence, scope))
+            || self
+                .clusters
+                .iter()
+                .any(|cluster| self.container_order_absorbs_cluster(cluster, scope));
+        if aggregate {
+            return self.container_node_order(scope).into_iter().all(keep);
+        }
+        let all = self.containers.with_header_entry(&scope, |header| {
+            header.is_none_or(|header| {
+                header.all_nodes(|candidate| {
+                    self.nodes[candidate.0 as usize].container != scope
+                        || keep(self.numerical_aggregate_node(candidate))
+                })
+            })
+        });
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_CONTAINER_ORDER_ALL") {
+            assert_eq!(all, self.container_node_order(scope).into_iter().all(keep));
+        }
+        all
+    }
+
     pub(super) fn container_node_order(&self, scope: Option<NodeId>) -> Vec<NodeId> {
         let trace_container_order =
             crate::internal::trace_env_enabled("TALA_TRACE_CONTAINER_ORDER");
         let sequence_owners = self
             .sequences
             .iter()
-            .filter(|sequence| {
-                sequence.container == scope
-                    && sequence.members.len() > 1
-                    && sequence
-                        .members
-                        .iter()
-                        .skip(1)
-                        .any(|member| !self.node_order_contains(*member))
-            })
+            .filter(|sequence| self.container_order_absorbs_sequence(sequence, scope))
             .filter_map(|sequence| sequence.members.first().copied())
             .collect::<Vec<_>>();
         let cluster_owners = self
             .clusters
             .iter()
-            .filter(|cluster| {
-                cluster.members.len() > 1
-                    && cluster
-                        .members
-                        .iter()
-                        .all(|member| self.nodes[member.0 as usize].container == scope)
-                    && cluster
-                        .members
-                        .iter()
-                        .skip(1)
-                        .any(|member| !self.node_order_contains(*member))
-            })
+            .filter(|cluster| self.container_order_absorbs_cluster(cluster, scope))
             .filter_map(|cluster| cluster.members.first().copied())
             .collect::<Vec<_>>();
 
