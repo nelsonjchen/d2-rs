@@ -3021,15 +3021,18 @@ impl ArenaGraph {
             .map(|node| self.active_aggregate_owner(node))
             .collect::<BTreeSet<_>>();
         let mut reachable = Vec::new();
-        let mut visited = BTreeSet::from([start]);
+        // Reached-or-visited marks by dense NodeId (Go's reachedOrVisited).
+        let mut visited = vec![false; self.nodes.len()];
+        visited[start.0 as usize] = true;
         let mut queue = VecDeque::from([start]);
-        let enqueue =
-            |candidate: NodeId, visited: &mut BTreeSet<NodeId>, queue: &mut VecDeque<NodeId>| {
-                let candidate = self.active_aggregate_owner(candidate);
-                if !ignore.contains(&candidate) && visited.insert(candidate) {
-                    queue.push_back(candidate);
-                }
-            };
+        let enqueue = |candidate: NodeId, visited: &mut Vec<bool>, queue: &mut VecDeque<NodeId>| {
+            let candidate = self.active_aggregate_owner(candidate);
+            if !ignore.contains(&candidate)
+                && !std::mem::replace(&mut visited[candidate.0 as usize], true)
+            {
+                queue.push_back(candidate);
+            }
+        };
 
         while let Some(current) = queue.pop_front() {
             // Recovered getReachableNodes traverses tree carriers but omits
@@ -3060,6 +3063,14 @@ impl ArenaGraph {
 
             if include_containers {
                 for other in self.nodes.iter().map(|node| node.input_id) {
+                    // Go's reachableNodesGuarded skips a node already reached
+                    // or visited before asking about ancestry; enqueue would
+                    // ignore it (or an ignored node) anyway, and both
+                    // ancestry checks are pure.
+                    let owner = self.active_aggregate_owner(other);
+                    if visited[owner.0 as usize] || ignore.contains(&owner) {
+                        continue;
+                    }
                     if self.active_is_descendant_of(current, other)
                         || self.active_is_descendant_of(other, current)
                     {

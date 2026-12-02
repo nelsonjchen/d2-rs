@@ -216,7 +216,23 @@ impl ArenaGraph {
             .collect();
     }
 
+    #[inline]
     pub(super) fn numerical_aggregate_node(&self, node: NodeId) -> NodeId {
+        // A node visible in the indexed Graph.Nodes view is its own answer
+        // (the first test below); read that view's tables in place.
+        if self.node_order_membership_valid {
+            let index = node.0 as usize;
+            if self.node_order_membership.get(index).copied().unwrap_or(false)
+                && self.active_cluster_owners[index] == node
+            {
+                return node;
+            }
+        }
+        self.numerical_aggregate_node_indexed_miss(node)
+    }
+
+    #[inline(never)]
+    fn numerical_aggregate_node_indexed_miss(&self, node: NodeId) -> NodeId {
         // Without any vessel binding the carrier lookup below always misses,
         // so the node maps to itself whether or not it is visible. The
         // visibility reads are pure, so skipping them changes nothing.
@@ -320,6 +336,39 @@ impl ArenaGraph {
             assert_eq!(all, self.container_node_order(scope).into_iter().all(keep));
         }
         all
+    }
+
+    /// `container_node_order(scope)` written into `out` (cleared first), so
+    /// a loop over containers reuses one buffer. Without an aggregate vessel
+    /// replacing members of `scope`, the retained slice is read in place.
+    pub(super) fn container_node_order_into(&self, scope: Option<NodeId>, out: &mut Vec<NodeId>) {
+        out.clear();
+        let aggregate = crate::internal::trace_env_enabled("TALA_TRACE_CONTAINER_ORDER")
+            || self
+                .sequences
+                .iter()
+                .any(|sequence| self.container_order_absorbs_sequence(sequence, scope))
+            || self
+                .clusters
+                .iter()
+                .any(|cluster| self.container_order_absorbs_cluster(cluster, scope));
+        if aggregate {
+            out.extend(self.container_node_order(scope));
+            return;
+        }
+        self.containers.with_header_entry(&scope, |header| {
+            if let Some(header) = header {
+                header.for_each_node(|candidate| {
+                    if self.nodes[candidate.0 as usize].container == scope {
+                        out.push(self.numerical_aggregate_node(candidate));
+                    }
+                });
+            }
+        });
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_CONTAINER_ORDER_ALL") {
+            assert_eq!(*out, self.container_node_order(scope));
+        }
     }
 
     pub(super) fn container_node_order(&self, scope: Option<NodeId>) -> Vec<NodeId> {

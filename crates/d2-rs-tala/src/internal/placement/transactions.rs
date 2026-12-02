@@ -7649,6 +7649,9 @@ impl ArenaGraph {
         if !external_valid {
             return false;
         }
+        // One child buffer for every container's order (Go reads the
+        // Containers slice in place).
+        let mut children_buf = Vec::new();
         for container in containers {
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(OrdinaryRefitVisit);
@@ -7772,7 +7775,8 @@ impl ArenaGraph {
                 }
                 continue;
             }
-            let children = self.container_node_order(Some(container));
+            self.container_node_order_into(Some(container), &mut children_buf);
+            let children = &children_buf[..];
             // container_memo.go wrap: unchanged inputs write the last output.
             #[cfg(not(target_arch = "wasm32"))]
             let memoized = if trace_wrap {
