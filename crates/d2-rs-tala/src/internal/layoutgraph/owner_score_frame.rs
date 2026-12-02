@@ -225,6 +225,50 @@ pub(super) struct OwnerScoreFrame<'a> {
     /// replacement; callers retain this mapping across that operation.
     local_to_canonical_edges: Cow<'a, [EdgeId]>,
     abductions: Option<&'a OwnerAbductionSlice>,
+    /// `effective_container` answers already resolved through this frame.
+    container_memo: ContainerMemo,
+}
+
+/// A small direct-mapped cache of `effective_container` results. The frame
+/// borrows its owner immutably, so an answer cannot change while the frame
+/// (or a clone of it) lives; the cache needs no invalidation. Entries pack
+/// `node << 32 | parent` (`u32::MAX` parent = no container); `u64::MAX` is
+/// empty because no node has id `u32::MAX`.
+#[derive(Debug)]
+struct ContainerMemo([std::sync::atomic::AtomicU64; 8]);
+
+impl Default for ContainerMemo {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| {
+            std::sync::atomic::AtomicU64::new(u64::MAX)
+        }))
+    }
+}
+
+impl Clone for ContainerMemo {
+    fn clone(&self) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        Self(std::array::from_fn(|slot| {
+            AtomicU64::new(self.0[slot].load(Ordering::Relaxed))
+        }))
+    }
+}
+
+impl ContainerMemo {
+    fn get(&self, node: NodeId) -> Option<Option<NodeId>> {
+        let entry = self.0[node.0 as usize & 7].load(std::sync::atomic::Ordering::Relaxed);
+        if entry == u64::MAX || (entry >> 32) as u32 != node.0 {
+            return None;
+        }
+        let parent = entry as u32;
+        Some((parent != u32::MAX).then_some(NodeId(parent)))
+    }
+
+    fn set(&self, node: NodeId, parent: Option<NodeId>) {
+        let entry =
+            (u64::from(node.0) << 32) | u64::from(parent.map_or(u32::MAX, |parent| parent.0));
+        self.0[node.0 as usize & 7].store(entry, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl<'a> OwnerScoreFrame<'a> {
@@ -274,6 +318,7 @@ impl<'a> OwnerScoreFrame<'a> {
             local_to_canonical,
             local_to_canonical_edges: Cow::Borrowed(edges),
             abductions: None,
+            container_memo: ContainerMemo::default(),
         }
     }
 
@@ -316,6 +361,7 @@ impl<'a> OwnerScoreFrame<'a> {
                 None => Cow::Owned(view.edges.read()),
             },
             abductions: None,
+            container_memo: ContainerMemo::default(),
         };
         match edges {
             Some(edges) => frame.with_edge_mapping(edges),
@@ -382,6 +428,13 @@ impl<'a> OwnerScoreFrame<'a> {
         }
         self.abductions = Some(slice);
         Ok(self)
+    }
+
+    /// `with_abductions` for a slice this mapping already validated, while
+    /// the topology it checked is unchanged.
+    pub(super) fn with_validated_abductions(mut self, slice: &'a OwnerAbductionSlice) -> Self {
+        self.abductions = Some(slice);
+        self
     }
 
     pub(super) fn abductions(&self) -> Option<&'a OwnerAbductionSlice> {
@@ -593,6 +646,27 @@ impl<'a> OwnerScoreFrame<'a> {
         let Some(canonical) = canonical else {
             return Ok(None);
         };
+        if let Some(parent) = self.container_memo.get(canonical) {
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_FRAME_MEMO") {
+                assert_eq!(
+                    self.resolve_effective_container(canonical).ok(),
+                    Some(parent),
+                    "effective_container memo differs from the owner"
+                );
+                crate::internal::call_counts::count!(FrameMemoVerified);
+            }
+            return Ok(parent);
+        }
+        let parent = self.resolve_effective_container(canonical)?;
+        self.container_memo.set(canonical, parent);
+        Ok(parent)
+    }
+
+    fn resolve_effective_container(
+        &self,
+        canonical: NodeId,
+    ) -> Result<Option<NodeId>, OwnerScoreError> {
         let node = self.node(canonical)?;
         for kind in [
             super::owner_groups::OwnerGroupKind::Cluster,

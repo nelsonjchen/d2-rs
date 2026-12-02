@@ -8,7 +8,7 @@
 use super::limits::{OptimizationError, OptimizationWorkGuard};
 use super::{NodeId, Point};
 use crate::internal::go_cell::GoCell;
-use std::collections::{HashMap, HashSet};
+use crate::internal::{FloatKeyHashMap, FloatKeyHashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -36,7 +36,9 @@ struct Entry {
 struct MapState {
     slots: Vec<Option<Entry>>,
     free: Vec<usize>,
-    comparable: HashMap<ComparablePointKey, usize>,
+    // Lookup-only: Go's map[geo.Point] is never iterated here; slots keep
+    // the order. Float-key hashing replaces the per-lookup SipHash.
+    comparable: FloatKeyHashMap<ComparablePointKey, usize>,
     len: usize,
 }
 
@@ -258,7 +260,7 @@ impl OccupiedPointMap {
                 .expect("occupied map lock poisoned")
                 .slots
                 .len();
-            let mut yielded = HashSet::new();
+            let mut yielded = FloatKeyHashSet::default();
             for index in 0..end {
                 let entry = state
                     .read()

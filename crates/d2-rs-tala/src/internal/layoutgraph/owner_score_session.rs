@@ -2874,7 +2874,21 @@ impl<'a> OwnerScoreSession<'a> {
             )?
         };
         if let Some(slice) = self.abductions {
-            frame = frame.with_abductions(slice)?;
+            frame = if *validated {
+                // The same session slice passed this validation with the
+                // mapping, and the topology it checks is fixed for the sweep.
+                #[cfg(feature = "diagnostic-traces")]
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_FRAME_MEMO") {
+                    assert!(
+                        frame.clone().with_abductions(slice).is_ok(),
+                        "reused abduction validation differs from a fresh one"
+                    );
+                    crate::internal::call_counts::count!(FrameMemoVerified);
+                }
+                frame.with_validated_abductions(slice)
+            } else {
+                frame.with_abductions(slice)?
+            };
         }
         *validated = true;
         Ok(score(&frame))
