@@ -160,7 +160,8 @@ function Assert-Payload {
     }
     $exe = @(Get-ChildItem -LiteralPath $Directory -Filter 'd2-rs.exe' -File -Recurse)[0].FullName
     $versionOutput = (& $exe --version 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $versionOutput -cne $Version) {
+    $productVersion = ($versionOutput -split '\s+', 2)[0]
+    if ($LASTEXITCODE -ne 0 -or $productVersion -cne $Version) {
         throw "installed d2-rs.exe reported an unexpected version: $versionOutput"
     }
 }

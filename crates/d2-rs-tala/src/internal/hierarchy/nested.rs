@@ -32,6 +32,7 @@ impl Context for Background {
 struct NestedBlock {
     original: NodeId,
     tala_id: i64,
+    source_order: usize,
     members: Vec<NodeId>,
     original_center: Point,
     position: Point,
@@ -40,6 +41,11 @@ struct NestedBlock {
     level_count: usize,
     hierarchy_id: usize,
     ranked: bool,
+}
+
+struct NestedRanks {
+    next_id: usize,
+    source_order: Vec<usize>,
 }
 
 /// `engine.HasNestedHierarchy`. Flat diagrams stay on the ordinary pipeline.
@@ -78,25 +84,46 @@ pub(super) fn nested_candidate_blocked(graph: &super::ArenaGraph) -> bool {
 /// Place contracted sibling blocks. A `false` result leaves `graph` mutated
 /// only on the caller's clone; the candidate builder discards that clone.
 pub(super) fn place_nested(
+    input: &Graph,
     graph: &mut super::ArenaGraph,
     headers: &mut Vec<NodeId>,
 ) -> Result<bool, Error> {
     let context = Background;
     let mut guard = WorkGuard::new(Some(&context), "Nested hierarchy", 1_000_000_000)?;
     let mut changed = false;
-    let mut next_hierarchy_id = graph
+    let next_id = graph
         .nodes
         .iter()
         .filter_map(|node| node.hierarchy.as_ref().map(|hierarchy| hierarchy.id))
         .max()
         .map_or(1, |id| id + 1);
+    let objects = if input.source_object_order.is_empty() {
+        &input.node_order_override
+    } else {
+        &input.source_object_order
+    };
+    let source_order = if objects.is_empty() {
+        (0..input.nodes.len()).collect()
+    } else {
+        let mut order = vec![0; input.nodes.len()];
+        for (index, id) in objects.iter().enumerate() {
+            if let Some(slot) = order.get_mut(id.0 as usize) {
+                *slot = index;
+            }
+        }
+        order
+    };
+    let mut ranks = NestedRanks {
+        next_id,
+        source_order,
+    };
     let ok = visit(
         graph,
         None,
         Direction::Down,
         &mut guard,
         &mut changed,
-        &mut next_hierarchy_id,
+        &mut ranks,
         headers,
     )?;
     Ok(changed && ok)
@@ -112,7 +139,7 @@ fn visit(
     mut dir: Direction,
     guard: &mut WorkGuard<'_>,
     changed: &mut bool,
-    next_hierarchy_id: &mut usize,
+    ranks: &mut NestedRanks,
     headers: &mut Vec<NodeId>,
 ) -> Result<bool, Error> {
     if let Some(own) = direction_of(graph, parent) {
@@ -142,7 +169,7 @@ fn visit(
                 graph.remove_hierarchy_member(member);
             }
         }
-        let ok = scope(graph, parent, dir, guard, next_hierarchy_id, headers)?;
+        let ok = scope(graph, parent, dir, guard, ranks, headers)?;
         if !ok {
             return Ok(false);
         }
@@ -163,15 +190,7 @@ fn visit(
     }
     for &child in &children {
         if graph.nodes[child.0 as usize].is_container
-            && !visit(
-                graph,
-                Some(child),
-                dir,
-                guard,
-                changed,
-                next_hierarchy_id,
-                headers,
-            )?
+            && !visit(graph, Some(child), dir, guard, changed, ranks, headers)?
         {
             return Ok(false);
         }
@@ -184,7 +203,7 @@ fn scope(
     parent: Option<NodeId>,
     mut dir: Direction,
     guard: &mut WorkGuard<'_>,
-    next_hierarchy_id: &mut usize,
+    ranks: &mut NestedRanks,
     headers: &mut Vec<NodeId>,
 ) -> Result<bool, Error> {
     if let Some(own) = direction_of(graph, parent) {
@@ -202,7 +221,7 @@ fn scope(
     for &child in &children {
         guard.step()?;
         if graph.nodes[child.0 as usize].is_container
-            && !scope(graph, Some(child), dir, guard, next_hierarchy_id, headers)?
+            && !scope(graph, Some(child), dir, guard, ranks, headers)?
         {
             return Ok(false);
         }
@@ -221,6 +240,7 @@ fn scope(
         blocks.push(NestedBlock {
             original: child,
             tala_id: graph.nodes[child.0 as usize].tala_id,
+            source_order: ranks.source_order[graph.nodes[child.0 as usize].input_id.0 as usize],
             members,
             original_center: Point {
                 x: origin.x + size.width / 2.0,
@@ -277,7 +297,7 @@ fn scope(
             return Ok(false);
         }
         pack_unconstrained(&mut blocks, dir);
-    } else if !place_connected(&mut blocks, &boundary, dir, guard, next_hierarchy_id)? {
+    } else if !place_connected(&mut blocks, &boundary, dir, guard, &mut ranks.next_id)? {
         return Ok(false);
     }
     if std::env::var_os("T4_NESTED_TRACE").is_some() {
@@ -584,14 +604,17 @@ fn place_component(
             level: rank.level[&id],
         })
         .collect::<Vec<_>>();
-    let sweeps = placed.len();
+    let source_order = component
+        .iter()
+        .map(|&index| blocks[index].source_order)
+        .collect::<Vec<_>>();
     order_compound_interfaces(
         &mut placed,
         &interfaces,
         rank.level_count,
         horizontal,
         guard,
-        sweeps,
+        Some(&source_order),
     )?;
     compact_nested_rows(&mut placed, horizontal);
     let hierarchy_id = *next_hierarchy_id;

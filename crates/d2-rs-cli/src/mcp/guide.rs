@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! D2 d2cli/mcp_guide.go.
-use super::{command_line, text};
+use super::text;
 use d2_rs_core::{ast::keywords::*, theme};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -38,7 +38,7 @@ const STYLES: &[(&str, &str)] = &[
 ];
 
 pub(super) fn guide(args: &Value) -> Value {
-    let version = command_line::CLI_VERSION.trim_end();
+    let version = d2_rs_render::D2_VERSION;
     let content = if args["topic"] == "reference" {
         reference(version)
     } else {

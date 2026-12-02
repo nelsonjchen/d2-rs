@@ -946,7 +946,7 @@ fn decode_base64_payload(body: &str) -> Option<Vec<u8>> {
 
 /// net/url.PathUnescape. `+` stays `+`. Invalid `%` escapes fail. The result
 /// is raw bytes: Go strings can hold the non-UTF-8 sequences PathUnescape returns.
-fn path_unescape(s: &str) -> Option<Vec<u8>> {
+pub(super) fn path_unescape(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;

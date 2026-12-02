@@ -8,6 +8,8 @@ pub const MAX_REFERENCES: usize = 4096;
 pub const MAX_REFERENCE_BYTES: usize = 64 << 10;
 pub const MAX_BUNDLED_BYTES: i64 = 512 << 20;
 pub const MAX_OUTPUT_BYTES: i64 = 512 << 20;
+const IMAGE_PREFIX: &[u8] = b"<image href=\"";
+const FITTED_PREFIX: &[u8] = b"<img data-d2-image-fit=\"\" src=\"";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageMatch {
@@ -48,29 +50,22 @@ pub fn find_image_elements(
     options: Options,
     context: &impl Fn() -> Result<(), String>,
 ) -> Result<(Vec<ImageMatch>, Vec<String>), String> {
-    const PREFIX: &[u8] = b"<image href=\"";
     let mut matches = Vec::new();
     let mut hrefs = Vec::new();
     let mut unique = BTreeSet::new();
     let mut offset = 0;
     while offset < svg.len() {
         context()?;
-        let Some(relative) = svg[offset..]
-            .windows(PREFIX.len())
-            .position(|s| s == PREFIX)
-        else {
+        let Some(image) = next_image_reference(svg, offset) else {
             break;
         };
-        let start = offset + relative;
-        let href_start = start + PREFIX.len();
-        let Some(length) = svg[href_start..].iter().position(|b| *b == b'"') else {
-            break;
-        };
-        let href_end = href_start + length;
-        offset = href_end + 1;
-        if length == 0 {
-            continue;
-        }
+        offset = image.end;
+        let ImageMatch {
+            href_start,
+            href_end,
+            ..
+        } = image;
+        let length = href_end - href_start;
         let href = String::from_utf8_lossy(&svg[href_start..href_end]).into_owned();
         let decoded = decode_href(&href);
         if decoded
@@ -95,17 +90,43 @@ pub fn find_image_elements(
                 "image references exceed maximum of {MAX_REFERENCES}"
             ));
         }
-        matches.push(ImageMatch {
-            start,
-            end: offset,
-            href_start,
-            href_end,
-        });
+        matches.push(image);
         if unique.insert(href.clone()) {
             hrefs.push(href);
         }
     }
     Ok((matches, hrefs))
+}
+
+/// Leftmost nonempty capture of lib/svg.ImageReferencePattern.
+pub fn next_image_reference(svg: &[u8], mut offset: usize) -> Option<ImageMatch> {
+    while offset < svg.len() {
+        let (relative, prefix_len) = svg[offset..]
+            .windows(3)
+            .enumerate()
+            .filter(|(_, candidate)| *candidate == b"<im")
+            .find_map(|(index, _)| {
+                let tail = &svg[offset + index..];
+                [IMAGE_PREFIX, FITTED_PREFIX]
+                    .into_iter()
+                    .find(|prefix| tail.starts_with(prefix))
+                    .map(|prefix| (index, prefix.len()))
+            })?;
+        let start = offset + relative;
+        let href_start = start + prefix_len;
+        let length = svg[href_start..].iter().position(|b| *b == b'"')?;
+        let href_end = href_start + length;
+        offset = href_end + 1;
+        if length != 0 {
+            return Some(ImageMatch {
+                start,
+                end: offset,
+                href_start,
+                href_end,
+            });
+        }
+    }
+    None
 }
 
 /// bundleBudget.reserveBundled: failed reservations never consume bytes and
@@ -143,9 +164,25 @@ impl Budget {
 
 /// resolveReplacement's serialization/budget boundary, after Resource.DataURI.
 pub fn replacement(data_uri: &str, budget: &mut Budget) -> Result<Vec<u8>, String> {
-    let count = b"<image href=\"".len() + data_uri.len() + 1;
-    budget.reserve(count as i64)?;
+    budget.reserve(data_uri.len() as i64)?;
     Ok(format!("<image href=\"{data_uri}\"").into_bytes())
+}
+
+fn replacement_span<'a>(
+    svg: &[u8],
+    image: &ImageMatch,
+    replacement: &'a [u8],
+) -> (usize, usize, &'a [u8]) {
+    // The public replacement API takes an <image> prefix. For fitted
+    // browser images preserve their <img> prefix and splice only the URI.
+    if &svg[image.start..image.href_start] == FITTED_PREFIX
+        && let Some(uri) = replacement
+            .strip_prefix(IMAGE_PREFIX)
+            .and_then(|value| value.strip_suffix(b"\""))
+    {
+        return (image.href_start, image.href_end, uri);
+    }
+    (image.start, image.end, replacement)
 }
 
 /// applyReplacements: size/context errors return no partially assembled output.
@@ -166,7 +203,8 @@ pub fn apply_replacements(
         if let Some(replacement) =
             replacements.get(String::from_utf8_lossy(&svg[m.href_start..m.href_end]).as_ref())
         {
-            output_bytes += replacement.len() as i64 - (m.end - m.start) as i64;
+            let (start, end, replacement) = replacement_span(svg, m, replacement);
+            output_bytes += replacement.len() as i64 - (end - start) as i64;
             if output_bytes > max_output {
                 return Err(limit_error("bundled SVG output", output_bytes, max_output));
             }
@@ -182,9 +220,10 @@ pub fn apply_replacements(
         if let Some(replacement) =
             replacements.get(String::from_utf8_lossy(&svg[m.href_start..m.href_end]).as_ref())
         {
-            out.extend_from_slice(&svg[previous..m.start]);
+            let (start, end, replacement) = replacement_span(svg, m, replacement);
+            out.extend_from_slice(&svg[previous..start]);
             out.extend_from_slice(replacement);
-            previous = m.end;
+            previous = end;
         }
     }
     out.extend_from_slice(&svg[previous..]);

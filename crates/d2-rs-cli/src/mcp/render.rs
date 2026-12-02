@@ -247,8 +247,10 @@ fn draw(
     let _files = cli::LocalFilesScope::with_policy(server.files.clone());
     // d2cli/mcp_render.go: includeAppendix is ResolveForceAppendix.
     let include_appendix = config.force_appendix == Some(true);
-    let svg = |appendix| -> Result<Vec<u8>, String> {
-        let svg = d2_rs_render::render_d2svg_with_source_config(
+    let svg = |appendix,
+               image_size: Option<&d2_rs_render::SvgImageSize<'_>>|
+     -> Result<Vec<u8>, String> {
+        let svg = d2_rs_render::render_d2svg_with_image_size(
             &graph,
             &result,
             &labels,
@@ -256,6 +258,7 @@ fn draw(
             &options,
             sketch,
             source_config,
+            image_size,
         )?;
         let svg = if appendix {
             d2_rs_render::d2svg_append_appendix_with_source_config(
@@ -314,7 +317,9 @@ fn draw(
         }
         "svg" => {
             let (svg, errors) =
-                cli::imgbundler_cli::bundle(&source_args, true, &svg(include_appendix)?);
+                cli::imgbundler_cli::render_and_bundle(&source_args, true, |image_size| {
+                    svg(include_appendix, Some(image_size))
+                })?;
             if !errors.is_empty() {
                 // BundleWithResolver's error is already "failed to bundle images:".
                 // Go prefixes one "could not bundle images:".
@@ -334,7 +339,7 @@ fn draw(
     };
 
     if server.ui && format != "svg" {
-        let bundled = svg(format == "png" || include_appendix).and_then(|svg| {
+        let bundled = svg(format == "png" || include_appendix, None).and_then(|svg| {
             if svg.len() > PREVIEW_BYTES {
                 return Ok(None);
             }

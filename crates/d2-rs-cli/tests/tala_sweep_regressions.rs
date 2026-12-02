@@ -300,6 +300,30 @@ fn hierarchy_container_child_keeps_its_hierarchy_offset() {
 }
 
 #[test]
+fn nested_horizontal_fan_breaks_boundary_score_ties_in_declaration_order() {
+    // Pinned Go D2 v0.10.1, hierarchy/compound.go orderCompoundSlots:
+    // tied interface scores use the source order. Sketch gives the label
+    // "b" a wider box, so the later equivalent-branch pass cannot reorder it.
+    let svg = render_tala(
+        "vars: {d2-config: {sketch: true; theme: 201; pad: 0}}\n\
+         direction: right\n\
+         top2.start -> a\ntop2.start -> b\ntop2.start -> c\n\
+         a -> bottom.end\nb -> bottom.end\nc -> bottom.end\n",
+        "1",
+    );
+    let document = roxmltree::Document::parse(&svg).unwrap();
+    let label_y = ["a", "b", "c"].map(|label| {
+        document
+            .descendants()
+            .find(|node| node.has_tag_name("text") && node.text() == Some(label))
+            .unwrap()
+            .attribute("y")
+            .unwrap()
+    });
+    assert_eq!(label_y, ["38.5", "124.5", "210.5"]);
+}
+
+#[test]
 fn consumed_step_sequence_edges_stay_out_of_grid_scope_routing() {
     // The same removal holds when the step sequence lies in a cell of a
     // nested grid whose crossings are routed in the grid's own scope.

@@ -131,6 +131,7 @@ pub(crate) fn render_legend(
     theme: Option<&Theme>,
     defined: &mut BTreeSet<String>,
     share_themes: &[Theme],
+    image_size: Option<&super::shape_image::ImageSize<'_>>,
 ) -> Result<(), String> {
     if !has_items(diagram) {
         return Ok(());
@@ -223,6 +224,7 @@ pub(crate) fn render_legend(
             None,
             &[],
             None,
+            image_size,
         )?;
         write!(
             buf,

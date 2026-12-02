@@ -4,8 +4,14 @@
 
 use d2_rs_core::stable_sort::StableSort;
 
-/// D2 release implemented by this CLI, as reported by d2cli.Run.
-pub const CLI_VERSION: &str = "v0.10.1\n";
+/// Installed d2-rs release and its D2 compatibility version.
+pub fn version_line() -> String {
+    format!(
+        "v{} (d2 {})\n",
+        env!("CARGO_PKG_VERSION"),
+        d2_rs_render::D2_VERSION
+    )
+}
 
 #[derive(Clone)]
 struct Flag {
@@ -308,7 +314,7 @@ fn help_with(flags: &[Flag], values: &[String], program: &str) -> Vec<u8> {
     let text = flag_table(&visible);
     include!("command_line_help.rs")
         .replace("{program}", program)
-        .replace("{version}", CLI_VERSION.trim_end())
+        .replace("{version}", version_line().trim_end())
         .replace("{flags}", &text)
         .into_bytes()
 }
@@ -992,13 +998,13 @@ pub fn version_boundary(args: &[String]) -> Result<Boundary, String> {
         if positionals.len() > 1 {
             return Err(usage("version subcommand accepts no arguments"));
         }
-        return Ok(Boundary::Output(CLI_VERSION.as_bytes().to_vec()));
+        return Ok(Boundary::Output(version_line().into_bytes()));
     }
     if positionals.is_empty() {
         let version = flags.iter().position(|f| f.name == "version").unwrap();
         return Ok(Boundary::Output(
             if boolean(&values[version]) == Some(true) {
-                CLI_VERSION.as_bytes().to_vec()
+                version_line().into_bytes()
             } else {
                 help_with(&flags, &defaults, &program())
             },
@@ -1017,14 +1023,23 @@ mod tests {
     #[allow(unused_imports)]
     use super::*;
 
-    /// Historical version-dispatch cases retain their original expectation;
-    /// master help is independently captured from the pinned release oracle.
+    /// Compare Go's dispatch and help text while using the Rust product
+    /// identity in exactly the places Go reports its own release.
     #[cfg(feature = "oracle-fixtures")]
-    fn master_help(v090: &str) -> String {
-        if v090.contains("Usage:\n") {
-            d2_rs_testdata::oracle_fixture!("tests/fixtures/help-master-6a7b4837.txt").to_owned()
+    fn expected_identity_output(stdout: &str) -> String {
+        if stdout == format!("{}\n", d2_rs_render::D2_VERSION) {
+            version_line()
+        } else if stdout.contains("Usage:\n") {
+            d2_rs_testdata::oracle_fixture!("tests/fixtures/help-master-6a7b4837.txt")
+                .to_owned()
+                .replacen(
+                    &format!("{{program}} {}\nUsage:\n", d2_rs_render::D2_VERSION),
+                    &format!("{} {}\nUsage:\n", program(), version_line().trim_end()),
+                    1,
+                )
+                .replace("{program}", &program())
         } else {
-            v090.to_owned()
+            stdout.to_owned()
         }
     }
 
@@ -1054,10 +1069,7 @@ mod tests {
                     assert_eq!(row["exit"], 0, "{}", row["name"]);
                     assert_eq!(
                         String::from_utf8(bytes).unwrap(),
-                        // This dispatch fixture predates the v0.10.0 pin.
-                        master_help(row["stdout"].as_str().unwrap())
-                            .replace("{program}", &program())
-                            .replacen("v0.9.0\n", CLI_VERSION, 1),
+                        expected_identity_output(row["stdout"].as_str().unwrap()),
                         "{}",
                         row["name"]
                     );

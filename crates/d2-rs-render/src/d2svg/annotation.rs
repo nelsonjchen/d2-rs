@@ -517,7 +517,15 @@ fn annotation_marks(diagram: &TargetDiagram, cut: bool) -> Vec<Mark> {
         };
         let mut best = None;
         let mut best_score = f64::INFINITY;
-        for side in &notes[i].sides {
+        // d2target/annotation.go:242 treats an authored near side as the
+        // sole candidate. Braces keep their stroke-aligned fallback slots.
+        let position = a.position.as_str();
+        let sides = if !position.is_empty() && a.shape != BRACE {
+            std::slice::from_ref(&position)
+        } else {
+            notes[i].sides.as_slice()
+        };
+        for side in sides {
             let rect = note_box(&notes[i].anchor, side, w, h);
             let score = note_collisions(
                 diagram,
@@ -2032,6 +2040,22 @@ mod tests {
                 .to_owned()
         };
         assert_eq!(view(&whole), view(&none));
+    }
+
+    #[test]
+    fn authored_annotation_side_is_used_even_when_obstructed() {
+        let mut obstacle = shape("b", 0, serde_json::Value::Null);
+        obstacle["pos"]["y"] = json!(62);
+        let board = diagram(json!({
+            "shapes": [shape("a", 0, json!({
+                "shape": "cross", "position": "bottom-center", "label": "note",
+                "labelWidth": 40, "labelHeight": 20
+            })), obstacle],
+            "connections": []
+        }));
+        let marks = annotation_marks(&board, false);
+        let note = marks[0].label_box.unwrap();
+        assert!(note.top_left.y > 60.0);
     }
 
     #[test]

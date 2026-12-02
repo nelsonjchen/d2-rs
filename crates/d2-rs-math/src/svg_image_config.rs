@@ -677,6 +677,23 @@ fn webp_admitted(d: &[u8], c: Option<&CancellationToken>) -> Result<Config, Stri
     })
 }
 
+/// internal/rasterimage.Config admits animated containers and reads dimensions
+/// without decoding their pixels.
+pub fn raster_config(
+    d: &[u8],
+    format: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<Config, String> {
+    match format {
+        "png" => crate::png_first_frame::inspect_png_container(d)
+            .and_then(|_| png_decode_config(d, cancel)),
+        "jpeg" => jpeg_config(d, cancel),
+        "gif" => gif_config(d, cancel),
+        "webp" => webp_config(d, cancel),
+        _ => Err("unsupported raster format".into()),
+    }
+}
+
 /// Full static configuration admission for the four embedded raster formats.
 pub fn static_config(
     d: &[u8],

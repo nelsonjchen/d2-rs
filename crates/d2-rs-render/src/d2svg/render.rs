@@ -55,7 +55,8 @@ pub struct RenderOpts {
     pub custom_fonts: d2_rs_text::d2fonts::CustomFonts,
 }
 
-pub(crate) const VERSION: &str = "v0.10.1";
+/// Go D2 release recorded in compatible render outputs.
+pub const VERSION: &str = "v0.10.1";
 
 /// d2svg.RenderMultiboard.
 pub(crate) fn render_multiboard(
@@ -225,9 +226,17 @@ pub(crate) fn hash_base(s: &str, base: u32) -> String {
 
 /// d2svg.Render.
 pub(crate) fn render(diagram: &TargetDiagram, opts: &RenderOpts) -> Result<Vec<u8>, String> {
+    render_with_image_size(diagram, opts, None)
+}
+
+pub(super) fn render_with_image_size(
+    diagram: &TargetDiagram,
+    opts: &RenderOpts,
+    image_size: Option<&super::shape_image::ImageSize<'_>>,
+) -> Result<Vec<u8>, String> {
     super::paint_validation::links(diagram)?;
     super::target_validation::validate(diagram)?;
-    render_validated(diagram, opts)
+    render_board(diagram, opts, None, image_size)
 }
 
 pub(crate) fn render_validated(
@@ -241,6 +250,15 @@ pub(super) fn render_validated_with_icons(
     diagram: &TargetDiagram,
     opts: &RenderOpts,
     icon_schedules: Option<&super::animate::icon_timeline::Schedules<'_>>,
+) -> Result<Vec<u8>, String> {
+    render_board(diagram, opts, icon_schedules, None)
+}
+
+fn render_board(
+    diagram: &TargetDiagram,
+    opts: &RenderOpts,
+    icon_schedules: Option<&super::animate::icon_timeline::Schedules<'_>>,
+    image_size: Option<&super::shape_image::ImageSize<'_>>,
 ) -> Result<Vec<u8>, String> {
     super::paint_validation::validate(diagram, opts)?;
     let (tl, br) = diagram.go_bounding_box()?;
@@ -495,6 +513,7 @@ pub(super) fn render_validated_with_icons(
                     plan.map(|plan| plan.contours.as_slice()).unwrap_or(&[]),
                     (has_activations && super::sequence::overlay_caption(s, shapes, sketch))
                         .then_some(&mut captions),
+                    image_size,
                 )?;
                 if !label_mask.is_empty()
                     && let Some(offset) = shape_offset(s)
@@ -531,6 +550,7 @@ pub(super) fn render_validated_with_icons(
             inline_theme,
             &mut defined,
             &share_themes,
+            image_size,
         )?;
         buf += &legend_buf;
     }
@@ -2151,6 +2171,7 @@ pub(crate) fn draw_shape(
     residual: Option<&super::shared_stroke::ResidualBorder>,
     contours: &[Option<super::shared_stroke::ResidualBorder>],
     captions: Option<&mut String>,
+    image_size: Option<&super::shape_image::ImageSize<'_>>,
 ) -> Result<String, String> {
     let mut resolved = with_shape_gradient_angles(s);
     if s.sequence_role == "group"
@@ -2303,10 +2324,18 @@ pub(crate) fn draw_shape(
             el.fill.clone_from(&fill);
             el.stroke.clone_from(&stroke);
             el.style.clone_from(&style);
-            if icon_border_radius != 0 {
-                el.clip_path.clone_from(&icon_clip_path_id);
+            if s.image_fit.as_deref().is_some_and(|fit| !fit.is_empty())
+                || s.image_position
+                    .as_deref()
+                    .is_some_and(|position| !position.is_empty())
+            {
+                super::shape_image::append_fitted_image(w, el, s, &icon_clip_path_id, image_size)?;
+            } else {
+                if icon_border_radius != 0 {
+                    el.clip_path.clone_from(&icon_clip_path_id);
+                }
+                w.push_str(&el.render());
             }
-            w.push_str(&el.render());
         }
         "oval" => {
             if s.double_border {

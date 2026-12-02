@@ -41,6 +41,7 @@ import time
 import shutil
 
 import mapseed
+import mutation_sweep
 import pdfcanon
 import references
 
@@ -186,8 +187,11 @@ def validate_output(path, data, suffix):
     elif suffix == ".txt": data.decode("utf-8")
 
 
-def run(binary, source, options, timeout, directory, epoch=None, fixtures=None, map_seed=None):
+def run(binary, source, options, timeout, directory, epoch=None, fixtures=None, map_seed=None,
+        *, assets=None, exact_svg=False):
     global budget_used
+    for name, path in (assets or {}).items():
+        shutil.copyfile(path, directory / name)
     for name, content in (fixtures or {}).items():
         path = directory / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -241,18 +245,20 @@ def run(binary, source, options, timeout, directory, epoch=None, fixtures=None, 
         return data
     files, text_files, invalid = {}, {}, []
     for path in sorted(directory.rglob("*")):
-        if not path.is_file() or path in logs or path.relative_to(directory).as_posix() in (fixtures or {}) or path.name == "input.d2" and not command:
+        relative = path.relative_to(directory).as_posix()
+        if not path.is_file() or path in logs or relative in (fixtures or {}) or relative in (assets or {}) or path.name == "input.d2" and not command:
             continue
         data = path.read_bytes()
-        if process.returncode == 0 and path.name != "input.d2":
+        if (exact_svg or process.returncode == 0) and path.name != "input.d2":
             try: validate_output(path, data, path.suffix)
             except (ValueError, OSError, ET.ParseError, zipfile.BadZipFile, zlib.error) as error: invalid.append(f"{path.relative_to(directory)}: {error}")
         if path.suffix == ".svg":
-            data = normalize(data)
-            text_files[path.relative_to(directory).as_posix()] = data.decode(errors="replace")
+            if not exact_svg:
+                data = normalize(data)
+            text_files[relative] = data if exact_svg else data.decode(errors="replace")
         elif path.suffix == ".pdf":
             data = pdfcanon.canonical(data)  # fpdf Go map order and dates (scripts/pdfcanon.py)
-        files[path.relative_to(directory).as_posix()] = hashlib.sha256(data).hexdigest()
+        files[relative] = hashlib.sha256(data).hexdigest()
     output = log_bytes(logs[0])
     if process.returncode == 0 and "--stdout" in options and output:
         try: validate_output(logs[0], output, "." + fmt)
@@ -272,16 +278,23 @@ def usable(result):
                 or isinstance(code, int) and (code < 0 or b"panic:" in result.get("stderr", b"")))
 
 
-def job_identity(source, options, fixtures):
+def job_identity(source, options, fixtures, asset_hashes=None):
     extra = [f"fixtures={json.dumps(fixtures, sort_keys=True)}"] if fixtures else []
+    if asset_hashes:
+        extra.append(f"assets={json.dumps(asset_hashes, sort_keys=True)}")
     return mapseed.identity(source, [*options, *extra])
 
 
 def compare(job, args, resolve_mapseed=True):
     name, source, mutation, options, *extra = job
     fixtures = extra[0] if extra else {}
+    assets = extra[1] if len(extra) > 1 else {}
+    asset_hashes = {name: references.digest(path) for name, path in assets.items()}
+    exact_svg = getattr(args, "mutation_sweep", False)
     row = {"input": name, "mutation": mutation, "options": options,
            "source_sha256": hashlib.sha256(source.encode()).hexdigest()}
+    if asset_hashes:
+        row["assets"] = asset_hashes
     if budget_exhausted.is_set(): return dict(row, outcome="budget-exceeded")
     epoch = getattr(args, "epoch", None)
     render_timeout = getattr(args, "render_timeout", max(getattr(args, "png_timeout", args.timeout), getattr(args, "tala_timeout", args.timeout)))
@@ -289,22 +302,23 @@ def compare(job, args, resolve_mapseed=True):
     if getattr(args, "baseline_matrix", False):
         timeout = args.png_timeout if "--png" in options else args.tala_timeout if "--layout=tala" in options else args.timeout
     registry = getattr(args, "mapseed_registry_entries", None)
-    known = bool(registry and registry.known(job_identity(source, options, fixtures)))
+    known = bool(registry and registry.known(job_identity(source, options, fixtures, asset_hashes)))
     resolution = None
     with tempfile.TemporaryDirectory(prefix="d2-diff-") as temp:
         # Identical paths, clean filesystem for each process, including fmt.
         directory = Path(temp) / "run"
         directory.mkdir()
-        go = run(args.go, source, options, timeout, directory, epoch, fixtures)
+        go = run(args.go, source, options, timeout, directory, epoch, fixtures, assets=assets, exact_svg=exact_svg)
         shutil.rmtree(directory); directory.mkdir()
-        rust = run(args.rust, source, options, timeout, directory, epoch, fixtures)
+        rust = run(args.rust, source, options, timeout, directory, epoch, fixtures, assets=assets, exact_svg=exact_svg)
         scored = usable(go) and usable(rust) and not budget_exhausted.is_set()
         if resolve_mapseed and scored and (go != rust or known):
             oracle = getattr(args, "mapseed_oracle", None)
 
             def seeded(seed):
                 shutil.rmtree(directory); directory.mkdir()
-                return run(oracle.path, source, options, timeout, directory, epoch, fixtures, seed)
+                return run(oracle.path, source, options, timeout, directory, epoch, fixtures, seed,
+                           assets=assets, exact_svg=exact_svg)
             resolution = mapseed.resolve([go], [rust], seeded, oracle,
                                          getattr(args, "mapseed_seeds", mapseed.DEFAULT_SEEDS), known, usable)
     row["go"], row["rust"] = ({key: value.decode(errors="backslashreplace") if isinstance(value, bytes) else value
@@ -339,8 +353,13 @@ def compare(job, args, resolve_mapseed=True):
             row["cluster"] = "output inventory" if g.keys() != r.keys() else "file bytes: " + ("fmt" if "fmt" in options else format_of(options))
         if row["cluster"] == "file bytes: svg":
             for path, left in go.get("text_files", {}).items():
-                right = rust.get("text_files", {}).get(path, "")
+                right = rust.get("text_files", {}).get(path, b"" if exact_svg else "")
                 if left == right: continue
+                if exact_svg:
+                    label, difference = mutation_sweep.svg_difference(left, right)
+                    row["first_difference"] = {"file": path, **difference}
+                    row["cluster"] = f"svg: {label}"
+                    break
                 a, b = left.splitlines(), right.splitlines()
                 i = next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
                 row["first_difference"] = {"file": path, "line": i + 1, "go": a[i][:500] if i < len(a) else "", "rust": b[i][:500] if i < len(b) else ""}
@@ -940,14 +959,18 @@ def main():
     p.add_argument("--language-matrix", action="store_true", help="run the independent language mutation queue")
     p.add_argument("--rendering-matrix", action="store_true", help="seeded rendering families and theme cross-product")
     p.add_argument("--rendering-detail-matrix", action="store_true", help="seeded shape, style and text combinations")
+    p.add_argument("--mutation-sweep", action="store_true",
+                   help="paired original and mutated e2e, example, and test scripts across all engines (exact SVG)")
     p.add_argument("--minimize-seconds", type=float, default=15)
     p.add_argument("--minimize", type=int, default=8, help="maximum clusters to minimize with at most 40 attempts each")
     mapseed.add_arguments(p, "seedable-map Go oracle; with --epoch a clock+mapseed build is required "
                              "(default without --epoch: the --go path plus -mapseed)")
     args = p.parse_args()
     if min(args.cap, args.jobs, args.timeout, args.render_timeout, args.tala_timeout, args.png_timeout) <= 0 or args.minimize < 0: p.error("budgets must be positive")
-    if sum((args.expanded_matrix, args.baseline_matrix, args.language_matrix, args.rendering_matrix, args.rendering_detail_matrix)) > 1: p.error("matrix modes are mutually exclusive")
-    if not args.baseline_matrix and args.epoch is None: p.error("wide matrix requires --epoch and a clock oracle (build-cli-clock-oracle.py)")
+    if sum((args.expanded_matrix, args.baseline_matrix, args.language_matrix, args.rendering_matrix,
+            args.rendering_detail_matrix, args.mutation_sweep)) > 1: p.error("matrix modes are mutually exclusive")
+    if not (args.baseline_matrix or args.mutation_sweep) and args.epoch is None: p.error("wide matrix requires --epoch and a clock oracle (build-cli-clock-oracle.py)")
+    if args.mutation_sweep and args.record_mapseed: p.error("the mutation sweep does not write the map-seed registry")
     if args.epoch is not None and not 0 <= args.epoch <= 253402300799: p.error("invalid epoch")
     args.go, args.rust = args.go.resolve(), args.rust.resolve()
     references.verify_source()
@@ -980,7 +1003,8 @@ def main():
     option_rng = random.Random(args.seed ^ 0xD2)
     corpus = list(inputs()); rng.shuffle(corpus)
     jobs = []
-    for cycle in range(0 if args.expanded_matrix or args.language_matrix or args.rendering_matrix or args.rendering_detail_matrix else 24):
+    for cycle in range(0 if (args.expanded_matrix or args.language_matrix or args.rendering_matrix
+                             or args.rendering_detail_matrix or args.mutation_sweep) else 24):
         for name, source in corpus:
             mutated, kind = mutate(source, rng, args.legacy_mutations)
             for text, mutation in ((source, "original"), (mutated, kind)):
@@ -999,8 +1023,12 @@ def main():
     if args.language_matrix: jobs = list(language_jobs(args.seed, args.cap))
     if args.rendering_matrix: jobs = list(rendering_jobs(args.seed, args.cap))
     if args.rendering_detail_matrix: jobs = list(rendering_detail_jobs(args.seed, args.cap))
-    if not args.language_matrix: jobs += fixed_jobs(not args.baseline_matrix)
-    if not (args.baseline_matrix or args.language_matrix or args.rendering_matrix or args.rendering_detail_matrix):
+    if args.mutation_sweep:
+        corpus = list(mutation_sweep.corpus(inputs()))
+        jobs = list(mutation_sweep.jobs(corpus, args.seed, args.cap))
+    if not (args.language_matrix or args.mutation_sweep): jobs += fixed_jobs(not args.baseline_matrix)
+    if not (args.baseline_matrix or args.language_matrix or args.rendering_matrix
+            or args.rendering_detail_matrix or args.mutation_sweep):
         # Every original corpus input, plus sampled mutations and witnesses.
         command_sources = dict((source, name) for name, source in corpus)
         command_sources.update((source, name) for name, source, _, _ in jobs)
@@ -1029,7 +1057,8 @@ def main():
     clusters = collections.Counter(cluster_label(row) for row in rows if row["outcome"] in DIFFERING)
     witnesses = []
     for label, _ in clusters.most_common(args.minimize):
-        row = next(row for row in rows if row["outcome"] in DIFFERING and cluster_label(row) == label)
+        row, job = next((row, job) for row, job in zip(rows, jobs)
+                        if row["outcome"] in DIFFERING and cluster_label(row) == label)
         cluster = row["cluster"]
         source = row["source"]
         lines = source.splitlines(keepends=True)
@@ -1045,7 +1074,7 @@ def main():
                 candidate = lines[:i] + lines[i + width:]
                 # Without map-seed resampling: the witness reproduces the same
                 # stock Go difference; its own row keeps the classification.
-                result = compare((row["input"], "".join(candidate), "minimized", row["options"], row.get("fixtures", {})), args,
+                result = compare((row["input"], "".join(candidate), "minimized", *job[3:]), args,
                                  resolve_mapseed=False)
                 attempts += 1
                 if result.get("cluster") == cluster and result["outcome"] == "mismatch":
@@ -1054,11 +1083,13 @@ def main():
             if not changed: width //= 2
         witnesses.append({"cluster": label, "input": row["input"], "options": row["options"],
                           "source": "".join(lines), "fixtures": row.get("fixtures", {}), "attempts": attempts})
+        if "assets" in row:
+            witnesses[-1]["assets"] = row["assets"]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report = {"budget_bytes": BUDGET, "file_limit_bytes": FILE_LIMIT, "captured_bytes": budget_used,
               "seed": args.seed, "corpus_size": len(corpus), "clock": args.epoch, "provenance": identity,
               "summary": summary, "families": families, "expanded_matrix": args.expanded_matrix,
-              "rendering_detail_matrix": args.rendering_detail_matrix,
+              "rendering_detail_matrix": args.rendering_detail_matrix, "mutation_sweep": args.mutation_sweep,
               "clusters": clusters.most_common(), "witnesses": witnesses, "rows": rows}
     encoded = json.dumps(report, ensure_ascii=False, indent=1) + "\n"
     if len(encoded.encode()) > FILE_LIMIT or budget_used + len(encoded.encode()) > BUDGET:

@@ -2865,7 +2865,7 @@ fn build_nested_hierarchy_candidate(
     let mut candidate = incumbent.value.graph.clone();
     candidate.detach_hierarchy_storage();
     let mut headers = Vec::new();
-    if !super::nested::place_nested(&mut candidate, &mut headers)
+    if !super::nested::place_nested(input, &mut candidate, &mut headers)
         .map_err(|error| LayoutError::EngineValidation(error.to_string()))?
     {
         return Ok(None);

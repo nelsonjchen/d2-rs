@@ -29,6 +29,8 @@ pub use target::d2svg::append_cli_appendix as append_d2svg_target_appendix;
 /// Direct d2svg document options. Mode dispatch is provided by
 /// d2-rs-isometric::svg; this crate also exposes the flat-only primitive.
 pub use target::d2svg::render::RenderOpts as SvgRenderOptions;
+pub use target::d2svg::render::VERSION as D2_VERSION;
+pub use target::d2svg::shape_image::ImageSize as SvgImageSize;
 pub use translation::{ShapeTranslation, TranslationEasing, TranslationKeyframe};
 
 /// d2svg.ThemeCSS, including direct light and dark override admission.
@@ -722,7 +724,7 @@ fn is_nested_sequence_grid_descendant(graph: &Graph, node_id: NodeId) -> bool {
 /// source style or theme override is applied. Keeping the result as a theme
 /// code lets the renderer's existing palette/override machinery resolve the
 /// actual color without changing caller-visible style semantics.
-fn default_node_fill(graph: &Graph, node_id: NodeId) -> &'static str {
+fn default_node_fill(graph: &Graph, node_id: NodeId, sequence_group: bool) -> &'static str {
     let Some(node) = graph.node(node_id) else {
         return "N7";
     };
@@ -739,7 +741,7 @@ fn default_node_fill(graph: &Graph, node_id: NodeId) -> &'static str {
     if has_sequence_note_fill(graph, node_id) {
         return "N7";
     }
-    if is_sequence_group_like(graph, node_id) {
+    if sequence_group {
         return "N5";
     }
     if node
@@ -1937,6 +1939,10 @@ fn sequence_actor_ids(graph: &Graph, scope: Option<NodeId>) -> Vec<NodeId> {
 }
 
 fn is_sequence_group_like(graph: &Graph, id: NodeId) -> bool {
+    is_sequence_group_in_graph(graph, id, None)
+}
+
+fn is_sequence_group_in_graph(graph: &Graph, id: NodeId, layout: Option<&LayoutResult>) -> bool {
     if !graph.root_sequence_diagram && outer_sequence_scope(graph, id).is_none() {
         return false;
     }
@@ -1948,7 +1954,17 @@ fn is_sequence_group_like(graph: &Graph, id: NodeId) -> bool {
     // Each actor then gets a lifeline, which keeps IsSequenceDiagramGroup
     // false even after InjectNested restores the inner messages. Lifelines
     // live outside Graph.edges here, so use that same extracted inventory.
-    let actor_candidate = graph.node(id).is_some_and(|node| node.parent == scope);
+    let direct_grid = graph.node(id).is_some_and(|node| {
+        node.parent == scope && (node.grid_rows.is_some() || node.grid_columns.is_some())
+    });
+    // The exporter sees injected grid children. If the placeholder was a
+    // group and acquired no lifeline, those children can now make it stop
+    // satisfying Object.IsSequenceDiagramGroup (d2graph/seqdiagram.go:112).
+    if direct_grid && layout.is_some_and(|r| r.sequence_lifelines.iter().any(|l| l.actor == id)) {
+        return false;
+    }
+    let actor_candidate = graph.node(id).is_some_and(|node| node.parent == scope)
+        && !(direct_grid && layout.is_some());
     let live_object = |object| {
         // Only direct actors acquire a lifeline. Other descendants use the
         // post-reinjection reference inventory, just like the Go exporter.
@@ -2014,7 +2030,9 @@ fn is_sequence_group_like(graph: &Graph, id: NodeId) -> bool {
                             && candidate.external_id.rsplit('.').next() == Some(name)
                     })
                 });
-            actor_proxy || contains_reference_edge(child) || is_sequence_group_like(graph, child)
+            actor_proxy
+                || contains_reference_edge(child)
+                || is_sequence_group_in_graph(graph, child, layout)
         })
 }
 
@@ -4256,7 +4274,11 @@ fn target_hash_shape_for_stage(
     } else {
         labels.get(&id).cloned().unwrap_or_default()
     };
-    let sequence_group = is_sequence_group_like(graph, id);
+    let sequence_group = is_sequence_group_in_graph(
+        graph,
+        id,
+        (stage == TargetShapeStage::LaidOut).then_some(result),
+    );
     // Export the resolved source pointer independently of label text. Layout
     // can assign it to a blank actor, group, note or container. Unmeasured
     // legend compilation has not published any position pointer yet.
@@ -4294,7 +4316,7 @@ fn target_hash_shape_for_stage(
         // applyStyles makes text transparent. Other shapes keep GetFill's
         // ordered sequence/group/span rules before ordinary shape defaults.
         ShapeKind::Text => "transparent".to_owned(),
-        _ => default_node_fill(graph, id).to_owned(),
+        _ => default_node_fill(graph, id, sequence_group).to_owned(),
     });
     let stroke = style.stroke.unwrap_or_else(|| {
         if matches!(node.shape, ShapeKind::Text | ShapeKind::Code) {
@@ -5490,6 +5512,30 @@ pub fn render_d2svg_with_source_config(
     sketch: bool,
     source_render_config: SourceRenderConfig,
 ) -> Result<Vec<u8>, String> {
+    render_d2svg_with_image_size(
+        graph,
+        result,
+        labels,
+        styles,
+        options,
+        sketch,
+        source_render_config,
+        None,
+    )
+}
+
+/// Render a source board with an optional intrinsic image size lookup.
+#[allow(clippy::too_many_arguments)]
+pub fn render_d2svg_with_image_size(
+    graph: &Graph,
+    result: &LayoutResult,
+    labels: &BTreeMap<NodeId, String>,
+    styles: &BTreeMap<NodeId, SourceNodeStyle>,
+    options: &RenderOptions,
+    sketch: bool,
+    source_render_config: SourceRenderConfig,
+    image_size: Option<&SvgImageSize<'_>>,
+) -> Result<Vec<u8>, String> {
     let diagram = target::from_graph::export(
         graph,
         result,
@@ -5499,7 +5545,7 @@ pub fn render_d2svg_with_source_config(
         sketch,
         source_render_config,
     )?;
-    target::d2svg::render_cli_target(&diagram, options, sketch)
+    target::d2svg::render_cli_target_with_image_size(&diagram, options, sketch, image_size)
 }
 
 /// d2cli's `--force-appendix` for a d2svg board: appendix.Append.
@@ -6209,7 +6255,7 @@ mod tests {
         assert!(super::is_nested_sequence_grid_descendant(&graph, cell));
         assert!(!super::is_sequence_note_like(&graph, cell));
         assert!(super::has_sequence_note_fill(&graph, cell));
-        assert_eq!(super::default_node_fill(&graph, cell), "N7");
+        assert_eq!(super::default_node_fill(&graph, cell, false), "N7");
         assert!(!super::is_sequence_span_like(&graph, cell));
         assert_eq!(
             super::target_shape_for_node(&graph, cell),
@@ -6229,12 +6275,12 @@ mod tests {
             ..Node::new("actor.note", Size::default())
         });
         let isolated = graph.add_node(Node::new("isolated", Size::default()));
-        assert_eq!(super::default_node_fill(&graph, isolated), "N7");
+        assert_eq!(super::default_node_fill(&graph, isolated, false), "N7");
         assert_eq!(
             super::target_shape_for_node(&graph, isolated),
             Some(ShapeKind::Rectangle)
         );
-        assert_eq!(super::default_node_fill(&graph, note), "N7");
+        assert_eq!(super::default_node_fill(&graph, note, false), "N7");
         assert_eq!(
             super::target_shape_for_node(&graph, note),
             Some(ShapeKind::Page)
@@ -6849,7 +6895,7 @@ mod sequence_group_reference_contract {
             {
                 let fill = row["group_fills"][&node.external_id].as_str().unwrap();
                 assert_eq!(
-                    super::default_node_fill(&graph, id),
+                    super::default_node_fill(&graph, id, true),
                     fill,
                     "{} {}",
                     row["name"],

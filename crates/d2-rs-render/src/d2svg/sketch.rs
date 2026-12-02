@@ -1275,6 +1275,7 @@ mod tests {
                     None,
                     &[],
                     None,
+                    None,
                 )
                 .unwrap();
                 assert!(
@@ -1301,6 +1302,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
             None,
         )
         .unwrap();

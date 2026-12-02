@@ -653,7 +653,7 @@ impl Server {
                         "completionProvider": { "triggerCharacters": [".", ":"] },
                         "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": false } },
                     },
-                    "serverInfo": { "name": "d2", "version": command_line::CLI_VERSION.trim_end() },
+                    "serverInfo": { "name": "d2", "version": d2_rs_render::D2_VERSION },
                 }))
             }
             _ if !self.initialized => Err(rpc_error(-32002, "server not initialized")),

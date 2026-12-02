@@ -264,6 +264,9 @@ pub fn apply_projection_locals(
                 point.x += delta.x;
                 point.y += delta.y;
             }
+            if let Some(&kind) = local.route_curves.get(&edge_id) {
+                result.route_curves.insert(edge_id, kind);
+            }
             result.routes.insert(edge_id, route);
         }
         for (edge_id, label) in local.edge_labels {
@@ -598,41 +601,47 @@ fn layout_inner(
     cancellation: Option<&CancellationToken>,
 ) -> Result<LayoutResult, LayoutError> {
     validate(graph)?;
-    if graph.is_sequence_v2(root_node) {
-        return super::sequence2::layout_scope(graph, options, root_node, cancellation);
-    }
-    if layout_nested_actors {
+    let sequence_v2 = graph.is_sequence_v2(root_node);
+    if layout_nested_actors
+        && graph.nodes().any(|(id, node)| {
+            Some(id) != root_node
+                && (graph.is_sequence_diagram(id)
+                    || node.grid_rows.is_some()
+                    || node.grid_columns.is_some())
+        })
+    {
         // LayoutNested walks through ordinary actors to extract special
         // descendants before the enclosing sequence partitions notes/spans.
         // Sequence roots remain as placeholders after their contents are
         // extracted, so the outer sequence still validates them as actors.
-        // Direct grid actors already have their own extraction below.
-        let mut queue = graph
-            .nodes()
-            .filter_map(|(id, node)| (node.parent == root_node).then_some(id))
-            .collect::<Vec<_>>();
+        // Go's LayoutNested fits grid placeholders before dispatching sequence
+        // v2 (d2layouts.go:231–314). Legacy grid actors have their own
+        // extraction below, after legacy actor selection.
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        for (id, node) in graph.nodes() {
+            children.entry(node.parent).or_default().push(id);
+        }
+        let mut queue = children.remove(&root_node).unwrap_or_default();
         let mut roots = Vec::new();
         let mut cursor = 0;
         while let Some(&id) = queue.get(cursor) {
             cursor += 1;
             let node = graph.node(id).expect("sequence descendant");
-            if graph.is_sequence_diagram(id) {
-                if has_direct_child(graph, id) {
+            let sequence = graph.is_sequence_diagram(id);
+            let grid = node.grid_rows.is_some() || node.grid_columns.is_some();
+            let descendants = children.remove(&Some(id)).unwrap_or_default();
+            if sequence || grid {
+                if !descendants.is_empty()
+                    && (sequence
+                        || sequence_v2
+                        || node.parent != root_node
+                        || is_sequence_group(graph, id, root_node))
+                {
                     roots.push(id);
                 }
-                continue;
+            } else {
+                queue.extend(descendants);
             }
-            if node.grid_rows.is_some() || node.grid_columns.is_some() {
-                if node.parent != root_node && has_direct_child(graph, id) {
-                    roots.push(id);
-                }
-                continue;
-            }
-            queue.extend(
-                graph
-                    .nodes()
-                    .filter_map(|(child, node)| (node.parent == Some(id)).then_some(child)),
-            );
         }
         if !roots.is_empty() {
             let locals =
@@ -685,6 +694,9 @@ fn layout_inner(
             .map_err(super::LayoutDispatchError::into_core_error)?;
             return Ok(result);
         }
+    }
+    if sequence_v2 {
+        return super::sequence2::layout_scope(graph, options, root_node, cancellation);
     }
     // Sequence layout does not run a seed race. Nested ordinary actor graphs
     // pass the original options and graph data to their actual core engine.

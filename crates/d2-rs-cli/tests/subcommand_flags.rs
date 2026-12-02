@@ -20,6 +20,40 @@ fn d2(directory: &Path, env: &[(&str, &str)], args: &[&str]) -> std::process::Ou
 }
 
 #[test]
+fn svg_fits_local_images_and_leaves_unbundled_remote_images_to_the_viewer() {
+    // d2svg/shape_image.go: size-known images use a clipped SVG viewport.
+    // With remote bundling disabled the source remains a browser image.
+    let root = std::env::temp_dir().join(format!("d2-svg-fit-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("art.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"/>"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("input.d2"),
+        r#"
+local: {shape: image {src: ./art.svg; fit: cover; position: bottom-right}; width: 24; height: 24}
+remote: {shape: image {src: "https://example.invalid/photo.svg?a=1&b=2"; fit: none; position: top-left}}
+"#,
+    ).unwrap();
+    let result = d2(
+        &root,
+        &[],
+        &["--bundle=false", "--layout=dagre", "input.d2", "-"],
+    );
+    fs::remove_dir_all(&root).unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let svg = String::from_utf8(result.stdout).unwrap();
+    assert!(svg.contains("overflow=\"hidden\"><image href=\"data:image/svg+xml"));
+    assert!(svg.contains("transform=\"matrix(3 0 0 3 -12 0)\""));
+    assert!(svg.contains(
+        r#"<img data-d2-image-fit="" src="https://example.invalid/photo.svg?a=1&amp;b=2""#
+    ));
+    assert!(svg.contains("object-fit:none;object-position:0% 0%"));
+}
+
+#[test]
 fn play_reads_theme_and_sketch_from_flags_or_environment() {
     // d2cli/play.go: GetInt64("theme")/GetBool("sketch") see explicit flags
     // first, then xmain's environment defaults; source config is not read.

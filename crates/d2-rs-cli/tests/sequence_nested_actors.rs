@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Sequence diagrams whose actors hold nested diagrams or message-less spans.
-//! Every expected value is taken from the D2 v0.10.1 release CLI on arm64
-//! for the same input.
+//! Expected values come from the D2 v0.10.1 release CLI for the same input.
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
@@ -63,6 +62,42 @@ fn grid_actor_keeps_the_nested_dagre_edge_curve() {
             "M 64 666 L 311 666",
         ]
     );
+}
+
+#[test]
+fn sequence_grids_are_fitted_before_placement_and_restored_for_export() {
+    // Pinned Go v0.10.1 amd64. LayoutNested extracts the v2 actor's grid and
+    // the legacy message group's grid before placement. The legacy group's
+    // injected cells make it render as a regular sequence shape afterward.
+    let cases = [
+        (
+            "shape: sequence-diagram\nclient -> api: request\n\
+             grid: {grid-columns: 2; grid-gap: 7; a -> b; c; d}\n",
+            "d2-2413401458 d2-svg",
+        ),
+        (
+            "shape: sequence_diagram\na; b; c\na -> b\n\
+             grid: {grid-columns: 2; grid-gap: 7; a -> b; c; d}\n",
+            "d2-2483363076 d2-svg",
+        ),
+    ];
+    for engine in ["dagre", "elk", "tala"] {
+        for (source, class) in cases {
+            let output = run(engine, source);
+            assert!(
+                output.status.success(),
+                "{engine}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let svg = String::from_utf8(output.stdout).unwrap();
+            let svg = roxmltree::Document::parse(&svg).unwrap();
+            assert!(
+                svg.descendants()
+                    .any(|node| node.has_tag_name("svg") && node.attribute("class") == Some(class)),
+                "{engine}: {source}"
+            );
+        }
+    }
 }
 
 /// `e.a.b.e` inside the grid actor resolves to the top-level actor `a`, so

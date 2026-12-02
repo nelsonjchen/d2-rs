@@ -9,8 +9,9 @@ code, stdout and stderr exactly. Three normalizations only: elapsed durations
 in success lines; the program path (Rust runs under Go's basename so help
 text and argv[0] spell the same); and each binary's own reported version,
 where it is the whole of stdout (`version`, `--version`) or the help header,
-since d2-rs reports its release where Go reports D2's. Output metadata such
-as data-d2-version is compared unchanged. Stdin carries a small diagram.
+since d2-rs reports its release and D2 compatibility version where Go reports
+D2's release. Output metadata such as data-d2-version is compared unchanged.
+Stdin carries a small diagram.
 
 Image-asset policy cases need no external network: a loopback HTTP server
 (substituted for {PORT} in FILES) serves one SVG and a 404, and the other
@@ -109,6 +110,8 @@ CASES = [
     "np.d2 o.svg", "np.d2 o.png", "--bundle=false ok.d2 o.svg", "ok.d2 o.png",
 ]
 DURATION = re.compile(r" in [0-9.]+(?:ns|µs|us|ms|s|m[0-9.]+s|h[0-9hms.]+)$", re.MULTILINE)
+PRODUCT_IDENTITY = {"version": "version", "--version": "version", "-v": "version",
+                    "": "help", "--help": "help", "-h": "help"}
 
 
 class AssetHandler(http.server.BaseHTTPRequestHandler):
@@ -128,12 +131,14 @@ class AssetHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def normalize_version(stdout, version):
-    """Replace a binary's own version where the CLI reports it, nowhere else."""
-    if stdout == version + "\n":
+def normalize_product_identity(stdout, version, identity):
+    """Compare version dispatch and help content independently of the version line."""
+    if identity == "version" and stdout == version + "\n":
         return "VERSION\n"
-    # Help starts "<argv[0] basename> <version>", then "Usage:".
-    return re.sub(r"\A(\S+) " + re.escape(version) + r"\nUsage:\n", r"\1 VERSION\nUsage:\n", stdout, count=1)
+    if identity == "help":
+        return re.sub(r"\A(\S+) " + re.escape(version) + r"\nUsage:\n",
+                      r"\1 VERSION\nUsage:\n", stdout, count=1)
+    return stdout
 
 
 def run(binary, case, directory, epoch=None, map_seed=None):
@@ -207,8 +212,10 @@ def main():
             (directory / "ok.svg").write_text(SVG_ASSET)
             (directory / "dir.svg").mkdir()
             result = run(binary, case, directory, args.epoch, map_seed)
-            if "stdout" in result:
-                result["stdout"] = normalize_version(result["stdout"], versions[name if map_seed is None else "go-mapseed"])
+            if result.get("exit") == 0 and case in PRODUCT_IDENTITY:
+                version = versions[name if map_seed is None else "go-mapseed"]
+                result["stdout"] = normalize_product_identity(
+                    result["stdout"], version, PRODUCT_IDENTITY[case])
             # The scratch directory name differs per engine; compare it as one token.
             for key in ("stdout", "stderr"):
                 if key in result:
@@ -242,6 +249,8 @@ def main():
             results = {name: capture(name, binary, case) for name, binary in (("go", oracle), ("rust", program))}
             known = registry.known(mapseed.identity(case, ["cli-diff-scoreboard"]))
             row = {"args": case, "outcome": "match" if results["go"] == results["rust"] else "mismatch"}
+            if case in PRODUCT_IDENTITY:
+                row["product_identity"] = PRODUCT_IDENTITY[case]
             if (row["outcome"] == "mismatch" or known) and results["go"].get("exit") != "timeout":
                 resolution = mapseed.resolve(
                     [results["go"]], [results["rust"]],
@@ -263,6 +272,7 @@ def main():
     summary.setdefault("mismatch", 0)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps({"go": str(oracle), "rust": str(rust),
+                                 "product_versions": versions,
                                  "go_sha256": hashlib.sha256(oracle.read_bytes()).hexdigest(),
                                  "rust_sha256": hashlib.sha256(rust.read_bytes()).hexdigest(),
                                  "clock": {"epoch_seconds": args.epoch, "timezone": "UTC"} if args.epoch is not None else None,

@@ -8113,12 +8113,12 @@ fn lower_graph_in_class_context(
     if legend_board.is_none() {
         graph.legend = lower_legend(compiler, root)?;
     }
-    finish_annotations(&mut graph, measurer);
+    finish_annotations(&mut graph, measurer, theme_mono);
     compiler.graph_check()?;
     Ok((graph, labels, styles))
 }
 
-fn finish_annotations(graph: &mut Graph, measurer: &dyn GraphMeasurer) {
+fn finish_annotations(graph: &mut Graph, measurer: &dyn GraphMeasurer, theme_mono: bool) {
     if let Some(label) = graph
         .root_annotation
         .as_ref()
@@ -8134,16 +8134,16 @@ fn finish_annotations(graph: &mut Graph, measurer: &dyn GraphMeasurer) {
         }
     }
     if let Some(annotation) = graph.root_annotation.as_mut() {
-        measure_annotation(annotation, 24, measurer);
+        measure_annotation(annotation, 24, measurer, theme_mono);
     }
     let node_ids = graph.node_annotations.keys().copied().collect::<Vec<_>>();
     for id in node_ids {
         if let Some(annotation) = graph.node_annotations.get_mut(&id) {
-            measure_annotation(annotation, 16, measurer);
+            measure_annotation(annotation, 16, measurer, theme_mono);
         }
     }
     for annotation in graph.edge_annotations.iter_mut().flatten() {
-        measure_annotation(annotation, 16, measurer);
+        measure_annotation(annotation, 16, measurer, theme_mono);
     }
 }
 
@@ -8231,12 +8231,18 @@ fn measure_annotation(
     annotation: &mut d2_rs_core::GraphAnnotation,
     font_size: u32,
     measurer: &dyn GraphMeasurer,
+    theme_mono: bool,
 ) {
-    let text = annotation.markdown().to_owned();
+    let text = annotation.markdown();
     if text.is_empty() {
         return;
     }
-    let size = measurer.measure_markdown_label_at_size(&text, font_size);
+    // d2graph.SetDimensions selects Source Code Pro before measuring notes.
+    let size = if theme_mono {
+        measurer.measure_mono_styled_markdown_label_at_size(text, font_size, false, false)
+    } else {
+        measurer.measure_markdown_label_at_size(text, font_size)
+    };
     if size.width.is_finite() && size.height.is_finite() {
         annotation.label_width = Some(size.width.round() as i64);
         annotation.label_height = Some(size.height.round() as i64);

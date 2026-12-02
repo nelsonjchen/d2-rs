@@ -4,10 +4,107 @@
 use super::*;
 use d2_rs_cli::imgbundler::{self, Budget, Options};
 
+/// Resolve fitted-image metadata during SVG rendering, then reuse loaded
+/// sources for the bundling pass. Plain images follow the existing batch path.
+pub(super) fn render_and_bundle(
+    source_args: &[String],
+    include_remote: bool,
+    render: impl FnOnce(&d2_rs_render::SvgImageSize<'_>) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<u8>, Vec<(String, String)>), String> {
+    let source = std::cell::OnceCell::new();
+    let assets = std::cell::RefCell::new(FittedAssets::default());
+    let svg = render(&|href| {
+        if href
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+            || !include_remote && imgbundler_remote_reference(href)
+        {
+            return None;
+        }
+        let mut assets = assets.borrow_mut();
+        if let Some((size, _)) = assets.loaded.get(href) {
+            return *size;
+        }
+        if assets.loaded.len() >= imgbundler::MAX_REFERENCES {
+            return None;
+        }
+        let (base, policy) =
+            source.get_or_init(|| (raster_asset::resolver_base(source_args), local_files()));
+        let (size, asset) = match raster_asset::resolve_reference(href, base, policy) {
+            Ok(raster_asset::Outcome::Data(asset)) => {
+                let bytes = asset.bytes.len() as i64;
+                if assets.encoded + bytes > imgbundler::MAX_BUNDLED_BYTES {
+                    return None;
+                }
+                let (size, decoded) = image_size(&asset);
+                if assets.decoded + decoded > imgbundler::MAX_BUNDLED_BYTES {
+                    return None;
+                }
+                assets.encoded += bytes;
+                assets.decoded += decoded;
+                (size, Some(asset))
+            }
+            _ => (None, None),
+        };
+        assets.loaded.insert(href.to_owned(), (size, asset));
+        size
+    })?;
+    let loaded = assets
+        .into_inner()
+        .loaded
+        .into_iter()
+        .filter_map(|(href, (_, asset))| Some((href, asset?)))
+        .collect();
+    Ok(bundle_with_assets(
+        source_args,
+        include_remote,
+        &svg,
+        loaded,
+    ))
+}
+
+type ImageDimensions = Option<(f64, f64)>;
+
+#[derive(Default)]
+struct FittedAssets {
+    loaded: BTreeMap<String, (ImageDimensions, Option<raster_asset::Resolved>)>,
+    encoded: i64,
+    decoded: i64,
+}
+
+fn image_size(asset: &raster_asset::Resolved) -> (ImageDimensions, i64) {
+    if asset.mime == "image/svg+xml" {
+        return (d2_rs_render::svg::intrinsic_size(&asset.bytes), 0);
+    }
+    let cancel = watch::active_cancellation_token();
+    let result = d2_rs_math::svg_image_config::raster_config(
+        &asset.bytes,
+        asset.mime.trim_start_matches("image/"),
+        cancel.as_ref(),
+    );
+    match result {
+        Ok(size) => (
+            Some((size.width as f64, size.height as f64)),
+            size.decoded_bytes,
+        ),
+        Err(_) => (None, 0),
+    }
+}
+
 pub(super) fn bundle(
     source_args: &[String],
     include_remote: bool,
     svg: &[u8],
+) -> (Vec<u8>, Vec<(String, String)>) {
+    bundle_with_assets(source_args, include_remote, svg, BTreeMap::new())
+}
+
+fn bundle_with_assets(
+    source_args: &[String],
+    include_remote: bool,
+    svg: &[u8],
+    assets: BTreeMap<String, raster_asset::Resolved>,
 ) -> (Vec<u8>, Vec<(String, String)>) {
     let context = || match watch::active_cancellation_token().and_then(|token| token.error()) {
         Some(error) => Err(error.to_string()),
@@ -26,11 +123,19 @@ pub(super) fn bundle(
     };
     let base = raster_asset::resolver_base(source_args);
     let policy = local_files();
+    let assets = (!assets.is_empty()).then(|| Mutex::new(assets));
     let budget = Mutex::new(Budget::new(imgbundler::MAX_BUNDLED_BYTES));
     let load = |raw: &str| {
         // imgbundler.resolveReplacement: html.UnescapeString, then ResolveReference.
         let href = imgbundler::decode_href(raw);
-        match raster_asset::resolve_reference(&href, &base, &policy)? {
+        let loaded = assets
+            .as_ref()
+            .and_then(|assets| assets.lock().unwrap().remove(&href));
+        let outcome = match loaded {
+            Some(asset) => raster_asset::Outcome::Data(asset),
+            None => raster_asset::resolve_reference(&href, &base, &policy)?,
+        };
+        match outcome {
             raster_asset::Outcome::Data(resolved) => {
                 let uri = compact_data_uri(resolved.mime, &resolved.bytes);
                 imgbundler::replacement(&uri, &mut budget.lock().unwrap())?;
@@ -153,6 +258,34 @@ mod tests {
             "data:image/png;base64,TTA="
         );
     }
+
+    #[test]
+    fn fitted_browser_images_keep_their_element_when_bundled() {
+        let artwork = "data:image/svg+xml,%3Csvg%2F%3E";
+        let source = br#"<img data-d2-image-fit="" src="a.svg" alt=""/>"#;
+        let (matches, _) = imgbundler::find_image_elements(
+            source,
+            Options {
+                local: true,
+                remote: false,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+        let replacement = imgbundler::replacement(artwork, &mut Budget::new(1024)).unwrap();
+        let out = imgbundler::apply_replacements(
+            source,
+            &matches,
+            &BTreeMap::from([("a.svg".into(), replacement)]),
+            1024,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            format!(r#"<img data-d2-image-fit="" src="{artwork}" alt=""/>"#).as_bytes()
+        );
+    }
     #[test]
     fn document_budget_adapter_preserves_duplicate_local_references() {
         let root = std::env::temp_dir().join(format!("d2-imgbundler-{}", std::process::id()));
@@ -262,9 +395,11 @@ pub(super) fn raster_preview_with_limit<'a>(
     let mut offset = 0;
     let mut count = 0;
     let mut output_bytes = svg.len();
-    while let Some((start, end)) = next_image_reference(svg, offset) {
+    while let Some(image_match) = imgbundler::next_image_reference(svg, offset) {
         context()?;
-        offset = end + 1;
+        let start = image_match.href_start;
+        let end = image_match.href_end;
+        offset = image_match.end;
         count += 1;
         if count > 4096 {
             return Err(format!("image references {count} exceed limit 4096"));
@@ -317,44 +452,6 @@ pub(super) fn raster_preview_with_limit<'a>(
     result.extend_from_slice(&svg[copied..]);
     context()?;
     Ok(Some(result))
-}
-
-const IMAGE_HREF_PREFIX: &[u8] = b"<image href=\"";
-const FITTED_IMAGE_PREFIX: &[u8] = b"<img data-d2-image-fit=\"\" src=\"";
-
-/// Leftmost `svg.ImageReferencePattern` capture. Empty captures are skipped.
-/// No closing quote after a prefix means the remainder cannot match.
-fn next_image_reference(svg: &[u8], mut from: usize) -> Option<(usize, usize)> {
-    while from < svg.len() {
-        let image = find_prefix(svg, from, IMAGE_HREF_PREFIX);
-        let fitted = find_prefix(svg, from, FITTED_IMAGE_PREFIX);
-        let (prefix_at, prefix_len) = match (image, fitted) {
-            (Some(image_at), Some(fitted_at)) if image_at <= fitted_at => {
-                (image_at, IMAGE_HREF_PREFIX.len())
-            }
-            (Some(_), Some(fitted_at)) => (fitted_at, FITTED_IMAGE_PREFIX.len()),
-            (Some(image_at), None) => (image_at, IMAGE_HREF_PREFIX.len()),
-            (None, Some(fitted_at)) => (fitted_at, FITTED_IMAGE_PREFIX.len()),
-            (None, None) => return None,
-        };
-        let capture_start = prefix_at + prefix_len;
-        let Some(length) = svg[capture_start..].iter().position(|byte| *byte == b'"') else {
-            return None;
-        };
-        if length == 0 {
-            from = capture_start + 1;
-            continue;
-        }
-        return Some((capture_start, capture_start + length));
-    }
-    None
-}
-
-fn find_prefix(svg: &[u8], from: usize, prefix: &[u8]) -> Option<usize> {
-    svg[from..]
-        .windows(prefix.len())
-        .position(|window| window == prefix)
-        .map(|index| from + index)
 }
 
 /// HTML-unescaped href, then the scene snapshot. The snapshot is keyed by

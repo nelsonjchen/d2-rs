@@ -38,5 +38,19 @@ class ClockTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
 
 
+class ProductIdentityTests(unittest.TestCase):
+    def test_only_identity_rows_normalize_the_reported_version(self):
+        normalize = cli.normalize_product_identity
+        version = "v0.1.11 (d2 v0.10.1)"
+        for identity in ["v0.10.1", version]:
+            self.assertEqual(normalize(identity + "\n", identity, "version"), "VERSION\n")
+            self.assertEqual(normalize("d2 " + identity + "\nUsage:\n" + identity, identity, "help"),
+                             "d2 VERSION\nUsage:\n" + identity)
+        for stdout in [version + "\n", '<svg data-d2-version="v0.10.1"/>']:
+            self.assertEqual(normalize(stdout, version, None), stdout)
+        for stdout in ["v0.1.11\n", "v0.10.1\n", "v0.1.11 (d2 v0.10.0)\n"]:
+            self.assertEqual(normalize(stdout, version, "version"), stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,12 +29,12 @@ class DifferentialContracts(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def compare(self, go_body, rust_body, source="a", options=None, oracle=None, registry=None):
+    def compare(self, go_body, rust_body, source="a", options=None, oracle=None, registry=None, mutation_sweep=False):
         go = self.binary("go", go_body)
         # By default the fake Go is its own seeded build: it ignores the seed.
         args = SimpleNamespace(go=go, rust=self.binary("rust", rust_body), timeout=2, tala_timeout=2, png_timeout=2,
                                mapseed_oracle=D.mapseed.Oracle(oracle or go), mapseed_seeds=(1, 2, 3),
-                               mapseed_registry_entries=registry)
+                               mapseed_registry_entries=registry, mutation_sweep=mutation_sweep)
         return D.compare(("control", source, "original", options or []), args)
 
     # Map seed 2 takes the other map order; unset, the stock order.
@@ -199,6 +199,22 @@ class DifferentialContracts(unittest.TestCase):
 
     def test_only_version_attributes_are_normalized(self):
         self.assertEqual(D.normalize_svg(b'<svg data-d2-version="v1" d2Version="v2">v1</svg>'), b'<svg data-d2-version="" d2Version="">v1</svg>')
+
+    def test_mutation_sweep_keeps_exact_svg_and_locates_minified_differences(self):
+        go = 'Path("output.svg").write_text(\'<svg data-d2-version="v1"><path d="M0 1"/></svg>\')\n'
+        version = self.compare(go, go.replace("v1", "v2"), mutation_sweep=True)
+        path = self.compare(go, go.replace("M0 1", "M0 2"), mutation_sweep=True)
+        self.assertEqual(version["cluster"], "svg: svg @data-d2-version")
+        self.assertEqual(path["cluster"], "svg: path @d")
+        self.assertEqual(path["first_difference"]["go"], '<path d="M0 1"/>')
+
+    def test_mutation_sweep_mutates_edges_outside_block_strings(self):
+        source = "text: |md\na -> b\n|\nx -> y: message\n"
+        sweep = D.mutation_sweep
+        drop, dropped = sweep.mutations(source, random.Random(1), sweep.FAMILIES.index("edge-drop"))
+        duplicate, duplicated = sweep.mutations(source, random.Random(1), sweep.FAMILIES.index("edge-duplicate"))
+        self.assertEqual((drop, dropped), ("edge-drop", "text: |md\na -> b\n|\n"))
+        self.assertEqual((duplicate, duplicated), ("edge-duplicate", source + "x -> y: message\n"))
 
     def test_fmt_rewritten_files_are_compared(self):
         row = self.compare('Path("input.d2").write_text("a -> b\\n")\n',

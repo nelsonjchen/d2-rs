@@ -920,7 +920,7 @@ fn validate_args(args: &Value, schema: &Value) -> Result<(), String> {
 }
 
 fn server_info() -> Value {
-    json!({"name":"d2","title":"D2","version":command_line::CLI_VERSION.trim_end(),"websiteUrl":"https://d2lang.com"})
+    json!({"name":"d2","title":"D2","version":d2_rs_render::D2_VERSION,"websiteUrl":"https://d2lang.com"})
 }
 
 fn identify(mut result: Value, modern: bool) -> Value {

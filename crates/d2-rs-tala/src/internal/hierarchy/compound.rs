@@ -251,7 +251,7 @@ fn place_compound_proxy(
         rank.level_count,
         horizontal,
         guard,
-        2,
+        None,
     )?;
     for (index, block) in blocks.iter().enumerate() {
         proxy
@@ -607,7 +607,7 @@ pub(super) fn order_compound_interfaces(
     level_count: usize,
     horizontal: bool,
     guard: &mut WorkGuard<'_>,
-    sweeps: usize,
+    source_order: Option<&[usize]>,
 ) -> Result<(), Error> {
     let coordinate = |block: &CompoundBlock| {
         if horizontal {
@@ -641,6 +641,7 @@ pub(super) fn order_compound_interfaces(
         });
     }
     let mut score = compound_interface_score(blocks, interfaces, horizontal, guard)?;
+    let sweeps = source_order.map_or(2, <[usize]>::len);
     for _ in 0..sweeps {
         let mut improved = false;
         for row in &mut levels {
@@ -652,7 +653,12 @@ pub(super) fn order_compound_interfaces(
                 set_coordinate(&mut blocks[a], proposed_a);
                 set_coordinate(&mut blocks[b], old_a);
                 let candidate = compound_interface_score(blocks, interfaces, horizontal, guard)?;
-                if candidate.crossings < score.crossings
+                // Go's orderCompoundSlots breaks score ties by declaration order
+                // for nested scopes only.
+                let tied =
+                    candidate == score && source_order.is_some_and(|order| order[a] > order[b]);
+                if tied
+                    || candidate.crossings < score.crossings
                     || (candidate.crossings == score.crossings && candidate.span < score.span)
                 {
                     score = candidate;
@@ -735,7 +741,7 @@ mod tests {
                     .crossings,
                 1
             );
-            order_compound_interfaces(&mut blocks, &interfaces, 2, horizontal, &mut guard, 2)
+            order_compound_interfaces(&mut blocks, &interfaces, 2, horizontal, &mut guard, None)
                 .unwrap();
             assert_eq!(
                 compound_interface_score(&blocks, &interfaces, horizontal, &mut guard).unwrap(),
@@ -963,7 +969,7 @@ mod tests {
         let (mut blocks, _) = witness();
         let original = blocks.iter().map(|b| b.position).collect::<Vec<_>>();
         let mut guard = WorkGuard::new(Some(&Background), "ties", 10000).unwrap();
-        order_compound_interfaces(&mut blocks, &[], 2, false, &mut guard, 2).unwrap();
+        order_compound_interfaces(&mut blocks, &[], 2, false, &mut guard, None).unwrap();
         assert_eq!(
             blocks.iter().map(|b| b.position).collect::<Vec<_>>(),
             original

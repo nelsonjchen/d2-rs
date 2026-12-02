@@ -3835,17 +3835,20 @@ fn render_source_partial_with_board_targets(
         )
     })?;
     finish_compile_progress();
-    let unbundled = d2_rs_render::render_d2svg_with_source_config(
-        &graph,
-        &result,
-        &labels,
-        &styles,
-        &options,
-        sketch,
-        source_config,
-    )?;
     // imgbundler resolves each unique reference once, in rendered order.
-    let (mut svg, failures) = imgbundler_cli::bundle(&source_args, bundle, &unbundled);
+    let (mut svg, failures) =
+        imgbundler_cli::render_and_bundle(&source_args, bundle, |image_size| {
+            d2_rs_render::render_d2svg_with_image_size(
+                &graph,
+                &result,
+                &labels,
+                &styles,
+                &options,
+                sketch,
+                source_config,
+                Some(image_size),
+            )
+        })?;
     // d2cli renderSingle: appendix.AppendRendered after bundling, then a
     // trailing newline.
     if options.force_appendix {
@@ -4173,10 +4176,6 @@ fn bundle_animation_board(
     } else {
         Err(report_asset_failures(&failures))
     }
-}
-
-fn imgbundle_d2svg(source_args: &[String], bundle: bool, svg: Vec<u8>) -> Vec<u8> {
-    imgbundler_cli::bundle(source_args, bundle, &svg).0
 }
 
 fn render_source_format(
@@ -4511,16 +4510,21 @@ fn render_source_format_with_pptx_properties(
                 .map_err(|error| error.to_string())
             }
             // PLAN S6: the byte-identical d2svg port.
-            ExportFormat::Svg => d2_rs_render::render_d2svg_with_source_config(
-                &graph,
-                &result,
-                &labels,
-                &styles,
-                &render_options,
-                sketch,
-                source_render_config(input, &source_args)?,
-            )
-            .map(|svg| imgbundle_d2svg(&source_args, bundle, svg)),
+            ExportFormat::Svg => {
+                imgbundler_cli::render_and_bundle(&source_args, bundle, |image_size| {
+                    d2_rs_render::render_d2svg_with_image_size(
+                        &graph,
+                        &result,
+                        &labels,
+                        &styles,
+                        &render_options,
+                        sketch,
+                        source_render_config(input, &source_args)?,
+                        Some(image_size),
+                    )
+                })
+                .map(|(svg, _)| svg)
+            }
             ExportFormat::Png if png_pixel_scale.is_some() => d2_rs_export::render_png_at_scale(
                 &graph,
                 &result,
@@ -4571,7 +4575,7 @@ fn render_source_format_with_pptx_properties(
     }
     .map_err(|error| format_scene_error(format, 0, error))?;
     let rendered = if format == ExportFormat::Png {
-        d2_rs_export::add_png_exif_to_encoder_output(rendered, command_line::CLI_VERSION.trim_end())
+        d2_rs_export::add_png_exif_to_encoder_output(rendered, d2_rs_render::D2_VERSION)
             .map_err(|error| format_scene_error(format, 0, error.to_string()))?
     } else {
         rendered
@@ -5061,7 +5065,7 @@ fn finalize_svg_output(mut output: Vec<u8>, no_xml_tag: bool, omit_version: bool
     // them the way d2svg.Render omits them (v0.10.1 also drops the separating space).
     const XML_TAG: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>";
     const VERSION_ATTR: &[u8] = b"data-d2-version=\"";
-    let release = command_line::CLI_VERSION.trim_end();
+    let release = d2_rs_render::D2_VERSION;
     if output.starts_with(XML_TAG) && output[XML_TAG.len()..].starts_with(b"<svg xmlns=") {
         let head = &output[XML_TAG.len()..];
         if let Some(end) = head.iter().position(|byte| *byte == b'>')
@@ -5119,7 +5123,7 @@ fn finalize_animated_svg_output(
 ) -> Vec<u8> {
     const XML_TAG: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>";
     const VERSION_ATTR: &[u8] = b" d2Version=\"";
-    let release = command_line::CLI_VERSION.trim_end().as_bytes();
+    let release = d2_rs_render::D2_VERSION.as_bytes();
     let root = if output.starts_with(XML_TAG) {
         XML_TAG.len()
     } else {
@@ -6808,7 +6812,7 @@ fn run_document_with_stdout(
             return command_line::help();
         }
         if argument == "-v" || argument == "--version" {
-            return Ok(command_line::CLI_VERSION.as_bytes().to_vec());
+            return Ok(command_line::version_line().into_bytes());
         }
         if argument == "--watch" || argument == "-w" {
             // `dispatch` diverts enabled watch invocations to the preview loop.
@@ -9430,7 +9434,7 @@ fn run_inner(args: &[String], input: &[u8]) -> Result<Vec<u8>, String> {
             validate_source(input, &args[1..])?;
             Ok(Vec::new())
         }
-        "version" if args.len() == 1 => Ok(command_line::CLI_VERSION.as_bytes().to_vec()),
+        "version" if args.len() == 1 => Ok(command_line::version_line().into_bytes()),
         "version" => Err(command_line::usage(
             "version subcommand accepts no arguments",
         )),
@@ -10052,19 +10056,28 @@ mod tests {
     }
 
     #[test]
-    fn version_reports_the_supported_d2_release() {
-        // d2cli/main.go version output, as shipped in v0.10.1.
+    fn version_and_help_report_the_installed_release_and_d2_compatibility() {
+        let expected = format!(
+            "v{} (d2 {})\n",
+            env!("CARGO_PKG_VERSION"),
+            d2_rs_render::D2_VERSION
+        );
         for argument in ["version", "--version", "-v"] {
-            assert_eq!(dispatch(&[argument.into()]).unwrap(), b"v0.10.1\n");
+            assert_eq!(dispatch(&[argument.into()]).unwrap(), expected.as_bytes());
         }
-        assert_eq!(run(&["version".into()], &[]).unwrap(), b"v0.10.1\n");
+        assert_eq!(run(&["version".into()], &[]).unwrap(), expected.as_bytes());
+        let header = format!("{} {}", command_line::program(), expected.trim_end());
+        for args in [vec![], vec!["--help".into()]] {
+            let help = String::from_utf8(dispatch(&args).unwrap()).unwrap();
+            assert_eq!(help.lines().next(), Some(header.as_str()));
+        }
     }
 
     #[test]
     fn dispatch_version_does_not_require_stdin() {
         assert_eq!(
             dispatch(&["version".into()]).unwrap(),
-            command_line::CLI_VERSION.as_bytes()
+            command_line::version_line().as_bytes()
         );
     }
 
@@ -11634,6 +11647,29 @@ steps.next: {panel.vars.progress: 4; panel.vars.global: 100}
         .unwrap();
         assert!(output.contains(">HELLO WORLD</text>"), "{output}");
         assert!(output.contains("font-mono"), "{output}");
+    }
+
+    #[test]
+    fn render_svg_measures_annotations_in_the_diagram_font_family() {
+        let input = b"annotation: |md Release **blocked**. |\n\
+                      a.annotation: 4 s behind {shape: arrow}\n\
+                      a -> b: {annotation: waiting for replicas}\n";
+        // Pinned Go D2 v0.10.1, d2graph.SetDimensions: the theme selects
+        // the font family before measuring the root, node, and edge notes.
+        for (theme, hash) in [(0, 2377620691_u32), (300, 1351672855)] {
+            let output = run(
+                &[
+                    "render-svg".into(),
+                    "--engine=dagre".into(),
+                    "--pad=0".into(),
+                    format!("--theme={theme}"),
+                ],
+                input,
+            )
+            .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains(&format!("class=\"d2-{hash} d2-svg\"")));
+        }
     }
 
     #[test]

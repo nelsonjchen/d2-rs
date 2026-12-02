@@ -25,6 +25,7 @@ pub(crate) mod paint_validation;
 pub mod png_strokes;
 pub(crate) mod render;
 mod sequence;
+pub(crate) mod shape_image;
 pub(crate) mod shared_shaft;
 pub(crate) mod shared_stroke;
 pub(crate) mod stylesheet;
@@ -119,8 +120,17 @@ pub(crate) fn render_cli_target(
     options: &crate::RenderOptions,
     sketch: bool,
 ) -> Result<Vec<u8>, String> {
+    render_cli_target_with_image_size(diagram, options, sketch, None)
+}
+
+pub(crate) fn render_cli_target_with_image_size(
+    diagram: &TargetDiagram,
+    options: &crate::RenderOptions,
+    sketch: bool,
+    image_size: Option<&shape_image::ImageSize<'_>>,
+) -> Result<Vec<u8>, String> {
     let opts = cli_opts(options, sketch);
-    render::render(diagram, &opts)
+    render::render_with_image_size(diagram, &opts, image_size)
 }
 
 /// The same key lookup as the hash's HashThemeOverrides::from_map.
