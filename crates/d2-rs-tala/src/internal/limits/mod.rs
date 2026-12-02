@@ -650,19 +650,61 @@ impl<'a> WorkGuard<'a> {
         self.check()
     }
     /// `count` consecutive `step` calls. A range with no stride poll and no
-    /// limit failure is one addition; otherwise it steps one at a time.
+    /// limit failure is one addition: the stride is a power of two, so no
+    /// multiple of it lies in `used+1..=end` exactly when `end` stays at or
+    /// below `used | stride_mask`.
+    #[inline]
     pub(super) fn steps(&mut self, count: usize) -> Result<(), Error> {
-        let stride = self.stride();
         let used = self.used();
-        if let Ok(units) = i64::try_from(count)
-            && used >= 0
+        if used >= 0
+            && let Ok(units) = i64::try_from(count)
             && let Some(end) = used.checked_add(units)
             && end <= self.limit
-            && end / stride == used / stride
+            && end <= used | self.stride_mask
         {
             self.set_used(end);
             return Ok(());
         }
+        self.steps_with_events(count)
+    }
+
+    /// `steps` across a poll or a limit failure: the range advances from
+    /// event to event. Each `step` that would poll (a stride multiple) or
+    /// fail (past the limit) runs `step_slow` at that same count, and the
+    /// plain steps between them are one addition each.
+    #[cold]
+    #[inline(never)]
+    fn steps_with_events(&mut self, count: usize) -> Result<(), Error> {
+        let stride = self.stride();
+        let mut used = self.used();
+        let Ok(units) = i64::try_from(count) else {
+            return self.steps_one_at_a_time(count);
+        };
+        if used < 0 {
+            return self.steps_one_at_a_time(count);
+        }
+        let Some(end) = used.checked_add(units) else {
+            return self.steps_one_at_a_time(count);
+        };
+        loop {
+            // The next count `step` would poll at (the next stride multiple
+            // above `used`) or fail at (the first count past the limit).
+            let next_poll = (used / stride + 1).saturating_mul(stride);
+            let next_over = used.max(self.limit).saturating_add(1);
+            let event = next_poll.min(next_over);
+            if event > end {
+                self.set_used(end);
+                return Ok(());
+            }
+            self.set_used(event);
+            self.step_slow(event)?;
+            used = event;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn steps_one_at_a_time(&mut self, count: usize) -> Result<(), Error> {
         for _ in 0..count {
             self.step()?;
         }
@@ -758,6 +800,70 @@ mod tests {
     use super::*;
     use crate::internal::go_rng::GoRng;
     use std::cell::Cell;
+
+    #[test]
+    fn steps_poll_and_fail_exactly_like_single_steps() {
+        // A context that counts its polls and is cancelled from a chosen
+        // poll on; each batch's result and the count it stops at show where
+        // the guard polled and failed.
+        struct Polls {
+            polls: Cell<i64>,
+            cancel_from: Cell<i64>,
+        }
+        impl Context for Polls {
+            fn done(&self) -> Option<bool> {
+                None
+            }
+            fn error(&self) -> Option<ContextError> {
+                let poll = self.polls.get() + 1;
+                self.polls.set(poll);
+                (poll >= self.cancel_from.get()).then_some(ContextError::Cancelled)
+            }
+        }
+        let run = |limit: i64, start: i64, counts: &[i64], cancel_from: i64, batched: bool| {
+            let context = Polls {
+                polls: Cell::new(0),
+                cancel_from: Cell::new(i64::MAX),
+            };
+            let mut guard = WorkGuard::new(Some(&context), "Steps", limit).unwrap();
+            guard.set_used(start);
+            context.polls.set(0);
+            context.cancel_from.set(cancel_from);
+            let mut outcomes = Vec::new();
+            for &count in counts {
+                let count = count as usize;
+                let result = if batched {
+                    guard.steps(count)
+                } else {
+                    (0..count).try_for_each(|_| guard.step())
+                };
+                outcomes.push((
+                    result.map_err(|error| error.to_string()),
+                    guard.used(),
+                    context.polls.get(),
+                ));
+            }
+            outcomes
+        };
+        let mut rng = GoRng::new(7);
+        for _ in 0..500 {
+            let limit = rng.int63n(400);
+            let start = rng.int63n(300);
+            let counts = (0..1 + rng.int63n(6))
+                .map(|_| rng.int63n(200))
+                .collect::<Vec<_>>();
+            let cancel_from = if rng.int63n(2) == 0 {
+                i64::MAX
+            } else {
+                1 + rng.int63n(8)
+            };
+            assert_eq!(
+                run(limit, start, &counts, cancel_from, true),
+                run(limit, start, &counts, cancel_from, false),
+                "limit={limit} start={start} counts={counts:?} cancel_from={cancel_from}"
+            );
+        }
+    }
 
     #[test]
     fn autolayout_transactions_share_recursive_work_and_release_the_request() {

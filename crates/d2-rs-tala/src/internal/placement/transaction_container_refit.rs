@@ -468,53 +468,66 @@ fn refit_container_bad_state(
         except.insert(PackingNodeRef::Node(other));
     }
     let mut incidents = None;
-    // Keep the scan charge even for self and unpositioned member slots.
-    for &(other_id, bounds) in &pass.members {
-        guard.step()?;
-        if other_id == node_id {
-            continue;
-        }
-        let Some(bounds) = bounds else {
-            continue;
-        };
-        if point.x > bounds.right + 500.
-            || right + 500. < bounds.point.x
-            || point.y > bounds.bottom + 500.
-            || bottom + 500. < bounds.point.y
-            || overlaps.out_of_range_contains(node_id, other_id)
-            || except.contains(&PackingNodeRef::Node(other_id))
+    // One unit per member slot, self and unpositioned slots included, as
+    // Go's container check adds them where its loop stops. The units are
+    // charged in runs (`steps` is exactly that many `step` calls) before
+    // each evaluated pair and at the end, so every pair's own spacing units
+    // and any failure are charged at the same totals as a per-slot step.
+    let right_pad = right + 500.;
+    let bottom_pad = bottom + 500.;
+    let mut charged = 0;
+    for (index, member) in pass.members.iter().enumerate() {
+        if !member.positioned
+            || member.id == node_id
+            || point.x > member.right_pad
+            || right_pad < member.left
+            || point.y > member.bottom_pad
+            || bottom_pad < member.top
+            || overlaps.out_of_range_contains(node_id, member.id)
+            || except.contains(&PackingNodeRef::Node(member.id))
         {
             continue;
         }
+        guard.steps(index + 1 - charged)?;
+        charged = index + 1;
         let d = refit_delta(
             graph,
             (node_id, point),
-            (other_id, bounds.point),
+            (member.id, Point { x: member.left, y: member.top }),
             incidents.get_or_insert_with(|| graph.packing_segment_incidents(node)),
             guard,
         )?;
-        if point.x < bounds.right + d
-            && right + d > bounds.point.x
-            && point.y < bounds.bottom + d
-            && bottom + d > bounds.point.y
+        if point.x < member.right + d
+            && right + d > member.left
+            && point.y < member.bottom + d
+            && bottom + d > member.top
         {
             return Ok(true);
         }
     }
+    guard.steps(pass.members.len() - charged)?;
     guard.finish().map(|()| false)
 }
 
+/// One Graph.Nodes slot's box after wrapping: its left and top edges, the
+/// right and bottom sums `x + width` and `y + height`, and those sums plus
+/// the 500-unit broad-phase bound, all as the scan computed them per pair.
 #[derive(Clone, Copy)]
-struct RefitBounds {
-    point: Point,
+struct RefitMember {
+    id: NodeId,
+    positioned: bool,
+    left: f64,
+    top: f64,
     right: f64,
     bottom: f64,
+    right_pad: f64,
+    bottom_pad: f64,
 }
 
 // Like Go's transaction_marks.go container pass, capture box extrema after
 // wrapping, when neither membership nor positions change during validation.
 struct RefitPass {
-    members: Vec<(NodeId, Option<RefitBounds>)>,
+    members: Vec<RefitMember>,
     fixed_origins: Vec<(NodeId, Option<Point>)>,
 }
 
@@ -540,12 +553,30 @@ impl RefitPass {
                         }),
                     ));
                 }
-                let bounds = point.map(|point| RefitBounds {
-                    point,
-                    right: point.x + node.rect.size.width,
-                    bottom: point.y + node.rect.size.height,
-                });
-                (id, bounds)
+                let Some(point) = point else {
+                    return RefitMember {
+                        id,
+                        positioned: false,
+                        left: 0.,
+                        top: 0.,
+                        right: 0.,
+                        bottom: 0.,
+                        right_pad: 0.,
+                        bottom_pad: 0.,
+                    };
+                };
+                let right = point.x + node.rect.size.width;
+                let bottom = point.y + node.rect.size.height;
+                RefitMember {
+                    id,
+                    positioned: true,
+                    left: point.x,
+                    top: point.y,
+                    right,
+                    bottom,
+                    right_pad: right + 500.,
+                    bottom_pad: bottom + 500.,
+                }
             })
             .collect();
         Self {
