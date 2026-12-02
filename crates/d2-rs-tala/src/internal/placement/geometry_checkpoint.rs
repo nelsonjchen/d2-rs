@@ -71,7 +71,7 @@ impl GeometryCheckpoint {
         }
     }
     pub(super) fn rollback(&self, graph: &mut ArenaGraph) {
-        graph.restore_trial_geometry_snapshot((*self.prior).clone());
+        graph.restore_trial_geometry_snapshot_ref(&self.prior);
     }
     pub(super) fn original_size(&self, node: NodeId) -> Option<Size> {
         self.prior.original_size(node)

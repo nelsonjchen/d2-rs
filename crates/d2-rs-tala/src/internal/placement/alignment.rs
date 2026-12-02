@@ -138,7 +138,7 @@ impl AlignmentTrialSnapshot {
     }
 
     fn restore(&self, graph: &mut ArenaGraph) {
-        graph.restore_trial_geometry_snapshot(self.geometry.clone());
+        graph.restore_trial_geometry_snapshot_ref(&self.geometry);
     }
 }
 

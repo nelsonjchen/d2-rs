@@ -503,6 +503,108 @@ impl ArenaGraph {
     }
 }
 
+impl ArenaGraph {
+    /// `restore_trial_geometry_snapshot(snapshot.clone())` without cloning
+    /// the snapshot, so one rollback point serves many trials, as Go's
+    /// Transaction.Rollback restores from its retained GraphState. A
+    /// `Tracked` field whose generation equals the snapshot's already holds
+    /// its contents (every mutable borrow draws a fresh generation) and is
+    /// left in place; every other field is written from the snapshot.
+    pub(super) fn restore_trial_geometry_snapshot_ref(&mut self, snapshot: &TrialGeometrySnapshot) {
+        fn restore_tracked<T: Clone>(live: &mut Tracked<T>, saved: &Tracked<T>) {
+            if live.generation() != saved.generation() {
+                live.clone_from(saved);
+            }
+        }
+        for &(node, geometry) in &snapshot.nodes {
+            geometry.restore(&mut self.nodes[node.0 as usize]);
+        }
+        for (node, point) in &snapshot.owner_points {
+            self.restore_owner_node_point(*node, point)
+                .expect("gap point rollback");
+        }
+        for (cluster, &(arrangement, desired_arrangement, padding)) in
+            self.clusters.iter_mut().zip(&snapshot.cluster_policies)
+        {
+            cluster.arrangement = arrangement;
+            cluster.desired_arrangement = desired_arrangement;
+            cluster.padding = padding;
+        }
+        for (group, arrangement, desired, padding) in &snapshot.owner_cluster_policies {
+            self.set_owner_cluster_orientation_policy(
+                *group,
+                arrangement.clone(),
+                desired.clone(),
+                *padding,
+            )
+            .expect("geometry cluster policy rollback");
+        }
+        for &(tree, orientation) in &snapshot.tree_orientations {
+            self.set_owner_tree_orientation(tree, orientation)
+                .expect("geometry Tree rollback");
+        }
+        if let Some(members) = &snapshot.members {
+            self.restore_geometry_members(members.clone())
+                .expect("geometry member rollback");
+        }
+        if self.node_order != snapshot.legacy_node_order {
+            self.node_order.clone_from(&snapshot.legacy_node_order);
+            self.invalidate_node_order_membership();
+            self.refresh_node_order_membership();
+        }
+        self.cluster_vessel_sizes
+            .clone_from(&snapshot.cluster_vessel_sizes);
+        restore_trial_external_geometry(
+            &mut self.transaction_external_containers,
+            &snapshot.transaction_external_containers,
+        );
+        restore_trial_external_map_geometry(
+            &mut self.transaction_external_container_children,
+            &snapshot.transaction_external_container_children,
+        );
+        restore_trial_external_map_geometry(
+            &mut self.transaction_external_aggregate_children,
+            &snapshot.transaction_external_aggregate_children,
+        );
+        restore_tracked(
+            &mut self.sized_adjacent_overrides,
+            &snapshot.sized_adjacent_overrides,
+        );
+        restore_tracked(
+            &mut self.sized_cluster_distance_boxes,
+            &snapshot.sized_cluster_distance_boxes,
+        );
+        restore_tracked(
+            &mut self.sized_edge_abductions,
+            &snapshot.sized_edge_abductions,
+        );
+        self.sized_edge_abductions_present = snapshot.sized_edge_abductions_present;
+        restore_tracked(
+            &mut self.sized_projected_obstructions,
+            &snapshot.sized_projected_obstructions,
+        );
+        restore_tracked(
+            &mut self.sized_projected_obstruction_sets,
+            &snapshot.sized_projected_obstruction_sets,
+        );
+        restore_tracked(
+            &mut self.sized_collapsed_symmetry_neighbors,
+            &snapshot.sized_collapsed_symmetry_neighbors,
+        );
+        self.pending_cluster_vessel_positions
+            .clone_from(&snapshot.pending_cluster_vessel_positions);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
+            let by_reference = self.geometry_fingerprint();
+            self.restore_trial_geometry_snapshot(snapshot.clone());
+            if let Some(field) = by_reference.difference(&self.geometry_fingerprint()) {
+                panic!("trial restore by reference differs in {field}");
+            }
+            crate::internal::call_counts::count!(TrialRestoreVerified);
+        }
+    }
+}
+
 fn same_f64(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits()
 }

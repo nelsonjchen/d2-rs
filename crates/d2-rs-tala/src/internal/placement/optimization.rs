@@ -27,6 +27,9 @@ impl SwapTrialSnapshot {
     fn restore(self, graph: &mut ArenaGraph) {
         graph.restore_trial_geometry_snapshot(self.geometry);
     }
+    fn restore_ref(&self, graph: &mut ArenaGraph) {
+        graph.restore_trial_geometry_snapshot_ref(&self.geometry);
+    }
 }
 
 /// All candidates for one source node start from the same rolled-back graph.
@@ -2567,10 +2570,9 @@ impl ArenaGraph {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(GlobalSwapRollback);
         match captured {
-            Some(captured) => captured.state,
-            None => baseline.state.clone(),
+            Some(captured) => captured.state.restore(self),
+            None => baseline.state.restore_ref(self),
         }
-        .restore(self);
         result
     }
 
@@ -2593,7 +2595,7 @@ impl ArenaGraph {
             "swap pass baseline: moved-node geometry differs from a fresh capture"
         );
         let live = self.geometry_fingerprint();
-        baseline.state.clone().restore(self);
+        baseline.state.restore_ref(self);
         let restored = self.geometry_fingerprint();
         if let Some(field) = live.difference(&restored) {
             panic!("swap pass baseline: restore changes {field}");
