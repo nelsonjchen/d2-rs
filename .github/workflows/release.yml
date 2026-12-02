@@ -51,7 +51,9 @@ jobs:
           # Profiles must be collected natively, so this build has no PGO.
           - { os: macos, arch: amd64, runner: macos-latest, target: x86_64-apple-darwin, pgo: false }
           - { os: windows, arch: amd64, runner: windows-latest, target: x86_64-pc-windows-msvc, pgo: true }
-          - { os: windows, arch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc, pgo: true }
+          # No PGO yet: the instrumented binary also segfaults at exit here
+          # (exit 139 on --version; release run 46879581616), as on macOS arm64.
+          - { os: windows, arch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc, pgo: false }
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_INCREMENTAL: "0"
