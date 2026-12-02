@@ -2574,6 +2574,33 @@ impl ArenaGraph {
         result
     }
 
+    /// Verify mode for the pass-level swap rollback point: the graph must
+    /// already be what restoring `baseline` produces, and the baseline's
+    /// moved-node geometry must equal a fresh capture's.
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_swap_pass_baseline(&mut self, baseline: &SwapTrialBaseline) {
+        let bits = |geometry: &[(NodeId, Option<Point>, Size, Option<Point>, Size)]| {
+            let point = |p: Option<Point>| p.map(|p| (p.x.to_bits(), p.y.to_bits()));
+            let size = |s: Size| (s.width.to_bits(), s.height.to_bits());
+            geometry
+                .iter()
+                .map(|&(node, a, b, c, d)| (node, point(a), size(b), point(c), size(d)))
+                .collect::<Vec<_>>()
+        };
+        let fresh = SwapTrialBaseline::capture(self);
+        assert!(
+            bits(&fresh.geometry) == bits(&baseline.geometry),
+            "swap pass baseline: moved-node geometry differs from a fresh capture"
+        );
+        let live = self.geometry_fingerprint();
+        baseline.state.clone().restore(self);
+        let restored = self.geometry_fingerprint();
+        if let Some(field) = live.difference(&restored) {
+            panic!("swap pass baseline: restore changes {field}");
+        }
+        crate::internal::call_counts::count!(SwapPassBaselineVerified);
+    }
+
     pub(super) fn hidden_swap_aggregate_member(&self, node: NodeId) -> bool {
         self.active_cluster_index(node).is_some_and(|index| {
             self.clusters[index].members.first() != Some(&node)
@@ -2716,6 +2743,14 @@ impl ArenaGraph {
             && use_crossing_session)
             .then(SwapBaseScore::default);
         let mut score_session = EdgeLengthSession::for_graph(self, nodes.len());
+        // Go's SwapOptimize Transaction holds one rollback point for the
+        // whole pass: NewRequestTransaction captures it, every trial's
+        // Rollback restores it, and only an accepted swap's UpdateState
+        // recaptures it (swap.go:150,347). Keep the rolled-back baseline
+        // across source nodes the same way. It is valid while the graph is
+        // exactly what restoring it produces: after any trial of this pass,
+        // and until a swap commits.
+        let mut pass_baseline: Option<SwapTrialBaseline> = None;
         for node in nodes.iter().copied() {
             if crate::internal::trace_env_value("TALA_TRACE_SWAP_PRE").is_some_and(|target| {
                 target == "all" || target == self.nodes[node.0 as usize].tala_id.to_string()
@@ -2778,7 +2813,13 @@ impl ArenaGraph {
             let mut best: Option<(NodeId, bool)> = None;
             let mut best_global = f64::INFINITY;
 
-            let mut baseline = None;
+            let mut baseline = pass_baseline.take();
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(baseline) = &baseline
+                && crate::internal::trace_env_enabled("D2RS_VERIFY_SWAP_PASS_BASELINE")
+            {
+                self.verify_swap_pass_baseline(baseline);
+            }
             for candidate in self.nearest_swap_candidates(node, &node_to_tree) {
                 #[cfg(feature = "diagnostic-traces")]
                 crate::internal::call_counts::count!(GlobalSwapCandidate);
@@ -2876,7 +2917,11 @@ impl ArenaGraph {
                 }
             }
 
+            pass_baseline = baseline;
             if let Some((candidate, smart)) = best {
+                // The commit moves the graph off the rollback point; the
+                // next trial captures a fresh one (Transaction.UpdateState).
+                pass_baseline = None;
                 if crate::internal::trace_env_enabled("TALA_TRACE_SWAP") {
                     eprintln!(
                         "SWAP_ACCEPT_RUST node={} node_id={} candidate={} candidate_id={} smart={} global_bits=0x{:016x} local_bits=0x{:016x}",

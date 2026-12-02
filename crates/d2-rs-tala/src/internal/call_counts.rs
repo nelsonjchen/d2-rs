@@ -185,6 +185,7 @@ pub(crate) enum Counter {
     SizedUndoLogVerified,
     SizedMirrorDescendants,
     SizedFirstPublishStale,
+    SwapPassBaselineVerified,
     Count,
 }
 const NAMES: &[&str] = &[
@@ -351,6 +352,7 @@ const NAMES: &[&str] = &[
     "sized_undo_log_verified",
     "sized_mirror_descendants",
     "sized_first_publish_stale",
+    "swap_pass_baseline_verified",
 ];
 static COUNTS: [AtomicU64; Counter::Count as usize] = [const { AtomicU64::new(0) }; NAMES.len()];
 
