@@ -222,7 +222,11 @@ impl ArenaGraph {
         // (the first test below); read that view's tables in place.
         if self.node_order_membership_valid {
             let index = node.0 as usize;
-            if self.node_order_membership.get(index).copied().unwrap_or(false)
+            if self
+                .node_order_membership
+                .get(index)
+                .copied()
+                .unwrap_or(false)
                 && self.active_cluster_owners[index] == node
             {
                 return node;
@@ -276,7 +280,11 @@ impl ArenaGraph {
 
     /// A sequence whose vessel replaces its members in `scope`'s
     /// `container_node_order` slice.
-    fn container_order_absorbs_sequence(&self, sequence: &SequenceState, scope: Option<NodeId>) -> bool {
+    fn container_order_absorbs_sequence(
+        &self,
+        sequence: &SequenceState,
+        scope: Option<NodeId>,
+    ) -> bool {
         sequence.container == scope
             && sequence.members.len() > 1
             && sequence
@@ -288,7 +296,11 @@ impl ArenaGraph {
 
     /// A cluster whose vessel replaces its members in `scope`'s
     /// `container_node_order` slice.
-    fn container_order_absorbs_cluster(&self, cluster: &ClusterState, scope: Option<NodeId>) -> bool {
+    fn container_order_absorbs_cluster(
+        &self,
+        cluster: &ClusterState,
+        scope: Option<NodeId>,
+    ) -> bool {
         cluster.members.len() > 1
             && cluster
                 .members

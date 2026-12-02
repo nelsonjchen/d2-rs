@@ -416,7 +416,10 @@ fn transaction_broad_phase_pairs(
                 }
             }
         }
-        assert_eq!(found, expected, "transaction broad phase changed the answer");
+        assert_eq!(
+            found, expected,
+            "transaction broad phase changed the answer"
+        );
     }
     found
 }
@@ -460,9 +463,8 @@ fn transaction_broad_phase_pairs_unverified(
         }
     }
     scratch.clear();
-    scratch.extend(
-        (0..boxes.len()).filter(|&index| boxes[index].is_some_and(|(p, _)| !p.x.is_nan())),
-    );
+    scratch
+        .extend((0..boxes.len()).filter(|&index| boxes[index].is_some_and(|(p, _)| !p.x.is_nan())));
     scratch.sort_unstable_by(|&a, &b| {
         let (a, b) = (boxes[a].unwrap().0.x, boxes[b].unwrap().0.x);
         a.partial_cmp(&b).expect("ordered left edges")
@@ -6166,8 +6168,12 @@ impl ArenaGraph {
             return false;
         };
         let other = &state.nodes[other_index];
-        if node.structural_ancestor_tala_ids.contains(&other.node.tala_id)
-            || other.structural_ancestor_tala_ids.contains(&node.node.tala_id)
+        if node
+            .structural_ancestor_tala_ids
+            .contains(&other.node.tala_id)
+            || other
+                .structural_ancestor_tala_ids
+                .contains(&node.node.tala_id)
         {
             return false;
         }
@@ -6195,13 +6201,7 @@ impl ArenaGraph {
             other_position,
             other_size,
         );
-        Self::projected_transaction_boxes_overlap(
-            position,
-            size,
-            other_position,
-            other_size,
-            delta,
-        )
+        Self::projected_transaction_boxes_overlap(position, size, other_position, other_size, delta)
     }
 
     pub(super) fn projected_transaction_nodes_are_valid(
@@ -7075,11 +7075,11 @@ impl ArenaGraph {
             })
             .collect::<Vec<_>>();
         let pair_is_bad = |node: NodeId,
-                               (node_position, node_size): (Point, Size),
-                               node_moved: bool,
-                               other: NodeId,
-                               other_geometry: Option<(Point, Size)>,
-                               other_moved: bool|
+                           (node_position, node_size): (Point, Size),
+                           node_moved: bool,
+                           other: NodeId,
+                           other_geometry: Option<(Point, Size)>,
+                           other_moved: bool|
          -> bool {
             if other == node {
                 return false;
@@ -7180,43 +7180,7 @@ impl ArenaGraph {
                     return false;
                 };
                 let node_moved = moved_flags[node.0 as usize];
-                partners.iter().any(|&(other, other_geometry, other_moved)| {
-                    pair_is_bad(
-                        node,
-                        node_geometry,
-                        node_moved,
-                        other,
-                        other_geometry,
-                        other_moved,
-                    )
-                })
-            });
-        }
-        // Go transaction.go:900 enumerates only pairs incident to dirty
-        // nodes. Keep both directional checks: a clean receiver needs only
-        // the moved partners, a moved receiver every partner.
-        let moved_partners = partners
-            .iter()
-            .copied()
-            .filter(|&(_, _, moved)| moved)
-            .collect::<Vec<_>>();
-        partners
-            .iter()
-            .any(|&(node, node_geometry, node_moved)| {
-                // Graph.IsBadState returns immediately for cluster members;
-                // the cluster vessel owns their overlap validity in Commit.
-                if self.nodes[node.0 as usize].cluster.is_some() {
-                    return false;
-                }
-                let Some(node_geometry) = node_geometry else {
-                    return false;
-                };
-                let candidates = if node_moved {
-                    &partners[..]
-                } else {
-                    &moved_partners[..]
-                };
-                candidates
+                partners
                     .iter()
                     .any(|&(other, other_geometry, other_moved)| {
                         pair_is_bad(
@@ -7228,7 +7192,43 @@ impl ArenaGraph {
                             other_moved,
                         )
                     })
-            })
+            });
+        }
+        // Go transaction.go:900 enumerates only pairs incident to dirty
+        // nodes. Keep both directional checks: a clean receiver needs only
+        // the moved partners, a moved receiver every partner.
+        let moved_partners = partners
+            .iter()
+            .copied()
+            .filter(|&(_, _, moved)| moved)
+            .collect::<Vec<_>>();
+        partners.iter().any(|&(node, node_geometry, node_moved)| {
+            // Graph.IsBadState returns immediately for cluster members;
+            // the cluster vessel owns their overlap validity in Commit.
+            if self.nodes[node.0 as usize].cluster.is_some() {
+                return false;
+            }
+            let Some(node_geometry) = node_geometry else {
+                return false;
+            };
+            let candidates = if node_moved {
+                &partners[..]
+            } else {
+                &moved_partners[..]
+            };
+            candidates
+                .iter()
+                .any(|&(other, other_geometry, other_moved)| {
+                    pair_is_bad(
+                        node,
+                        node_geometry,
+                        node_moved,
+                        other,
+                        other_geometry,
+                        other_moved,
+                    )
+                })
+        })
     }
 
     fn transaction_has_bad_state_overlap_mode(

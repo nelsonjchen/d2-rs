@@ -493,7 +493,13 @@ fn refit_container_bad_state(
         let d = refit_delta(
             graph,
             (node_id, point),
-            (member.id, Point { x: member.left, y: member.top }),
+            (
+                member.id,
+                Point {
+                    x: member.left,
+                    y: member.top,
+                },
+            ),
             incidents.get_or_insert_with(|| graph.packing_segment_incidents(node)),
             guard,
         )?;
