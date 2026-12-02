@@ -20,9 +20,6 @@ on:
         description: Upload the archives and installers to the release
         type: boolean
         default: true
-      ref:
-        description: Build this branch or commit instead of the tag (for a publish=false trial)
-        required: false
 
 permissions:
   contents: read
@@ -41,19 +38,13 @@ jobs:
       matrix:
         include:
           # Ubuntu 22.04 keeps the glibc floor at 2.35.
-          - { os: linux, arch: amd64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, pgo: true }
-          - { os: linux, arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, pgo: true }
-          # No PGO yet: the instrumented fat-LTO binary segfaults at exit on
-          # aarch64-apple-darwin, while the profile runtime writes its data
-          # (exit 139 after printing --version; release run 46855629374).
-          - { os: macos, arch: arm64, runner: macos-latest, target: aarch64-apple-darwin, pgo: false }
+          - { os: linux, arch: amd64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: linux, arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos, arch: arm64, runner: macos-latest, target: aarch64-apple-darwin }
           # GitHub has no Intel macOS runner left; cross-compile on arm64.
-          # Profiles must be collected natively, so this build has no PGO.
-          - { os: macos, arch: amd64, runner: macos-latest, target: x86_64-apple-darwin, pgo: false }
-          - { os: windows, arch: amd64, runner: windows-latest, target: x86_64-pc-windows-msvc, pgo: true }
-          # No PGO yet: the instrumented binary also segfaults at exit here
-          # (exit 139 on --version; release run 46879581616), as on macOS arm64.
-          - { os: windows, arch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc, pgo: false }
+          - { os: macos, arch: amd64, runner: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows, arch: amd64, runner: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows, arch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_INCREMENTAL: "0"
@@ -69,65 +60,17 @@ jobs:
           fi
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.ref || format('refs/tags/{0}', env.TAG) }}
+          ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: ${{ matrix.target }}
-          # llvm-profdata, matching rustc's LLVM, merges the PGO profiles.
-          components: llvm-tools
       - name: Build
         env:
           # Link the MSVC runtime statically, so the .exe needs no
           # Visual C++ redistributable, as Go's d2.exe needs none.
           RUSTFLAGS: ${{ contains(matrix.target, 'windows-msvc') && '-C target-feature=+crt-static' || '' }}
         run: cargo build --release --locked -p d2-rs --target ${{ matrix.target }}
-      # Profile-guided optimization: build an instrumented binary, run it on
-      # upstream's e2e diagram sources at the pinned corpus commit, and
-      # rebuild with the merged profile. The profile is never committed. The
-      # plain build above stays as the reference the optimized binary must
-      # match byte for byte.
-      - uses: actions/setup-python@v5
-        if: matrix.pgo
-        with:
-          python-version: "3.12"
-      - name: Fetch the PGO training inputs
-        if: matrix.pgo
-        run: |
-          commit=$(python -c 'import json; print(json.load(open("reference-manifest.json"))["d2"]["e2e_corpus"]["commit"])')
-          git clone --quiet --filter=blob:none --no-checkout https://github.com/d2lang/d2.git pgo-corpus
-          git -C pgo-corpus sparse-checkout set e2etests docs/examples
-          git -C pgo-corpus checkout --quiet "$commit"
-          python scripts/pgo-train.py inputs --corpus pgo-corpus
-      - name: Build with PGO
-        if: matrix.pgo
-        env:
-          BASE_RUSTFLAGS: ${{ contains(matrix.target, 'windows-msvc') && '-C target-feature=+crt-static' || '' }}
-        run: |
-          set -euo pipefail
-          target=${{ matrix.target }}
-          exe=d2-rs; if [[ "${{ matrix.os }}" == windows ]]; then exe=d2-rs.exe; fi
-          bin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
-          if command -v cygpath >/dev/null; then bin=$(cygpath -u "$bin"); fi
-          # Native absolute paths (D:\... on Windows) for rustc and the profiler.
-          profiles=$(python -c 'import os; print(os.path.abspath("pgo-profiles"))')
-          profdata=$(python -c 'import os; print(os.path.abspath("pgo.profdata"))')
-          RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-generate=$profiles" \
-            cargo build --release --locked -p d2-rs --target "$target" --target-dir target-pgo-generate
-          "target-pgo-generate/$target/release/$exe" --version
-          LLVM_PROFILE_FILE="$profiles/d2-%4m.profraw" \
-            python scripts/pgo-train.py train --corpus pgo-corpus --binary "target-pgo-generate/$target/release/$exe"
-          "$bin/llvm-profdata" merge -o "$profdata" "$profiles"
-          RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$profdata" \
-            cargo build --release --locked -p d2-rs --target "$target" --target-dir target-pgo
-          mkdir -p optimized && cp "target-pgo/$target/release/$exe" "optimized/$exe"
-      - name: Check the optimized binary against the plain build
-        if: matrix.pgo
-        run: |
-          exe=d2-rs; if [[ "${{ matrix.os }}" == windows ]]; then exe=d2-rs.exe; fi
-          python scripts/pgo-train.py compare --corpus pgo-corpus \
-            --plain "target/${{ matrix.target }}/release/$exe" --candidate "optimized/$exe"
-          cp "optimized/$exe" "target/${{ matrix.target }}/release/$exe"
       - name: Smoke test
         run: |
           exe=target/${{ matrix.target }}/release/d2-rs
