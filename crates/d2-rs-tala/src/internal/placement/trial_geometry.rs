@@ -76,6 +76,8 @@ pub(super) fn restore_trial_external_map_geometry(
 #[derive(Clone)]
 pub(super) struct TrialGeometrySnapshot {
     commit_state: super::binpack_guard::GeometryCommitState,
+    // False for a rollback-only snapshot, whose commit image is empty.
+    commit_recorded: bool,
     members: Option<super::shared_topology::OwnerGeometryMembersSnapshot>,
     legacy_node_order: Vec<NodeId>,
     tree_orientations: Vec<(super::owner_tree_map::OwnerTreeId, i64)>,
@@ -109,6 +111,10 @@ impl TrialGeometrySnapshot {
         context: &dyn limits::Context,
         guard: &mut limits::WorkGuard<'_>,
     ) -> Result<bool, limits::Error> {
+        assert!(
+            self.commit_recorded,
+            "rollback-only geometry snapshot cannot validate a commit"
+        );
         self.commit_state.validate_with_context_options(
             graph,
             overlaps,
@@ -211,6 +217,18 @@ impl ArenaGraph {
     }
 
     pub(super) fn trial_geometry_snapshot(&self) -> TrialGeometrySnapshot {
+        self.trial_geometry_snapshot_recording(true)
+    }
+
+    /// `trial_geometry_snapshot` for a trial that only rolls back: swap,
+    /// alignment and symmetry trials validate their own way and never read
+    /// the packing commit image, so it is not recorded. Go's Rollback
+    /// likewise restores only the slots, cluster states and trees.
+    pub(super) fn trial_geometry_rollback_snapshot(&self) -> TrialGeometrySnapshot {
+        self.trial_geometry_snapshot_recording(false)
+    }
+
+    fn trial_geometry_snapshot_recording(&self, record_commit: bool) -> TrialGeometrySnapshot {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(GeometrySnapshotUnchecked);
         let selected = self.trial_geometry_node_ids();
@@ -259,7 +277,7 @@ impl ArenaGraph {
                 }
             }
         }
-        let mut snapshot = self.trial_geometry_adapter_snapshot();
+        let mut snapshot = self.trial_geometry_adapter_snapshot(record_commit);
         snapshot.nodes = selected
             .iter()
             .map(|&node| {
@@ -269,10 +287,12 @@ impl ArenaGraph {
                 )
             })
             .collect();
-        for &node in &selected {
-            snapshot
-                .commit_state
-                .record_geometry(self, super::binpack_traversal::PackingNodeRef::Node(node));
+        if record_commit {
+            for &node in &selected {
+                snapshot
+                    .commit_state
+                    .record_geometry(self, super::binpack_traversal::PackingNodeRef::Node(node));
+            }
         }
         snapshot.owner_points = selected
             .iter()
@@ -288,9 +308,14 @@ impl ArenaGraph {
         snapshot
     }
 
-    fn trial_geometry_adapter_snapshot(&self) -> TrialGeometrySnapshot {
+    fn trial_geometry_adapter_snapshot(&self, record_commit: bool) -> TrialGeometrySnapshot {
         TrialGeometrySnapshot {
-            commit_state: super::binpack_guard::GeometryCommitState::begin_capture(self),
+            commit_state: if record_commit {
+                super::binpack_guard::GeometryCommitState::begin_capture(self)
+            } else {
+                super::binpack_guard::GeometryCommitState::unrecorded()
+            },
+            commit_recorded: record_commit,
             members: self
                 .geometry_members_snapshot(super::shared_topology::OwnerGraphId(0))
                 .ok(),
@@ -346,7 +371,7 @@ impl ArenaGraph {
         self.geometry_transaction_capture_walk(guard, &mut |graph, event| {
             if let GeometryCaptureEvent::Begin = event {
                 // originalNodesRef and its visible copy precede the first poll.
-                captured = Some(graph.trial_geometry_adapter_snapshot());
+                captured = Some(graph.trial_geometry_adapter_snapshot(true));
                 return;
             }
             let snapshot = captured.as_mut().expect("capture begins after preflight");
@@ -407,7 +432,7 @@ impl ArenaGraph {
             candidate.nodes.len(),
             "cluster geometry cannot allocate source nodes"
         );
-        let mut geometry = candidate.trial_geometry_snapshot();
+        let mut geometry = candidate.trial_geometry_rollback_snapshot();
         for (node, _) in &geometry.nodes {
             Pipeline::publish_induced_owner_point(self, *node, candidate.position(*node));
         }

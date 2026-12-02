@@ -523,7 +523,7 @@ impl ArenaGraph {
          -> Option<f64> {
             // Transaction.Rollback restores the transaction's geometry, as
             // the swap trials do; no whole-graph copy is needed.
-            let original = graph.trial_geometry_snapshot();
+            let original = graph.trial_geometry_rollback_snapshot();
             let original_positions = graph
                 .nodes
                 .iter()

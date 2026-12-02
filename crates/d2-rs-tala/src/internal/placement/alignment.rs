@@ -87,7 +87,7 @@ impl AlignmentTrialSnapshot {
         });
 
         Self {
-            geometry: graph.trial_geometry_snapshot(),
+            geometry: graph.trial_geometry_rollback_snapshot(),
             nodes: graph
                 .nodes
                 .iter()

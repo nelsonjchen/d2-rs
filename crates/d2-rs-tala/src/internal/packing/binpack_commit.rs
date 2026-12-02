@@ -31,6 +31,16 @@ impl CommitState {
             ordered: Default::default(),
         }
     }
+    /// A state that records nothing, for snapshots that only roll back and
+    /// never validate a commit.
+    pub(in crate::internal) fn unrecorded() -> Self {
+        Self {
+            order: Vec::new(),
+            geometry: Default::default(),
+            has_fixed: false,
+            ordered: Default::default(),
+        }
+    }
     pub(in crate::internal) fn record_geometry(
         &mut self,
         graph: &ArenaGraph,

@@ -21,7 +21,7 @@ struct SwapTrialSnapshot {
 impl SwapTrialSnapshot {
     fn capture(graph: &ArenaGraph) -> Self {
         Self {
-            geometry: graph.trial_geometry_snapshot(),
+            geometry: graph.trial_geometry_rollback_snapshot(),
         }
     }
     fn restore(self, graph: &mut ArenaGraph) {
