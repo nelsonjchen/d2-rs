@@ -1482,6 +1482,52 @@ impl ArenaGraph {
         )
     }
 
+    /// Verify mode for the retained alignment rollback point: it must equal
+    /// a fresh capture, and restoring it must leave the graph unchanged.
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_retained_alignment_state(
+        &mut self,
+        retained: &AlignmentTrialSnapshot,
+        existing_overlaps: &BTreeSet<(NodeId, NodeId)>,
+        existing_exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
+    ) {
+        let fresh = AlignmentTrialSnapshot::capture_with_overlap_state(
+            self,
+            existing_overlaps.clone(),
+            existing_exact_overlaps.clone(),
+        );
+        assert!(
+            format!("{:?}", fresh.nodes) == format!("{:?}", retained.nodes),
+            "retained alignment state: node geometry differs from a fresh capture"
+        );
+        assert!(
+            fresh.existing_overlaps == retained.existing_overlaps
+                && fresh.existing_exact_overlaps == retained.existing_exact_overlaps,
+            "retained alignment state: overlap exceptions differ"
+        );
+        let projected = |state: &AlignmentTrialSnapshot| {
+            state.projected_transaction_state.as_ref().map(|projected| {
+                format!(
+                    "{:?} {:?} {:?} {:?}",
+                    projected.nodes,
+                    projected.original_geometry,
+                    projected.existing_overlaps,
+                    projected.existing_exact_overlaps
+                )
+            })
+        };
+        assert!(
+            projected(&fresh) == projected(retained),
+            "retained alignment state: projected transaction state differs"
+        );
+        let live = self.geometry_fingerprint();
+        retained.restore(self);
+        if let Some(field) = live.difference(&self.geometry_fingerprint()) {
+            panic!("retained alignment state: restore changes {field}");
+        }
+        crate::internal::call_counts::count!(AlignPassStateVerified);
+    }
+
     fn align_axes_pass_with_sequence_records(
         &mut self,
         transaction_existing_overlaps: &BTreeSet<(NodeId, NodeId)>,
@@ -1565,6 +1611,11 @@ impl ArenaGraph {
             })
             .count();
         let mut changed = false;
+        // The rollback point of the previous edge, while no move has been
+        // committed since. Every alignment trial ends in a full rollback, so
+        // the graph is then exactly what restoring it produces, and a fresh
+        // capture (Go's UpdateState) would hold the same state.
+        let mut retained_state: Option<AlignmentTrialSnapshot> = None;
         for edge in edges.iter().copied() {
             let edge_ref = &self.edge_records[edge.0 as usize];
             let edge_from = edge_ref.from;
@@ -1631,11 +1682,24 @@ impl ArenaGraph {
             // visible), so capturing after the baseline would make the
             // accepted move commit from a different state than Go's
             // Transaction.Rollback followed by its final op.
-            let original_state = AlignmentTrialSnapshot::capture_with_overlap_state(
-                self,
-                transaction_existing_overlaps.clone(),
-                transaction_existing_exact_overlaps.clone(),
-            );
+            let original_state = match retained_state.take() {
+                Some(state) => {
+                    #[cfg(feature = "diagnostic-traces")]
+                    if crate::internal::trace_env_enabled("D2RS_VERIFY_ALIGN_PASS_STATE") {
+                        self.verify_retained_alignment_state(
+                            &state,
+                            transaction_existing_overlaps,
+                            transaction_existing_exact_overlaps,
+                        );
+                    }
+                    state
+                }
+                None => AlignmentTrialSnapshot::capture_with_overlap_state(
+                    self,
+                    transaction_existing_overlaps.clone(),
+                    transaction_existing_exact_overlaps.clone(),
+                ),
+            };
             let delta = self.alignment_deltas(edge);
             if crate::internal::trace_env_enabled("TALA_TRACE_ALIGN_SNAPSHOTS") {
                 let cluster_member = self
@@ -1805,6 +1869,9 @@ impl ArenaGraph {
                 {
                     best = Some((to_nodes, attempt));
                 }
+            }
+            if best.is_none() {
+                retained_state = Some(original_state);
             }
             if let Some((nodes, attempt)) = best {
                 if crate::internal::trace_env_enabled("TALA_TRACE_ALIGN_MOVES") {
