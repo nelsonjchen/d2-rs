@@ -84,6 +84,7 @@ impl PackingPeerExtrema {
 }
 
 impl ArenaGraph {
+    #[inline]
     pub(super) fn packing_bounds_geometry(
         &self,
         node: PackingNodeRef,

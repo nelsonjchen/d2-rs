@@ -24,9 +24,12 @@ pub(in crate::internal) struct CommitState {
 }
 impl CommitState {
     pub(in crate::internal) fn begin_capture(graph: &ArenaGraph) -> Self {
+        let order = primary(graph);
+        let mut geometry = crate::internal::IdHashMap::default();
+        geometry.reserve(order.len());
         Self {
-            order: primary(graph),
-            geometry: Default::default(),
+            order,
+            geometry,
             has_fixed: false,
             ordered: Default::default(),
         }

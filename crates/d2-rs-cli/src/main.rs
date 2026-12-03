@@ -4,11 +4,58 @@
 
 // Native d2-rs command boundary.
 
+use std::alloc::{GlobalAlloc, Layout};
+
 // The TALA and Dagre ports allocate many small, short-lived values where Go
 // amortizes through its GC; mimalloc cuts 3-16% of wall time on perf-bench
 // with byte-identical output.
 #[global_allocator]
-static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL_ALLOCATOR: CliAllocator = CliAllocator;
+
+struct CliAllocator;
+
+// Mimalloc's ordinary allocations provide at least word alignment. Keep the
+// aligned allocator for requests that need a stronger guarantee.
+unsafe impl GlobalAlloc for CliAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Both paths allocate layout.size() bytes at the required alignment.
+        unsafe {
+            if layout.align() <= align_of::<usize>() {
+                libmimalloc_sys::mi_malloc(layout.size()).cast()
+            } else {
+                mimalloc::MiMalloc.alloc(layout)
+            }
+        }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Both paths honor the layout and zero its bytes.
+        unsafe {
+            if layout.align() <= align_of::<usize>() {
+                libmimalloc_sys::mi_zalloc(layout.size()).cast()
+            } else {
+                mimalloc::MiMalloc.alloc_zeroed(layout)
+            }
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: The caller supplies a live mimalloc allocation and the
+        // original layout. Each path retains the required alignment.
+        unsafe {
+            if layout.align() <= align_of::<usize>() {
+                libmimalloc_sys::mi_realloc(ptr.cast(), size).cast()
+            } else {
+                mimalloc::MiMalloc.realloc(ptr, layout, size)
+            }
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Mimalloc frees allocations made by either path.
+        unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) };
+    }
+}
 
 use base64::Engine as _;
 use d2_rs_core::{
@@ -9476,9 +9523,8 @@ fn release_routing_memory() {
 }
 
 fn main() {
-    // Freed pages linger for mimalloc's default 10 ms purge delay; 2 ms keeps
-    // TALA tpmjs peak RSS at 116 MB instead of 127 MB (Go: 121 MB) at no
-    // measurable wall cost, while 0 ms costs about 5%.
+    // Give TALA workers 10 ms to reuse recently freed pages before mimalloc
+    // purges them. Keep the explicit collection after routing.
     // SAFETY: mi_option_set only stores an option value.
     unsafe { d2_rs_allocator_set_purge_delay() };
     d2_rs_tala::set_routing_release_hook(release_routing_memory);

@@ -22,6 +22,147 @@ impl Context for Observe {
         (poll == self.cancel).then_some(ContextError::Cancelled)
     }
 }
+
+#[cfg(feature = "diagnostic-traces")]
+#[test]
+fn live_score_reads_owner_mutation_at_edge_64() {
+    struct ClearAdjacent {
+        adjacent: NodeId,
+        clear: Cell<bool>,
+    }
+
+    impl Context for ClearAdjacent {
+        fn done(&self) -> Option<bool> {
+            None
+        }
+
+        fn error(&self) -> Option<ContextError> {
+            None
+        }
+
+        fn scoring_state(
+            &self,
+            _: &ArenaGraph,
+            site: &'static str,
+            _: Option<NodeId>,
+            iteration: Option<usize>,
+        ) {
+            self.clear
+                .set(site == "node-evaluate-edge" && iteration == Some(64));
+        }
+
+        fn error_with_owner(&self, owner: &mut ArenaGraph) -> Option<ContextError> {
+            if self.clear.get() {
+                owner.clear_position(self.adjacent);
+            }
+            None
+        }
+    }
+
+    let (mut owner, workspace, nodes, edges) = fixture("duplicate-65");
+    let mut scorer = OwnerSizelessEdgeLengthScorer::new(nodes[0], false);
+    let context = ClearAdjacent {
+        adjacent: nodes[1],
+        clear: Cell::new(false),
+    };
+    let mapping = CanonicalScoreMapping::new(owner.topology_arena_id().unwrap(), nodes, edges);
+    let actual = scorer
+        .score_with_owner(
+            &workspace,
+            &mut owner,
+            &mapping,
+            OwnerGraphId(0),
+            ScoreContext::new(&context),
+        )
+        .unwrap();
+    let expected = (0..64).fold(0.0_f64, |total, _| total + (5.0 + 3.0 / 20.0));
+    assert_eq!(actual.to_bits(), expected.to_bits());
+}
+
+#[cfg(feature = "diagnostic-traces")]
+#[test]
+fn live_near_score_reads_the_yielded_key_after_poll_64() {
+    struct DeleteNear {
+        root: NodeId,
+        near: NodeId,
+        at_boundary: Cell<bool>,
+    }
+
+    impl Context for DeleteNear {
+        fn done(&self) -> Option<bool> {
+            None
+        }
+
+        fn error(&self) -> Option<ContextError> {
+            None
+        }
+
+        fn scoring_state(
+            &self,
+            _: &ArenaGraph,
+            site: &'static str,
+            _: Option<NodeId>,
+            iteration: Option<usize>,
+        ) {
+            self.at_boundary
+                .set(site == "node-evaluate-near" && iteration == Some(64));
+        }
+
+        fn error_with_owner(&self, owner: &mut ArenaGraph) -> Option<ContextError> {
+            if self.at_boundary.get() {
+                let map = owner.owner_node_near_map(self.root).unwrap();
+                assert!(map.delete(Some(self.near)));
+                owner.clear_position(self.near);
+            }
+            None
+        }
+    }
+
+    let mut input = Graph::default();
+    let nodes: Vec<_> = (0..66)
+        .map(|index| input.add_node(crate::Node::new(index.to_string(), Size::default())))
+        .collect();
+    let mut owner = ArenaGraph::from_input(&input);
+    owner.initialize_shared_topology();
+    for (index, &node) in nodes.iter().enumerate() {
+        owner.set_position(
+            node,
+            Point {
+                x: index as f64,
+                y: 0.0,
+            },
+        );
+    }
+    let root = nodes[0];
+    owner
+        .set_owner_node_near_map(
+            root,
+            NodeNearMap::from_raw_keys(nodes[1..].iter().copied().map(Some)),
+        )
+        .unwrap();
+    let workspace = owner.clone();
+    let context = DeleteNear {
+        root,
+        near: nodes[65],
+        at_boundary: Cell::new(false),
+    };
+    let mapping = CanonicalScoreMapping::new(owner.topology_arena_id().unwrap(), nodes, vec![]);
+    let score = OwnerSizelessEdgeLengthScorer::new(root, false)
+        .score_with_owner(
+            &workspace,
+            &mut owner,
+            &mapping,
+            OwnerGraphId(0),
+            ScoreContext::new(&context),
+        )
+        .unwrap();
+
+    // The cursor already yielded the deleted key. Its now-missing position
+    // sets the minimum to zero instead of leaving the previous minimum of one.
+    assert!(owner.position(context.near).is_none());
+    assert_eq!(score.to_bits(), 0.0_f64.to_bits());
+}
+
 fn fixture(name: &str) -> (ArenaGraph, ArenaGraph, Vec<NodeId>, Vec<EdgeId>) {
     let mut input = Graph::default();
     let nodes = ["A", "B", "C", "V", "E"]

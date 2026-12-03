@@ -614,6 +614,7 @@ impl RefitNodeSet {
         }
         self.other.insert(node)
     }
+    #[inline]
     fn contains(&self, node: &PackingNodeRef) -> bool {
         if let PackingNodeRef::Node(id) = *node {
             if let Some(&seen) = self.nodes.get(id.0 as usize) {
@@ -834,6 +835,7 @@ impl<'a> RefitOverlapIndex<'a> {
         }
         &self.members[self.offsets[i]..self.offsets[i + 1]]
     }
+    #[inline]
     fn out_of_range_contains(&self, a: NodeId, b: NodeId) -> bool {
         ((a.0 as usize) >= self.node_count || (b.0 as usize) >= self.node_count)
             && self.source.contains(&if a < b { (a, b) } else { (b, a) })

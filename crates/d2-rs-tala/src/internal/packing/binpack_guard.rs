@@ -254,10 +254,13 @@ impl PackingState {
         Ok(state)
     }
     pub(super) fn restore(&self, graph: &mut ArenaGraph) {
+        // Restoring a saved binding can only bind its own node. If the live
+        // graph starts without bindings, inline nodes have nothing to release.
+        let had_bound_points = graph.has_bound_points();
         for (node, (geometry, point)) in &self.nodes {
             // An originally inline point must not be hidden by a binding
             // introduced during the candidate being rolled back.
-            if point.is_none() {
+            if had_bound_points && point.is_none() {
                 graph.release_materialized_owner_node_point(*node);
             }
             geometry.restore(&mut graph.nodes[node.0 as usize]);

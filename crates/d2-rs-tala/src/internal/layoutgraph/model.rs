@@ -613,10 +613,8 @@ pub(super) const STAGES: &[Stage] = &[
     Stage::Normalize,
 ];
 
-// Laid out by hand for the placement scans: the first 64-byte line holds
-// the box (position, rect) and the shape and container flags; the second the
-// spacing inputs (margins, loop offsets, incident edges); then the identity
-// and hierarchy fields. The remaining fields follow by alignment.
+// Keep the box and flags first, followed by the trial frame, owner and
+// ancestry fields, and the spacing and incidence inputs for placement scans.
 #[repr(C, align(64))]
 pub(super) struct ArenaNode {
     pub position: Option<Point>,
@@ -636,19 +634,40 @@ pub(super) struct ArenaNode {
     /// Recovered `Node.IsInvisible`. Invisible nodes still own ports and a
     /// center OVG node, but that center is not marked `IsNodeCenter`.
     pub is_invisible: bool,
-    /// Source label text can be explicitly empty while measured dimensions
-    /// remain present. Routing excludes those labels from obstacle scans.
-    pub(super) label_text_present: bool,
-    pub force_hierarchy: bool,
-    pub has_icon: bool,
-    pub layout_margins: Insets,
-    /// TALA `Node.LoopOffsets`, populated by `Pipeline.PreprocessStage`.
-    pub(super) loop_offsets: Option<LoopOffsetsMap>,
-    pub edges: IncidentEdges,
+    /// The completed child scope has published its shared-pointer frame. The
+    /// translation remains available for the later carrier copy-back, but it
+    /// must not be subtracted again from external transaction projections.
+    pub(super) scope_translation_materialized: bool,
+    /// The projection bridge may need a concrete coordinate for a shared Go
+    /// pointer whose `Box.TopLeft` is still nil. Preserve that logical nilness
+    /// after anchor materialization so lifecycle code such as
+    /// `Cluster.ArrangeClusterNodes` can take its recovered nil branch once.
+    pub(super) transaction_position_was_nil: bool,
+    /// This external carrier participates in overlap validation but must not
+    /// be refit by Transaction.repositionContainers during speculative moves.
+    pub(super) transaction_validation_only: bool,
+    /// Coordinate translation introduced when Rust copies a completed child
+    /// graph beneath a carrier that TALA still leaves unpositioned. External
+    /// transaction views subtract this translation until the parent graph
+    /// gives the carrier a real position.
+    pub(super) unpositioned_scope_translation: Option<Point>,
+    pub(super) transaction_anchor_offset: Option<Point>,
+    pub(super) transaction_anchor_tala_id: Option<i64>,
     pub tala_id: i64,
     pub container: Option<NodeId>,
     pub(super) cluster: Option<usize>,
     pub(super) sequence: Option<usize>,
+    /// Nearest node represented in the temporary placement graph that carries
+    /// this external container. TALA keeps shared node pointers, so moving the
+    /// represented ancestor also moves the external descendant. The flattened
+    /// adapter retains that relationship as an anchor plus relative offset.
+    /// Canonical node backing a projected value snapshot. This is supplied
+    /// during scope induction, before local NodeIds are remapped; entity IDs
+    /// cannot establish pointer identity.
+    pub(super) owner_geometry_source: Option<NodeId>,
+    pub(super) owner_geometry_anchor: Option<NodeId>,
+    pub layout_margins: Insets,
+    pub edges: IncidentEdges,
     /// Original Go `Node.Container` chain retained by temporary child graphs.
     ///
     /// SplitSubgraphs owns only a subset of `Graph.Nodes`, while transactions
@@ -656,6 +675,13 @@ pub(super) struct ArenaNode {
     /// chain is therefore needed to distinguish an external obstacle from an
     /// ancestor that `Graph.IsBadState` places in its exception set.
     pub(super) scoring_container_ancestors: Vec<i64>,
+    /// Source label text can be explicitly empty while measured dimensions
+    /// remain present. Routing excludes those labels from obstacle scans.
+    pub(super) label_text_present: bool,
+    pub force_hierarchy: bool,
+    pub has_icon: bool,
+    /// TALA `Node.LoopOffsets`, populated by `Pipeline.PreprocessStage`.
+    pub(super) loop_offsets: Option<LoopOffsetsMap>,
     /// Stable D2-visible debug identity used by diagnostic traces. Keep this
     /// beside the numeric TALA identity so temporary placement scopes can
     /// emit the same IDs after the owning Graph has been projected away.
@@ -667,11 +693,6 @@ pub(super) struct ArenaNode {
     /// is intentionally separate from `fixed_top_left` and does not constrain
     /// placement.
     pub initial_position: Option<Point>,
-    /// Coordinate translation introduced when Rust copies a completed child
-    /// graph beneath a carrier that TALA still leaves unpositioned. External
-    /// transaction views subtract this translation until the parent graph
-    /// gives the carrier a real position.
-    pub(super) unpositioned_scope_translation: Option<Point>,
     /// Sole actual nullable Near-map authority. Numerical Clone detaches;
     /// explicit retained headers and cursors preserve source map aliases.
     pub nears: super::node_near_map::NodeNearMap,
@@ -688,8 +709,6 @@ pub(super) struct ArenaNode {
     /// Temporary vessel that owns this external cluster member during a
     /// placement-scope transaction.
     pub(super) scoring_cluster_vessel: Option<i64>,
-    pub(super) transaction_anchor_tala_id: Option<i64>,
-    pub(super) transaction_anchor_offset: Option<Point>,
     pub content_insets: Insets,
     /// TALA `Node.padding`, populated once by `Node.UpdateSpacing` from fixed
     /// inside label and icon positions. Unlike `content_insets`, this is not a
@@ -702,19 +721,6 @@ pub(super) struct ArenaNode {
     pub(super) table_column_count: Option<usize>,
     pub input_id: NodeId,
     pub font_size: Option<u32>,
-    /// Nearest node represented in the temporary placement graph that carries
-    /// this external container. TALA keeps shared node pointers, so moving the
-    /// represented ancestor also moves the external descendant. The flattened
-    /// adapter retains that relationship as an anchor plus relative offset.
-    /// Canonical node backing a projected value snapshot. This is supplied
-    /// during scope induction, before local NodeIds are remapped; entity IDs
-    /// cannot establish pointer identity.
-    pub(super) owner_geometry_source: Option<NodeId>,
-    pub(super) owner_geometry_anchor: Option<NodeId>,
-    /// The completed child scope has published its shared-pointer frame. The
-    /// translation remains available for the later carrier copy-back, but it
-    /// must not be subtracted again from external transaction projections.
-    pub(super) scope_translation_materialized: bool,
     /// D2 sequence-diagram scope marker retained for diagnostic projection.
     /// This is separate from TALA's sequence aggregate carrier above.
     pub(super) is_sequence_diagram: bool,
@@ -727,14 +733,6 @@ pub(super) struct ArenaNode {
     /// Arrangement of a temporary TALA cluster vessel carried by this stable
     /// Rust node. `Node.edgeLength` gives such vessels a distinct direction.
     pub(super) scoring_cluster_arrangement: Option<ClusterArrangement>,
-    /// The projection bridge may need a concrete coordinate for a shared Go
-    /// pointer whose `Box.TopLeft` is still nil. Preserve that logical nilness
-    /// after anchor materialization so lifecycle code such as
-    /// `Cluster.ArrangeClusterNodes` can take its recovered nil branch once.
-    pub(super) transaction_position_was_nil: bool,
-    /// This external carrier participates in overlap validation but must not
-    /// be refit by Transaction.repositionContainers during speculative moves.
-    pub(super) transaction_validation_only: bool,
     pub canvas_position: Option<CanvasPosition>,
     pub label_aware_grid: bool,
     pub packed_grid: bool,
@@ -1500,29 +1498,29 @@ pub(super) fn projection_bloom_may_contain(bloom: u64, tala_id: i64) -> bool {
     bloom & projection_bloom_bit(tala_id) != 0
 }
 
-/// The slot lists of the projections whose child has a live position. Walk
+/// Visit projection slots whose child has a live position. Walk
 /// the smaller map and carry the position into the slot loop so that every
 /// projection of the same child shares a single position lookup.
-fn projection_slots_for_positions<'index, T>(
-    index: &'index IdHashMap<i64, Vec<T>>,
-    positions: &'index IdHashMap<i64, Option<Point>>,
-) -> impl Iterator<Item = (Point, &'index [T])> {
-    let by_index = index.len() <= positions.len();
-    let from_index = by_index.then(|| {
-        index.iter().filter_map(|(tala_id, slots)| {
-            let position = positions.get(tala_id).copied().flatten()?;
-            Some((position, slots.as_slice()))
-        })
-    });
-    let from_positions = (!by_index).then(|| {
-        positions
-            .iter()
-            .filter_map(|(tala_id, position)| Some(((*position)?, index.get(tala_id)?.as_slice())))
-    });
-    from_index
-        .into_iter()
-        .flatten()
-        .chain(from_positions.into_iter().flatten())
+fn visit_projection_slots<T>(
+    index: &IdHashMap<i64, Vec<T>>,
+    positions: &IdHashMap<i64, Option<Point>>,
+    mut visit: impl FnMut(Point, &[T]),
+) {
+    if index.len() <= positions.len() {
+        for (tala_id, slots) in index {
+            if let Some(position) = positions.get(tala_id).copied().flatten() {
+                visit(position, slots);
+            }
+        }
+    } else {
+        for (tala_id, position) in positions {
+            if let Some(position) = position
+                && let Some(slots) = index.get(tala_id)
+            {
+                visit(*position, slots);
+            }
+        }
+    }
 }
 
 fn changed_projection_offset(
@@ -1608,7 +1606,7 @@ impl SharedProjections {
         let mut changed = false;
         // A summary disjoint from the live children has no slot to update.
         if index.bloom & positions_bloom != 0 {
-            for (position, slots) in projection_slots_for_positions(&index.slots, positions) {
+            visit_projection_slots(&index.slots, positions, |position, slots| {
                 for &slot in slots {
                     if let Some(offset) =
                         changed_projection_offset(&self.0[slot], position, offset_for_owner)
@@ -1617,7 +1615,7 @@ impl SharedProjections {
                         changed = true;
                     }
                 }
-            }
+            });
         }
         #[cfg(feature = "diagnostic-traces")]
         if let Some(before) = before {
@@ -1852,7 +1850,7 @@ impl OrderedObstructionInventory {
         let mut changed = false;
         // A summary disjoint from the live children has no slot to update.
         if index.bloom & positions_bloom != 0 {
-            for (position, slots) in projection_slots_for_positions(&index.slots, positions) {
+            visit_projection_slots(&index.slots, positions, |position, slots| {
                 for &(set_slot, item_slot) in slots {
                     let item = &self.sets[set_slot].items.as_ref().unwrap()[item_slot];
                     if let Some(projection) = &item.projection
@@ -1870,7 +1868,7 @@ impl OrderedObstructionInventory {
                         changed = true;
                     }
                 }
-            }
+            });
         }
         #[cfg(feature = "diagnostic-traces")]
         if let Some(before) = before {

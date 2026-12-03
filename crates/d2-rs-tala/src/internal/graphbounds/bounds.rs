@@ -676,13 +676,9 @@ impl ArenaGraph {
         select_origin: bool,
         origin_for_node: impl Fn(NodeId) -> Option<Point>,
     ) -> (Option<Point>, Option<Point>) {
-        let boxes = nodes
+        let positioned = nodes
             .iter()
-            .map(|id| (&self.nodes[id.0 as usize], self.position(*id)))
-            .collect::<Vec<_>>();
-        let positioned = boxes
-            .iter()
-            .map(|(node, position)| Some((*node, (*position)?)))
+            .map(|id| Some((&self.nodes[id.0 as usize], self.position(*id)?)))
             .collect::<Option<Vec<_>>>();
         let (mut low, high) = positioned
             .as_ref()

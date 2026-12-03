@@ -395,6 +395,7 @@ pub(super) struct SizelessOptimizer<'a> {
     scoring_view: Option<ScoringView>,
     materialized_owner_points: Vec<NodeId>,
     materialized_owner_incidents: Vec<NodeId>,
+    owner_positions_pending: bool,
 }
 
 fn is_nested_trace_node(tala_id: i64) -> bool {
@@ -673,6 +674,7 @@ impl<'a> SizelessOptimizer<'a> {
             scoring_view: None,
             materialized_owner_points: Vec::new(),
             materialized_owner_incidents: Vec::new(),
+            owner_positions_pending: false,
         };
         if trace_sizeless_graph(optimizer.graph) {
             eprintln!(
@@ -755,15 +757,30 @@ impl<'a> SizelessOptimizer<'a> {
         if result.is_ok() {
             self.scoring_view = view;
         }
+        self.owner_positions_pending = true;
+        // Go's annealing passes read the live subgraph (node_placement.go:295).
+        // Compaction and the sized phase read the Rust workspace, so publish
+        // at those boundaries. Tracing can observe the workspace every pass.
+        if cfg!(feature = "diagnostic-traces") || result.is_err() || !context.stable_sized_owner() {
+            self.publish_owner_positions(session);
+        }
+        result
+    }
+
+    fn publish_owner_positions(&mut self, session: &OwnerScoreSession<'_>) {
+        if !self.owner_positions_pending {
+            return;
+        }
         refresh_owner_candidate_positions(
             self.graph,
             session.owner(),
             session.current_mapping().nodes(),
         );
-        result
+        self.owner_positions_pending = false;
     }
 
     pub(super) fn release_owner_geometry(&mut self, session: &mut OwnerScoreSession<'_>) {
+        self.publish_owner_positions(session);
         self.scoring_view = None;
         for node in self.materialized_owner_points.drain(..) {
             session
@@ -807,7 +824,10 @@ impl<'a> SizelessOptimizer<'a> {
         session: &mut OwnerScoreSession<'_>,
         schedule: &mut super::compaction_schedule::CompactionSchedule,
     ) -> Result<(), OptimizationError> {
-        use super::compaction_schedule::{CompactionImage, CompactionKey};
+        #[cfg(feature = "diagnostic-traces")]
+        use super::compaction_schedule::CompactionImage;
+        use super::compaction_schedule::CompactionKey;
+        self.publish_owner_positions(session);
         let key = CompactionKey::new(horizontal, factor, false);
         if schedule.known_no_op(key, self.graph, Some(session.owner())) {
             super::compaction_candidates::check_context(
@@ -826,9 +846,9 @@ impl<'a> SizelessOptimizer<'a> {
             }
             return self.reset_occupied_after_compaction(session);
         }
-        let before = CompactionImage::capture(self.graph, Some(session.owner()));
+        let before = schedule.capture_before(self.graph, session.owner());
         self.compact_with_owner_session(horizontal, factor, session)?;
-        schedule.record(key, before, self.graph, Some(session.owner()));
+        schedule.record_before(key, before, self.graph, session.owner());
         Ok(())
     }
 
@@ -2506,6 +2526,7 @@ mod tests {
             scoring_view: None,
             materialized_owner_points: Vec::new(),
             materialized_owner_incidents: Vec::new(),
+            owner_positions_pending: false,
         };
         assert_eq!(
             optimizer

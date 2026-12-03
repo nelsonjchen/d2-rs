@@ -585,6 +585,7 @@ fn closed_intervals_overlap(a1: f64, a2: f64, b1: f64, b2: f64) -> bool {
     a_min <= b_max && b_min <= a_max
 }
 
+#[inline(always)]
 fn segments_intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
     // layoutgraph.intersects evaluates all four sides before distinguishing
     // collinear intervals from straddling lines. Its comparison semantics also

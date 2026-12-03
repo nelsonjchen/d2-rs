@@ -8,10 +8,10 @@
 //! Missing real group vessels remain explicit unsupported operands.
 
 use super::limits::{OptimizationError, OptimizationWorkGuard};
+use super::owner_score_frame::AncestryVisited;
 #[cfg(test)]
 use super::shared_topology::TopologyVessel;
 use super::{ArenaGraph, NodeId, OwnerGraphId, OwnerTopologyError};
-use std::collections::BTreeSet;
 use std::fmt;
 
 const MAX_ENGINE_NODES: usize = 10_000;
@@ -76,8 +76,9 @@ pub(super) fn optimizer_owner_is_descendant_of(
     ancestor: Option<NodeId>,
     guard: &mut OptimizationWorkGuard<'_>,
 ) -> Result<bool, OwnerNearEligibilityError> {
-    let mut seen = BTreeSet::new();
+    let mut seen = AncestryVisited::new();
     let mut current = descendant;
+    let mut depth = 0;
     loop {
         step(owner, guard)?;
         if current == ancestor {
@@ -86,31 +87,13 @@ pub(super) fn optimizer_owner_is_descendant_of(
         let Some(node) = current else {
             return Ok(ancestor.is_none());
         };
-        if seen.contains(&node) {
-            // Auxiliary runtime group DebugID requires source metadata that
-            // cannot be fabricated from projected vessel/member IDs.
-            if owner.topology_source_input_node(node).is_none() {
-                return Err(OwnerNearEligibilityError::UnboundDebugId(node));
-            }
-            let live = owner
-                .topology_node(node)
-                .ok_or(OwnerTopologyError::UnknownNode(node))?;
-            return Err(OptimizationError::Invalid(format!(
-                "TALA {} found a cycle in node ancestry at {}",
-                guard.location(),
-                live.external_id
-            ))
-            .into());
+        if !seen.insert(node) {
+            return Err(ancestry_cycle_error(owner, node, guard));
         }
-        if seen.len() >= MAX_ENGINE_NODES {
-            return Err(OptimizationError::Invalid(format!(
-                "TALA {} ancestry exceeds node limit {}",
-                guard.location(),
-                MAX_ENGINE_NODES
-            ))
-            .into());
+        if depth == MAX_ENGINE_NODES {
+            return Err(ancestry_limit_error(guard));
         }
-        seen.insert(node);
+        depth += 1;
         let live = owner
             .topology_node(node)
             .ok_or(OwnerTopologyError::UnknownNode(node))?;
@@ -128,6 +111,39 @@ pub(super) fn optimizer_owner_is_descendant_of(
             None
         };
     }
+}
+
+#[cold]
+#[inline(never)]
+fn ancestry_cycle_error(
+    owner: &ArenaGraph,
+    node: NodeId,
+    guard: &OptimizationWorkGuard<'_>,
+) -> OwnerNearEligibilityError {
+    // An auxiliary node's DebugID requires source metadata.
+    if owner.topology_source_input_node(node).is_none() {
+        return OwnerNearEligibilityError::UnboundDebugId(node);
+    }
+    let Some(live) = owner.topology_node(node) else {
+        return OwnerTopologyError::UnknownNode(node).into();
+    };
+    OptimizationError::Invalid(format!(
+        "TALA {} found a cycle in node ancestry at {}",
+        guard.location(),
+        live.external_id
+    ))
+    .into()
+}
+
+#[cold]
+#[inline(never)]
+fn ancestry_limit_error(guard: &OptimizationWorkGuard<'_>) -> OwnerNearEligibilityError {
+    OptimizationError::Invalid(format!(
+        "TALA {} ancestry exceeds node limit {}",
+        guard.location(),
+        MAX_ENGINE_NODES
+    ))
+    .into()
 }
 
 pub(super) fn can_optimize_owner_node_guarded(

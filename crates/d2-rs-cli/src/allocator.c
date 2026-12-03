@@ -8,5 +8,5 @@ void d2_rs_allocator_collect(void) {
 }
 
 void d2_rs_allocator_set_purge_delay(void) {
-    mi_option_set(mi_option_purge_delay, 2);
+    mi_option_set(mi_option_purge_delay, 10);
 }

@@ -17,6 +17,7 @@ use super::scoring_context::{ScoreContext, score_entry, score_interval, score_po
 use super::scoring_view::{ScoringView, SizedScoringBox, SizedScoringPosition, SizedScoringView};
 use super::*;
 use crate::internal::limits;
+use std::borrow::Cow;
 
 #[path = "../placement/owner_sizeless_topology.rs"]
 mod owner_sizeless_topology;
@@ -29,8 +30,15 @@ fn sized_exit_compares_above(value: f64, bound: f64) -> bool {
     !((value - bound).abs() < 0.0001) && value.total_cmp(&bound) == std::cmp::Ordering::Greater
 }
 
+#[cold]
 fn owner_score_error(error: impl std::fmt::Display) -> limits::Error {
-    limits::Error::Invalid(format!("TALA owner scoring: {error}"))
+    #[cold]
+    #[inline(never)]
+    fn format_error(error: &dyn std::fmt::Display) -> limits::Error {
+        limits::Error::Invalid(format!("TALA owner scoring: {error}"))
+    }
+
+    format_error(&error)
 }
 
 fn owner_score_incidents(
@@ -314,6 +322,7 @@ enum OwnerSizelessAccess<'a, 'b> {
     },
 }
 impl OwnerSizelessAccess<'_, '_> {
+    #[inline]
     fn frame(&self) -> Result<OwnerScoreFrame<'_>, limits::Error> {
         match self {
             Self::Borrowed(frame) => Ok((*frame).clone()),
@@ -358,6 +367,7 @@ impl OwnerSizelessAccess<'_, '_> {
             }
         }
     }
+    #[inline]
     fn check(&mut self, context: ScoreContext<'_>) -> Result<(), limits::Error> {
         match self {
             Self::Borrowed(_) => context.check(),
@@ -428,25 +438,6 @@ macro_rules! owner_sizeless_entry {
         $access.entry($context)?;
     };
 }
-macro_rules! owner_sizeless_interval {
-    ($context:expr,$access:expr,$frame:ident,$site:expr,$node:expr,$iteration:expr) => {
-        #[cfg(feature = "diagnostic-traces")]
-        let diagnostic_args = ($site, $node, Some($iteration));
-        drop($frame);
-        if $iteration % 64 == 0 {
-            #[cfg(feature = "diagnostic-traces")]
-            $access.observe(
-                $context,
-                diagnostic_args.0,
-                diagnostic_args.1,
-                diagnostic_args.2,
-            )?;
-            $access.check($context)?;
-        }
-        let $frame = $access.frame()?;
-    };
-}
-
 /// Verify mode of shared sizeless admissions: each skipped admission and
 /// frame validation is run anyway and must succeed with the same topology.
 #[cfg(feature = "diagnostic-traces")]
@@ -942,6 +933,12 @@ impl OwnerSizelessEdgeLengthScorer {
             })
         };
         drop(frame);
+        let stable_nears = if cfg!(feature = "diagnostic-traces") {
+            // Exclusive diagnostic polls can observe the owner.
+            context.is_none()
+        } else {
+            context.stable_owner()
+        };
         if let Some(prepared) = &self.prepared {
             if topology
                 .as_ref()
@@ -952,15 +949,18 @@ impl OwnerSizelessEdgeLengthScorer {
                 ));
             }
             for _index in 0..prepared.checks {
-                let frame = access.frame()?;
-                owner_sizeless_poll!(
+                #[cfg(feature = "diagnostic-traces")]
+                access.observe(
                     context,
-                    access,
-                    frame,
                     "scorer-replay-preparation",
                     Some(prepared.topology.node),
-                    Some(_index)
-                );
+                    Some(_index),
+                )?;
+                #[cfg(not(feature = "diagnostic-traces"))]
+                if !stable_nears {
+                    drop(access.frame()?);
+                }
+                access.check(context)?;
             }
         } else {
             // On cancellation/error, no prepared scratch is published; a
@@ -984,56 +984,54 @@ impl OwnerSizelessEdgeLengthScorer {
         let frame = access.frame()?;
         let near_map = frame
             .owner()
-            .owner_node_near_map(node)
+            .owner_node_near_map_ref(node)
             .map_err(owner_score_error)?;
-        drop(frame);
-        if !near_map.is_empty() {
+        let frame = if near_map.is_empty() {
+            // With no Near poll, the same owner frame serves common-uncles.
+            frame
+        } else if stable_nears {
             let mut minimum = f64::INFINITY;
-            let cursor = near_map.live_cursor();
-            let mut index = 0;
-            for near in cursor {
-                // As for the edges: only the first entry frame can observe a
-                // state no earlier frame has validated.
-                let frame = if index == 0 {
-                    Some(access.frame()?)
-                } else {
-                    None
-                };
-                owner_sizeless_interval!(
+            near_map.try_for_each_key(true, |index, key| {
+                score_interval!(
                     context,
-                    access,
-                    frame,
+                    frame.owner(),
                     "node-evaluate-near",
                     Some(node),
                     index
-                );
-                index += 1;
-                let near =
-                    near.expect("runtime error: invalid memory address or nil pointer dereference");
-                let distance = if let Some(view) = view {
-                    view.position(near).map(|_| {
-                        super::owner_sizeless_geometry::direct_distance(
-                            view,
-                            Some(node),
-                            Some(near),
-                        )
-                    })
-                } else {
-                    frame.position(near).map_err(owner_score_error)?.map(|_| {
-                        super::owner_sizeless_geometry::direct_distance(
-                            &frame,
-                            Some(node),
-                            Some(near),
-                        )
-                    })
+                )?;
+                minimum = sizeless_near_minimum(&frame, view, node, key, minimum)?;
+                Ok::<_, limits::Error>(())
+            })?;
+            total += minimum;
+            frame
+        } else {
+            let mut cursor = near_map.live_cursor();
+            drop(frame);
+            let mut minimum = f64::INFINITY;
+            // Go's range picks the key before polling and reads its position
+            // afterward (edge_length.go:1541–1552). Borrow the frame between
+            // polls and leave subsequent keys in the live cursor.
+            'intervals: for _start in (0..).step_by(64) {
+                let Some(mut key) = cursor.next() else {
+                    break;
                 };
-                minimum = distance.map_or(0.0, |distance| {
-                    super::owner_sizeless_geometry::source_min(minimum, distance)
-                });
+                #[cfg(feature = "diagnostic-traces")]
+                access.observe(context, "node-evaluate-near", Some(node), Some(_start))?;
+                access.check(context)?;
+                let frame = access.frame()?;
+                for offset in 0..64 {
+                    minimum = sizeless_near_minimum(&frame, view, node, key, minimum)?;
+                    if offset < 63 {
+                        let Some(next) = cursor.next() else {
+                            break 'intervals;
+                        };
+                        key = next;
+                    }
+                }
             }
             total += minimum;
-        }
-        let frame = access.frame()?;
+            access.frame()?
+        };
         let receiver = frame
             .graph_id(node)
             .map_err(owner_score_error)?
@@ -1070,34 +1068,40 @@ impl OwnerSizelessEdgeLengthScorer {
         #[cfg(feature = "diagnostic-traces")]
         let node = prepared.topology.node;
         let mut total = 0.0;
-        for (index, &edge) in prepared.incident.iter().enumerate() {
+        // Match Go's edge_length.go:517–527 and poll.go:94–101: poll
+        // before the first edge of each interval, then read the same owner
+        // until the next poll can mutate it.
+        for (interval, edges) in prepared.incident.chunks(64).enumerate() {
+            let start = interval * 64;
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(EdgeTermVisited);
-            // The interval rebuilds the frame it uses. An entry frame is
-            // validated before it only at index 0: a later entry would see
-            // exactly the state the previous iteration's frame validated,
-            // since nothing polls or writes in between.
-            let frame = if index == 0 {
-                Some(access.frame()?)
-            } else {
-                None
-            };
-            owner_sizeless_interval!(
-                context,
-                access,
-                frame,
-                "node-evaluate-edge",
-                Some(node),
-                index
-            );
-            let Some((distance, _)) =
-                live_sizeless_edge_term(&frame, prepared, self.direction_penalty, index, edge)?
-            else {
-                continue;
-            };
-            total += distance;
+            // Validate before the first poll just as the per-edge loop did.
+            if start == 0 {
+                drop(access.frame()?);
+            }
             #[cfg(feature = "diagnostic-traces")]
-            crate::internal::call_counts::count!(EdgeTermDone);
+            access.observe(context, "node-evaluate-edge", Some(node), Some(start))?;
+            access.check(context)?;
+            let frame = access.frame()?;
+            for (offset, &edge) in edges.iter().enumerate() {
+                #[cfg(feature = "diagnostic-traces")]
+                if offset != 0 {
+                    crate::internal::call_counts::count!(EdgeTermVisited);
+                }
+                let Some((distance, _)) = live_sizeless_edge_term(
+                    &frame,
+                    prepared,
+                    self.direction_penalty,
+                    start + offset,
+                    edge,
+                )?
+                else {
+                    continue;
+                };
+                total += distance;
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(EdgeTermDone);
+            }
         }
         Ok(total)
     }
@@ -1162,6 +1166,29 @@ impl OwnerSizelessEdgeLengthScorer {
         }
         Ok(total)
     }
+}
+
+#[inline]
+fn sizeless_near_minimum(
+    frame: &OwnerScoreFrame<'_>,
+    view: Option<&ScoringView>,
+    node: NodeId,
+    key: Option<NodeId>,
+    minimum: f64,
+) -> Result<f64, limits::Error> {
+    use super::owner_sizeless_geometry::{direct_distance, source_min};
+
+    let near = key.expect("runtime error: invalid memory address or nil pointer dereference");
+    let distance = if let Some(view) = view {
+        view.position(near)
+            .map(|_| direct_distance(view, Some(node), Some(near)))
+    } else {
+        frame
+            .position(near)
+            .map_err(owner_score_error)?
+            .map(|_| direct_distance(frame, Some(node), Some(near)))
+    };
+    Ok(distance.map_or(0.0, |distance| source_min(minimum, distance)))
 }
 
 #[cfg(test)]
@@ -5255,6 +5282,29 @@ impl ArenaGraph {
         .expect("unchecked scoring context cannot cancel")
     }
 
+    /// The ordinary preprocessed slice already has the order the Go
+    /// obstruction scan reads from Graph.Containers (edge_length.go:1035–1052).
+    #[inline]
+    fn scoring_obstruction_order(
+        &self,
+        scope: Option<NodeId>,
+        allow_materialized: bool,
+    ) -> Cow<'_, [NodeId]> {
+        if !crate::internal::trace_env_enabled("TALA_TRACE_OBSTRUCTION_ORDER")
+            && self.clusters.is_empty()
+            && let Some(preprocessed) = self.preprocessed_tree_children.get(&scope)
+            && (!allow_materialized
+                || self.containers.with_header_entry(&scope, |header| {
+                    header.is_none_or(|children| children.len() <= preprocessed.len())
+                }))
+        {
+            return Cow::Borrowed(preprocessed);
+        }
+        Cow::Owned(
+            self.obstruction_container_node_order_with_materialized(scope, allow_materialized),
+        )
+    }
+
     /// Retain Graph.Containers slice boundaries as well as the existing
     /// endpoint-to-shared-ancestor visit order. Cancellation resets its inner
     /// index at each source slice, including an empty slice.
@@ -5263,7 +5313,7 @@ impl ArenaGraph {
         node: NodeId,
         adjacent: NodeId,
         tree_children_restored: bool,
-    ) -> Vec<Vec<NodeId>> {
+    ) -> Vec<Cow<'_, [NodeId]>> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(ObstructionSetBuild);
         // Container chains, nil-terminated, read in place: Go walks
@@ -5318,10 +5368,7 @@ impl ArenaGraph {
                 if !insert(scope) {
                     break;
                 }
-                sets.push(self.obstruction_container_node_order_with_materialized(
-                    scope,
-                    tree_children_restored,
-                ));
+                sets.push(self.scoring_obstruction_order(scope, tree_children_restored));
                 #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
                 if CAPTURE {
                     record_route_scope(scope, sets.last().unwrap().len());
@@ -5335,9 +5382,12 @@ impl ArenaGraph {
         }
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
-            assert_eq!(
-                sets,
-                self.scoring_obstruction_sets_copied(node, adjacent, tree_children_restored)
+            let copied =
+                self.scoring_obstruction_sets_copied(node, adjacent, tree_children_restored);
+            assert!(
+                sets.iter()
+                    .map(Cow::as_ref)
+                    .eq(copied.iter().map(Vec::as_slice))
             );
         }
         sets
@@ -5514,6 +5564,43 @@ impl ArenaGraph {
             None,
             context,
         )
+    }
+
+    // Match the order of Go's Graph.Containers when an induced arena has
+    // reordered sibling projections. Only the out-of-order case copies.
+    #[cold]
+    #[inline(never)]
+    fn reorder_projected_obstructions(
+        &self,
+        obstructions: &[ProjectedAdjacent],
+    ) -> Vec<ProjectedAdjacent> {
+        let mut ordered = obstructions.to_vec();
+        let mut group_start = 0;
+        while group_start < ordered.len() {
+            let Some(container_tala_id) = ordered[group_start].container_tala_id else {
+                group_start += 1;
+                continue;
+            };
+            let mut group_end = group_start + 1;
+            while group_end < ordered.len()
+                && ordered[group_end].container_tala_id == Some(container_tala_id)
+            {
+                group_end += 1;
+            }
+            if let Some(children) = self
+                .transaction_external_container_children
+                .get(&container_tala_id)
+            {
+                ordered[group_start..group_end].sort_by_key(|projected| {
+                    children
+                        .iter()
+                        .position(|child| child.tala_id == projected.tala_id)
+                        .unwrap_or(usize::MAX)
+                });
+            }
+            group_start = group_end;
+        }
+        ordered
     }
 
     fn edge_route_penalty_with_owner_frame_checked<const CAPTURE: bool>(
@@ -6109,7 +6196,6 @@ impl ArenaGraph {
         // different sibling order, even though each projected box is right.
         // Restore the order within each retained container before running the
         // stateful alternate-route predicate.
-        let mut ordered_projected_obstructions = None;
         // The stable sort leaves a group whose keys already ascend unchanged,
         // so copy the inventory only when some group is out of order.
         let container_order_key = |projected: &ProjectedAdjacent| {
@@ -6134,38 +6220,10 @@ impl ArenaGraph {
                     )
             })
         };
-        if let Some(obstructions) = projected_obstructions_source
+        let ordered_projected_obstructions = projected_obstructions_source
             .filter(|_| full_obstruction_inventory.is_none())
             .filter(|obstructions| needs_container_order(obstructions))
-        {
-            let mut ordered = obstructions.to_vec();
-            let mut group_start = 0;
-            while group_start < ordered.len() {
-                let Some(container_tala_id) = ordered[group_start].container_tala_id else {
-                    group_start += 1;
-                    continue;
-                };
-                let mut group_end = group_start + 1;
-                while group_end < ordered.len()
-                    && ordered[group_end].container_tala_id == Some(container_tala_id)
-                {
-                    group_end += 1;
-                }
-                if let Some(children) = self
-                    .transaction_external_container_children
-                    .get(&container_tala_id)
-                {
-                    ordered[group_start..group_end].sort_by_key(|projected| {
-                        children
-                            .iter()
-                            .position(|child| child.tala_id == projected.tala_id)
-                            .unwrap_or(usize::MAX)
-                    });
-                }
-                group_start = group_end;
-            }
-            ordered_projected_obstructions = Some(ordered);
-        }
+            .map(|obstructions| self.reorder_projected_obstructions(obstructions));
         let projected_obstructions = ordered_projected_obstructions
             .as_deref()
             .or(projected_obstructions_source);
@@ -6628,7 +6686,7 @@ impl ArenaGraph {
             };
             let sets = cached_obstructions
                 .into_iter()
-                .chain(live_sets.iter().map(Vec::as_slice));
+                .chain(live_sets.iter().map(Cow::as_ref));
             'sets: for (set_index, obstructions) in sets.enumerate() {
                 #[cfg(feature = "diagnostic-traces")]
                 context.observe_obstruction_set(set_index);
@@ -6948,6 +7006,7 @@ impl ArenaGraph {
     // MinHeight include the main and both arrowhead labels as recovered in
     // d2transpiler.go. Directional margins are enabled on the recovered
     // CombineSubgraphs surface below.
+    #[inline]
     pub(super) fn spacing_delta(&self, node: NodeId, other: NodeId, proposed: Point) -> f64 {
         let active_other = self.active_aggregate_owner(other);
         // Ordinary nodes retain the recovered Node.Edges membership for the
@@ -6994,6 +7053,29 @@ impl ArenaGraph {
                 return horizontal;
             }
         }
+        self.spacing_delta_for_nodes(
+            node,
+            other,
+            proposed,
+            table,
+            first_margins,
+            second_margins,
+            (connected, max_edge_width, max_edge_height),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spacing_delta_for_nodes(
+        &self,
+        node: NodeId,
+        other: NodeId,
+        proposed: Point,
+        table: bool,
+        first_margins: Insets,
+        second_margins: Insets,
+        metrics: (bool, f64, f64),
+    ) -> f64 {
         self.spacing_delta_for_geometry(
             proposed,
             self.active_node_size(node),
@@ -7002,7 +7084,7 @@ impl ArenaGraph {
             table,
             first_margins,
             second_margins,
-            (connected, max_edge_width, max_edge_height),
+            metrics,
         )
     }
 
@@ -7151,6 +7233,7 @@ impl ArenaGraph {
         }
     }
 
+    #[inline]
     pub(super) fn spacing_delta_with_loops(
         &self,
         node: NodeId,
@@ -10250,24 +10333,22 @@ impl ArenaGraph {
                 .owner_node_near_map_ref(canonical)
                 .map_err(owner_score_error)?;
             near_count = near_map.len();
-            if !near_map.is_empty() {
+            if near_count != 0 {
                 let mut minimum = f64::INFINITY;
-                let cursor = near_map.live_cursor();
-                let mut index = 0;
-                for near in cursor {
+                near_map.try_for_each_key(context.stable_owner(), |index, near| {
                     score_interval!(context, self, "node-near", Some(node), index)?;
-                    index += 1;
                     let near = near
                         .expect("runtime error: invalid memory address or nil pointer dereference");
                     if frame.position(near).map_err(owner_score_error)?.is_none() {
                         minimum = 0.0;
-                        continue;
+                        return Ok::<_, limits::Error>(());
                     }
                     minimum = super::owner_sizeless_geometry::source_min(
                         minimum,
                         super::owner_sizeless_geometry::sized_distance(frame, canonical, near),
                     );
-                }
+                    Ok(())
+                })?;
                 total += minimum;
             }
         } else if let Some((owner, canonical)) = near_owner {
@@ -10277,18 +10358,15 @@ impl ArenaGraph {
                 .owner_node_near_map_ref(canonical)
                 .map_err(owner_score_error)?;
             near_count = near_map.len();
-            if !near_map.is_empty() {
+            if near_count != 0 {
                 let mut minimum = f64::INFINITY;
-                let cursor = near_map.live_cursor();
-                let mut index = 0;
-                for near in cursor {
+                near_map.try_for_each_key(context.stable_owner(), |index, near| {
                     score_interval!(context, self, "node-near", Some(node), index)?;
-                    index += 1;
                     let near = near
                         .expect("runtime error: invalid memory address or nil pointer dereference");
                     if owner.position(near).is_none() {
                         minimum = 0.0;
-                        continue;
+                        return Ok::<_, limits::Error>(());
                     }
                     // A Near key denotes the actual pointer, even when it is
                     // a retained cluster/sequence member. Candidate placement
@@ -10314,7 +10392,8 @@ impl ArenaGraph {
                         )
                     };
                     minimum = super::owner_sizeless_geometry::source_min(minimum, distance);
-                }
+                    Ok(())
+                })?;
                 total += minimum;
             }
         } else if let Some(vessel) = bound_near_vessel.or_else(|| {
@@ -10326,17 +10405,14 @@ impl ArenaGraph {
                 .owner_node_near_map_ref(vessel)
                 .map_err(owner_score_error)?;
             near_count = near_map.len();
-            if !near_map.is_empty() {
+            if near_count != 0 {
                 let scoring_box = (
                     self.active_node_position(node).expect("positioned vessel"),
                     self.active_node_size(node),
                 );
                 let mut minimum = f64::INFINITY;
-                let cursor = near_map.live_cursor();
-                let mut index = 0;
-                for near in cursor {
+                near_map.try_for_each_key(context.stable_owner(), |index, near| {
                     score_interval!(context, self, "node-near", Some(node), index)?;
-                    index += 1;
                     let near = near
                         .expect("runtime error: invalid memory address or nil pointer dereference");
                     // Only an exact allocated vessel pointer denotes another
@@ -10354,7 +10430,7 @@ impl ArenaGraph {
                     );
                     let Some(position) = position else {
                         minimum = 0.0;
-                        continue;
+                        return Ok::<_, limits::Error>(());
                     };
                     let size = near_carrier
                         .map_or(self.nodes[near.0 as usize].rect.size, |carrier| {
@@ -10364,7 +10440,8 @@ impl ArenaGraph {
                         scoring_box,
                         (position, size),
                     ));
-                }
+                    Ok(())
+                })?;
                 total += minimum;
             }
         } else {

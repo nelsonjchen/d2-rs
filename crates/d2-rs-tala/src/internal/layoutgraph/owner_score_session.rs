@@ -454,9 +454,12 @@ impl OwnerOptimizerMutationSnapshot {
         })?;
         self.seen_nodes.insert(node);
         let mut geometry = OwnerNodeGeometry::from_node(live);
-        geometry.position = owner.position(node);
         let point = match owner.owner_node_point(node) {
-            Ok(p) => Some(p.snapshot()),
+            Ok(point) => {
+                let snapshot = point.snapshot();
+                geometry.position = snapshot.captured_value();
+                Some(snapshot)
+            }
             Err(OwnerTopologyError::UnboundNodePoint(_)) => None,
             Err(e) => return Err(OptimizationError::Invalid(e.to_string())),
         };
@@ -1651,19 +1654,11 @@ impl<'a> OwnerScoreSession<'a> {
         Ok(())
     }
 
-    /// SplitSubgraphs/direct retain Source pointers rather than copying stale
-    /// projected boxes. Resolve only explicit owner handles, leave the
-    /// numerical transport unmodified unless all of them are valid, and
-    /// retain nil geometry.
-    pub(super) fn refresh_explicit_owner_projections(
-        &self,
-        workspace: &mut ArenaGraph,
-    ) -> Result<(), OwnerScoreSessionError> {
-        // The owner is immutably borrowed for the entire refresh. Every
-        // carrier's explicit handles are validated first, in the original
-        // order, so an unknown handle leaves the numerical transport
-        // unmodified; then each carrier's current geometry is read directly.
-        let unknown = workspace
+    fn first_unknown_projection_handle(
+        workspace: &ArenaGraph,
+        node_count: usize,
+    ) -> Option<NodeId> {
+        workspace
             .transaction_external_containers
             .iter()
             .chain(
@@ -1680,9 +1675,41 @@ impl<'a> OwnerScoreSession<'a> {
             )
             .flat_map(|node| [node.owner_geometry_source, node.owner_geometry_anchor])
             .flatten()
-            .find(|&canonical| self.owner.topology_node(canonical).is_none());
-        if let Some(canonical) = unknown {
-            return Err(OwnerTopologyError::UnknownNode(canonical).into());
+            .find(|&canonical| canonical.0 as usize >= node_count)
+    }
+
+    /// SplitSubgraphs/direct retain Source pointers rather than copying stale
+    /// projected boxes. Validate every explicit handle before writing geometry.
+    pub(super) fn refresh_explicit_owner_projections(
+        &self,
+        workspace: &mut ArenaGraph,
+    ) -> Result<(), OwnerScoreSessionError> {
+        self.refresh_explicit_owner_projections_with_validation(workspace, &mut None)
+    }
+
+    /// A compaction move refreshes geometry on the same workspace repeatedly.
+    /// The caller must start with None and keep that workspace's projection
+    /// lists and handles fixed. Node handles are dense indices, so the owner
+    /// node count is the only owner state that can affect their validity.
+    pub(super) fn refresh_explicit_owner_projections_with_validation(
+        &self,
+        workspace: &mut ArenaGraph,
+        validated_node_count: &mut Option<usize>,
+    ) -> Result<(), OwnerScoreSessionError> {
+        let node_count = self.owner.nodes.len();
+        let already_valid = *validated_node_count == Some(node_count);
+        #[cfg(feature = "diagnostic-traces")]
+        if already_valid && crate::internal::trace_env_enabled("D2RS_VERIFY_PROJECTION_HANDLES") {
+            assert!(
+                Self::first_unknown_projection_handle(workspace, node_count).is_none(),
+                "compaction projection handles became invalid after validation"
+            );
+        }
+        if !already_valid {
+            if let Some(canonical) = Self::first_unknown_projection_handle(workspace, node_count) {
+                return Err(OwnerTopologyError::UnknownNode(canonical).into());
+            }
+            *validated_node_count = Some(node_count);
         }
         for node in workspace
             .transaction_external_containers
@@ -2501,7 +2528,10 @@ impl<'a> OwnerScoreSession<'a> {
                 Err(OwnerTopologyError::UnboundNodePoint(_)) => None,
                 Err(error) => return Err(error.into()),
             };
-            positions.push((node, self.owner.position(node), live.rect.origin, point));
+            let position = point
+                .as_ref()
+                .map_or(live.position, OwnerNodePointSnapshot::captured_value);
+            positions.push((node, position, live.rect.origin, point));
             let Some(receiver) = receiver else { continue };
             if live.is_container {
                 let map = self
@@ -4323,8 +4353,12 @@ mod tests {
             .insert(999, vec![projection]);
         let canonical = mapping(&owner);
         let session = OwnerScoreSession::new(&mut owner, OwnerGraphId(0), canonical, None).unwrap();
+        let mut validated_node_count = None;
         session
-            .refresh_explicit_owner_projections(&mut workspace)
+            .refresh_explicit_owner_projections_with_validation(
+                &mut workspace,
+                &mut validated_node_count,
+            )
             .unwrap();
         let projected = &workspace.transaction_external_container_children[&999][0];
         assert_eq!(projected.position, retained.get());
@@ -4334,7 +4368,10 @@ mod tests {
         );
         session.owner.clear_position(child);
         session
-            .refresh_explicit_owner_projections(&mut workspace)
+            .refresh_explicit_owner_projections_with_validation(
+                &mut workspace,
+                &mut validated_node_count,
+            )
             .unwrap();
         assert!(
             workspace.transaction_external_container_children[&999][0]

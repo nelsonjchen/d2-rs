@@ -371,7 +371,9 @@ impl ArenaGraph {
         guard: &mut limits::WorkGuard<'_>,
         visitor: &mut F,
     ) -> Result<(), limits::Error> {
-        let mut pending = root.into_iter().collect::<Vec<_>>();
+        let mut pending = std::mem::take(&mut seen.pending);
+        pending.clear();
+        pending.extend(root);
         while let Some(object) = pending.pop() {
             if seen.contains(&object) {
                 continue;
@@ -410,6 +412,7 @@ impl ArenaGraph {
                 });
             }
         }
+        seen.pending = pending;
         Ok(())
     }
 
@@ -664,6 +667,9 @@ pub(super) struct GeometrySeenSet {
     nodes: Vec<bool>,
     node_count: usize,
     other: BTreeSet<GeometrySnapshotObject>,
+    // The descendant walks' stack, shared by every root of one capture as
+    // Go's recordStackPool shares its node stack.
+    pending: Vec<GeometrySnapshotObject>,
 }
 impl GeometrySeenSet {
     fn new(node_count: usize) -> Self {
@@ -671,6 +677,7 @@ impl GeometrySeenSet {
             nodes: vec![false; node_count],
             node_count: 0,
             other: BTreeSet::new(),
+            pending: Vec::new(),
         }
     }
     fn contains(&self, object: &GeometrySnapshotObject) -> bool {

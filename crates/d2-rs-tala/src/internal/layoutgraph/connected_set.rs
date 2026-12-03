@@ -86,6 +86,63 @@ impl ConnectedWalkView<'_> {
     }
 }
 
+#[derive(Default)]
+struct ConnectedLinks {
+    offsets: Vec<usize>,
+    neighbors: Vec<ConnectedNode>,
+}
+
+impl ConnectedLinks {
+    fn new(
+        slots: usize,
+        links: impl DoubleEndedIterator<Item = (ConnectedNode, ConnectedNode)> + Clone,
+    ) -> Self {
+        if links.clone().next().is_none() {
+            return Self::default();
+        }
+
+        let mut offsets = vec![0; slots + 1];
+        for (from, _) in links.clone() {
+            offsets[ConnectedWalkView::index(from)] += 1;
+        }
+        let mut total = 0;
+        for offset in &mut offsets {
+            total += *offset;
+            *offset = total;
+        }
+
+        let mut neighbors = vec![ConnectedNode::Active(NodeId(0)); total];
+        // Fill back to front, leaving each offset at the start of its row.
+        // Forward and inverse links retain their original interleaving.
+        for (from, to) in links.clone().rev() {
+            let offset = &mut offsets[ConnectedWalkView::index(from)];
+            *offset -= 1;
+            neighbors[*offset] = to;
+        }
+        let packed = Self { offsets, neighbors };
+
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_CONNECTED_LINKS") {
+            let mut rows = vec![Vec::new(); slots];
+            for (from, to) in links {
+                rows[ConnectedWalkView::index(from)].push(to);
+            }
+            for (index, row) in rows.iter().enumerate() {
+                assert_eq!(packed.row(index), row);
+            }
+        }
+
+        packed
+    }
+
+    fn row(&self, index: usize) -> &[ConnectedNode] {
+        if self.offsets.is_empty() {
+            return &[];
+        }
+        &self.neighbors[self.offsets[index]..self.offsets[index + 1]]
+    }
+}
+
 impl ArenaGraph {
     pub(super) fn connected_node_id(&self, node: ConnectedNode) -> i64 {
         match node {
@@ -266,66 +323,53 @@ impl ArenaGraph {
             .is_some_and(|target| {
                 target == "all" || target == self.connected_node_id(start).to_string()
             });
-        // Membership marks for the source-order subset test and the merged
-        // order's de-duplication, by walk index and stamped per use, instead
-        // of two ordered sets per container per walk.
-        let child_marks = std::cell::RefCell::new((vec![0u32; self.nodes.len() * 2], 0u32));
-        let child_views = |n| {
-            let active = self
-                .container_node_order(Some(n))
-                .into_iter()
-                .map(|child| ConnectedNode::Active(view.owner(child)))
-                .collect::<Vec<_>>();
+        // Both child orders use active owners. Stamp each owner once per
+        // source slice for duplicate suppression and the subset test.
+        let mut child_marks = Vec::new();
+        let mut child_stamp = 0u32;
+        let mut child_views = |n| {
+            let active = || {
+                self.container_node_order(Some(n))
+                    .into_iter()
+                    .map(|child| ConnectedNode::Active(view.owner(child)))
+                    .collect::<Vec<_>>()
+            };
             let container = view.retained(n);
             let Some(source) = self
                 .connected_container_child_order
                 .get(&self.connected_node_id(container))
+                .filter(|source| !source.is_empty())
             else {
-                return active;
+                return active();
             };
-            let mut marks = child_marks.borrow_mut();
-            let (marks, stamp) = &mut *marks;
             // Go's retained Graph.Containers slice can preserve a
             // different child order from the reprojected active vector.
             // Use that order when it accounts for every active child,
             // including a retained extracted child. A partial stale
             // source list must not reorder or omit the live children.
-            *stamp += 1;
-            let in_source = *stamp;
+            if child_stamp == 0 {
+                child_marks.resize(self.nodes.len(), 0u32);
+            }
+            child_stamp += 1;
+            let mut ordered = Vec::with_capacity(source.len());
             for child_id in source {
-                if let Some(&child) = node_by_tala_id().get(child_id) {
-                    marks[ConnectedWalkView::index(ConnectedNode::Active(view.owner(child)))] =
-                        in_source;
-                }
-            }
-            if !active
-                .iter()
-                .all(|&child| marks[ConnectedWalkView::index(child)] == in_source)
-            {
-                return active;
-            }
-            *stamp += 1;
-            let seen = *stamp;
-            let mut ordered = Vec::with_capacity(active.len());
-            for &child_tala_id in source {
-                let Some(&child) = node_by_tala_id().get(&child_tala_id) else {
+                let Some(&child) = node_by_tala_id().get(child_id) else {
                     continue;
                 };
-                let child = ConnectedNode::Active(view.owner(child));
-                let mark = &mut marks[ConnectedWalkView::index(child)];
-                if *mark != seen {
-                    *mark = seen;
-                    ordered.push(child);
+                let child = view.owner(child);
+                let mark = &mut child_marks[child.0 as usize];
+                if *mark != child_stamp {
+                    *mark = child_stamp;
+                    ordered.push(ConnectedNode::Active(child));
                 }
             }
-            for child in active {
-                let mark = &mut marks[ConnectedWalkView::index(child)];
-                if *mark != seen {
-                    *mark = seen;
-                    ordered.push(child);
-                }
+            if self.container_node_order_all(Some(n), |child| {
+                child_marks[view.owner(child).0 as usize] == child_stamp
+            }) {
+                ordered
+            } else {
+                active()
             }
-            ordered
         };
         // Ownership is immutable during this BFS. Resolve each child slice
         // once, not once per visited node or inverse-parent check.
@@ -346,7 +390,7 @@ impl ArenaGraph {
                         .iter()
                         .copied()
                         .filter(|&n| self.nodes[n.0 as usize].is_container)
-                        .map(child_views)
+                        .map(&mut child_views)
                         .collect::<Vec<_>>(),
                 )
             })
@@ -459,35 +503,28 @@ impl ArenaGraph {
         // inverse links in container order once, rather than scan all entries
         // and their children again for every dequeued node. Forward and inverse
         // links share a list so nested-container enqueue order stays exact.
-        let mut container_links = if containers.is_empty() {
-            Vec::new()
-        } else {
-            vec![Vec::new(); self.nodes.len() * 2]
-        };
-        for (container, children) in &containers {
-            if is_excluded(*container) || children.iter().copied().any(is_excluded) {
-                continue;
-            }
-            container_links[ConnectedWalkView::index(*container)].extend_from_slice(children);
-            for &child in children {
-                container_links[ConnectedWalkView::index(child)].push(*container);
-            }
-        }
-        let mut cluster_parents = if clusters.is_empty() {
-            Vec::new()
-        } else {
-            vec![Vec::new(); self.nodes.len() * 2]
-        };
-        for (vessel, members) in &clusters {
-            for children in members {
-                if children.iter().copied().any(is_excluded) {
-                    continue;
-                }
-                for &child in children {
-                    cluster_parents[ConnectedWalkView::index(child)].push(*vessel);
-                }
-            }
-        }
+        containers.retain(|(container, children)| {
+            !is_excluded(*container) && !children.iter().copied().any(is_excluded)
+        });
+        let container_links = ConnectedLinks::new(
+            flags.len(),
+            containers.iter().flat_map(|&(container, ref children)| {
+                children
+                    .iter()
+                    .map(move |&child| (container, child))
+                    .chain(children.iter().map(move |&child| (child, container)))
+            }),
+        );
+        let cluster_parents = ConnectedLinks::new(
+            flags.len(),
+            clusters.iter().flat_map(|&(vessel, ref members)| {
+                members
+                    .iter()
+                    .filter(|children| !children.iter().copied().any(is_excluded))
+                    .flatten()
+                    .map(move |&child| (child, vessel))
+            }),
+        );
         let mut queue = VecDeque::from([start]);
         let mut seen = vec![false; self.nodes.len() * 2];
         seen[ConnectedWalkView::index(start)] = true;
@@ -521,16 +558,18 @@ impl ArenaGraph {
                 // change the BFS order (and the gap trace) for ordinary
                 // descendants. Aggregate vessels still reconstruct their
                 // abducted incidence below via active_edge_ids.
-                let edge_ids = if self.active_aggregate_members(n).is_some() {
-                    self.active_edge_ids(n).into_iter().collect::<Vec<_>>()
-                } else {
-                    self.nodes[n.0 as usize].edges.read()
-                };
-                for edge in edge_ids {
+                let mut visit_edge = |edge| {
                     let next = ConnectedNode::Active(self.active_adjacent(n, edge));
                     if !is_excluded(next) {
                         add(next);
                     }
+                };
+                if self.active_aggregate_members(n).is_some() {
+                    self.active_edge_ids(n).into_iter().for_each(visit_edge);
+                } else {
+                    self.nodes[n.0 as usize].edges.with_header(|edges| {
+                        edges.for_each_value(|&edge| visit_edge(edge));
+                    });
                 }
                 if let Some((_, members)) = clusters.iter().find(|(vessel, _)| *vessel == current) {
                     for children in members {
@@ -540,15 +579,12 @@ impl ArenaGraph {
                     }
                 }
             }
-            if let Some(parents) = cluster_parents.get(ConnectedWalkView::index(current)) {
-                for &parent in parents {
-                    add(parent);
-                }
+            let current_index = ConnectedWalkView::index(current);
+            for &parent in cluster_parents.row(current_index) {
+                add(parent);
             }
-            if let Some(neighbors) = container_links.get(ConnectedWalkView::index(current)) {
-                for &next in neighbors {
-                    add(next);
-                }
+            for &next in container_links.row(current_index) {
+                add(next);
             }
             #[cfg(feature = "diagnostic-traces")]
             if trace_connected {

@@ -197,6 +197,32 @@ impl NodeNearMap {
         Ok(())
     }
 
+    /// Range over a map whose slots cannot change during the visitor. A
+    /// stable range sees each occupied slot once, including the nil key.
+    #[inline]
+    pub(super) fn try_for_each_key<E>(
+        &self,
+        stable: bool,
+        mut visit: impl FnMut(usize, Option<NodeId>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if !stable {
+            for (index, key) in self.live_cursor().enumerate() {
+                visit(index, key)?;
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+            assert!(self.live_cursor().eq(self.raw_keys()), "stable Near range");
+        }
+        let mut index = 0;
+        self.try_for_each_raw_key(|key| {
+            visit(index, key)?;
+            index += 1;
+            Ok(())
+        })
+    }
+
     pub(super) fn any_node(&self, predicate: impl FnMut(NodeId) -> bool) -> bool {
         self.storage.as_ref().is_some_and(|storage| {
             storage
@@ -305,6 +331,7 @@ impl SeenKeys {
 impl Iterator for NearCursor {
     type Item = Option<NodeId>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         next_key(
             &self.original,

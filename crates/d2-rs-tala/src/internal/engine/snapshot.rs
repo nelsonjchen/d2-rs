@@ -3686,6 +3686,24 @@ fn finish_selected_layout(
 const SEED_WORKER_STACK_SIZES: [usize; 3] = [1 << 30, 256 << 20, 64 << 20];
 
 #[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    // Total participants, including the seed worker itself. Only a seed
+    // worker sets this limit, before it starts running its queue.
+    static SEED_PARALLELISM: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn seed_parallelism() -> usize {
+    SEED_PARALLELISM.get()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn available_parallelism() -> usize {
+    static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| thread::available_parallelism().map_or(1, usize::from))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn spawn_seed_worker(work: impl FnOnce() + Send + Clone + 'static) {
     for size in SEED_WORKER_STACK_SIZES {
         if thread::Builder::new()
@@ -3724,11 +3742,20 @@ where
     let jobs = std::sync::Arc::new(std::sync::Mutex::new(
         seeds.iter().copied().enumerate().collect::<VecDeque<_>>(),
     ));
-    for _ in 0..max_concurrency.min(seeds.len()).max(1) {
+    let available = available_parallelism().min(seed_parallelism());
+    let workers = max_concurrency.min(seeds.len()).min(available).max(1);
+    // Go bounds default seed concurrency at min(GOMAXPROCS, 4)
+    // (layout.go:57–59) and schedules its inner goroutines on those same
+    // processors. Divide the native CPU budget among active seed workers
+    // so their independent fork-join scopes fit on the machine. A nested
+    // seed race divides its caller's share while that caller waits.
+    let parallelism = available / workers;
+    for _ in 0..workers {
         let sender = sender.clone();
         let run_candidate = std::sync::Arc::clone(&run_candidate);
         let jobs = std::sync::Arc::clone(&jobs);
         spawn_seed_worker(move || {
+            SEED_PARALLELISM.set(parallelism);
             loop {
                 let job = jobs.lock().ok().and_then(|mut jobs| jobs.pop_front());
                 let Some((index, seed)) = job else {
@@ -6645,6 +6672,8 @@ mod race_seed_tests {
         let active_for_run = Arc::clone(&active);
         let maximum_for_run = Arc::clone(&maximum);
         let race = race_seed_candidates(&[1, 2, 3, 4, 5, 6], 2, move |index, seed| {
+            let cpus = available_parallelism();
+            assert_eq!(seed_parallelism(), cpus / cpus.min(2));
             let current = active_for_run.fetch_add(1, AtomicOrdering::SeqCst) + 1;
             maximum_for_run.fetch_max(current, AtomicOrdering::SeqCst);
             thread::sleep(Duration::from_millis(10));

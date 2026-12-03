@@ -19,14 +19,15 @@ use std::fmt;
 /// existing ordered-set fallback, allocated only by such a walk. This is
 /// membership only, never traversal order, and still reports the first
 /// repeated identity.
-struct AncestryVisited<T: Copy + Ord> {
+pub(super) struct AncestryVisited<T: Copy + Ord> {
     inline: [Option<T>; 16],
     len: usize,
     overflow: Option<BTreeSet<T>>,
 }
 
 impl<T: Copy + Ord> AncestryVisited<T> {
-    fn new() -> Self {
+    #[inline]
+    pub(super) fn new() -> Self {
         Self {
             inline: [None; 16],
             len: 0,
@@ -34,7 +35,8 @@ impl<T: Copy + Ord> AncestryVisited<T> {
         }
     }
 
-    fn insert(&mut self, value: T) -> bool {
+    #[inline]
+    pub(super) fn insert(&mut self, value: T) -> bool {
         if self.inline[..self.len].contains(&Some(value)) {
             return false;
         }
@@ -43,10 +45,16 @@ impl<T: Copy + Ord> AncestryVisited<T> {
             self.len += 1;
             true
         } else {
-            self.overflow
-                .get_or_insert_with(BTreeSet::new)
-                .insert(value)
+            self.insert_overflow(value)
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_overflow(&mut self, value: T) -> bool {
+        self.overflow
+            .get_or_insert_with(BTreeSet::new)
+            .insert(value)
     }
 
     fn clear(&mut self) {
@@ -304,6 +312,7 @@ impl<'a> OwnerScoreFrame<'a> {
     /// The frame `new_with_edge_mapping` returns for these same inputs, for
     /// a caller that has already received it from them with no owner
     /// mutation since. Every check would pass again and is not repeated.
+    #[inline]
     pub(super) fn validated_edge_mapping(
         owner: &'a ArenaGraph,
         source_arena: OwnerArenaId,
@@ -475,6 +484,7 @@ impl<'a> OwnerScoreFrame<'a> {
             .ok_or(OwnerScoreError::UnknownLocalNode(local))
     }
 
+    #[inline]
     pub(super) fn node(&self, canonical: NodeId) -> Result<&'a ArenaNode, OwnerScoreError> {
         self.owner
             .topology_node(canonical)
@@ -507,6 +517,7 @@ impl<'a> OwnerScoreFrame<'a> {
         self.position(self.canonical_node(local)?)
     }
 
+    #[inline]
     pub(super) fn position(&self, canonical: NodeId) -> Result<Option<Point>, OwnerScoreError> {
         self.node(canonical)?;
         Ok(self.owner.position(canonical))

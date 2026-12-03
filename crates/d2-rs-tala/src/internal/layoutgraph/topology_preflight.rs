@@ -27,8 +27,26 @@ const MAX_DEPTH: usize = 256;
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
+#[cold]
+#[inline(never)]
 fn nil(kind: &str) -> Error {
     invalid(format!("TALA engine topology contains nil {kind}"))
+}
+
+#[cold]
+#[inline(never)]
+fn reference_limit() -> Error {
+    invalid(format!(
+        "TALA engine topology references exceed limit {MAX_REFERENCES}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn unique_limit(kind: &str, limit: usize) -> Error {
+    invalid(format!(
+        "TALA engine unique {kind} count exceeds limit {limit}"
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
@@ -42,6 +60,7 @@ enum Entity {
     Hierarchy(NodeId),
 }
 impl Entity {
+    #[inline]
     fn queue(self) -> usize {
         match self {
             Self::Node(_) => 0,
@@ -75,10 +94,12 @@ impl SlotInventory {
             self.slots.resize(slots, u32::MAX);
         }
     }
+    #[inline]
     fn slot(&self, index: usize) -> Option<usize> {
         let slot = *self.slots.get(index)? as usize;
         (self.order.get(slot) == Some(&(index as u32))).then_some(slot)
     }
+    #[inline]
     fn contains(&self, index: usize) -> bool {
         self.slot(index).is_some()
     }
@@ -109,19 +130,25 @@ impl<T: Copy + Default> SlotMarks<T> {
         self.values.resize(slots, T::default());
         self.extra.clear();
     }
+    #[inline]
     fn get(&self, slot: Option<usize>, index: u32) -> T {
         match slot {
             Some(slot) => self.values[slot],
             None => self.extra.get(&index).copied().unwrap_or_default(),
         }
     }
+    #[inline]
     fn set(&mut self, slot: Option<usize>, index: u32, value: T) {
         match slot {
             Some(slot) => self.values[slot] = value,
-            None => {
-                self.extra.insert(index, value);
-            }
+            None => self.set_extra(index, value),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_extra(&mut self, index: u32, value: T) {
+        self.extra.insert(index, value);
     }
 }
 
@@ -217,14 +244,13 @@ struct Preflight<'a, 'b> {
     scratch: Box<PreflightScratch>,
 }
 impl<'a, 'b> Preflight<'a, 'b> {
+    #[inline]
     fn queue(&mut self, entity: Option<Entity>, required: bool, kind: &str) -> Result<(), Error> {
         let Some(entity) = entity else {
             return if required { Err(nil(kind)) } else { Ok(()) };
         };
         if self.references >= MAX_REFERENCES {
-            return Err(invalid(format!(
-                "TALA engine topology references exceed limit {MAX_REFERENCES}"
-            )));
+            return Err(reference_limit());
         }
         self.references += 1;
         self.guard.step()?;
@@ -238,14 +264,10 @@ impl<'a, 'b> Preflight<'a, 'b> {
             return Ok(());
         }
         if index == 0 && self.scratch.nodes.len() >= MAX_NODES {
-            return Err(invalid(format!(
-                "TALA engine unique node count exceeds limit {MAX_NODES}"
-            )));
+            return Err(unique_limit("node", MAX_NODES));
         }
         if index == 1 && self.scratch.edges.len() >= MAX_EDGES {
-            return Err(invalid(format!(
-                "TALA engine unique edge count exceeds limit {MAX_EDGES}"
-            )));
+            return Err(unique_limit("edge", MAX_EDGES));
         }
         // A HerdAssignment may be shared by several Node.HerdAssignment fields.
         // The node handle locates the record; the actual allocation de-duplicates it.

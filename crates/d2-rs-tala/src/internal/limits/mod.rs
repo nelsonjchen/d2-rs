@@ -625,6 +625,8 @@ impl<'a> WorkGuard<'a> {
     fn stride(&self) -> i64 {
         self.stride_mask + 1
     }
+    #[cold]
+    #[inline(never)]
     fn limit_error(&self) -> Error {
         Error::Limit {
             location: self.location.clone(),
@@ -710,21 +712,14 @@ impl<'a> WorkGuard<'a> {
         }
         Ok(())
     }
+    #[inline]
     pub(super) fn add(&mut self, units: i64) -> Result<(), Error> {
         if units < 0 {
-            return Err(Error::Invalid(format!(
-                "TALA {} work charge must not be negative",
-                self.location
-            )));
+            return Err(self.negative_charge());
         }
         let previous = self.used();
         if units > self.limit || previous > self.limit.wrapping_sub(units) {
-            self.set_used(self.limit.wrapping_add(1));
-            let stride = self.stride();
-            if previous <= self.limit && previous / stride != self.limit / stride {
-                self.check()?;
-            }
-            return Err(self.limit_error());
+            return self.add_over_limit(previous);
         }
         let used = previous.wrapping_add(units);
         self.set_used(used);
@@ -733,6 +728,26 @@ impl<'a> WorkGuard<'a> {
             return Ok(());
         }
         self.check()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn negative_charge(&self) -> Error {
+        Error::Invalid(format!(
+            "TALA {} work charge must not be negative",
+            self.location
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_over_limit(&mut self, previous: i64) -> Result<(), Error> {
+        self.set_used(self.limit.wrapping_add(1));
+        let stride = self.stride();
+        if previous <= self.limit && previous / stride != self.limit / stride {
+            self.check()?;
+        }
+        Err(self.limit_error())
     }
     pub(super) fn check(&self) -> Result<(), Error> {
         if self.stride() == WORK_CANCELLABLE_CONTEXT_CHECK_STRIDE

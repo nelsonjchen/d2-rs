@@ -67,33 +67,50 @@ impl<'a> Work<'a> {
         #[cfg(feature = "diagnostic-traces")]
         self.context.label_placement_work_used(self.used.get());
     }
+    #[cold]
+    #[inline(never)]
     fn check(&self) -> Result<(), Error> {
         check(self.context, self.location)
     }
+    #[inline]
     fn step(&self) -> Result<(), Error> {
         self.add(1)
     }
+    #[inline]
     fn add(&self, units: i64) -> Result<(), Error> {
-        let location = self.location;
         if units < 0 {
-            return Err(invalid(format!(
-                "TALA {location} received a negative work estimate"
-            )));
+            return Err(self.negative_work());
         }
         let before = self.used.get();
         if before < 0 || before > self.limit || units > self.limit - before {
-            self.check()?;
-            return Err(Error::Limit {
-                location: self.location.into(),
-                limit: self.limit,
-            });
+            return self.exhausted();
         }
-        self.used.set(before + units);
+        let after = before + units;
+        self.used.set(after);
         self.observe();
-        if units == 0 || before / 64 != self.used.get() / 64 {
+        if units == 0 || before / 64 != after / 64 {
             self.check()?;
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn negative_work(&self) -> Error {
+        invalid(format!(
+            "TALA {} received a negative work estimate",
+            self.location
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exhausted(&self) -> Result<(), Error> {
+        self.check()?;
+        Err(Error::Limit {
+            location: self.location.into(),
+            limit: self.limit,
+        })
     }
 }
 

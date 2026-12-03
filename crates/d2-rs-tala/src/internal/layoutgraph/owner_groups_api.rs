@@ -87,6 +87,7 @@ impl ArenaGraph {
     }
     /// Outer None means no group pointer; Some(None) means an actual group
     /// with a nil Vessel. Legacy indices are consulted only without a raw field.
+    #[inline]
     pub(super) fn owner_node_group_vessel(
         &self,
         node: NodeId,

@@ -130,8 +130,11 @@ struct ActiveWrapEntry {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ActiveWrapInput {
-    node: u32,
-    flags: u8,
+    node: NodeId,
+    positioned: bool,
+    aggregate: bool,
+    owner: bool,
+    aggregate_positioned: bool,
     position: (u64, u64),
     size: (u64, u64),
     aggregate_position: (u64, u64),
@@ -178,15 +181,35 @@ impl ArenaGraph {
             (None, Size::default())
         };
         ActiveWrapInput {
-            node: node.0,
-            flags: u8::from(position.is_some())
-                | u8::from(aggregate) << 1
-                | u8::from(owner) << 2
-                | u8::from(aggregate_position.is_some()) << 3,
+            node,
+            positioned: position.is_some(),
+            aggregate,
+            owner,
+            aggregate_positioned: aggregate_position.is_some(),
             position: position.map_or((0, 0), point_bits),
             size: size_bits(size),
             aggregate_position: aggregate_position.map_or((0, 0), point_bits),
             aggregate_size: size_bits(aggregate_size),
+        }
+    }
+
+    #[inline]
+    fn active_wrap_input_matches(&self, node: NodeId, input: &ActiveWrapInput) -> bool {
+        if input.node != node {
+            return false;
+        }
+        let position = self.position(node);
+        if input.positioned != position.is_some()
+            || input.position != position.map_or((0, 0), point_bits)
+            || input.size != size_bits(self.nodes[node.0 as usize].rect.size)
+        {
+            return false;
+        }
+        // Only aggregate keys carry projected vessel geometry.
+        if input.aggregate {
+            *input == self.active_wrap_input(node)
+        } else {
+            !self.active_node_is_aggregate(node)
         }
     }
 
@@ -208,11 +231,11 @@ impl ArenaGraph {
             };
             let same = entry.valid
                 && entry.inputs.len() == children.len() + 1
-                && entry.inputs[0] == self.active_wrap_input(container)
+                && self.active_wrap_input_matches(container, &entry.inputs[0])
                 && entry.inputs[1..]
                     .iter()
                     .zip(children)
-                    .all(|(input, &child)| *input == self.active_wrap_input(child));
+                    .all(|(input, &child)| self.active_wrap_input_matches(child, input));
             Some(same.then(|| {
                 (
                     Size {
@@ -4332,6 +4355,7 @@ impl ArenaGraph {
             // vessel can retain an older inline point after placement; moving
             // only that copy leaves transaction validation at its old origin.
             if self.position(moved).is_some() {
+                self.record_trial_node_translation(moved);
                 self.translate_owner_point(moved, delta.x, delta.y);
             }
         }
@@ -4388,6 +4412,10 @@ impl ArenaGraph {
             );
         }
     }
+
+    /// Hook for trial geometry tracking before a positioned node is translated.
+    #[inline(always)]
+    fn record_trial_node_translation(&mut self, _node: NodeId) {}
 
     /// Verify mode for the translate closure: the frontier walk must reach
     /// the same sets as rescanning every rule until nothing changes.
@@ -4602,18 +4630,17 @@ impl ArenaGraph {
         // AddSequences reconnects outside edges to the allocated vessel.
         // Numerical placement still represents that vessel by its first
         // member, so resolve the bound pointer before following backlinks.
-        if let Some(index) = self
-            .sequences
-            .iter()
-            .enumerate()
-            .find_map(|(index, sequence)| {
-                // Identity is independent of membership and geometry. Reject
-                // unrelated vessels before the uncached activity scan.
-                (!self.node_order_contains(node)
-                    && self.topology_vessel_node(TopologyVessel::Sequence(index)) == Some(node)
-                    && self.sequence_is_active(sequence))
-                .then_some(index)
-            })
+        if !self.sequences.is_empty()
+            && !self.node_order_contains(node)
+            && let Some(index) = self
+                .sequences
+                .iter()
+                .enumerate()
+                .find_map(|(index, sequence)| {
+                    (self.topology_vessel_node(TopologyVessel::Sequence(index)) == Some(node)
+                        && self.sequence_is_active(sequence))
+                    .then_some(index)
+                })
         {
             return Some(index);
         }
@@ -4760,6 +4787,12 @@ impl ArenaGraph {
         if self.node_order_membership_valid {
             return self.active_node_containers[node.0 as usize];
         }
+        self.active_node_container_uncached(node)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn active_node_container_uncached(&self, node: NodeId) -> Option<NodeId> {
         if let Some(cluster_index) = self.active_cluster_index(node) {
             let first = *self.clusters[cluster_index].members.first()?;
             if let Some(sequence_index) = self.active_sequence_index(first) {
@@ -4786,7 +4819,29 @@ impl ArenaGraph {
 
     /// `Node.isDescendentOf` over the current graph while aggregate members
     /// are represented by their temporary sequence or cluster vessel.
+    #[inline]
     pub(super) fn active_is_descendant_of(&self, node: NodeId, ancestor: NodeId) -> bool {
+        if !self.node_order_membership_valid {
+            return self.active_is_descendant_of_uncached(node, ancestor);
+        }
+        let owners = &self.active_cluster_owners;
+        let parents = &self.active_node_containers;
+        let ancestor = owners[ancestor.0 as usize];
+        let mut node = owners[node.0 as usize];
+        loop {
+            if node == ancestor {
+                return true;
+            }
+            let Some(parent) = parents[node.0 as usize] else {
+                return false;
+            };
+            node = owners[parent.0 as usize];
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn active_is_descendant_of_uncached(&self, node: NodeId, ancestor: NodeId) -> bool {
         let node = self.active_aggregate_owner(node);
         let ancestor = self.active_aggregate_owner(ancestor);
         if node == ancestor {
@@ -4798,14 +4853,14 @@ impl ArenaGraph {
         // pointer to the temporary vessel before walking Containers. Apply
         // the same aggregate hop at every container boundary.
         let mut container = self
-            .active_node_container(node)
+            .active_node_container_uncached(node)
             .map(|container| self.active_aggregate_owner(container));
         while let Some(current) = container {
             if current == ancestor {
                 return true;
             }
             container = self
-                .active_node_container(current)
+                .active_node_container_uncached(current)
                 .map(|container| self.active_aggregate_owner(container));
         }
         false
@@ -4915,6 +4970,26 @@ impl ArenaGraph {
         }
     }
 
+    fn cluster_member_lookup(&self, cluster_index: usize) -> impl Fn(NodeId) -> bool + '_ {
+        let members = &self.clusters[cluster_index].members;
+        let has_backlinks = self.cluster_backlinks_complete
+            && members
+                .iter()
+                .all(|node| self.nodes[node.0 as usize].cluster == Some(cluster_index));
+        move |node| {
+            // Negative backlinks can reject a node once the retained members
+            // agree. The slice also covers partially restored owner records.
+            let member = (!has_backlinks
+                || self.nodes[node.0 as usize].cluster == Some(cluster_index))
+                && members.contains(&node);
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_CLUSTER_BACKLINKS") {
+                assert_eq!(member, members.contains(&node), "cluster backlinks");
+            }
+            member
+        }
+    }
+
     /// Reconstructs the current `Node.Edges` slice after Sequence.abductEdges
     /// and Cluster.AbductEdges have reconnected stable input edges to their
     /// temporary vessels.
@@ -4922,7 +4997,7 @@ impl ArenaGraph {
         if let Some(cluster_index) = self.active_cluster_index(node)
             && self.clusters[cluster_index].members.first() == Some(&node)
         {
-            let cluster = &self.clusters[cluster_index];
+            let contains = self.cluster_member_lookup(cluster_index);
             let bound_vessel = self.topology_vessel_node(TopologyVessel::Cluster(cluster_index));
             let mut edges = Vec::new();
             for (edge_index, edge) in self.member_edge_entries() {
@@ -4932,10 +5007,10 @@ impl ArenaGraph {
                 }
                 let from = self.active_sequence_owner(edge.from);
                 let to = self.active_sequence_owner(edge.to);
-                if cluster.members.contains(&from) || bound_vessel == Some(from) {
+                if contains(from) || bound_vessel == Some(from) {
                     edges.push(EdgeId(edge_index as u32));
                 }
-                if cluster.members.contains(&to) || bound_vessel == Some(to) {
+                if contains(to) || bound_vessel == Some(to) {
                     // Cluster.AbductEdges has two independent endpoint tests;
                     // an internal cluster edge is therefore appended twice to
                     // the vessel's Node.Edges slice.
@@ -4994,7 +5069,7 @@ impl ArenaGraph {
         if let Some(cluster_index) = self.active_cluster_index(node)
             && self.clusters[cluster_index].members.first() == Some(&node)
         {
-            let cluster = &self.clusters[cluster_index];
+            let contains = self.cluster_member_lookup(cluster_index);
             let bound_vessel = self.topology_vessel_node(TopologyVessel::Cluster(cluster_index));
             let mut edges = Vec::new();
             for (edge_index, edge) in self.member_edge_entries() {
@@ -5004,10 +5079,10 @@ impl ArenaGraph {
                 }
                 let from = self.active_sequence_owner(edge.from);
                 let to = self.active_sequence_owner(edge.to);
-                if cluster.members.contains(&from) || bound_vessel == Some(from) {
+                if contains(from) || bound_vessel == Some(from) {
                     edges.push(EdgeId(edge_index as u32));
                 }
-                if cluster.members.contains(&to) || bound_vessel == Some(to) {
+                if contains(to) || bound_vessel == Some(to) {
                     // Cluster.AbductEdges performs two independent endpoint
                     // checks, retaining an internal edge twice on the vessel.
                     edges.push(EdgeId(edge_index as u32));
@@ -5044,7 +5119,7 @@ impl ArenaGraph {
         if let Some(cluster_index) = self.active_cluster_index(node)
             && self.clusters[cluster_index].members.first() == Some(&node)
         {
-            let cluster = &self.clusters[cluster_index];
+            let contains = self.cluster_member_lookup(cluster_index);
             let bound_vessel = self.topology_vessel_node(TopologyVessel::Cluster(cluster_index));
             return self
                 .member_edge_entries()
@@ -5055,8 +5130,8 @@ impl ArenaGraph {
                 .map(|(_, edge)| {
                     let from = self.active_sequence_owner(edge.from);
                     let to = self.active_sequence_owner(edge.to);
-                    usize::from(cluster.members.contains(&from) || bound_vessel == Some(from))
-                        + usize::from(cluster.members.contains(&to) || bound_vessel == Some(to))
+                    usize::from(contains(from) || bound_vessel == Some(from))
+                        + usize::from(contains(to) || bound_vessel == Some(to))
                 })
                 .sum();
         }
@@ -5333,6 +5408,7 @@ impl ArenaGraph {
         self.position(node)
     }
 
+    #[inline]
     pub(super) fn active_node_center(&self, node: NodeId) -> Point {
         let position = self
             .active_node_position(node)
@@ -10593,14 +10669,15 @@ impl ArenaGraph {
             Ok(total)
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(pool) = scoring_pool_for(nodes.len(), force_serial, tracing_enabled) {
+        if scoring_uses_worker_boundary(nodes.len(), force_serial, tracing_enabled) {
             // Go's sumNodeEdgeLengths (edge_length_fanout.go:85) shares the
             // evaluation only when edgeLengthHelpers grants a helper, for
             // checked and unchecked callers alike.
-            let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), pool);
+            let participants = scoring_parallelism().min(super::snapshot::seed_parallelism());
+            let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), participants);
             if helpers > 0 {
                 return scoring_result_sum_shared(
-                    pool,
+                    scoring_pool(),
                     helpers,
                     nodes,
                     symmetry_memo_slots,
@@ -10612,7 +10689,7 @@ impl ArenaGraph {
             let inline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(sum_inline))
                 .unwrap_or_else(|_| panic!("TALA EdgeLength worker invariant failure"));
             #[cfg(feature = "diagnostic-traces")]
-            {
+            if participants > 1 {
                 crate::internal::call_counts::count!(ScoringBelowWorkerCutoff);
                 if crate::internal::trace_env_enabled("D2RS_VERIFY_SCORING_WORKER_CUTOFF")
                     && let Ok(inline) = inline.as_ref()
@@ -10621,9 +10698,9 @@ impl ArenaGraph {
                         .len()
                         .div_ceil(EDGE_LENGTH_CHUNK_NODES)
                         .saturating_sub(1)
-                        .min(pool.current_num_threads());
+                        .min(participants - 1);
                     let worker = scoring_result_sum_shared(
-                        pool,
+                        scoring_pool(),
                         helpers,
                         nodes,
                         symmetry_memo_slots,
@@ -10658,11 +10735,12 @@ impl ArenaGraph {
             || crate::internal::trace_env_enabled("TALA_TRACE_SIZED_DETAIL")
             || crate::internal::trace_env_enabled("TALA_TRACE_SIZED_DETAIL_POSITION");
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(pool) = scoring_pool_for(nodes.len(), force_serial, tracing_enabled) {
+        if scoring_uses_worker_boundary(nodes.len(), force_serial, tracing_enabled) {
             // Same sharing rule as the checked sum: edgeLengthHelpers.
-            let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), pool);
+            let participants = scoring_parallelism().min(super::snapshot::seed_parallelism());
+            let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), participants);
             if helpers > 0 {
-                return scoring_result_sum_shared(pool, helpers, nodes, 0, |node, _| {
+                return scoring_result_sum_shared(scoring_pool(), helpers, nodes, 0, |node, _| {
                     Ok::<_, limits::Error>(compute(node))
                 })
                 .expect("infallible scoring terms");
@@ -10759,18 +10837,18 @@ where
     }))
 }
 
-/// Go's edgeLengthHelpers (edge_length_fanout.go:35), with the scoring pool's
-/// thread count standing in for GOMAXPROCS. Callers have already applied
+/// Go's edgeLengthHelpers (edge_length_fanout.go:35), using the CPU share of
+/// the seed for GOMAXPROCS. Callers have already applied
 /// edgeLengthWorkerCount's more-than-ten-nodes rule.
 #[cfg(not(target_arch = "wasm32"))]
-fn edge_length_helpers(node_count: usize, edge_count: usize, pool: &rayon::ThreadPool) -> usize {
+fn edge_length_helpers(node_count: usize, edge_count: usize, participants: usize) -> usize {
     let work = node_count.saturating_add(edge_count);
     if work < EDGE_LENGTH_PARALLEL_MIN_WORK {
         return 0;
     }
     let chunks = node_count.div_ceil(EDGE_LENGTH_CHUNK_NODES);
     (work / EDGE_LENGTH_WORK_PER_HELPER)
-        .min(pool.current_num_threads().saturating_sub(1))
+        .min(participants.saturating_sub(1))
         .min(chunks.saturating_sub(1))
 }
 
@@ -10785,18 +10863,28 @@ const EDGE_LENGTH_CHUNK_NODES: usize = 8;
 const EDGE_LENGTH_PARALLEL_MIN_WORK: usize = 128;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn scoring_pool_for(
+fn scoring_uses_worker_boundary(
     node_count: usize,
     force_serial: bool,
     tracing_enabled: bool,
-) -> Option<&'static rayon::ThreadPool> {
+) -> bool {
     // Go's edgeLengthWorkerCount returns one for ten or fewer nodes.
     // These callers can finish without starting the scoring pool at all.
-    if force_serial || node_count <= 10 || tracing_enabled {
-        return None;
-    }
-    let pool = scoring_pool();
-    (pool.current_num_threads() > 1).then_some(pool)
+    !force_serial && node_count > 10 && !tracing_enabled && scoring_parallelism() > 1
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn scoring_parallelism() -> usize {
+    static PARTICIPANTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PARTICIPANTS.get_or_init(|| {
+        let available = super::snapshot::available_parallelism();
+        std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(6)
+            .min(available)
+    })
 }
 
 /// The global score's node terms are independent but relatively fine-grained:
@@ -10808,17 +10896,8 @@ fn scoring_pool_for(
 fn scoring_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|&value| value > 0)
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|parallelism| parallelism.get().min(6))
-                    .unwrap_or(2)
-            });
         rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
+            .num_threads(scoring_parallelism().saturating_sub(1).max(1))
             .build()
             .expect("global scoring Rayon pool should build")
     })
@@ -10859,17 +10938,15 @@ mod checked_scoring_worker_tests {
 
     #[test]
     fn helpers_follow_go_edge_length_helpers() {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(6)
-            .build()
-            .unwrap();
         // Below 128 nodes plus edges the caller evaluates alone.
-        assert_eq!(edge_length_helpers(60, 67, &pool), 0);
-        assert_eq!(edge_length_helpers(64, 64, &pool), 1);
-        assert_eq!(edge_length_helpers(100, 300, &pool), 4);
-        // Bounded by chunks - 1 and by the pool's GOMAXPROCS stand-in - 1.
-        assert_eq!(edge_length_helpers(16, 400, &pool), 1);
-        assert_eq!(edge_length_helpers(400, 4000, &pool), 5);
+        assert_eq!(edge_length_helpers(60, 67, 6), 0);
+        assert_eq!(edge_length_helpers(64, 64, 6), 1);
+        assert_eq!(edge_length_helpers(100, 300, 6), 4);
+        // Bounded by the number of chunks and the seed's CPU share.
+        assert_eq!(edge_length_helpers(16, 400, 6), 1);
+        assert_eq!(edge_length_helpers(400, 4000, 6), 5);
+        assert_eq!(edge_length_helpers(400, 4000, 2), 1);
+        assert_eq!(edge_length_helpers(400, 4000, 1), 0);
     }
 
     #[test]

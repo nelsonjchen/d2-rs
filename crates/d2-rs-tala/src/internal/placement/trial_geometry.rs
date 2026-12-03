@@ -639,6 +639,35 @@ impl TrialNodeGeometry {
             )
             && self.transaction_position_was_nil == other.transaction_position_was_nil
     }
+
+    /// Compare the live rollback fields in place and stop at the first difference.
+    fn matches_node(&self, node: &ArenaNode) -> bool {
+        let Self {
+            position,
+            rect,
+            unpositioned_scope_translation,
+            scope_translation_materialized,
+            transaction_anchor_tala_id,
+            transaction_anchor_offset,
+            transaction_position_was_nil,
+        } = *self;
+        let matches = same_optional_point(position, node.position)
+            && same_point(rect.origin, node.rect.origin)
+            && same_size(rect.size, node.rect.size)
+            && same_optional_point(
+                unpositioned_scope_translation,
+                node.unpositioned_scope_translation,
+            )
+            && scope_translation_materialized == node.scope_translation_materialized
+            && transaction_anchor_tala_id == node.transaction_anchor_tala_id
+            && same_optional_point(transaction_anchor_offset, node.transaction_anchor_offset)
+            && transaction_position_was_nil == node.transaction_position_was_nil;
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
+            assert_eq!(matches, self.same_bits(&Self::capture(node)));
+        }
+        matches
+    }
 }
 fn same_geometry_list(a: &[TrialNodeGeometry], b: &[TrialNodeGeometry]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_bits(b))
@@ -966,7 +995,7 @@ fn same_live_geometry_list(saved: &[TrialNodeGeometry], live: &[ArenaNode]) -> b
         && saved
             .iter()
             .zip(live)
-            .all(|(saved, node)| saved.same_bits(&TrialNodeGeometry::capture(node)))
+            .all(|(saved, node)| saved.matches_node(node))
 }
 fn same_live_geometry_map(
     saved: &BTreeMap<i64, Vec<TrialNodeGeometry>>,
@@ -1024,10 +1053,7 @@ impl GeometryFingerprint {
                 .nodes
                 .iter()
                 .zip(selected.clone())
-                .all(|((a, ga), node)| {
-                    *a == node
-                        && ga.same_bits(&TrialNodeGeometry::capture(&graph.nodes[node.0 as usize]))
-                })
+                .all(|((a, ga), node)| *a == node && ga.matches_node(&graph.nodes[node.0 as usize]))
             && same_live_geometry_list(
                 &self.external_containers,
                 &graph.transaction_external_containers,

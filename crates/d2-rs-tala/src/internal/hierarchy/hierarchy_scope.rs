@@ -6429,15 +6429,19 @@ impl Pipeline {
             }
             false
         };
-        let project_external_node = |node: &ArenaNode| {
-            let mut external = node.clone();
-            external.owner_geometry_source = Some(node.input_id);
+        // The active-node and aggregate-member paths already own a numerical
+        // copy. Keep its detached edge and near storage through projection.
+        let project_external_node = |mut external: ArenaNode| {
+            external.owner_geometry_source = Some(external.input_id);
             external.owner_geometry_anchor = None;
-            let trace_scope_external =
-                crate::internal::trace_env_value("TALA_TRACE_SCOPE_EXTERNAL").is_some_and(
-                    |target| target == "all" || target.parse::<i64>().ok() == Some(node.tala_id),
-                );
-            let mut current = node.container;
+            let raw_position = external.position;
+            let trace_scope_external = crate::internal::trace_env_value(
+                "TALA_TRACE_SCOPE_EXTERNAL",
+            )
+            .is_some_and(|target| {
+                target == "all" || target.parse::<i64>().ok() == Some(external.tala_id)
+            });
+            let mut current = external.container;
             let mut correction = Point::default();
             while let Some(container) = current {
                 let ancestor = &self.graph.nodes[container.0 as usize];
@@ -6445,8 +6449,8 @@ impl Pipeline {
                     eprintln!(
                         "SCOPE_CORRECTION_RUST scope={:?} node={} node_pos={:?} ancestor={} ancestor_container={:?} ancestor_pos={:?} translation={:?} scope_ancestor={} direct_child={}",
                         scope.map(|scope_node| self.graph.nodes[scope_node.0 as usize].tala_id),
-                        node.tala_id,
-                        node.position,
+                        external.tala_id,
+                        raw_position,
                         ancestor.tala_id,
                         ancestor
                             .container
@@ -6488,13 +6492,13 @@ impl Pipeline {
                 eprintln!(
                     "SCOPE_EXTERNAL_PROJECTED_RUST scope={:?} node={} raw={:?} correction={:?} projected={:?}",
                     scope.map(|scope_node| self.graph.nodes[scope_node.0 as usize].tala_id),
-                    node.tala_id,
-                    node.position,
+                    external.tala_id,
+                    raw_position,
                     correction,
                     external.position
                 );
             }
-            external.scoring_cluster_vessel = node
+            external.scoring_cluster_vessel = external
                 .cluster
                 .map(|cluster| self.graph.clusters[cluster].vessel_tala_id);
             if let Some(external_position) = external.position {
@@ -6621,7 +6625,7 @@ impl Pipeline {
                     .push(self.graph.active_node_tala_id(current));
                 ancestor = self.graph.active_node_container(current);
             }
-            let mut projected = project_external_node(&node);
+            let mut projected = project_external_node(node);
             if aggregate_owner {
                 // The member carrier and the allocated Source vessel are
                 // distinct pointers. Retain the explicit topology binding.
@@ -6741,7 +6745,7 @@ impl Pipeline {
                 // Graph.Containers slice and clears their direct Container. Their
                 // boxes remain absolute shared pointers; only a missing position
                 // is anchored to the synthetic vessel below.
-                project_external_node(&node)
+                project_external_node(node)
             };
         // `Graph.CopyEntitiesFrom` shares the complete Containers map with
         // every recursive children graph. Consequently, each Go transaction
@@ -6781,7 +6785,7 @@ impl Pipeline {
                         || node.grid_columns.is_some())
             })
             .map(|node| {
-                let mut projected = project_external_node(node);
+                let mut projected = project_external_node(node.clone());
                 if crate::internal::trace_env_enabled("TALA_TRACE_EXTERNAL_MARKERS") {
                     eprintln!("EXTERNAL_MARKER_NODE id={} force={} hierarchy={:?} scoring={} edges={} children={:?} child_meta={:?}", node.tala_id, node.force_hierarchy, node.hierarchy.clone(), node.scoring_is_container, node.edges.len(), self.graph.containers.get(&Some(node.input_id)).map(|c| c.len()), self.graph.containers.get(&Some(node.input_id)).map(|children| children.iter().map(|id| { let child=&self.graph.nodes[id.0 as usize]; (child.tala_id, child.hierarchy.clone(), child.force_hierarchy, child.scoring_container_parent, child.scoring_is_container) }).collect::<Vec<_>>()));
                 }

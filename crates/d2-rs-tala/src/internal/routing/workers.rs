@@ -5,8 +5,6 @@
 
 use crate::LayoutError;
 use d2_rs_core::CancellationToken;
-#[cfg(not(target_arch = "wasm32"))]
-use rayon::prelude::*;
 
 pub(super) fn generate<T: Send, R: Send>(
     parent: Option<&CancellationToken>,
@@ -31,10 +29,34 @@ pub(super) fn generate<T: Send, R: Send>(
         }
         (flavor, response)
     };
-    // Indexed collection retains declared order and joins every job, including
-    // jobs not started when a sibling panics. Ordinary errors are worker data.
+    // Go starts one task per declared flavor (flavors_sched.go:11–17).
+    // Count the caller as one participant so a seed never has to hand off all
+    // its routing work. The result slots preserve declared order.
     #[cfg(not(target_arch = "wasm32"))]
-    let results: Vec<_> = routers.into_par_iter().map(run).collect();
+    let results: Vec<_> = {
+        let limit = crate::internal::snapshot::seed_parallelism().min(routers.len());
+        let participants = if limit > 1 {
+            limit.min(rayon::current_num_threads())
+        } else {
+            limit
+        };
+        if participants <= 1 {
+            routers.into_iter().map(run).collect()
+        } else {
+            let mut slots = [const { None }; 3];
+            rayon::in_place_scope(|scope| {
+                let run = &run;
+                for (index, (slot, router)) in slots.iter_mut().zip(routers).enumerate() {
+                    if index < participants - 1 {
+                        scope.spawn(move |_| *slot = Some(run(router)));
+                    } else {
+                        *slot = Some(run(router));
+                    }
+                }
+            });
+            slots.into_iter().flatten().collect()
+        }
+    };
     #[cfg(target_arch = "wasm32")]
     let results: Vec<_> = routers.into_iter().map(run).collect();
     child.cancel();
@@ -144,8 +166,10 @@ mod tests {
         let canceled = AtomicUsize::new(0);
         let completed = AtomicUsize::new(0);
         let result = pool.install(|| {
+            let caller = std::thread::current().id();
             generate(None, routers(), |index| {
                 ready.wait();
+                assert_eq!(std::thread::current().id() == caller, index == 2);
                 if index == 0 {
                     panic!("stop siblings");
                 }

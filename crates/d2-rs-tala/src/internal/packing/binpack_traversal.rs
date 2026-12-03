@@ -66,6 +66,7 @@ impl PackingAncestryCache {
     }
     /// packing_descendant_checked(chain[0], target, false): one step per
     /// visited ancestor and one for the terminal nil.
+    #[inline(always)]
     fn search(
         chain: &[PackingNodeRef],
         target: PackingNodeRef,
@@ -150,6 +151,7 @@ impl ArenaGraph {
         }
     }
 
+    #[inline]
     pub(super) fn packing_effective_node(&self, node: NodeId) -> PackingNodeRef {
         let owner = self.active_aggregate_owner(node);
         if self.bin_pack_node_is_vessel_carrier(owner) {
@@ -194,6 +196,7 @@ impl ArenaGraph {
         parent.map(PackingNodeRef::Node)
     }
 
+    #[inline]
     fn packing_ancestry_parent(&self, node: PackingNodeRef) -> Option<PackingNodeRef> {
         self.packing_raw_container(node)
             .or_else(|| {
@@ -759,6 +762,7 @@ impl ArenaGraph {
             })
     }
 
+    #[inline]
     pub(super) fn packing_owning_container(&self, node: PackingNodeRef) -> Option<PackingNodeRef> {
         if let Some(i) = self.packing_cluster_backlink(node) {
             if self.packing_group_active(true, i) {

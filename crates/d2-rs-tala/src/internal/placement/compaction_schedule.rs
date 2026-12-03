@@ -107,6 +107,7 @@ struct ClusterImage {
     members: Vec<NodeId>,
 }
 
+#[derive(Default)]
 struct GraphImage {
     nodes: Vec<NodeImage>,
     bound_points: Vec<(NodeId, OwnerNodePointSnapshot)>,
@@ -139,45 +140,53 @@ fn image_nodes(graph: &ArenaGraph) -> impl Iterator<Item = &super::model::ArenaN
 }
 
 impl GraphImage {
-    fn capture(graph: &ArenaGraph) -> Self {
-        let nodes = image_nodes(graph).map(NodeImage::of).collect();
-        let bound_points = (0..graph.nodes.len())
-            .filter_map(|i| {
-                let n = NodeId(i as u32);
-                graph.owner_node_point(n).ok().map(|p| (n, p.snapshot()))
-            })
-            .collect();
-        let routing = graph.cost_cache.raw();
-        Self {
-            nodes,
-            bound_points,
-            pending: graph
+    fn capture(&mut self, graph: &ArenaGraph) {
+        self.nodes.clear();
+        let node_count = graph.nodes.len()
+            + graph.transaction_external_containers.len()
+            + graph
+                .transaction_external_container_children
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
+            + graph
+                .transaction_external_aggregate_children
+                .values()
+                .map(Vec::len)
+                .sum::<usize>();
+        self.nodes.reserve(node_count);
+        self.nodes.extend(image_nodes(graph).map(NodeImage::of));
+        self.bound_points.clear();
+        if graph.has_bound_points() {
+            self.bound_points
+                .extend((0..graph.nodes.len()).filter_map(|i| {
+                    let id = NodeId(i as u32);
+                    graph.owner_node_point(id).ok().map(|p| (id, p.snapshot()))
+                }));
+        }
+        self.pending.clear();
+        self.pending.extend(
+            graph
                 .pending_cluster_vessel_positions
                 .iter()
-                .map(|(&k, p)| (k, (p.x.to_bits(), p.y.to_bits())))
-                .collect(),
-            clusters: graph
-                .clusters
-                .iter()
-                .map(|c| ClusterImage {
-                    arrangement: c.arrangement,
-                    desired: c.desired_arrangement,
-                    padding: c.padding.to_bits(),
-                    fixed_size: c.fixed_size,
-                    members: c.members.clone(),
-                })
-                .collect(),
-            sequences: graph.sequences.len(),
-            node_order: graph.node_order.clone(),
-            routing: (
-                routing.0.to_bits(),
-                routing.1.to_bits(),
-                routing.2.to_bits(),
-            ),
-        }
+                .map(|(&key, p)| (key, (p.x.to_bits(), p.y.to_bits()))),
+        );
+        self.clusters.clear();
+        self.clusters
+            .extend(graph.clusters.iter().map(|cluster| ClusterImage {
+                arrangement: cluster.arrangement,
+                desired: cluster.desired_arrangement,
+                padding: cluster.padding.to_bits(),
+                fixed_size: cluster.fixed_size,
+                members: cluster.members.clone(),
+            }));
+        self.sequences = graph.sequences.len();
+        self.node_order.clone_from(&graph.node_order);
+        let (ports, turns, crossings) = graph.cost_cache.raw();
+        self.routing = (ports.to_bits(), turns.to_bits(), crossings.to_bits());
     }
 
-    /// `same(&GraphImage::capture(graph))` without building the capture.
+    /// Compare directly with the live graph using the capture's bitwise representation.
     fn matches(&self, graph: &ArenaGraph) -> bool {
         let routing = graph.cost_cache.raw();
         if self.routing
@@ -220,6 +229,9 @@ impl GraphImage {
         }) {
             return false;
         }
+        if !graph.has_bound_points() {
+            return self.bound_points.is_empty();
+        }
         let mut bound = self.bound_points.iter();
         for i in 0..graph.nodes.len() {
             let n = NodeId(i as u32);
@@ -237,6 +249,7 @@ impl GraphImage {
 
 /// optimizerStateImage for one compaction call site: the level workspace
 /// and, with an owner session, the owner arena.
+#[derive(Default)]
 pub(super) struct CompactionImage {
     level: GraphImage,
     owner: Option<GraphImage>,
@@ -244,9 +257,19 @@ pub(super) struct CompactionImage {
 
 impl CompactionImage {
     pub(super) fn capture(level: &ArenaGraph, owner: Option<&ArenaGraph>) -> Self {
-        Self {
-            level: GraphImage::capture(level),
-            owner: owner.map(GraphImage::capture),
+        let mut image = Self::default();
+        image.recapture(level, owner);
+        image
+    }
+
+    fn recapture(&mut self, level: &ArenaGraph, owner: Option<&ArenaGraph>) {
+        self.level.capture(level);
+        if let Some(owner) = owner {
+            self.owner
+                .get_or_insert_with(GraphImage::default)
+                .capture(owner);
+        } else {
+            self.owner = None;
         }
     }
 
@@ -270,10 +293,23 @@ const ENTRIES: usize = 4;
 #[derive(Default)]
 pub(super) struct CompactionSchedule {
     entries: [Option<(CompactionKey, CompactionImage)>; ENTRIES],
+    before: Option<CompactionImage>,
     next: usize,
 }
 
 impl CompactionSchedule {
+    /// Reuse the previous capture or the image evicted by `record_before`, as Go's
+    /// compactionSchedule swaps its before image with the cached entry.
+    pub(super) fn capture_before(
+        &mut self,
+        level: &ArenaGraph,
+        owner: &ArenaGraph,
+    ) -> CompactionImage {
+        let mut image = self.before.take().unwrap_or_default();
+        image.recapture(level, Some(owner));
+        image
+    }
+
     /// Whether the last compaction with `key` changed nothing and the level
     /// is still in the state it left.
     pub(super) fn known_no_op(
@@ -288,9 +324,7 @@ impl CompactionSchedule {
         image.matches(level, owner)
     }
 
-    /// Records `before` (captured before a successful compaction with `key`)
-    /// when the compaction left the level unchanged: in the entry of the same
-    /// options, else the next one.
+    /// Records the image captured by the caller if compaction left it unchanged.
     pub(super) fn record(
         &mut self,
         key: CompactionKey,
@@ -298,8 +332,29 @@ impl CompactionSchedule {
         level: &ArenaGraph,
         owner: Option<&ArenaGraph>,
     ) {
+        drop(self.record_image(key, before, level, owner));
+    }
+
+    pub(super) fn record_before(
+        &mut self,
+        key: CompactionKey,
+        before: CompactionImage,
+        level: &ArenaGraph,
+        owner: &ArenaGraph,
+    ) {
+        self.before = self.record_image(key, before, level, Some(owner));
+    }
+
+    /// Return the unused image or the previous image from the reused entry.
+    fn record_image(
+        &mut self,
+        key: CompactionKey,
+        before: CompactionImage,
+        level: &ArenaGraph,
+        owner: Option<&ArenaGraph>,
+    ) -> Option<CompactionImage> {
         if !before.matches(level, owner) {
-            return;
+            return Some(before);
         }
         let slot = self
             .entries
@@ -310,6 +365,8 @@ impl CompactionSchedule {
                 self.next = (self.next + 1) % ENTRIES;
                 slot
             });
-        self.entries[slot] = Some((key, before));
+        self.entries[slot]
+            .replace((key, before))
+            .map(|(_, image)| image)
     }
 }

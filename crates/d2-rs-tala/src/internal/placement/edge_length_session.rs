@@ -637,19 +637,19 @@ fn near_boxes(graph: &ArenaGraph, node: NodeId) -> Vec<NearBox> {
         });
     let mut boxes: Vec<_> =
         if let Some(owner) = vessel.or_else(|| graph.topology_node_owner(node).map(|_| node)) {
-            graph
-                .owner_node_near_map(owner)
-                .expect("resolved Nears owner")
-                .live_cursor()
-                .flatten()
-                .map(|key| {
+            let map = graph
+                .owner_node_near_map_ref(owner)
+                .expect("resolved Nears owner");
+            let mut boxes = Vec::with_capacity(map.len());
+            map.try_for_each_key(true, |_, key| {
+                if let Some(key) = key {
                     let carrier = graph
                         .active_cluster_index(key)
                         .filter(|&index| {
                             graph.topology_vessel_node(TopologyVessel::Cluster(index)) == Some(key)
                         })
                         .map(|index| graph.clusters[index].members[0]);
-                    match carrier {
+                    boxes.push(match carrier {
                         Some(carrier) => NearBox::new(
                             key,
                             graph.active_node_position(carrier),
@@ -660,9 +660,12 @@ fn near_boxes(graph: &ArenaGraph, node: NodeId) -> Vec<NearBox> {
                             graph.position(key),
                             graph.nodes[key.0 as usize].rect.size,
                         ),
-                    }
-                })
-                .collect()
+                    });
+                }
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+            boxes
         } else {
             let members = graph.active_aggregate_leaf_members(node);
             std::iter::once(node)

@@ -486,9 +486,16 @@ where
     C: Fn(f64, &mut Vec<Rect>) -> (&'a [f64], &'a [usize]) + Sync,
 {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    let workers = rayon::current_num_threads().min(8).min(x_order.len());
-    if workers <= 1 || x_order.len().saturating_mul(y_order.len()) < parallel_candidate_threshold()
-    {
+    // Retain Go's 20,000-candidate cutoff and eight-participant cap
+    // (ovg_fastpath.go:335–370), with the seed worker evaluating columns too.
+    let limit = crate::internal::snapshot::seed_parallelism()
+        .min(8)
+        .min(x_order.len());
+    if limit <= 1 || x_order.len().saturating_mul(y_order.len()) < parallel_candidate_threshold() {
+        return None;
+    }
+    let workers = limit.min(rayon::current_num_threads());
+    if workers <= 1 {
         return None;
     }
     let results = (0..x_order.len() * y_order.len())
@@ -518,10 +525,11 @@ where
             panicked.store(true, Ordering::Relaxed);
         }
     };
-    rayon::scope(|scope| {
-        for _ in 0..workers {
+    rayon::in_place_scope(|scope| {
+        for _ in 1..workers {
             scope.spawn(|_| work());
         }
+        work();
     });
     if panicked.load(Ordering::Relaxed) {
         return None;

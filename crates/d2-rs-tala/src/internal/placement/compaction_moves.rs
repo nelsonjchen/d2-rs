@@ -54,6 +54,7 @@ fn compare(a: f64, b: f64) -> std::cmp::Ordering {
 fn refresh(
     workspace: &mut ArenaGraph,
     session: &OwnerScoreSession<'_>,
+    validated_projection_node_count: &mut Option<usize>,
 ) -> Result<(), OptimizationError> {
     for (index, &canonical) in session.current_mapping().nodes().iter().enumerate() {
         let node = NodeId(index as u32);
@@ -74,7 +75,10 @@ fn refresh(
             value.unwrap_or(session.owner().nodes[canonical.0 as usize].rect.origin);
     }
     session
-        .refresh_explicit_owner_projections(workspace)
+        .refresh_explicit_owner_projections_with_validation(
+            workspace,
+            validated_projection_node_count,
+        )
         .map_err(invalid)
 }
 
@@ -155,6 +159,7 @@ pub(super) fn move_to_best(
         (sized && score_context.stable_owner() && guard.context().stable_sized_owner())
             .then(|| scoring::SymmetryOrderCacheScope::open(workspace));
     let mut frame_validated = false;
+    let mut validated_projection_node_count = None;
     // This index is never rebuilt, so occupancy always follows the source's
     // full scan. Reuse only overlap scratch; each call captures the current
     // member header and starts a fresh spacing generation.
@@ -229,7 +234,7 @@ pub(super) fn move_to_best(
                 .optimizer_move_node_abs(Some(canonical), point, guard)?;
             pending_publication = defer_publication;
             if !defer_publication {
-                refresh(workspace, session)?;
+                refresh(workspace, session, &mut validated_projection_node_count)?;
                 pending_publication = false;
             }
             let abductions = if sized {
@@ -311,7 +316,7 @@ pub(super) fn move_to_best(
                 } else {
                     if pending_publication {
                         pending_publication = false;
-                        refresh(workspace, session)?;
+                        refresh(workspace, session, &mut validated_projection_node_count)?;
                     }
                     let crossing = workspace
                         .column_to_column_crossing_cost_checked(node, false, score_context)
@@ -359,12 +364,12 @@ pub(super) fn move_to_best(
             .owner_mut()
             .optimizer_move_node_abs(Some(canonical), best.get(), guard)?;
         pending_publication = false;
-        refresh(workspace, session)?;
+        refresh(workspace, session, &mut validated_projection_node_count)?;
         finish(session.owner_mut(), guard)?;
         Ok(session.owner().position(canonical) != Some(current))
     })();
     if pending_publication {
-        refresh(workspace, session)?;
+        refresh(workspace, session, &mut validated_projection_node_count)?;
     }
     result
 }

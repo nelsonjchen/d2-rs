@@ -472,6 +472,7 @@ impl ArenaGraph {
     /// A compact arena carrier stands for a temporary vessel only while that
     /// vessel has no separate current node. Retained members and explicitly
     /// decoded vessel nodes keep their own body, labels and loop extents.
+    #[inline]
     pub(super) fn bin_pack_node_is_vessel_carrier(&self, node: NodeId) -> bool {
         if !self.active_node_is_aggregate(node) || self.active_aggregate_owner(node) != node {
             return false;
