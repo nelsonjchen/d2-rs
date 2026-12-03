@@ -1491,7 +1491,7 @@ impl Pipeline {
                 &self.graph,
             );
             let placed_scope =
-                self.solve_prepared_owner_scope_inner(&placement, prepared_owner.as_ref())?;
+                self.solve_prepared_owner_scope_inner(&mut placement, prepared_owner.as_ref())?;
             self.next_rng_float = placed_scope.next_rng_float;
             self.copy_tree_edge_label_placements(&placement, &placed_scope.graph);
             if crate::internal::trace_env_enabled("TALA_TRACE_CLUSTER_STATE") {
@@ -3132,13 +3132,13 @@ impl Pipeline {
         } else {
             self.prepare_placement_scope_after(None, &materialized_parent_scopes)?
         };
-        let Some((placement, prepared_owner)) = prepared else {
+        let Some((mut placement, prepared_owner)) = prepared else {
             return Ok(false);
         };
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::pipeline::trace_placement_state("after-herds", "top", &self.graph);
         let placed_root =
-            self.solve_prepared_owner_scope_inner(&placement, prepared_owner.as_ref())?;
+            self.solve_prepared_owner_scope_inner(&mut placement, prepared_owner.as_ref())?;
         if crate::internal::trace_env_enabled("TALA_TRACE_ROOT_STEPS") {
             eprintln!("ROOT_STEP_RUST after_place_flat");
         }

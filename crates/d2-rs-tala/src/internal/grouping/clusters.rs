@@ -2490,6 +2490,28 @@ impl ArenaGraph {
         arrangement: ClusterArrangement,
         padding: f64,
     ) -> Option<(Point, Size)> {
+        self.cluster_member_geometries_for_arrangement(cluster_index, arrangement, padding)
+            .find_map(|(candidate, geometry)| (candidate == member).then_some(geometry))
+    }
+
+    pub(super) fn cluster_member_geometries(
+        &self,
+        cluster_index: usize,
+    ) -> impl Iterator<Item = (NodeId, (Point, Size))> + '_ {
+        let cluster = &self.clusters[cluster_index];
+        self.cluster_member_geometries_for_arrangement(
+            cluster_index,
+            cluster.arrangement,
+            cluster.padding,
+        )
+    }
+
+    fn cluster_member_geometries_for_arrangement(
+        &self,
+        cluster_index: usize,
+        arrangement: ClusterArrangement,
+        padding: f64,
+    ) -> impl Iterator<Item = (NodeId, (Point, Size))> + '_ {
         let cluster = &self.clusters[cluster_index];
         let vessel = if arrangement == cluster.arrangement && padding == cluster.padding {
             self.cluster_vessel_size(cluster_index)
@@ -2534,30 +2556,32 @@ impl ArenaGraph {
                     .collect::<Vec<_>>()
             );
         }
-        let mut offset = Point::default();
-        for candidate in cluster.members.iter().copied() {
+        let mut main_offset = 0.0;
+        cluster.members.iter().copied().map(move |candidate| {
             // `Cluster.Resize` gives every member of a non-fixed cluster the
             // maximum member dimensions before `ArrangeClusterNodes` lays the
             // members out inside the temporary vessel.
             let size = resized_member.unwrap_or(self.nodes[candidate.0 as usize].rect.size);
-            match arrangement {
+            let offset = match arrangement {
                 ClusterArrangement::Row => {
-                    offset.y = (vessel.height / 2.0 - size.height / 2.0).round();
-                    if candidate == member {
-                        return Some((offset, size));
-                    }
-                    offset.x += size.width + padding;
+                    let offset = Point {
+                        x: main_offset,
+                        y: (vessel.height / 2.0 - size.height / 2.0).round(),
+                    };
+                    main_offset += size.width + padding;
+                    offset
                 }
                 ClusterArrangement::Column => {
-                    offset.x = (vessel.width / 2.0 - size.width / 2.0).round();
-                    if candidate == member {
-                        return Some((offset, size));
-                    }
-                    offset.y += size.height + padding;
+                    let offset = Point {
+                        x: (vessel.width / 2.0 - size.width / 2.0).round(),
+                        y: main_offset,
+                    };
+                    main_offset += size.height + padding;
+                    offset
                 }
-            }
-        }
-        None
+            };
+            (candidate, (offset, size))
+        })
     }
 
     pub(super) fn cluster_member_geometry(

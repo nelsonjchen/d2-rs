@@ -1143,14 +1143,13 @@ impl ArenaNode {
 // Laid out by hand: the spacing scan's per-edge reads (endpoints and
 // minimum sizes) share the first line. The remaining fields follow by
 // alignment.
-#[derive(Clone)]
 #[repr(C, align(64))]
-pub(super) struct ArenaEdge {
+pub(super) struct ArenaEdge<Route = RoutePoints> {
     pub min_width: f64,
     pub min_height: f64,
     /// Signed source EntityID; never an index into arena storage.
     pub tala_id: i64,
-    pub route: RoutePoints,
+    pub route: Route,
     pub from: NodeId,
     pub to: NodeId,
     pub input_id: EdgeId,
@@ -1187,6 +1186,47 @@ pub(super) struct ArenaEdge {
     /// three-pixel route label. Omitted from Debug so diagnostic output
     /// stays on the pre-v0.10.1 field list.
     pub moving_icon: d2_rs_core::connection_icon::StoredMovingIcon,
+}
+
+impl<Route: Clone> Clone for ArenaEdge<Route> {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.clone_with_route(self.route.clone())
+    }
+}
+
+impl<Route> ArenaEdge<Route> {
+    #[inline]
+    pub(super) fn clone_with_route<T>(&self, route: T) -> ArenaEdge<T> {
+        ArenaEdge {
+            min_width: self.min_width,
+            min_height: self.min_height,
+            tala_id: self.tala_id,
+            route,
+            from: self.from,
+            to: self.to,
+            input_id: self.input_id,
+            source_arrowhead: self.source_arrowhead.clone(),
+            target_arrowhead: self.target_arrowhead.clone(),
+            label: self.label.clone(),
+            source_arrowhead_label: self.source_arrowhead_label.clone(),
+            target_arrowhead_label: self.target_arrowhead_label.clone(),
+            style: self.style.clone(),
+            source_table_column: self.source_table_column,
+            target_table_column: self.target_table_column,
+            source_table_column_count: self.source_table_column_count,
+            target_table_column_count: self.target_table_column_count,
+            invisible: self.invisible,
+            label_position_fixed: self.label_position_fixed,
+            source_label_positions: self.source_label_positions,
+            is_curve: self.is_curve,
+            source_arrow: self.source_arrow,
+            target_arrow: self.target_arrow,
+            reversed_for_layout: self.reversed_for_layout,
+            d2: self.d2,
+            moving_icon: self.moving_icon,
+        }
+    }
 }
 
 // Debug keeps the declaration order this struct had before its fields were

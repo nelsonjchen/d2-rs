@@ -14,7 +14,7 @@ use super::{
     ArenaGraph, ClusterArrangement, EdgeId, NodeId, Orientation, ShapeKind, TopologyVessel,
 };
 use d2_rs_core::{Point, Size};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::Arc;
 use std::thread::LocalKey;
@@ -668,14 +668,47 @@ pub(super) fn record_symmetry_box(
 
 #[derive(Clone, Copy)]
 struct SlotGeometry {
-    active: (Option<Point>, Size),
-    bound_position: Option<Point>,
-    raw: (Option<Point>, Size),
+    boxes: SlotBoxes,
     herd: Option<(Orientation, u64)>,
 }
 
 impl SlotGeometry {
-    fn capture(graph: &ArenaGraph, node: NodeId, key: Option<&GlobalLengthKeyView>) -> Self {
+    fn capture(graph: &ArenaGraph, node: NodeId) -> Self {
+        Self {
+            boxes: SlotBoxes::read(graph, node, None),
+            herd: Self::herd_bits(graph, node),
+        }
+    }
+
+    fn herd_bits(graph: &ArenaGraph, node: NodeId) -> Option<(Orientation, u64)> {
+        graph
+            .herd_fence_snapshot(node)
+            .map(|(orientation, value)| (orientation, value.to_bits()))
+    }
+
+    fn changed_boxes(
+        &self,
+        graph: &ArenaGraph,
+        node: NodeId,
+        key: Option<&GlobalLengthKeyView>,
+    ) -> Option<SlotBoxes> {
+        let live = SlotBoxes::read(graph, node, key);
+        // Like Go's sessionGeom.matches, any box change already invalidates
+        // the slot, so only matching boxes require a herd read. The scan
+        // planner needs the live boxes for an invalidated slot.
+        (!self.boxes.same_bits(&live) || self.herd != Self::herd_bits(graph, node)).then_some(live)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SlotBoxes {
+    active: (Option<Point>, Size),
+    bound_position: Option<Point>,
+    raw: (Option<Point>, Size),
+}
+
+impl SlotBoxes {
+    fn read(graph: &ArenaGraph, node: NodeId, key: Option<&GlobalLengthKeyView>) -> Self {
         let record = &graph.nodes[node.0 as usize];
         let cached = key.and_then(|key| key.active_box(node));
         let positions_are_bound = key.is_some_and(GlobalLengthKeyView::positions_are_bound);
@@ -695,14 +728,11 @@ impl SlotGeometry {
             active,
             bound_position,
             raw: (record.position, record.rect.size),
-            herd: graph
-                .herd_assignment_snapshot(node)
-                .map(|herd| (herd.orientation, herd.value.to_bits())),
         };
         #[cfg(feature = "diagnostic-traces")]
         if key.is_some_and(GlobalLengthKeyView::verify_geometry) {
             assert!(
-                result.same_bits(&Self::capture(graph, node, None)),
+                result.same_bits(&Self::read(graph, node, None)),
                 "whole-graph scoring view geometry for {node:?}"
             );
             crate::internal::call_counts::count!(ScoringViewGlobalGeometryVerified);
@@ -718,7 +748,6 @@ impl SlotGeometry {
             && point_bits(self.bound_position) == point_bits(other.bound_position)
             && point_bits(self.raw.0) == point_bits(other.raw.0)
             && size_bits(self.raw.1) == size_bits(other.raw.1)
-            && self.herd == other.herd
     }
 
     fn intersects(&self, bounds: SymmetryObstructionBounds) -> bool {
@@ -1116,8 +1145,7 @@ impl Base {
         storage.scores.extend(terms.iter().map(Term::score));
         storage.slots.clear();
         storage.slots.extend(
-            (0..graph.nodes.len())
-                .map(|index| SlotGeometry::capture(graph, NodeId(index as u32), None)),
+            (0..graph.nodes.len()).map(|index| SlotGeometry::capture(graph, NodeId(index as u32))),
         );
         storage.length_by_slot = length_by_slot.finish();
         Self {
@@ -1169,7 +1197,9 @@ impl Base {
                 .iter()
                 .enumerate()
                 .all(|(index, before)| {
-                    before.same_bits(&SlotGeometry::capture(graph, NodeId(index as u32), key))
+                    before
+                        .changed_boxes(graph, NodeId(index as u32), key)
+                        .is_none()
                 })
             && self.storage.near_geometry.iter().all(|(term, before)| {
                 same_near_boxes(graph, self.nodes[term], before, near_scratch)
@@ -1515,9 +1545,9 @@ fn length_dependencies(
         .then_some(())
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct SymmetryMark {
-    dirty_at: u8,
+    dirty_at: Cell<u8>,
     direct_at: u8,
 }
 
@@ -1577,10 +1607,10 @@ impl Base {
         }
         let routes = &self.storage.routes;
         for (slot, before) in self.storage.slots.iter().enumerate() {
-            let after = SlotGeometry::capture(graph, NodeId(slot as u32), key);
-            if before.same_bits(&after) {
+            let Some(after) = before.changed_boxes(graph, NodeId(slot as u32), key) else {
                 continue;
-            }
+            };
+            let before = &before.boxes;
             for &term in self
                 .topology
                 .by_slot
@@ -1682,15 +1712,15 @@ impl TrialPlan {
     }
 
     fn mark_unit(&mut self, unit: usize) {
-        let mark = &mut self.unit_marks[unit];
-        if mark.dirty_at != self.stamp {
-            mark.dirty_at = self.stamp;
+        let dirty_at = self.unit_marks[unit].dirty_at.get_mut();
+        if *dirty_at != self.stamp {
+            *dirty_at = self.stamp;
             self.work.push(unit);
         }
     }
 
     fn unit_is_dirty(&self, unit: usize) -> bool {
-        self.unit_marks[unit].dirty_at == self.stamp
+        self.unit_marks[unit].dirty_at.get() == self.stamp
     }
 
     fn symmetry(
@@ -1712,6 +1742,16 @@ impl TrialPlan {
                         == units.values[child].unwrap().to_bits()
             })
         {
+            // The planner can now skip this unit when processing another
+            // parent. The scorer uses the same result through the trial memo.
+            self.unit_marks[unit].dirty_at.set(0);
+            SYMMETRY_EVALUATION.with(|state| {
+                let mut state = state.borrow_mut();
+                let Some(SymmetryEvaluation::Trial(memo)) = state.as_mut() else {
+                    unreachable!("trial symmetry evaluation");
+                };
+                memo.store(unit, base);
+            });
             return base;
         }
         graph.sized_symmetry_in_session(
@@ -1763,6 +1803,34 @@ impl TrialPlan {
                 (length, symmetry, value)
             })
     }
+}
+
+#[test]
+fn indirectly_dirty_symmetry_is_memoized_after_its_dependencies_match() {
+    let graph = ArenaGraph::from_input(&crate::Graph::default());
+    let mut workspace = SymmetryWorkspace::default();
+    let mut units = SymmetryUnits {
+        values: vec![Some(1.0), Some(2.0)],
+        ..SymmetryUnits::default()
+    };
+    units.forward.rebuild(2, vec![(0, 1)]);
+
+    let mut plan = TrialPlan::default();
+    plan.begin_trial(0, 2);
+    plan.mark_unit(0);
+    plan.mark_unit(1);
+    let mut memo = TrialSymmetryMemo::default();
+    memo.rebase(&units.values);
+    memo.begin_trial(&plan.work);
+
+    with_symmetry_evaluation(SymmetryEvaluation::Trial(memo), || {
+        assert_eq!(plan.symmetry(&graph, 0, &units, &mut workspace), 1.0);
+        assert!(!plan.unit_is_dirty(0));
+        assert!(!plan.unit_is_dirty(1));
+        // The scorer must also see the result for the rest of this trial.
+        let value = score_symmetry_unit(NodeId(0), false, || panic!("cached parent"));
+        assert_eq!(value.unwrap(), 1.0);
+    });
 }
 
 #[test]

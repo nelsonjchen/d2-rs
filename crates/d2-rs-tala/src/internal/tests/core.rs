@@ -4390,7 +4390,7 @@ fn placement_scope_shares_all_owner_direction_keys() {
 
     let pipeline = Pipeline::new(&input, 1, false, true);
     let container_tala_id = pipeline.graph.nodes[container.0 as usize].tala_id;
-    let placement = pipeline
+    let mut placement = pipeline
         .placement_scope_graph(Some(container))
         .expect("nonempty child scope");
     assert_eq!(
@@ -4400,7 +4400,7 @@ fn placement_scope_shares_all_owner_direction_keys() {
         Some(&Direction::Right)
     );
 
-    let placed = Pipeline::place_flat_scope(&placement, 1, true).unwrap();
+    let placed = Pipeline::place_flat_scope(&mut placement, 1, true).unwrap();
     assert_eq!(
         placed
             .graph

@@ -812,6 +812,11 @@ pub(super) struct OwnerGeometryMembersSnapshot {
 }
 
 impl OwnerGeometryMembersSnapshot {
+    pub(super) fn into_visible_buffer(mut self) -> Vec<Option<NodeId>> {
+        self.visible.clear();
+        self.visible
+    }
+
     /// Same receiver, field, header (arena, scope, slice descriptor) and
     /// visible slots.
     pub(super) fn same_state(&self, other: &Self) -> bool {
@@ -3084,15 +3089,25 @@ impl ArenaGraph {
         &self,
         receiver: OwnerGraphId,
     ) -> Result<OwnerGeometryMembersSnapshot, OwnerTopologyError> {
+        self.geometry_members_snapshot_with_buffer(receiver, Vec::new())
+    }
+
+    pub(super) fn geometry_members_snapshot_with_buffer(
+        &self,
+        receiver: OwnerGraphId,
+        mut visible: Vec<Option<NodeId>>,
+    ) -> Result<OwnerGeometryMembersSnapshot, OwnerTopologyError> {
+        debug_assert!(visible.is_empty());
         let header = self.owner_graph_member_header(receiver)?;
         let mut largest_node = None;
-        let visible = header
-            .slice
-            .borrowed_slot_readers()
-            .readers()
-            .map(|slot| slot.get())
-            .inspect(|&node| largest_node = largest_node.max(node))
-            .collect();
+        visible.extend(
+            header
+                .slice
+                .borrowed_slot_readers()
+                .readers()
+                .map(|slot| slot.get())
+                .inspect(|&node| largest_node = largest_node.max(node)),
+        );
         Ok(OwnerGeometryMembersSnapshot {
             receiver,
             field: self.retain_owner_graph_nodes_field(receiver)?,

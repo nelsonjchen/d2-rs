@@ -14,6 +14,154 @@ use super::node_near_map::NodeNearMap;
 use super::owner_groups::OwnerGroupKind;
 use super::*;
 
+/// Ordered owner IDs for the Containers slices retained by an induced graph.
+/// The indexes are local to scope construction, while the owner is borrowed.
+#[derive(Default)]
+struct RetainedContainerChildOrder {
+    children: Vec<NodeId>,
+    source_nodes: Option<HashMap<i64, NodeId>>,
+    tree_children: Option<HashMap<NodeId, Vec<NodeId>>>,
+}
+
+impl RetainedContainerChildOrder {
+    fn read(&mut self, graph: &ArenaGraph, container: &ArenaNode) -> &[NodeId] {
+        let parent = Some(container.input_id);
+        graph.container_node_order_into(parent, &mut self.children);
+        if self.children.is_empty() {
+            graph.containers.with_header_entry(&parent, |header| {
+                if let Some(header) = header {
+                    header.for_each_node(|child| self.children.push(child));
+                }
+            });
+        }
+        if self.children.is_empty()
+            && let Some(source_order) = graph.source_container_child_order.get(&container.tala_id)
+            && !source_order.is_empty()
+        {
+            // A detached Containers slice can fall back to serialized order.
+            // Multiple aliases can share a TALA ID. Resolve the first arena slot.
+            let source_nodes = self.source_nodes.get_or_insert_with(|| {
+                let mut first = HashMap::with_capacity(graph.nodes.len());
+                for (index, node) in graph.nodes.iter().enumerate() {
+                    first.entry(node.tala_id).or_insert(NodeId(index as u32));
+                }
+                first
+            });
+            self.children.extend(
+                source_order
+                    .iter()
+                    .filter_map(|tala_id| source_nodes.get(tala_id).copied()),
+            );
+        }
+        if !graph.tree_routing_nodes.is_empty() {
+            // ExtractTrees removes these children from its live Containers
+            // slice. Append them in arena order after the retained slice.
+            let tree_children = self.tree_children.get_or_insert_with(|| {
+                let mut by_parent = HashMap::<NodeId, Vec<NodeId>>::new();
+                for node in &graph.nodes {
+                    if let Some(parent) = node.container
+                        && graph.tree_routing_nodes.contains_key(&node.input_id)
+                    {
+                        by_parent.entry(parent).or_default().push(node.input_id);
+                    }
+                }
+                by_parent
+            });
+            if let Some(tree_children) = tree_children.get(&container.input_id) {
+                for &child in tree_children {
+                    if !self.children.contains(&child) {
+                        self.children.push(child);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            assert_eq!(
+                self.children,
+                scan_retained_container_children(graph, container)
+            );
+            crate::internal::call_counts::count!(RetainedContainerChildOrderVerified);
+        }
+        &self.children
+    }
+}
+
+#[cfg(feature = "diagnostic-traces")]
+fn scan_retained_container_children(graph: &ArenaGraph, container: &ArenaNode) -> Vec<NodeId> {
+    let parent = Some(container.input_id);
+    let mut children = graph.container_node_order(parent);
+    if children.is_empty() {
+        children = graph.containers.get(&parent).unwrap_or_default();
+    }
+    if children.is_empty()
+        && let Some(source_order) = graph.source_container_child_order.get(&container.tala_id)
+    {
+        children.extend(source_order.iter().filter_map(|&tala_id| {
+            graph
+                .nodes
+                .iter()
+                .position(|node| node.tala_id == tala_id)
+                .map(|index| NodeId(index as u32))
+        }));
+    }
+    for child in graph.nodes.iter().filter(|node| {
+        node.container == parent && graph.tree_routing_nodes.contains_key(&node.input_id)
+    }) {
+        if !children.contains(&child.input_id) {
+            children.push(child.input_id);
+        }
+    }
+    children
+}
+
+fn take_retained_placement_children(
+    children: &mut BTreeMap<i64, Vec<ArenaNode>>,
+) -> BTreeMap<i64, Vec<ArenaNode>> {
+    #[cfg(feature = "diagnostic-traces")]
+    let eager =
+        crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE").then(|| children.clone());
+    let retained = std::mem::take(children);
+    #[cfg(feature = "diagnostic-traces")]
+    if let Some(eager) = eager {
+        let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+        assert_eq!(retained.len(), eager.len());
+        for ((&parent, children), (eager_parent, eager_children)) in retained.iter().zip(eager) {
+            assert_eq!(parent, eager_parent);
+            assert_eq!(children.len(), eager_children.len());
+            for (child, eager) in children.iter().zip(eager_children) {
+                assert_eq!(child.tala_id, eager.tala_id);
+                assert_eq!(child.owner_geometry_source, eager.owner_geometry_source);
+                assert_eq!(child.owner_geometry_anchor, eager.owner_geometry_anchor);
+                assert_eq!(child.position.map(bits), eager.position.map(bits));
+                assert_eq!(bits(child.rect.origin), bits(eager.rect.origin));
+                assert_eq!(
+                    child.rect.size.width.to_bits(),
+                    eager.rect.size.width.to_bits()
+                );
+                assert_eq!(
+                    child.rect.size.height.to_bits(),
+                    eager.rect.size.height.to_bits()
+                );
+                assert_eq!(
+                    child.transaction_anchor_tala_id,
+                    eager.transaction_anchor_tala_id
+                );
+                assert_eq!(
+                    child.transaction_anchor_offset.map(bits),
+                    eager.transaction_anchor_offset.map(bits)
+                );
+                assert_eq!(
+                    child.transaction_position_was_nil,
+                    eager.transaction_position_was_nil
+                );
+                crate::internal::call_counts::count!(RetainedPlacementChildTransferVerified);
+            }
+        }
+    }
+    retained
+}
+
 /// Box state read when publishing the changes from an induced `Graph.direct`.
 /// Go mutates the same child pointers in place. Keep the old boxes for
 /// comparison without copying the node's adjacency, labels or other metadata.
@@ -285,7 +433,7 @@ impl Drop for DetachedPlacementNears {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PlacementAggregate {
     Sequence(usize),
     Cluster(usize),
@@ -1330,7 +1478,7 @@ mod owner_initialization_publication_tests {
             .unwrap();
         assert!(![first, second].contains(&vessel));
         assert_eq!(pipeline.graph.edge_records[edge.0 as usize].from, vessel);
-        let placement = pipeline
+        let mut placement = pipeline
             .refresh_prepared_placement_scope(root, &materialized, &prepared)
             .unwrap();
         let container_tala_id = pipeline.graph.nodes[container.0 as usize].tala_id;
@@ -1348,6 +1496,144 @@ mod owner_initialization_publication_tests {
                 .transaction_external_cluster_layouts
                 .contains_key(&10001)
         );
+
+        let prepare_child = |children: &mut [ArenaNode]| {
+            children[0].position = None;
+            children[0].transaction_anchor_tala_id = Some(container_tala_id);
+            children[0].transaction_anchor_offset = Some(Point { x: -0.0, y: 0.25 });
+            children.as_ptr()
+        };
+        let ordinary = prepare_child(
+            placement
+                .transaction_external_container_children
+                .get_mut(&container_tala_id)
+                .unwrap(),
+        );
+        let aggregate = prepare_child(
+            placement
+                .transaction_external_aggregate_children
+                .get_mut(&10001)
+                .unwrap(),
+        );
+        let mut temporary = Pipeline::new_untraced(&placement.graph, 1, false, true);
+        temporary.hydrate_placement_scope(&mut placement);
+        let ordinary_children =
+            &temporary.graph.transaction_external_container_children[&container_tala_id];
+        let aggregate_children = &temporary.graph.transaction_external_aggregate_children[&10001];
+        assert_eq!(ordinary_children.as_ptr(), ordinary);
+        assert_eq!(aggregate_children.as_ptr(), aggregate);
+        for child in [&ordinary_children[0], &aggregate_children[0]] {
+            assert!(child.position.is_none());
+            assert_eq!(child.transaction_anchor_tala_id, Some(container_tala_id));
+            let offset = child.transaction_anchor_offset.unwrap();
+            assert_eq!(offset.x.to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(offset.y, 0.25);
+        }
+        assert!(placement.transaction_external_container_children.is_empty());
+        assert!(placement.transaction_external_aggregate_children.is_empty());
+    }
+
+    #[test]
+    fn retained_child_order_preserves_slice_priority_and_arena_tree_order() {
+        let mut input = Graph::default();
+        let mut add = |name, parent| {
+            let mut node = crate::Node::new(name, Size::default());
+            node.parent = parent;
+            input.add_node(node)
+        };
+        let live = add("live", None);
+        let raw = add("raw", None);
+        let detached = add("detached", None);
+        let first = add("first", Some(live));
+        let second = add("second", Some(live));
+        let first_tree = add("first-tree", Some(live));
+        let second_tree = add("second-tree", Some(live));
+        let alias = add("alias", Some(detached));
+        let pipeline = Pipeline::new_untraced(&input, 1, false, true);
+        let mut graph = pipeline.graph;
+        graph.containers.insert(Some(live), vec![second, first]);
+        graph.containers.insert(Some(raw), vec![first]);
+        graph.containers.remove(&Some(detached));
+        let first_id = graph.nodes[first.0 as usize].tala_id;
+        graph.nodes[alias.0 as usize].tala_id = first_id;
+        let detached_id = graph.nodes[detached.0 as usize].tala_id;
+        graph
+            .source_container_child_order
+            .insert(detached_id, vec![first_id, i64::MAX, first_id]);
+        for (extraction_order, child) in [second_tree, first_tree, second].into_iter().enumerate() {
+            graph.tree_routing_nodes.insert(
+                child,
+                TreeRoutingNode {
+                    parent: live,
+                    sentinel_edge: EdgeId(0),
+                    orientation: Orientation::None,
+                    extraction_order,
+                },
+            );
+        }
+
+        let mut order = RetainedContainerChildOrder::default();
+        for (parent, expected) in [
+            (live, vec![second, first, first_tree, second_tree]),
+            (raw, vec![first]),
+            (detached, vec![first, first]),
+        ] {
+            assert_eq!(
+                order.read(&graph, &graph.nodes[parent.0 as usize]),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn retained_cluster_projection_preserves_repeated_members_and_rounding_phase() {
+        let mut input = Graph::default();
+        let first = input.add_node(crate::Node::new(
+            "first",
+            Size {
+                width: 30.0,
+                height: 10.0,
+            },
+        ));
+        let second = input.add_node(crate::Node::new(
+            "second",
+            Size {
+                width: 50.0,
+                height: 19.0,
+            },
+        ));
+        let mut pipeline = Pipeline::new_untraced(&input, 1, false, true);
+        pipeline.graph.clusters.push(ClusterState {
+            members: vec![first, second, first],
+            arrangement: ClusterArrangement::Row,
+            desired_arrangement: ClusterArrangement::Row,
+            padding: 10.0,
+            vessel_tala_id: 10001,
+            fixed_size: true,
+        });
+        for member in [first, second] {
+            pipeline.graph.nodes[member.0 as usize].cluster = Some(0);
+        }
+        pipeline
+            .graph
+            .pending_cluster_vessel_positions
+            .insert(0, Point { x: 0.25, y: -0.5 });
+        pipeline.graph.rebuild_active_aggregate_node_order();
+
+        let scope = pipeline
+            .build_placement_scope_graph_after(None, &BTreeSet::new())
+            .unwrap();
+        let members = &scope.transaction_external_aggregate_children[&10001];
+        assert_eq!(members.len(), 3);
+        for (member, (id, x, y)) in
+            members
+                .iter()
+                .zip([(first, 0.0, 4.5), (second, 40.0, -0.5), (first, 0.0, 4.5)])
+        {
+            assert_eq!(member.owner_geometry_source, Some(id));
+            assert_eq!(member.position, Some(Point { x, y }));
+            assert!(member.transaction_position_was_nil);
+        }
     }
 
     #[test]
@@ -1523,7 +1809,7 @@ mod owner_initialization_publication_tests {
         let parent = parent.unwrap();
         assert_eq!(pipeline.graph.edge_records[edge.0 as usize].to, b);
         assert!(!pipeline.graph.nodes[inner.0 as usize].edges.contains(&edge));
-        let (child, prepared) = pipeline
+        let (mut child, prepared) = pipeline
             .prepare_placement_scope_after(Some(b), &BTreeSet::new())
             .unwrap()
             .unwrap();
@@ -1535,7 +1821,7 @@ mod owner_initialization_publication_tests {
         assert_eq!(pipeline.graph.edge_records[edge.0 as usize].to, b);
         assert!(!pipeline.graph.nodes[inner.0 as usize].edges.contains(&edge));
         let _placed = pipeline
-            .solve_prepared_owner_scope(&child, prepared.as_ref())
+            .solve_prepared_owner_scope(&mut child, prepared.as_ref())
             .unwrap();
         if let Some(prepared) = prepared {
             pipeline.restore_prepared_owner_scope(&prepared).unwrap();
@@ -1592,7 +1878,7 @@ mod owner_initialization_publication_tests {
         }
         let child_address = &pipeline.graph.nodes[child.0 as usize] as *const ArenaNode;
         let before = pipeline.graph.position(child);
-        let (placement, prepared) = pipeline
+        let (mut placement, prepared) = pipeline
             .prepare_placement_scope_after(None, &BTreeSet::new())
             .unwrap()
             .unwrap();
@@ -1601,7 +1887,7 @@ mod owner_initialization_publication_tests {
             "ordinary scope must carry the real owner session"
         );
         let _placed = pipeline
-            .solve_prepared_owner_scope(&placement, prepared.as_ref())
+            .solve_prepared_owner_scope(&mut placement, prepared.as_ref())
             .unwrap();
         // solve has not performed successful dense copyback. These changes
         // therefore prove the production initialization boundary writes the
@@ -1977,9 +2263,9 @@ mod nullable_edge_abduction_tests {
         assert_ne!(child, owner);
         pipeline.graph.clear_position(child);
         pipeline.graph.clear_position(owner);
-        let placement = pipeline.placement_scope_graph(None).unwrap();
+        let mut placement = pipeline.placement_scope_graph(None).unwrap();
         let mut temporary = Pipeline::new_untraced(&placement.graph, 0, false, true);
-        temporary.hydrate_placement_scope(&placement);
+        temporary.hydrate_placement_scope(&mut placement);
         let (induced, new_to_old) = temporary
             .graph
             .induced_placement_subgraph(&temporary.graph.node_order);
@@ -2113,10 +2399,10 @@ mod nullable_edge_abduction_tests {
     #[test]
     fn hydrated_and_induced_detached_records_keep_nil_fields_and_slice_presence() {
         let (pipeline, source_edge, _) = direct_fixture(false, false);
-        let placement = pipeline.placement_scope_graph(None).unwrap();
+        let mut placement = pipeline.placement_scope_graph(None).unwrap();
         let mut temporary = Pipeline::new_untraced(&placement.graph, 0, false, true);
         assert!(!temporary.graph.has_sized_edge_abductions());
-        temporary.hydrate_placement_scope(&placement);
+        temporary.hydrate_placement_scope(&mut placement);
         assert!(temporary.graph.sized_edge_abductions_present);
         let (induced, _) = temporary
             .graph
@@ -2244,14 +2530,14 @@ mod foreign_edge_abduction_slice_tests {
         if let Some(order) = source_edge_order {
             pipeline.graph.edge_order.replace_values(&order);
         }
-        let placement = pipeline.placement_scope_graph(None).unwrap();
+        let mut placement = pipeline.placement_scope_graph(None).unwrap();
         let expected = placement
             .sized_edge_abductions
             .iter()
             .map(|record| (record.source_edge, record.edge_tala_id))
             .collect();
         let mut temporary = Pipeline::new_untraced(&placement.graph, 0, false, true);
-        temporary.hydrate_placement_scope(&placement);
+        temporary.hydrate_placement_scope(&mut placement);
         (temporary.graph, placement.old_to_new[&center], expected)
     }
 
@@ -2401,10 +2687,10 @@ mod foreign_edge_abduction_slice_tests {
                     );
                 }
                 source.graph.initialize_shared_topology();
-                let placement = source.placement_scope_graph(None).unwrap();
+                let mut placement = source.placement_scope_graph(None).unwrap();
                 assert_eq!(placement.sized_edge_abductions.len(), 1);
                 let mut temporary = Pipeline::new_untraced(&placement.graph, 0, false, true);
-                temporary.hydrate_placement_scope(&placement);
+                temporary.hydrate_placement_scope(&mut placement);
                 let members = [
                     placement.old_to_new[&center],
                     placement.old_to_new[&outside],
@@ -3793,7 +4079,7 @@ impl Pipeline {
     /// returns an error. Keep that lifetime around the native scope solver.
     pub(super) fn solve_prepared_owner_scope(
         &mut self,
-        placement: &PlacementScope,
+        placement: &mut PlacementScope,
         owner: Option<&PreparedOwnerScope>,
     ) -> Result<FlatScopePlacement, crate::LayoutError> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3819,7 +4105,7 @@ impl Pipeline {
 
     pub(super) fn solve_prepared_owner_scope_inner(
         &mut self,
-        placement: &PlacementScope,
+        placement: &mut PlacementScope,
         owner: Option<&PreparedOwnerScope>,
     ) -> Result<FlatScopePlacement, crate::LayoutError> {
         if let Some(prepared) = owner {
@@ -7091,15 +7377,13 @@ impl Pipeline {
         // transaction movement can follow the same pointer-sharing walk
         // without treating the hidden members as ordinary fitting children.
         let project_external_aggregate_member =
-            |node_id: NodeId, position: Option<Point>, size: Option<Size>| {
+            |node_id: NodeId, position: Option<Point>, size: Size| {
                 let mut node = self.graph.nodes[node_id.0 as usize].clone();
                 if let Some(position) = position {
                     node.position = Some(position);
                     node.rect.origin = position;
                 }
-                if let Some(size) = size {
-                    node.rect.size = size;
-                }
+                node.rect.size = size;
                 // AddCluster removes the absorbed members from the owning
                 // Graph.Containers slice and clears their direct Container. Their
                 // boxes remain absolute shared pointers; only a missing position
@@ -7241,6 +7525,7 @@ impl Pipeline {
                     .collect::<Vec<_>>()
             );
         }
+        let mut retained_child_order = RetainedContainerChildOrder::default();
         let transaction_external_container_children = external_source_nodes
             .iter()
             // SplitSubgraphs shares the complete Containers map, including a
@@ -7251,62 +7536,6 @@ impl Pipeline {
             // unpositioned container keys when it builds its sorted worklist.
             .filter(|container| container.is_container)
             .filter_map(|container| {
-                let mut children = self
-                    .graph
-                    .container_node_order(Some(container.input_id))
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                if children.is_empty() {
-                    children = self
-                        .graph
-                        .containers
-                        .get(&Some(container.input_id))
-                        .unwrap_or_default();
-                }
-                if children.is_empty()
-                    && let Some(source_order) = self
-                        .graph
-                        .source_container_child_order
-                        .get(&container.tala_id)
-                {
-                    // The temporary graph may have removed the nested child
-                    // nodes from its live Containers slice, while the owning
-                    // graph still exposes those shared pointers to Go's
-                    // optimizer. Reconstruct the projected child inventory
-                    // from the stable serialized order before creating the
-                    // transaction view.
-                    children = source_order
-                        .iter()
-                        .filter_map(|child_tala_id| {
-                            self.graph
-                                .nodes
-                                .iter()
-                                .position(|candidate| candidate.tala_id == *child_tala_id)
-                                .map(|index| NodeId(index as u32))
-                        })
-                        .collect();
-                }
-                // ExtractTrees removes branching-tree descendants from the
-                // active Graph.Nodes/Containers slice, but CopyEntitiesFrom
-                // keeps the complete Containers map available to the nested
-                // sync pass.  The stable arena keeps those descendants in
-                // `tree_routing_nodes`; project them back into the external
-                // child slice so a parent scope follows the same shared-node
-                // movement before the next optimizer is constructed.
-                for tree_child in self
-                    .graph
-                    .nodes
-                    .iter()
-                    .filter(|node| {
-                        node.container == Some(container.input_id)
-                            && self.graph.tree_routing_nodes.contains_key(&node.input_id)
-                    })
-                    .map(|node| node.input_id)
-                {
-                    if !children.contains(&tree_child) {
-                        children.push(tree_child);
-                    }
-                }
                 // CopyEntitiesFrom shares the live Containers slice, including
                 // tree-restoration order. An explicit direction does not reset
                 // that slice to the immutable source declaration order.
@@ -7318,8 +7547,10 @@ impl Pipeline {
                 // converts an already-local child into a second relative
                 // frame and makes wrapChildren fit the carrier at a bogus
                 // offset (for example, -46,-728 instead of 0,0).
-                let children = children
-                    .into_iter()
+                let children = retained_child_order
+                    .read(&self.graph, container)
+                    .iter()
+                    .copied()
                     .map(project_external_active_node)
                     .collect::<Vec<_>>();
                 if crate::internal::trace_env_enabled("TALA_TRACE_EXTERNAL_CHILDREN") {
@@ -7380,13 +7611,9 @@ impl Pipeline {
                     self.graph.active_is_descendant_of(owner, scope)
                         || raw_is_descendant(owner, scope)
                 });
-            if relevant {
-                let aggregate = PlacementAggregate::Sequence(sequence_index);
-                if !transaction_aggregates.iter().any(|candidate| {
-                    matches!(candidate, PlacementAggregate::Sequence(index) if *index == sequence_index)
-                }) {
-                    transaction_aggregates.push(aggregate);
-                }
+            let aggregate = PlacementAggregate::Sequence(sequence_index);
+            if relevant && !transaction_aggregates.contains(&aggregate) {
+                transaction_aggregates.push(aggregate);
             }
         }
         for (cluster_index, cluster) in clusters.iter().enumerate() {
@@ -7398,15 +7625,15 @@ impl Pipeline {
                     self.graph.active_is_descendant_of(owner, scope)
                         || raw_is_descendant(owner, scope)
                 });
-            if relevant {
-                let aggregate = PlacementAggregate::Cluster(cluster_index);
-                if !transaction_aggregates.iter().any(|candidate| {
-                    matches!(candidate, PlacementAggregate::Cluster(index) if *index == cluster_index)
-                }) {
-                    transaction_aggregates.push(aggregate);
-                }
+            let aggregate = PlacementAggregate::Cluster(cluster_index);
+            if relevant && !transaction_aggregates.contains(&aggregate) {
+                transaction_aggregates.push(aggregate);
             }
         }
+        let mut first_geometry = IdHashMap::<NodeId, (Point, Size)>::default();
+        #[cfg(feature = "diagnostic-traces")]
+        let verify_aggregate_geometry =
+            crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE");
         for aggregate in transaction_aggregates {
             let (vessel_tala_id, members) = match aggregate {
                 PlacementAggregate::Sequence(sequence_index) => {
@@ -7432,210 +7659,209 @@ impl Pipeline {
             {
                 continue;
             }
-            let projected_members = members
-                .iter()
-                .copied()
-                .map(|member| {
-                    let geometry = match aggregate {
-                        PlacementAggregate::Sequence(sequence_index) => self
-                            .graph
-                            .sequence_member_geometry(sequence_index, member),
-                        PlacementAggregate::Cluster(cluster_index) => self
-                            .graph
-                            .cluster_member_geometry(cluster_index, member),
-                    };
-                    let (member_offset, member_size) = geometry
-                        .map(|(mut offset, size)| {
-                        // A projected cluster member is a live Go pointer. Its
-                        // pre-sync position is the rounded target computed
-                        // from the vessel's *current* frame, then translated
-                        // with that vessel into the temporary graph. Using a
-                        // fresh origin here loses that phase at half-cell
-                        // centers (67.5 becomes 68 instead of the live 67).
-                        if matches!(aggregate, PlacementAggregate::Cluster(_)) {
-                            let cluster_index = match aggregate {
-                                PlacementAggregate::Cluster(index) => index,
-                                PlacementAggregate::Sequence(_) => unreachable!(),
-                            };
-                            let arrangement = self.graph.clusters[cluster_index].arrangement;
-                            let prior_vessel = self
-                                .graph
-                                .pending_cluster_vessel_positions
-                                .get(&cluster_index)
-                                .copied()
-                                .unwrap_or_default();
-                            let vessel_size = self.graph.cluster_vessel_size_for_arrangement_with_padding(
-                                cluster_index,
-                                arrangement,
-                                self.graph.clusters[cluster_index].padding,
-                            );
-                            if crate::internal::trace_env_enabled("TALA_TRACE_AGG_OFFSET") {
-                                eprintln!(
-                                    "AGG_OFFSET_INPUT_RUST cluster={} member={:?} member_pos={:?} member_size={:?} base_offset={:?} prior_vessel={:?} vessel_size={:?}",
-                                    cluster_index, member, self.graph.position(member), size, offset, prior_vessel, vessel_size
-                                );
-                            }
-                            let live_target = match arrangement {
-                                ClusterArrangement::Row => {
-                                    let center = prior_vessel.y + vessel_size.height / 2.0;
-                                    Point {
-                                        x: prior_vessel.x + offset.x,
-                                        y: (center - size.height / 2.0).round(),
-                                    }
-                                }
-                                ClusterArrangement::Column => {
-                                    let center = prior_vessel.x + vessel_size.width / 2.0;
-                                    Point {
-                                        x: (center - size.width / 2.0).round(),
-                                        y: prior_vessel.y + offset.y,
-                                    }
-                                }
-                            };
-                            offset = Point {
-                                x: live_target.x - prior_vessel.x,
-                                y: live_target.y - prior_vessel.y,
-                            };
-                        }
-                            (offset, size)
-                        })
-                        .map_or((None, None), |(offset, size)| (Some(offset), Some(size)));
-                    // A recursively placed aggregate member is a shared Go
-                    // pointer.  At an ancestor scope its stable arena box
-                    // still carries the inner-scope frame, while the live
-                    // vessel copy in `Containers` has already been translated
-                    // by the child placement.  Use that vessel copy when it
-                    // exists; falling back to the stable member preserves the
-                    // initial inner scope where no ancestor projection exists.
-                    let vessel_tala_id = match aggregate {
-                        PlacementAggregate::Sequence(sequence_index) => {
-                            self.graph.sequences[sequence_index].vessel_tala_id
-                        }
-                        PlacementAggregate::Cluster(cluster_index) => {
-                            self.graph.clusters[cluster_index].vessel_tala_id
-                        }
-                    };
-                    // When this aggregate is one of the current scope's
-                    // direct children, the temporary Go graph has already
-                    // arranged the member pointer inside its synthetic
-                    // vessel.  The stable arena may still hold the member's
-                    // prior absolute frame from the enclosing scope; using
-                    // that value here makes FitToGraph see a wildly enlarged
-                    // or shifted subtree.  Project the local aggregate
-                    // geometry first, while ancestor scopes continue to use
-                    // the shared member position published by their vessel.
-                    let local_scope_vessel = scope_children.iter().any(|node| {
-                        self.graph.active_node_is_aggregate(*node)
-                            && self.graph.active_node_tala_id(*node) == vessel_tala_id
-                    });
-                    let local_scope_aggregate = local_scope_vessel
-                        || aggregate_by_owner.values().any(|candidate| match (candidate, aggregate) {
-                            (PlacementAggregate::Sequence(left), PlacementAggregate::Sequence(right)) => *left == right,
-                            (PlacementAggregate::Cluster(left), PlacementAggregate::Cluster(right)) => *left == right,
-                            _ => false,
-                        });
-                    if crate::internal::trace_env_enabled("TALA_TRACE_LOCAL_AGG") {
-                        eprintln!(
-                            "LOCAL_AGG_RUST scope={:?} vessel={} local_vessel={} local_aggregate={} scope_children={:?} aggregate={:?} map={:?}",
-                            scope.map(|node| self.graph.nodes[node.0 as usize].tala_id),
-                            vessel_tala_id,
-                            local_scope_vessel,
-                            local_scope_aggregate,
-                            scope_children
-                                .iter()
-                                .map(|node| self.graph.nodes[node.0 as usize].tala_id)
-                                .collect::<Vec<_>>(),
-                            aggregate,
-                            aggregate_by_owner
-                        );
-                    }
-                    let projected_vessel_position = self
+            let Some(&first_member) = members.first() else {
+                continue;
+            };
+            let local_scope_vessel = scope_children.iter().any(|node| {
+                self.graph.active_node_is_aggregate(*node)
+                    && self.graph.active_node_tala_id(*node) == vessel_tala_id
+            });
+            let local_scope_aggregate = local_scope_vessel
+                || aggregate_by_owner
+                    .values()
+                    .any(|candidate| *candidate == aggregate);
+            if crate::internal::trace_env_enabled("TALA_TRACE_LOCAL_AGG") {
+                eprintln!(
+                    "LOCAL_AGG_RUST scope={:?} vessel={} local_vessel={} local_aggregate={} scope_children={:?} aggregate={:?} map={:?}",
+                    scope.map(|node| self.graph.nodes[node.0 as usize].tala_id),
+                    vessel_tala_id,
+                    local_scope_vessel,
+                    local_scope_aggregate,
+                    scope_children
+                        .iter()
+                        .map(|node| self.graph.nodes[node.0 as usize].tala_id)
+                        .collect::<Vec<_>>(),
+                    aggregate,
+                    aggregate_by_owner
+                );
+            }
+            // Prefer the live first member's position for a non-local vessel.
+            // Resolve the detached alias only if the live position is absent,
+            // preserving the first match even when its position is nil.
+            let find_vessel = || {
+                self.graph
+                    .transaction_external_container_children
+                    .values()
+                    .flatten()
+                    .find(|candidate| candidate.tala_id == vessel_tala_id)
+                    .and_then(|candidate| candidate.position)
+            };
+            let first_member_position = self.graph.position(first_member);
+            let projected_vessel_position = (!local_scope_aggregate
+                && first_member_position.is_none())
+            .then(find_vessel)
+            .flatten();
+            let cluster_frame = match aggregate {
+                PlacementAggregate::Cluster(index) => {
+                    let arrangement = self.graph.clusters[index].arrangement;
+                    let prior_position = self
                         .graph
-                        .transaction_external_container_children
-                        .values()
-                        .flatten()
-                        .find(|candidate| candidate.tala_id == vessel_tala_id)
-                        .and_then(|candidate| candidate.position);
-                    // The current temporary graph starts non-fixed vessels at
-                    // the origin before its orthogonal placement pass. Use
-                    // that local frame only when this scope owns the
-                    // aggregate. For an aggregate nested below this scope,
-                    // the projected vessel may still be in its immediate
-                    // container's local frame (for example, (0, 0) inside a
-                    // nested container), while the stable member pointer has
-                    // already been translated into this scope's frame. Recover
-                    // the vessel origin from that live member and its layout
-                    // offset before considering the local alias.
-                    let live_vessel_position = member_offset
-                        .zip(self.graph.position(members[0]))
-                        .map(|(offset, member_position)| Point {
-                            x: member_position.x - offset.x,
-                            y: member_position.y - offset.y,
-                        });
-                    let vessel = if local_scope_aggregate {
-                        Some(Point::default())
-                    } else {
-                        live_vessel_position.or(projected_vessel_position)
+                        .pending_cluster_vessel_positions
+                        .get(&index)
+                        .copied()
+                        .unwrap_or_default();
+                    // This frame uses the current member bounds. The member
+                    // geometry iterator may use the pre-expansion vessel size.
+                    let size = self
+                        .graph
+                        .cluster_vessel_size_for_arrangement(index, arrangement);
+                    Some((index, arrangement, prior_position, size))
+                }
+                PlacementAggregate::Sequence(_) => None,
+            };
+            first_geometry.clear();
+            let mut project_member = |(member, geometry)| {
+                // A serialized group can list the same pointer twice. Preserve
+                // the geometry the single-member lookup returns for that ID.
+                let (mut offset, size) = *first_geometry.entry(member).or_insert(geometry);
+                #[cfg(feature = "diagnostic-traces")]
+                if verify_aggregate_geometry {
+                    let prior = match aggregate {
+                        PlacementAggregate::Sequence(index) => {
+                            self.graph.sequence_member_geometry(index, member)
+                        }
+                        PlacementAggregate::Cluster(index) => {
+                            self.graph.cluster_member_geometry(index, member)
+                        }
                     };
-                    // Go's induced graph shares the original member pointers.
-                    // A cluster vessel sync then moves those live boxes from
-                    // their pre-arrange absolute frame to the vessel's local
-                    // target. Preserve that raw frame when it exists; eagerly
-                    // materializing the canonical local offset skips the
-                    // first rounded-delta move (67 instead of 68 at a
-                    // half-pixel center).
-                    let local_position = local_scope_aggregate
-                        .then(|| self.graph.position(member))
-                        .flatten()
-                        .or_else(|| {
-                            member_offset.zip(vessel).map(|(offset, vessel)| Point {
-                                x: vessel.x + offset.x,
-                                y: vessel.y + offset.y,
-                            })
-                        });
-                    let position = local_position.or_else(|| self.graph.position(member)).or_else(|| {
-                        member_offset.and_then(|offset| {
-                            vessel.map(|vessel| Point {
-                                x: vessel.x + offset.x,
-                                y: vessel.y + offset.y,
-                            })
-                        })
-                    });
-                    let size = member_size;
-                    if let Some(trace_target) = crate::internal::trace_env_value("TALA_TRACE_MOVE_PROJECTION")
-                        && (trace_target == "all"
-                            || trace_target.parse::<i64>().ok()
-                                == Some(self.graph.nodes[member.0 as usize].tala_id))
-                    {
+                    let bits = |(offset, size): (Point, Size)| {
+                        (
+                            offset.x.to_bits(),
+                            offset.y.to_bits(),
+                            size.width.to_bits(),
+                            size.height.to_bits(),
+                        )
+                    };
+                    assert_eq!(
+                        Some(bits((offset, size))),
+                        prior.map(bits),
+                        "aggregate vessel {vessel_tala_id}, member {member:?}"
+                    );
+                    crate::internal::call_counts::count!(ExternalAggregateMemberGeometryVerified);
+                }
+                #[cfg(feature = "diagnostic-traces")]
+                let geometry = (offset, size);
+                // Match the rounded target from the vessel's current frame.
+                // A fresh origin can lose the half-cell rounding phase.
+                if let Some((cluster_index, arrangement, prior_vessel, vessel_size)) = cluster_frame
+                {
+                    if crate::internal::trace_env_enabled("TALA_TRACE_AGG_OFFSET") {
                         eprintln!(
-                            "MOVE_PROJECTION_AGGREGATE_RUST vessel={} member={} geometry={:?} vessel_pos={:?} raw_pos={:?}",
-                            vessel_tala_id,
-                            self.graph.nodes[member.0 as usize].tala_id,
-                            geometry,
-                            vessel,
+                            "AGG_OFFSET_INPUT_RUST cluster={cluster_index} member={member:?} member_pos={:?} member_size={size:?} base_offset={offset:?} prior_vessel={prior_vessel:?} vessel_size={vessel_size:?}",
                             self.graph.position(member)
                         );
                     }
-                    let mut projected = project_external_aggregate_member(member, position, size);
-                    // Synthetic arrangement coordinates must not consume the
-                    // member pointer's nil state. ArrangeClusterNodes uses that
-                    // state to position a container's already-laid-out children.
-                    if local_scope_aggregate && self.graph.position(member).is_none() {
-                        projected.transaction_position_was_nil = true;
-                    }
-
-                    if position.is_none() {
-                        projected.transaction_anchor_tala_id = Some(vessel_tala_id);
-                        projected.transaction_anchor_offset =
-                            Some(member_offset.unwrap_or_default());
-                    }
-                    projected
-                })
-                .collect::<Vec<_>>();
-            if !projected_members.is_empty() {
-                transaction_external_aggregate_children
-                    .entry(vessel_tala_id)
-                    .or_default()
-                    .extend(projected_members);
+                    let live_target = match arrangement {
+                        ClusterArrangement::Row => {
+                            let center = prior_vessel.y + vessel_size.height / 2.0;
+                            Point {
+                                x: prior_vessel.x + offset.x,
+                                y: (center - size.height / 2.0).round(),
+                            }
+                        }
+                        ClusterArrangement::Column => {
+                            let center = prior_vessel.x + vessel_size.width / 2.0;
+                            Point {
+                                x: (center - size.width / 2.0).round(),
+                                y: prior_vessel.y + offset.y,
+                            }
+                        }
+                    };
+                    offset = Point {
+                        x: live_target.x - prior_vessel.x,
+                        y: live_target.y - prior_vessel.y,
+                    };
+                }
+                // A local vessel starts at the origin. A nested vessel follows
+                // the live member frame before falling back to its retained alias.
+                let vessel = if local_scope_aggregate {
+                    Some(Point::default())
+                } else {
+                    first_member_position
+                        .map(|position| Point {
+                            x: position.x - offset.x,
+                            y: position.y - offset.y,
+                        })
+                        .or(projected_vessel_position)
+                };
+                #[cfg(feature = "diagnostic-traces")]
+                if verify_aggregate_geometry && !local_scope_aggregate {
+                    let prior_vessel = self
+                        .graph
+                        .position(first_member)
+                        .map(|position| Point {
+                            x: position.x - offset.x,
+                            y: position.y - offset.y,
+                        })
+                        .or_else(find_vessel);
+                    let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+                    assert_eq!(vessel.map(bits), prior_vessel.map(bits));
+                }
+                let raw_position = self.graph.position(member);
+                // Preserve a local member's live position so cluster arrangement
+                // can apply the first rounded-delta move to its children.
+                let position = local_scope_aggregate
+                    .then_some(raw_position)
+                    .flatten()
+                    .or_else(|| {
+                        vessel.map(|vessel| Point {
+                            x: vessel.x + offset.x,
+                            y: vessel.y + offset.y,
+                        })
+                    })
+                    .or(raw_position);
+                #[cfg(feature = "diagnostic-traces")]
+                if let Some(trace_target) =
+                    crate::internal::trace_env_value("TALA_TRACE_MOVE_PROJECTION")
+                    && (trace_target == "all"
+                        || trace_target.parse::<i64>().ok()
+                            == Some(self.graph.nodes[member.0 as usize].tala_id))
+                {
+                    eprintln!(
+                        "MOVE_PROJECTION_AGGREGATE_RUST vessel={} member={} geometry={:?} vessel_pos={:?} raw_pos={:?}",
+                        vessel_tala_id,
+                        self.graph.nodes[member.0 as usize].tala_id,
+                        Some(geometry),
+                        vessel,
+                        raw_position
+                    );
+                }
+                let mut projected = project_external_aggregate_member(member, position, size);
+                // Synthetic coordinates must preserve the pointer's nil state
+                // for the subsequent cluster arrangement.
+                if local_scope_aggregate && raw_position.is_none() {
+                    projected.transaction_position_was_nil = true;
+                }
+                if position.is_none() {
+                    projected.transaction_anchor_tala_id = Some(vessel_tala_id);
+                    projected.transaction_anchor_offset = Some(offset);
+                }
+                projected
+            };
+            let projected_members = transaction_external_aggregate_children
+                .entry(vessel_tala_id)
+                .or_default();
+            match aggregate {
+                PlacementAggregate::Sequence(index) => projected_members.extend(
+                    self.graph
+                        .sequence_member_geometries(index)
+                        .map(&mut project_member),
+                ),
+                PlacementAggregate::Cluster(index) => projected_members.extend(
+                    self.graph
+                        .cluster_member_geometries(index)
+                        .map(&mut project_member),
+                ),
             }
         }
         if crate::internal::trace_env_enabled("TALA_TRACE_DISABLE_AGGREGATE_PROJECTION") {
@@ -9521,9 +9747,9 @@ impl Pipeline {
         );
     }
 
-    /// Copies the production children-graph carriers before any component
-    /// splitting, placement, or direct scorer invocation.
-    pub(super) fn hydrate_placement_scope(&mut self, placement: &PlacementScope) {
+    /// Installs the production children-graph carriers before component
+    /// splitting, taking ownership of the retained child maps.
+    pub(super) fn hydrate_placement_scope(&mut self, placement: &mut PlacementScope) {
         self.graph.transaction_validation_external_containers =
             placement.transaction_validation_external_containers.clone();
         // Keep the complete owner hierarchy available to diagnostic snapshots.
@@ -9737,12 +9963,12 @@ impl Pipeline {
         self.graph
             .transaction_validation_external_containers
             .clone_from(&placement.transaction_validation_external_containers);
-        self.graph
-            .transaction_external_container_children
-            .clone_from(&placement.transaction_external_container_children);
-        self.graph
-            .transaction_external_aggregate_children
-            .clone_from(&placement.transaction_external_aggregate_children);
+        self.graph.transaction_external_container_children = take_retained_placement_children(
+            &mut placement.transaction_external_container_children,
+        );
+        self.graph.transaction_external_aggregate_children = take_retained_placement_children(
+            &mut placement.transaction_external_aggregate_children,
+        );
         self.graph
             .transaction_external_cluster_layouts
             .clone_from(&placement.transaction_external_cluster_layouts);
@@ -9892,7 +10118,7 @@ impl Pipeline {
     }
 
     pub(super) fn place_flat_scope(
-        placement: &PlacementScope,
+        placement: &mut PlacementScope,
         seed: i64,
         recovered_component_bounds: bool,
     ) -> Result<FlatScopePlacement, crate::LayoutError> {
@@ -9902,7 +10128,7 @@ impl Pipeline {
             owner.source_orientation_disabled_for_loop =
                 source.source_orientation_disabled_for_loop;
             owner.graph.bind_owner_placement_directions();
-            let (prepared_placement, prepared) = owner
+            let (mut prepared_placement, prepared) = owner
                 .prepare_placement_scope_after(source.root, &source.materialized)?
                 .ok_or_else(|| {
                     crate::LayoutError::PlacementTransaction(
@@ -9914,13 +10140,13 @@ impl Pipeline {
                     "placement scope requires complete canonical owner bindings".into(),
                 )
             })?;
-            return owner.solve_prepared_owner_scope(&prepared_placement, Some(&prepared));
+            return owner.solve_prepared_owner_scope(&mut prepared_placement, Some(&prepared));
         }
         Self::place_flat_scope_with_owner_session(placement, seed, recovered_component_bounds, None)
     }
 
     fn place_flat_scope_with_owner_session(
-        placement: &PlacementScope,
+        placement: &mut PlacementScope,
         seed: i64,
         recovered_component_bounds: bool,
         mut owner_session: Option<&mut OwnerScoreSession<'_>>,
@@ -9944,11 +10170,7 @@ impl Pipeline {
                 .clone();
         }
         #[cfg(feature = "diagnostic-traces")]
-        let trace_nesting_witness = |phase: &str, graph: &ArenaGraph, component: Option<usize>| {
-            Self::trace_scope_nesting_witness(placement, phase, graph, component);
-        };
-        #[cfg(feature = "diagnostic-traces")]
-        trace_nesting_witness("scope-input", &scope.graph, None);
+        Self::trace_scope_nesting_witness(placement, "scope-input", &scope.graph, None);
         #[cfg(feature = "diagnostic-traces")]
         let mut trace_owner_graph = placement.trace_owner_graph.clone();
         #[cfg(feature = "diagnostic-traces")]
@@ -9959,7 +10181,12 @@ impl Pipeline {
             .map(|(index, node)| (node.tala_id, index))
             .collect::<BTreeMap<_, _>>();
         scope.trace_root = placement.root_external_id.clone();
+        let retained_container_count = placement.transaction_external_container_children.len();
         scope.hydrate_placement_scope(placement);
+        #[cfg(feature = "diagnostic-traces")]
+        let trace_nesting_witness = |phase: &str, graph: &ArenaGraph, component: Option<usize>| {
+            Self::trace_scope_nesting_witness(placement, phase, graph, component);
+        };
         let mut next_rng_float = None;
         let mut descendant_mirrors = BTreeMap::new();
         let mut cluster_arrangements = BTreeMap::new();
@@ -10299,8 +10526,8 @@ impl Pipeline {
                 && !placement.tree_auxiliary_nodes.is_empty();
             let owning_graph_singleton = placement.owning_graph_node_count == 1
                 && !(placement.owner_node_count == 1 && !placement.tree_auxiliary_nodes.is_empty());
-            let singleton_scope = placement.transaction_external_container_children.is_empty()
-                && (owning_graph_singleton || root_tree_singleton);
+            let singleton_scope =
+                retained_container_count == 0 && (owning_graph_singleton || root_tree_singleton);
             if crate::internal::trace_env_enabled("TALA_TRACE_SINGLETON_PATH") {
                 eprintln!(
                     "SINGLETON_SCOPE_RUST root={:?} owner_nodes={} graph_nodes={} external_children={} tree_auxiliary={} fast_path={}",
@@ -10310,7 +10537,7 @@ impl Pipeline {
                         .and_then(|metadata| metadata.parent_tala_id),
                     placement.owning_graph_node_count,
                     subgraph.nodes.len(),
-                    placement.transaction_external_container_children.len(),
+                    retained_container_count,
                     placement.tree_auxiliary_nodes.len(),
                     singleton_scope,
                 );

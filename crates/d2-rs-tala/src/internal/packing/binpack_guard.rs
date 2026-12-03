@@ -203,6 +203,7 @@ pub(super) struct PackingSnapshotBuffers {
     nodes: Vec<PackingNodeGeometry>,
     points: Vec<(NodeId, shared_topology::OwnerNodePointSnapshot)>,
     order: Vec<NodeId>,
+    members: Vec<Option<NodeId>>,
     commit: PackingCommitGeometry,
     projections: PackingProjectionGeometry,
 }
@@ -305,7 +306,7 @@ impl PackingState {
     ) -> Result<Self, limits::Error> {
         use gap_transaction_work::{GeometryCaptureEvent, GeometrySnapshotObject};
         let mut state: Option<Self> = None;
-        let mut edge_geometry = None;
+        let mut edge_geometry = CapturedEdgeGeometry::default();
         let packing_node = |object: GeometrySnapshotObject| match object {
             GeometrySnapshotObject::Node(node) => PackingNodeRef::Node(node),
             GeometrySnapshotObject::Cluster(index) => PackingNodeRef::Cluster(index),
@@ -319,24 +320,14 @@ impl PackingState {
                     if let Some(commit) = commit.as_deref_mut() {
                         commit.by_node.reserve(node_capacity);
                     }
-                    let (mut nodes, points, mut order, projections) = buffers.take().map_or_else(
-                        || {
-                            (
-                                Vec::new(),
-                                Vec::new(),
-                                Vec::new(),
-                                PackingProjectionGeometry::default(),
-                            )
-                        },
-                        |buffers| {
-                            (
-                                std::mem::take(&mut buffers.nodes),
-                                std::mem::take(&mut buffers.points),
-                                std::mem::take(&mut buffers.order),
-                                std::mem::take(&mut buffers.projections),
-                            )
-                        },
-                    );
+                    let PackingSnapshotBuffers {
+                        mut nodes,
+                        points,
+                        mut order,
+                        members,
+                        projections,
+                        ..
+                    } = buffers.take().map(std::mem::take).unwrap_or_default();
                     nodes.reserve_exact(node_capacity);
                     order.clone_from(&graph.node_order);
                     state = Some(Self {
@@ -356,7 +347,9 @@ impl PackingState {
                             .collect(),
                         order,
                         order_membership_valid: graph.node_order_membership_valid,
-                        members: graph.geometry_members_snapshot(OwnerGraphId(0)).ok(),
+                        members: graph
+                            .geometry_members_snapshot_with_buffer(OwnerGraphId(0), members)
+                            .ok(),
                         owner_clusters: Vec::new(),
                         owner_trees: Vec::new(),
                         projections,
@@ -397,20 +390,17 @@ impl PackingState {
                 }
             },
             &mut |graph, nodes, guard| {
-                let nodes = nodes.iter().map(packing_node).collect::<Vec<_>>();
-                edge_geometry = Some(capture_edge_geometry(
-                    graph,
-                    &nodes,
-                    guard,
-                    capture_edge_routes,
-                )?);
+                if capture_edge_routes {
+                    edge_geometry =
+                        capture_edge_geometry(graph, nodes.iter().map(packing_node), guard)?;
+                }
                 Ok(())
             },
             false,
         )?;
         let mut state = state.expect("successful packing capture begins");
         state.order_point_restores();
-        state.edge_geometry = edge_geometry.expect("packing capture visits route phase");
+        state.edge_geometry = edge_geometry;
         Ok(state)
     }
 
@@ -541,6 +531,10 @@ impl PackingTrialSnapshot {
             nodes: state.nodes,
             points: state.points,
             order: state.order,
+            members: state
+                .members
+                .map(shared_topology::OwnerGeometryMembersSnapshot::into_visible_buffer)
+                .unwrap_or_default(),
             commit: commit.recycle_geometry(),
             projections: state.projections,
         };
@@ -1105,7 +1099,7 @@ impl ArenaGraph {
 
 struct PackingEdgeGeometry {
     id: EdgeId,
-    value: ArenaEdge,
+    value: ArenaEdge<()>,
     route: route_points::RouteSnapshot,
 }
 
@@ -1127,55 +1121,63 @@ impl CapturedEdgeGeometry {
 /// and owns the enclosing Finish polls.
 fn capture_edge_geometry(
     graph: &ArenaGraph,
-    nodes: &[PackingNodeRef],
+    nodes: impl Iterator<Item = PackingNodeRef>,
     guard: &mut limits::WorkGuard<'_>,
-    routed: bool,
 ) -> Result<CapturedEdgeGeometry, limits::Error> {
-    let mut captured = Vec::new();
-    if routed {
-        let mut edges = BTreeSet::new();
-        let primary = graph
-            .owner_graph_edge_header(OwnerGraphId(0))
-            .map(|header| Box::new(header.iter_slots()) as Box<dyn Iterator<Item = Option<EdgeId>>>)
-            .unwrap_or_else(|_| Box::new(graph.edge_order.header().iter_slots()));
-        for edge in primary {
+    let mut edges = BTreeSet::new();
+    let record_primary = |edge: Option<EdgeId>| -> Result<(), limits::Error> {
+        guard.step()?;
+        let edge = edge.ok_or_else(|| {
+            limits::Error::Invalid("TALA geometry snapshot contains a nil edge".into())
+        })?;
+        edges.insert(edge);
+        Ok(())
+    };
+    match graph.owner_graph_edge_header(OwnerGraphId(0)) {
+        Ok(header) => header.iter_slots().try_for_each(record_primary)?,
+        Err(_) => graph
+            .edge_order
+            .header()
+            .iter_slots()
+            .try_for_each(record_primary)?,
+    }
+    for node in nodes {
+        guard.step()?;
+        let record_incident = |edge| -> Result<(), limits::Error> {
             guard.step()?;
-            let edge = edge.ok_or_else(|| {
-                limits::Error::Invalid("TALA geometry snapshot contains a nil edge".into())
-            })?;
-            edges.insert(edge);
-        }
-        for node in nodes.iter().copied() {
-            guard.step()?;
-            let incidents: Box<dyn Iterator<Item = Option<EdgeId>>> = match node {
-                PackingNodeRef::Node(node) => {
-                    Box::new(graph.nodes[node.0 as usize].edges.header().iter_slots())
-                }
-                _ => Box::new(graph.packing_segment_incidents(node).into_iter()),
-            };
-            for edge in incidents {
-                guard.step()?;
-                if let Some(edge) = edge {
-                    edges.insert(edge);
-                }
+            if let Some(edge) = edge {
+                edges.insert(edge);
             }
+            Ok(())
+        };
+        match node {
+            PackingNodeRef::Node(node) => graph.nodes[node.0 as usize]
+                .edges
+                .header()
+                .iter_slots()
+                .try_for_each(record_incident)?,
+            _ => graph
+                .packing_segment_incidents(node)
+                .into_iter()
+                .try_for_each(record_incident)?,
         }
-        captured.reserve_exact(edges.len());
-        for edge in edges {
+    }
+    let mut captured = Vec::with_capacity(edges.len());
+    for edge in edges {
+        guard.step()?;
+        let live = &graph.edge_records[edge.0 as usize];
+        // Source ranges over the earlier full-capacity header solely
+        // to charge work. It does not index a later replacement route.
+        // captureEdge then reads the live header after every poll.
+        for _ in 0..live.route.capacity() {
             guard.step()?;
-            let live = &graph.edge_records[edge.0 as usize];
-            // Source ranges over the earlier full-capacity header solely
-            // to charge work. It does not index a later replacement route.
-            // captureEdge then reads the live header after every poll.
-            for _ in 0..live.route.capacity() {
-                guard.step()?;
-            }
-            captured.push(PackingEdgeGeometry {
-                id: edge,
-                route: live.route.snapshot(),
-                value: live.clone(),
-            });
         }
+        captured.push(PackingEdgeGeometry {
+            id: edge,
+            route: live.route.snapshot(),
+            // The route snapshot already owns the original header.
+            value: live.clone_with_route(()),
+        });
     }
     Ok(CapturedEdgeGeometry(captured))
 }
@@ -1384,9 +1386,20 @@ mod tests {
         first.recycle_snapshot(&mut buffers);
         assert!(buffers.points.is_empty());
         assert!(buffers.commit.by_node.is_empty());
+        assert!(buffers.members.is_empty());
+        assert!(buffers.members.capacity() >= 4);
+        let member_buffer = buffers.members.as_ptr();
 
         graph.release_materialized_owner_node_point(node);
         let accepted = graph.position(node);
+        let receiver = OwnerGraphId(0);
+        let accepted_members = [Some(NodeId(1)), Some(NodeId(2)), Some(node)];
+        let accepted_header = graph
+            .allocate_owner_member_header(&accepted_members, 4)
+            .unwrap();
+        graph
+            .set_owner_graph_member_header(receiver, accepted_header.clone())
+            .unwrap();
         // Change the projected child key and the saved bits for the next group.
         graph.transaction_external_container_children.clear();
         child.position = None;
@@ -1407,6 +1420,14 @@ mod tests {
         {
             let mut trial = next_snapshot.trial(&mut graph);
             trial.translate_owner_point(node, 30.0, 40.0);
+            trial
+                .write_owner_member_capacity_slot(&accepted_header, 1, None)
+                .unwrap();
+            trial
+                .write_owner_member_capacity_slot(&accepted_header, 3, Some(NodeId(3)))
+                .unwrap();
+            let nil = trial.nil_owner_member_header();
+            trial.set_owner_graph_member_header(receiver, nil).unwrap();
             trial.transaction_external_containers[0].rect.size.width = 41.0;
             trial
                 .transaction_external_container_children
@@ -1426,6 +1447,16 @@ mod tests {
         }
         assert_eq!(graph.position(node), accepted);
         assert!(graph.owner_node_point(node).is_err());
+        let restored_header = graph.owner_graph_member_header(receiver).unwrap();
+        assert_eq!(
+            restored_header.backing_address(),
+            accepted_header.backing_address()
+        );
+        assert_eq!(restored_header.visible_slots(), accepted_members);
+        assert_eq!(restored_header.read_capacity_slot(3), Some(Some(NodeId(3))));
+        drop(next_snapshot);
+        next.recycle_snapshot(&mut buffers);
+        assert_eq!(buffers.members.as_ptr(), member_buffer);
         assert_eq!(
             graph.transaction_external_containers[0]
                 .rect
@@ -1598,6 +1629,9 @@ mod tests {
         graph
             .bind_owner_edge_route(EdgeId(0), route.clone())
             .unwrap();
+        let route_field = graph.edge_records[0].route.retain_field();
+        let original_header = route_field.header();
+        graph.edge_records[0].min_width = 25.0;
         let context = PollContext {
             polls: Cell::new(0),
             cancel_at: 0,
@@ -1620,9 +1654,17 @@ mod tests {
             .unwrap();
         let empty = graph.allocate_owner_route_header(&[], 0, false).unwrap();
         graph.bind_owner_edge_route(EdgeId(0), empty).unwrap();
+        assert!(route_field.header().is_empty());
+        graph.edge_records[0].min_width = 50.0;
         saved.restore(&mut graph);
         let restored = graph.owner_edge_route(EdgeId(0)).unwrap();
         assert!(restored.same_backing(&route));
+        assert!(
+            route_field
+                .header()
+                .same_backing_allocation(&original_header)
+        );
+        assert_eq!(graph.edge_records[0].min_width, 25.0);
         assert_eq!(hidden.get(), Some(Point { x: 30.0, y: 40.0 }));
         assert!(restored.capacity_point(4).unwrap().same_allocation(&hidden));
         graph
@@ -1632,6 +1674,36 @@ mod tests {
             limits::WorkGuard::new(Some(&context), "BinPack", MAX_BIN_PACK_WORK_UNITS).unwrap();
         PackingState::capture(&graph, &mut guard, true).unwrap();
         assert_eq!(with_tail_work - guard.used(), 3);
+
+        let receiver = OwnerGraphId(0);
+        let empty = graph.allocate_owner_incident_header(&[], 0, false).unwrap();
+        graph.set_owner_graph_edge_header(receiver, empty).unwrap();
+        let incidents = graph
+            .allocate_owner_incident_header(&[None, Some(EdgeId(0))], 2, true)
+            .unwrap();
+        graph
+            .set_owner_node_incident_header(NodeId(0), incidents)
+            .unwrap();
+        let work_with_primary = guard.used();
+        let mut guard =
+            limits::WorkGuard::new(Some(&context), "BinPack", MAX_BIN_PACK_WORK_UNITS).unwrap();
+        let saved = PackingState::capture(&graph, &mut guard, true).unwrap();
+        assert_eq!(guard.used(), work_with_primary);
+        graph.edge_records[0].min_width = 70.0;
+        saved.restore(&mut graph);
+        assert_eq!(graph.edge_records[0].min_width, 25.0);
+
+        let nil_edge = graph
+            .allocate_owner_incident_header(&[None], 1, true)
+            .unwrap();
+        graph
+            .set_owner_graph_edge_header(receiver, nil_edge)
+            .unwrap();
+        assert!(PackingState::capture(&graph, &mut guard, false).is_ok());
+        assert!(matches!(
+            PackingState::capture(&graph, &mut guard, true),
+            Err(limits::Error::Invalid(message)) if message == "TALA geometry snapshot contains a nil edge"
+        ));
     }
 
     #[test]

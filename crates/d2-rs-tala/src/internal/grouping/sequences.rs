@@ -372,16 +372,22 @@ impl ArenaGraph {
         sequence_index: usize,
         member: NodeId,
     ) -> Option<(Point, Size)> {
+        self.sequence_member_geometries(sequence_index)
+            .find_map(|(candidate, geometry)| (candidate == member).then_some(geometry))
+    }
+
+    pub(super) fn sequence_member_geometries(
+        &self,
+        sequence_index: usize,
+    ) -> impl Iterator<Item = (NodeId, (Point, Size))> + '_ {
         let sequence = &self.sequences[sequence_index];
-        let mut offset = Point::default();
-        for candidate in sequence.members.iter().copied() {
+        let mut x = 0.0;
+        sequence.members.iter().copied().map(move |candidate| {
             let size = self.nodes[candidate.0 as usize].rect.size;
-            if candidate == member {
-                return Some((offset, size));
-            }
-            offset.x += sequence_advance(size.width);
-        }
-        None
+            let offset = Point { x, y: 0.0 };
+            x += sequence_advance(size.width);
+            (candidate, (offset, size))
+        })
     }
 
     /// sequence.go::SyncGeometry resizes before testing the vessel's TopLeft,

@@ -1140,7 +1140,7 @@ fn finish_prepared_symmetry_fixture_preserving_missing_positions(
         &symmetry_identity(&original.graph),
         "original",
     );
-    let (placement, prepared_owner) = original
+    let (mut placement, prepared_owner) = original
         .prepare_placement_scope_after(None, &BTreeSet::new())
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "the actual production projector returned no root scope".to_owned())?;
@@ -1152,7 +1152,7 @@ fn finish_prepared_symmetry_fixture_preserving_missing_positions(
     let mut temporary = Pipeline::new_untraced(&placement.graph, 0, false, true);
     let temporary_tree_state = tree_adapter_state(&temporary.graph);
     temporary.trace_root = placement.root_external_id.clone();
-    temporary.hydrate_placement_scope(&placement);
+    temporary.hydrate_placement_scope(&mut placement);
     // Normal hydration intentionally clears movable roots. This prepared
     // direct scorer begins with authored geometry, without fixing or forcing
     // hierarchy semantics; the ordinary position setter restores both fields.

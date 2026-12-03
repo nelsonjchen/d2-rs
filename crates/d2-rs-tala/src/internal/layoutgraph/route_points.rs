@@ -453,10 +453,9 @@ impl super::ArenaEdge {
         *self = saved;
     }
 
-    /// `restore_value(saved.clone())` for a caller that replaces this edge's
-    /// route header immediately afterwards: the value fields are assigned in
-    /// place and the Points field is left for that replacement.
-    pub(super) fn restore_value_except_route(&mut self, saved: &Self) {
+    /// Restore the captured edge value in place. The caller restores the
+    /// route snapshot separately into the live Points field.
+    pub(super) fn restore_value_except_route(&mut self, saved: &super::ArenaEdge<()>) {
         let Self {
             input_id,
             tala_id,
