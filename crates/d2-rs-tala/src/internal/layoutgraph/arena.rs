@@ -704,7 +704,8 @@ impl ArenaGraph {
             );
         }
         let mut graph = Self {
-            nodes,
+            nodes: nodes.into(),
+            trial_geometry_writes: Default::default(),
             shared_topology: SharedTopology::default(),
             node_order: Vec::new(),
             node_order_membership: Vec::new(),
@@ -1130,16 +1131,22 @@ impl ArenaGraph {
                 self.nodes[node.0 as usize].container
             );
         }
-        if !self.replace_bound_point_value(node, Some(position)) {
-            self.nodes[node.0 as usize].position = Some(position);
-        }
-        self.nodes[node.0 as usize].rect.origin = position;
-        self.nodes[node.0 as usize].unpositioned_scope_translation = None;
+        self.trial_geometry_writes.record_node(node);
+        let bound = self.replace_bound_point_value(node, Some(position));
+        self.nodes.edit_position(node, |record| {
+            if !bound {
+                record.position = Some(position);
+            }
+            record.rect.origin = position;
+            record.unpositioned_scope_translation = None;
+        });
     }
 
     pub(super) fn clear_position(&mut self, node: NodeId) {
+        self.trial_geometry_writes.record_node(node);
         self.replace_bound_point_value(node, None);
-        self.nodes[node.0 as usize].position = None;
+        self.nodes
+            .edit_position(node, |record| record.position = None);
     }
 
     pub(super) fn descendants(&self, root: NodeId) -> Vec<NodeId> {
@@ -2060,7 +2067,6 @@ impl ArenaGraph {
             if !needs_remap {
                 return inventory;
             }
-            inventory.projection_index = Default::default();
             for set in std::sync::Arc::make_mut(&mut inventory.sets) {
                 for obstruction in set.items.iter_mut().flatten() {
                     if let AbductionNodeLocation::Local(owner) = obstruction.location {
@@ -2552,7 +2558,8 @@ impl ArenaGraph {
             .unwrap_or(Direction::Down);
         let scoring_direction = self.scoring_directions.get(&None).copied();
         let mut graph = Self {
-            nodes,
+            nodes: nodes.into(),
+            trial_geometry_writes: Default::default(),
             shared_topology: SharedTopology::default(),
             node_order: (0..members.len())
                 .map(|index| NodeId(index as u32))
@@ -3529,6 +3536,36 @@ mod identity_tests {
             input.node(a).unwrap().label_position,
             LabelPosition::OutsideLeftTop
         );
+    }
+
+    #[test]
+    fn unpositioned_count_follows_inline_and_bound_top_left() {
+        let mut input = Graph::default();
+        let a = input.add_node(crate::Node::new("a", Size::default()));
+        let b = input.add_node(crate::Node::new("b", Size::default()));
+        let mut arena = ArenaGraph::from_input(&input);
+        assert_eq!(arena.unpositioned_node_count(), 2);
+
+        let point = Point { x: -0.0, y: 14.0 };
+        arena.set_position(a, point);
+        let shared = arena.allocate_owner_node_point(Some(point));
+        arena.bind_owner_node_point(a, shared.clone()).unwrap();
+        arena.bind_owner_node_point(b, shared).unwrap();
+        assert_eq!(arena.unpositioned_node_count(), 0);
+        arena.translate_owner_point(a, 2.0, 3.0);
+        assert_eq!(arena.position(a), arena.position(b));
+        assert_eq!(arena.unpositioned_node_count(), 0);
+
+        let saved = arena.owner_node_point(b).unwrap().snapshot();
+        arena.clear_position(b);
+        arena.nodes[b.0 as usize].position = Some(point);
+        assert_eq!(arena.unpositioned_node_count(), 1);
+        arena.restore_owner_node_point(b, &saved).unwrap();
+        assert_eq!(arena.unpositioned_node_count(), 0);
+        arena.release_materialized_owner_node_point(b);
+        arena.nodes[b.0 as usize].position = None;
+        assert_eq!(arena.unpositioned_node_count(), 1);
+        assert_eq!(arena.clone().unpositioned_node_count(), 1);
     }
 
     #[test]

@@ -2289,10 +2289,10 @@ impl Pipeline {
                     )>,
                 >::new();
                 for (source, nodes) in [
-                    ("nodes", scope.nodes.clone()),
+                    ("nodes", scope.nodes.as_slice()),
                     (
                         "ext-container",
-                        scope.transaction_external_containers.clone(),
+                        scope.transaction_external_containers.as_slice(),
                     ),
                 ] {
                     for node in nodes {

@@ -2426,6 +2426,9 @@ impl ArenaGraph {
         let captured = baseline.is_none().then(|| SwapTrialBaseline::capture(self));
         let baseline =
             baseline.unwrap_or_else(|| captured.as_ref().expect("individual trial state"));
+        if captured.is_none() {
+            self.begin_trial_geometry_writes();
+        }
         if smart {
             self.smart_swap_positions(node, candidate);
         } else {

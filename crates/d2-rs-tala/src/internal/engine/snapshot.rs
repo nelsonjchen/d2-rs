@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering as CandidateOrdering;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -28,6 +29,11 @@ mod port_sizing;
 #[cfg(not(target_arch = "wasm32"))]
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+struct SeedPlacementInput {
+    source: Arc<Graph>,
+    prepared: OnceLock<Arc<Graph>>,
+}
+
 #[derive(Clone, Copy, Default)]
 struct SeedAttemptOptions<'a> {
     hierarchy_spacing: HierarchySpacing,
@@ -36,6 +42,8 @@ struct SeedAttemptOptions<'a> {
     reorder_hierarchy_layers: bool,
     port_sizing: Option<&'a port_sizing::PortSizing>,
     orientation: Option<OrientationTrial>,
+    placement_input: Option<&'a SeedPlacementInput>,
+    keep_completed_arena: bool,
 }
 
 /// Runs one seeded candidate through a requested diagnostic boundary.
@@ -122,7 +130,11 @@ fn layout_snapshot_attempt(
             | LayoutStage::FirstBinPack
             | LayoutStage::Rescale
     );
-    let mut pipeline = Pipeline::new(input, seed, false, false);
+    let mut pipeline = if let Some(placement_input) = options.placement_input {
+        Pipeline::new_seed(&placement_input.source, seed, &placement_input.prepared)
+    } else {
+        Pipeline::new(input, seed, false, false)
+    };
     macro_rules! cancellation_boundary {
         () => {
             if crate::internal::cancellation_requested() {
@@ -1132,7 +1144,11 @@ fn layout_snapshot_attempt(
         pipeline.trace_node_stage("Normalize");
         stage_boundary!("Normalize");
     }
-    pipeline.snapshot(requested_stage)
+    if options.keep_completed_arena {
+        pipeline.into_seed_snapshot(requested_stage)
+    } else {
+        pipeline.snapshot(requested_stage)
+    }
 }
 
 pub(super) fn prepare_compound_candidate_state(graph: &mut ArenaGraph) {
@@ -1197,40 +1213,37 @@ fn reset_compound_route_state(graph: &mut ArenaGraph) {
     }
 }
 
-fn graph_race_score(graph: &ArenaGraph) -> Result<evaluation::RaceScoreBreakdown, LayoutError> {
-    let edge_order = graph
-        .edge_order
-        .read()
-        .iter()
-        .map(|edge_id| graph.edge_records[edge_id.0 as usize].input_id)
-        .collect::<Vec<_>>();
-    let surviving_edges = edge_order.iter().copied().collect::<BTreeSet<_>>();
-    let routes = graph
-        .member_edges()
-        .filter(|edge| surviving_edges.contains(&edge.input_id))
-        .map(|edge| (edge.input_id, edge.route.read().clone()))
-        .collect::<BTreeMap<_, _>>();
-    let clustered_edges = graph
-        .member_edges()
-        .filter(|edge| surviving_edges.contains(&edge.input_id))
-        .filter(|edge| {
-            graph.nodes[edge.from.0 as usize].cluster.is_some()
-                || graph.nodes[edge.to.0 as usize].cluster.is_some()
-        })
-        .map(|edge| edge.input_id)
-        .collect::<BTreeSet<_>>();
-    Ok(evaluation::evaluate_race_seed_layout(
+fn graph_race_score(
+    graph: &ArenaGraph,
+) -> Result<(evaluation::RaceScoreBreakdown, Vec<EdgeId>), LayoutError> {
+    // Like quality.evaluateWithAreaLimit, traverse the live edge order.
+    // Keep it for the crossing score and the public candidate report.
+    let edges = graph.member_edges();
+    let mut edge_order = Vec::with_capacity(edges.size_hint().0);
+    let mut routes = BTreeMap::new();
+    let mut clustered_edges = BTreeSet::new();
+    for edge in edges {
+        edge_order.push(edge.input_id);
+        routes.insert(edge.input_id, edge.route.read().into_vec());
+        if graph.nodes[edge.from.0 as usize].cluster.is_some()
+            || graph.nodes[edge.to.0 as usize].cluster.is_some()
+        {
+            clustered_edges.insert(edge.input_id);
+        }
+    }
+    let breakdown = evaluation::evaluate_race_seed_layout(
         &routes,
         &clustered_edges,
         labels::score_existing_label_placements_checked(graph)?,
         &edge_order,
-    ))
+    );
+    Ok((breakdown, edge_order))
 }
 
 fn graph_race_selection_score(
     graph: &ArenaGraph,
 ) -> Result<evaluation::RaceSelectionScore, LayoutError> {
-    let race = graph_race_score(graph)?;
+    let (race, _) = graph_race_score(graph)?;
     Ok(evaluation::RaceSelectionScore {
         penalty: race.selection_penalty(),
         area: evaluation::race_seed_graph_area(graph),
@@ -1265,7 +1278,7 @@ fn refresh_seed_layout_result(
         .collect();
     result.routes = graph
         .member_edges()
-        .map(|edge| (edge.input_id, edge.route.read().clone()))
+        .map(|edge| (edge.input_id, edge.route.read().into_vec()))
         .collect();
     result.edge_labels = graph
         .member_edges()
@@ -1288,7 +1301,7 @@ fn refresh_seed_layout_result(
         })
         .collect();
     let score = evaluation::evaluate_layout(input, &result.boxes, &result.routes);
-    let race = graph_race_score(graph)?;
+    let (race, edge_order) = graph_race_score(graph)?;
     let selection = evaluation::RaceSelectionScore {
         penalty: race.selection_penalty(),
         area: evaluation::race_seed_graph_area(graph),
@@ -1308,14 +1321,7 @@ fn refresh_seed_layout_result(
             label_penalty: race.label_penalty,
             selection_area: selection.area,
         });
-        candidate.race_seed_edge_order = Some(
-            graph
-                .edge_order
-                .read()
-                .iter()
-                .map(|edge_id| graph.edge_records[edge_id.0 as usize].input_id)
-                .collect(),
-        );
+        candidate.race_seed_edge_order = Some(edge_order);
     }
     Ok(selection)
 }
@@ -1816,7 +1822,15 @@ fn layout_result_for_seed(
     }
     let (mut snapshot, orientation) = with_cancellation(cancellation, || {
         container_orientation::with_orientation_trial(options.orientation, seed, || {
-            layout_snapshot_with_options(input, seed, LayoutStage::Normalize, options)
+            layout_snapshot_with_options(
+                input,
+                seed,
+                LayoutStage::Normalize,
+                SeedAttemptOptions {
+                    keep_completed_arena: true,
+                    ..options
+                },
+            )
         })
     })?;
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -1838,11 +1852,14 @@ fn layout_result_for_seed(
         .iter()
         .map(|node| (node.node, node.rect))
         .collect::<BTreeMap<_, _>>();
-    let routes = snapshot
-        .edges
-        .iter()
-        .map(|edge| (edge.edge, edge.points.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let mut routes = BTreeMap::new();
+    let mut edge_labels = BTreeMap::new();
+    for edge in snapshot.edges {
+        routes.insert(edge.edge, edge.points);
+        if let Some(label) = edge.label {
+            edge_labels.insert(edge.edge, label);
+        }
+    }
     // d2talalayout.buildLayoutPatch (patch.go:215–239) replaces Graph.Edges
     // with the surviving input edges. BuildSequence has permanently removed
     // the defining step connections; a missing route is not an exported edge.
@@ -1850,11 +1867,6 @@ fn layout_result_for_seed(
         .edges()
         .map(|(id, _)| id)
         .filter(|id| !routes.contains_key(id))
-        .collect();
-    let edge_labels = snapshot
-        .edges
-        .iter()
-        .filter_map(|edge| edge.label.clone().map(|label| (edge.edge, label)))
         .collect();
     let node_labels = snapshot
         .nodes
@@ -1880,7 +1892,7 @@ fn layout_result_for_seed(
     if let Some(error) = authored_position_metadata_error(input, &graph) {
         return Err(error);
     }
-    let race_breakdown = graph_race_score(&graph)?;
+    let (race_breakdown, race_seed_edge_order) = graph_race_score(&graph)?;
     let selection_score = evaluation::RaceSelectionScore {
         penalty: race_breakdown.selection_penalty(),
         area: evaluation::race_seed_graph_area(&graph),
@@ -1893,12 +1905,6 @@ fn layout_result_for_seed(
         ));
     }
     let race_score = selection_score.penalty;
-    let race_seed_edge_order = graph
-        .edge_order
-        .read()
-        .iter()
-        .map(|edge_id| graph.edge_records[edge_id.0 as usize].input_id)
-        .collect();
     Ok(SeedCandidate {
         index: 0,
         seed,
@@ -3240,21 +3246,25 @@ fn race_seed_layouts(
     max_concurrency: usize,
     cancellation: Option<CancellationToken>,
 ) -> Result<LayoutResult, LayoutError> {
-    let input = std::sync::Arc::new(input.clone());
-    let worker_input = std::sync::Arc::clone(&input);
+    let input = Arc::new(input.clone());
+    let worker_input = SeedPlacementInput {
+        source: Arc::clone(&input),
+        prepared: OnceLock::new(),
+    };
+    let multiple_seeds = seeds.len() > 1;
     let worker_cancellation = cancellation.clone();
     let race = race_seed_candidates_with_cancellation(
         seeds,
         max_concurrency,
         cancellation.clone(),
         move |index, seed| {
-            let input = std::sync::Arc::clone(&worker_input);
             let mut candidate = layout_result_for_seed(
-                &input,
+                &worker_input.source,
                 seed,
                 worker_cancellation.as_ref(),
                 SeedAttemptOptions {
                     orientation: Some(OrientationTrial::default()),
+                    placement_input: multiple_seeds.then_some(&worker_input),
                     ..SeedAttemptOptions::default()
                 },
             )?;

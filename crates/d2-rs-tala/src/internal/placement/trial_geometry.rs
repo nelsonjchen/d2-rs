@@ -6,7 +6,49 @@
 //! Original GraphState.updateContext and geometry Transaction.Rollback restore
 //! selected objects and fields; unrelated storage and node metadata stay live.
 
+use super::shared_topology::OwnerNodePointSnapshot;
 use super::*;
+
+/// Reused write set for a trial whose rollback point is its entry geometry.
+#[derive(Default)]
+pub(super) struct TrialGeometryWrites {
+    active: bool,
+    nodes: Vec<NodeId>,
+    recorded: Vec<bool>,
+    pub(super) external_containers: bool,
+    pub(super) external_container_children: bool,
+    pub(super) external_aggregate_children: bool,
+    pub(super) pending_vessel_positions: bool,
+    pub(super) vessel_sizes: bool,
+}
+
+impl std::fmt::Debug for TrialGeometryWrites {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The scratch buffers can stay allocated across rollbacks without
+        // changing the graph state.
+        formatter
+            .debug_struct("TrialGeometryWrites")
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TrialGeometryWrites {
+    #[inline]
+    pub(super) fn record_node(&mut self, node: NodeId) {
+        if self.active && !self.recorded[node.0 as usize] {
+            self.recorded[node.0 as usize] = true;
+            self.nodes.push(node);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.active = false;
+        for node in self.nodes.drain(..) {
+            self.recorded[node.0 as usize] = false;
+        }
+    }
+}
 
 // Source node geometry, plus the adapter fields that encode its phase frame.
 // Topology, constraints, styles and map headers remain live through rollback.
@@ -49,26 +91,85 @@ pub(super) fn restore_trial_external_geometry(
     nodes: &mut [ArenaNode],
     saved: &[TrialNodeGeometry],
 ) {
+    restore_external_geometry::<false>(nodes, saved);
+}
+fn restore_external_geometry<const SKIP_UNCHANGED: bool>(
+    nodes: &mut [ArenaNode],
+    saved: &[TrialNodeGeometry],
+) {
     for (node, geometry) in nodes.iter_mut().zip(saved) {
-        geometry.restore(node);
+        if !SKIP_UNCHANGED || !geometry.matches_node(node) {
+            geometry.restore(node);
+        }
     }
 }
+/// Dense geometry slots for the external child lists. Keys and ranges locate
+/// the saved boxes without copying the live map or allocating per child list.
+#[derive(Clone, Default)]
+pub(super) struct TrialExternalMapGeometry {
+    groups: Vec<(i64, std::ops::Range<usize>)>,
+    geometry: Vec<TrialNodeGeometry>,
+}
+
+impl TrialExternalMapGeometry {
+    fn capture(&mut self, nodes: &BTreeMap<i64, Vec<ArenaNode>>) {
+        self.groups.clear();
+        self.geometry.clear();
+        self.groups.reserve(nodes.len());
+        self.geometry.reserve(nodes.values().map(Vec::len).sum());
+        for (&key, children) in nodes {
+            let start = self.geometry.len();
+            self.geometry
+                .extend(children.iter().map(TrialNodeGeometry::capture));
+            self.groups.push((key, start..self.geometry.len()));
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
+            assert!(
+                self.matches_live(nodes),
+                "external trial capture differs from live geometry"
+            );
+        }
+    }
+
+    fn matches_live(&self, live: &BTreeMap<i64, Vec<ArenaNode>>) -> bool {
+        self.groups.len() == live.len()
+            && self
+                .groups
+                .iter()
+                .zip(live)
+                .all(|((saved_key, range), (key, nodes))| {
+                    saved_key == key
+                        && same_live_geometry_list(&self.geometry[range.clone()], nodes)
+                })
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.groups == other.groups && same_geometry_list(&self.geometry, &other.geometry)
+    }
+}
+
 pub(super) fn trial_external_map_geometry(
     nodes: &BTreeMap<i64, Vec<ArenaNode>>,
-) -> BTreeMap<i64, Vec<TrialNodeGeometry>> {
-    nodes
-        .iter()
-        .map(|(&key, nodes)| (key, trial_external_geometry(nodes)))
-        .collect()
+) -> TrialExternalMapGeometry {
+    let mut snapshot = TrialExternalMapGeometry::default();
+    snapshot.capture(nodes);
+    snapshot
 }
 pub(super) fn restore_trial_external_map_geometry(
     nodes: &mut BTreeMap<i64, Vec<ArenaNode>>,
-    saved: &BTreeMap<i64, Vec<TrialNodeGeometry>>,
+    saved: &TrialExternalMapGeometry,
+) {
+    restore_external_map_geometry::<false>(nodes, saved);
+}
+fn restore_external_map_geometry<const SKIP_UNCHANGED: bool>(
+    nodes: &mut BTreeMap<i64, Vec<ArenaNode>>,
+    saved: &TrialExternalMapGeometry,
 ) {
     // Geometry rollback does not restore graph map membership/header fields.
-    for (key, geometry) in saved {
+    for (key, range) in &saved.groups {
         if let Some(nodes) = nodes.get_mut(key) {
-            restore_trial_external_geometry(nodes, geometry);
+            restore_external_geometry::<SKIP_UNCHANGED>(nodes, &saved.geometry[range.clone()]);
         }
     }
 }
@@ -82,13 +183,13 @@ pub(super) struct TrialGeometrySnapshot {
     legacy_node_order: Vec<NodeId>,
     tree_orientations: Vec<(super::owner_tree_map::OwnerTreeId, i64)>,
     nodes: Vec<(NodeId, TrialNodeGeometry)>,
-    owner_points: Vec<(NodeId, super::shared_topology::OwnerNodePointSnapshot)>,
+    owner_points: Vec<(NodeId, OwnerNodePointSnapshot)>,
     cluster_policies: Vec<(ClusterArrangement, ClusterArrangement, f64)>,
     owner_cluster_policies: Vec<(super::owner_groups::OwnerGroupId, String, String, f64)>,
     cluster_vessel_sizes: Vec<Size>,
     transaction_external_containers: Vec<TrialNodeGeometry>,
-    transaction_external_container_children: BTreeMap<i64, Vec<TrialNodeGeometry>>,
-    transaction_external_aggregate_children: BTreeMap<i64, Vec<TrialNodeGeometry>>,
+    transaction_external_container_children: TrialExternalMapGeometry,
+    transaction_external_aggregate_children: TrialExternalMapGeometry,
     // Tracked clones keep their generations, so a restored snapshot also
     // restores the stamps its contents had.
     sized_adjacent_overrides: Tracked<BTreeMap<(NodeId, EdgeId), ProjectedAdjacent>>,
@@ -142,6 +243,30 @@ impl TrialGeometrySnapshot {
 }
 
 impl ArenaGraph {
+    /// Start after the caller has established the trial's entry checkpoint.
+    /// Tracking is scoped to its movement and validation.
+    pub(super) fn begin_trial_geometry_writes(&mut self) {
+        let writes = &mut self.trial_geometry_writes;
+        debug_assert!(!writes.active && writes.nodes.is_empty());
+        writes.recorded.resize(self.nodes.len(), false);
+        writes.external_containers = false;
+        writes.external_container_children = false;
+        writes.external_aggregate_children = false;
+        writes.pending_vessel_positions = false;
+        writes.vessel_sizes = false;
+        writes.active = true;
+    }
+
+    /// A committed trial discards the write set. Projected aggregate
+    /// synchronization also discards it before publishing alias sets that
+    /// use the full geometry rollback.
+    #[inline]
+    pub(super) fn invalidate_trial_geometry_writes(&mut self) {
+        if self.trial_geometry_writes.active {
+            self.trial_geometry_writes.finish();
+        }
+    }
+
     /// transaction.go recordDescendants: actual canonical identities, every
     /// Containers key/value, and retained group Vessel/Container/Nodes. Never
     /// follow Node.Graph/Container links or deduplicate by the numeric Tala ID.
@@ -294,15 +419,19 @@ impl ArenaGraph {
                     .record_geometry(self, super::binpack_traversal::PackingNodeRef::Node(node));
             }
         }
-        snapshot.owner_points = selected
-            .iter()
-            .copied()
-            .filter_map(|node| {
-                self.owner_node_point(node)
-                    .ok()
-                    .map(|point| (node, point.snapshot()))
-            })
-            .collect();
+        // Inline positions are already captured in the node slots. Only
+        // bound points have allocation and value state to save separately.
+        if self.has_bound_points() {
+            snapshot.owner_points = selected
+                .iter()
+                .copied()
+                .filter_map(|node| {
+                    self.owner_node_point(node)
+                        .ok()
+                        .map(|point| (node, point.snapshot()))
+                })
+                .collect();
+        }
         snapshot.owner_cluster_policies = owner_cluster_policies;
         snapshot.tree_orientations = tree_orientations.into_iter().collect();
         snapshot
@@ -445,6 +574,7 @@ impl ArenaGraph {
     }
 
     pub(super) fn restore_trial_geometry_snapshot(&mut self, snapshot: TrialGeometrySnapshot) {
+        self.trial_geometry_writes.finish();
         for (node, geometry) in snapshot.nodes {
             geometry.restore(&mut self.nodes[node.0 as usize]);
         }
@@ -509,16 +639,48 @@ impl ArenaGraph {
     /// Transaction.Rollback restores from its retained GraphState. A
     /// `Tracked` field whose generation equals the snapshot's already holds
     /// its contents (every mutable borrow draws a fresh generation) and is
-    /// left in place; every other field is written from the snapshot.
+    /// left in place. Geometry already on the saved bits needs no rewrite.
     pub(super) fn restore_trial_geometry_snapshot_ref(&mut self, snapshot: &TrialGeometrySnapshot) {
         fn restore_tracked<T: Clone>(live: &mut Tracked<T>, saved: &Tracked<T>) {
             if live.generation() != saved.generation() {
                 live.clone_from(saved);
             }
         }
-        for &(node, geometry) in &snapshot.nodes {
-            geometry.restore(&mut self.nodes[node.0 as usize]);
+        let writes = &mut self.trial_geometry_writes;
+        let tracked = writes.active;
+        let indexed_snapshot = snapshot.nodes.len() == self.nodes.len();
+        let mut restore_node = |node: NodeId, geometry: TrialNodeGeometry| {
+            let live = &mut self.nodes[node.0 as usize];
+            if !geometry.matches_node(live) {
+                geometry.restore(live);
+            }
+        };
+        if tracked && !snapshot.commit_recorded {
+            let saved = &snapshot.nodes;
+            for &node in &writes.nodes {
+                // Captures use ascending stable ids and omit nodes outside the
+                // source transaction's retained set.
+                if indexed_snapshot {
+                    restore_node(node, saved[node.0 as usize].1);
+                } else if let Ok(index) = saved.binary_search_by_key(&node, |entry| entry.0) {
+                    restore_node(node, saved[index].1);
+                }
+            }
+        } else {
+            // Checked captures keep the source transaction's traversal
+            // order. Their slots are not indexed by stable NodeId.
+            for &(node, geometry) in &snapshot.nodes {
+                if !tracked || writes.recorded[node.0 as usize] {
+                    restore_node(node, geometry);
+                }
+            }
         }
+        writes.finish();
+        let restore_vessel_sizes = !tracked || writes.vessel_sizes;
+        let restore_containers = !tracked || writes.external_containers;
+        let restore_container_children = !tracked || writes.external_container_children;
+        let restore_aggregate_children = !tracked || writes.external_aggregate_children;
+        let restore_vessel_positions = !tracked || writes.pending_vessel_positions;
         for (node, point) in &snapshot.owner_points {
             self.restore_owner_node_point(*node, point)
                 .expect("gap point rollback");
@@ -552,20 +714,30 @@ impl ArenaGraph {
             self.invalidate_node_order_membership();
             self.refresh_node_order_membership();
         }
-        self.cluster_vessel_sizes
-            .clone_from(&snapshot.cluster_vessel_sizes);
-        restore_trial_external_geometry(
-            &mut self.transaction_external_containers,
-            &snapshot.transaction_external_containers,
-        );
-        restore_trial_external_map_geometry(
-            &mut self.transaction_external_container_children,
-            &snapshot.transaction_external_container_children,
-        );
-        restore_trial_external_map_geometry(
-            &mut self.transaction_external_aggregate_children,
-            &snapshot.transaction_external_aggregate_children,
-        );
+        if restore_vessel_sizes
+            && !same_vessel_sizes(&self.cluster_vessel_sizes, &snapshot.cluster_vessel_sizes)
+        {
+            self.cluster_vessel_sizes
+                .clone_from(&snapshot.cluster_vessel_sizes);
+        }
+        if restore_containers {
+            restore_external_geometry::<true>(
+                &mut self.transaction_external_containers,
+                &snapshot.transaction_external_containers,
+            );
+        }
+        if restore_container_children {
+            restore_external_map_geometry::<true>(
+                &mut self.transaction_external_container_children,
+                &snapshot.transaction_external_container_children,
+            );
+        }
+        if restore_aggregate_children {
+            restore_external_map_geometry::<true>(
+                &mut self.transaction_external_aggregate_children,
+                &snapshot.transaction_external_aggregate_children,
+            );
+        }
         restore_tracked(
             &mut self.sized_adjacent_overrides,
             &snapshot.sized_adjacent_overrides,
@@ -591,8 +763,15 @@ impl ArenaGraph {
             &mut self.sized_collapsed_symmetry_neighbors,
             &snapshot.sized_collapsed_symmetry_neighbors,
         );
-        self.pending_cluster_vessel_positions
-            .clone_from(&snapshot.pending_cluster_vessel_positions);
+        if restore_vessel_positions
+            && !same_vessel_positions(
+                &self.pending_cluster_vessel_positions,
+                &snapshot.pending_cluster_vessel_positions,
+            )
+        {
+            self.pending_cluster_vessel_positions
+                .clone_from(&snapshot.pending_cluster_vessel_positions);
+        }
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
             let by_reference = self.geometry_fingerprint();
@@ -601,6 +780,9 @@ impl ArenaGraph {
                 panic!("trial restore by reference differs in {field}");
             }
             crate::internal::call_counts::count!(TrialRestoreVerified);
+            if tracked {
+                crate::internal::call_counts::count!(TrialDirtyRestoreVerified);
+            }
         }
     }
 }
@@ -620,6 +802,15 @@ fn same_optional_point(a: Option<Point>, b: Option<Point>) -> bool {
 }
 fn same_size(a: Size, b: Size) -> bool {
     same_f64(a.width, b.width) && same_f64(a.height, b.height)
+}
+fn same_vessel_sizes(a: &[Size], b: &[Size]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| same_size(a, b))
+}
+fn same_vessel_positions(a: &BTreeMap<usize, Point>, b: &BTreeMap<usize, Point>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((ka, &a), (kb, &b))| ka == kb && same_point(a, b))
 }
 impl TrialNodeGeometry {
     /// Bit-for-bit equality of every field `restore` writes.
@@ -672,16 +863,6 @@ impl TrialNodeGeometry {
 fn same_geometry_list(a: &[TrialNodeGeometry], b: &[TrialNodeGeometry]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_bits(b))
 }
-fn same_geometry_map(
-    a: &BTreeMap<i64, Vec<TrialNodeGeometry>>,
-    b: &BTreeMap<i64, Vec<TrialNodeGeometry>>,
-) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|((ka, a), (kb, b))| ka == kb && same_geometry_list(a, b))
-}
-
 /// gap_noop_replay.go graphGeometryFingerprint: what a geometry checkpoint
 /// captures and restores, for exact before/after comparison. Floats compare
 /// bit for bit, top-left bindings and member headers by allocation, and the
@@ -691,7 +872,7 @@ fn same_geometry_map(
 #[derive(Default)]
 pub(super) struct GeometryFingerprint {
     nodes: Vec<(NodeId, TrialNodeGeometry)>,
-    owner_points: Vec<Option<super::shared_topology::OwnerNodePointSnapshot>>,
+    owner_points: Vec<(NodeId, OwnerNodePointSnapshot)>,
     members: Option<super::shared_topology::OwnerGeometryMembersSnapshot>,
     node_order: Vec<NodeId>,
     tree_orientations: Vec<(super::owner_tree_map::OwnerTreeId, i64)>,
@@ -700,8 +881,8 @@ pub(super) struct GeometryFingerprint {
     cluster_vessel_sizes: Vec<Size>,
     group_bounds: Vec<(Option<Point>, Size)>,
     external_containers: Vec<TrialNodeGeometry>,
-    external_container_children: BTreeMap<i64, Vec<TrialNodeGeometry>>,
-    external_aggregate_children: BTreeMap<i64, Vec<TrialNodeGeometry>>,
+    external_container_children: TrialExternalMapGeometry,
+    external_aggregate_children: TrialExternalMapGeometry,
     generations: [u64; 6],
     sized_edge_abductions_present: bool,
     pending_cluster_vessel_positions: BTreeMap<usize, Point>,
@@ -720,17 +901,7 @@ impl GeometryFingerprint {
         if !nodes {
             return Some("nodes");
         }
-        let points = self.owner_points.len() == other.owner_points.len()
-            && self
-                .owner_points
-                .iter()
-                .zip(&other.owner_points)
-                .all(|(a, b)| match (a, b) {
-                    (Some(a), Some(b)) => a.same_state(b),
-                    (None, None) => true,
-                    _ => false,
-                });
-        if !points {
+        if !self.same_owner_points(other) {
             return Some("owner_points");
         }
         let members = match (&self.members, &other.members) {
@@ -750,16 +921,16 @@ impl GeometryFingerprint {
         if !same_geometry_list(&self.external_containers, &other.external_containers) {
             return Some("external_containers");
         }
-        if !same_geometry_map(
-            &self.external_container_children,
-            &other.external_container_children,
-        ) {
+        if !self
+            .external_container_children
+            .same(&other.external_container_children)
+        {
             return Some("external_container_children");
         }
-        if !same_geometry_map(
-            &self.external_aggregate_children,
-            &other.external_aggregate_children,
-        ) {
+        if !self
+            .external_aggregate_children
+            .same(&other.external_aggregate_children)
+        {
             return Some("external_aggregate_children");
         }
         if self.generations != other.generations {
@@ -778,16 +949,7 @@ impl GeometryFingerprint {
                 .iter()
                 .zip(&other.nodes)
                 .all(|((a, ga), (b, gb))| a == b && ga.same_bits(gb))
-            && self.owner_points.len() == other.owner_points.len()
-            && self
-                .owner_points
-                .iter()
-                .zip(&other.owner_points)
-                .all(|(a, b)| match (a, b) {
-                    (Some(a), Some(b)) => a.same_state(b),
-                    (None, None) => true,
-                    _ => false,
-                })
+            && self.same_owner_points(other)
             && match (&self.members, &other.members) {
                 (Some(a), Some(b)) => a.same_state(b),
                 (None, None) => true,
@@ -820,14 +982,12 @@ impl GeometryFingerprint {
                 .zip(&other.group_bounds)
                 .all(|(&(pa, sa), &(pb, sb))| same_optional_point(pa, pb) && same_size(sa, sb))
             && same_geometry_list(&self.external_containers, &other.external_containers)
-            && same_geometry_map(
-                &self.external_container_children,
-                &other.external_container_children,
-            )
-            && same_geometry_map(
-                &self.external_aggregate_children,
-                &other.external_aggregate_children,
-            )
+            && self
+                .external_container_children
+                .same(&other.external_container_children)
+            && self
+                .external_aggregate_children
+                .same(&other.external_aggregate_children)
             && self.generations == other.generations
             && self.sized_edge_abductions_present == other.sized_edge_abductions_present
             && self.pending_cluster_vessel_positions.len()
@@ -837,6 +997,15 @@ impl GeometryFingerprint {
                 .iter()
                 .zip(&other.pending_cluster_vessel_positions)
                 .all(|((ka, &a), (kb, &b))| ka == kb && same_point(a, b))
+    }
+
+    fn same_owner_points(&self, other: &Self) -> bool {
+        self.owner_points.len() == other.owner_points.len()
+            && self
+                .owner_points
+                .iter()
+                .zip(&other.owner_points)
+                .all(|((left, a), (right, b))| left == right && a.same_state(b))
     }
 }
 
@@ -944,12 +1113,17 @@ impl GeometryFingerprint {
         self.group_bounds.clear();
         self.group_bounds.extend(graph.fingerprint_group_bounds());
         self.owner_points.clear();
-        self.owner_points.extend(selected.clone().map(|node| {
-            graph
-                .owner_node_point(node)
-                .ok()
-                .map(|point| point.snapshot())
-        }));
+        // Inline coordinates are already in the geometry slots. Retain
+        // only bindings, including bindings to a nil TopLeft.
+        if graph.has_bound_points() {
+            self.owner_points
+                .extend(selected.clone().filter_map(|node| {
+                    graph
+                        .owner_node_point(node)
+                        .ok()
+                        .map(|point| (node, point.snapshot()))
+                }));
+        }
         self.nodes.clear();
         self.nodes.extend(selected.map(|node| {
             (
@@ -979,10 +1153,10 @@ impl GeometryFingerprint {
                 .iter()
                 .map(TrialNodeGeometry::capture),
         );
-        self.external_container_children =
-            trial_external_map_geometry(&graph.transaction_external_container_children);
-        self.external_aggregate_children =
-            trial_external_map_geometry(&graph.transaction_external_aggregate_children);
+        self.external_container_children
+            .capture(&graph.transaction_external_container_children);
+        self.external_aggregate_children
+            .capture(&graph.transaction_external_aggregate_children);
         self.generations = graph.fingerprint_generations();
         self.sized_edge_abductions_present = graph.sized_edge_abductions_present;
         self.pending_cluster_vessel_positions
@@ -997,18 +1171,25 @@ fn same_live_geometry_list(saved: &[TrialNodeGeometry], live: &[ArenaNode]) -> b
             .zip(live)
             .all(|(saved, node)| saved.matches_node(node))
 }
-fn same_live_geometry_map(
-    saved: &BTreeMap<i64, Vec<TrialNodeGeometry>>,
-    live: &BTreeMap<i64, Vec<ArenaNode>>,
-) -> bool {
-    saved.len() == live.len()
-        && saved
-            .iter()
-            .zip(live)
-            .all(|((ka, a), (kb, b))| ka == kb && same_live_geometry_list(a, b))
-}
-
 impl GeometryFingerprint {
+    fn owner_points_match_live(
+        &self,
+        graph: &ArenaGraph,
+        selected: impl Iterator<Item = NodeId>,
+    ) -> bool {
+        if !graph.has_bound_points() {
+            return self.owner_points.is_empty();
+        }
+        let mut saved = self.owner_points.iter();
+        let mut live = selected
+            .filter_map(|node| graph.owner_node_point(node).ok().map(|point| (node, point)));
+        live.all(|(node, point)| {
+            saved
+                .next()
+                .is_some_and(|(id, snapshot)| *id == node && snapshot.same_state(&point.snapshot()))
+        }) && saved.next().is_none()
+    }
+
     /// `self.same(&graph.geometry_fingerprint())`, read in place: nothing is
     /// captured, and the comparison stops at the first difference. `same`
     /// is a pure conjunction, so the cheap scalar fields go first.
@@ -1058,22 +1239,13 @@ impl GeometryFingerprint {
                 &self.external_containers,
                 &graph.transaction_external_containers,
             )
-            && same_live_geometry_map(
-                &self.external_container_children,
-                &graph.transaction_external_container_children,
-            )
-            && same_live_geometry_map(
-                &self.external_aggregate_children,
-                &graph.transaction_external_aggregate_children,
-            )
-            && self.owner_points.len() == selected.len()
-            && self.owner_points.iter().zip(selected).all(|(saved, node)| {
-                match (saved, graph.owner_node_point(node).ok()) {
-                    (Some(a), Some(point)) => a.same_state(&point.snapshot()),
-                    (None, None) => true,
-                    _ => false,
-                }
-            })
+            && self
+                .external_container_children
+                .matches_live(&graph.transaction_external_container_children)
+            && self
+                .external_aggregate_children
+                .matches_live(&graph.transaction_external_aggregate_children)
+            && self.owner_points_match_live(graph, selected)
             && match (
                 &self.members,
                 graph
@@ -1100,5 +1272,142 @@ impl GeometryFingerprint {
                         .zip(&live)
                         .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && same_f64(a.3, b.3))
             }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_rollback_restores_saved_slots_at_live_keys() {
+        let mut input = crate::Graph::default();
+        input.add_node(crate::Node::new(
+            "box",
+            Size {
+                width: 30.,
+                height: 20.,
+            },
+        ));
+        let graph = ArenaGraph::from_input(&input);
+        let mut node = graph.nodes[0].clone();
+        node.position = Some(Point { x: -0., y: 5. });
+        let mut live = BTreeMap::from([
+            (1, vec![node.clone()]),
+            (2, Vec::new()),
+            (3, vec![node.clone(), node.clone()]),
+        ]);
+        let mut saved = trial_external_map_geometry(&live);
+        assert!(saved.matches_live(&live));
+
+        live.remove(&1);
+        live.insert(0, vec![node.clone()]);
+        live.get_mut(&2).unwrap().push(node.clone());
+        live.get_mut(&3).unwrap()[0].position = Some(Point { x: 0., y: 5. });
+        live.get_mut(&3).unwrap()[1].rect.size.width = 10.;
+        live.get_mut(&3).unwrap().push(node.clone());
+        live.get_mut(&3).unwrap()[2].rect.size.width = 15.;
+        assert!(!saved.matches_live(&live));
+
+        restore_external_map_geometry::<true>(&mut live, &saved);
+        assert!(!live.contains_key(&1));
+        assert_eq!(live[&0].len(), 1);
+        assert_eq!(live[&2].len(), 1);
+        assert_eq!(
+            live[&3][0].position.unwrap().x.to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(live[&3][1].rect.size.width, 30.);
+        assert_eq!(live[&3][2].rect.size.width, 15.);
+
+        saved.capture(&live);
+        assert!(saved.matches_live(&live));
+        assert!(saved.same(&trial_external_map_geometry(&live)));
+    }
+
+    #[test]
+    fn fingerprint_compares_bindings_only_for_selected_nodes() {
+        let mut input = crate::Graph::default();
+        for name in ["selected", "other"] {
+            input.add_node(crate::Node::new(
+                name,
+                Size {
+                    width: 30.,
+                    height: 20.,
+                },
+            ));
+        }
+        let mut graph = ArenaGraph::from_input(&input);
+        let selected = [NodeId(0)].into_iter();
+        let mut fingerprint = GeometryFingerprint::default();
+        fingerprint.capture(&graph, selected.clone());
+
+        let nil = graph.allocate_owner_node_point(None);
+        graph.bind_owner_node_point(NodeId(1), nil.clone()).unwrap();
+        assert!(fingerprint.matches_live_with(&graph, selected.clone()));
+        graph.bind_owner_node_point(NodeId(0), nil).unwrap();
+        assert!(!fingerprint.matches_live_with(&graph, selected.clone()));
+
+        fingerprint.capture(&graph, selected.clone());
+        assert!(fingerprint.matches_live_with(&graph, selected.clone()));
+        graph.release_materialized_owner_node_point(NodeId(0));
+        assert!(!fingerprint.matches_live_with(&graph, selected));
+    }
+
+    #[test]
+    fn tracked_rollback_restores_shared_points_and_external_translation() {
+        let mut input = crate::Graph::default();
+        let size = Size {
+            width: 30.,
+            height: 20.,
+        };
+        for name in ["first", "alias", "untouched"] {
+            input.add_node(crate::Node::new(name, size));
+        }
+        let mut graph = ArenaGraph::from_input(&input);
+        let first = NodeId(0);
+        let alias = NodeId(1);
+        let untouched = NodeId(2);
+        let origin = Point { x: -0.0, y: 5. };
+        graph.set_position(first, origin);
+        graph.set_position(alias, origin);
+        let external = graph.nodes[first.0 as usize].clone();
+        graph.transaction_external_containers.push(external.clone());
+        graph
+            .transaction_external_container_children
+            .insert(42, vec![external.clone()]);
+        graph
+            .transaction_external_aggregate_children
+            .insert(43, vec![external]);
+        let shared = graph.allocate_owner_node_point(Some(origin));
+        graph.bind_owner_node_point(first, shared.clone()).unwrap();
+        graph.bind_owner_node_point(alias, shared.clone()).unwrap();
+        graph.node_order.reverse();
+        graph.synchronize_original_owner_graph_view();
+        let before = graph.geometry_fingerprint();
+        let checkpoint = graph.trial_geometry_rollback_snapshot();
+        let checked = super::super::gap_guard::with_background_work(|work| {
+            graph.trial_geometry_snapshot_with_guard(work.guard)
+        });
+        assert_eq!(checked.nodes[0].0, untouched);
+
+        for (snapshot, x) in [(&checkpoint, 10.), (&checked, 80.)] {
+            graph.begin_trial_geometry_writes();
+            graph.translate_node_with_children(first, Point { x, y: 0. });
+            graph.set_position(untouched, Point { x, y: 4. });
+            assert_eq!(graph.position(alias), Some(Point { x, y: 5. }));
+            assert_eq!(
+                graph.transaction_external_containers[0].position,
+                graph.position(alias)
+            );
+            graph.restore_trial_geometry_snapshot_ref(snapshot);
+            assert!(before.same(&graph.geometry_fingerprint()));
+            assert!(
+                graph
+                    .owner_node_point(alias)
+                    .unwrap()
+                    .same_allocation(&shared)
+            );
+        }
     }
 }

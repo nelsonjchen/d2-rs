@@ -401,6 +401,46 @@ fn transaction_overlap_prefilter_excludes_pair(
         || node_position.y + node_size.height + MAX_SAFE_DELTA < other_position.y
 }
 
+/// A positioned box in one overlap pass. As in Go's transaction validation,
+/// compute the far edges before scanning pairs.
+#[derive(Clone, Copy)]
+struct TransactionOverlapBox {
+    position: Point,
+    right: f64,
+    bottom: f64,
+    #[cfg(feature = "diagnostic-traces")]
+    size: Size,
+}
+
+impl TransactionOverlapBox {
+    fn new(position: Point, size: Size) -> Self {
+        Self {
+            position,
+            right: position.x + size.width,
+            bottom: position.y + size.height,
+            #[cfg(feature = "diagnostic-traces")]
+            size,
+        }
+    }
+
+    #[inline]
+    fn excludes(self, other: Self) -> bool {
+        const MAX_SAFE_DELTA: f64 = 500.0;
+        self.position.x > other.right + MAX_SAFE_DELTA
+            || self.right + MAX_SAFE_DELTA < other.position.x
+            || self.position.y > other.bottom + MAX_SAFE_DELTA
+            || self.bottom + MAX_SAFE_DELTA < other.position.y
+    }
+
+    #[inline]
+    fn overlaps(self, other: Self, delta: f64) -> bool {
+        self.position.x < other.right + delta
+            && other.position.x < self.right + delta
+            && self.position.y < other.bottom + delta
+            && other.position.y < self.bottom + delta
+    }
+}
+
 /// transaction.go buildPostStateOverlapCandidates: visit every unordered
 /// pair `(first, second)` of positioned boxes that
 /// `transaction_overlap_prefilter_excludes_pair` keeps, restricted to pairs
@@ -415,7 +455,7 @@ fn transaction_overlap_prefilter_excludes_pair(
 /// current box, exactly the prefilter's first rejection. Boxes whose left
 /// edge is NaN cannot be ordered and are paired with every box instead.
 fn transaction_broad_phase_pairs(
-    boxes: &[Option<(Point, Size)>],
+    boxes: &[Option<TransactionOverlapBox>],
     dirty: Option<&[bool]>,
     scratch: &mut Vec<usize>,
     mut visit: impl FnMut(usize, usize) -> bool,
@@ -427,11 +467,13 @@ fn transaction_broad_phase_pairs(
         let mut expected = false;
         'pairs: for first in 0..boxes.len() {
             for second in first + 1..boxes.len() {
-                let (Some((a, a_size)), Some((b, b_size))) = (boxes[first], boxes[second]) else {
+                let (Some(a), Some(b)) = (boxes[first], boxes[second]) else {
                     continue;
                 };
                 if dirty.is_none_or(|dirty| dirty[first] || dirty[second])
-                    && !transaction_overlap_prefilter_excludes_pair(a, a_size, b, b_size)
+                    && !transaction_overlap_prefilter_excludes_pair(
+                        a.position, a.size, b.position, b.size,
+                    )
                     && visit(first, second)
                 {
                     expected = true;
@@ -448,25 +490,17 @@ fn transaction_broad_phase_pairs(
 }
 
 fn transaction_broad_phase_pairs_unverified(
-    boxes: &[Option<(Point, Size)>],
+    boxes: &[Option<TransactionOverlapBox>],
     dirty: Option<&[bool]>,
     scratch: &mut Vec<usize>,
     mut visit: impl FnMut(usize, usize) -> bool,
 ) -> bool {
     const MAX_SAFE_DELTA: f64 = 500.0;
     let kept = |first: usize, second: usize| {
-        let (Some((first_position, first_size)), Some((second_position, second_size))) =
-            (boxes[first], boxes[second])
-        else {
+        let (Some(a), Some(b)) = (boxes[first], boxes[second]) else {
             return false;
         };
-        dirty.is_none_or(|dirty| dirty[first] || dirty[second])
-            && !transaction_overlap_prefilter_excludes_pair(
-                first_position,
-                first_size,
-                second_position,
-                second_size,
-            )
+        dirty.is_none_or(|dirty| dirty[first] || dirty[second]) && !a.excludes(b)
     };
     if let Some(dirty) = dirty {
         let changed = dirty.iter().filter(|&&dirty| dirty).count();
@@ -486,19 +520,18 @@ fn transaction_broad_phase_pairs_unverified(
         }
     }
     scratch.clear();
-    scratch
-        .extend((0..boxes.len()).filter(|&index| boxes[index].is_some_and(|(p, _)| !p.x.is_nan())));
+    scratch.extend(
+        (0..boxes.len())
+            .filter(|&index| boxes[index].is_some_and(|geometry| !geometry.position.x.is_nan())),
+    );
     scratch.sort_unstable_by(|&a, &b| {
-        let (a, b) = (boxes[a].unwrap().0.x, boxes[b].unwrap().0.x);
+        let (a, b) = (boxes[a].unwrap().position.x, boxes[b].unwrap().position.x);
         a.partial_cmp(&b).expect("ordered left edges")
     });
     let mut window = Vec::new();
     for &current in scratch.iter() {
-        let current_x = boxes[current].unwrap().0.x;
-        window.retain(|&other: &usize| {
-            let (other_position, other_size) = boxes[other].unwrap();
-            !(current_x > other_position.x + other_size.width + MAX_SAFE_DELTA)
-        });
+        let current_x = boxes[current].unwrap().position.x;
+        window.retain(|&other: &usize| !(current_x > boxes[other].unwrap().right + MAX_SAFE_DELTA));
         for &other in &window {
             if kept(other, current) && visit(other, current) {
                 return true;
@@ -506,11 +539,12 @@ fn transaction_broad_phase_pairs_unverified(
         }
         window.push(current);
     }
-    for first in (0..boxes.len()).filter(|&index| boxes[index].is_some_and(|(p, _)| p.x.is_nan())) {
+    let unordered =
+        |index: usize| boxes[index].is_some_and(|geometry| geometry.position.x.is_nan());
+    for first in (0..boxes.len()).filter(|&index| unordered(index)) {
         for second in 0..boxes.len() {
             // Two unordered boxes meet once, from the lower index.
-            let second_unordered = boxes[second].is_some_and(|(p, _)| p.x.is_nan());
-            if second == first || (second_unordered && second < first) {
+            if second == first || (unordered(second) && second < first) {
                 continue;
             }
             if kept(first, second) && visit(first, second) {
@@ -1301,12 +1335,14 @@ impl ArenaGraph {
     }
 
     fn has_sized_projections(&self) -> bool {
-        !(self.sized_adjacent_overrides.is_empty()
+        let has_offsets = !(self.sized_adjacent_overrides.is_empty()
             && self.sized_edge_abductions.is_empty()
-            && self.sized_projected_obstructions.is_empty()
-            && self.sized_projected_obstruction_sets.is_empty()
             && self.sized_collapsed_symmetry_neighbors.is_empty()
-            && self.sized_cluster_distance_boxes.is_empty())
+            && self.sized_cluster_distance_boxes.is_empty());
+        has_offsets
+            || (crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE")
+                && (!self.sized_projected_obstructions.is_empty()
+                    || !self.sized_projected_obstruction_sets.is_empty()))
     }
 
     fn reconcile_projected_offsets_from_positions(
@@ -1451,17 +1487,6 @@ impl ArenaGraph {
             }
             original.offset = offset;
         };
-        let reconcile_inventory = |inventory: &mut OrderedObstructionInventory| {
-            if trace_reconcile {
-                inventory.update_projections(reconcile);
-            } else if inventory.reconcile_offsets_for_positions(
-                positions,
-                positions_bloom,
-                &offset_for_owner,
-            ) {
-                changed.set(true);
-            }
-        };
         for abduction in &mut self.sized_edge_abductions {
             if let Some(original) = &mut abduction.originally_from {
                 reconcile_original(original);
@@ -1475,28 +1500,6 @@ impl ArenaGraph {
             for neighbor in &mut abduction.originally_to_table_neighbors {
                 reconcile(&mut neighbor.other);
             }
-            for projected in &mut abduction.obstructions_from_to {
-                reconcile(projected);
-            }
-            for projected in &mut abduction.obstructions_to_from {
-                reconcile(projected);
-            }
-            reconcile_inventory(&mut abduction.obstruction_sets_from_to);
-            reconcile_inventory(&mut abduction.obstruction_sets_to_from);
-        }
-        for projections in self.sized_projected_obstructions.values_mut() {
-            if trace_reconcile {
-                projections.update_projections(reconcile);
-            } else if projections.reconcile_offsets_for_positions(
-                positions,
-                positions_bloom,
-                &offset_for_owner,
-            ) {
-                changed.set(true);
-            }
-        }
-        for inventory in self.sized_projected_obstruction_sets.values_mut() {
-            reconcile_inventory(inventory);
         }
         for projected in self
             .sized_collapsed_symmetry_neighbors
@@ -1509,6 +1512,15 @@ impl ArenaGraph {
             for projected in &mut geometry.external_connected {
                 reconcile(projected);
             }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            Self::update_obstruction_offset_mirror(
+                &mut self.sized_edge_abductions,
+                &mut self.sized_projected_obstructions,
+                &mut self.sized_projected_obstruction_sets,
+                reconcile,
+            );
         }
         if verify_external_reconcile() {
             assert!(
@@ -1585,6 +1597,38 @@ impl ArenaGraph {
             .restore_unchanged_generation(generations[5]);
     }
 
+    // Keep the old transaction updates as the diagnostic read comparison.
+    #[cfg(feature = "diagnostic-traces")]
+    fn update_obstruction_offset_mirror(
+        abductions: &mut [SizedEdgeAbduction],
+        obstructions: &mut Tracked<BTreeMap<(NodeId, EdgeId), SharedProjections>>,
+        sets: &mut Tracked<BTreeMap<(NodeId, EdgeId), OrderedObstructionInventory>>,
+        mut update: impl FnMut(&mut ProjectedAdjacent),
+    ) {
+        for abduction in abductions {
+            abduction
+                .obstructions_from_to
+                .iter_mut()
+                .for_each(&mut update);
+            abduction
+                .obstructions_to_from
+                .iter_mut()
+                .for_each(&mut update);
+            abduction
+                .obstruction_sets_from_to
+                .update_projections(&mut update);
+            abduction
+                .obstruction_sets_to_from
+                .update_projections(&mut update);
+        }
+        for projections in obstructions.values_mut() {
+            projections.update_projections(&mut update);
+        }
+        for inventory in sets.values_mut() {
+            inventory.update_projections(&mut update);
+        }
+    }
+
     /// Keep flattened projections equivalent to TALA's shared original-node
     /// pointers when `wrapChildren` moves a carrier around unchanged hidden
     /// descendants.
@@ -1641,24 +1685,15 @@ impl ArenaGraph {
             for neighbor in &mut abduction.originally_to_table_neighbors {
                 adjust(&mut neighbor.other);
             }
-            for projected in &mut abduction.obstructions_from_to {
-                adjust(projected);
-            }
-            for projected in &mut abduction.obstructions_to_from {
-                adjust(projected);
-            }
-            abduction
-                .obstruction_sets_from_to
-                .update_projections(adjust);
-            abduction
-                .obstruction_sets_to_from
-                .update_projections(adjust);
         }
-        for projections in self.sized_projected_obstructions.values_mut() {
-            projections.update_projections(adjust);
-        }
-        for inventory in self.sized_projected_obstruction_sets.values_mut() {
-            inventory.update_projections(adjust);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            Self::update_obstruction_offset_mirror(
+                &mut self.sized_edge_abductions,
+                &mut self.sized_projected_obstructions,
+                &mut self.sized_projected_obstruction_sets,
+                adjust,
+            );
         }
         for projected in self
             .sized_collapsed_symmetry_neighbors
@@ -3446,40 +3481,29 @@ impl ArenaGraph {
     fn external_container_spacing_delta(&self, container: &ArenaNode, node_ref: &ArenaNode) -> f64 {
         let container_position = container.position.expect("positioned external container");
         let node_position = node_ref.position.expect("positioned transaction node");
-        let orientation = self.sized_box_orientation(
-            (container_position, container.rect.size),
-            (node_position, node_ref.rect.size),
-        );
-        // Node.deltaTo considers the edge inventory and loop clearance even
-        // when one endpoint is an external container projection. The old
-        // external path only used shape margins, so a large self-loop on an
-        // external container could be ignored and Rust would accept a
-        // transpose that Go rejects.
-        let edge_metrics = |first: &ArenaNode, second: &ArenaNode| {
-            let mut connected = false;
-            let mut max_edge_width = f64::NEG_INFINITY;
-            let mut max_edge_height = f64::NEG_INFINITY;
-            for edge_id in &first.edges.read() {
+        // Node.deltaToCounted ranges over the receiver's retained edges.
+        let mut connected = false;
+        let mut max_edge_width = f64::NEG_INFINITY;
+        let mut max_edge_height = f64::NEG_INFINITY;
+        container.edges.with_header(|edges| {
+            edges.for_each_value(|edge_id| {
                 let Some(edge) = self.edge_records.get(edge_id.0 as usize) else {
-                    continue;
+                    return;
                 };
-                let adjacent = if edge.from == first.input_id {
+                let adjacent = if edge.from == container.input_id {
                     edge.to
-                } else if edge.to == first.input_id {
+                } else if edge.to == container.input_id {
                     edge.from
                 } else {
-                    continue;
+                    return;
                 };
-                if adjacent != second.input_id {
-                    continue;
+                if adjacent == node_ref.input_id {
+                    connected = true;
+                    max_edge_width = max_edge_width.max(edge.min_width);
+                    max_edge_height = max_edge_height.max(edge.min_height);
                 }
-                connected = true;
-                max_edge_width = max_edge_width.max(edge.min_width);
-                max_edge_height = max_edge_height.max(edge.min_height);
-            }
-            (connected, max_edge_width, max_edge_height)
-        };
-        let (connected, max_edge_width, max_edge_height) = edge_metrics(container, node_ref);
+            });
+        });
         let mut horizontal: f64 = if connected { 60.0 } else { 20.0 };
         let mut vertical: f64 = if connected { 60.0 } else { 20.0 };
         if container.shape == ShapeKind::SqlTable || node_ref.shape == ShapeKind::SqlTable {
@@ -3487,6 +3511,20 @@ impl ArenaGraph {
         }
         horizontal = horizontal.max(max_edge_width);
         vertical = vertical.max(max_edge_height);
+        let container_loops = container.loop_offsets.as_ref();
+        let node_loops = node_ref.loop_offsets.as_ref();
+        if horizontal == vertical
+            && container_loops.is_none_or(|offsets| offsets.is_empty())
+            && node_loops.is_none_or(|offsets| offsets.is_empty())
+            && container.layout_margins == Insets::uniform(0.0)
+            && node_ref.layout_margins == Insets::uniform(0.0)
+        {
+            return horizontal;
+        }
+        let orientation = self.sized_box_orientation(
+            (container_position, container.rect.size),
+            (node_position, node_ref.rect.size),
+        );
         let directional_margin = |margins: Insets, side: Orientation| match side {
             Orientation::TopLeft => (margins.left.trunc(), margins.top.trunc()),
             Orientation::Top => (0.0, margins.top.trunc()),
@@ -3509,11 +3547,7 @@ impl ArenaGraph {
             Orientation::Right | Orientation::Left => horizontal,
             _ => horizontal.min(vertical),
         };
-        delta = delta.max(loop_spacing_gap(
-            container.loop_offsets.as_ref(),
-            node_ref.loop_offsets.as_ref(),
-            orientation,
-        ));
+        delta = delta.max(loop_spacing_gap(container_loops, node_loops, orientation));
         delta
     }
 
@@ -4305,6 +4339,7 @@ impl ArenaGraph {
                 if is_moved(child.tala_id)
                     && let Some(position) = child.position.as_mut()
                 {
+                    self.trial_geometry_writes.external_container_children = true;
                     position.x += delta.x;
                     position.y += delta.y;
                     child.rect.origin = *position;
@@ -4316,6 +4351,7 @@ impl ArenaGraph {
                 if is_moved(child.tala_id)
                     && let Some(position) = child.position.as_mut()
                 {
+                    self.trial_geometry_writes.external_aggregate_children = true;
                     position.x += delta.x;
                     position.y += delta.y;
                     child.rect.origin = *position;
@@ -4330,6 +4366,7 @@ impl ArenaGraph {
             if is_moved(container.tala_id)
                 && let Some(position) = container.position.as_mut()
             {
+                self.trial_geometry_writes.external_containers = true;
                 position.x += delta.x;
                 position.y += delta.y;
                 container.rect.origin = *position;
@@ -4337,6 +4374,7 @@ impl ArenaGraph {
         }
         for (&cluster_index, position) in &mut self.pending_cluster_vessel_positions {
             if moved_cluster_vessels.contains(&cluster_index) {
+                self.trial_geometry_writes.pending_vessel_positions = true;
                 position.x += delta.x;
                 position.y += delta.y;
             }
@@ -4535,6 +4573,7 @@ impl ArenaGraph {
                 if child.tala_id == tala_id
                     && let Some(position) = child.position.as_mut()
                 {
+                    self.trial_geometry_writes.external_container_children = true;
                     position.x += delta.x;
                     position.y += delta.y;
                     child.rect.origin = *position;
@@ -4546,6 +4585,7 @@ impl ArenaGraph {
                 if child.tala_id == tala_id
                     && let Some(position) = child.position.as_mut()
                 {
+                    self.trial_geometry_writes.external_aggregate_children = true;
                     position.x += delta.x;
                     position.y += delta.y;
                     child.rect.origin = *position;
@@ -4556,6 +4596,7 @@ impl ArenaGraph {
             if container.tala_id == tala_id
                 && let Some(position) = container.position.as_mut()
             {
+                self.trial_geometry_writes.external_containers = true;
                 position.x += delta.x;
                 position.y += delta.y;
                 container.rect.origin = *position;
@@ -5627,6 +5668,7 @@ impl ArenaGraph {
         }
         for (&cluster_index, position) in &mut self.pending_cluster_vessel_positions {
             if moved_clusters.contains(&cluster_index) {
+                self.trial_geometry_writes.pending_vessel_positions = true;
                 position.x += delta.x;
                 position.y += delta.y;
             }
@@ -5998,8 +6040,9 @@ impl ArenaGraph {
     ) -> (Option<Point>, Size) {
         let tala_id = entry.node.tala_id;
         if let Some(node) = self
-            .graph_node_order()
-            .into_iter()
+            .graph_node_order_cow()
+            .iter()
+            .copied()
             .find(|node| self.active_node_tala_id(*node) == tala_id)
         {
             return (self.active_node_position(node), self.active_node_size(node));
@@ -6042,8 +6085,9 @@ impl ArenaGraph {
         &self,
     ) -> IdHashMap<i64, (Option<Point>, Size)> {
         // Lookup-only (entry/get), so a hash map preserves every result.
-        let mut geometry = IdHashMap::default();
-        for node in self.graph_node_order() {
+        let nodes = self.graph_node_order_cow();
+        let mut geometry = IdHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+        for &node in nodes.iter() {
             geometry
                 .entry(self.active_node_tala_id(node))
                 .or_insert((self.active_node_position(node), self.active_node_size(node)));
@@ -6072,6 +6116,30 @@ impl ArenaGraph {
                 .or_insert((self.anchored_external_position(node), node.rect.size));
         }
         geometry
+    }
+
+    fn projected_transaction_geometry_snapshot(
+        &self,
+        nodes: &[ProjectedTransactionNode],
+    ) -> Vec<(Option<Point>, Size)> {
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        if let [entry] = nodes {
+            return vec![self.projected_transaction_geometry(entry)];
+        }
+        let live = self.projected_transaction_live_geometry();
+        nodes
+            .iter()
+            .map(|entry| {
+                live.get(&entry.node.tala_id).copied().unwrap_or_else(|| {
+                    (
+                        self.anchored_external_position(&entry.node),
+                        entry.node.rect.size,
+                    )
+                })
+            })
+            .collect()
     }
 
     fn projected_transaction_validation_geometry(
@@ -6109,8 +6177,9 @@ impl ArenaGraph {
             return Some((position?, size));
         }
         if let Some(node) = self
-            .graph_node_order()
-            .into_iter()
+            .graph_node_order_cow()
+            .iter()
+            .copied()
             .find(|node| self.active_node_tala_id(*node) == tala_id)
         {
             return Some((
@@ -6132,30 +6201,28 @@ impl ArenaGraph {
     }
 
     fn projected_transaction_orientation(
-        node_position: Point,
-        node_size: Size,
-        other_position: Point,
-        other_size: Size,
+        node: TransactionOverlapBox,
+        other: TransactionOverlapBox,
     ) -> Orientation {
-        if node_position.y + node_size.height < other_position.y {
-            if node_position.x + node_size.width < other_position.x {
+        if node.bottom < other.position.y {
+            if node.right < other.position.x {
                 Orientation::TopLeft
-            } else if other_position.x + other_size.width < node_position.x {
+            } else if other.right < node.position.x {
                 Orientation::TopRight
             } else {
                 Orientation::Top
             }
-        } else if other_position.y + other_size.height < node_position.y {
-            if node_position.x + node_size.width < other_position.x {
+        } else if other.bottom < node.position.y {
+            if node.right < other.position.x {
                 Orientation::BottomLeft
-            } else if other_position.x + other_size.width < node_position.x {
+            } else if other.right < node.position.x {
                 Orientation::BottomRight
             } else {
                 Orientation::Bottom
             }
-        } else if other_position.x + other_size.width < node_position.x {
+        } else if other.right < node.position.x {
             Orientation::Right
-        } else if node_position.x + node_size.width < other_position.x {
+        } else if node.right < other.position.x {
             Orientation::Left
         } else {
             Orientation::None
@@ -6170,13 +6237,10 @@ impl ArenaGraph {
     }
 
     fn projected_transaction_spacing_delta(
-        &self,
         left: &ProjectedTransactionNode,
-        left_position: Point,
-        left_size: Size,
+        left_box: TransactionOverlapBox,
         right: &ProjectedTransactionNode,
-        right_position: Point,
-        right_size: Size,
+        right_box: TransactionOverlapBox,
     ) -> f64 {
         let mut connected = false;
         let mut max_edge_width = f64::NEG_INFINITY;
@@ -6196,12 +6260,22 @@ impl ArenaGraph {
         }
         horizontal = horizontal.max(max_edge_width);
         vertical = vertical.max(max_edge_height);
-        let orientation = Self::projected_transaction_orientation(
-            left_position,
-            left_size,
-            right_position,
-            right_size,
-        );
+        let left_margins = left.node.layout_margins;
+        let right_margins = right.node.layout_margins;
+        let left_loops = left.node.loop_offsets.as_ref();
+        let right_loops = right.node.loop_offsets.as_ref();
+        // As in Go's deltaToCounted, an isotropic gap with no label or
+        // loop padding does not need an orientation. Both base gaps are
+        // at least the default loop spacing of 20 in this case.
+        if horizontal == vertical
+            && left_loops.is_none_or(|offsets| offsets.is_empty())
+            && right_loops.is_none_or(|offsets| offsets.is_empty())
+            && left_margins == Insets::uniform(0.0)
+            && right_margins == Insets::uniform(0.0)
+        {
+            return horizontal;
+        }
+        let orientation = Self::projected_transaction_orientation(left_box, right_box);
         let directional_margin = |margins: Insets, side: Orientation| match side {
             Orientation::TopLeft => (margins.left.trunc(), margins.top.trunc()),
             Orientation::Top => (0.0, margins.top.trunc()),
@@ -6214,9 +6288,9 @@ impl ArenaGraph {
             Orientation::None => (0.0, 0.0),
         };
         let (left_margin_width, left_margin_height) =
-            directional_margin(left.node.layout_margins, orientation.opposite());
+            directional_margin(left_margins, orientation.opposite());
         let (right_margin_width, right_margin_height) =
-            directional_margin(right.node.layout_margins, orientation);
+            directional_margin(right_margins, orientation);
         horizontal = horizontal.max(left_margin_width + right_margin_width);
         vertical = vertical.max(left_margin_height + right_margin_height);
         let mut delta = match orientation {
@@ -6224,67 +6298,35 @@ impl ArenaGraph {
             Orientation::Right | Orientation::Left => horizontal,
             _ => horizontal.min(vertical),
         };
-        delta = delta.max(loop_spacing_gap(
-            left.node.loop_offsets.as_ref(),
-            right.node.loop_offsets.as_ref(),
-            orientation,
-        ));
+        delta = delta.max(loop_spacing_gap(left_loops, right_loops, orientation));
         delta
-    }
-
-    fn projected_transaction_boxes_overlap(
-        left_position: Point,
-        left_size: Size,
-        right_position: Point,
-        right_size: Size,
-        delta: f64,
-    ) -> bool {
-        left_position.x < right_position.x + right_size.width + delta
-            && right_position.x < left_position.x + left_size.width + delta
-            && left_position.y < right_position.y + right_size.height + delta
-            && right_position.y < left_position.y + left_size.height + delta
     }
 
     pub(super) fn projected_transaction_state(&self) -> ProjectedTransactionState {
         let nodes = self.projected_transaction_node_snapshot();
-        let geometry = nodes
-            .iter()
-            .map(|entry| self.projected_transaction_geometry(entry))
-            .collect::<Vec<_>>();
+        let geometry = self.projected_transaction_geometry_snapshot(&nodes);
         let mut existing_overlaps = BTreeSet::new();
         let mut existing_exact_overlaps = BTreeSet::new();
         for left_index in 0..nodes.len() {
             let (Some(left_position), left_size) = geometry[left_index] else {
                 continue;
             };
+            let left_box = TransactionOverlapBox::new(left_position, left_size);
             for right_index in left_index + 1..nodes.len() {
                 let (Some(right_position), right_size) = geometry[right_index] else {
                     continue;
                 };
-                let delta = self.projected_transaction_spacing_delta(
+                let right_box = TransactionOverlapBox::new(right_position, right_size);
+                let delta = Self::projected_transaction_spacing_delta(
                     &nodes[left_index],
-                    left_position,
-                    left_size,
+                    left_box,
                     &nodes[right_index],
-                    right_position,
-                    right_size,
+                    right_box,
                 );
-                if Self::projected_transaction_boxes_overlap(
-                    left_position,
-                    left_size,
-                    right_position,
-                    right_size,
-                    delta,
-                ) {
+                if left_box.overlaps(right_box, delta) {
                     existing_overlaps.insert((left_index, right_index));
                 }
-                if Self::projected_transaction_boxes_overlap(
-                    left_position,
-                    left_size,
-                    right_position,
-                    right_size,
-                    0.0,
-                ) {
+                if left_box.overlaps(right_box, 0.0) {
                     existing_exact_overlaps.insert((left_index, right_index));
                 }
             }
@@ -6364,61 +6406,6 @@ impl ArenaGraph {
         Some(false)
     }
 
-    /// The receiver `node_index`'s overlap check against `other_index`, a
-    /// partner the 500-unit broad phase keeps (and, with a dirty set, a pair
-    /// with a dirty member).
-    fn projected_transaction_pair_is_bad(
-        &self,
-        state: &ProjectedTransactionState,
-        node_index: usize,
-        other_index: usize,
-        state_geometry: &[(Option<Point>, Size)],
-        existing_overlaps: &ProjectedOverlapPairs,
-    ) -> bool {
-        let node = &state.nodes[node_index];
-        let (Some(position), size) = state_geometry[node_index] else {
-            return false;
-        };
-        let (Some(other_position), other_size) = state_geometry[other_index] else {
-            return false;
-        };
-        let other = &state.nodes[other_index];
-        if node
-            .structural_ancestor_tala_ids
-            .contains(&other.node.tala_id)
-            || other
-                .structural_ancestor_tala_ids
-                .contains(&node.node.tala_id)
-        {
-            return false;
-        }
-        // Go's transaction overlap pass is dirty-node based. Unchanged
-        // pairs are deliberately left alone, even when their spacing
-        // boundary is visible in the projected aggregate geometry. The
-        // stable arena keeps temporary vessel boxes in the validation
-        // snapshot, so checking every pair here would reject a candidate
-        // that upstream accepts because an unrelated vessel is exactly
-        // at its existing minimum gap. (The broad phase applies the dirty
-        // restriction.)
-        let pair = if node_index < other_index {
-            (node_index, other_index)
-        } else {
-            (other_index, node_index)
-        };
-        if existing_overlaps.contains(&pair) {
-            return false;
-        }
-        let delta = self.projected_transaction_spacing_delta(
-            node,
-            position,
-            size,
-            other,
-            other_position,
-            other_size,
-        );
-        Self::projected_transaction_boxes_overlap(position, size, other_position, other_size, delta)
-    }
-
     pub(super) fn projected_transaction_nodes_are_valid(
         &self,
         state: &ProjectedTransactionState,
@@ -6458,13 +6445,13 @@ impl ArenaGraph {
         // order as a per-node scan of `state.nodes`.
         let mut fixed_origins = BTreeMap::<Option<i64>, Point>::new();
         for candidate in state.nodes.iter() {
+            let Some(fixed) = candidate.node.fixed_top_left else {
+                continue;
+            };
             let container = candidate.structural_container_tala_id;
             if fixed_origins.contains_key(&container) {
                 continue;
             }
-            let Some(fixed) = candidate.node.fixed_top_left else {
-                continue;
-            };
             let Some((Some(current), _)) = geometry.get(&candidate.node.tala_id).copied() else {
                 continue;
             };
@@ -6507,7 +6494,9 @@ impl ArenaGraph {
             ProjectedOverlapPairs::new(state.nodes.len(), &state.existing_overlaps);
         let boxes = state_geometry
             .iter()
-            .map(|&(position, size)| position.map(|position| (position, size)))
+            .map(|&(position, size)| {
+                position.map(|position| TransactionOverlapBox::new(position, size))
+            })
             .collect::<Vec<_>>();
         let mut scratch = Vec::new();
         let bad = transaction_broad_phase_pairs(
@@ -6515,21 +6504,34 @@ impl ArenaGraph {
             dirty_flags.as_deref(),
             &mut scratch,
             |first, second| {
-                (receivers[first]
-                    && self.projected_transaction_pair_is_bad(
-                        state,
-                        first,
-                        second,
-                        &state_geometry,
-                        &existing_overlaps,
+                let (first_receives, second_receives) = (receivers[first], receivers[second]);
+                if !first_receives && !second_receives {
+                    return false;
+                }
+                // Prior overlap and ancestry are pair-wide exceptions. The
+                // broad phase already restricts pairs to dirty candidates.
+                if existing_overlaps.contains(&(first.min(second), first.max(second))) {
+                    return false;
+                }
+                let a = &state.nodes[first];
+                let b = &state.nodes[second];
+                if a.structural_ancestor_tala_ids.contains(&b.node.tala_id)
+                    || b.structural_ancestor_tala_ids.contains(&a.node.tala_id)
+                {
+                    return false;
+                }
+                let (Some(a_box), Some(b_box)) = (boxes[first], boxes[second]) else {
+                    return false;
+                };
+                (first_receives
+                    && a_box.overlaps(
+                        b_box,
+                        Self::projected_transaction_spacing_delta(a, a_box, b, b_box),
                     ))
-                    || (receivers[second]
-                        && self.projected_transaction_pair_is_bad(
-                            state,
-                            second,
-                            first,
-                            &state_geometry,
-                            &existing_overlaps,
+                    || (second_receives
+                        && b_box.overlaps(
+                            a_box,
+                            Self::projected_transaction_spacing_delta(b, b_box, a, a_box),
                         ))
             },
         );
@@ -6570,13 +6572,8 @@ impl ArenaGraph {
                 let (Some(right_position), right_size) = state_geometry[right] else {
                     return false;
                 };
-                Self::projected_transaction_boxes_overlap(
-                    left_position,
-                    left_size,
-                    right_position,
-                    right_size,
-                    0.0,
-                )
+                TransactionOverlapBox::new(left_position, left_size)
+                    .overlaps(TransactionOverlapBox::new(right_position, right_size), 0.0)
             })
     }
 
@@ -6584,11 +6581,8 @@ impl ArenaGraph {
     /// node mutations to the owner. The carrier's identity/order and static
     /// metadata remain unchanged.
     pub(super) fn refresh_projected_transaction_node_geometry(&mut self) {
-        let geometry = self
-            .projected_transaction_nodes
-            .iter()
-            .map(|entry| self.projected_transaction_geometry(entry))
-            .collect::<Vec<_>>();
+        let geometry =
+            self.projected_transaction_geometry_snapshot(&self.projected_transaction_nodes);
         let nodes = Arc::make_mut(&mut self.projected_transaction_nodes);
         for (entry, (position, size)) in nodes.iter_mut().zip(geometry) {
             entry.node.position = position;
@@ -6682,7 +6676,7 @@ impl ArenaGraph {
         &self,
     ) -> (BTreeSet<(NodeId, NodeId)>, BTreeSet<(NodeId, NodeId)>) {
         let fallback = || (self.existing_overlap_pairs(), self.exact_overlap_pairs());
-        let nodes = self.graph_node_order();
+        let nodes = self.graph_node_order_cow();
         let mut padding = 120.0_f64; // TableNodeGap, also covers NodeGap.
         let mut max_margin = 0.0_f64;
         let mut max_loop_offset = 0.0_f64;
@@ -6710,18 +6704,19 @@ impl ArenaGraph {
                 continue;
             };
             let size = self.active_node_size(id);
+            let bounds = TransactionOverlapBox::new(position, size);
             if !position.x.is_finite()
                 || !position.y.is_finite()
                 || !size.width.is_finite()
                 || !size.height.is_finite()
                 || size.width < 0.0
                 || size.height < 0.0
-                || !(position.x + size.width).is_finite()
-                || !(position.y + size.height).is_finite()
+                || !bounds.right.is_finite()
+                || !bounds.bottom.is_finite()
             {
                 return fallback();
             }
-            placed.push((index, id, position, size));
+            placed.push((index, id, bounds));
         }
         // The predicates can inspect incident edges absent from the current
         // graph edge slice. edge_records includes those retained references.
@@ -6737,56 +6732,55 @@ impl ArenaGraph {
         if !padding.is_finite() {
             return fallback();
         }
-        placed.stable_sort_by(|left, right| {
+        placed.sort_unstable_by(|left, right| {
             left.2
+                .position
                 .x
-                .partial_cmp(&right.2.x)
+                .partial_cmp(&right.2.position.x)
                 .unwrap()
                 .then(left.0.cmp(&right.0))
         });
         let mut overlaps = BTreeSet::new();
         let mut exact = BTreeSet::new();
         let mut active = Vec::<usize>::new();
-        for (current_index, &(index, id, position, size)) in placed.iter().enumerate() {
-            active.retain(|&previous| {
-                let (_, _, other_position, other_size) = placed[previous];
-                other_position.x + other_size.width + padding > position.x
-            });
-            for &previous in &active {
-                let (other_index, other_id, other_position, other_size) = placed[previous];
-                if other_position.y >= position.y + size.height + padding
-                    || position.y >= other_position.y + other_size.height + padding
+        for (current_index, &(index, id, bounds)) in placed.iter().enumerate() {
+            // Compact and check the sweep window in the same pass.
+            let mut kept = 0;
+            let padded_bottom = bounds.bottom + padding;
+            for slot in 0..active.len() {
+                let previous = active[slot];
+                let (other_index, other_id, other_bounds) = placed[previous];
+                if other_bounds.right + padding <= bounds.position.x {
+                    continue;
+                }
+                active[kept] = previous;
+                kept += 1;
+                if other_bounds.position.y >= padded_bottom
+                    || bounds.position.y >= other_bounds.bottom + padding
                 {
                     continue;
                 }
                 // Keep the original Graph.Nodes operand order. A malformed
                 // asymmetric incident-edge slice can change spacing by side.
-                let (left, right, a, b, left_size, right_size) = if index < other_index {
-                    (id, other_id, position, other_position, size, other_size)
+                let (left, right, a, b) = if index < other_index {
+                    (id, other_id, bounds, other_bounds)
                 } else {
-                    (other_id, id, other_position, position, other_size, size)
+                    (other_id, id, other_bounds, bounds)
                 };
                 let pair = if left < right {
                     (left, right)
                 } else {
                     (right, left)
                 };
-                if a.x < b.x + right_size.width
-                    && b.x < a.x + left_size.width
-                    && a.y < b.y + right_size.height
-                    && b.y < a.y + left_size.height
-                {
+                if a.overlaps(b, 0.0) {
                     exact.insert(pair);
                 }
-                let delta = self.spacing_delta_with_loops(left, right, a);
-                if a.x < b.x + right_size.width + delta
-                    && b.x < a.x + left_size.width + delta
-                    && a.y < b.y + right_size.height + delta
-                    && b.y < a.y + left_size.height + delta
-                {
+                let delta = self.spacing_delta_with_loops(left, right, a.position);
+                if a.overlaps(b, delta) {
                     overlaps.insert(pair);
                 }
             }
+            active.truncate(kept);
             active.push(current_index);
         }
         (overlaps, exact)
@@ -6803,8 +6797,9 @@ impl ArenaGraph {
             return None;
         }
         Some(
-            self.graph_node_order()
-                .into_iter()
+            self.graph_node_order_cow()
+                .iter()
+                .copied()
                 .map(|id| (id, self.active_node_position(id), self.active_node_size(id)))
                 .collect(),
         )
@@ -6831,16 +6826,16 @@ impl ArenaGraph {
         {
             return fallback();
         }
-        let nodes = self.graph_node_order();
+        let nodes = self.graph_node_order_cow();
         let baseline = baseline.filter(|original| {
             original.len() == nodes.len()
                 && original
                     .iter()
-                    .zip(&nodes)
+                    .zip(nodes.iter())
                     .all(|(entry, id)| entry.0 == *id)
         });
         let mut placed = Vec::with_capacity(nodes.len());
-        for (index, id) in nodes.into_iter().enumerate() {
+        for (index, &id) in nodes.iter().enumerate() {
             let Some(position) = self.active_node_position(id) else {
                 continue;
             };
@@ -7269,56 +7264,61 @@ impl ArenaGraph {
         // validation, read Graph.Nodes in place, resolve every box once and
         // mark the moved nodes in a dense per-node table, instead of sorting
         // copies of the node order and probing the moved set per node.
+        if !containers_only && moved.is_empty() {
+            return false;
+        }
         let graph_nodes = self.graph_node_order_cow();
-        let mut moved_flags = vec![false; self.nodes.len()];
-        for node in moved {
-            if let Some(flag) = moved_flags.get_mut(node.0 as usize) {
-                *flag = true;
+        let mut moved_flags = Vec::new();
+        if !containers_only {
+            moved_flags.resize(self.nodes.len(), false);
+            for node in moved {
+                if let Some(flag) = moved_flags.get_mut(node.0 as usize) {
+                    *flag = true;
+                }
             }
         }
         // A validation call observes one immutable candidate geometry.
-        let partners = graph_nodes
-            .iter()
-            .copied()
-            .map(|node| {
-                (
-                    node,
-                    self.active_node_position(node)
-                        .map(|position| (position, self.active_node_size(node))),
-                    moved_flags[node.0 as usize],
-                )
-            })
-            .collect::<Vec<_>>();
+        let positioned_box = |node| {
+            self.active_node_position(node)
+                .map(|position| TransactionOverlapBox::new(position, self.active_node_size(node)))
+        };
+        let mut partners = Vec::with_capacity(graph_nodes.len());
+        partners.extend(graph_nodes.iter().copied().filter_map(|node| {
+            let geometry = positioned_box(node)?;
+            Some((
+                node,
+                geometry,
+                !containers_only && moved_flags[node.0 as usize],
+            ))
+        }));
         let pair_is_bad = |node: NodeId,
-                           (node_position, node_size): (Point, Size),
-                           node_moved: bool,
+                           a: TransactionOverlapBox,
                            other: NodeId,
-                           other_geometry: Option<(Point, Size)>,
-                           other_moved: bool|
+                           b: TransactionOverlapBox,
+                           _moved: bool|
          -> bool {
             if other == node {
                 return false;
             }
-            let Some((other_position, other_size)) = other_geometry else {
-                return false;
-            };
-            if transaction_overlap_prefilter_excludes_pair(
-                node_position,
-                node_size,
-                other_position,
-                other_size,
-            ) {
+            if a.excludes(b) {
                 return false;
             }
-            let reverse_descendant = self.active_is_descendant_of(other, node);
-            let forward_descendant = self.active_is_descendant_of(node, other);
             let pair = if node < other {
                 (node, other)
             } else {
                 (other, node)
             };
             let prior_overlap = existing_overlaps.contains(&pair);
-            if crate::internal::trace_env_enabled("TALA_TRACE_SWAP_PAIRS") {
+            let trace_pairs = crate::internal::trace_env_enabled("TALA_TRACE_SWAP_PAIRS");
+            // A prior overlap is allowed even in the pre-SyncClusters
+            // container pass. Go checks the prior overlap before ancestry.
+            if prior_overlap && !trace_pairs {
+                return false;
+            }
+            let descendant = self.active_is_descendant_of(other, node)
+                || self.active_is_descendant_of(node, other);
+            #[cfg(feature = "diagnostic-traces")]
+            if trace_pairs {
                 let ids = (
                     self.nodes[node.0 as usize].tala_id,
                     self.nodes[other.0 as usize].tala_id,
@@ -7331,32 +7331,22 @@ impl ArenaGraph {
                     || ids.1 == 3193441725
                 {
                     eprintln!(
-                        "SWAP_PAIR_RUST node={} other={} moved={} prior={} desc={} node_pos={:?} other_pos={:?}",
+                        "SWAP_PAIR_RUST node={} other={} moved={} prior={} desc={descendant} node_pos={:?} other_pos={:?}",
                         ids.0,
                         ids.1,
-                        node_moved || other_moved,
+                        _moved,
                         prior_overlap,
-                        reverse_descendant || forward_descendant,
-                        Some((node_position, node_size)),
-                        other_geometry
+                        Some((a.position, a.size)),
+                        Some((b.position, b.size)),
                     );
                 }
             }
-            if reverse_descendant || forward_descendant {
+            if descendant || prior_overlap {
                 return false;
             }
-            // Graph.isBadState passes PriorGraphState.existingOverlaps
-            // through to doesOverlapWithDimensionsContext even during
-            // the pre-SyncClusters container pass. Retain an overlap
-            // that was already present before this trial in both paths.
-            if prior_overlap {
-                return false;
-            }
-            let delta = self.spacing_delta_with_loops(node, other, node_position);
-            let bad = node_position.x < other_position.x + other_size.width + delta
-                && other_position.x < node_position.x + node_size.width + delta
-                && node_position.y < other_position.y + other_size.height + delta
-                && other_position.y < node_position.y + node_size.height + delta;
+            let delta = self.spacing_delta_with_loops(node, other, a.position);
+            let bad = a.overlaps(b, delta);
+            #[cfg(feature = "diagnostic-traces")]
             if bad && crate::internal::trace_env_enabled("TALA_TRACE_BAD_STATE") {
                 eprintln!(
                     "BAD_STATE_PAIR_RUST containers_only={} node_is_container={} other_in_graph=true node={} other={} prior_overlap={} desc={} delta={} node_box={:?}/{:?} other_box={:?}/{:?}",
@@ -7365,12 +7355,12 @@ impl ArenaGraph {
                     self.nodes[node.0 as usize].tala_id,
                     self.nodes[other.0 as usize].tala_id,
                     prior_overlap,
-                    reverse_descendant || forward_descendant,
+                    descendant,
                     delta,
-                    node_position,
-                    node_size,
-                    other_position,
-                    other_size,
+                    a.position,
+                    a.size,
+                    b.position,
+                    b.size,
                 );
             }
             bad
@@ -7387,25 +7377,12 @@ impl ArenaGraph {
                 if self.nodes[node.0 as usize].cluster.is_some() {
                     return false;
                 }
-                let Some(node_geometry) = self
-                    .active_node_position(node)
-                    .map(|position| (position, self.active_node_size(node)))
-                else {
+                let Some(node_geometry) = positioned_box(node) else {
                     return false;
                 };
-                let node_moved = moved_flags[node.0 as usize];
-                partners
-                    .iter()
-                    .any(|&(other, other_geometry, other_moved)| {
-                        pair_is_bad(
-                            node,
-                            node_geometry,
-                            node_moved,
-                            other,
-                            other_geometry,
-                            other_moved,
-                        )
-                    })
+                partners.iter().any(|&(other, other_geometry, _)| {
+                    pair_is_bad(node, node_geometry, other, other_geometry, false)
+                })
             });
         }
         // Go transaction.go:900 enumerates only pairs incident to dirty
@@ -7422,9 +7399,6 @@ impl ArenaGraph {
             if self.nodes[node.0 as usize].cluster.is_some() {
                 return false;
             }
-            let Some(node_geometry) = node_geometry else {
-                return false;
-            };
             let candidates = if node_moved {
                 &partners[..]
             } else {
@@ -7436,10 +7410,9 @@ impl ArenaGraph {
                     pair_is_bad(
                         node,
                         node_geometry,
-                        node_moved,
                         other,
                         other_geometry,
-                        other_moved,
+                        node_moved || other_moved,
                     )
                 })
         })
@@ -7458,8 +7431,9 @@ impl ArenaGraph {
             .iter()
             .copied()
             .map(|node| {
-                self.active_node_position(node)
-                    .map(|position| (position, self.active_node_size(node)))
+                self.active_node_position(node).map(|position| {
+                    TransactionOverlapBox::new(position, self.active_node_size(node))
+                })
             })
             .collect::<Vec<_>>();
         let pair_is_bad = |node_index: usize, other_index: usize| -> bool {
@@ -7469,9 +7443,7 @@ impl ArenaGraph {
             if other == node || self.nodes[node.0 as usize].cluster.is_some() {
                 return false;
             }
-            let (Some((node_position, node_size)), Some((other_position, other_size))) =
-                (boxes[node_index], boxes[other_index])
-            else {
+            let (Some(node_box), Some(other_box)) = (boxes[node_index], boxes[other_index]) else {
                 return false;
             };
             if self.active_is_descendant_of(other, node)
@@ -7488,15 +7460,13 @@ impl ArenaGraph {
                 return false;
             }
             let delta = if current_vessel_edges {
-                self.transaction_spacing_delta(node, other, node_position)
+                self.transaction_spacing_delta(node, other, node_box.position)
             } else {
-                self.spacing_delta_with_loops(node, other, node_position)
+                self.spacing_delta_with_loops(node, other, node_box.position)
             };
-            let overlap = node_position.x < other_position.x + other_size.width + delta
-                && node_position.x + node_size.width + delta > other_position.x
-                && node_position.y < other_position.y + other_size.height + delta
-                && node_position.y + node_size.height + delta > other_position.y;
+            let overlap = node_box.overlaps(other_box, delta);
             if overlap {
+                #[cfg(feature = "diagnostic-traces")]
                 if crate::internal::trace_env_enabled("TALA_TRACE_BAD_STATE_PAIR") {
                     eprintln!(
                         "BAD_STATE_PAIR_RUST node={} other={} delta={} existing={} nodeBox={:?},{:?} otherBox={:?},{:?} node_container={:?} other_container={:?} descendants={} reverse={}",
@@ -7504,10 +7474,10 @@ impl ArenaGraph {
                         self.nodes[other.0 as usize].tala_id,
                         delta,
                         existing_overlaps.contains(&pair),
-                        node_position,
-                        node_size,
-                        other_position,
-                        other_size,
+                        node_box.position,
+                        node_box.size,
+                        other_box.position,
+                        other_box.size,
                         self.nodes[node.0 as usize]
                             .container
                             .map(|parent| self.nodes[parent.0 as usize].tala_id),
@@ -7588,23 +7558,24 @@ impl ArenaGraph {
     pub(super) fn transaction_fixed_origin_is_valid(&self) -> bool {
         let nodes = self.graph_node_order_cow();
         let mut fixed_origins = BTreeMap::new();
-        for node_id in nodes.iter() {
+        for &node_id in nodes.iter() {
             let node = &self.nodes[node_id.0 as usize];
+            let Some(fixed) = node.fixed_top_left else {
+                continue;
+            };
             // Graph.Nodes contains a distinct, newly created aggregate vessel,
             // whose FixedTopLeft is nil. The arena's first member carries that
             // identity but retains its own authored metadata for restoration.
-            if self.active_node_is_aggregate(*node_id)
-                && self.active_aggregate_owner(*node_id) == *node_id
+            if self.active_node_is_aggregate(node_id)
+                && self.active_aggregate_owner(node_id) == node_id
             {
                 continue;
             }
-            let (Some(position), Some(fixed)) =
-                (self.active_node_position(*node_id), node.fixed_top_left)
-            else {
+            let Some(position) = self.active_node_position(node_id) else {
                 continue;
             };
             fixed_origins
-                .entry(self.active_node_container(*node_id))
+                .entry(self.active_node_container(node_id))
                 .or_insert(Point {
                     x: position.x - fixed.x,
                     y: position.y - fixed.y,
@@ -7650,7 +7621,7 @@ impl ArenaGraph {
     }
 
     pub(super) fn is_within_max_size(&self) -> bool {
-        let nodes = self.graph_node_order();
+        let nodes = self.graph_node_order_cow();
         let mut minimum = Point {
             x: f64::INFINITY,
             y: f64::INFINITY,
@@ -7659,7 +7630,7 @@ impl ArenaGraph {
             x: f64::NEG_INFINITY,
             y: f64::NEG_INFINITY,
         };
-        for node in nodes {
+        for &node in nodes.iter() {
             let Some(position) = self.position(node) else {
                 continue;
             };
@@ -7942,6 +7913,7 @@ impl ArenaGraph {
             {
                 let padding = self.shape_fit_padding(container);
                 let fitted = self.shape_dimensions_to_fit(container, content, padding);
+                self.trial_geometry_writes.record_node(container);
                 self.nodes[container.0 as usize].rect.size = fitted;
                 let placement = self
                     .shape_inside_placement_absolute(container, content, padding)
@@ -7972,6 +7944,7 @@ impl ArenaGraph {
                 for siblings in self.transaction_external_container_children.values_mut() {
                     for child in siblings {
                         if child.tala_id == container_tala_id {
+                            self.trial_geometry_writes.external_container_children = true;
                             child.clone_from(updated);
                         }
                     }
@@ -8015,6 +7988,7 @@ impl ArenaGraph {
             {
                 #[cfg(feature = "diagnostic-traces")]
                 crate::internal::call_counts::count!(ActiveWrapReuse);
+                self.trial_geometry_writes.record_node(container);
                 self.nodes[container.0 as usize].rect.size = size;
                 let current = self
                     .position(container)
@@ -8108,6 +8082,7 @@ impl ArenaGraph {
                 height: bottom_right.y - top_left.y,
             };
             let fitted = self.shape_dimensions_to_fit(container, content, padding);
+            self.trial_geometry_writes.record_node(container);
             self.nodes[container.0 as usize].rect.size = fitted;
             let placement = self
                 .shape_inside_placement_absolute(container, content, padding)
@@ -8433,6 +8408,9 @@ impl ArenaGraph {
         if self.transaction_external_container_children.is_empty() {
             return true;
         }
+        self.trial_geometry_writes.external_containers = true;
+        self.trial_geometry_writes.external_container_children = true;
+        self.trial_geometry_writes.external_aggregate_children = true;
         let geometry_before_refit = changed_tala_ids.map(|_| {
             self.transaction_external_containers
                 .iter()
@@ -8731,6 +8709,7 @@ impl ArenaGraph {
             // the stale active origin and lose a pixel whenever wrapChildren
             // moves the retained container by one cell.
             if let Some(active) = self.nodes.iter_mut().find(|node| node.tala_id == tala_id) {
+                self.trial_geometry_writes.record_node(active.input_id);
                 active.position = Some(position);
                 active.rect.origin = position;
                 active.rect.size = updated_size;
@@ -12163,6 +12142,26 @@ mod refinement_overlap_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn live_dirty_validation_checks_the_clean_receiver_at_the_spacing_bound() {
+        let mut graph = graph();
+        graph.edge_records[0].min_width = 1_000.0;
+        graph.nodes[1].edges.clear();
+        let moved = BTreeSet::from([NodeId(1)]);
+        let prior = BTreeSet::new();
+
+        // Only the clean endpoint sees the long edge. The strict rejection
+        // in Go's containerOverlapBad includes equality in the candidate set.
+        graph.set_position(NodeId(1), Point { x: 510.0, y: 0.0 });
+        assert!(graph.transaction_has_bad_state_overlap_for_nodes(&prior, &moved));
+        let allowed = BTreeSet::from([(NodeId(0), NodeId(1))]);
+        assert!(!graph.transaction_has_bad_state_overlap_for_nodes(&allowed, &moved));
+        assert!(!graph.transaction_has_bad_state_overlap_for_nodes(&prior, &BTreeSet::new()));
+
+        graph.set_position(NodeId(1), Point { x: 511.0, y: 0.0 });
+        assert!(!graph.transaction_has_bad_state_overlap_for_nodes(&prior, &moved));
     }
 
     #[test]

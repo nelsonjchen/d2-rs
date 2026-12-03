@@ -272,17 +272,14 @@ impl ArenaGraph {
     /// graph's shared `Containers` map. Unlike `getFixedBoundingBox`, this
     /// keeps the bounds' actual top-left even when a node is fixed.
     pub(super) fn external_node_bounds(nodes: &[ArenaNode]) -> Option<(Point, Point)> {
-        let boxes = nodes
-            .iter()
-            .map(|node| Some((node, node.position?)))
-            .collect::<Option<Vec<_>>>()?;
-        // Node.OutsideIconReserve: a fixed exterior icon reserves its painted
-        // size when its owner is the only node of its container. These views
-        // hold one container's retained children, so count the siblings that
-        // share the node's captured parent.
-        Some(Self::positioned_node_bounds(
-            &boxes,
+        // Node.OutsideIconReserve uses the captured parent to identify siblings.
+        Self::node_bounds_from(
+            nodes.len(),
             true,
+            |index| {
+                let node = &nodes[index];
+                Some((node, node.position?))
+            },
             |_, node, position| {
                 let siblings = nodes
                     .iter()
@@ -290,7 +287,7 @@ impl ArenaGraph {
                     .count();
                 node.icon_spacing_size(position, siblings == 1)
             },
-        ))
+        )
     }
 
     /// NodeBoundingBox(node, nil): body corner rounding, then modifier and
@@ -336,9 +333,24 @@ impl ArenaGraph {
         round_dimensions: bool,
         icon_reserve: impl Fn(usize, &ArenaNode, LabelPosition) -> f64,
     ) -> (Point, Point) {
+        Self::node_bounds_from(
+            boxes.len(),
+            round_dimensions,
+            |index| Some(boxes[index]),
+            icon_reserve,
+        )
+        .expect("all boxes are positioned")
+    }
+
+    fn node_bounds_from<'a>(
+        count: usize,
+        round_dimensions: bool,
+        geometry: impl Fn(usize) -> Option<(&'a ArenaNode, Point)>,
+        icon_reserve: impl Fn(usize, &ArenaNode, LabelPosition) -> f64,
+    ) -> Option<(Point, Point)> {
         const LABEL_PADDING: f64 = 5.0;
-        if boxes.is_empty() {
-            return (
+        if count == 0 {
+            return Some((
                 Point {
                     x: f64::NEG_INFINITY,
                     y: f64::NEG_INFINITY,
@@ -347,97 +359,70 @@ impl ArenaGraph {
                     x: f64::INFINITY,
                     y: f64::INFINITY,
                 },
-            );
+            ));
         }
-        boxes
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, (node, position))| {
-                let size = node.rect.size;
-                let (mut top_left, mut bottom_right) =
-                    Self::positioned_node_body_bounds(node, position, round_dimensions);
-                if let Some(label) = Self::selected_external_label(node) {
-                    let leftmost = boxes.iter().all(|(_, other)| other.x >= position.x);
-                    let topmost = boxes.iter().all(|(_, other)| other.y >= position.y);
-                    let right = position.x + size.width;
-                    let bottom = position.y + size.height;
-                    let rightmost = boxes.iter().all(|(other, other_position)| {
-                        other_position.x + other.rect.size.width <= right
-                    });
-                    let bottommost = boxes.iter().all(|(other, other_position)| {
-                        other_position.y + other.rect.size.height <= bottom
-                    });
-                    let label_top_left = labels::point_on_box(
-                        external_label_position(label),
-                        Rect {
-                            origin: position,
-                            size,
-                        },
-                        label.size,
-                    );
-                    if label_top_left.x < top_left.x {
-                        top_left.x = (label_top_left.x
-                            - LABEL_PADDING * if leftmost { 1.0 } else { 2.0 })
-                        .floor();
-                    }
-                    if label_top_left.y < top_left.y {
-                        top_left.y = (label_top_left.y
-                            - LABEL_PADDING * if topmost { 1.0 } else { 2.0 })
-                        .floor();
-                    }
-                    if label_top_left.x + label.size.width > bottom_right.x {
-                        bottom_right.x = (label_top_left.x
-                            + label.size.width
-                            + LABEL_PADDING * if rightmost { 1.0 } else { 2.0 })
-                        .ceil();
-                    }
-                    if label_top_left.y + label.size.height > bottom_right.y {
-                        bottom_right.y = (label_top_left.y
-                            + label.size.height
-                            + LABEL_PADDING * if bottommost { 1.0 } else { 2.0 })
-                        .ceil();
-                    }
+
+        let mut low = Point {
+            x: f64::INFINITY,
+            y: f64::INFINITY,
+        };
+        let mut high = Point {
+            x: f64::NEG_INFINITY,
+            y: f64::NEG_INFINITY,
+        };
+        for index in 0..count {
+            let (node, position) = geometry(index)?;
+            let body = Rect {
+                origin: position,
+                size: node.rect.size,
+            };
+            let (mut top_left, mut bottom_right) =
+                Self::positioned_node_body_bounds(node, position, round_dimensions);
+            if let Some(label) = Self::selected_external_label(node) {
+                let label_top_left =
+                    labels::point_on_box(external_label_position(label), body, label.size);
+                let peers = || (0..count).filter_map(&geometry);
+                let padding = |at_boundary| LABEL_PADDING * if at_boundary { 1.0 } else { 2.0 };
+                // Go scans peers only on the sides extended by the label.
+                // A missing peer is handled when the outer walk reaches it.
+                if label_top_left.x < top_left.x {
+                    let leftmost = peers().all(|(_, other)| other.x >= position.x);
+                    top_left.x = (label_top_left.x - padding(leftmost)).floor();
                 }
-                if let Some((icon_low, icon_high)) = Self::positioned_outside_icon_bounds(
-                    node,
-                    Rect {
-                        origin: position,
-                        size,
-                    },
-                    |position| icon_reserve(index, node, position),
-                ) {
-                    top_left.x = top_left.x.min(icon_low.x);
-                    top_left.y = top_left.y.min(icon_low.y);
-                    bottom_right.x = bottom_right.x.max(icon_high.x);
-                    bottom_right.y = bottom_right.y.max(icon_high.y);
+                if label_top_left.y < top_left.y {
+                    let topmost = peers().all(|(_, other)| other.y >= position.y);
+                    top_left.y = (label_top_left.y - padding(topmost)).floor();
                 }
-                (top_left, bottom_right)
-            })
-            .fold(
-                (
-                    Point {
-                        x: f64::INFINITY,
-                        y: f64::INFINITY,
-                    },
-                    Point {
-                        x: f64::NEG_INFINITY,
-                        y: f64::NEG_INFINITY,
-                    },
-                ),
-                |(low, high), (node_low, node_high)| {
-                    (
-                        Point {
-                            x: routing::channel_solver::minimum(low.x, node_low.x),
-                            y: routing::channel_solver::minimum(low.y, node_low.y),
-                        },
-                        Point {
-                            x: routing::channel_solver::maximum(high.x, node_high.x),
-                            y: routing::channel_solver::maximum(high.y, node_high.y),
-                        },
-                    )
-                },
-            )
+                if label_top_left.x + label.size.width > bottom_right.x {
+                    let right = position.x + body.size.width;
+                    let rightmost = peers().all(|(other, p)| p.x + other.rect.size.width <= right);
+                    bottom_right.x =
+                        (label_top_left.x + label.size.width + padding(rightmost)).ceil();
+                }
+                if label_top_left.y + label.size.height > bottom_right.y {
+                    let bottom = position.y + body.size.height;
+                    let bottommost =
+                        peers().all(|(other, p)| p.y + other.rect.size.height <= bottom);
+                    bottom_right.y =
+                        (label_top_left.y + label.size.height + padding(bottommost)).ceil();
+                }
+            }
+            if let Some((icon_low, icon_high)) =
+                Self::positioned_outside_icon_bounds(node, body, |position| {
+                    icon_reserve(index, node, position)
+                })
+            {
+                top_left.x = top_left.x.min(icon_low.x);
+                top_left.y = top_left.y.min(icon_low.y);
+                bottom_right.x = bottom_right.x.max(icon_high.x);
+                bottom_right.y = bottom_right.y.max(icon_high.y);
+            }
+            low.x = routing::channel_solver::minimum(low.x, top_left.x);
+            low.y = routing::channel_solver::minimum(low.y, top_left.y);
+            high.x = routing::channel_solver::maximum(high.x, bottom_right.x);
+            high.y = routing::channel_solver::maximum(high.y, bottom_right.y);
+        }
+        Some((low, high))
     }
 
     /// Projected views carry the source ancestry captured with their geometry.
@@ -600,15 +585,19 @@ impl ArenaGraph {
     /// separate fixed-origin override after calculating the same content
     /// bounds.
     pub(super) fn ordinary_node_bounds(&self, nodes: &[NodeId]) -> Option<(Point, Point)> {
-        let boxes = nodes
-            .iter()
-            .map(|id| Some((&self.nodes[id.0 as usize], self.position(*id)?)))
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self::positioned_node_bounds(
-            &boxes,
-            true,
+        self.node_bounds(nodes, true)
+    }
+
+    fn node_bounds(&self, nodes: &[NodeId], round_dimensions: bool) -> Option<(Point, Point)> {
+        Self::node_bounds_from(
+            nodes.len(),
+            round_dimensions,
+            |index| {
+                let id = nodes[index];
+                Some((&self.nodes[id.0 as usize], self.position(id)?))
+            },
             |index, node, position| self.outside_icon_reserve(nodes[index], node, position),
-        ))
+        )
     }
 
     /// Source `Graph.Area` for a retained placement component. The sorting
@@ -658,46 +647,25 @@ impl ArenaGraph {
         nodes: &[NodeId],
         round_dimensions: bool,
     ) -> (Option<Point>, Option<Point>) {
-        // Only a node with FixedTopLeft has an origin. Without one the
-        // selected origin is nil whichever container the pure ancestry
-        // walk selects, so that walk is skipped.
-        let select_origin = nodes
-            .iter()
-            .any(|node| self.nodes[node.0 as usize].fixed_top_left.is_some());
-        self.fixed_node_corners_with_origin(nodes, round_dimensions, select_origin, |node| {
-            Self::node_origin_for_geometry(&self.nodes[node.0 as usize], self.position(node))
-        })
-    }
-
-    pub(super) fn fixed_node_corners_with_origin(
-        &self,
-        nodes: &[NodeId],
-        round_dimensions: bool,
-        select_origin: bool,
-        origin_for_node: impl Fn(NodeId) -> Option<Point>,
-    ) -> (Option<Point>, Option<Point>) {
-        let positioned = nodes
-            .iter()
-            .map(|id| Some((&self.nodes[id.0 as usize], self.position(*id)?)))
-            .collect::<Option<Vec<_>>>();
-        let (mut low, high) = positioned
-            .as_ref()
-            .map(|boxes| {
-                Self::positioned_node_bounds(boxes, round_dimensions, |index, node, position| {
-                    self.outside_icon_reserve(nodes[index], node, position)
-                })
-            })
+        let (mut low, high) = self
+            .node_bounds(nodes, round_dimensions)
             .map_or((None, None), |(low, high)| (Some(low), Some(high)));
-        if !select_origin {
-            return (low, high);
-        }
-        let origin = selected_fixed_origin(
-            nodes,
-            |node| self.bounds_container_context(*node),
-            |node| origin_for_node(*node),
-        );
-        if origin.is_some() {
-            low = origin;
+        // Only a node with FixedTopLeft can supply an origin.
+        if nodes
+            .iter()
+            .any(|node| self.nodes[node.0 as usize].fixed_top_left.is_some())
+            && let Some(origin) = selected_fixed_origin(
+                nodes,
+                |node| self.bounds_container_context(*node),
+                |node| {
+                    Self::node_origin_for_geometry(
+                        &self.nodes[node.0 as usize],
+                        self.position(*node),
+                    )
+                },
+            )
+        {
+            low = Some(origin);
         }
         (low, high)
     }
@@ -771,18 +739,16 @@ impl ArenaGraph {
         &self,
         nodes: &[(NodeId, &ArenaNode)],
     ) -> (Option<Point>, Option<Point>) {
-        let boxes = nodes
-            .iter()
-            .map(|(_, node)| Some((*node, node.position?)))
-            .collect::<Option<Vec<_>>>();
-        let (mut low, high) = boxes
-            .as_ref()
-            .map(|boxes| {
-                Self::positioned_node_bounds(boxes, true, |index, node, position| {
-                    self.outside_icon_reserve(nodes[index].0, node, position)
-                })
-            })
-            .map_or((None, None), |(low, high)| (Some(low), Some(high)));
+        let (mut low, high) = Self::node_bounds_from(
+            nodes.len(),
+            true,
+            |index| {
+                let (_, node) = nodes[index];
+                Some((node, node.position?))
+            },
+            |index, node, position| self.outside_icon_reserve(nodes[index].0, node, position),
+        )
+        .map_or((None, None), |(low, high)| (Some(low), Some(high)));
         let origin = selected_fixed_origin(
             nodes,
             |(id, _)| self.bounds_container_context(*id),

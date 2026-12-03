@@ -187,9 +187,13 @@ pub(crate) enum Counter {
     SizedFirstPublishStale,
     SwapPassBaselineVerified,
     TrialRestoreVerified,
+    TrialDirtyRestoreVerified,
     AlignPassStateVerified,
     TranslateClosureVerified,
     FrameMemoVerified,
+    PositionCountRescan,
+    PositionCountFast,
+    PositionCountSubsetScan,
     Count,
 }
 const NAMES: &[&str] = &[
@@ -358,9 +362,13 @@ const NAMES: &[&str] = &[
     "sized_first_publish_stale",
     "swap_pass_baseline_verified",
     "trial_restore_verified",
+    "trial_dirty_restore_verified",
     "align_pass_state_verified",
     "translate_closure_verified",
     "frame_memo_verified",
+    "position_count_rescan",
+    "position_count_fast",
+    "position_count_subset_scan",
 ];
 static COUNTS: [AtomicU64; Counter::Count as usize] = [const { AtomicU64::new(0) }; NAMES.len()];
 

@@ -848,6 +848,17 @@ fn graphjson_cluster_reset_updates_the_topology_used_by_later_scopes() {
         snapshot.edges[second_edge.0 as usize].target_node,
         restored_target
     );
+
+    let input = std::sync::Arc::new(input);
+    let prepared_input = std::sync::OnceLock::new();
+    let first_seed = Pipeline::new_seed(&input, 1, &prepared_input);
+    let second_seed = Pipeline::new_seed(&input, 2, &prepared_input);
+    assert!(std::sync::Arc::ptr_eq(&first_seed.input, &second_seed.input));
+    assert_eq!(input.edges[first_edge.0 as usize].target, serialized_target);
+    for seed in [&first_seed, &second_seed] {
+        assert_eq!(seed.input.edges[first_edge.0 as usize].target, restored_target);
+        assert_eq!(seed.graph.edge_records[first_edge.0 as usize].to, restored_target);
+    }
 }
 
 #[test]

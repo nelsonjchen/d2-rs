@@ -1571,6 +1571,8 @@ impl SymmetryTopology {
 struct SymmetryFrame {
     seen: Vec<i64>,
     adjacent: Vec<SymmetryNeighbor>,
+    children: Vec<NodeId>,
+    original_children: Vec<AbductedNodeRef>,
     used: Vec<bool>,
     matched: Vec<bool>,
 }
@@ -1639,12 +1641,16 @@ impl SymmetryWorkspace {
         for frame in &mut self.frames {
             frame.seen.clear();
             frame.adjacent.clear();
+            frame.children.clear();
+            frame.original_children.clear();
             frame.used.clear();
             frame.matched.clear();
         }
         self.frames.retain(|frame| {
             frame.seen.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
                 && frame.adjacent.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
+                && frame.children.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
+                && frame.original_children.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
                 && frame.used.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
                 && frame.matched.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
         });
@@ -1665,6 +1671,8 @@ impl SymmetryWorkspace {
         self.depth += 1;
         frame.seen.clear();
         frame.adjacent.clear();
+        frame.children.clear();
+        frame.original_children.clear();
         frame.used.clear();
         frame.used.resize(abductions, false);
         frame.matched.clear();
@@ -1909,6 +1917,284 @@ struct OwnerSweepObstacle {
 enum SweepObstacleGeometry {
     Fixed(RouteObstructionBox),
     Moving { row: usize, size: Size },
+}
+
+struct ObstructionRoute {
+    start: Point,
+    end: Point,
+    diagonal: bool,
+    alternate: Option<AlternateObstructionRoute>,
+}
+
+impl ObstructionRoute {
+    // The sweep and fallback scans use the same route geometry.
+    #[inline(never)]
+    fn hits(
+        &self,
+        obstruction_position: Point,
+        obstruction_size: Size,
+        corner_a_blocked: bool,
+        corner_b_blocked: bool,
+        direct_blocked: bool,
+        alternate_route_blocked: bool,
+    ) -> (bool, bool, bool, bool, bool) {
+        let Self {
+            start,
+            end,
+            diagonal,
+            ..
+        } = *self;
+        if diagonal {
+            let corner_a = Point {
+                x: start.x,
+                y: end.y,
+            };
+            let corner_b = Point {
+                x: end.x,
+                y: start.y,
+            };
+            (
+                !corner_a_blocked
+                    && (ArenaGraph::segment_intersects_box(
+                        start,
+                        corner_a,
+                        obstruction_position,
+                        obstruction_size,
+                    ) || ArenaGraph::segment_intersects_box(
+                        end,
+                        corner_a,
+                        obstruction_position,
+                        obstruction_size,
+                    )),
+                !corner_b_blocked
+                    && (ArenaGraph::segment_intersects_box(
+                        start,
+                        corner_b,
+                        obstruction_position,
+                        obstruction_size,
+                    ) || ArenaGraph::segment_intersects_box(
+                        end,
+                        corner_b,
+                        obstruction_position,
+                        obstruction_size,
+                    )),
+                false,
+                false,
+                false,
+            )
+        } else {
+            // edge_length.go:1115-1120 only probes the alternate after
+            // the best route is blocked, and only for semi-diagonals.
+            // Intersections are pure; keep all item polls outside
+            // these guards in the same order as the source.
+            let direct = !direct_blocked
+                && ArenaGraph::segment_intersects_box(
+                    start,
+                    end,
+                    obstruction_position,
+                    obstruction_size,
+                );
+            let (alternate_a, alternate_b) = if let Some(alternate) = &self.alternate
+                && (direct_blocked || direct)
+                && !alternate_route_blocked
+            {
+                alternate.hits(obstruction_position, obstruction_size)
+            } else {
+                (false, false)
+            };
+            (false, false, direct, alternate_a, alternate_b)
+        }
+    }
+}
+
+struct AlternateObstructionRoute {
+    orientation: Orientation,
+    node: (Point, Size, Point),
+    adjacent: (Point, Size, Point),
+}
+
+impl AlternateObstructionRoute {
+    fn hits(&self, obstruction_position: Point, obstruction_size: Size) -> (bool, bool) {
+        let intersects = |a: Point, b: Point| {
+            ArenaGraph::segment_intersects_box(a, b, obstruction_position, obstruction_size)
+        };
+        let (mut a_position, mut a_size, mut a_center) = self.node;
+        let (mut b_position, mut b_size, mut b_center) = self.adjacent;
+        if matches!(self.orientation, Orientation::Bottom | Orientation::Right) {
+            std::mem::swap(&mut a_position, &mut b_position);
+            std::mem::swap(&mut a_size, &mut b_size);
+            std::mem::swap(&mut a_center, &mut b_center);
+        }
+        match self.orientation {
+            Orientation::Top | Orientation::Bottom => {
+                let floor = a_position.x.max(b_position.x);
+                let ceiling = (a_position.x + a_size.width).min(b_position.x + b_size.width);
+                let minimum = a_position.x.min(b_position.x);
+                let lower = minimum + (floor - minimum).abs() * 0.5;
+                let lower_blocked = if a_position.x < b_position.x {
+                    intersects(
+                        Point {
+                            x: lower,
+                            y: a_center.y,
+                        },
+                        Point {
+                            x: lower,
+                            y: b_center.y,
+                        },
+                    ) || intersects(
+                        Point {
+                            x: lower,
+                            y: b_center.y,
+                        },
+                        b_center,
+                    )
+                } else if a_position.x > b_position.x {
+                    intersects(
+                        a_center,
+                        Point {
+                            x: lower,
+                            y: a_center.y,
+                        },
+                    ) || intersects(
+                        Point {
+                            x: lower,
+                            y: b_center.y,
+                        },
+                        Point {
+                            x: lower,
+                            y: a_center.y,
+                        },
+                    )
+                } else {
+                    false
+                };
+                let maximum = (a_position.x + a_size.width).max(b_position.x + b_size.width);
+                let upper = maximum - (ceiling - maximum).abs() * 0.5;
+                let upper_blocked = if a_position.x + a_size.width > b_position.x + b_size.width {
+                    intersects(
+                        Point {
+                            x: upper,
+                            y: a_center.y,
+                        },
+                        Point {
+                            x: upper,
+                            y: b_center.y,
+                        },
+                    ) || intersects(
+                        b_center,
+                        Point {
+                            x: upper,
+                            y: b_center.y,
+                        },
+                    )
+                } else if a_position.x + a_size.width < b_position.x + b_size.width {
+                    intersects(
+                        a_center,
+                        Point {
+                            x: upper,
+                            y: a_center.y,
+                        },
+                    ) || intersects(
+                        Point {
+                            x: upper,
+                            y: b_center.y,
+                        },
+                        Point {
+                            x: upper,
+                            y: a_center.y,
+                        },
+                    )
+                } else {
+                    false
+                };
+                (upper_blocked, lower_blocked)
+            }
+            Orientation::Left | Orientation::Right => {
+                let floor = a_position.y.max(b_position.y);
+                let ceiling = (a_position.y + a_size.height).min(b_position.y + b_size.height);
+                let minimum = a_position.y.min(b_position.y);
+                let lower = minimum + (floor - minimum).abs() * 0.5;
+                let lower_blocked = if a_position.y < b_position.y {
+                    intersects(
+                        Point {
+                            x: a_center.x,
+                            y: lower,
+                        },
+                        Point {
+                            x: b_center.x,
+                            y: lower,
+                        },
+                    ) || intersects(
+                        b_center,
+                        Point {
+                            x: b_center.x,
+                            y: lower,
+                        },
+                    )
+                } else if a_position.y > b_position.y {
+                    intersects(
+                        a_center,
+                        Point {
+                            x: a_center.x,
+                            y: lower,
+                        },
+                    ) || intersects(
+                        Point {
+                            x: b_center.x,
+                            y: lower,
+                        },
+                        Point {
+                            x: a_center.x,
+                            y: lower,
+                        },
+                    )
+                } else {
+                    false
+                };
+                let maximum = (a_position.y + a_size.height).max(b_position.y + b_size.height);
+                let upper = maximum - (ceiling - maximum).abs() * 0.5;
+                let upper_blocked = if a_position.y + a_size.height > b_position.y + b_size.height {
+                    intersects(
+                        Point {
+                            x: a_center.x,
+                            y: upper,
+                        },
+                        Point {
+                            x: b_center.x,
+                            y: upper,
+                        },
+                    ) || intersects(
+                        b_center,
+                        Point {
+                            x: b_center.x,
+                            y: upper,
+                        },
+                    )
+                } else if a_position.y + a_size.height < b_position.y + b_size.height {
+                    intersects(
+                        a_center,
+                        Point {
+                            x: a_center.x,
+                            y: upper,
+                        },
+                    ) || intersects(
+                        Point {
+                            x: b_center.x,
+                            y: upper,
+                        },
+                        Point {
+                            x: a_center.x,
+                            y: upper,
+                        },
+                    )
+                } else {
+                    false
+                };
+                (lower_blocked, upper_blocked)
+            }
+            _ => (false, false),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2322,7 +2608,8 @@ impl<T: ScoringScratchElement> Drop for ScoringScratchVec<T> {
 }
 
 #[derive(Clone, Copy)]
-enum ProjectedObstructionSource<'a> {
+enum ObstructionSource<'a> {
+    Owner(&'a OwnerScoreFrame<'a>, NodeId, NodeId),
     Edge,
     Ordered(&'a [ProjectedAdjacent], &'a OrderedObstructionInventory),
     Current,
@@ -2391,12 +2678,66 @@ impl ArenaGraph {
             return (None, obstruction.size);
         }
         if let Some(projected) = obstruction.projection {
-            let geometry = self.sized_projected_box(projected);
+            let geometry = self.detached_obstruction_box(projected);
             return geometry
                 .map(|(position, size)| (Some(position), size))
                 .unwrap_or((None, obstruction.size));
         }
         (obstruction.position, obstruction.size)
+    }
+
+    /// Detached scopes still retain external child slots. Resolve the offset
+    /// from their current positions when the scan reaches the pointer.
+    fn detached_obstruction_box(&self, mut projected: ProjectedAdjacent) -> Option<(Point, Size)> {
+        #[cfg(feature = "diagnostic-traces")]
+        let mirrored = projected;
+        if let Some(owner) = self.nodes[projected.owner.0 as usize].position
+            && let Some(child) = self
+                .transaction_external_container_children
+                .values()
+                .chain(self.transaction_external_aggregate_children.values())
+                .flatten()
+                // Reconcile inserted direct children first and retained the
+                // last entry, including a nil position.
+                .rev()
+                .find(|child| child.tala_id == projected.tala_id)
+                .and_then(|child| child.position)
+        {
+            projected.offset = Point {
+                x: child.x - owner.x,
+                y: child.y - owner.y,
+            };
+        }
+        let geometry = self.sized_projected_box(projected);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            let bits = |(point, size): (Point, Size)| {
+                [
+                    point.x.to_bits(),
+                    point.y.to_bits(),
+                    size.width.to_bits(),
+                    size.height.to_bits(),
+                ]
+            };
+            assert_eq!(
+                geometry.map(bits),
+                self.sized_projected_box(mirrored).map(bits),
+                "detached obstruction {} under {:?}",
+                projected.tala_id,
+                projected.owner,
+            );
+        }
+        geometry
+    }
+
+    fn flat_obstruction_box(&self, projected: ProjectedAdjacent) -> Option<(Point, Size)> {
+        if !projected.cluster_member
+            && self.nodes[projected.owner.0 as usize].tala_id == projected.tala_id
+            && let Some(position) = self.position(projected.owner)
+        {
+            return Some((position, self.active_node_size(projected.owner)));
+        }
+        self.detached_obstruction_box(projected)
     }
 
     pub(super) fn projected_obstruction_same_graph(
@@ -5251,7 +5592,7 @@ impl ArenaGraph {
             edge,
             None,
             projected_endpoints,
-            ProjectedObstructionSource::Edge,
+            ObstructionSource::Edge,
             cluster_endpoint,
             false,
         )
@@ -5264,7 +5605,7 @@ impl ArenaGraph {
         edge: EdgeId,
         cached_obstructions: Option<&[NodeId]>,
         projected_endpoints: Option<ProjectedEndpoints>,
-        projected_obstruction_source: ProjectedObstructionSource<'_>,
+        obstruction_source: ObstructionSource<'_>,
         cluster_endpoint: bool,
         tree_children_restored: bool,
     ) -> f64 {
@@ -5274,7 +5615,7 @@ impl ArenaGraph {
             edge,
             cached_obstructions,
             projected_endpoints,
-            projected_obstruction_source,
+            obstruction_source,
             cluster_endpoint,
             tree_children_restored,
             ScoreContext::none(),
@@ -5544,7 +5885,7 @@ impl ArenaGraph {
         edge: EdgeId,
         cached_obstructions: Option<&[NodeId]>,
         projected_endpoints: Option<ProjectedEndpoints>,
-        projected_obstruction_source: ProjectedObstructionSource<'_>,
+        obstruction_source: ObstructionSource<'_>,
         cluster_endpoint: bool,
         tree_children_restored: bool,
         context: ScoreContext<'_>,
@@ -5556,10 +5897,9 @@ impl ArenaGraph {
             cached_obstructions,
             projected_endpoints,
             None,
-            projected_obstruction_source,
+            obstruction_source,
             cluster_endpoint,
             tree_children_restored,
-            None,
             None,
             None,
             context,
@@ -5611,10 +5951,9 @@ impl ArenaGraph {
         cached_obstructions: Option<&[NodeId]>,
         projected_endpoints: Option<ProjectedEndpoints>,
         route_orientation: Option<Orientation>,
-        projected_obstruction_source: ProjectedObstructionSource<'_>,
+        obstruction_source: ObstructionSource<'_>,
         cluster_endpoint: bool,
         tree_children_restored: bool,
-        owner_operands: Option<(&OwnerScoreFrame<'_>, NodeId, NodeId)>,
         cached_owner_obstructions: Option<(
             &mut Option<SizedOwnerObstructions>,
             Option<(&mut OwnerObstructionSweep, usize, &SizedScoringView)>,
@@ -5892,194 +6231,15 @@ impl ArenaGraph {
                     bounds_bottom,
                 )
         };
-        let alternate_route_hits = |obstruction_position: Point,
-                                    obstruction_size: Size|
-         -> (bool, bool) {
-            let intersects = |a: Point, b: Point| {
-                Self::segment_intersects_box(a, b, obstruction_position, obstruction_size)
-            };
-            let mut a_position = node_position;
-            let mut a_size = node_size;
-            let mut a_center = node_center;
-            let mut b_position = adjacent_position;
-            let mut b_size = adjacent_size;
-            let mut b_center = adjacent_center;
-            if matches!(orientation, Orientation::Bottom | Orientation::Right) {
-                std::mem::swap(&mut a_position, &mut b_position);
-                std::mem::swap(&mut a_size, &mut b_size);
-                std::mem::swap(&mut a_center, &mut b_center);
-            }
-            match orientation {
-                Orientation::Top | Orientation::Bottom => {
-                    let floor = a_position.x.max(b_position.x);
-                    let ceiling = (a_position.x + a_size.width).min(b_position.x + b_size.width);
-                    let minimum = a_position.x.min(b_position.x);
-                    let lower = minimum + (floor - minimum).abs() * 0.5;
-                    let lower_blocked = if a_position.x < b_position.x {
-                        intersects(
-                            Point {
-                                x: lower,
-                                y: a_center.y,
-                            },
-                            Point {
-                                x: lower,
-                                y: b_center.y,
-                            },
-                        ) || intersects(
-                            Point {
-                                x: lower,
-                                y: b_center.y,
-                            },
-                            b_center,
-                        )
-                    } else if a_position.x > b_position.x {
-                        intersects(
-                            a_center,
-                            Point {
-                                x: lower,
-                                y: a_center.y,
-                            },
-                        ) || intersects(
-                            Point {
-                                x: lower,
-                                y: b_center.y,
-                            },
-                            Point {
-                                x: lower,
-                                y: a_center.y,
-                            },
-                        )
-                    } else {
-                        false
-                    };
-                    let maximum = (a_position.x + a_size.width).max(b_position.x + b_size.width);
-                    let upper = maximum - (ceiling - maximum).abs() * 0.5;
-                    let upper_blocked = if a_position.x + a_size.width > b_position.x + b_size.width
-                    {
-                        intersects(
-                            Point {
-                                x: upper,
-                                y: a_center.y,
-                            },
-                            Point {
-                                x: upper,
-                                y: b_center.y,
-                            },
-                        ) || intersects(
-                            b_center,
-                            Point {
-                                x: upper,
-                                y: b_center.y,
-                            },
-                        )
-                    } else if a_position.x + a_size.width < b_position.x + b_size.width {
-                        intersects(
-                            a_center,
-                            Point {
-                                x: upper,
-                                y: a_center.y,
-                            },
-                        ) || intersects(
-                            Point {
-                                x: upper,
-                                y: b_center.y,
-                            },
-                            Point {
-                                x: upper,
-                                y: a_center.y,
-                            },
-                        )
-                    } else {
-                        false
-                    };
-                    (upper_blocked, lower_blocked)
-                }
-                Orientation::Left | Orientation::Right => {
-                    let floor = a_position.y.max(b_position.y);
-                    let ceiling = (a_position.y + a_size.height).min(b_position.y + b_size.height);
-                    let minimum = a_position.y.min(b_position.y);
-                    let lower = minimum + (floor - minimum).abs() * 0.5;
-                    let lower_blocked = if a_position.y < b_position.y {
-                        intersects(
-                            Point {
-                                x: a_center.x,
-                                y: lower,
-                            },
-                            Point {
-                                x: b_center.x,
-                                y: lower,
-                            },
-                        ) || intersects(
-                            b_center,
-                            Point {
-                                x: b_center.x,
-                                y: lower,
-                            },
-                        )
-                    } else if a_position.y > b_position.y {
-                        intersects(
-                            a_center,
-                            Point {
-                                x: a_center.x,
-                                y: lower,
-                            },
-                        ) || intersects(
-                            Point {
-                                x: b_center.x,
-                                y: lower,
-                            },
-                            Point {
-                                x: a_center.x,
-                                y: lower,
-                            },
-                        )
-                    } else {
-                        false
-                    };
-                    let maximum = (a_position.y + a_size.height).max(b_position.y + b_size.height);
-                    let upper = maximum - (ceiling - maximum).abs() * 0.5;
-                    let upper_blocked =
-                        if a_position.y + a_size.height > b_position.y + b_size.height {
-                            intersects(
-                                Point {
-                                    x: a_center.x,
-                                    y: upper,
-                                },
-                                Point {
-                                    x: b_center.x,
-                                    y: upper,
-                                },
-                            ) || intersects(
-                                b_center,
-                                Point {
-                                    x: b_center.x,
-                                    y: upper,
-                                },
-                            )
-                        } else if a_position.y + a_size.height < b_position.y + b_size.height {
-                            intersects(
-                                a_center,
-                                Point {
-                                    x: a_center.x,
-                                    y: upper,
-                                },
-                            ) || intersects(
-                                Point {
-                                    x: b_center.x,
-                                    y: upper,
-                                },
-                                Point {
-                                    x: a_center.x,
-                                    y: upper,
-                                },
-                            )
-                        } else {
-                            false
-                        };
-                    (lower_blocked, upper_blocked)
-                }
-                _ => (false, false),
-            }
+        let obstruction_route = ObstructionRoute {
+            start,
+            end,
+            diagonal,
+            alternate: semi_diagonal.then_some(AlternateObstructionRoute {
+                orientation,
+                node: (node_position, node_size, node_center),
+                adjacent: (adjacent_position, adjacent_size, adjacent_center),
+            }),
         };
         macro_rules! inspect_obstruction_box {
             ($obstruction_position:expr, $obstruction_size:expr) => {{
@@ -6092,65 +6252,15 @@ impl ArenaGraph {
                         || obstruction_position.y + obstruction_size.height < route_top)
                 {
                     (false, false, false, false, false)
-                } else if diagonal {
-                    let corner_a = Point {
-                        x: start.x,
-                        y: end.y,
-                    };
-                    let corner_b = Point {
-                        x: end.x,
-                        y: start.y,
-                    };
-                    (
-                        !corner_a_blocked
-                            && (Self::segment_intersects_box(
-                                start,
-                                corner_a,
-                                obstruction_position,
-                                obstruction_size,
-                            ) || Self::segment_intersects_box(
-                                end,
-                                corner_a,
-                                obstruction_position,
-                                obstruction_size,
-                            )),
-                        !corner_b_blocked
-                            && (Self::segment_intersects_box(
-                                start,
-                                corner_b,
-                                obstruction_position,
-                                obstruction_size,
-                            ) || Self::segment_intersects_box(
-                                end,
-                                corner_b,
-                                obstruction_position,
-                                obstruction_size,
-                            )),
-                        false,
-                        false,
-                        false,
-                    )
                 } else {
-                    // edge_length.go:935-940 only probes the alternate after
-                    // the best route is blocked, and only for semi-diagonals.
-                    // Intersections are pure; keep all item polls outside
-                    // these guards in the same order as the source.
-                    let direct = !direct_blocked
-                        && Self::segment_intersects_box(
-                            start,
-                            end,
-                            obstruction_position,
-                            obstruction_size,
-                        );
-                    let (alternate_a, alternate_b) = if semi_diagonal
-                        && (direct_blocked || direct)
-                        && !alternate_route_blocked
-                    {
-                        alternate_route_hits(obstruction_position, obstruction_size)
-                    } else {
-                        (false, false)
-                    };
-                    (false, false, direct, alternate_a, alternate_b)
+                    obstruction_route.hits(
+                        obstruction_position,
+                        obstruction_size,
+                        corner_a_blocked,
+                        corner_b_blocked,
+                        direct_blocked,
+                        alternate_route_blocked,
+                    )
                 }
             }};
         }
@@ -6174,23 +6284,39 @@ impl ArenaGraph {
                 }
             }};
         }
-        let full_obstruction_inventory = match projected_obstruction_source {
-            ProjectedObstructionSource::Edge => {
-                self.sized_projected_obstruction_sets.get(&(node, edge))
-            }
-            ProjectedObstructionSource::Ordered(_, inventory) => Some(inventory),
-            ProjectedObstructionSource::Current => None,
-        }
-        .filter(|inventory| owner_operands.is_none() && inventory.sets_present);
-        let projected_obstructions_source = match projected_obstruction_source {
-            ProjectedObstructionSource::Edge => self
-                .sized_projected_obstructions
-                .get(&(node, edge))
-                .map(|projections| projections.as_slice()),
-            ProjectedObstructionSource::Ordered(obstructions, _) => Some(obstructions),
-            ProjectedObstructionSource::Current => None,
-        }
-        .filter(|_| owner_operands.is_none());
+        // The owner scan below follows the retained Containers headers, as
+        // Go does. It has no use for the workspace's offset lists.
+        let (owner_operands, projected_obstructions_source, full_obstruction_inventory) =
+            match obstruction_source {
+                ObstructionSource::Owner(frame, node, adjacent) => {
+                    (Some((frame, node, adjacent)), None, None)
+                }
+                ObstructionSource::Edge => {
+                    let inventory = self
+                        .sized_projected_obstruction_sets
+                        .get(&(node, edge))
+                        .filter(|inventory| inventory.sets_present);
+                    // An ordered inventory preserves the complete Go Containers
+                    // walk. Its flat fallback is only used when that walk is absent.
+                    let obstructions = if inventory.is_none()
+                        || crate::internal::trace_env_enabled(
+                            "TALA_TRACE_ROUTE_OBSTRUCTION_INVENTORY",
+                        ) {
+                        self.sized_projected_obstructions
+                            .get(&(node, edge))
+                            .map(|projections| projections.as_slice())
+                    } else {
+                        None
+                    };
+                    (None, obstructions, inventory)
+                }
+                ObstructionSource::Ordered(obstructions, inventory) => (
+                    None,
+                    Some(obstructions),
+                    inventory.sets_present.then_some(inventory),
+                ),
+                ObstructionSource::Current => (None, None, None),
+            };
         // The release route probe consumes Graph.Containers in order.  A
         // projected inventory can be copied through an induced arena in a
         // different sibling order, even though each projected box is right.
@@ -6268,18 +6394,7 @@ impl ArenaGraph {
                     obstructions
                         .iter()
                         .map(|obstruction| {
-                            let live_owner_box = (!obstruction.cluster_member
-                                && self.nodes[obstruction.owner.0 as usize].tala_id
-                                    == obstruction.tala_id)
-                                .then(|| {
-                                    Some((
-                                        self.position(obstruction.owner)?,
-                                        self.active_node_size(obstruction.owner),
-                                    ))
-                                })
-                                .flatten();
-                            let resolved_box =
-                                live_owner_box.or_else(|| self.sized_projected_box(*obstruction));
+                            let resolved_box = self.flat_obstruction_box(*obstruction);
                             (
                                 obstruction.tala_id,
                                 self.nodes[obstruction.owner.0 as usize].tala_id,
@@ -6300,12 +6415,9 @@ impl ArenaGraph {
                 self.nodes[node.0 as usize].tala_id,
                 self.nodes[adjacent.0 as usize].tala_id,
                 edge.0,
-                match (
-                    projected_obstruction_source,
-                    projected_obstructions.is_some()
-                ) {
-                    (ProjectedObstructionSource::Edge, true) => "projected-edge",
-                    (ProjectedObstructionSource::Ordered(..), true) => "projected-ordered",
+                match (obstruction_source, projected_obstructions.is_some()) {
+                    (ObstructionSource::Edge, true) => "projected-edge",
+                    (ObstructionSource::Ordered(..), true) => "projected-ordered",
                     (_, true) => "projected",
                     _ => "current",
                 },
@@ -6895,17 +7007,8 @@ impl ArenaGraph {
             // source-to-owner projection and would apply the ancestor frame a
             // second time.  Retained members and aggregate vessels continue
             // through the full projection resolver below.
-            let live_owner_box = (!projected.cluster_member
-                && self.nodes[projected.owner.0 as usize].tala_id == projected.tala_id)
-                .then(|| {
-                    Some((
-                        self.position(projected.owner)?,
-                        self.active_node_size(projected.owner),
-                    ))
-                })
-                .flatten();
             let Some((obstruction_position, obstruction_size)) =
-                live_owner_box.or_else(|| self.sized_projected_box(projected))
+                self.flat_obstruction_box(projected)
             else {
                 continue;
             };
@@ -8710,6 +8813,193 @@ impl ArenaGraph {
         )
     }
 
+    #[inline]
+    fn sized_owner_replacements(
+        owner_frame: Option<&OwnerScoreFrame<'_>>,
+        node: NodeId,
+        adjacent: NodeId,
+        restored: SizedRestoredEndpoints,
+    ) -> Result<Option<(NodeId, NodeId)>, limits::Error> {
+        let Some(frame) = owner_frame else {
+            return Ok(None);
+        };
+        let resolve = |local: NodeId, original: Option<AbductedNodeRef>| {
+            let canonical = if let Some(original) = original {
+                original.source_node.ok_or_else(|| {
+                    owner_score_error("restored endpoint has no canonical node binding")
+                })?
+            } else {
+                frame.canonical_node(local).map_err(owner_score_error)?
+            };
+            let actual = frame.node(canonical).map_err(owner_score_error)?;
+            if original.is_some_and(|original| original.tala_id != actual.tala_id) {
+                return Err(owner_score_error(
+                    "restored endpoint binding identifies a different node",
+                ));
+            }
+            if actual.cluster.is_some()
+                || actual.sequence.is_some()
+                || frame.owner().topology_node_vessel(canonical).is_some()
+            {
+                return Err(owner_score_error(
+                    "endpoint grouping requires owner vessel scoring",
+                ));
+            }
+            Ok(canonical)
+        };
+        Ok(Some((
+            resolve(node, restored.node)?,
+            resolve(adjacent, restored.adjacent)?,
+        )))
+    }
+
+    // Like prepareNodeEdgeLength, both scoring modes use the same setup.
+    #[inline(never)]
+    fn prepare_sized_edge_length(
+        &self,
+        node: NodeId,
+        active_edges: &[EdgeId],
+        direction_penalty: bool,
+        restore_sequence_endpoints: bool,
+        owner_frame: Option<&OwnerScoreFrame<'_>>,
+        route_owner_frame: Option<&OwnerScoreFrame<'_>>,
+        context: ScoreContext<'_>,
+        reusable: bool,
+        cache_owner_topology: bool,
+        slot: &mut Option<SizedScoringPrepared>,
+    ) -> Result<(), limits::Error> {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(NodeScorePrepare);
+        let preparation_polls = std::cell::Cell::new(0);
+        let preparation_context = if reusable {
+            context.counted(&preparation_polls)
+        } else {
+            context
+        };
+        let restored_endpoints = self.sized_restored_endpoints_with_owner_frame_checked(
+            node,
+            active_edges,
+            restore_sequence_endpoints,
+            owner_frame,
+            preparation_context,
+        )?;
+        // This second projection only supplies canonical route operands for the
+        // adapter. prepareNodeEdgeLength has one replacement scan, charged
+        // above; repeating its polls here would add a second source preparation.
+        let route_restored_endpoints = route_owner_frame
+            .map(|frame| {
+                self.sized_restored_endpoints_with_owner_frame_checked(
+                    node,
+                    active_edges,
+                    restore_sequence_endpoints,
+                    Some(frame),
+                    ScoreContext::none(),
+                )
+            })
+            .transpose()?;
+        let restored_endpoint = |edge_index| {
+            restored_endpoints
+                .as_deref()
+                .and_then(|endpoints| endpoints.get(edge_index))
+                .copied()
+                .unwrap_or_default()
+        };
+        let (desired, factor, _use_recovered_unset_scoring) =
+            if let Some(frame) = owner_frame.or(route_owner_frame) {
+                self.sized_edge_length_owner_direction_checked(
+                    node,
+                    active_edges,
+                    restored_endpoints.as_deref(),
+                    direction_penalty,
+                    frame,
+                    preparation_context,
+                )?
+            } else {
+                self.sized_edge_length_direction_with_identity_checked(
+                    node,
+                    active_edges,
+                    restored_endpoints.as_deref(),
+                    direction_penalty,
+                    preparation_context,
+                    route_owner_frame,
+                )?
+            };
+        // Node degree is small, while BTreeMap allocates one node per unique
+        // replacement pair on every candidate score. A compact insertion-
+        // ordered counter has the same lookup semantics and no allocation at
+        // all for the common no-label path.
+        let mut edge_label_counts = Vec::<((i64, i64), usize)>::new();
+        for (edge_index, edge_id) in active_edges.iter().copied().enumerate() {
+            score_interval!(
+                preparation_context,
+                self,
+                "node-prepare-label-edge",
+                Some(node),
+                edge_index
+            )?;
+            let edge = &self.edge_records[edge_id.0 as usize];
+            // Full-owner preparation counts actual Label pointers. The
+            // route-only adapter keeps its workspace metadata contract.
+            let label_edge = if let Some(frame) = owner_frame {
+                frame
+                    .edge(frame.canonical_edge(edge_id).map_err(owner_score_error)?)
+                    .map_err(owner_score_error)?
+            } else {
+                edge
+            };
+            if label_edge.label.is_none() {
+                continue;
+            }
+            let adjacent = self.active_adjacent(node, edge_id);
+            let restored = restored_endpoint(edge_index);
+            let owner_pair = Self::sized_owner_replacements(owner_frame, node, adjacent, restored)?;
+            let node_replacement_id = restored
+                .node
+                .map(|projected| projected.tala_id)
+                .unwrap_or(self.nodes[node.0 as usize].tala_id);
+            let adjacent_replacement_id = restored
+                .adjacent
+                .map(|projected| projected.tala_id)
+                .unwrap_or(self.nodes[adjacent.0 as usize].tala_id);
+            let (node_replacement_id, adjacent_replacement_id) =
+                if let Some((left, right)) = owner_pair {
+                    let frame = owner_frame.expect("owner pair retains frame");
+                    (
+                        frame.node(left).map_err(owner_score_error)?.tala_id,
+                        frame.node(right).map_err(owner_score_error)?.tala_id,
+                    )
+                } else {
+                    (node_replacement_id, adjacent_replacement_id)
+                };
+            let key = (node_replacement_id, adjacent_replacement_id);
+            if let Some((_, count)) = edge_label_counts
+                .iter_mut()
+                .find(|(candidate, _)| *candidate == key)
+            {
+                *count += 1;
+            } else {
+                edge_label_counts.push((key, 1));
+            }
+        }
+
+        *slot = Some(SizedScoringPrepared {
+            restored_endpoints,
+            route_restored_endpoints,
+            desired,
+            factor,
+            edge_label_counts,
+            checks: preparation_polls.get(),
+            owner_terms: Vec::new(),
+            route_outer_direction: Vec::new(),
+            owner_obstructions: if cache_owner_topology {
+                (0..active_edges.len()).map(|_| None).collect()
+            } else {
+                Vec::new()
+            },
+        });
+        Ok(())
+    }
+
     fn sized_edge_length_with_cache_mode_materialized_flow_mode<const CAPTURE: bool>(
         &self,
         node: NodeId,
@@ -8848,41 +9138,6 @@ impl ArenaGraph {
                 );
             }
         }
-        let owner_replacements = |adjacent: NodeId,
-                                  restored: SizedRestoredEndpoints|
-         -> Result<Option<(NodeId, NodeId)>, limits::Error> {
-            let Some(frame) = owner_frame else {
-                return Ok(None);
-            };
-            let resolve = |local: NodeId, original: Option<AbductedNodeRef>| {
-                let canonical = if let Some(original) = original {
-                    original.source_node.ok_or_else(|| {
-                        owner_score_error("restored endpoint has no canonical node binding")
-                    })?
-                } else {
-                    frame.canonical_node(local).map_err(owner_score_error)?
-                };
-                let actual = frame.node(canonical).map_err(owner_score_error)?;
-                if original.is_some_and(|original| original.tala_id != actual.tala_id) {
-                    return Err(owner_score_error(
-                        "restored endpoint binding identifies a different node",
-                    ));
-                }
-                if actual.cluster.is_some()
-                    || actual.sequence.is_some()
-                    || frame.owner().topology_node_vessel(canonical).is_some()
-                {
-                    return Err(owner_score_error(
-                        "endpoint grouping requires owner vessel scoring",
-                    ));
-                }
-                Ok(canonical)
-            };
-            Ok(Some((
-                resolve(node, restored.node)?,
-                resolve(adjacent, restored.adjacent)?,
-            )))
-        };
         if let Some(prepared) = slot.as_ref() {
             for _index in 0..prepared.checks {
                 score_poll!(
@@ -8894,135 +9149,18 @@ impl ArenaGraph {
                 )?;
             }
         } else {
-            #[cfg(feature = "diagnostic-traces")]
-            crate::internal::call_counts::count!(NodeScorePrepare);
-            let preparation_polls = std::cell::Cell::new(0);
-            let preparation_context = if reusable {
-                context.counted(&preparation_polls)
-            } else {
-                context
-            };
-            let restored_endpoints = self.sized_restored_endpoints_with_owner_frame_checked(
+            self.prepare_sized_edge_length(
                 node,
                 active_edges,
+                direction_penalty,
                 restore_sequence_endpoints,
                 owner_frame,
-                preparation_context,
+                route_owner_frame,
+                context,
+                reusable,
+                cache_owner_topology,
+                slot,
             )?;
-            // This second projection only supplies canonical route operands for the
-            // adapter. prepareNodeEdgeLength has one replacement scan, charged
-            // above; repeating its polls here would add a second source preparation.
-            let route_restored_endpoints = route_owner_frame
-                .map(|frame| {
-                    self.sized_restored_endpoints_with_owner_frame_checked(
-                        node,
-                        active_edges,
-                        restore_sequence_endpoints,
-                        Some(frame),
-                        ScoreContext::none(),
-                    )
-                })
-                .transpose()?;
-            let restored_endpoint = |edge_index| {
-                restored_endpoints
-                    .as_deref()
-                    .and_then(|endpoints| endpoints.get(edge_index))
-                    .copied()
-                    .unwrap_or_default()
-            };
-            let (desired, factor, _use_recovered_unset_scoring) =
-                if let Some(frame) = receiver_frame {
-                    self.sized_edge_length_owner_direction_checked(
-                        node,
-                        active_edges,
-                        restored_endpoints.as_deref(),
-                        direction_penalty,
-                        frame,
-                        preparation_context,
-                    )?
-                } else {
-                    self.sized_edge_length_direction_with_identity_checked(
-                        node,
-                        active_edges,
-                        restored_endpoints.as_deref(),
-                        direction_penalty,
-                        preparation_context,
-                        route_owner_frame,
-                    )?
-                };
-            // Node degree is small, while BTreeMap allocates one node per unique
-            // replacement pair on every candidate score. A compact insertion-
-            // ordered counter has the same lookup semantics and no allocation at
-            // all for the common no-label path.
-            let mut edge_label_counts = Vec::<((i64, i64), usize)>::new();
-            for (edge_index, edge_id) in active_edges.iter().copied().enumerate() {
-                score_interval!(
-                    preparation_context,
-                    self,
-                    "node-prepare-label-edge",
-                    Some(node),
-                    edge_index
-                )?;
-                let edge = &self.edge_records[edge_id.0 as usize];
-                // Full-owner preparation counts actual Label pointers. The
-                // route-only adapter keeps its workspace metadata contract.
-                let label_edge = if let Some(frame) = owner_frame {
-                    frame
-                        .edge(frame.canonical_edge(edge_id).map_err(owner_score_error)?)
-                        .map_err(owner_score_error)?
-                } else {
-                    edge
-                };
-                if label_edge.label.is_none() {
-                    continue;
-                }
-                let adjacent = self.active_adjacent(node, edge_id);
-                let restored = restored_endpoint(edge_index);
-                let owner_pair = owner_replacements(adjacent, restored)?;
-                let node_replacement_id = restored
-                    .node
-                    .map(|projected| projected.tala_id)
-                    .unwrap_or(self.nodes[node.0 as usize].tala_id);
-                let adjacent_replacement_id = restored
-                    .adjacent
-                    .map(|projected| projected.tala_id)
-                    .unwrap_or(self.nodes[adjacent.0 as usize].tala_id);
-                let (node_replacement_id, adjacent_replacement_id) =
-                    if let Some((left, right)) = owner_pair {
-                        let frame = owner_frame.expect("owner pair retains frame");
-                        (
-                            frame.node(left).map_err(owner_score_error)?.tala_id,
-                            frame.node(right).map_err(owner_score_error)?.tala_id,
-                        )
-                    } else {
-                        (node_replacement_id, adjacent_replacement_id)
-                    };
-                let key = (node_replacement_id, adjacent_replacement_id);
-                if let Some((_, count)) = edge_label_counts
-                    .iter_mut()
-                    .find(|(candidate, _)| *candidate == key)
-                {
-                    *count += 1;
-                } else {
-                    edge_label_counts.push((key, 1));
-                }
-            }
-
-            *slot = Some(SizedScoringPrepared {
-                restored_endpoints,
-                route_restored_endpoints,
-                desired,
-                factor,
-                edge_label_counts,
-                checks: preparation_polls.get(),
-                owner_terms: Vec::new(),
-                route_outer_direction: Vec::new(),
-                owner_obstructions: if cache_owner_topology {
-                    (0..active_edges.len()).map(|_| None).collect()
-                } else {
-                    Vec::new()
-                },
-            });
         }
         let prepared = slot.as_mut().expect("successful sized scorer preparation");
         let restored_endpoints = &prepared.restored_endpoints;
@@ -9182,7 +9320,7 @@ impl ArenaGraph {
                 adjacent
             };
             let restored = restored_endpoint(edge_index);
-            let owner_pair = owner_replacements(adjacent, restored)?;
+            let owner_pair = Self::sized_owner_replacements(owner_frame, node, adjacent, restored)?;
             let route_owner_pair = if let Some((_, frame, term)) = term {
                 Some((frame, term.left, term.right))
             } else if let Some(frame) = route_owner_frame {
@@ -9710,7 +9848,10 @@ impl ArenaGraph {
                         (adjacent_box.0, adjacent_box.1, adjacent_replacement_id),
                     )),
                     route_orientation,
-                    if let Some((index, reversed)) = restored_endpoint(edge_index).abduction {
+                    if let Some((frame, node, adjacent)) = route_owner_pair {
+                        ObstructionSource::Owner(frame, node, adjacent)
+                    } else if let Some((index, reversed)) = restored_endpoint(edge_index).abduction
+                    {
                         let abduction = &self.sized_edge_abductions[index];
                         let (recorded_obstructions, recorded_sets) = if reversed {
                             (
@@ -9731,17 +9872,9 @@ impl ArenaGraph {
                         // scope, so an empty projected slice must not stand in
                         // for that live walk (it would test no obstruction).
                         if recorded_obstructions.is_empty() && !recorded_sets.sets_present {
-                            ProjectedObstructionSource::Current
-                        } else if reversed {
-                            ProjectedObstructionSource::Ordered(
-                                abduction.obstructions_to_from.as_slice(),
-                                &abduction.obstruction_sets_to_from,
-                            )
+                            ObstructionSource::Current
                         } else {
-                            ProjectedObstructionSource::Ordered(
-                                abduction.obstructions_from_to.as_slice(),
-                                &abduction.obstruction_sets_from_to,
-                            )
+                            ObstructionSource::Ordered(recorded_obstructions, recorded_sets)
                         }
                     } else {
                         // AddCluster/AddSequence records the projected
@@ -9751,14 +9884,13 @@ impl ArenaGraph {
                         // Graph.Containers walk (this is material for nested
                         // ordinary containers such as container_escape).
                         if !self.sized_edge_abductions.is_empty() {
-                            ProjectedObstructionSource::Edge
+                            ObstructionSource::Edge
                         } else {
-                            ProjectedObstructionSource::Current
+                            ObstructionSource::Current
                         }
                     },
                     cluster_endpoint,
                     tree_children_restored,
-                    route_owner_pair,
                     if cache_owner_topology {
                         owner_obstructions.get_mut(edge_index).map(|slot| {
                             (
@@ -12256,6 +12388,7 @@ impl ArenaGraph {
             adjacent,
             context,
             &mut frame.matched,
+            true,
             if tables {
                 SymmetryScanTables::Workspace(workspace)
             } else {
@@ -12359,8 +12492,8 @@ impl ArenaGraph {
 
     fn symmetry_neighbor_is_mirrored(
         &self,
-        first: SymmetryNeighbor,
-        second: SymmetryNeighbor,
+        first: &SymmetryNeighbor,
+        second: &SymmetryNeighbor,
         x_axis: bool,
         axis: f64,
     ) -> bool {
@@ -12483,17 +12616,16 @@ impl ArenaGraph {
         neighbors: &[SymmetryNeighbor],
         context: ScoreContext<'_>,
     ) -> Result<(f64, ScoringScratchVec<bool>), limits::Error> {
-        let mut matched = Vec::new();
+        let mut matched = ScoringScratchVec::<bool>::take();
         let score = self.symmetry_pair_score_into::<CAPTURE>(
             center,
             neighbors,
             context,
-            &mut matched,
+            &mut matched.0,
+            false,
             SymmetryScanTables::None,
         )?;
-        let mut scratch = ScoringScratchVec::<bool>::take();
-        scratch.0 = matched;
-        Ok((score, scratch))
+        Ok((score, matched))
     }
 
     /// symmetry.go symmetryScoreInto: writes the match state into `matched`.
@@ -12506,6 +12638,7 @@ impl ArenaGraph {
         neighbors: &[SymmetryNeighbor],
         context: ScoreContext<'_>,
         matched: &mut Vec<bool>,
+        unique_neighbors: bool,
         tables: SymmetryScanTables<'_>,
     ) -> Result<f64, limits::Error> {
         score_poll!(
@@ -12519,6 +12652,17 @@ impl ArenaGraph {
         matched.resize(neighbors.len(), false);
         if neighbors.len() < 2 {
             return Ok(0.0);
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if unique_neighbors && crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
+            for (index, neighbor) in neighbors.iter().enumerate() {
+                assert!(
+                    neighbors[..index]
+                        .iter()
+                        .all(|earlier| earlier.identity != neighbor.identity),
+                    "symmetry frame contains a duplicate neighbor"
+                );
+            }
         }
         let center_size = center.size;
         let mut score = 0.0;
@@ -12542,16 +12686,19 @@ impl ArenaGraph {
                 continue;
             }
             let first_area = first.size.width * first.size.height;
-            let mut best: Option<(&SymmetryNeighbor, f64)> = None;
-            for (second_index, second) in neighbors[index + 1..].iter().enumerate() {
+            let mut best = None;
+            let next = index + 1;
+            for (offset, (second, &second_matched)) in
+                neighbors[next..].iter().zip(&matched[next..]).enumerate()
+            {
                 score_interval!(
                     context,
                     self,
                     "symmetry-pair-second",
                     Some(center.owner),
-                    second_index
+                    offset
                 )?;
-                if matched[index + 1 + second_index] {
+                if second_matched {
                     continue;
                 }
                 // TALA's computeSymmetryScore only compares neighbors that
@@ -12574,7 +12721,7 @@ impl ArenaGraph {
                     } else {
                         center_position.y + center_size.height * 0.5
                     };
-                    if self.symmetry_neighbor_is_mirrored(*first, *second, x_axis, axis) {
+                    if self.symmetry_neighbor_is_mirrored(first, second, x_axis, axis) {
                         let first_overlaps = if x_axis {
                             center_position.y <= first.positioned().y + first.size.height
                                 && first.positioned().y <= center_position.y + center_size.height
@@ -12652,18 +12799,27 @@ impl ArenaGraph {
                         continue;
                     }
                     if best.is_none_or(|(_, current)| pair_score > current) {
-                        best = Some((second, pair_score));
+                        best = Some((next + offset, pair_score));
                         if pair_score == 2.0 {
                             break;
                         }
                     }
                 }
             }
-            if let Some((second, pair_score)) = best {
-                // Preserve identity-set semantics when a helper receives duplicates.
-                for (flag, neighbor) in matched.iter_mut().zip(neighbors) {
-                    if neighbor.identity == first.identity || neighbor.identity == second.identity {
-                        *flag = true;
+            if let Some((second_index, pair_score)) = best {
+                if unique_neighbors {
+                    // Like Go's deduped frame, each matched identity occupies one slot.
+                    matched[index] = true;
+                    matched[second_index] = true;
+                } else {
+                    let second = &neighbors[second_index];
+                    // Standalone callers can supply multiple records for one identity.
+                    for (flag, neighbor) in matched.iter_mut().zip(neighbors) {
+                        if neighbor.identity == first.identity
+                            || neighbor.identity == second.identity
+                        {
+                            *flag = true;
+                        }
                     }
                 }
                 score += pair_score;
@@ -12852,7 +13008,7 @@ impl ArenaGraph {
             // maxScore and therefore normalizes the container's direct
             // symmetry reward.
             if !self.has_sized_edge_abductions() {
-                let mut child_nodes = Vec::new();
+                let child_nodes = &mut frame.children;
                 for (child_index, child) in self
                     .containers
                     .get(&Some(node))
@@ -12930,7 +13086,7 @@ impl ArenaGraph {
                     seen.push(identity);
                     child_nodes.push(active_child);
                 }
-                for (child_index, active_child) in child_nodes.into_iter().enumerate() {
+                for (child_index, active_child) in child_nodes.iter().copied().enumerate() {
                     score_interval!(
                         context,
                         self,
@@ -12963,7 +13119,7 @@ impl ArenaGraph {
                     max_score += 1;
                 }
             }
-            let mut original_children = Vec::new();
+            let original_children = &mut frame.original_children;
             if self.has_sized_edge_abductions() {
                 for (index, abduction) in self.sized_edge_abductions.iter().enumerate() {
                     score_interval!(
@@ -13005,7 +13161,7 @@ impl ArenaGraph {
                         }),
                 );
             }
-            for (child_index, original_child) in original_children.into_iter().enumerate() {
+            for (child_index, original_child) in original_children.iter().copied().enumerate() {
                 let Some(original_child) = self.abducted_symmetry_neighbor(original_child) else {
                     continue;
                 };
@@ -13213,6 +13369,7 @@ impl ArenaGraph {
             adjacent,
             context,
             &mut frame.matched,
+            true,
             if tables {
                 SymmetryScanTables::Workspace(workspace)
             } else {
@@ -13416,11 +13573,109 @@ mod ordered_obstruction_contract_tests {
             edge,
             None,
             None,
-            ProjectedObstructionSource::Edge,
+            ObstructionSource::Edge,
             false,
             false,
             ScoreContext::new(context),
         )
+    }
+
+    #[test]
+    fn detached_obstruction_scans_follow_child_through_refit_and_rollback() {
+        let (mut graph, carrier, target, edge) = route_graph();
+        let carrier_id = graph.nodes[carrier.0 as usize].tala_id;
+        let mut child = graph.nodes[carrier.0 as usize].clone();
+        child.tala_id = 99;
+        let blocked = Point { x: 100.0, y: 0.0 };
+        child.position = Some(blocked);
+        graph
+            .transaction_external_container_children
+            .insert(carrier_id, vec![child]);
+        graph.set_turn_cost(100.0);
+        let projection = ProjectedAdjacent {
+            owner: carrier,
+            tala_id: 99,
+            container_tala_id: Some(carrier_id),
+            offset: blocked,
+            size: Size {
+                width: 10.0,
+                height: 10.0,
+            },
+            cluster_member: false,
+        };
+        graph
+            .sized_projected_obstructions
+            .insert((carrier, edge), vec![projection].into());
+        let mut item = pointer(
+            Some(NodeId(21)),
+            Some(NodeId(20)),
+            AbductionNodeLocation::Local(carrier),
+        );
+        item.position = Some(blocked);
+        item.projection = Some(projection);
+        item.same_graph_as_replacement = true;
+        let key = (carrier, edge);
+        graph.sized_projected_obstruction_sets.insert(
+            key,
+            OrderedObstructionInventory {
+                sets_present: true,
+                sets: vec![ProjectedObstructionSet {
+                    source_container: Some(NodeId(20)),
+                    container_tala_id: Some(carrier_id),
+                    items: Some(vec![item]),
+                }]
+                .into(),
+                ..Default::default()
+            },
+        );
+
+        let check = |graph: &mut ArenaGraph, expected| {
+            let ordered = &graph.sized_projected_obstruction_sets[&key].sets[0]
+                .items
+                .as_ref()
+                .unwrap()[0];
+            assert_eq!(graph.projected_obstruction_box(ordered).0, Some(expected));
+            let context = PollContext {
+                polls: Cell::new(0),
+                cancel_at: None,
+            };
+            let ordered_score = route(graph, carrier, target, edge, &context).unwrap();
+            let component_inventory = graph.sized_projected_obstruction_sets.remove(&key).unwrap();
+            assert_eq!(
+                graph
+                    .flat_obstruction_box(graph.sized_projected_obstructions[&key][0])
+                    .unwrap()
+                    .0,
+                expected
+            );
+            assert_eq!(
+                route(graph, carrier, target, edge, &context).unwrap(),
+                ordered_score
+            );
+            graph
+                .sized_projected_obstruction_sets
+                .insert(key, component_inventory);
+            ordered_score
+        };
+        let blocked_score = check(&mut graph, blocked);
+        let before = graph.trial_geometry_snapshot();
+
+        let clear = Point { x: 100.0, y: 90.0 };
+        graph
+            .transaction_external_container_children
+            .get_mut(&carrier_id)
+            .unwrap()[0]
+            .position = Some(clear);
+        graph.reconcile_projected_offsets_from_external_children();
+        let clear_score = check(&mut graph, clear);
+        assert!(blocked_score > clear_score);
+
+        let delta = Point { x: 15.0, y: 0.0 };
+        graph.set_position(carrier, delta);
+        graph.adjust_projected_offsets_for_refit(carrier, delta);
+        assert_eq!(check(&mut graph, clear), clear_score);
+        graph.restore_trial_geometry_snapshot(before);
+        assert_eq!(check(&mut graph, blocked), blocked_score);
     }
 
     #[test]
@@ -13651,7 +13906,6 @@ mod ordered_obstruction_contract_tests {
                     items: Some(vec![item]),
                 }]
                 .into(),
-                projection_index: Default::default(),
             },
         );
         let (mut component, _) = owner.induced_placement_subgraph(&[a, b]);
@@ -15215,10 +15469,9 @@ mod borrowed_owner_route_tests {
             None,
             None,
             None,
-            ProjectedObstructionSource::Current,
+            ObstructionSource::Owner(&frame, mapping[0], mapping[1]),
             false,
             false,
-            Some((&frame, mapping[0], mapping[1])),
             None,
             None,
             ScoreContext::new(context),

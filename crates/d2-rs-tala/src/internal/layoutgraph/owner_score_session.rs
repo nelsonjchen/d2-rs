@@ -908,10 +908,13 @@ impl Drop for OwnerCandidateMovement<'_, '_> {
                         .owner
                         .restore_owner_node_point(node, snapshot)
                         .expect("captured owner point scope");
+                    *self.session.owner.nodes.point_and_origin_mut(node).1 = saved.origin;
                 } else {
-                    self.session.owner.nodes[node.0 as usize].position = saved.position;
+                    self.session.owner.nodes.edit_position(node, |record| {
+                        record.position = saved.position;
+                        record.rect.origin = saved.origin;
+                    });
                 }
-                self.session.owner.nodes[node.0 as usize].rect.origin = saved.origin;
                 if let Some(view) = &mut self.scoring_view {
                     view.publish(self.session.owner, index, node, saved.position);
                 }
@@ -1954,7 +1957,8 @@ impl<'a> OwnerScoreSession<'a> {
         // compaction.go moves each root with its descendants; it does not
         // call positionContainerChildren/SyncNestedGeometry again. Preserve
         // the current offsets, including a child moved by an optimizer trial.
-        for local in workspace.graph_node_order() {
+        let order = workspace.graph_node_order_cow();
+        for &local in order.iter() {
             let canonical = self.canonical_node(local)?;
             let target = workspace
                 .position(local)
@@ -4746,7 +4750,7 @@ mod tests {
             vec![EdgeId(1), EdgeId(0)],
         );
         let mut workspace = owner.clone();
-        workspace.nodes = vec![
+        *workspace.nodes = vec![
             owner.nodes[leaf.0 as usize].clone(),
             owner.nodes[c.0 as usize].clone(),
         ];

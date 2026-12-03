@@ -196,7 +196,7 @@ fn candidates(
             || pa.y + sa.height + 500. < pb.y)
     };
     let mut invalid = vec![false; nodes.len()];
-    let mut sweep = Vec::new();
+    let mut sweep = Vec::with_capacity(nodes.len());
     let mut dirty_count = 0;
     for (i, &bounds) in geometry.iter().enumerate() {
         guard.step()?;
@@ -259,25 +259,25 @@ fn candidates(
             }
         });
         let mut active = Vec::<usize>::new();
-        // The pruned active list is rebuilt into a reused buffer.
-        let mut kept = Vec::<usize>::new();
         for i in sweep {
             guard.step()?;
-            kept.clear();
-            for j in active.drain(..) {
+            let mut kept = 0;
+            for index in 0..active.len() {
                 guard.step()?;
+                let j = active[index];
                 let (p, s) = geometry[j];
                 if p.expect(NIL).x + s.width + 500. < geometry[i].0.expect(NIL).x {
                     continue;
                 }
-                kept.push(j);
+                active[kept] = j;
+                kept += 1;
                 if !interacts_at(j, i) || (dirty_only && !dirty[j] && !dirty[i]) {
                     continue;
                 }
                 add(j, i)?
             }
-            kept.push(i);
-            std::mem::swap(&mut active, &mut kept);
+            active.truncate(kept);
+            active.push(i);
         }
         if invalid.iter().any(|&v| v) {
             for i in 0..nodes.len() {
@@ -300,26 +300,33 @@ fn candidates(
     guard.finish()?;
     Ok(result)
 }
-fn descendants(
+#[derive(Default)]
+struct ExceptionScratch {
+    seen: crate::internal::IdHashSet<PackingNodeRef>,
+    stack: Vec<PackingNodeRef>,
+    nodes: Vec<PackingNodeRef>,
+}
+
+fn append_descendants(
     graph: &ArenaGraph,
     root: PackingNodeRef,
+    scratch: &mut ExceptionScratch,
     guard: &mut limits::WorkGuard<'_>,
-) -> Result<BTreeSet<PackingNodeRef>, limits::Error> {
+) -> Result<(), limits::Error> {
     // Source descendant walks retain raw member pointers. Projecting a
     // member back to its vessel collapses distinct objects into the root,
     // skips emitted descendants and undercharges the real traversal.
-    let mut seen = BTreeSet::from([root]);
-    let mut stack = Vec::new();
-    let mut output = Vec::new();
+    scratch.seen.clear();
+    scratch.seen.insert(root);
     let push = |parent: PackingNodeRef,
-                stack: &mut Vec<Option<PackingNodeRef>>,
+                stack: &mut Vec<PackingNodeRef>,
                 guard: &mut limits::WorkGuard<'_>|
      -> Result<(), limits::Error> {
         for (i, group) in graph.sequences.iter().enumerate() {
             if graph.packing_vessel(false, i) == parent {
                 for &n in group.members.iter().rev() {
                     guard.step()?;
-                    stack.push(Some(PackingNodeRef::Node(n)));
+                    stack.push(PackingNodeRef::Node(n));
                 }
             }
         }
@@ -327,7 +334,7 @@ fn descendants(
             if graph.packing_vessel(true, i) == parent {
                 for &n in group.members.iter().rev() {
                     guard.step()?;
-                    stack.push(Some(PackingNodeRef::Node(n)));
+                    stack.push(PackingNodeRef::Node(n));
                 }
             }
         }
@@ -341,29 +348,27 @@ fn descendants(
                     .rev()
                 {
                     guard.step()?;
-                    stack.push(Some(PackingNodeRef::Node(n)));
+                    stack.push(PackingNodeRef::Node(n));
                 }
             }
         }
         Ok(())
     };
-    push(root, &mut stack, guard)?;
-    while let Some(n) = stack.pop() {
+    push(root, &mut scratch.stack, guard)?;
+    let start = scratch.nodes.len();
+    while let Some(n) = scratch.stack.pop() {
         guard.step()?;
-        let Some(n) = n else { continue };
-        if !seen.insert(n) {
+        if !scratch.seen.insert(n) {
             continue;
         }
-        output.push(n);
-        push(n, &mut stack, guard)?;
+        scratch.nodes.push(n);
+        push(n, &mut scratch.stack, guard)?;
     }
-    let mut result = BTreeSet::new();
-    for n in output {
+    // Charge the retained entries after the walk, as the legacy set insertion did.
+    for _ in start..scratch.nodes.len() {
         guard.step()?;
-        result.insert(n);
     }
-    guard.finish()?;
-    Ok(result)
+    guard.finish()
 }
 fn exceptions(
     graph: &ArenaGraph,
@@ -382,7 +387,9 @@ fn exceptions(
             .any(|(i, _)| graph.packing_vessel(true, i) == node);
     let is_container = physical(node).is_some_and(|n| graph.nodes[n.0 as usize].is_container);
     let mut result = if is_container || is_vessel {
-        descendants(graph, node, guard)?
+        let mut scratch = ExceptionScratch::default();
+        append_descendants(graph, node, &mut scratch, guard)?;
+        scratch.nodes.into_iter().collect()
     } else {
         BTreeSet::new()
     };
@@ -418,16 +425,16 @@ fn exceptions(
     }
     Ok(result)
 }
-/// exceptions() as a sorted list in `out`, with the same work units: the
+/// exceptions() as a sorted list in scratch, with the same work units: the
 /// descendant walk and ancestry walk are those of exceptions(), and each
 /// retained exception is charged as its set insertion was.
 fn exception_list(
     graph: &ArenaGraph,
     node: PackingNodeRef,
-    out: &mut Vec<PackingNodeRef>,
+    scratch: &mut ExceptionScratch,
     guard: &mut limits::WorkGuard<'_>,
 ) -> Result<(), limits::Error> {
-    out.clear();
+    scratch.nodes.clear();
     let is_vessel = graph
         .sequences
         .iter()
@@ -440,39 +447,39 @@ fn exception_list(
             .any(|(i, _)| graph.packing_vessel(true, i) == node);
     let is_container = physical(node).is_some_and(|n| graph.nodes[n.0 as usize].is_container);
     if is_container || is_vessel {
-        out.extend(descendants(graph, node, guard)?);
+        append_descendants(graph, node, scratch, guard)?;
     }
     let needs = graph.packing_raw_container(node).is_some()
         || raw_group(graph, node, OwnerGroupKind::Cluster)
         || raw_group(graph, node, OwnerGroupKind::Sequence);
     if needs {
-        let mut seen = BTreeSet::new();
+        scratch.seen.clear();
         let mut current = Some(node);
-        let start = out.len();
+        let start = scratch.nodes.len();
         while let Some(n) = current {
             guard.step()?;
-            if !seen.insert(n) {
+            if !scratch.seen.insert(n) {
                 return Err(limits::Error::Invalid(
                     "layout invariant violated: cycle in transaction ancestry".into(),
                 ));
             }
-            if seen.len() > 10000 {
+            if scratch.seen.len() > 10000 {
                 return Err(limits::Error::Invalid(
                     "layout invariant violated: transaction ancestry exceeds node limit".into(),
                 ));
             }
             if n != node {
-                out.push(n)
+                scratch.nodes.push(n)
             }
             current = parent(graph, n, false);
         }
         guard.finish()?;
-        for _ in start..out.len() {
+        for _ in start..scratch.nodes.len() {
             guard.step()?;
         }
-        out.sort_unstable();
-        out.dedup();
     }
+    scratch.nodes.sort_unstable();
+    scratch.nodes.dedup();
     Ok(())
 }
 fn delta(
@@ -776,7 +783,7 @@ impl CommitState {
             operation_context,
             guard,
         )?;
-        let mut except = Vec::new();
+        let mut except = ExceptionScratch::default();
         for (i, &n) in nodes.iter().enumerate() {
             if lists[i].is_empty() {
                 continue;
@@ -794,7 +801,8 @@ impl CommitState {
             for &j in &lists[i] {
                 guard.step()?;
                 let other = nodes[j];
-                if overlaps.contains(&pair(graph, n, other)) || except.binary_search(&other).is_ok()
+                if overlaps.contains(&pair(graph, n, other))
+                    || except.nodes.binary_search(&other).is_ok()
                 {
                     continue;
                 }

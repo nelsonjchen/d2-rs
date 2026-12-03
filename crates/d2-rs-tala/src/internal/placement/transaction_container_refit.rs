@@ -55,6 +55,7 @@ impl ArenaGraph {
             width: high.x - low.x,
             height: high.y - low.y,
         };
+        self.trial_geometry_writes.record_node(container);
         self.nodes[container.0 as usize].rect.size =
             self.shape_dimensions_to_fit(container, content, padding);
         let inside = self

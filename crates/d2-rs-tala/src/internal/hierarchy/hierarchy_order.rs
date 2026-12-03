@@ -351,39 +351,9 @@ impl ArenaGraph {
     }
 
     /// `container_node_order(scope)` written into `out` (cleared first), so
-    /// a loop over containers reuses one buffer. Without an aggregate vessel
-    /// replacing members of `scope`, the retained slice is read in place.
+    /// a loop over containers reuses one buffer.
     pub(super) fn container_node_order_into(&self, scope: Option<NodeId>, out: &mut Vec<NodeId>) {
         out.clear();
-        let aggregate = crate::internal::trace_env_enabled("TALA_TRACE_CONTAINER_ORDER")
-            || self
-                .sequences
-                .iter()
-                .any(|sequence| self.container_order_absorbs_sequence(sequence, scope))
-            || self
-                .clusters
-                .iter()
-                .any(|cluster| self.container_order_absorbs_cluster(cluster, scope));
-        if aggregate {
-            out.extend(self.container_node_order(scope));
-            return;
-        }
-        self.containers.with_header_entry(&scope, |header| {
-            if let Some(header) = header {
-                header.for_each_node(|candidate| {
-                    if self.nodes[candidate.0 as usize].container == scope {
-                        out.push(self.numerical_aggregate_node(candidate));
-                    }
-                });
-            }
-        });
-        #[cfg(feature = "diagnostic-traces")]
-        if crate::internal::trace_env_enabled("D2RS_VERIFY_CONTAINER_ORDER_ALL") {
-            assert_eq!(*out, self.container_node_order(scope));
-        }
-    }
-
-    pub(super) fn container_node_order(&self, scope: Option<NodeId>) -> Vec<NodeId> {
         let trace_container_order =
             crate::internal::trace_env_enabled("TALA_TRACE_CONTAINER_ORDER");
         let sequence_owners = self
@@ -405,30 +375,24 @@ impl ArenaGraph {
             // here; rebuilding it from node_order can differ after a nested
             // scope has been flattened because the arena's dense NodeId order
             // is independent of the shared pointer slice.
-            if !trace_container_order {
-                // The same filter and mapping in one pass, with no
-                // intermediate copy.
-                return self
-                    .containers
-                    .filtered_nodes(&scope, |candidate| {
-                        (self.nodes[candidate.0 as usize].container == scope)
-                            .then(|| self.numerical_aggregate_node(candidate))
-                    })
-                    .unwrap_or_default();
-            }
-            let ordered = self
-                .containers
-                .get(&scope)
-                .into_iter()
-                .flatten()
-                .filter(|candidate| self.nodes[candidate.0 as usize].container == scope)
-                .collect::<Vec<_>>();
+            self.containers.with_header_entry(&scope, |header| {
+                if let Some(header) = header {
+                    header.for_each_node(|candidate| {
+                        if self.nodes[candidate.0 as usize].container == scope {
+                            out.push(if trace_container_order {
+                                candidate
+                            } else {
+                                self.numerical_aggregate_node(candidate)
+                            });
+                        }
+                    });
+                }
+            });
             if trace_container_order {
                 eprintln!(
                     "CONTAINER_ORDER_RUST scope={:?} source=node-order containers={:?} nodeOrder={:?} rawContainers={:?}",
                     scope.map(|node| self.nodes[node.0 as usize].tala_id),
-                    ordered
-                        .iter()
+                    out.iter()
                         .map(|node| self.nodes[node.0 as usize].tala_id)
                         .collect::<Vec<_>>(),
                     self.containers
@@ -444,30 +408,33 @@ impl ArenaGraph {
                             .collect::<Vec<_>>()
                     }),
                 );
+                for node in out {
+                    *node = self.numerical_aggregate_node(*node);
+                }
             }
-            return ordered
-                .into_iter()
-                .map(|node| self.numerical_aggregate_node(node))
-                .collect();
+            return;
         }
 
-        let mut active_sequences = vec![false; self.nodes.len()];
+        const SEQUENCE_OWNER: u8 = 1;
+        const CLUSTER_OWNER: u8 = 2;
+        const ABSORBED_MEMBER: u8 = 4;
+        // Track owner and absorbed roles independently: a group owner can
+        // also be a member of another group.
+        let mut marks = vec![0u8; self.nodes.len()];
         for owner in sequence_owners.iter().copied() {
-            active_sequences[owner.0 as usize] = true;
+            marks[owner.0 as usize] |= SEQUENCE_OWNER;
         }
-        let mut active_clusters = vec![false; self.nodes.len()];
         for owner in cluster_owners.iter().copied() {
-            active_clusters[owner.0 as usize] = true;
+            marks[owner.0 as usize] |= CLUSTER_OWNER;
         }
-        let mut absorbed = vec![false; self.nodes.len()];
         for sequence in &self.sequences {
             if sequence
                 .members
                 .first()
-                .is_some_and(|owner| active_sequences[owner.0 as usize])
+                .is_some_and(|owner| marks[owner.0 as usize] & SEQUENCE_OWNER != 0)
             {
                 for member in sequence.members.iter().copied() {
-                    absorbed[member.0 as usize] = true;
+                    marks[member.0 as usize] |= ABSORBED_MEMBER;
                 }
             }
         }
@@ -475,21 +442,24 @@ impl ArenaGraph {
             if cluster
                 .members
                 .first()
-                .is_some_and(|owner| active_clusters[owner.0 as usize])
+                .is_some_and(|owner| marks[owner.0 as usize] & CLUSTER_OWNER != 0)
             {
                 for member in cluster.members.iter().copied() {
-                    absorbed[member.0 as usize] = true;
+                    marks[member.0 as usize] |= ABSORBED_MEMBER;
                 }
             }
         }
 
-        let mut ordered = self
-            .containers
-            .get(&scope)
-            .into_iter()
-            .flatten()
-            .filter(|candidate| !absorbed[candidate.0 as usize])
-            .collect::<Vec<_>>();
+        self.containers.with_header_entry(&scope, |header| {
+            if let Some(header) = header {
+                out.reserve(header.len());
+                header.for_each_node(|candidate| {
+                    if marks[candidate.0 as usize] & ABSORBED_MEMBER == 0 {
+                        out.push(candidate);
+                    }
+                });
+            }
+        });
         // AddSequences runs before AddClusters. Each operation removes its
         // members from Graph.Containers[scope] and appends the new vessel, so
         // this container order is distinct from SplitSubgraphs' Graph.Nodes
@@ -504,9 +474,9 @@ impl ArenaGraph {
                 .enumerate()
                 .filter(|(_, group)| group.members.first() == Some(&owner))
                 .filter_map(|(index, _)| self.topology_vessel_node(TopologyVessel::Sequence(index)))
-                .any(|vessel| ordered.contains(&vessel));
+                .any(|vessel| out.contains(&vessel));
             if !published {
-                ordered.push(owner);
+                out.push(owner);
             }
         }
         for owner in cluster_owners {
@@ -519,17 +489,16 @@ impl ArenaGraph {
                 .enumerate()
                 .filter(|(_, group)| group.members.first() == Some(&owner))
                 .filter_map(|(index, _)| self.topology_vessel_node(TopologyVessel::Cluster(index)))
-                .any(|vessel| ordered.contains(&vessel));
+                .any(|vessel| out.contains(&vessel));
             if !published {
-                ordered.push(owner);
+                out.push(owner);
             }
         }
         if trace_container_order {
             eprintln!(
                 "CONTAINER_ORDER_RUST scope={:?} source=containers+owners result={:?} containers={:?} nodeOrder={:?}",
                 scope.map(|node| self.nodes[node.0 as usize].tala_id),
-                ordered
-                    .iter()
+                out.iter()
                     .map(|node| self.nodes[node.0 as usize].tala_id)
                     .collect::<Vec<_>>(),
                 self.containers
@@ -544,10 +513,15 @@ impl ArenaGraph {
                     .collect::<Vec<_>>(),
             );
         }
-        ordered
-            .into_iter()
-            .map(|node| self.numerical_aggregate_node(node))
-            .collect()
+        for node in out {
+            *node = self.numerical_aggregate_node(*node);
+        }
+    }
+
+    pub(super) fn container_node_order(&self, scope: Option<NodeId>) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.container_node_order_into(scope, &mut out);
+        out
     }
 
     /// Returns the Graph.Containers order that `Node.edgeLength` observes
@@ -1739,6 +1713,9 @@ mod tests {
             .containers
             .insert(Some(parent), vec![members[0], members[1]]);
         assert_eq!(arena.container_node_order(Some(parent)), vec![members[0]]);
+        let mut reused_order = vec![parent, vessel];
+        arena.container_node_order_into(Some(parent), &mut reused_order);
+        assert_eq!(reused_order, vec![members[0]]);
         arena.containers.insert(Some(parent), vec![vessel]);
         assert_eq!(arena.containers.nodes(&Some(parent)), vec![vessel]);
         assert_eq!(arena.container_node_order(Some(parent)), vec![members[0]]);
@@ -1774,6 +1751,8 @@ mod tests {
         arena.refresh_node_order_membership();
         assert_eq!(arena.numerical_aggregate_node(vessel), vessel);
         assert_eq!(arena.container_node_order(Some(parent)), vec![vessel]);
+        arena.container_node_order_into(Some(parent), &mut reused_order);
+        assert_eq!(reused_order, vec![vessel]);
     }
 
     #[test]

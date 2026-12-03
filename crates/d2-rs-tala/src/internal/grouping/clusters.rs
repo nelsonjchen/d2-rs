@@ -2259,6 +2259,7 @@ impl ArenaGraph {
                 }
             });
             for member in members {
+                self.trial_geometry_writes.record_node(member);
                 self.nodes[member.0 as usize].rect.size = maximum;
             }
         }
@@ -3729,6 +3730,7 @@ impl ArenaGraph {
                     cluster_index,
                     self.clusters[cluster_index].arrangement,
                 );
+                self.trial_geometry_writes.vessel_sizes = true;
                 if self.cluster_vessel_sizes.len() <= cluster_index {
                     self.cluster_vessel_sizes
                         .resize(cluster_index + 1, Size::default());
@@ -3744,6 +3746,7 @@ impl ArenaGraph {
                 .pending_cluster_vessel_positions
                 .contains_key(&cluster_index)
             {
+                self.trial_geometry_writes.pending_vessel_positions = true;
                 self.pending_cluster_vessel_positions
                     .insert(cluster_index, vessel_top_left);
             }
@@ -3788,6 +3791,7 @@ impl ArenaGraph {
         }
         for tala_id in order {
             if self.projected_node_is_cluster_vessel(tala_id) {
+                self.invalidate_trial_geometry_writes();
                 self.sync_external_cluster(tala_id);
             }
         }

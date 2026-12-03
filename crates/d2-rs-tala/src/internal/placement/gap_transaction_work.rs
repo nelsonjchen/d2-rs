@@ -14,8 +14,10 @@
 //! Commit validator through GeometryCheckpoint; it is not shadow accounting.
 
 use super::optimizer_spatial_index::owner_spacing_delta;
+use super::shared_topology::{OwnerGraphId, OwnerMemberHeader};
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
+use std::cell::Cell;
 
 const MAX_TRANSACTION_NODES: usize = 10_000;
 const MAX_TRANSACTION_EDGES: usize = 50_000;
@@ -60,11 +62,15 @@ impl ArenaGraph {
     // Go range retains the header, then loads each pointer before Step. Geometry
     // is read afterward; a context callback can change both future slots and
     // the shared point of the pointer already loaded for this iteration.
-    fn transaction_member_range(&self) -> Box<dyn Iterator<Item = Option<NodeId>>> {
-        match self.owner_graph_member_header(super::shared_topology::OwnerGraphId(0)) {
-            Ok(header) => Box::new(header.iter_slots()),
-            Err(_) => Box::new(self.graph_node_order().into_iter().map(Some)),
-        }
+    fn transaction_member_range(
+        &self,
+        members: Option<OwnerMemberHeader>,
+    ) -> impl Iterator<Item = Option<NodeId>> + use<> {
+        let fallback = members.is_none().then(|| self.graph_node_order());
+        members
+            .into_iter()
+            .flat_map(|header| header.iter_slots())
+            .chain(fallback.into_iter().flatten().map(Some))
     }
 
     fn transaction_live_box(&self, node: NodeId) -> GapTransactionBox {
@@ -121,7 +127,6 @@ impl ArenaGraph {
         #[cfg(feature = "diagnostic-traces")]
         guard.observe_transaction_graph(self, limits::TransactionPollSite::General);
         use super::owner_groups::OwnerGroupKind;
-        use super::shared_topology::OwnerGraphId;
         let receiver = OwnerGraphId(0);
         let members = self.owner_graph_member_header(receiver).ok();
         let count = members
@@ -164,11 +169,7 @@ impl ArenaGraph {
         }
         visitor(self, GeometryCaptureEvent::Begin);
         let mut seen = GeometrySeenSet::new(self.nodes.len());
-        let roots: Box<dyn Iterator<Item = Option<NodeId>>> = match members {
-            Some(header) => Box::new(header.iter_slots()),
-            None => Box::new(self.graph_node_order().into_iter().map(Some)),
-        };
-        for node in roots.flatten() {
+        for node in self.transaction_member_range(members).flatten() {
             if !project_legacy_roots {
                 self.geometry_record_descendants(
                     Some(GeometrySnapshotObject::Node(node)),
@@ -371,48 +372,43 @@ impl ArenaGraph {
         guard: &mut limits::WorkGuard<'_>,
         visitor: &mut F,
     ) -> Result<(), limits::Error> {
-        let mut pending = std::mem::take(&mut seen.pending);
-        pending.clear();
-        pending.extend(root);
-        while let Some(object) = pending.pop() {
-            if seen.contains(&object) {
-                continue;
-            }
-            if seen.len() >= MAX_TRANSACTION_NODES {
-                return Err(limits::Error::Invalid(format!(
-                    "TALA transaction unique node snapshot exceeds limit {MAX_TRANSACTION_NODES}"
-                )));
-            }
-            guard.step()?;
-            visitor(self, GeometryCaptureEvent::Node(object));
-            seen.insert(object);
-            if let GeometrySnapshotObject::Node(node) = object {
-                let receiver = super::shared_topology::OwnerGraphId(0);
-                let children_len = self
-                    .with_owner_container_entry(receiver, Some(node), |slice| {
-                        slice.map(|slice| slice.len())
-                    })
-                    .flatten();
-                if let Some(len) = children_len {
-                    for _ in 0..len {
-                        guard.step()?;
+        let mut next = root;
+        while let Some(object) = next {
+            if !seen.contains(&object) {
+                if seen.len() >= MAX_TRANSACTION_NODES {
+                    return Err(limits::Error::Invalid(format!(
+                        "TALA transaction unique node snapshot exceeds limit {MAX_TRANSACTION_NODES}"
+                    )));
+                }
+                guard.step()?;
+                visitor(self, GeometryCaptureEvent::Node(object));
+                seen.insert(object);
+                if let GeometrySnapshotObject::Node(node) = object {
+                    let receiver = OwnerGraphId(0);
+                    let children_len = self
+                        .with_owner_container_entry(receiver, Some(node), |slice| {
+                            slice.map(|slice| slice.len())
+                        })
+                        .flatten();
+                    if let Some(len) = children_len.filter(|&len| len != 0) {
+                        guard.steps(len)?;
+                        // Re-read the children after charging the earlier range
+                        // length: a poll can replace the header.
+                        self.with_owner_container_entry(receiver, Some(node), |slice| {
+                            if let Some(slice) = slice {
+                                seen.scratch.pending.extend(
+                                    slice
+                                        .borrowed_slots()
+                                        .flatten()
+                                        .map(GeometrySnapshotObject::Node),
+                                );
+                            }
+                        });
                     }
                 }
-                // Source re-reads g.Containers[node] for append after charging
-                // the earlier range length; callbacks can replace that header.
-                self.with_owner_container_entry(receiver, Some(node), |slice| {
-                    if let Some(slice) = slice {
-                        pending.extend(
-                            slice
-                                .borrowed_slots()
-                                .flatten()
-                                .map(GeometrySnapshotObject::Node),
-                        );
-                    }
-                });
             }
+            next = seen.scratch.pending.pop();
         }
-        seen.pending = pending;
         Ok(())
     }
 
@@ -447,7 +443,8 @@ impl ArenaGraph {
         let mut exact_overlaps = BTreeSet::new();
         let padding = self.gap_transaction_sweep_padding_work(guard)?;
         let mut placed = Vec::new();
-        for (index, node) in self.transaction_member_range().enumerate() {
+        let members = self.owner_graph_member_header(OwnerGraphId(0)).ok();
+        for (index, node) in self.transaction_member_range(members).enumerate() {
             guard.step()?;
             let node =
                 node.expect("runtime error: invalid memory address or nil pointer dereference");
@@ -486,8 +483,11 @@ impl ArenaGraph {
         let mut retained_references = 0;
         for (_, current_node) in placed {
             guard.step()?;
-            let mut kept = Vec::with_capacity(active.len() + 1);
-            for other_node in active {
+            let mut kept = 0;
+            // Compact in place like Go's active[:0]. Read each original entry
+            // before writing it back, with polling before the live box reads.
+            for index in 0..active.len() {
+                let other_node = active[index];
                 guard.step()?;
                 if other_node == current_node {
                     continue;
@@ -503,7 +503,8 @@ impl ArenaGraph {
                 if other_position.x + other.size.width + padding <= position.x {
                     continue;
                 }
-                kept.push(other_node);
+                active[kept] = other_node;
+                kept += 1;
                 if other_position.y >= position.y + current.size.height + padding
                     || position.y >= other_position.y + other.size.height + padding
                 {
@@ -534,8 +535,8 @@ impl ArenaGraph {
                     overlaps.insert(pair);
                 }
             }
-            kept.push(current_node);
-            active = kept;
+            active.truncate(kept);
+            active.push(current_node);
         }
         guard.finish()?;
         Ok((overlaps, exact_overlaps))
@@ -549,7 +550,8 @@ impl ArenaGraph {
         let mut max_margin: f64 = 0.0;
         let mut max_loop_offset: f64 = 0.0;
         let mut edges = BTreeSet::new();
-        for slot in self.transaction_member_range() {
+        let members = self.owner_graph_member_header(OwnerGraphId(0)).ok();
+        for slot in self.transaction_member_range(members) {
             guard.step()?;
             let node = slot.ok_or_else(|| {
                 limits::Error::Invalid("TALA transaction contains a nil node".into())
@@ -615,15 +617,20 @@ impl ArenaGraph {
                 edges.insert(edge);
             }
         }
-        let primary = self
-            .owner_graph_edge_header(super::shared_topology::OwnerGraphId(0))
-            .map(|header| Box::new(header.iter_slots()) as Box<dyn Iterator<Item = Option<EdgeId>>>)
-            .unwrap_or_else(|_| Box::new(self.edge_order.header().iter_slots()));
-        for edge in primary {
+        let record_edge = |edge: Option<EdgeId>| {
             guard.step()?;
             edges.insert(edge.ok_or_else(|| {
                 limits::Error::Invalid("TALA transaction contains a nil edge".into())
             })?);
+            Ok(())
+        };
+        match self.owner_graph_edge_header(OwnerGraphId(0)) {
+            Ok(header) => header.iter_slots().try_for_each(record_edge)?,
+            Err(_) => self
+                .edge_order
+                .header()
+                .iter_slots()
+                .try_for_each(record_edge)?,
         }
         for edge in edges {
             guard.step()?;
@@ -659,30 +666,41 @@ pub(super) enum GeometrySnapshotObject {
     Sequence(usize),
 }
 
+#[derive(Default)]
+struct GeometryCaptureScratch {
+    nodes: Vec<bool>,
+    pending: Vec<GeometrySnapshotObject>,
+}
+
+thread_local! {
+    static GEOMETRY_CAPTURE_SCRATCH: Cell<GeometryCaptureScratch> =
+        const { Cell::new(GeometryCaptureScratch { nodes: Vec::new(), pending: Vec::new() }) };
+}
+
 /// The capture walk's ordered seen set. Canonical nodes are dense flags;
 /// vessels and out-of-range node witnesses keep the ordered set. Iteration
 /// matches `BTreeSet<GeometrySnapshotObject>`: in-range nodes ascend, then
 /// the remaining entries, whose node keys all exceed the dense range.
 pub(super) struct GeometrySeenSet {
-    nodes: Vec<bool>,
+    scratch: GeometryCaptureScratch,
     node_count: usize,
     other: BTreeSet<GeometrySnapshotObject>,
-    // The descendant walks' stack, shared by every root of one capture as
-    // Go's recordStackPool shares its node stack.
-    pending: Vec<GeometrySnapshotObject>,
 }
 impl GeometrySeenSet {
     fn new(node_count: usize) -> Self {
+        let mut scratch = GEOMETRY_CAPTURE_SCRATCH
+            .try_with(Cell::take)
+            .unwrap_or_default();
+        scratch.nodes.resize(node_count, false);
         Self {
-            nodes: vec![false; node_count],
+            scratch,
             node_count: 0,
             other: BTreeSet::new(),
-            pending: Vec::new(),
         }
     }
     fn contains(&self, object: &GeometrySnapshotObject) -> bool {
         if let GeometrySnapshotObject::Node(node) = *object {
-            if let Some(&seen) = self.nodes.get(node.0 as usize) {
+            if let Some(&seen) = self.scratch.nodes.get(node.0 as usize) {
                 return seen;
             }
         }
@@ -690,7 +708,7 @@ impl GeometrySeenSet {
     }
     fn insert(&mut self, object: GeometrySnapshotObject) {
         if let GeometrySnapshotObject::Node(node) = object {
-            if let Some(seen) = self.nodes.get_mut(node.0 as usize) {
+            if let Some(seen) = self.scratch.nodes.get_mut(node.0 as usize) {
                 self.node_count += usize::from(!std::mem::replace(seen, true));
                 return;
             }
@@ -701,12 +719,29 @@ impl GeometrySeenSet {
         self.node_count + self.other.len()
     }
     pub(super) fn iter(&self) -> impl Iterator<Item = GeometrySnapshotObject> + '_ {
-        self.nodes
+        self.scratch
+            .nodes
             .iter()
             .enumerate()
             .filter(|&(_, &seen)| seen)
             .map(|(index, _)| GeometrySnapshotObject::Node(NodeId(index as _)))
             .chain(self.other.iter().copied())
+    }
+}
+
+impl Drop for GeometrySeenSet {
+    fn drop(&mut self) {
+        // Match the Go record stack pool's retention bound. Only empty buffers
+        // go back into the pool, including if a poll interrupted the walk.
+        const MAX_RETAINED_ENTRIES: usize = 4096;
+        if self.scratch.nodes.capacity() <= MAX_RETAINED_ENTRIES
+            && self.scratch.pending.capacity() <= MAX_RETAINED_ENTRIES
+        {
+            let mut scratch = std::mem::take(&mut self.scratch);
+            scratch.nodes.clear();
+            scratch.pending.clear();
+            let _ = GEOMETRY_CAPTURE_SCRATCH.try_with(|slot| slot.set(scratch));
+        }
     }
 }
 

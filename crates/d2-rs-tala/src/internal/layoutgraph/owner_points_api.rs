@@ -54,6 +54,27 @@ impl OwnerNodePointSnapshot {
     }
 }
 impl ArenaGraph {
+    pub(super) fn unpositioned_node_count(&self) -> usize {
+        let mut count = self.nodes.unpositioned();
+        // A binding shadows the inline slot even when its point is nil.
+        if self.has_bound_points() {
+            for (node, bound) in self.shared_topology.points.iter() {
+                if let Some(record) = self.nodes.get(node.0 as usize) {
+                    count += usize::from(bound.is_none());
+                    count -= usize::from(record.position.is_none());
+                }
+            }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_POSITION_COUNT") {
+            let rescanned = (0..self.nodes.len())
+                .filter(|&index| self.position(NodeId(index as u32)).is_none())
+                .count();
+            assert_eq!(count, rescanned, "arena unpositioned node count");
+        }
+        count
+    }
+
     /// Materialize an inline production TopLeft before entering the pointer
     /// kernel. Existing explicit bindings retain their allocation unchanged.
     pub(super) fn materialize_owner_node_point(
@@ -74,11 +95,14 @@ impl ArenaGraph {
     }
     pub(super) fn release_materialized_owner_node_point(&mut self, node: NodeId) {
         let value = self.position(node);
+        self.trial_geometry_writes.record_node(node);
         self.shared_topology.points.remove(&node);
-        self.nodes[node.0 as usize].position = value;
-        if let Some(value) = value {
-            self.nodes[node.0 as usize].rect.origin = value;
-        }
+        self.nodes.edit_position(node, |record| {
+            record.position = value;
+            if let Some(value) = value {
+                record.rect.origin = value;
+            }
+        });
     }
     fn validate_owner_point(&self, point: &OwnerNodePoint) -> Result<(), OwnerTopologyError> {
         if Some(point.arena) != self.topology_arena_id() {
@@ -123,8 +147,9 @@ impl ArenaGraph {
     ) -> Result<(), OwnerTopologyError> {
         self.require_topology_node(node)?;
         self.validate_owner_point(&point)?;
+        self.trial_geometry_writes.record_node(node);
         self.shared_topology.points.insert(node, point.point);
-        self.nodes[node.0 as usize].position = None;
+        self.nodes.edit_position(node, |record| record.position = None);
         Ok(())
     }
     #[track_caller]
@@ -239,19 +264,20 @@ impl ArenaGraph {
                 y: point.y + dy,
             }),
         );
+        self.trial_geometry_writes.record_node(node);
+        let (inline, origin) = self.nodes.point_and_origin_mut(node);
         if let Some(point) = self.shared_topology.points.get(&node) {
-            point
+            let point = point
                 .as_ref()
-                .expect("runtime error: invalid memory address or nil pointer dereference")
-                .translate(dx, dy);
+                .expect("runtime error: invalid memory address or nil pointer dereference");
+            point.translate(dx, dy);
+            *origin = point.get();
         } else {
-            let point = self.nodes[node.0 as usize]
-                .position
-                .as_mut()
+            let point = inline
                 .expect("runtime error: invalid memory address or nil pointer dereference");
             point.x += dx;
             point.y += dy;
+            *origin = *point;
         }
-        self.nodes[node.0 as usize].rect.origin = self.position(node).unwrap();
     }
 }

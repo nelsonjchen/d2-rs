@@ -136,6 +136,7 @@ impl ArenaGraph {
             );
         }
         let size = sequence_geometry(members.iter().map(|&n| self.nodes[n.0 as usize].rect.size));
+        self.trial_geometry_writes.record_node(vessel);
         self.nodes[vessel.0 as usize].rect.size = size;
         // Maintain only the legacy view actually bound to this group record.
         for i in 0..self.sequences.len() {

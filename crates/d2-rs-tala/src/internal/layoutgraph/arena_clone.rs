@@ -28,6 +28,7 @@ impl Clone for ArenaGraph {
         }
         let mut result = Self {
             nodes: self.nodes.clone(),
+            trial_geometry_writes: Default::default(),
             shared_topology,
             node_order: self.node_order.clone(),
             node_order_membership: self.node_order_membership.clone(),

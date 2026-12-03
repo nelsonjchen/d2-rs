@@ -1457,29 +1457,8 @@ impl AbductionCurrentNodeRef {
     }
 }
 
-/// Immutable projection locations, shared independently of geometry snapshots.
-type ProjectionIndex<T> = Arc<std::sync::OnceLock<ProjectionIdIndex<T>>>;
-
-/// A projection list's child-identity index, with a one-word summary of its
-/// keys. Built and invalidated together, so the summary is exact for the
-/// index it describes: a key set disjoint from the summary has no slot.
-#[derive(Debug)]
-pub(super) struct ProjectionIdIndex<T> {
-    bloom: u64,
-    slots: IdHashMap<i64, Vec<T>>,
-}
-
 fn projection_bloom_bit(tala_id: i64) -> u64 {
     1 << ((tala_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
-}
-
-impl<T> ProjectionIdIndex<T> {
-    fn new(slots: IdHashMap<i64, Vec<T>>) -> Self {
-        let bloom = slots
-            .keys()
-            .fold(0, |bloom, &tala_id| bloom | projection_bloom_bit(tala_id));
-        Self { bloom, slots }
-    }
 }
 
 /// The key summary of the children that have a live position: the only
@@ -1498,138 +1477,31 @@ pub(super) fn projection_bloom_may_contain(bloom: u64, tala_id: i64) -> bool {
     bloom & projection_bloom_bit(tala_id) != 0
 }
 
-/// Visit projection slots whose child has a live position. Walk
-/// the smaller map and carry the position into the slot loop so that every
-/// projection of the same child shares a single position lookup.
-fn visit_projection_slots<T>(
-    index: &IdHashMap<i64, Vec<T>>,
-    positions: &IdHashMap<i64, Option<Point>>,
-    mut visit: impl FnMut(Point, &[T]),
-) {
-    if index.len() <= positions.len() {
-        for (tala_id, slots) in index {
-            if let Some(position) = positions.get(tala_id).copied().flatten() {
-                visit(position, slots);
-            }
-        }
-    } else {
-        for (tala_id, position) in positions {
-            if let Some(position) = position
-                && let Some(slots) = index.get(tala_id)
-            {
-                visit(*position, slots);
-            }
-        }
-    }
-}
-
-fn changed_projection_offset(
-    projection: &ProjectedAdjacent,
-    child: Point,
-    offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
-) -> Option<Point> {
-    let offset = offset_for_owner(projection.owner, child)?;
-    (offset.x.to_bits() != projection.offset.x.to_bits()
-        || offset.y.to_bits() != projection.offset.y.to_bits())
-    .then_some(offset)
-}
-
-/// Compare the indexed update with the full scan's per-slot lookup.
-#[cfg(feature = "diagnostic-traces")]
-fn verify_reconciled_projection(
-    mut original: ProjectedAdjacent,
-    updated: ProjectedAdjacent,
-    positions: &IdHashMap<i64, Option<Point>>,
-    offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
-) {
-    if let Some(child) = positions.get(&original.tala_id).copied().flatten()
-        && let Some(offset) = offset_for_owner(original.owner, child)
-    {
-        original.offset = offset;
-    }
-    assert!(
-        updated.same_bits(original),
-        "indexed projection reconcile differs from full scan"
-    );
-}
-
 /// Numerical views of Go's shared obstruction pointers. A rollback snapshot
 /// retains the same values until a candidate actually changes a projection.
 #[derive(Clone, Debug, Default)]
-pub(super) struct SharedProjections(Arc<Vec<ProjectedAdjacent>>, ProjectionIndex<usize>);
+pub(super) struct SharedProjections(Arc<Vec<ProjectedAdjacent>>);
 
 impl SharedProjections {
     pub(super) fn update_projections(&mut self, mut update: impl FnMut(&mut ProjectedAdjacent)) {
-        let mut identity_changed = false;
         if let Some(values) = Arc::get_mut(&mut self.0) {
-            for projection in values {
-                let identity = projection.tala_id;
-                update(projection);
-                identity_changed |= identity != projection.tala_id;
-            }
+            values.iter_mut().for_each(update);
         } else {
-            // Evaluate each update once, including diagnostic observations.
             for index in 0..self.len() {
                 let original = self[index];
                 let mut projection = original;
                 update(&mut projection);
-                identity_changed |= original.tala_id != projection.tala_id;
                 if !projection.same_bits(original) {
                     Arc::make_mut(&mut self.0)[index] = projection;
                 }
             }
         }
-        if identity_changed {
-            self.1 = Default::default();
-        }
-    }
-
-    /// Go updates retained Node pointers directly. Reconcile only projections
-    /// of the supplied nodes; the immutable identity index survives geometry
-    /// changes and is shared with rollback snapshots.
-    pub(super) fn reconcile_offsets_for_positions(
-        &mut self,
-        positions: &IdHashMap<i64, Option<Point>>,
-        positions_bloom: u64,
-        offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
-    ) -> bool {
-        #[cfg(feature = "diagnostic-traces")]
-        let before = crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_QUIET")
-            .then(|| Arc::clone(&self.0));
-        let index = self.1.get_or_init(|| {
-            let mut index = IdHashMap::<i64, Vec<usize>>::default();
-            for (slot, projection) in self.0.iter().enumerate() {
-                index.entry(projection.tala_id).or_default().push(slot);
-            }
-            ProjectionIdIndex::new(index)
-        });
-        let mut changed = false;
-        // A summary disjoint from the live children has no slot to update.
-        if index.bloom & positions_bloom != 0 {
-            visit_projection_slots(&index.slots, positions, |position, slots| {
-                for &slot in slots {
-                    if let Some(offset) =
-                        changed_projection_offset(&self.0[slot], position, offset_for_owner)
-                    {
-                        Arc::make_mut(&mut self.0)[slot].offset = offset;
-                        changed = true;
-                    }
-                }
-            });
-        }
-        #[cfg(feature = "diagnostic-traces")]
-        if let Some(before) = before {
-            for (&original, &updated) in before.iter().zip(self.0.iter()) {
-                verify_reconciled_projection(original, updated, positions, offset_for_owner);
-            }
-        }
-        changed
     }
 }
 
 impl From<Vec<ProjectedAdjacent>> for SharedProjections {
     fn from(values: Vec<ProjectedAdjacent>) -> Self {
-        Self(Arc::new(values), Default::default())
+        Self(Arc::new(values))
     }
 }
 
@@ -1648,7 +1520,6 @@ impl std::ops::Deref for SharedProjections {
 
 impl std::ops::DerefMut for SharedProjections {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.1 = Default::default();
         Arc::make_mut(&mut self.0)
     }
 }
@@ -1745,7 +1616,7 @@ impl Clone for ProjectedObstructionSet {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct OrderedObstructionInventory {
     pub(super) source_arena: Option<OwnerArenaId>,
     pub(super) sets_present: bool,
@@ -1755,36 +1626,10 @@ pub(super) struct OrderedObstructionInventory {
     // and SplitSubgraphs. Share this value snapshot until its projections
     // actually change; rollback clones need only another slice handle.
     pub(super) sets: Arc<[ProjectedObstructionSet]>,
-    // Remapping the inventory clears this index; geometry-only updates retain it.
-    pub(super) projection_index: ProjectionIndex<(usize, usize)>,
-}
-
-// The inventory is a value snapshot. Mutable projection updates detach it.
-impl Clone for OrderedObstructionInventory {
-    fn clone(&self) -> Self {
-        Self {
-            source_arena: self.source_arena,
-            sets_present: self.sets_present,
-            node_replacement: self.node_replacement,
-            adjacent_replacement: self.adjacent_replacement,
-            sets: self.sets.clone(),
-            projection_index: self.projection_index.clone(),
-        }
-    }
-
-    fn clone_from(&mut self, source: &Self) {
-        self.source_arena = source.source_arena;
-        self.sets_present = source.sets_present;
-        self.node_replacement = source.node_replacement;
-        self.adjacent_replacement = source.adjacent_replacement;
-        self.sets.clone_from(&source.sets);
-        self.projection_index.clone_from(&source.projection_index);
-    }
 }
 
 impl OrderedObstructionInventory {
     pub(super) fn update_projections(&mut self, mut update: impl FnMut(&mut ProjectedAdjacent)) {
-        let mut identity_changed = false;
         if let Some(sets) = Arc::get_mut(&mut self.sets) {
             for projection in sets
                 .iter_mut()
@@ -1792,9 +1637,7 @@ impl OrderedObstructionInventory {
                 .flatten()
                 .filter_map(|item| item.projection.as_mut())
             {
-                let identity = projection.tala_id;
                 update(projection);
-                identity_changed |= identity != projection.tala_id;
             }
         } else {
             // Reconciliation often writes the same bits. Detach only on change.
@@ -1808,7 +1651,6 @@ impl OrderedObstructionInventory {
                     };
                     let mut projection = original;
                     update(&mut projection);
-                    identity_changed |= original.tala_id != projection.tala_id;
                     if !projection.same_bits(original) {
                         Arc::make_mut(&mut self.sets)[set_index]
                             .items
@@ -1819,78 +1661,6 @@ impl OrderedObstructionInventory {
                 }
             }
         }
-        if identity_changed {
-            self.projection_index = Default::default();
-        }
-    }
-
-    pub(super) fn reconcile_offsets_for_positions(
-        &mut self,
-        positions: &IdHashMap<i64, Option<Point>>,
-        positions_bloom: u64,
-        offset_for_owner: &impl Fn(NodeId, Point) -> Option<Point>,
-    ) -> bool {
-        #[cfg(feature = "diagnostic-traces")]
-        let before = crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_QUIET")
-            .then(|| Arc::clone(&self.sets));
-        let index = self.projection_index.get_or_init(|| {
-            let mut index = IdHashMap::<i64, Vec<(usize, usize)>>::default();
-            for (set_slot, set) in self.sets.iter().enumerate() {
-                for (item_slot, item) in set.items.iter().flatten().enumerate() {
-                    if let Some(projection) = item.projection {
-                        index
-                            .entry(projection.tala_id)
-                            .or_default()
-                            .push((set_slot, item_slot));
-                    }
-                }
-            }
-            ProjectionIdIndex::new(index)
-        });
-        let mut changed = false;
-        // A summary disjoint from the live children has no slot to update.
-        if index.bloom & positions_bloom != 0 {
-            visit_projection_slots(&index.slots, positions, |position, slots| {
-                for &(set_slot, item_slot) in slots {
-                    let item = &self.sets[set_slot].items.as_ref().unwrap()[item_slot];
-                    if let Some(projection) = &item.projection
-                        && let Some(offset) =
-                            changed_projection_offset(projection, position, offset_for_owner)
-                    {
-                        Arc::make_mut(&mut self.sets)[set_slot]
-                            .items
-                            .as_mut()
-                            .unwrap()[item_slot]
-                            .projection
-                            .as_mut()
-                            .unwrap()
-                            .offset = offset;
-                        changed = true;
-                    }
-                }
-            });
-        }
-        #[cfg(feature = "diagnostic-traces")]
-        if let Some(before) = before {
-            for (original, updated) in before.iter().zip(self.sets.iter()) {
-                for (original, updated) in original
-                    .items
-                    .iter()
-                    .flatten()
-                    .zip(updated.items.iter().flatten())
-                {
-                    if let Some(projection) = original.projection {
-                        verify_reconciled_projection(
-                            projection,
-                            updated.projection.unwrap(),
-                            positions,
-                            offset_for_owner,
-                        );
-                    }
-                }
-            }
-        }
-        changed
     }
 }
 
@@ -3435,9 +3205,124 @@ pub(super) struct ExternalReconcileState {
     pub(super) children: Vec<(i64, Option<(u64, u64)>)>,
 }
 
+/// Dense nodes and their count of nil inline positions. Unrestricted writes
+/// invalidate the count. Point bindings live separately in `NodePointMap`.
+pub(super) struct ArenaNodes {
+    records: Vec<ArenaNode>,
+    unpositioned: std::sync::atomic::AtomicUsize,
+}
+
+impl ArenaNodes {
+    const UNKNOWN: usize = usize::MAX;
+
+    pub(super) fn unpositioned(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cached = self.unpositioned.load(Relaxed);
+        if cached != Self::UNKNOWN {
+            return cached;
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(PositionCountRescan);
+        let count = self
+            .records
+            .iter()
+            .filter(|node| node.position.is_none())
+            .count();
+        self.unpositioned.store(count, Relaxed);
+        count
+    }
+
+    #[inline]
+    pub(super) fn edit_position(&mut self, node: NodeId, edit: impl FnOnce(&mut ArenaNode)) {
+        let record = &mut self.records[node.0 as usize];
+        let count = self.unpositioned.get_mut();
+        let previous_count = *count;
+        let was_unpositioned = record.position.is_none();
+        // A panic in a partial edit leaves the counter open for a rescan.
+        *count = Self::UNKNOWN;
+        edit(record);
+        if previous_count != Self::UNKNOWN {
+            *count = previous_count + usize::from(record.position.is_none())
+                - usize::from(was_unpositioned);
+        }
+    }
+
+    pub(super) fn point_and_origin_mut(
+        &mut self,
+        node: NodeId,
+    ) -> (Option<&mut Point>, &mut Point) {
+        let record = &mut self.records[node.0 as usize];
+        (record.position.as_mut(), &mut record.rect.origin)
+    }
+}
+
+impl From<Vec<ArenaNode>> for ArenaNodes {
+    fn from(records: Vec<ArenaNode>) -> Self {
+        Self {
+            records,
+            unpositioned: Self::UNKNOWN.into(),
+        }
+    }
+}
+
+impl Clone for ArenaNodes {
+    fn clone(&self) -> Self {
+        self.records.clone().into()
+    }
+}
+
+impl std::fmt::Debug for ArenaNodes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.records.fmt(formatter)
+    }
+}
+
+impl std::ops::Deref for ArenaNodes {
+    type Target = Vec<ArenaNode>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
+impl std::ops::DerefMut for ArenaNodes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        *self.unpositioned.get_mut() = Self::UNKNOWN;
+        &mut self.records
+    }
+}
+
+impl<'a> IntoIterator for &'a ArenaNodes {
+    type Item = &'a ArenaNode;
+    type IntoIter = std::slice::Iter<'a, ArenaNode>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ArenaNodes {
+    type Item = &'a mut ArenaNode;
+    type IntoIter = std::slice::IterMut<'a, ArenaNode>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl IntoIterator for ArenaNodes {
+    type Item = ArenaNode;
+    type IntoIter = std::vec::IntoIter<ArenaNode>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.into_iter()
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ArenaGraph {
-    pub nodes: Vec<ArenaNode>,
+    pub(super) trial_geometry_writes: super::trial_geometry::TrialGeometryWrites,
+    pub nodes: ArenaNodes,
     /// Canonical owning topology and graph views. Retained entities and their
     /// live owner references are independent of every Graph.Nodes member slice.
     pub(super) shared_topology: SharedTopology,

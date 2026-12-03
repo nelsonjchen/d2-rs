@@ -128,6 +128,10 @@ impl std::ops::Deref for RouteValues {
     }
 }
 impl RouteValues {
+    pub(super) fn into_vec(self) -> Vec<Point> {
+        self.0
+    }
+
     pub(super) fn clone(&self) -> Vec<Point> {
         self.0.clone()
     }

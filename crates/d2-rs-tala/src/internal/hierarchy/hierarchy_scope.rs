@@ -5944,7 +5944,6 @@ impl Pipeline {
                         node_replacement: Some(first_endpoint),
                         adjacent_replacement: Some(second_endpoint),
                         sets,
-                        projection_index: Default::default(),
                     },
                 )
             };
@@ -8012,6 +8011,7 @@ impl Pipeline {
         node: NodeId,
         value: Option<Point>,
     ) {
+        owner.trial_geometry_writes.record_node(node);
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_value("D2RS_TRACE_PUBLISHED_OWNER_POINT").is_some_and(
             |target| {

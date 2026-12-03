@@ -420,6 +420,7 @@ impl ArenaGraph {
         if refresh {
             work.refresh_geometry_request(self, checkpoint)?;
         }
+        self.begin_trial_geometry_writes();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             work.before_operation(self)?;
             self.translate_active_node_with_children(
@@ -471,7 +472,10 @@ impl ArenaGraph {
             }
         }));
         match result {
-            Ok(Ok(Some(score))) => Ok(Some(score)),
+            Ok(Ok(Some(score))) => {
+                self.invalidate_trial_geometry_writes();
+                Ok(Some(score))
+            }
             failed => {
                 checkpoint.rollback(self);
                 match failed {
@@ -588,6 +592,9 @@ impl ArenaGraph {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(GapInnerTrial);
         work.refresh_geometry_request(self, checkpoint)?;
+        if !recover_symmetry {
+            self.begin_trial_geometry_writes();
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             work.before_operation(self)?;
             self.translate_connected_node_boxes(
@@ -756,7 +763,10 @@ impl ArenaGraph {
             })
         }));
         match result {
-            Ok(Ok(accepted @ OrdinaryGapAttempt::Accepted { .. })) => Ok(accepted),
+            Ok(Ok(accepted @ OrdinaryGapAttempt::Accepted { .. })) => {
+                self.invalidate_trial_geometry_writes();
+                Ok(accepted)
+            }
             failed => {
                 checkpoint.rollback(self);
                 match failed {

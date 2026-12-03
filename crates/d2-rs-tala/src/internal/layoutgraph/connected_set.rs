@@ -4,6 +4,8 @@
 
 //! Pointer identities visible to Graph.Containers while clusters are active.
 use super::*;
+use crate::internal::IdHashMap;
+use std::ops::Range;
 
 /// A vessel and its first member share an arena index, but are distinct Go
 /// nodes. Keep that distinction when traversing retained container ownership.
@@ -23,7 +25,7 @@ impl ConnectedNode {
 
 // A walk has no callbacks or writes. Read each live ownership pointer once,
 // retaining the distinction between a vessel and its first retained member.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct ConnectedWalkNode {
     owner: std::cell::OnceCell<NodeId>,
     retained: std::cell::OnceCell<ConnectedNode>,
@@ -32,7 +34,7 @@ struct ConnectedWalkNode {
 
 struct ConnectedWalkView<'a> {
     graph: &'a ArenaGraph,
-    nodes: Vec<ConnectedWalkNode>,
+    nodes: &'a [ConnectedWalkNode],
 }
 
 impl ConnectedWalkView<'_> {
@@ -93,33 +95,36 @@ struct ConnectedLinks {
 }
 
 impl ConnectedLinks {
-    fn new(
+    fn rebuild(
+        &mut self,
         slots: usize,
         links: impl DoubleEndedIterator<Item = (ConnectedNode, ConnectedNode)> + Clone,
-    ) -> Self {
+    ) {
+        self.offsets.clear();
+        self.neighbors.clear();
         if links.clone().next().is_none() {
-            return Self::default();
+            return;
         }
 
-        let mut offsets = vec![0; slots + 1];
+        self.offsets.resize(slots + 1, 0);
         for (from, _) in links.clone() {
-            offsets[ConnectedWalkView::index(from)] += 1;
+            self.offsets[ConnectedWalkView::index(from)] += 1;
         }
         let mut total = 0;
-        for offset in &mut offsets {
+        for offset in &mut self.offsets {
             total += *offset;
             *offset = total;
         }
 
-        let mut neighbors = vec![ConnectedNode::Active(NodeId(0)); total];
+        self.neighbors
+            .resize(total, ConnectedNode::Active(NodeId(0)));
         // Fill back to front, leaving each offset at the start of its row.
         // Forward and inverse links retain their original interleaving.
         for (from, to) in links.clone().rev() {
-            let offset = &mut offsets[ConnectedWalkView::index(from)];
+            let offset = &mut self.offsets[ConnectedWalkView::index(from)];
             *offset -= 1;
-            neighbors[*offset] = to;
+            self.neighbors[*offset] = to;
         }
-        let packed = Self { offsets, neighbors };
 
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_enabled("D2RS_VERIFY_CONNECTED_LINKS") {
@@ -128,11 +133,9 @@ impl ConnectedLinks {
                 rows[ConnectedWalkView::index(from)].push(to);
             }
             for (index, row) in rows.iter().enumerate() {
-                assert_eq!(packed.row(index), row);
+                assert_eq!(self.row(index), row);
             }
         }
-
-        packed
     }
 
     fn row(&self, index: usize) -> &[ConnectedNode] {
@@ -141,6 +144,46 @@ impl ConnectedLinks {
         }
         &self.neighbors[self.offsets[index]..self.offsets[index + 1]]
     }
+}
+
+/// The ordered walk keeps its own result and reuses only temporary storage.
+/// As in Go's connectedSetScratch, each walk rebuilds all membership and
+/// ownership information from the live graph.
+#[derive(Default)]
+struct ConnectedWalkScratch {
+    nodes: Vec<ConnectedWalkNode>,
+    excluded: Vec<ConnectedNode>,
+    by_tala_id: IdHashMap<i64, NodeId>,
+    child_marks: Vec<u32>,
+    child_order: Vec<NodeId>,
+    children: Vec<ConnectedNode>,
+    containers: Vec<(ConnectedNode, Range<usize>)>,
+    cluster_rows: Vec<Range<usize>>,
+    clusters: Vec<(ConnectedNode, Range<usize>)>,
+    excluded_flags: Vec<bool>,
+    seen: Vec<bool>,
+    container_links: ConnectedLinks,
+    cluster_parents: ConnectedLinks,
+    queue: VecDeque<ConnectedNode>,
+}
+
+impl ConnectedWalkScratch {
+    fn retainable(&self) -> bool {
+        const MAX_POOLED_NODES: usize = 4096;
+        const MAX_POOLED_LINKS: usize = 4 * MAX_POOLED_NODES;
+        self.nodes.capacity() <= MAX_POOLED_NODES
+            && self.excluded.capacity() <= MAX_POOLED_LINKS
+            && self.child_order.capacity() <= MAX_POOLED_LINKS
+            && self.children.capacity() <= MAX_POOLED_LINKS
+            && self.cluster_rows.capacity() <= MAX_POOLED_LINKS
+            && self.container_links.neighbors.capacity() <= MAX_POOLED_LINKS
+            && self.cluster_parents.neighbors.capacity() <= MAX_POOLED_LINKS
+    }
+}
+
+thread_local! {
+    static CONNECTED_WALK_SCRATCH: std::cell::Cell<Option<Box<ConnectedWalkScratch>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl ArenaGraph {
@@ -241,6 +284,7 @@ impl ArenaGraph {
                 y: p.y + delta.y,
             };
             if let Ok(point) = self.owner_node_point(n) {
+                self.trial_geometry_writes.record_node(n);
                 self.write_owner_point(&point, target)
                     .expect("translated member Point");
                 self.nodes[n.0 as usize].rect.origin = target;
@@ -296,28 +340,47 @@ impl ArenaGraph {
         start: ConnectedNode,
         excluded: &[ConnectedNode],
     ) -> Vec<ConnectedNode> {
-        let view = ConnectedWalkView {
-            graph: self,
-            nodes: vec![ConnectedWalkNode::default(); self.nodes.len()],
-        };
+        let mut scratch = CONNECTED_WALK_SCRATCH
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let result = self.connected_node_views_with_scratch(start, excluded, &mut scratch);
+        if scratch.retainable() {
+            let _ = CONNECTED_WALK_SCRATCH.try_with(|slot| slot.set(Some(scratch)));
+        }
+        result
+    }
+
+    fn connected_node_views_with_scratch(
+        &self,
+        start: ConnectedNode,
+        excluded_nodes: &[ConnectedNode],
+        scratch: &mut ConnectedWalkScratch,
+    ) -> Vec<ConnectedNode> {
+        let ConnectedWalkScratch {
+            nodes,
+            excluded,
+            by_tala_id,
+            child_marks,
+            child_order,
+            children,
+            containers,
+            cluster_rows,
+            clusters,
+            excluded_flags,
+            seen,
+            container_links,
+            cluster_parents,
+            queue,
+        } = scratch;
+        let node_count = self.nodes.len();
+        nodes.clear();
+        nodes.resize_with(node_count, ConnectedWalkNode::default);
+        let view = ConnectedWalkView { graph: self, nodes };
         let start = view.canonical(start);
-        let excluded = excluded
-            .iter()
-            .copied()
-            .map(|n| view.canonical(n))
-            .collect::<Vec<_>>();
-        // Built on first use: many walks never consult a source child order.
-        let node_by_tala_id_cell = std::cell::OnceCell::new();
-        let node_by_tala_id = || {
-            node_by_tala_id_cell.get_or_init(|| {
-                let mut index = crate::internal::IdHashMap::default();
-                index.reserve(self.nodes.len());
-                for node in &self.nodes {
-                    index.entry(node.tala_id).or_insert(node.input_id);
-                }
-                index
-            })
-        };
+        excluded.clear();
+        excluded.extend(excluded_nodes.iter().copied().map(|n| view.canonical(n)));
         #[cfg(feature = "diagnostic-traces")]
         let trace_connected = crate::internal::trace_env_value("D2RS_TRACE_CONNECTED_ORDER")
             .is_some_and(|target| {
@@ -325,77 +388,83 @@ impl ArenaGraph {
             });
         // Both child orders use active owners. Stamp each owner once per
         // source slice for duplicate suppression and the subset test.
-        let mut child_marks = Vec::new();
         let mut child_stamp = 0u32;
-        let mut child_views = |n| {
-            let active = || {
-                self.container_node_order(Some(n))
-                    .into_iter()
-                    .map(|child| ConnectedNode::Active(view.owner(child)))
-                    .collect::<Vec<_>>()
-            };
+        children.clear();
+        containers.clear();
+        // The ordinary container and cluster-vessel walks both read the
+        // same child row. Resolve it once and store all rows contiguously.
+        for node in self.nodes.iter().filter(|n| n.is_container) {
+            let n = node.input_id;
             let container = view.retained(n);
-            let Some(source) = self
+            let start = children.len();
+            let mut append_active = |children: &mut Vec<_>| {
+                self.container_node_order_into(Some(n), child_order);
+                children.extend(
+                    child_order
+                        .iter()
+                        .map(|&child| ConnectedNode::Active(view.owner(child))),
+                );
+            };
+            if let Some(source) = self
                 .connected_container_child_order
                 .get(&self.connected_node_id(container))
                 .filter(|source| !source.is_empty())
-            else {
-                return active();
-            };
-            // Go's retained Graph.Containers slice can preserve a
-            // different child order from the reprojected active vector.
-            // Use that order when it accounts for every active child,
-            // including a retained extracted child. A partial stale
-            // source list must not reorder or omit the live children.
-            if child_stamp == 0 {
-                child_marks.resize(self.nodes.len(), 0u32);
+            {
+                // Use the retained order when it includes every live child.
+                // Only walks with a retained header need the Tala-ID index.
+                if child_stamp == 0 {
+                    child_marks.clear();
+                    child_marks.resize(node_count, 0u32);
+                    by_tala_id.clear();
+                    by_tala_id.reserve(node_count);
+                    for node in &self.nodes {
+                        by_tala_id.entry(node.tala_id).or_insert(node.input_id);
+                    }
+                }
+                child_stamp += 1;
+                children.reserve(source.len());
+                for child_id in source {
+                    let Some(&child) = by_tala_id.get(child_id) else {
+                        continue;
+                    };
+                    let child = view.owner(child);
+                    let mark = &mut child_marks[child.0 as usize];
+                    if *mark != child_stamp {
+                        *mark = child_stamp;
+                        children.push(ConnectedNode::Active(child));
+                    }
+                }
+                if !self.container_node_order_all(Some(n), |child| {
+                    child_marks[view.owner(child).0 as usize] == child_stamp
+                }) {
+                    children.truncate(start);
+                    append_active(children);
+                }
+            } else {
+                append_active(children);
             }
-            child_stamp += 1;
-            let mut ordered = Vec::with_capacity(source.len());
-            for child_id in source {
-                let Some(&child) = node_by_tala_id().get(child_id) else {
-                    continue;
-                };
-                let child = view.owner(child);
-                let mark = &mut child_marks[child.0 as usize];
-                if *mark != child_stamp {
-                    *mark = child_stamp;
-                    ordered.push(ConnectedNode::Active(child));
+
+            containers.push((container, start..children.len()));
+        }
+        // Rows are still in arena order, so cluster members can locate
+        // their container ranges without a second per-node index.
+        cluster_rows.clear();
+        clusters.clear();
+        for cluster in self.clusters.iter().filter(|c| self.cluster_is_active(c)) {
+            let start = cluster_rows.len();
+            for &member in &cluster.members {
+                if self.nodes[member.0 as usize].is_container {
+                    let index = containers
+                        .binary_search_by_key(&member, |(container, _)| container.arena_node())
+                        .expect("cluster member container has a child row");
+                    cluster_rows.push(containers[index].1.clone());
                 }
             }
-            if self.container_node_order_all(Some(n), |child| {
-                child_marks[view.owner(child).0 as usize] == child_stamp
-            }) {
-                ordered
-            } else {
-                active()
-            }
-        };
-        // Ownership is immutable during this BFS. Resolve each child slice
-        // once, not once per visited node or inverse-parent check.
-        let containers = self
-            .nodes
-            .iter()
-            .filter(|n| n.is_container)
-            .map(|n| (view.retained(n.input_id), child_views(n.input_id)))
-            .collect::<Vec<_>>();
-        let clusters = self
-            .clusters
-            .iter()
-            .filter(|c| self.cluster_is_active(c))
-            .map(|c| {
-                (
-                    ConnectedNode::Active(c.members[0]),
-                    c.members
-                        .iter()
-                        .copied()
-                        .filter(|&n| self.nodes[n.0 as usize].is_container)
-                        .map(&mut child_views)
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut containers = containers;
+            clusters.push((
+                ConnectedNode::Active(cluster.members[0]),
+                start..cluster_rows.len(),
+            ));
+        }
         // Go's ConnectedNodeSet delegates to connectedNodes below 32 nodes,
         // which ranges over Graph.Containers and Graph.Clusters maps. Go 1.27
         // changes that visitation order across processes; the repeatability
@@ -424,10 +493,10 @@ impl ArenaGraph {
         if trace_connected {
             let source = containers
                 .iter()
-                .map(|(container, children)| {
+                .map(|(container, range)| {
                     (
                         self.connected_node_id(*container).to_string(),
-                        children
+                        children[range.clone()]
                             .iter()
                             .map(|child| self.connected_node_id(*child).to_string())
                             .collect::<Vec<_>>(),
@@ -494,39 +563,45 @@ impl ArenaGraph {
         }
         // Flags are membership only: queue order still comes from the same
         // edge, cluster and container slices as the pointer walk.
-        let mut flags = vec![0u8; self.nodes.len() * 2];
-        for &node in &excluded {
-            flags[ConnectedWalkView::index(node)] = 1;
+        let slots = node_count * 2;
+        excluded_flags.clear();
+        excluded_flags.resize(slots, false);
+        for &node in excluded.iter() {
+            excluded_flags[ConnectedWalkView::index(node)] = true;
         }
-        let is_excluded = |node| flags[ConnectedWalkView::index(node)] != 0;
+        let is_excluded = |node| excluded_flags[ConnectedWalkView::index(node)];
         // Exclusion and ownership cannot change during this walk. Build the
         // inverse links in container order once, rather than scan all entries
         // and their children again for every dequeued node. Forward and inverse
         // links share a list so nested-container enqueue order stays exact.
-        containers.retain(|(container, children)| {
-            !is_excluded(*container) && !children.iter().copied().any(is_excluded)
+        containers.retain(|(container, range)| {
+            !is_excluded(*container) && !children[range.clone()].iter().copied().any(is_excluded)
         });
-        let container_links = ConnectedLinks::new(
-            flags.len(),
-            containers.iter().flat_map(|&(container, ref children)| {
-                children
-                    .iter()
+        container_links.rebuild(
+            slots,
+            containers.iter().flat_map(|(container, range)| {
+                let row = &children[range.clone()];
+                let container = *container;
+                row.iter()
                     .map(move |&child| (container, child))
-                    .chain(children.iter().map(move |&child| (child, container)))
+                    .chain(row.iter().map(move |&child| (child, container)))
             }),
         );
-        let cluster_parents = ConnectedLinks::new(
-            flags.len(),
-            clusters.iter().flat_map(|&(vessel, ref members)| {
-                members
+        cluster_parents.rebuild(
+            slots,
+            clusters.iter().flat_map(|(vessel, rows)| {
+                cluster_rows[rows.clone()]
                     .iter()
+                    .map(|range| &children[range.clone()])
                     .filter(|children| !children.iter().copied().any(is_excluded))
                     .flatten()
-                    .map(move |&child| (child, vessel))
+                    .map(move |&child| (child, *vessel))
             }),
         );
-        let mut queue = VecDeque::from([start]);
-        let mut seen = vec![false; self.nodes.len() * 2];
+        queue.clear();
+        queue.push_back(start);
+        seen.clear();
+        seen.resize(slots, false);
         seen[ConnectedWalkView::index(start)] = true;
         let mut result = Vec::new();
         while let Some(current) = queue.pop_front() {
@@ -571,9 +646,9 @@ impl ArenaGraph {
                         edges.for_each_value(|&edge| visit_edge(edge));
                     });
                 }
-                if let Some((_, members)) = clusters.iter().find(|(vessel, _)| *vessel == current) {
-                    for children in members {
-                        for &child in children {
+                if let Some((_, rows)) = clusters.iter().find(|(vessel, _)| *vessel == current) {
+                    for range in &cluster_rows[rows.clone()] {
+                        for &child in &children[range.clone()] {
                             add(child);
                         }
                     }

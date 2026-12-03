@@ -888,6 +888,7 @@ impl ArenaGraph {
                     eprintln!();
                 }
             }
+            self.begin_trial_geometry_writes();
             self.translate_connected_node_boxes(nodes, attempt);
             if crate::internal::trace_env_enabled("TALA_TRACE_ALIGN_CLUSTER_STATE") {
                 eprintln!(

@@ -79,8 +79,15 @@ impl Geometry {
     }
 }
 
+struct PackingNodeGeometry {
+    node: NodeId,
+    geometry: Geometry,
+    point_bound: bool,
+}
+
 pub(super) struct PackingState {
-    nodes: BTreeMap<NodeId, (Geometry, Option<shared_topology::OwnerNodePointSnapshot>)>,
+    nodes: Vec<PackingNodeGeometry>,
+    points: BTreeMap<NodeId, shared_topology::OwnerNodePointSnapshot>,
     virtual_nodes: BTreeMap<PackingNodeRef, (Option<Point>, Option<Size>, Option<Point>)>,
     commit_geometry: crate::internal::IdHashMap<PackingNodeRef, (Option<Point>, Size)>,
     captured_has_fixed: bool,
@@ -106,10 +113,9 @@ impl PackingState {
     fn record_value(&mut self, graph: &ArenaGraph, node: PackingNodeRef) {
         // transaction.go::recordNode freezes validation geometry at this
         // node's charged visit, before later Context.Err callbacks can mutate it.
-        let (position, size, metadata) = graph.packing_bounds_geometry(node);
-        self.commit_geometry.insert(node, (position, size));
-        self.captured_has_fixed |= metadata.is_some_and(|node| node.fixed_top_left.is_some());
-        let PackingNodeRef::Node(node) = node else {
+        let PackingNodeRef::Node(id) = node else {
+            let (position, size, _) = graph.packing_bounds_geometry(node);
+            self.commit_geometry.insert(node, (position, size));
             let id = graph.packing_ref_id(node);
             let pending = match node {
                 PackingNodeRef::Cluster(index) => {
@@ -127,16 +133,35 @@ impl PackingState {
             );
             return;
         };
-        self.nodes.insert(
-            node,
-            (
-                Geometry::capture(&graph.nodes[node.0 as usize]),
-                graph
-                    .owner_node_point(node)
-                    .ok()
-                    .map(|point| point.snapshot()),
-            ),
-        );
+        let live = &graph.nodes[id.0 as usize];
+        let geometry = Geometry::capture(live);
+        let point = if graph.has_bound_points() {
+            graph
+                .owner_node_point(id)
+                .ok()
+                .map(|point| point.snapshot())
+        } else {
+            None
+        };
+        let position = point
+            .as_ref()
+            .map_or(geometry.position, |point| point.captured_value());
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_PACKING_GEOMETRY") {
+            let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+            assert_eq!(position.map(bits), graph.position(id).map(bits));
+        }
+        self.commit_geometry
+            .insert(node, (position, geometry.rect.size));
+        self.captured_has_fixed |= live.fixed_top_left.is_some();
+        self.nodes.push(PackingNodeGeometry {
+            node: id,
+            geometry,
+            point_bound: point.is_some(),
+        });
+        if let Some(point) = point {
+            self.points.insert(id, point);
+        }
     }
     pub(super) fn capture(
         graph: &ArenaGraph,
@@ -155,10 +180,15 @@ impl PackingState {
             guard,
             &mut |graph, event| {
                 if let GeometryCaptureEvent::Begin = event {
+                    let node_capacity = graph.node_order.len().min(graph.nodes.len());
                     state = Some(Self {
-                        nodes: BTreeMap::new(),
+                        nodes: Vec::with_capacity(node_capacity),
+                        points: BTreeMap::new(),
                         virtual_nodes: BTreeMap::new(),
-                        commit_geometry: Default::default(),
+                        commit_geometry: crate::internal::IdHashMap::with_capacity_and_hasher(
+                            node_capacity,
+                            Default::default(),
+                        ),
                         captured_has_fixed: false,
                         edge_geometry: CapturedEdgeGeometry {
                             edges: BTreeMap::new(),
@@ -254,21 +284,22 @@ impl PackingState {
         Ok(state)
     }
     pub(super) fn restore(&self, graph: &mut ArenaGraph) {
-        // Restoring a saved binding can only bind its own node. If the live
-        // graph starts without bindings, inline nodes have nothing to release.
+        // Release trial bindings before writing the saved inline geometry.
         let had_bound_points = graph.has_bound_points();
-        for (node, (geometry, point)) in &self.nodes {
-            // An originally inline point must not be hidden by a binding
-            // introduced during the candidate being rolled back.
-            if had_bound_points && point.is_none() {
-                graph.release_materialized_owner_node_point(*node);
+        for saved in &self.nodes {
+            if had_bound_points && !saved.point_bound {
+                graph.release_materialized_owner_node_point(saved.node);
             }
-            geometry.restore(&mut graph.nodes[node.0 as usize]);
-            if let Some(point) = point {
-                graph
-                    .restore_owner_node_point(*node, point)
-                    .expect("packing retains node point ownership");
-            }
+            saved
+                .geometry
+                .restore(&mut graph.nodes[saved.node.0 as usize]);
+        }
+        // A context callback can change an aliased point between charged
+        // visits. Preserve the previous node-ID order for those writes.
+        for (&node, point) in &self.points {
+            graph
+                .restore_owner_node_point(node, point)
+                .expect("packing retains node point ownership");
         }
         for (&node, &(position, size, pending)) in &self.virtual_nodes {
             let id = graph.packing_ref_id(node);
@@ -1204,6 +1235,46 @@ mod tests {
         graph.translate_owner_point(NodeId(0), 1.0, 2.0);
         saved.restore(&mut graph);
         assert_eq!(geometry(&graph), before);
+    }
+
+    #[test]
+    fn rollback_of_aliases_keeps_node_id_order_when_capture_order_differs() {
+        let mut graph = prepared();
+        graph.initialize_shared_topology();
+        let original = Point { x: 8.0, y: 13.0 };
+        let point = graph.allocate_owner_node_point(Some(original));
+        let lower = NodeId(0);
+        let higher = NodeId(1);
+        let context = PackingContext;
+        let mut guard =
+            limits::WorkGuard::new(Some(&context), "BinPack", MAX_BIN_PACK_WORK_UNITS).unwrap();
+        let mut saved = PackingState::capture(&graph, &mut guard, false).unwrap();
+        saved.nodes.clear();
+        graph.bind_owner_node_point(higher, point.clone()).unwrap();
+        saved.record_value(&graph, PackingNodeRef::Node(higher));
+        // Simulate a context callback between the two charged visits.
+        graph
+            .write_owner_point(&point, Point { x: 21.0, y: 34.0 })
+            .unwrap();
+        graph.bind_owner_node_point(lower, point.clone()).unwrap();
+        saved.record_value(&graph, PackingNodeRef::Node(lower));
+
+        saved.restore(&mut graph);
+
+        assert_eq!(graph.position(lower), Some(original));
+        assert_eq!(graph.position(higher), Some(original));
+        assert!(
+            graph
+                .owner_node_point(lower)
+                .unwrap()
+                .same_allocation(&point)
+        );
+        assert!(
+            graph
+                .owner_node_point(higher)
+                .unwrap()
+                .same_allocation(&point)
+        );
     }
 
     #[test]

@@ -33,9 +33,7 @@ pub(in crate::internal) fn owner_edge_score_with_inert_external(
         && workspace.active_edge_ids(node).iter().all(|edge| {
             !workspace.edge_records[edge.0 as usize].is_between_table_columns()
         })
-        && (0..workspace.nodes.len()).all(|index| {
-            workspace.position(NodeId(index as u32)).is_some()
-        })
+        && workspace_positions_present(workspace)
         // Skipping intermediate publications must not change rounding of an
         // implicit descendant's accumulated translations. Only direct owner
         // assignments can be coalesced across rejected candidates.
@@ -59,10 +57,10 @@ pub(super) fn mirror(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>
 
 /// `mirror` for the publications of one candidate loop. With `complete`,
 /// the loop's context cannot mutate the graph, so between publications only
-/// the owner positions of moved nodes change, by translation: positioned
-/// boxes stay positioned and the topology is fixed. A projection found
-/// complete then stays complete, and `complete` remembers it instead of
-/// checking every box again.
+/// the owner positions of moved nodes change, by translation. A complete
+/// projection stays complete, and a mapped owner with a nil position
+/// prevents completeness for the whole loop. An external carrier can
+/// become inert after a descendant replay clears its position.
 pub(super) fn mirror_known(
     workspace: &mut ArenaGraph,
     session: &OwnerScoreSession<'_>,
@@ -72,49 +70,42 @@ pub(super) fn mirror_known(
         mirror(workspace, session);
         return;
     };
-    // With D2RS_VERIFY_SIZED_QUIET, a remembered completeness is checked.
-    if known.complete
+    if known.status != PositionProjectionStatus::Incomplete
         && (super::quiet::verify()
+            || crate::internal::trace_env_enabled("D2RS_VERIFY_POSITION_COUNT")
             || crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF")
             || crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG"))
     {
-        assert!(
+        assert_eq!(
+            known.status == PositionProjectionStatus::Complete,
             complete_position_projection(workspace, session, true),
-            "mirror: a complete position projection became incomplete within a candidate loop"
+            "mirror: position projection completeness changed within a candidate loop"
         );
     }
-    if known.complete || complete_position_projection(workspace, session, true) {
-        known.complete = true;
+    if known.status == PositionProjectionStatus::Incomplete {
+        known.status = position_projection_status(workspace, session, true);
+    }
+    if known.status == PositionProjectionStatus::Complete {
         let KnownMirror {
             captured,
-            moved_external,
-            moved_locals,
+            projection,
             log,
             ..
         } = known;
         let mut log = log.as_mut();
-        if let Some(locals) = moved_locals {
-            publish_moved_positions(workspace, session, locals, &mut log);
+        if let Some(projection) = projection {
+            publish_moved_positions(workspace, session, &projection.local, &mut log);
             if crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF") {
                 verify_positions_published(workspace, session);
             }
-        } else {
-            // publish_positions, collecting moved_local_nodes in the same walk.
-            *moved_locals = Some(publish_positions_collecting(
-                workspace, session, captured, &mut log,
-            ));
-        }
-        if let Some(slots) = moved_external {
-            publish_moved_external_positions(workspace, session, slots, &mut log);
+            publish_moved_external_positions(workspace, session, &projection.external, &mut log);
             if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW")
                 || crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF")
             {
                 verify_external_positions_published(workspace, session);
             }
         } else {
-            // publish_external_positions, collecting moved_external_slots in
-            // the same walk.
-            *moved_external = Some(publish_external_positions_collecting(
+            *projection = Some(publish_positions_and_collect_moves(
                 workspace, session, captured, &mut log,
             ));
         }
@@ -201,12 +192,9 @@ fn external_node(workspace: &ArenaGraph, slot: ExternalSlot) -> &crate::internal
 /// publication has refreshed every external projection, a later one only
 /// rereads the projections whose owner point that movement can change.
 pub(super) struct KnownMirror {
-    complete: bool,
+    status: PositionProjectionStatus,
     captured: Vec<NodeId>,
-    moved_external: Option<Vec<ExternalSlot>>,
-    // After the first complete publication: the workspace nodes whose owner
-    // position a translation of `captured` can change (moved_local_nodes).
-    moved_locals: Option<Vec<NodeId>>,
+    projection: Option<MovedProjection>,
     // The loop's undo log, when the caller tracks exactness by it.
     log: Option<PositionUndoLog>,
     // A publication the log does not cover ran.
@@ -216,10 +204,9 @@ pub(super) struct KnownMirror {
 impl KnownMirror {
     pub(super) fn new(captured: impl IntoIterator<Item = NodeId>) -> Self {
         Self {
-            complete: false,
+            status: PositionProjectionStatus::Incomplete,
             captured: captured.into_iter().collect(),
-            moved_external: None,
-            moved_locals: None,
+            projection: None,
             log: None,
             log_broken: false,
         }
@@ -252,7 +239,7 @@ impl KnownMirror {
     /// `owner_edge_score_with_inert_external`) in the state this loop starts
     /// from; only translations of `captured` follow, so it stays complete.
     pub(super) fn seed_complete(&mut self) {
-        self.complete = true;
+        self.status = PositionProjectionStatus::Complete;
     }
 }
 
@@ -261,6 +248,49 @@ enum ExternalSlot {
     Container(usize),
     ContainerChild(i64, usize),
     AggregateChild(i64, usize),
+}
+
+struct MovedProjection {
+    local: Vec<NodeId>,
+    external: Vec<ExternalSlot>,
+}
+
+fn publish_positions_and_collect_moves(
+    workspace: &mut ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+    captured: &[NodeId],
+    log: &mut Option<&mut PositionUndoLog>,
+) -> MovedProjection {
+    let owner = session.owner();
+    let mut captured_cells = Vec::new();
+    if owner.has_bound_points() {
+        captured_cells.extend(
+            captured
+                .iter()
+                .filter_map(|&node| owner.owner_bound_point_allocation(node)),
+        );
+    }
+    // The local and external publications read the same owner point bindings.
+    // Still publish every box once, since the workspace may start stale.
+    let moves = |node| {
+        captured.contains(&node)
+            || (!captured_cells.is_empty()
+                && owner
+                    .owner_bound_point_allocation(node)
+                    .is_some_and(|cell| captured_cells.contains(&cell)))
+    };
+    let local = publish_positions_collecting(workspace, session, moves, log);
+    let external = publish_external_positions_collecting(workspace, session, moves, log);
+    #[cfg(feature = "diagnostic-traces")]
+    if crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG") {
+        assert_eq!(local, moved_local_nodes(session, captured), "moved locals");
+        assert_eq!(
+            external,
+            moved_external_slots(workspace, session, captured),
+            "moved external slots"
+        );
+    }
+    MovedProjection { local, external }
 }
 
 /// External projections whose `owner_geometry_source` position a translation
@@ -366,21 +396,126 @@ pub(super) fn complete_position_projection(
     session: &OwnerScoreSession<'_>,
     allow_inert_nil: bool,
 ) -> bool {
-    session.current_mapping().nodes().len() == workspace.nodes.len()
-        && workspace.clusters.is_empty()
-        && workspace.sequences.is_empty()
-        && workspace.transaction_external_containers.iter()
-            .chain(workspace.transaction_external_container_children.values().flatten())
-            .chain(workspace.transaction_external_aggregate_children.values().flatten())
-            .all(|node| node.owner_geometry_source.is_some_and(|source| {
-                session.owner().position(source).is_some()
-                    || (allow_inert_nil && node.position.is_none())
-            }))
-        // A positioned carrier with a nil owner still needs descendant
-        // replay before clearing it. An already-nil external carrier is inert:
-        // translate_node_with_children only translates Some external points.
-        // Inline points must all remain explicit, as before.
-        && session.current_mapping().nodes().iter().all(|&node| session.owner().position(node).is_some())
+    position_projection_status(workspace, session, allow_inert_nil)
+        == PositionProjectionStatus::Complete
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PositionProjectionStatus {
+    Complete,
+    MissingOwnerPosition,
+    Incomplete,
+}
+
+fn position_projection_status(
+    workspace: &ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+    allow_inert_nil: bool,
+) -> PositionProjectionStatus {
+    let owner = session.owner();
+    // TopLeft is inline unless the arena has point bindings. In the common
+    // inline case, avoid probing the binding slots for every projected node.
+    let has_bindings = owner.has_bound_points();
+    let owner_positioned = |node: NodeId| {
+        if has_bindings {
+            owner.position(node).is_some()
+        } else {
+            owner.nodes[node.0 as usize].position.is_some()
+        }
+    };
+    let status = position_projection_status_with(
+        workspace,
+        session,
+        allow_inert_nil,
+        owner_positioned,
+        |mapped| {
+            if owner.unpositioned_node_count() == 0 {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(PositionCountFast);
+                true
+            } else {
+                #[cfg(feature = "diagnostic-traces")]
+                crate::internal::call_counts::count!(PositionCountSubsetScan);
+                mapped.iter().copied().all(owner_positioned)
+            }
+        },
+    );
+    #[cfg(feature = "diagnostic-traces")]
+    if crate::internal::trace_env_enabled("D2RS_VERIFY_POSITION_COUNT") {
+        assert_eq!(
+            status,
+            position_projection_status_with(
+                workspace,
+                session,
+                allow_inert_nil,
+                |node| owner.position(node).is_some(),
+                |mapped| mapped.iter().all(|&node| owner.position(node).is_some()),
+            ),
+            "owner position projection differs from logical point scan"
+        );
+    }
+    status
+}
+
+fn workspace_positions_present(workspace: &ArenaGraph) -> bool {
+    let logical_scan = || {
+        (0..workspace.nodes.len()).all(|index| workspace.position(NodeId(index as u32)).is_some())
+    };
+    let present = if workspace.has_bound_points() {
+        logical_scan()
+    } else {
+        workspace.nodes.iter().all(|node| node.position.is_some())
+    };
+    #[cfg(feature = "diagnostic-traces")]
+    if crate::internal::trace_env_enabled("D2RS_VERIFY_POSITION_COUNT") {
+        assert_eq!(present, logical_scan(), "workspace position scan differs");
+    }
+    present
+}
+
+fn position_projection_status_with(
+    workspace: &ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+    allow_inert_nil: bool,
+    owner_positioned: impl Fn(NodeId) -> bool,
+    mapped_positioned: impl FnOnce(&[NodeId]) -> bool,
+) -> PositionProjectionStatus {
+    let mapped = session.current_mapping().nodes();
+    if mapped.len() != workspace.nodes.len()
+        || !workspace.clusters.is_empty()
+        || !workspace.sequences.is_empty()
+    {
+        return PositionProjectionStatus::Incomplete;
+    }
+    let mut external = workspace
+        .transaction_external_containers
+        .iter()
+        .chain(
+            workspace
+                .transaction_external_container_children
+                .values()
+                .flatten(),
+        )
+        .chain(
+            workspace
+                .transaction_external_aggregate_children
+                .values()
+                .flatten(),
+        );
+    // A positioned carrier with a nil owner needs descendant replay
+    // before clearing it. An already-nil external carrier is inert.
+    if !external.all(|node| {
+        node.owner_geometry_source.is_some_and(|source| {
+            owner_positioned(source) || (allow_inert_nil && node.position.is_none())
+        })
+    }) {
+        return PositionProjectionStatus::Incomplete;
+    }
+    if mapped_positioned(mapped) {
+        PositionProjectionStatus::Complete
+    } else {
+        PositionProjectionStatus::MissingOwnerPosition
+    }
 }
 
 /// Workspace nodes whose canonical owner position a translation of
@@ -455,25 +590,17 @@ fn publish_local(
 fn publish_positions_collecting(
     workspace: &mut ArenaGraph,
     session: &OwnerScoreSession<'_>,
-    captured: &[NodeId],
+    moves: impl Fn(NodeId) -> bool,
     log: &mut Option<&mut PositionUndoLog>,
 ) -> Vec<NodeId> {
     let owner = session.owner();
-    let captured_cells = captured
-        .iter()
-        .filter_map(|&node| owner.owner_bound_point_allocation(node))
-        .collect::<Vec<_>>();
     let mut moved = Vec::new();
     for (index, &canonical) in session.current_mapping().nodes().iter().enumerate() {
         let local = NodeId(index as u32);
         #[cfg(feature = "diagnostic-traces")]
         let previous = position_bits(workspace.position(local));
         publish_local(workspace, local, owner.position(canonical), log);
-        if captured.contains(&canonical)
-            || owner
-                .owner_bound_point_allocation(canonical)
-                .is_some_and(|cell| captured_cells.contains(&cell))
-        {
+        if moves(canonical) {
             moved.push(local);
         } else {
             #[cfg(feature = "diagnostic-traces")]
@@ -481,14 +608,6 @@ fn publish_positions_collecting(
                 crate::internal::call_counts::count!(SizedFirstPublishStale);
             }
         }
-    }
-    #[cfg(feature = "diagnostic-traces")]
-    if crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG") {
-        assert_eq!(
-            moved,
-            moved_local_nodes(session, captured),
-            "fused moved locals"
-        );
     }
     moved
 }
@@ -614,22 +733,9 @@ fn refresh_external_position_logged(
 fn publish_external_positions_collecting(
     workspace: &mut ArenaGraph,
     session: &OwnerScoreSession<'_>,
-    captured: &[NodeId],
+    moves: impl Fn(NodeId) -> bool,
     log: &mut Option<&mut PositionUndoLog>,
 ) -> Vec<ExternalSlot> {
-    let owner = session.owner();
-    let captured_cells = captured
-        .iter()
-        .filter_map(|&node| owner.owner_bound_point_allocation(node))
-        .collect::<Vec<_>>();
-    let moves = |node: &crate::internal::ArenaNode| {
-        node.owner_geometry_source.is_some_and(|source| {
-            captured.contains(&source)
-                || owner
-                    .owner_bound_point_allocation(source)
-                    .is_some_and(|cell| captured_cells.contains(&cell))
-        })
-    };
     let mut slots = Vec::new();
     for (index, node) in workspace
         .transaction_external_containers
@@ -640,7 +746,7 @@ fn publish_external_positions_collecting(
         #[cfg(feature = "diagnostic-traces")]
         let previous = position_bits(node.position);
         refresh_external_position_logged(node, session, LogSlot::External(slot), log);
-        if moves(node) {
+        if node.owner_geometry_source.is_some_and(&moves) {
             slots.push(slot);
         } else {
             #[cfg(feature = "diagnostic-traces")]
@@ -655,7 +761,7 @@ fn publish_external_positions_collecting(
             #[cfg(feature = "diagnostic-traces")]
             let previous = position_bits(node.position);
             refresh_external_position_logged(node, session, LogSlot::External(slot), log);
-            if moves(node) {
+            if node.owner_geometry_source.is_some_and(&moves) {
                 slots.push(slot);
             } else {
                 #[cfg(feature = "diagnostic-traces")]
@@ -671,7 +777,7 @@ fn publish_external_positions_collecting(
             #[cfg(feature = "diagnostic-traces")]
             let previous = position_bits(node.position);
             refresh_external_position_logged(node, session, LogSlot::External(slot), log);
-            if moves(node) {
+            if node.owner_geometry_source.is_some_and(&moves) {
                 slots.push(slot);
             } else {
                 #[cfg(feature = "diagnostic-traces")]
@@ -680,11 +786,6 @@ fn publish_external_positions_collecting(
                 }
             }
         }
-    }
-    #[cfg(feature = "diagnostic-traces")]
-    if crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG") {
-        let expected = moved_external_slots(workspace, session, captured);
-        assert_eq!(slots, expected, "fused moved external slots");
     }
     slots
 }
@@ -1096,6 +1197,95 @@ mod tests {
     }
 
     #[test]
+    fn incremental_publication_follows_owner_point_aliases() {
+        let input = input();
+        let mut owner = ArenaGraph::from_input(&input);
+        let initial = Point { x: 80., y: 40. };
+        let shared = owner.allocate_owner_node_point(Some(initial));
+        for id in [NodeId(0), NodeId(1), NodeId(3)] {
+            owner.bind_owner_node_point(id, shared.clone()).unwrap();
+        }
+        let mapping_nodes = vec![NodeId(0), NodeId(1)];
+        owner
+            .set_owner_view_node_mapping(OwnerGraphId(0), mapping_nodes.clone())
+            .unwrap();
+        let mapping =
+            CanonicalScoreMapping::new(owner.topology_arena_id().unwrap(), mapping_nodes, vec![]);
+        let mut session =
+            OwnerScoreSession::new(&mut owner, OwnerGraphId(0), mapping, None).unwrap();
+        let mut local = Graph::default();
+        for name in ["container", "nearby"] {
+            local.add_node(Node::new(
+                name,
+                Size {
+                    width: 100.,
+                    height: 80.,
+                },
+            ));
+        }
+        let mut workspace = ArenaGraph::from_input(&local);
+        let mut child = workspace.nodes[0].clone();
+        child.owner_geometry_source = Some(NodeId(3));
+        let key = workspace.nodes[0].tala_id;
+        workspace
+            .transaction_external_container_children
+            .insert(key, vec![child]);
+
+        let mut known = KnownMirror::new([NodeId(0)]);
+        for next in [initial, Point { x: 120., y: -0.0 }] {
+            session
+                .owner_mut()
+                .write_owner_point(&shared, next)
+                .unwrap();
+            mirror_known(&mut workspace, &session, Some(&mut known));
+            let child = &workspace.transaction_external_container_children[&key][0];
+            assert_eq!(
+                position_bits(workspace.position(NodeId(1))),
+                position_bits(Some(next))
+            );
+            assert_eq!(position_bits(child.position), position_bits(Some(next)));
+        }
+    }
+
+    #[test]
+    fn projection_admission_uses_bound_nil_over_inline_position() {
+        let mut input = Graph::default();
+        let node = input.add_node(Node::new(
+            "node",
+            Size {
+                width: 10.,
+                height: 8.,
+            },
+        ));
+        let point = Point { x: 10., y: 20. };
+        let mut owner = ArenaGraph::from_input(&input);
+        owner.set_position(node, point);
+        let mut workspace = owner.clone();
+        let mapping =
+            CanonicalScoreMapping::new(owner.topology_arena_id().unwrap(), vec![node], vec![]);
+        let mut session =
+            OwnerScoreSession::new(&mut owner, OwnerGraphId(0), mapping, None).unwrap();
+        assert!(complete_position_projection(&workspace, &session, true));
+
+        let owner = session.owner_mut();
+        let nil = owner.allocate_owner_node_point(None);
+        owner.bind_owner_node_point(node, nil).unwrap();
+        // Projection frame writes can leave an inline coordinate shadowed by
+        // a nil TopLeft binding.
+        owner.nodes[node.0 as usize].position = Some(point);
+        assert!(!complete_position_projection(&workspace, &session, true));
+        let mut known = KnownMirror::new([]);
+        for _ in 0..2 {
+            mirror_known(&mut workspace, &session, Some(&mut known));
+            assert_eq!(known.status, PositionProjectionStatus::MissingOwnerPosition);
+            assert_eq!(workspace.position(node), None);
+        }
+
+        session.owner_mut().set_position(node, point);
+        assert!(complete_position_projection(&workspace, &session, true));
+    }
+
+    #[test]
     fn nil_external_projection_preserves_its_origin_while_owner_moves() {
         let mut input = Graph::default();
         input.add_node(Node::new(
@@ -1183,7 +1373,11 @@ mod tests {
             .owner_mut()
             .set_position(NodeId(0), Point { x: 10., y: 20. });
         mirror_with_descendants(&mut expected, &session);
-        mirror(&mut workspace, &session);
+        let mut known = KnownMirror::new([NodeId(0)]);
+        mirror_known(&mut workspace, &session, Some(&mut known));
+        assert_eq!(known.status, PositionProjectionStatus::Incomplete);
+        mirror_known(&mut workspace, &session, Some(&mut known));
+        assert_eq!(known.status, PositionProjectionStatus::Complete);
         let actual = &workspace
             .transaction_external_container_children
             .values()

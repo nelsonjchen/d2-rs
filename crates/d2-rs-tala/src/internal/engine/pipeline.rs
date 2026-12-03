@@ -9143,6 +9143,24 @@ impl Pipeline {
             prearranged,
             fixed_sizes,
             true,
+            None,
+        )
+    }
+
+    /// Go's newSeedInput builds shared input before attempts (seedgraph.go).
+    /// Each seed still builds its own mutable arena from that source.
+    pub(super) fn new_seed(
+        input: &Arc<Graph>,
+        seed: i64,
+        placement_input: &std::sync::OnceLock<Arc<Graph>>,
+    ) -> Self {
+        Self::new_with_rng_trace(
+            Arc::clone(input),
+            seed,
+            false,
+            false,
+            true,
+            Some(placement_input),
         )
     }
 
@@ -9161,6 +9179,7 @@ impl Pipeline {
             prearranged,
             fixed_sizes,
             false,
+            None,
         )
     }
 
@@ -9170,7 +9189,14 @@ impl Pipeline {
         prearranged: bool,
         fixed_sizes: bool,
     ) -> Self {
-        Self::new_with_rng_trace(Arc::clone(input), seed, prearranged, fixed_sizes, false)
+        Self::new_with_rng_trace(
+            Arc::clone(input),
+            seed,
+            prearranged,
+            fixed_sizes,
+            false,
+            None,
+        )
     }
 
     fn new_with_rng_trace(
@@ -9179,6 +9205,7 @@ impl Pipeline {
         prearranged: bool,
         fixed_sizes: bool,
         trace_rng_init: bool,
+        placement_input: Option<&std::sync::OnceLock<Arc<Graph>>>,
     ) -> Self {
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_enabled("TALA_TRACE_PIPELINE_NEW") {
@@ -9280,7 +9307,22 @@ impl Pipeline {
             // retained source Graph at that same boundary: those scopes read
             // its endpoint IDs as the original pointer topology while
             // projecting the newly discovered aggregate vessels.
-            Self::reset_placement_input_endpoints(&mut input, &graph);
+            if let Some(prepared_input) = placement_input {
+                // Cluster reset runs before any seed-specific placement, so
+                // its source-side endpoint changes are the same for every seed.
+                let prepared = prepared_input.get_or_init(|| {
+                    let mut prepared = Arc::clone(&input);
+                    Self::reset_placement_input_endpoints(&mut prepared, &graph);
+                    prepared
+                });
+                #[cfg(feature = "diagnostic-traces")]
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_PLACEMENT_INPUT") {
+                    assert!(Self::placement_input_endpoints_match(prepared, &graph));
+                }
+                input = Arc::clone(prepared);
+            } else {
+                Self::reset_placement_input_endpoints(&mut input, &graph);
+            }
             // A fresh full layout owns all automatic routes and route-derived
             // presentation. The Go pipeline clears these at its first stage;
             // graph snapshots can contain a prior result, so retaining those
@@ -9377,18 +9419,7 @@ impl Pipeline {
 
         // A child scope can keep its source snapshot if resetting clusters
         // preserves every endpoint, as it does for freshly projected edges.
-        let endpoints_changed = input.source_edge_endpoints != graph.source_edge_endpoints
-            || input.source_edge_endpoints_by_id != graph.source_edge_endpoints_by_id
-            || graph.member_edges().any(|edge| {
-                input
-                    .edges
-                    .get(edge.input_id.0 as usize)
-                    .is_some_and(|stored| {
-                        stored.source != graph.nodes[edge.from.0 as usize].input_id
-                            || stored.target != graph.nodes[edge.to.0 as usize].input_id
-                    })
-            });
-        if endpoints_changed {
+        if !Self::placement_input_endpoints_match(input, graph) {
             Self::write_placement_input_endpoints(Arc::make_mut(input), graph);
         }
 
@@ -9408,6 +9439,20 @@ impl Pipeline {
                 copy.source_edge_endpoints_by_id
             );
         }
+    }
+
+    fn placement_input_endpoints_match(input: &Graph, graph: &ArenaGraph) -> bool {
+        input.source_edge_endpoints == graph.source_edge_endpoints
+            && input.source_edge_endpoints_by_id == graph.source_edge_endpoints_by_id
+            && graph.member_edges().all(|edge| {
+                input
+                    .edges
+                    .get(edge.input_id.0 as usize)
+                    .is_none_or(|stored| {
+                        stored.source == graph.nodes[edge.from.0 as usize].input_id
+                            && stored.target == graph.nodes[edge.to.0 as usize].input_id
+                    })
+            })
     }
 
     fn write_placement_input_endpoints(input: &mut Graph, graph: &ArenaGraph) {
@@ -10663,6 +10708,31 @@ impl Pipeline {
     pub(super) fn snapshot(&self, stage: LayoutStage) -> LayoutSnapshot {
         let mut retained_graph = self.graph.clone();
         retained_graph.detach_cost_owner();
+        let mut snapshot = self.snapshot_state(stage);
+        snapshot.graph = Some(retained_graph);
+        snapshot
+    }
+
+    /// The seed coordinator owns the completed arena, like Go's seedResult
+    /// (result.go). Transfer it after collecting the snapshot records.
+    pub(super) fn into_seed_snapshot(mut self, stage: LayoutStage) -> LayoutSnapshot {
+        let mut snapshot = self.snapshot_state(stage);
+        self.graph.detach_cost_owner();
+        self.graph.projection_memo = Default::default();
+        snapshot.graph = Some(self.graph);
+        snapshot
+    }
+
+    fn snapshot_state(&self, stage: LayoutStage) -> LayoutSnapshot {
+        // Public snapshots use arena allocation order, independent of the
+        // live Graph.Edges order used for scoring.
+        let mut edge_ids = self.graph.edge_order.with_header(|header| {
+            let mut ids = Vec::with_capacity(header.len());
+            header.for_each_visible(|edge| ids.extend(*edge));
+            ids
+        });
+        edge_ids.sort_unstable();
+        edge_ids.dedup();
         LayoutSnapshot {
             stage,
             cell_size: self.graph.cell_size,
@@ -10695,21 +10765,16 @@ impl Pipeline {
                     sizeless_edge_length: self.graph.sizeless_edge_length(node.input_id, true),
                 })
                 .collect(),
-            // This public input-ID result retains input allocation order;
-            // GraphJSON separately serializes actual Graph.Edges ordering.
-            edges: self
-                .graph
-                .edge_records
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| self.graph.edge_order.contains(&EdgeId(*index as u32)))
-                .map(|(_, edge)| LayoutEdgeState {
+            edges: edge_ids
+                .into_iter()
+                .filter_map(|id| self.graph.edge_records.get(id.0 as usize))
+                .map(|edge| LayoutEdgeState {
                     edge: edge.input_id,
                     tala_id: edge.tala_id,
                     source_node: edge.from,
                     target_node: edge.to,
                     is_curve: edge.is_curve,
-                    points: edge.route.read().clone(),
+                    points: edge.route.read().into_vec(),
                     label: edge.label.clone(),
                 })
                 .collect(),
@@ -10717,10 +10782,7 @@ impl Pipeline {
             hierarchy_placements: self.hierarchy_placements.clone(),
             hierarchy_assignments: self.hierarchy_assignments.clone(),
             hierarchy_rng_shuffle_lengths: self.hierarchy_rng.shuffle_lengths().to_vec(),
-            // Keep the completed arena for the adapter-level post-selection
-            // CompoundCandidate pass. The field is serde-skipped, so this
-            // does not alter the diagnostic wire format.
-            graph: Some(retained_graph),
+            graph: None,
             layout_error: None,
         }
     }

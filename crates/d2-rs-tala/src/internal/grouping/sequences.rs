@@ -419,8 +419,10 @@ impl ArenaGraph {
         // bound vessel by its arena handle; an unrelated node may share ID.
         let vessel = self.topology_vessel_node(TopologyVessel::Sequence(sequence_index));
         if let Some(vessel) = vessel {
+            self.trial_geometry_writes.record_node(vessel);
             self.nodes[vessel.0 as usize].rect.size = size;
         } else {
+            self.invalidate_trial_geometry_writes();
             self.set_projected_node_size(vessel_id, size);
         }
         self.serialized_vessel_sizes_by_tala.insert(vessel_id, size);
@@ -496,6 +498,7 @@ impl ArenaGraph {
         }
         for tala_id in self.projected_reverse_dfs_order() {
             if self.projected_node_is_sequence_vessel(tala_id) {
+                self.invalidate_trial_geometry_writes();
                 self.sync_external_sequence(tala_id);
             }
         }
