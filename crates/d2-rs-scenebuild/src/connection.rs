@@ -9,11 +9,12 @@ use d2_rs_render::connection::{
     ConnectionPath, IconMotionPath, MAX_MOVING_ICONS, PathCommand as RouteCommand,
     Point as RoutePoint, flatten_icon_motion_path,
 };
+use d2_rs_render::playback_icons::{IconSchedule, Schedules};
 use d2_rs_scene::{
     AnimationProperty, Easing, EasingKind, Ellipse, Keyframe, LineCap, LineJoin, Mask, Matrix,
     Node, Paint, PaintUnits, Path, PathCommand, PathCommandKind, Point, Primitive, Stroke, Track,
 };
-use d2_rs_target::{Connection, Shape};
+use d2_rs_target::{Connection, Diagram, Shape};
 
 use crate::golib::geo::{self, go_fmadd, go_fmsub, gomath};
 use crate::golib::svgpath;
@@ -41,6 +42,7 @@ impl Builder<'_> {
         c: &Connection,
         crossing_mask: Option<Mask>,
         shared_commands: Option<&[d2_rs_render::png_strokes::PlanCommand]>,
+        icon_schedules: Option<&Schedules<'_>>,
     ) -> Result<Node> {
         let resolved = crate::color::connection_with_gradient_angles(c);
         let c = resolved.as_ref();
@@ -182,8 +184,15 @@ impl Builder<'_> {
                     .map_err(|e| Error(format!("scene: connection {} gradient: {e}", q(&c.id))))?;
             }
         }
-        if c.icon_animation.is_some() {
-            self.add_moving_connection_icons(c, &geometry, stroke_paint, &mut geometry_children)?;
+        let schedule = icon_schedules.and_then(|schedules| schedules.get(c.id.as_str()));
+        if c.icon_animation.is_some() && (icon_schedules.is_none() || schedule.is_some()) {
+            self.add_moving_connection_icons(
+                c,
+                &geometry,
+                stroke_paint,
+                &mut geometry_children,
+                schedule,
+            )?;
         }
         match &self.connection_mask {
             Some(mask) if shared_commands.is_none() => {
@@ -199,93 +208,94 @@ impl Builder<'_> {
         Ok(group)
     }
 
-    /// d2scenebuild.addMovingConnectionIcons for a standalone native scene.
+    /// d2scenebuild.addMovingConnectionIcons.
     fn add_moving_connection_icons(
         &mut self,
         c: &Connection,
         centerline: &ConnectionPath<'_, impl Fn(usize) -> RoutePoint>,
         fill: Option<Paint>,
         children: &mut Vec<Node>,
+        schedule: Option<&IconSchedule>,
     ) -> Result<()> {
         let animation = c.icon_animation.as_ref().expect("moving connection icon");
         let path = flatten_icon_motion_path(centerline);
         if path.length() <= 0.0 {
             return Ok(());
         }
-        let travel = path.transit_duration(animation.duration_ms);
-        let period = IconMotionPath::launch_period(travel, animation.rate);
-        if !period.is_finite() || period <= 0.0 {
-            return Ok(());
-        }
-        let slots = MAX_MOVING_ICONS.min((travel / period).ceil().max(1.0) as usize);
-        let loop_seconds = period * slots as f64;
-        let max_seconds =
-            (i64::MAX / 1_000_000_000) as f64 + (i64::MAX % 1_000_000_000) as f64 / 1e9;
-        let repeat = loop_seconds < max_seconds;
-        let duration = icon_duration(loop_seconds);
-        let seconds = (duration / 1_000_000_000) as f64 + (duration % 1_000_000_000) as f64 / 1e9;
-        let active = (travel / seconds).min(1.0);
-        let positions = path
-            .points
-            .iter()
-            .zip(&path.distances)
-            .map(|(point, distance)| Keyframe {
-                offset: distance / path.length() * active,
-                value: transform_value(Matrix::translate(point.x, point.y)),
-                ..Default::default()
-            })
-            .collect();
-        let motion = Track {
-            property: AnimationProperty::TRANSFORM,
-            duration,
-            repeat,
-            keyframes: Some(positions),
-            ..Default::default()
-        };
-        let opacity = (active < 1.0 || !repeat).then(|| Track {
-            property: AnimationProperty::OPACITY,
-            duration,
-            repeat,
-            keyframes: Some(
-                vec![
-                    Keyframe {
-                        value: number_value(1.0),
-                        easing: Easing {
-                            kind: EasingKind::STEP_END,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                    Keyframe {
-                        offset: active,
-                        value: number_value(0.0),
-                        ..Default::default()
-                    },
-                ]
-                .into(),
-            ),
-            ..Default::default()
-        });
-        for i in 0..slots {
-            let phase = ((i as f64 * period * 1e9).round() as i64).min(duration - 1);
-            let mut tracks = vec![Track {
-                phase,
-                ..motion.clone()
-            }];
-            if let Some(opacity) = &opacity {
-                tracks.push(Track {
-                    phase,
-                    ..opacity.clone()
-                });
-            }
+        let mut add = |i: usize, shared: &[Track], delay, phase, show_at| -> Result<()> {
             let mut icon = self.connection_icon(
                 c,
                 format!("{}:icon:{i}", c.id),
                 Point::default(),
                 fill.clone(),
             )?;
-            icon.animations = Some(tracks);
+            icon.animations = Some(
+                shared
+                    .iter()
+                    .map(|track| Track {
+                        delay,
+                        phase,
+                        ..track.clone()
+                    })
+                    .collect(),
+            );
+            if show_at > 0 {
+                // A delayed track would otherwise hold a visible icon at its source.
+                let mut gate = Node::new(None);
+                gate.animations = Some(vec![icon_opacity_track(show_at, false, 0.0, 1.0, 1.0)]);
+                gate.children = Some(vec![icon]);
+                icon = gate;
+            }
             children.push(icon);
+            Ok(())
+        };
+        let (travel, period, first, window, start, carried) = if let Some(s) = schedule {
+            let start = s.start_ms.saturating_mul(1_000_000);
+            let mut finish = Vec::new();
+            let mut transit = 0.0;
+            for (i, trip) in s.carried.iter().enumerate() {
+                if trip.transit != transit {
+                    transit = trip.transit;
+                    finish = icon_tracks(&path, transit, transit, false);
+                }
+                let duration = finish[0].duration;
+                let phase = ((trip.progress * duration as f64).round() as i64).min(duration - 1);
+                add(i, &finish, start, phase, 0)?;
+            }
+            (
+                s.transit,
+                s.period,
+                s.first,
+                s.duration_ms as f64 / 1000.0,
+                start,
+                s.carried.len(),
+            )
+        } else {
+            let travel = path.transit_duration(animation.duration_ms);
+            let period = IconMotionPath::launch_period(travel, animation.rate);
+            (travel, period, 0.0, f64::INFINITY, 0, 0)
+        };
+        if !period.is_finite() || period <= 0.0 || first >= window {
+            return Ok(());
+        }
+        let slots = MAX_MOVING_ICONS.min((travel / period).ceil().max(1.0) as usize);
+        let loop_seconds = period * slots as f64;
+        let max_seconds =
+            (i64::MAX / 1_000_000_000) as f64 + (i64::MAX % 1_000_000_000) as f64 / 1e9;
+        let tracks = icon_tracks(&path, travel, loop_seconds, loop_seconds < max_seconds);
+        for i in 0..slots {
+            let offset = i as f64 * period;
+            if schedule.is_some() {
+                let departure = first + offset;
+                if departure >= window {
+                    break;
+                }
+                let delay = start.saturating_add((departure * 1e9).round() as i64);
+                add(carried + i, &tracks, delay, 0, delay)?;
+            } else {
+                let phase = ((offset * 1e9).round() as i64).min(tracks[0].duration - 1);
+                add(i, &tracks, 0, phase, 0)?;
+            }
         }
         Ok(())
     }
@@ -748,6 +758,60 @@ fn icon_duration(seconds: f64) -> i64 {
     ((seconds * 1e9).round() as i64).max(1)
 }
 
+fn icon_tracks(path: &IconMotionPath, travel: f64, loop_seconds: f64, repeat: bool) -> Vec<Track> {
+    let duration = icon_duration(loop_seconds);
+    let seconds = (duration / 1_000_000_000) as f64 + (duration % 1_000_000_000) as f64 / 1e9;
+    let active = (travel / seconds).min(1.0);
+    let positions = path
+        .points
+        .iter()
+        .zip(&path.distances)
+        .map(|(point, distance)| Keyframe {
+            offset: distance / path.length() * active,
+            value: transform_value(Matrix::translate(point.x, point.y)),
+            ..Default::default()
+        })
+        .collect();
+    let mut tracks = vec![Track {
+        property: AnimationProperty::TRANSFORM,
+        duration,
+        repeat,
+        keyframes: Some(positions),
+        ..Default::default()
+    }];
+    if active < 1.0 || !repeat {
+        tracks.push(icon_opacity_track(duration, repeat, 1.0, 0.0, active));
+    }
+    tracks
+}
+
+fn icon_opacity_track(duration: i64, repeat: bool, from: f64, to: f64, end: f64) -> Track {
+    Track {
+        property: AnimationProperty::OPACITY,
+        duration,
+        repeat,
+        keyframes: Some(
+            vec![
+                Keyframe {
+                    value: number_value(from),
+                    easing: Easing {
+                        kind: EasingKind::STEP_END,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Keyframe {
+                    offset: end,
+                    value: number_value(to),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+        ),
+        ..Default::default()
+    }
+}
+
 fn animated_connection_track(base_offset: f64, duration: i64, reverse: bool) -> Track {
     let (mut start, mut end) = (0.0, base_offset);
     if reverse {
@@ -903,11 +967,19 @@ pub(crate) fn connection_geometry<'a>(
     c: &'a Connection,
     shapes: Option<&std::collections::HashMap<String, Shape>>,
 ) -> ConnectionPath<'a, impl Fn(usize) -> RoutePoint + use<'a>> {
-    let stroke_width = |id| {
+    let stroke_width = |id: &str| {
         shapes
             .and_then(|m| m.get(id))
             .map_or(0.0, Shape::rendered_stroke_width)
     };
+    connection_geometry_with_widths(c, stroke_width(&c.src), stroke_width(&c.dst))
+}
+
+fn connection_geometry_with_widths<'a>(
+    c: &'a Connection,
+    src_width: f64,
+    dst_width: f64,
+) -> ConnectionPath<'a, impl Fn(usize) -> RoutePoint + use<'a>> {
     ConnectionPath {
         point: move |i| {
             let p = route_point(c, i);
@@ -919,10 +991,41 @@ pub(crate) fn connection_geometry<'a>(
         stroke_width: c.rendered_stroke_width(),
         src_arrow: &c.src_arrow,
         dst_arrow: &c.dst_arrow,
-        src_width: stroke_width(c.src.as_str()),
-        dst_width: stroke_width(c.dst.as_str()),
+        src_width,
+        dst_width,
         motion_tip: &c.motion_tip,
     }
+}
+
+/// d2target.ConnectionIconPeriods, using the same centerline as the scene.
+pub fn connection_icon_periods(board: &Diagram) -> impl Iterator<Item = (&Connection, f64)> {
+    let mut widths = None;
+    board.connections().iter().filter_map(move |edge| {
+        let animation = edge.icon_animation.as_ref()?;
+        if edge.opacity <= 0.0
+            || !(edge.icon.is_some()
+                || edge.stroke.is_empty()
+                || crate::is_gradient(&edge.stroke)
+                || d2_rs_render::connection::paint_visible(&edge.stroke))
+        {
+            return None;
+        }
+        let widths = widths.get_or_insert_with(|| {
+            board
+                .shapes()
+                .iter()
+                .map(|shape| (shape.id.as_str(), shape.rendered_stroke_width()))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        let width = |id: &str| widths.get(id).copied().unwrap_or(0.0);
+        let geometry = connection_geometry_with_widths(edge, width(&edge.src), width(&edge.dst));
+        let path = flatten_icon_motion_path(&geometry);
+        let period = IconMotionPath::launch_period(
+            path.transit_duration(animation.duration_ms),
+            animation.rate,
+        );
+        period.is_finite().then_some((edge, period))
+    })
 }
 
 /// Convert the shared centerline to typed native commands.

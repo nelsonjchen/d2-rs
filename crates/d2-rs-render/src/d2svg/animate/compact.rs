@@ -445,7 +445,7 @@ impl<'a> FrameParser<'a, '_> {
                     mask &= child.name == "rect"
                         && child.attr("class").is_empty()
                         && child.attr("style").is_empty()
-                        && matches!(fill, "white" | "black");
+                        && is_simple_mask_fill(fill);
                 }
                 Event::End(_) => {
                     let end = offset(&self.reader);
@@ -731,6 +731,22 @@ pub(super) fn share(frames: &[&str], hash: &str) -> Option<(String, Vec<String>)
     (defs.len() + output_size < source_size).then_some((defs, reduced))
 }
 
+/// d2animate.isSimpleMaskFill: native masks use white and black, including
+/// translucent black for connection label cutouts.
+fn is_simple_mask_fill(fill: &str) -> bool {
+    if matches!(fill, "white" | "black") {
+        return true;
+    }
+    let Some(alpha) = fill
+        .strip_prefix("rgba(0,0,0,")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    !alpha.contains(['_', 'e', 'E', '+', '-'])
+        && alpha.parse::<f64>().is_ok_and(|a| (0.0..=1.0).contains(&a))
+}
+
 #[cfg(test)]
 mod tests {
     use super::share;
@@ -744,7 +760,7 @@ mod tests {
         let derived = format!("grad-{}", "b".repeat(40));
         let label = format!("<text>#{gradient}</text>");
         let resources = format!(
-            r##"<defs><linearGradient id="{gradient}"><stop offset="0" stop-color="red"/></linearGradient></defs><defs><linearGradient id="{derived}" xlink:href = "#{gradient}"/></defs><mask id="d2-100" maskUnits="userSpaceOnUse"><rect fill="white" width="500" height="400"/></mask>"##
+            r##"<defs><linearGradient id="{gradient}"><stop offset="0" stop-color="red"/></linearGradient></defs><defs><linearGradient id="{derived}" xlink:href = "#{gradient}"/></defs><mask id="d2-100" maskUnits="userSpaceOnUse"><rect fill="white" width="500" height="400"/><rect fill="rgba(0,0,0,0.75)" x="10" y="10" width="40" height="20"/></mask>"##
         );
         let frames: Vec<_> = (0..8)
             .map(|width| format!(

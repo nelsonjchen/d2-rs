@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! d2cli/gif_loop.go `automaticGIFLoopMS` for a steady board.
-//!
-//! Connection-icon periods stay empty until icon animation is on the target
-//! diagram. Paint periods (shape pulses and moving dashes) are enough for the
-//! diagrams this tree renders.
 
 use d2_rs_core::go_round;
+use d2_rs_scenebuild::connection_icon_periods;
 use d2_rs_scenebuild::golib::svgpath::get_stroke_dash_attributes;
 use d2_rs_target::{Connection, Diagram, Shape};
 use std::collections::BTreeMap;
@@ -206,11 +203,38 @@ fn paint_animation_periods(diagram: &Diagram) -> Vec<f64> {
     periods
 }
 
-/// `rasterMovingUntil` stays open for the whole picture when a shape pulse
-/// or moving dash is on the diagram. Icon-departure periods are not on this
-/// diagram, so an icon-only board still holds.
+/// `rasterMovingUntil` for a steady board. Pulses, dashes and repeating
+/// departures keep the picture moving for the entire hold.
 pub(crate) fn board_moves_continuously(diagram: &Diagram) -> bool {
     !paint_animation_periods(diagram).is_empty()
+        || connection_icon_periods(diagram).next().is_some()
+}
+
+/// d2target.ValidateIconLoopDuration for a steady board.
+pub(crate) fn validate_icon_loop(diagram: &Diagram, loop_ms: u64) -> Result<(), String> {
+    let seconds = loop_ms as f64 / 1000.0;
+    for (edge, period) in connection_icon_periods(diagram) {
+        let animation = edge.icon_animation.as_ref().expect("icon period");
+        if explicit_period(animation) && period > seconds.next_up() {
+            let value = animation.rate.map_or_else(
+                || format!("{}ms", animation.duration_ms),
+                |rate| format!("{}/s", go_fmt_g(rate)),
+            );
+            return Err(format!(
+                "connection {} with icon.style.animated {value} needs an animation loop of at least {}s (got {}s)",
+                d2_rs_core::quote_go_bytes(edge.id.as_bytes()),
+                go_fmt_g(period),
+                go_fmt_g(seconds),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn explicit_period(animation: &d2_rs_target::ConnectionIconAnimation) -> bool {
+    animation
+        .rate
+        .map_or(animation.duration_ms > 0, |rate| rate > 0.0)
 }
 
 fn loop_from_periods(
@@ -286,14 +310,23 @@ fn loop_from_periods(
 
 /// Steady-board loop from `automaticGIFLoopMS`.
 ///
-/// `Ok(None)` means the board has no paint period, so the caller keeps the
-/// 1000 ms still hold. Icon departure periods are not on this diagram yet.
-pub(crate) fn automatic_gif_loop_ms(diagram: &Diagram) -> Result<Option<u64>, String> {
-    let periods = paint_animation_periods(diagram);
+/// `Ok(None)` keeps the 1000 ms still hold for a motionless board.
+pub(crate) fn automatic_gif_loop_ms(
+    diagram: &Diagram,
+    reading_ms: i64,
+) -> Result<Option<u64>, String> {
+    let mut periods = paint_animation_periods(diagram);
+    let mut longest_authored = 0.0_f64;
+    for (edge, period) in connection_icon_periods(diagram) {
+        if explicit_period(edge.icon_animation.as_ref().expect("icon period")) {
+            longest_authored = longest_authored.max(period);
+        }
+        periods.push(period);
+    }
     if periods.is_empty() {
         return Ok(None);
     }
-    loop_from_periods(&periods, 0.0, 0).map(Some)
+    loop_from_periods(&periods, longest_authored, reading_ms).map(Some)
 }
 
 #[cfg(test)]
@@ -349,20 +382,20 @@ mod tests {
 
     #[test]
     fn steady_board_loop_follows_paint_periods() {
-        assert_eq!(automatic_gif_loop_ms(&Diagram::default()).unwrap(), None);
+        assert_eq!(automatic_gif_loop_ms(&Diagram::default(), 0).unwrap(), None);
 
         let mut pulsed = Diagram::default();
         pulsed.shapes = Some(vec![shape(true, 1.0, "")]);
-        assert_eq!(automatic_gif_loop_ms(&pulsed).unwrap(), Some(1000));
+        assert_eq!(automatic_gif_loop_ms(&pulsed, 0).unwrap(), Some(1000));
 
         let mut hidden = Diagram::default();
         hidden.shapes = Some(vec![shape(true, 0.0, "hidden")]);
-        assert_eq!(automatic_gif_loop_ms(&hidden).unwrap(), None);
+        assert_eq!(automatic_gif_loop_ms(&hidden, 0).unwrap(), None);
 
         // gif_loop_test.go: stroke-width 1 and stroke-dash 1 is a 50ms cycle.
         let mut dashed = Diagram::default();
         dashed.connections = Some(vec![wire(1, 1.0)]);
-        assert_eq!(automatic_gif_loop_ms(&dashed).unwrap(), Some(50));
+        assert_eq!(automatic_gif_loop_ms(&dashed, 0).unwrap(), Some(50));
 
         let mut unlabeled_legend = Diagram::default();
         unlabeled_legend.legend = Some(Legend {
@@ -370,7 +403,7 @@ mod tests {
             ..Legend::default()
         });
         assert_eq!(
-            automatic_gif_loop_ms(&unlabeled_legend).unwrap(),
+            automatic_gif_loop_ms(&unlabeled_legend, 0).unwrap(),
             None,
             "an empty legend label is not a visible pulse"
         );
@@ -379,7 +412,10 @@ mod tests {
             shapes: Some(vec![shape(true, 1.0, "key")]),
             ..Legend::default()
         });
-        assert_eq!(automatic_gif_loop_ms(&labeled_legend).unwrap(), Some(1000));
+        assert_eq!(
+            automatic_gif_loop_ms(&labeled_legend, 0).unwrap(),
+            Some(1000)
+        );
     }
 
     #[test]

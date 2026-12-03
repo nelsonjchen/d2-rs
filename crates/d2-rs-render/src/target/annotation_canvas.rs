@@ -107,6 +107,17 @@ impl TargetDiagram {
                 .any(|edge| edge.annotation.is_some() || edge.leaving_annotation.is_some())
     }
 
+    /// d2scenebuild builds marks from the same geometry resolved by SVG.
+    pub fn playback_annotations(&self) -> Option<super::playback::PlaybackAnnotations> {
+        (self.is_annotated() || self.canvas.is_some())
+            .then(|| super::d2svg::annotation::playback_artwork(self))
+    }
+
+    #[doc(hidden)]
+    pub fn has_annotation_boards(&self) -> bool {
+        self.is_annotated() || self.children().any(Self::has_annotation_boards)
+    }
+
     fn visit_annotation_boards(
         &mut self,
         separate_layers: bool,

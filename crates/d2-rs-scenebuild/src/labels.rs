@@ -271,11 +271,15 @@ impl Builder<'_> {
 }
 
 /// Mask only the shaft so markers and labels keep their own paint.
-pub(crate) fn crossing_mask(view_box: SceneBox, gaps: &[ConnectionGap]) -> Option<Mask> {
-    if gaps.is_empty() {
+pub(crate) fn connection_stroke_mask(
+    view_box: SceneBox,
+    gaps: &[ConnectionGap],
+    label_gaps: &[d2_rs_render::SequenceLabelGap],
+) -> Option<Mask> {
+    if gaps.is_empty() && label_gaps.is_empty() {
         return None;
     }
-    let mut children = Vec::with_capacity(gaps.len() + 1);
+    let mut children = Vec::with_capacity(gaps.len() + label_gaps.len() + 1);
     children.push(node(
         "",
         Some(Primitive::Rect(Rect {
@@ -295,6 +299,23 @@ pub(crate) fn crossing_mask(view_box: SceneBox, gaps: &[ConnectionGap]) -> Optio
                 ..Default::default()
             })),
         )
+    }));
+    children.extend(label_gaps.iter().map(|gap| {
+        let mut hole = node(
+            "",
+            Some(Primitive::Rect(Rect {
+                r#box: SceneBox {
+                    x: gap.x,
+                    y: gap.y,
+                    width: gap.width,
+                    height: gap.height,
+                },
+                fill: Some(Paint::solid(Nrgba::new(0, 0, 0, 255))),
+                ..Default::default()
+            })),
+        );
+        hole.opacity = gap.opacity;
+        hole
     }));
     let mut root = node("", None);
     root.children = Some(children);

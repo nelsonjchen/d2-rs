@@ -135,6 +135,12 @@ impl<'a> Navigation<'a> {
             .any(|&(from, to)| self.zoom(from, to).is_some())
     }
 
+    pub(super) fn has_inward_zoom(&self, frame: usize) -> bool {
+        self.owners[frame].is_some_and(|to| {
+            (0..self.boards.len()).any(|from| self.zoom(from, to).is_some_and(|zoom| zoom.inward))
+        })
+    }
+
     fn zoom(&self, from: BoardId, to: BoardId) -> Option<Zoom> {
         let mut a = &self.boards[from];
         let mut b = &self.boards[to];

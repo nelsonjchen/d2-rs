@@ -6036,6 +6036,15 @@ mod render_projection_contract {
 /// by graph APIs and rendering. The incomplete planning graph never escapes
 /// this API.
 pub fn board_is_renderable(compiler: &Compiler, root: IrNodeId) -> Result<bool, GraphCompileError> {
+    board_render_plan(compiler, root, false).map(|(renderable, _)| renderable)
+}
+
+/// Drawable content and, when requested, connection icon clocks from the board plan.
+pub fn board_render_plan(
+    compiler: &Compiler,
+    root: IrNodeId,
+    inspect_icons: bool,
+) -> Result<(bool, bool), GraphCompileError> {
     struct PlanMeasurer;
     impl GraphMeasurer for PlanMeasurer {
         fn measure(&self, _: &str) -> Size {
@@ -6050,7 +6059,12 @@ pub fn board_is_renderable(compiler: &Compiler, root: IrNodeId) -> Result<bool, 
         false,
         GraphProjection::Plan,
     )
-    .map(|(graph, _, _)| !graph.nodes.is_empty())
+    .map(|(graph, _, _)| {
+        (
+            !graph.nodes.is_empty(),
+            inspect_icons && graph.edge_icon_animations.iter().any(Option::is_some),
+        )
+    })
 }
 
 #[cfg(test)]

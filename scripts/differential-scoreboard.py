@@ -940,6 +940,25 @@ def failed(row):
                 row.get(engine, {}).get("exit") in ("timeout", "process-failure", "budget-exceeded") for engine in ("go", "rust")))
 
 
+def sampled_render_jobs(corpus, rng, option_rng, cap, *, legacy_mutations=False, baseline=False):
+    jobs = []
+    for cycle in range(24):
+        for name, source in corpus:
+            mutated, kind = mutate(source, rng, legacy_mutations)
+            for text, mutation in ((source, "original"), (mutated, kind)):
+                i = len(jobs)
+                variant = (cycle + i // 2) % 24
+                options = [f"--layout={('dagre', 'elk', 'tala')[variant % 3]}", f"--theme={(0, 200)[(variant // 3) % 2]}"]
+                if (variant // 6) % 2: options.append("--sketch")
+                options.append(f"--pad={(0, 20)[(variant // 12) % 2]}")
+                if i // 2 % 50 == 0: options.append("--png")
+                if not baseline: options = widened_options(options, i, text, option_rng)
+                jobs.append((name, text, mutation, options))
+                if len(jobs) >= cap:
+                    return jobs
+    return jobs
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--go", type=Path, default=references.GO_ORACLE)
@@ -1003,22 +1022,10 @@ def main():
     option_rng = random.Random(args.seed ^ 0xD2)
     corpus = list(inputs()); rng.shuffle(corpus)
     jobs = []
-    for cycle in range(0 if (args.expanded_matrix or args.language_matrix or args.rendering_matrix
-                             or args.rendering_detail_matrix or args.mutation_sweep) else 24):
-        for name, source in corpus:
-            mutated, kind = mutate(source, rng, args.legacy_mutations)
-            for text, mutation in ((source, "original"), (mutated, kind)):
-                i = len(jobs)
-                variant = (cycle + i // 2) % 24
-                options = [f"--layout={('dagre', 'elk', 'tala')[variant % 3]}", f"--theme={(0, 200)[(variant // 3) % 2]}"]
-                if (variant // 6) % 2: options.append("--sketch")
-                options.append(f"--pad={(0, 20)[(variant // 12) % 2]}")
-                if i // 2 % 50 == 0: options.append("--png")
-                if not args.baseline_matrix: options = widened_options(options, i, text, option_rng)
-                jobs.append((name, text, mutation, options))
-                if len(jobs) >= args.cap: break
-            if len(jobs) >= args.cap: break
-        if len(jobs) >= args.cap: break
+    if not (args.expanded_matrix or args.language_matrix or args.rendering_matrix
+            or args.rendering_detail_matrix or args.mutation_sweep):
+        jobs = sampled_render_jobs(corpus, rng, option_rng, args.cap,
+                                   legacy_mutations=args.legacy_mutations, baseline=args.baseline_matrix)
     if args.expanded_matrix: jobs = list(expanded_jobs(corpus, args.seed, args.cap))
     if args.language_matrix: jobs = list(language_jobs(args.seed, args.cap))
     if args.rendering_matrix: jobs = list(rendering_jobs(args.seed, args.cap))

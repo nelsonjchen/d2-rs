@@ -56,6 +56,31 @@ pub struct PlaybackFrame<'a> {
     pub uniform_start_ms: Option<f64>,
 }
 
+/// Resolved annotation artwork and its reserved bounds for a native scene pose.
+pub struct PlaybackAnnotations {
+    pub bounds: Option<[i64; 4]>,
+    pub marks: Vec<PlaybackMark>,
+    pub captions: Vec<PlaybackAnnotationText>,
+}
+
+pub struct PlaybackMark {
+    pub id: String,
+    pub strokes: Vec<Vec<[f64; 2]>>,
+    pub paint: String,
+    pub width: f64,
+    pub opacity: f64,
+    pub flat: bool,
+    pub note: Option<PlaybackAnnotationText>,
+}
+
+pub struct PlaybackAnnotationText {
+    pub label: String,
+    pub bounds: [f64; 4],
+    pub paint: String,
+    pub opacity: f64,
+    pub font_size: i64,
+}
+
 impl TargetDiagram {
     /// Fractional part of a uniform tween's sample time on the native clock.
     pub fn tween_start_fraction_ns(&self, index: usize) -> u64 {
@@ -93,6 +118,13 @@ impl TargetDiagram {
     pub fn has_grid_motion(&self) -> bool {
         self.grid_motion
     }
+
+    pub fn has_icon_animation(&self) -> bool {
+        self.connections_slice()
+            .iter()
+            .any(|edge| edge.icon_animation.is_some())
+    }
+
     /// `style.animated` on a shape, connection, root, or legend entry.
     /// Step tweens and grid motion are separate and use the sampled timeline.
     pub fn has_paint_animation(&self) -> bool {
@@ -117,6 +149,16 @@ impl TargetDiagram {
 
     /// d2animate.AppendBoardFrames. Validate the tree and interval first.
     pub fn playback_frames(&self, interval_ms: i64) -> impl Iterator<Item = PlaybackFrame<'_>> {
+        self.indexed_playback_frames(interval_ms)
+            .map(|(_, frame)| frame)
+    }
+
+    /// Playback frames with their index in the authored tween's sample array.
+    /// Millisecond slots of zero length still advance the index.
+    pub fn indexed_playback_frames(
+        &self,
+        interval_ms: i64,
+    ) -> impl Iterator<Item = (usize, PlaybackFrame<'_>)> {
         // The interval is a floor. A board with a caption or notes is held
         // for as long as they take to read.
         let interval_ms = interval_ms.max(self.reading_ms());
@@ -145,7 +187,7 @@ impl TargetDiagram {
                     }
                 }
                 let elapsed_ms = std::mem::replace(&mut start, end);
-                (!tween_sample || end > elapsed_ms).then_some(PlaybackFrame {
+                let frame = PlaybackFrame {
                     diagram,
                     duration_ms: end - elapsed_ms,
                     elapsed_ms,
@@ -154,13 +196,14 @@ impl TargetDiagram {
                         let count = count as i64;
                         (duration * i as i64 % count) as f64 / count as f64
                     }),
-                })
+                };
+                (!tween_sample || end > elapsed_ms).then_some((i, frame))
             })
     }
 
     /// d2target.Diagram.ReadingMS. Subtitles are paced at about 17 characters
     /// a second; the settle constant gives the eye time to find each caption.
-    fn reading_ms(&self) -> i64 {
+    pub fn reading_ms(&self) -> i64 {
         let mut chars = 0;
         if let Some(annotation) = &self.root.annotation {
             chars += readable_length(&annotation.label);

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use d2_rs_core::{go_fmadd, go_fmsub, go_fnmsub};
-use d2_rs_math::gomath::{exp, hypot};
+use d2_rs_math::gomath::hypot;
 
 use super::super::d2svg::connection::{ConnectionPath, PathCommand};
 use super::super::d2svg::geo::{self, go_max, go_min};
@@ -19,11 +19,11 @@ use super::super::d2svg::label::{self, Position};
 use super::super::d2svg::target_methods::arrowhead_dimensions;
 use super::super::{
     GoFloat, GoSlice, HashIntPoint, HashPoint, TargetConnection, TargetDiagram, TargetMotionBox,
-    TargetMotionLabel, TargetShape, TargetSqlRowReveal,
+    TargetMotionLabel, TargetShape, TargetSqlRowReveal, ease_in_out,
 };
 use super::grid::{
-    GridMotionEdges, grid_ease, grid_ease_complement, grid_edge_center, grid_lerp_int, grid_phase,
-    route_points, same_slot, scale_motion_shape, set_route,
+    GridMotionEdges, grid_edge_center, grid_lerp_int, grid_phase, route_points, same_slot,
+    scale_motion_shape, set_route,
 };
 use super::{TransitionGraph, frame_elements, is_lifeline};
 
@@ -1091,7 +1091,8 @@ impl BoardBirth {
         }
         // At contact the body is already opening, even when a short route or a
         // sparse sample schedule puts the first visible wire and node on one frame.
-        const AT_CONTACT: f64 = 0.24;
+        const AT_CONTACT: f64 = 1.0 / 3.0;
+        const AFTER_CONTACT: f64 = 2.0 / 3.0;
         if now < self.start {
             return 0.0;
         }
@@ -1099,32 +1100,32 @@ impl BoardBirth {
             let overlap = self.contact - self.start;
             let u = (now - self.start) / overlap;
             // Match the opening speed on both sides of contact.
-            let end_slope = 0.76 * overlap / (self.end - self.contact);
+            let end_slope = AFTER_CONTACT * overlap / (self.end - self.contact);
             return u * go_fmadd(1.0 - u, AT_CONTACT - end_slope, AT_CONTACT);
         }
-        go_fmadd(grid_phase(now, self.contact, self.end), 0.76, AT_CONTACT)
+        go_fmadd(
+            grid_phase(now, self.contact, self.end),
+            AFTER_CONTACT,
+            AT_CONTACT,
+        )
     }
 
     /// boardBirth.pop: a short scale rebound around the arrival port, or a
-    /// critically damped approach that settles from below.
+    /// cubic ease into the authored footprint when there is no clearance.
     fn pop(&self, t: f64) -> (f64, f64) {
-        let alpha = grid_ease(1f64.min(t / 0.32));
+        let alpha = ease_in_out(t / 0.32);
         if self.rebound == 0.0 {
-            let r = 1.0 - t;
-            return (
-                go_fmsub(0.68 * r * r * go_fmadd(t, 7.0, 1.0), exp(-5.0 * t), 1.0),
-                alpha,
-            );
+            return (go_fmadd(0.68, ease_in_out(t), 0.32), alpha);
         }
         const PEAK: f64 = 0.59;
         if t < PEAK {
             return (
-                go_fmadd(0.68 + self.rebound, board_stroke(t / PEAK), 0.32),
+                go_fmadd(0.68 + self.rebound, ease_in_out(t / PEAK), 0.32),
                 alpha,
             );
         }
         (
-            go_fmadd(grid_ease_complement((t - PEAK) / 0.41), self.rebound, 1.0),
+            go_fmadd(1.0 - ease_in_out((t - PEAK) / 0.41), self.rebound, 1.0),
             alpha,
         )
     }
@@ -2363,7 +2364,12 @@ pub(super) struct SequenceTrace {
 struct SequenceMessage {
     target: TargetConnection,
     wire: BoardTrace,
-    caption: (i64, i64),
+    caption: Option<(i64, i64)>,
+}
+
+/// sequenceTraceMessage: v2 exports the role independently of paint order.
+fn sequence_trace_message(e: &TargetConnection) -> bool {
+    e.sequence_role == "message" || e.sequence_role.is_empty() && e.z_index == MESSAGE_Z_INDEX
 }
 
 /// planSequenceTrace.
@@ -2376,15 +2382,9 @@ fn plan_sequence_trace(
     let objects = Objects::new(next_graph);
     let next_shapes = next.shape_slice();
     let next_edges = next.connection_slice();
-    let edge_targets: HashMap<&str, &TargetConnection> =
-        next_edges.iter().map(|e| (e.id.as_str(), e)).collect();
-    let has_message = next_graph.edges.iter().any(|e| {
-        edge_targets
-            .get(e.abs_id.as_str())
-            .is_some_and(|t| t.z_index == MESSAGE_Z_INDEX)
-            && next_graph.objects[e.src].outer_sequence.is_some()
-    });
-    if prev_graph.root_sequence != next_graph.root_sequence || !has_message {
+    if prev_graph.root_sequence != next_graph.root_sequence
+        || !next_edges.iter().any(sequence_trace_message)
+    {
         return None;
     }
     // An unrelated style or structural change should use its own transition.
@@ -2408,7 +2408,11 @@ fn plan_sequence_trace(
         let o = objects.get(&s.id)?;
         next_graph.objects[o].outer_sequence?;
         // A bar can be introduced by the first message to that activation.
-        if s.z_index == SPAN_Z_INDEX && s.shape_type == "rectangle" && s.label.is_empty() {
+        let is_span = s.sequence_role == "span"
+            || s.sequence_role.is_empty()
+                && s.z_index == SPAN_Z_INDEX
+                && s.shape_type == "rectangle";
+        if is_span && s.label.is_empty() {
             let Some(old) = old else {
                 m.spans.insert(s.id.clone(), 0);
                 continue;
@@ -2422,8 +2426,10 @@ fn plan_sequence_trace(
         }
         // A long first request can widen the gap before a previously idle
         // participant. Its lifeline travels with it before the message leaves.
+        let is_actor = s.sequence_role == "actor"
+            || s.sequence_role.is_empty() && next_graph.objects[o].parent_sequence;
         if let Some(old) = old
-            && next_graph.objects[o].parent_sequence
+            && is_actor
         {
             let mut a = old.clone();
             a.pos.x = s.pos.x;
@@ -2448,7 +2454,7 @@ fn plan_sequence_trace(
         .map(|e| (e.abs_id.as_str(), e))
         .collect();
     let next_map = shape_map(next_shapes);
-    let mut ordered: Vec<String> = Vec::new();
+    let mut ordered = Vec::new();
     for e in next_edges {
         let old = old_edges.remove(e.id.as_str());
         if old.is_some_and(|old| old == e) {
@@ -2462,7 +2468,7 @@ fn plan_sequence_trace(
             None if lifeline => objects.get(&e.src),
             None => None,
         }?;
-        next_graph.objects[src].outer_sequence?;
+        let sequence = next_graph.objects[src].outer_sequence?;
         if lifeline {
             let old = old?;
             if route_len(old) != 2 || route_len(e) != 2 {
@@ -2484,10 +2490,7 @@ fn plan_sequence_trace(
         }
         let g = graph_edges[e.id.as_str()];
         let dst_outer = g.dst.and_then(|d| next_graph.objects[d].outer_sequence);
-        if e.z_index != MESSAGE_Z_INDEX
-            || dst_outer != next_graph.objects[src].outer_sequence
-            || e.opacity.0 <= 0.0
-        {
+        if !sequence_trace_message(e) || dst_outer != Some(sequence) || e.opacity.0 <= 0.0 {
             return None;
         }
         if let Some(old) = old {
@@ -2497,9 +2500,7 @@ fn plan_sequence_trace(
                 return None;
             }
         }
-        let msg = new_sequence_message(e)?;
-        m.messages.insert(e.id.clone(), msg);
-        ordered.push(e.id.clone());
+        ordered.push((sequence, new_sequence_message(e)?));
     }
     if !old_edges.is_empty() || ordered.is_empty() {
         return None;
@@ -2507,23 +2508,7 @@ fn plan_sequence_trace(
     if !m.spans.is_empty() || !m.lines.is_empty() || !m.actors.is_empty() {
         m.prepare = 0.42;
     }
-    // A batch of messages follows the visual reading order of the sequence.
-    ordered.sort_by(|a, b| {
-        let (a, b) = (&m.messages[a].target, &m.messages[b].target);
-        route_point(a, 0)
-            .y
-            .partial_cmp(&route_point(b, 0).y)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let count = ordered.len() as f64;
-    let mut widths = TraceShapeWidths::default();
-    for (i, id) in ordered.iter().enumerate() {
-        let msg = m.messages.get_mut(id).unwrap();
-        msg.wire.measure(&msg.target, next_shapes, &mut widths);
-        msg.wire.start = m.prepare + (1.0 - m.prepare) * i as f64 / count;
-        msg.wire.end = m.prepare + (1.0 - m.prepare) * (i + 1) as f64 / count;
-    }
-    m.shape_widths = std::cell::RefCell::new(widths);
+    m.schedule(ordered, next_shapes);
     Some(m)
 }
 
@@ -2534,7 +2519,8 @@ fn new_sequence_message(e: &TargetConnection) -> Option<SequenceMessage> {
     if (e.src_arrow == "none") == (e.dst_arrow == "none")
         || e.src_label.is_some()
         || e.dst_label.is_some()
-        || e.icon.is_some()
+        || e.has_static_icon()
+        || e.icon_animation.is_some()
         || !e.tooltip.is_empty()
         || !e.link.is_empty()
         || e.is_curve
@@ -2544,11 +2530,12 @@ fn new_sequence_message(e: &TargetConnection) -> Option<SequenceMessage> {
         return None;
     }
     let wire = BoardTrace::new(e, e.src_arrow != "none", 0.0, 1.0)?;
-    let mut caption = (0, 0);
-    if !e.label.is_empty() {
+    let caption = if !e.label.is_empty() || e.sequence_number > 0 {
         let at = e.try_get_label_top_left(&e.route_points())?;
-        caption = (at.x.round() as i64, at.y.round() as i64);
-    }
+        Some((at.x.round() as i64, at.y.round() as i64))
+    } else {
+        None
+    };
     Some(SequenceMessage {
         target: e.clone(),
         wire,
@@ -2557,11 +2544,46 @@ fn new_sequence_message(e: &TargetConnection) -> Option<SequenceMessage> {
 }
 
 impl SequenceTrace {
+    /// V2 messages on the same row depart together. For a self-call, use
+    /// the row at the start of its route, before it returns on a later row.
+    fn schedule(&mut self, mut messages: Vec<(usize, SequenceMessage)>, shapes: &[TargetShape]) {
+        messages.sort_by(|(_, a), (_, b)| {
+            route_point(&a.target, 0)
+                .y
+                .partial_cmp(&route_point(&b.target, 0).y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut row_slots = HashMap::new();
+        let mut slots = Vec::with_capacity(messages.len());
+        let mut slot_count = 0;
+        for (sequence, msg) in &messages {
+            if msg.target.sequence_role == "message" {
+                let y = route_point(&msg.target, 0).y;
+                let y_bits = if y == 0.0 { 0 } else { y.to_bits() };
+                if let Some(&slot) = row_slots.get(&(*sequence, y_bits)) {
+                    slots.push(slot);
+                    continue;
+                }
+                row_slots.insert((*sequence, y_bits), slot_count);
+            }
+            slots.push(slot_count);
+            slot_count += 1;
+        }
+        let widths = self.shape_widths.get_mut();
+        for ((_, mut msg), slot) in messages.into_iter().zip(slots) {
+            msg.wire.measure(&msg.target, shapes, widths);
+            msg.wire.start = self.prepare + (1.0 - self.prepare) * slot as f64 / slot_count as f64;
+            msg.wire.end =
+                self.prepare + (1.0 - self.prepare) * (slot + 1) as f64 / slot_count as f64;
+            self.messages.insert(msg.target.id.clone(), msg);
+        }
+    }
+
     /// sequenceTrace.apply.
     pub(super) fn apply(&self, frame: &mut TargetDiagram, t: f64) {
         let mut growth = 1.0;
         if self.prepare > 0.0 {
-            growth = board_stroke(grid_phase(t, 0.0, self.prepare));
+            growth = ease_in_out(grid_phase(t, 0.0, self.prepare));
         }
         if let Some(shapes) = frame.shapes.as_deref_mut() {
             for s in shapes {
@@ -2608,10 +2630,10 @@ impl SequenceTrace {
                         continue;
                     }
                     w.pin_dashes(&mut e, shapes, &mut widths);
-                    if !e.label.is_empty() {
+                    if let Some((x, y)) = msg.caption {
                         e.motion_label = Some(TargetMotionLabel {
-                            x: msg.caption.0,
-                            y: msg.caption.1,
+                            x,
+                            y,
                             opacity: GoFloat(grid_phase(u, 0.45, 0.92)),
                         });
                     }
@@ -2626,6 +2648,75 @@ impl SequenceTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequence_messages_share_the_start_row_within_their_diagram() {
+        // Go's TestSequenceV2TracesSharedRowsTogether starts a straight
+        // message and a self-call together, ahead of the reply.
+        let message = |id: &str, role: &str, route: &[(f64, f64)]| {
+            let mut edge = TargetConnection {
+                id: id.into(),
+                sequence_role: role.into(),
+                z_index: if role.is_empty() { MESSAGE_Z_INDEX } else { 5 },
+                src_arrow: "none".into(),
+                dst_arrow: "triangle".into(),
+                stroke_width: 2,
+                ..Default::default()
+            };
+            let points: Vec<_> = route.iter().map(|&(x, y)| geo::Point::new(x, y)).collect();
+            set_route(&mut edge, &points);
+            assert!(sequence_trace_message(&edge));
+            new_sequence_message(&edge).unwrap()
+        };
+        let row = &[(0.0, 10.0), (80.0, 10.0)];
+        let messages = vec![
+            (0, message("send", "message", row)),
+            (
+                0,
+                message(
+                    "self",
+                    "message",
+                    &[(0.0, 10.0), (40.0, 10.0), (40.0, 30.0), (0.0, 30.0)],
+                ),
+            ),
+            (1, message("other sequence", "message", row)),
+            (0, message("legacy", "", row)),
+            (0, message("reply", "message", &[(80.0, 30.0), (0.0, 30.0)])),
+        ];
+        let mut trace = SequenceTrace {
+            actors: HashMap::new(),
+            spans: HashMap::new(),
+            lines: HashMap::new(),
+            messages: HashMap::new(),
+            prepare: 0.0,
+            shape_widths: Default::default(),
+        };
+        trace.schedule(messages, &[]);
+        for (id, start, end) in [
+            ("send", 0.0, 0.25),
+            ("self", 0.0, 0.25),
+            ("other sequence", 0.25, 0.5),
+            ("legacy", 0.5, 0.75),
+            ("reply", 0.75, 1.0),
+        ] {
+            let wire = &trace.messages[id].wire;
+            assert_eq!((wire.start, wire.end), (start, end), "{id}");
+        }
+    }
+
+    #[test]
+    fn arriving_leaf_opens_one_third_at_wire_contact() {
+        let birth = BoardBirth {
+            start: 0.4,
+            contact: 0.5,
+            end: 1.0,
+            ..BoardBirth::default()
+        };
+        assert_eq!(birth.progress(birth.contact), 1.0 / 3.0);
+        let (scale, alpha) = birth.pop(0.16);
+        assert_eq!(alpha, 0.5);
+        assert_eq!(scale, go_fmadd(0.68, 4.0 * 0.16 * 0.16 * 0.16, 0.32));
+    }
 
     #[test]
     fn board_stroke_starts_and_lands_at_rest() {

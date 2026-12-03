@@ -1376,6 +1376,30 @@ fn shape_and_markdown_gradients_share_the_label_box() {
 }
 
 #[test]
+fn sampled_motion_offset_wraps_the_shape_and_expands_its_ink_bounds() {
+    // Go d2target.TestMotionOffsetBoundsAndValidation and
+    // d2scenebuild.placeMotionNode keep the fractional stroke in the scene.
+    let d = diagram(serde_json::json!({
+        "root": {"fill": "N7"},
+        "shapes": [{
+            "id": "a", "type": "rectangle",
+            "pos": {"x": 10, "y": 20}, "width": 20, "height": 20,
+            "motionOffset": {"x": -0.25, "y": 0.5},
+            "opacity": 1, "strokeWidth": 2, "fill": "B6", "stroke": "B1"
+        }]
+    }));
+    assert_eq!(crate::diagram_bounds(&d), [8, 19, 31, 42]);
+    let document = build(&d, &probe_options()).expect("sample");
+    let root = document.root.expect("root");
+    let wrapper = root
+        .children()
+        .iter()
+        .find(|node| node.children().iter().any(|child| child.id == "a"))
+        .expect("shape translation");
+    assert_eq!(wrapper.transform, Matrix::translate(-0.25, 0.5));
+}
+
+#[test]
 fn translation_track_wraps_the_shape_and_leaves_a_static_build_alone() {
     use std::collections::HashMap;
 

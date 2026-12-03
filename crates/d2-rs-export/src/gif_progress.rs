@@ -8,15 +8,14 @@
 
 use std::borrow::Cow;
 
-use crate::ExportError;
 use crate::gif_delta::{PalettedCanvas, RetainedEncoder, encode_opaque_overlay};
 use crate::gif_quantize;
+use crate::{ExportError, GIF_MAX_NORMALIZED_PIXELS};
 
 const PROGRESS_GAP: u32 = 8;
 const PROGRESS_LINE_MAX: u32 = 6;
 pub(crate) const PROGRESS_TRACK_OPACITY: f64 = 0.24;
 const GIF_MAX_FRAMES: i64 = 1_800;
-const GIF_MAX_NORMALIZED_PIXELS: i64 = 256 * 1024 * 1024;
 const GIF_MAX_DELAY_CS: usize = 65_535;
 
 /// Centiseconds of one still hold, matching `xgif.StepDelay` at elapsed zero.

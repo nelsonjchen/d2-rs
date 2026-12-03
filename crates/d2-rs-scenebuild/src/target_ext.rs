@@ -82,9 +82,6 @@ pub(crate) fn dsl_shape_to_shape_type(dsl: &str) -> &'static str {
 /// Connection.GetLabelTopLeft (nil for a non-edge position). A traced
 /// message holds its caption at the final placement.
 pub(crate) fn connection_label_top_left(c: &Connection) -> Option<Point> {
-    if let Some(p) = &c.motion_label {
-        return Some(Point::new(p.x as f64, p.y as f64));
-    }
     connection_label_on_route(c, &route_points(c))
 }
 
@@ -176,6 +173,9 @@ pub(crate) fn drawn_outline(s: &Shape) -> Vec<Point> {
 }
 
 fn connection_label_on_route(c: &Connection, route: &[Point]) -> Option<Point> {
+    if let Some(p) = &c.motion_label {
+        return Some(Point::new(p.x as f64, p.y as f64));
+    }
     Position::from_string(&c.label_position)
         .try_get_point_on_route(
             route,
@@ -415,15 +415,13 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
     if shapes.is_empty() {
         return (TargetPoint::default(), TargetPoint::default());
     }
-    let (mut x1, mut y1) = (i64::from(i32::MAX), i64::from(i32::MAX));
-    let (mut x2, mut y2) = (i64::from(i32::MIN), i64::from(i32::MIN));
+    let (mut left, mut top) = (i64::from(i32::MAX), i64::from(i32::MAX));
+    let (mut right, mut bottom) = (i64::from(i32::MIN), i64::from(i32::MIN));
     for s in shapes {
         let stroke = d2_rs_target::stroke_width_extent(s.stroke_width, s.stroke_width_offset);
         let half = half_ceil(stroke);
-        x1 = x1.min(s.pos.x - half);
-        y1 = y1.min(s.pos.y - half);
-        x2 = x2.max(s.pos.x + s.width + half);
-        y2 = y2.max(s.pos.y + s.height + half);
+        let (mut x1, mut y1) = (s.pos.x - half, s.pos.y - half);
+        let (mut x2, mut y2) = (s.pos.x + s.width + half, s.pos.y + s.height + half);
         if s.type_ == SHAPE_C4_PERSON {
             let head_radius = (s.width as f64 * 0.22) as i64;
             let head_center_y = (s.height as f64 * 0.18) as i64;
@@ -503,7 +501,18 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
             x2 = x2.max(right);
             y2 = y2.max(bottom);
         }
+        if let Some(offset) = s.motion_offset {
+            x1 += offset.x.floor() as i64;
+            y1 += offset.y.floor() as i64;
+            x2 += offset.x.ceil() as i64;
+            y2 += offset.y.ceil() as i64;
+        }
+        left = left.min(x1);
+        top = top.min(y1);
+        right = right.max(x2);
+        bottom = bottom.max(y2);
     }
+    let (mut x1, mut y1, mut x2, mut y2) = (left, top, right, bottom);
     for c in diagram.connections() {
         let half = half_ceil(d2_rs_target::stroke_width_extent(
             c.stroke_width,

@@ -2,15 +2,31 @@
 //! Sequence caption placement and lifeline knockouts from d2target.
 
 use super::{geo::Point, label::Position};
-use crate::target::{TargetConnection, TargetMotionBox, TargetShape};
+use crate::target::{TargetConnection, TargetDiagram, TargetMotionBox, TargetShape};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct LabelGap {
+pub struct LabelGap {
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
     pub opacity: f64,
+}
+
+impl TargetDiagram {
+    /// The sequence captions that mask each connection stroke in a playback pose.
+    pub fn playback_lifeline_gaps(
+        &self,
+        sketch: bool,
+        paint_visible: impl Fn(&str) -> bool,
+    ) -> Vec<Vec<LabelGap>> {
+        lifeline_label_gaps(
+            self.shapes_slice(),
+            self.connections_slice(),
+            sketch,
+            paint_visible,
+        )
+    }
 }
 
 pub(super) fn caption_padding(shape: &TargetShape) -> f64 {

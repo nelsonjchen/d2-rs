@@ -11,7 +11,7 @@ use crate::target::{TargetDiagram, playback::PlaybackFrame};
 
 mod compact;
 mod frame_xml;
-pub(super) mod icon_timeline;
+pub(crate) mod icon_timeline;
 mod layer_camera;
 mod layer_links;
 mod layer_navigation;
@@ -24,6 +24,39 @@ pub(super) mod underline;
 
 pub(crate) fn has_layer_portal(root: &TargetDiagram) -> bool {
     layer_navigation::Navigation::new(root, &[], &[]).has_layer_portal()
+}
+
+/// Layer zooms already introduce a board, so their destination starts with
+/// its complete annotations.
+pub(crate) fn annotation_camera_entries<'a>(
+    root: &'a TargetDiagram,
+    boards: impl Iterator<Item = (&'a TargetDiagram, bool)>,
+) -> Vec<bool> {
+    let (frames, clean): (Vec<_>, Vec<_>) = boards
+        .map(|(diagram, clean)| {
+            (
+                PlaybackFrame {
+                    diagram,
+                    duration_ms: 1,
+                    elapsed_ms: 0,
+                    tween_sample: false,
+                    uniform_start_ms: None,
+                },
+                clean,
+            )
+        })
+        .unzip();
+    let nav = layer_navigation::Navigation::new(root, &[], &frames);
+    if !nav.has_layer_portal() {
+        return vec![false; frames.len()];
+    }
+    clean
+        .into_iter()
+        .enumerate()
+        .map(|(i, clean)| {
+            (i != 0 && !nav.route_to(i - 1, i).is_empty()) || (clean && nav.has_inward_zoom(i))
+        })
+        .collect()
 }
 
 fn percentage(milliseconds: i64, total_ms: i64, uniform_start_ms: Option<f64>) -> String {

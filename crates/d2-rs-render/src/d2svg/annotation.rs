@@ -12,6 +12,7 @@ use super::label::Position;
 use super::markdown::MarkdownRenderer;
 use super::svgtext::format_float;
 use super::target_methods::{MULTIPLE_OFFSET, THREE_DEE_OFFSET};
+use crate::target::playback::{PlaybackAnnotationText, PlaybackAnnotations, PlaybackMark};
 use crate::target::{TargetAnnotation, TargetConnection, TargetDiagram, TargetShape};
 
 const CIRCLE: &str = "circle";
@@ -38,6 +39,7 @@ const CAPTION_FONT_SIZE: i64 = 24;
 const NO_ARROW: &str = "none";
 
 struct Mark {
+    id: String,
     strokes: Vec<Vec<Point>>,
     paint: String,
     width: f64,
@@ -130,8 +132,12 @@ fn go_mod(x: f64, y: f64) -> f64 {
 }
 
 fn painted_box(s: &TargetShape) -> geo::Box {
+    let offset = s.motion_offset.as_ref();
     let mut rect = geo::Box::new(
-        Point::new(s.pos.x as f64, s.pos.y as f64),
+        Point::new(
+            s.pos.x as f64 + offset.map_or(0.0, |p| p.x.0),
+            s.pos.y as f64 + offset.map_or(0.0, |p| p.y.0),
+        ),
         s.width as f64,
         s.height as f64,
     );
@@ -186,7 +192,11 @@ fn shape_label_box(s: &TargetShape) -> Option<geo::Box> {
     } else {
         geometry.get_inner_box()
     };
-    let tl = s.label_top_left(position, &label_box);
+    let mut tl = s.label_top_left(position, &label_box);
+    if let Some(offset) = &s.motion_offset {
+        tl.x += offset.x.0;
+        tl.y += offset.y.0;
+    }
     Some(geo::Box::new(
         tl,
         s.label_width as f64,
@@ -304,6 +314,11 @@ fn annotation_marks(diagram: &TargetDiagram, cut: bool) -> Vec<Mark> {
             };
             let rect = painted_box(s);
             let mut mark = Mark {
+                id: if leaving {
+                    format!("{}:leaving", s.id)
+                } else {
+                    s.id.clone()
+                },
                 strokes: Vec::new(),
                 paint: stroke_paint(a),
                 width: STROKE_WIDTH,
@@ -420,6 +435,11 @@ fn annotation_marks(diagram: &TargetDiagram, cut: bool) -> Vec<Mark> {
                 continue;
             }
             let mut mark = Mark {
+                id: if leaving {
+                    format!("{}:leaving", c.id)
+                } else {
+                    c.id.clone()
+                },
                 strokes: Vec::new(),
                 paint: stroke_paint(a),
                 width: STROKE_WIDTH,
@@ -1878,6 +1898,91 @@ pub(crate) fn union_caption_bounds(
         *y1 = (*y1).min(rect.top_left.y.floor() as i64);
         *x2 = (*x2).max((rect.top_left.x + rect.width).ceil() as i64);
         *y2 = (*y2).max((rect.top_left.y + rect.height).ceil() as i64);
+    }
+}
+
+pub(crate) fn playback_artwork(diagram: &TargetDiagram) -> PlaybackAnnotations {
+    let ink = ink_extent(diagram);
+    let [mut left, mut top, mut right, mut bottom] =
+        diagram
+            .canvas
+            .as_ref()
+            .map_or([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |canvas| {
+                [
+                    canvas.x,
+                    canvas.y,
+                    canvas.x + canvas.width,
+                    canvas.y + canvas.height,
+                ]
+            });
+    union_mark_bounds(diagram, &mut left, &mut top, &mut right, &mut bottom);
+    union_caption_bounds(diagram, ink, &mut left, &mut top, &mut right, &mut bottom);
+
+    let text = |label, rect: geo::Box, paint, opacity, font_size| PlaybackAnnotationText {
+        label,
+        bounds: [rect.top_left.x, rect.top_left.y, rect.width, rect.height],
+        paint,
+        opacity,
+        font_size,
+    };
+    let marks = annotation_marks(diagram, true)
+        .into_iter()
+        .filter_map(|mark| {
+            let note = mark
+                .label_box
+                .filter(|_| mark.label_opacity > 0.0)
+                .map(|box_| {
+                    text(
+                        mark.label,
+                        box_,
+                        mark.note_paint,
+                        mark.label_opacity,
+                        NOTE_FONT_SIZE,
+                    )
+                });
+            if mark.strokes.is_empty() && note.is_none() {
+                return None;
+            }
+            let strokes = mark
+                .strokes
+                .into_iter()
+                .map(|stroke| stroke.into_iter().map(|p| [p.x, p.y]).collect())
+                .collect();
+            Some(PlaybackMark {
+                id: mark.id,
+                strokes,
+                paint: mark.paint,
+                width: mark.width,
+                opacity: mark.opacity,
+                flat: mark.flat,
+                note,
+            })
+        })
+        .collect();
+    let captions = [
+        diagram.root.leaving_annotation.as_ref(),
+        diagram.root.annotation.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|caption| {
+        let box_ = caption_box(caption, ink)?;
+        let opacity = caption_opacity(caption);
+        (opacity > 0.0).then(|| {
+            text(
+                caption.label.clone(),
+                box_,
+                caption_paint(caption),
+                opacity,
+                CAPTION_FONT_SIZE,
+            )
+        })
+    })
+    .collect();
+    PlaybackAnnotations {
+        bounds: (left <= right && top <= bottom).then_some([left, top, right, bottom]),
+        marks,
+        captions,
     }
 }
 

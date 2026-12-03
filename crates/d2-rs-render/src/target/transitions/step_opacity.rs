@@ -1,15 +1,31 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Port of d2lib/step_opacity.go at D2 v0.10.0.
+//! Port of d2lib/step_opacity.go.
 
 use std::collections::HashMap;
 
-use super::super::TargetDiagram;
-use super::{BoardPath, TransitionGraph, lerp};
+use super::super::{GoFloat, TargetDiagram, ease_in_out};
+use super::{BoardPath, TransitionGraph};
 
 #[derive(Clone, Copy)]
 struct OpacityRange {
     start: f64,
     end: f64,
+}
+
+impl OpacityRange {
+    fn changes_visibility(&self) -> bool {
+        self.start == 0.0 || self.end == 0.0
+    }
+
+    fn sample(&self, progress: f64) -> GoFloat {
+        let t = if self.changes_visibility() {
+            ease_in_out(progress)
+        } else {
+            progress
+        };
+        // Go rounds t*end and fuses the first product on arm64.
+        GoFloat(d2_rs_core::go_fmadd(1.0 - t, self.start, t * self.end))
+    }
 }
 
 pub(super) struct StepOpacity {
@@ -18,10 +34,8 @@ pub(super) struct StepOpacity {
     edges: HashMap<String, OpacityRange>,
 }
 
-/// planStepOpacity. Opacity can be implicit, inherited through a class, or
-/// reset with null. The exported endpoints already include the compiler's
-/// class and variable resolution. Only supply paint that the existing IR
-/// samples do not carry.
+/// planBoardOpacity. Plan fades to and from zero from the exported endpoints
+/// so implicit, inherited and authored opacity use the same timing.
 pub(super) fn plan(
     prev: &TargetDiagram,
     next: &TargetDiagram,
@@ -41,7 +55,7 @@ pub(super) fn plan(
             .map(|s| (s.id.clone(), s.opacity.0))
             .collect()
     };
-    let shapes = missing_opacity_tweens(
+    let shapes = opacity_ranges(
         &read_shapes(prev),
         &read_shapes(next),
         &read_shapes(first),
@@ -68,7 +82,7 @@ pub(super) fn plan(
                 .map(|e| (e.id.clone(), e.opacity.0))
                 .collect()
         };
-        edges = missing_opacity_tweens(
+        edges = opacity_ranges(
             &read_edges(prev),
             &read_edges(next),
             &read_edges(first),
@@ -115,8 +129,8 @@ fn opacity_edge_ids(board: &TargetDiagram) -> HashMap<(String, String, String), 
     ids
 }
 
-/// missingOpacityTweens.
-fn missing_opacity_tweens(
+/// stepOpacityRanges.
+fn opacity_ranges(
     before: &[(String, f64)],
     after: &[(String, f64)],
     first: &[(String, f64)],
@@ -166,9 +180,11 @@ fn missing_opacity_tweens(
     }
     if !changes.is_empty() {
         for (id, value) in first {
-            if changes.get(id).is_some_and(|change| *value == change.start) {
-                // An authored binding or direct property already starts at the
-                // correct value. It keeps its own intermediate samples.
+            if changes
+                .get(id)
+                .is_some_and(|change| *value == change.start && !change.changes_visibility())
+            {
+                // Keep authored samples for changes between visible values.
                 changes.remove(id);
             }
         }
@@ -184,7 +200,7 @@ impl StepOpacity {
         {
             for s in shapes {
                 if let Some(range) = self.shapes.get(&s.id) {
-                    s.opacity = lerp(range.start, range.end, t);
+                    s.opacity = range.sample(t);
                 }
             }
         }
@@ -193,7 +209,7 @@ impl StepOpacity {
         {
             for e in edges {
                 if let Some(range) = self.edges.get(&e.id) {
-                    e.opacity = lerp(range.start, range.end, t);
+                    e.opacity = range.sample(t);
                 }
             }
         }

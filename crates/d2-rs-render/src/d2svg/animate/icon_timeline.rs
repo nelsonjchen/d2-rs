@@ -13,9 +13,29 @@ use super::layer_navigation::{LayerSlot, Navigation};
 use super::{layer_camera, layer_links};
 use crate::target::{TargetDiagram, TargetIconAnimation};
 
-pub(in crate::target::d2svg) type Schedules<'a> = HashMap<&'a str, IconSchedule>;
+pub type Schedules<'a> = HashMap<&'a str, IconSchedule>;
 
 const TIME_EPSILON: f64 = 1e-10;
+
+fn has_streams(frames: &[PlaybackFrame<'_>]) -> bool {
+    frames
+        .iter()
+        .any(|frame| !frame.tween_sample && frame.diagram.has_icon_animation())
+}
+
+/// Board-local schedules for a finite scene timeline. An exact board can
+/// also be visited by a camera leg at time zero or held during its departure.
+pub fn plan_scenes<'a>(
+    root: &'a TargetDiagram,
+    frames: &[PlaybackFrame<'a>],
+    zoom_ms: i64,
+) -> Vec<Option<Schedules<'a>>> {
+    if frames.len() < 2 || !has_streams(frames) {
+        return Vec::new();
+    }
+    plan_pictures(root, frames, Clock::Scene { zoom_ms })
+        .expect("finite playback does not validate a repeating icon loop")
+}
 
 pub(super) fn plan<'a>(
     root: &'a TargetDiagram,
@@ -24,16 +44,7 @@ pub(super) fn plan<'a>(
     movement_ms: i64,
 ) -> Result<Vec<Option<Schedules<'a>>>, String> {
     // One drawable picture runs its own continuous connection clocks.
-    if frames.len() < 2
-        || !frames.iter().any(|frame| {
-            !frame.tween_sample
-                && frame
-                    .diagram
-                    .connections_slice()
-                    .iter()
-                    .any(|edge| edge.icon_animation.is_some())
-        })
-    {
+    if frames.len() < 2 || !has_streams(frames) {
         return Ok(Vec::new());
     }
     if !(0..=d2_rs_language::compiler::MAX_TWEEN_DURATION_MS).contains(&movement_ms) {
@@ -70,31 +81,54 @@ pub(super) fn plan<'a>(
         }
     }
 
+    plan_pictures(
+        root,
+        frames,
+        Clock::Svg {
+            boundaries: &boundaries,
+            fixed_layers: &fixed_layers,
+            total,
+        },
+    )
+}
+
+fn plan_pictures<'a>(
+    root: &'a TargetDiagram,
+    frames: &[PlaybackFrame<'a>],
+    clock: Clock<'_>,
+) -> Result<Vec<Option<Schedules<'a>>>, String> {
     let mut timeline = Timeline {
         frames,
-        boundaries: &boundaries,
-        fixed_layers: &fixed_layers,
+        clock,
         pictures: Vec::with_capacity(frames.len()),
         last: None,
         last_scenario_parent: None,
         streams: HashMap::new(),
         duration: 0.0,
-        total,
     };
     timeline.visit(root, None, None)?;
     Ok(timeline.pictures)
 }
 
+enum Clock<'a> {
+    Svg {
+        boundaries: &'a [i64],
+        fixed_layers: &'a [bool],
+        total: i64,
+    },
+    Scene {
+        zoom_ms: i64,
+    },
+}
+
 struct Timeline<'a, 'f> {
     frames: &'f [PlaybackFrame<'a>],
-    boundaries: &'f [i64],
-    fixed_layers: &'f [bool],
+    clock: Clock<'f>,
     pictures: Vec<Option<Schedules<'a>>>,
     last: Option<&'a TargetDiagram>,
     last_scenario_parent: Option<&'a TargetDiagram>,
     streams: HashMap<&'a str, Stream<'a>>,
     duration: f64,
-    total: i64,
 }
 
 fn same_board(a: Option<&TargetDiagram>, b: Option<&TargetDiagram>) -> bool {
@@ -171,29 +205,8 @@ impl<'a> Timeline<'a, '_> {
                 first: 0.0,
                 carried: Vec::new(),
             };
-            let loop_seconds = self.total as f64 / 1000.0;
-            let explicit_period = animation
-                .rate
-                .map_or(animation.duration_ms > 0, |rate| rate.0 > 0.0);
-            if explicit_period
-                && stream.period.is_finite()
-                && stream.period > loop_seconds.next_up()
-                && edge.opacity.0 > 0.0
-                && (edge.icon.is_some()
-                    || edge.stroke.is_empty()
-                    || super::super::color::is_gradient(&edge.stroke)
-                    || super::super::connection::paint_visible(&edge.stroke))
-            {
-                let value = animation.rate.map_or_else(
-                    || format!("{}ms", animation.duration_ms),
-                    |rate| format!("{}/s", go_format_v(rate.0)),
-                );
-                return Err(format!(
-                    "connection {} with icon.style.animated {value} needs an animation loop of at least {}s (got {}s)",
-                    d2_rs_core::quote_go_bytes(edge.id.as_bytes()),
-                    go_format_v(stream.period),
-                    go_format_v(loop_seconds)
-                ));
+            if let Clock::Svg { total, .. } = self.clock {
+                validate_loop(edge, animation, stream.period, total)?;
             }
             let linked = step || scenario && animation.previous_id.is_some();
             let previous_id = animation.previous_id.as_deref().unwrap_or(&edge.id);
@@ -236,7 +249,29 @@ impl<'a> Timeline<'a, '_> {
     }
 
     fn picture(&self, i: usize) -> Schedules<'a> {
-        let elapsed = self.frames[i].elapsed_ms as f64 / 1000.0;
+        let frame = self.frames[i];
+        let (elapsed_ms, start_ms, duration_ms, film_ms, fixed_layer) = match self.clock {
+            Clock::Svg {
+                boundaries,
+                fixed_layers,
+                total,
+            } => (
+                frame.elapsed_ms,
+                boundaries[i],
+                boundaries[i + 1] - boundaries[i],
+                total,
+                fixed_layers[i],
+            ),
+            Clock::Scene { zoom_ms } => {
+                let (start, duration) = if !frame.tween_sample && zoom_ms > 0 {
+                    (0, frame.elapsed_ms + frame.duration_ms.max(zoom_ms))
+                } else {
+                    (frame.elapsed_ms, frame.duration_ms)
+                };
+                (start, start, duration, start + duration, false)
+            }
+        };
+        let elapsed = elapsed_ms as f64 / 1000.0;
         self.streams
             .iter()
             .filter(|(_, stream)| stream.transit > 0.0)
@@ -252,10 +287,10 @@ impl<'a> Timeline<'a, '_> {
                 (
                     id,
                     IconSchedule {
-                        fixed_layer: self.fixed_layers[i],
-                        start_ms: self.boundaries[i],
-                        duration_ms: self.boundaries[i + 1] - self.boundaries[i],
-                        film_ms: self.total,
+                        fixed_layer,
+                        start_ms,
+                        duration_ms,
+                        film_ms,
                         transit: stream.transit,
                         first: stream.next_launch(elapsed),
                         period: stream.period,
@@ -265,6 +300,133 @@ impl<'a> Timeline<'a, '_> {
             })
             .collect()
     }
+}
+
+fn visible_stream(edge: &crate::target::TargetConnection) -> bool {
+    edge.opacity.0 > 0.0
+        && (edge.icon.is_some()
+            || edge.stroke.is_empty()
+            || super::super::color::is_gradient(&edge.stroke)
+            || super::super::connection::paint_visible(&edge.stroke))
+}
+
+fn validate_loop(
+    edge: &crate::target::TargetConnection,
+    animation: &TargetIconAnimation,
+    period: f64,
+    total: i64,
+) -> Result<(), String> {
+    let loop_seconds = total as f64 / 1000.0;
+    let explicit_period = animation
+        .rate
+        .map_or(animation.duration_ms > 0, |rate| rate.0 > 0.0);
+    if explicit_period
+        && period.is_finite()
+        && period > loop_seconds.next_up()
+        && visible_stream(edge)
+    {
+        let value = animation.rate.map_or_else(
+            || format!("{}ms", animation.duration_ms),
+            |rate| format!("{}/s", go_format_v(rate.0)),
+        );
+        return Err(format!(
+            "connection {} with icon.style.animated {value} needs an animation loop of at least {}s (got {}s)",
+            d2_rs_core::quote_go_bytes(edge.id.as_bytes()),
+            go_format_v(period),
+            go_format_v(loop_seconds)
+        ));
+    }
+    Ok(())
+}
+
+/// The departure periods the author explicitly requested, in connection order.
+fn explicit_loop_periods(
+    board: &TargetDiagram,
+) -> impl Iterator<Item = (&crate::target::TargetConnection, f64)> {
+    let mut shapes = None;
+    board.connections_slice().iter().filter_map(move |edge| {
+        let animation = edge.icon_animation.as_ref()?;
+        if !visible_stream(edge)
+            || !animation
+                .rate
+                .map_or(animation.duration_ms > 0, |rate| rate.0 > 0.0)
+        {
+            return None;
+        }
+        let shapes = shapes.get_or_insert_with(|| {
+            board
+                .shapes_slice()
+                .iter()
+                .map(|shape| (shape.id.as_str(), shape))
+                .collect()
+        });
+        let path = icon_motion_path(edge, shapes);
+        let transit = path.transit_duration(animation.duration_ms);
+        let period = IconMotionPath::launch_period(transit, animation.rate.map(|rate| rate.0));
+        period.is_finite().then_some((edge, period))
+    })
+}
+
+pub fn longest_explicit_period(board: &TargetDiagram) -> f64 {
+    explicit_loop_periods(board)
+        .map(|(_, period)| period)
+        .fold(0.0, f64::max)
+}
+
+pub fn validate_loop_duration(board: &TargetDiagram, total_ms: i64) -> Result<(), String> {
+    for (edge, period) in explicit_loop_periods(board) {
+        validate_loop(
+            edge,
+            edge.icon_animation.as_ref().expect("explicit period"),
+            period,
+            total_ms,
+        )?;
+    }
+    Ok(())
+}
+
+/// End of visible motion on the board's clock, rounded up to a millisecond.
+/// A stream with scheduled departures can keep changing for the whole pose.
+pub fn moving_until_ms(board: &TargetDiagram, schedules: Option<&Schedules<'_>>) -> i64 {
+    let mut shapes = None;
+    let mut end_ms = 0.0_f64;
+    for edge in board.connections_slice() {
+        let Some(animation) = &edge.icon_animation else {
+            continue;
+        };
+        if !visible_stream(edge) {
+            continue;
+        }
+        if let Some(schedules) = schedules {
+            if let Some(schedule) = schedules.get(edge.id.as_str()) {
+                if schedule.period.is_finite()
+                    && schedule.first < schedule.duration_ms as f64 / 1000.0
+                {
+                    return i64::MAX;
+                }
+                for trip in &schedule.carried {
+                    end_ms = end_ms.max(
+                        schedule.start_ms as f64 + (1.0 - trip.progress) * trip.transit * 1000.0,
+                    );
+                }
+            }
+        } else {
+            let shapes = shapes.get_or_insert_with(|| {
+                board
+                    .shapes_slice()
+                    .iter()
+                    .map(|shape| (shape.id.as_str(), shape))
+                    .collect()
+            });
+            let path = icon_motion_path(edge, shapes);
+            let transit = path.transit_duration(animation.duration_ms);
+            if IconMotionPath::launch_period(transit, animation.rate.map(|rate| rate.0)).is_finite()
+            {
+                return i64::MAX;
+            }
+        }
+    }
+    end_ms.ceil() as i64
 }
 
 struct Stream<'a> {

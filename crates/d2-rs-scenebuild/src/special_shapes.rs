@@ -430,8 +430,7 @@ fn gradient_in_space(paint: Option<Paint>, transform: Matrix) -> Option<Paint> {
     }
 }
 
-/// d2themes.BorderCoversDivider. The compiler target has no MotionOffset;
-/// a nil offset is the static diagram, which is every scene this builder sees.
+/// d2themes.BorderCoversDivider.
 fn border_covers_divider(s: &Shape, y: f64, width: f64, theme: &Theme) -> bool {
     let rendered = s.stroke_width as f64 + s.stroke_width_offset;
     if y != s.pos.y as f64 + s.height as f64
@@ -441,6 +440,7 @@ fn border_covers_divider(s: &Shape, y: f64, width: f64, theme: &Theme) -> bool {
         || s.row_reveal.is_some()
         || s.animated
         || s.motion_clip.is_some()
+        || s.motion_offset.is_some()
         || s.motion_scale != 0.0
         || (!s.fill_pattern.is_empty() && s.fill_pattern != "none")
     {

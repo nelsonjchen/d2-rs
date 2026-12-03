@@ -70,6 +70,7 @@ fn line(i: usize, y: i64, text: &str) -> Result<(String, i64, i64), String> {
 fn generate(
     diagram: &TargetDiagram,
     ((tlx, _), (brx, bry)): ((i64, i64), (i64, i64)),
+    row_x: i64,
 ) -> Result<(String, i64, i64), String> {
     let (mut max_width, mut total_height) = (0, 0);
     let mut lines = Vec::new();
@@ -89,9 +90,14 @@ fn generate(
         return Ok((String::new(), 0, 0));
     }
     total_height += SPACER;
+    let transform = if row_x == 0 {
+        String::new()
+    } else {
+        format!(r#" transform="translate({row_x} 0)""#)
+    };
     Ok((
         format!(
-            "<g class=\"appendix\" x=\"{tlx}\" y=\"{bry}\" width=\"{}\" height=\"100%\">{}</g>\n",
+            "<g class=\"appendix\"{transform} x=\"{tlx}\" y=\"{bry}\" width=\"{}\" height=\"100%\">{}</g>\n",
             brx - tlx,
             lines.join("\n")
         ),
@@ -122,19 +128,25 @@ pub(crate) fn append(
     };
     let (tlx, _) = tl;
     let (brx, bry) = br;
-    let (mut appendix, mut w, h) = generate(diagram, (tl, br))?;
+    // Go appendix.appendWithError keeps footnotes with frames on either
+    // side of world X=0. Standalone SVGs retain the world-origin column.
+    let row_x = frame
+        .as_ref()
+        .filter(|frame| frame.left > 0 || frame.right < 0)
+        .map_or(0, |_| tlx);
+    let (mut appendix, mut w, h) = generate(diagram, (tl, br), row_x)?;
     if h == 0 {
         return Ok(input.to_vec());
     }
     let mut separator = ThemableElement::new("line", None);
     separator.x1 = (tlx - PAD_SIDES) as f64;
     separator.y1 = (bry + PAD_TOP) as f64;
-    separator.x2 = (w.max(brx) + PAD_SIDES) as f64;
+    separator.x2 = ((row_x + w).max(brx) + PAD_SIDES) as f64;
     separator.y2 = (bry + PAD_TOP) as f64;
     separator.stroke = "B2".into();
     appendix = separator.render() + &appendix;
     if let Some(frame) = frame {
-        let Some(resized) = append_to_frame(svg, &appendix, &frame, tl, br, w, h) else {
+        let Some(resized) = append_to_frame(svg, &appendix, &frame, (tl, br), row_x, w, h) else {
             return Ok(input.to_vec());
         };
         return Ok(number_icons(diagram, &frame.master_id, resized).into_bytes());
@@ -287,8 +299,8 @@ fn append_to_frame(
     svg: &str,
     appendix: &str,
     box_: &super::svgframe::Frame,
-    tl: (i64, i64),
-    br: (i64, i64),
+    (tl, br): ((i64, i64), (i64, i64)),
+    row_x: i64,
     w: i64,
     h: i64,
 ) -> Option<String> {
@@ -302,8 +314,11 @@ fn append_to_frame(
     if end < prefix.len() {
         return None;
     }
-    let left = box_.left.min(0).min(tl.0 - PAD_SIDES);
-    let right = box_.right.max(w + PAD_SIDES * 2).max(br.0 + PAD_SIDES);
+    let left = box_.left.min(row_x).min(tl.0 - PAD_SIDES);
+    let right = box_
+        .right
+        .max(row_x + w + PAD_SIDES * 2)
+        .max(br.0 + PAD_SIDES);
     let bottom = br.1 + 2 * PAD_TOP + h;
     let width = right - left;
     let height = bottom - box_.top;
@@ -423,6 +438,46 @@ mod tests {
             let display: i64 = outer.attribute(dimension).unwrap().parse().unwrap();
             let canvas: i64 = inner.attribute(dimension).unwrap().parse().unwrap();
             assert_eq!(display, (canvas + 1) / 2);
+        }
+    }
+
+    #[test]
+    fn animated_appendix_follows_frames_on_either_side_of_the_origin() {
+        for x in [-1000, 0, 1000] {
+            let diagram: TargetDiagram = serde_json::from_value(json!({"shapes": [{
+                "id": "note", "type": "rectangle", "pos": {"x": x, "y": 0},
+                "width": 100, "height": 60, "strokeWidth": 2, "tooltip": "Footnote"
+            }]}))
+            .unwrap();
+            let (tl, br) = diagram.go_bounding_box().unwrap();
+            let opts = super::super::render::RenderOpts {
+                pad: Some(0),
+                master_id: diagram.hash_id(None).unwrap(),
+                ..Default::default()
+            };
+            let input = super::super::render::render(&diagram, &opts).unwrap();
+            let output = append(&diagram, &opts.master_id, &input, None, true).unwrap();
+            let svg = std::str::from_utf8(&output).unwrap();
+            let doc = roxmltree::Document::parse(svg).unwrap();
+            let frame = doc.root_element();
+            let appendix = frame
+                .children()
+                .find(|node| node.attribute("class") == Some("appendix"))
+                .unwrap();
+            let transform = (x != 0).then(|| format!("translate({} 0)", tl.0));
+            assert_eq!(appendix.attribute("transform"), transform.as_deref());
+
+            let row_x = if x == 0 { 0 } else { tl.0 };
+            let left = tl.0.min(row_x) - PAD_SIDES;
+            let (text_width, _) = text_dimensions("Footnote").unwrap();
+            let right =
+                (row_x + text_width + ICON_RADIUS * 3 + PAD_SIDES * 2).max(br.0 + PAD_SIDES);
+            let viewbox = frame.attribute("viewBox").unwrap().split_whitespace();
+            let dimensions: Vec<_> = viewbox.map(|v| v.parse::<i64>().unwrap()).collect();
+            assert_eq!(
+                (dimensions[0], dimensions[0] + dimensions[2]),
+                (left, right)
+            );
         }
     }
 

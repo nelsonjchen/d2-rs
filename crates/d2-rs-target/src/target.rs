@@ -281,6 +281,9 @@ pub struct Shape {
     pub type_: String,
     #[serde(skip_serializing_if = "slice_empty")]
     pub classes: Option<Vec<String>>,
+    /// Fractional translation relative to the integer sampled position.
+    #[serde(rename = "motionOffset", skip_serializing_if = "Option::is_none")]
+    pub motion_offset: Option<GeoPoint>,
     /// Scale of a sampled LaTeX label.
     #[serde(rename = "motionScale", skip_serializing_if = "is_zero_f64")]
     pub motion_scale: f64,

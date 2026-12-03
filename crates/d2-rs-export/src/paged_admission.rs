@@ -267,9 +267,19 @@ impl From<GifBoardPlanError> for ExportError {
 }
 
 /// A source board exported to the native scene's target representation.
-pub struct GifTarget(d2_rs_target::Diagram);
+pub struct GifTarget {
+    diagram: d2_rs_target::Diagram,
+    playback: Option<Box<d2_rs_render::target::TargetDiagram>>,
+}
 
 impl GifTarget {
+    #[doc(hidden)]
+    pub fn graph_has_annotations(graph: &Graph) -> bool {
+        graph.root_annotation.is_some()
+            || !graph.node_annotations.is_empty()
+            || graph.edge_annotations.iter().any(Option::is_some)
+    }
+
     pub fn new(
         graph: &Graph,
         result: &LayoutResult,
@@ -278,7 +288,22 @@ impl GifTarget {
         options: &RenderOptions,
         sketch: bool,
     ) -> Result<Self, ExportError> {
-        target_diagram(graph, result, labels, styles, options, sketch).map(Self)
+        let json =
+            d2_rs_render::target_diagram_json(graph, result, labels, styles, options, sketch)
+                .map_err(ExportError::Render)?;
+        let diagram = decode_raster_target(&json)?;
+        let playback = if Self::graph_has_annotations(graph) {
+            let mut board = d2_rs_render::target::TargetDiagram::decode_json(&json)
+                .map_err(|error| ExportError::Render(error.to_string()))?
+                .expect("a source board was exported");
+            board
+                .align_annotation_canvas()
+                .map_err(ExportError::Render)?;
+            Some(Box::new(board))
+        } else {
+            None
+        };
+        Ok(Self { diagram, playback })
     }
 
     pub(super) fn playback_frame(
@@ -289,14 +314,17 @@ impl GifTarget {
         diagram
             .write_gif_scene_json(&mut *scratch)
             .and_then(|()| serde_json::from_slice(scratch))
-            .map(Self)
+            .map(|diagram| Self {
+                diagram,
+                playback: None,
+            })
             .map_err(|error| ExportError::Render(error.to_string()))
     }
 
     pub(super) fn is_animated(&self) -> bool {
-        self.0.shapes().iter().any(|shape| shape.animated)
-            || self.0.connections().iter().any(|edge| edge.animated)
-            || self.0.legend.as_ref().is_some_and(|legend| {
+        self.diagram.shapes().iter().any(|shape| shape.animated)
+            || self.diagram.connections().iter().any(|edge| edge.animated)
+            || self.diagram.legend.as_ref().is_some_and(|legend| {
                 legend.shapes.iter().flatten().any(|shape| shape.animated)
                     || legend
                         .connections
@@ -308,11 +336,23 @@ impl GifTarget {
 
     /// Steady-board `automaticGIFLoopMS`. `Ok(None)` keeps the 1000 ms hold.
     pub fn automatic_gif_loop_ms(&self) -> Result<Option<u64>, String> {
-        super::gif_loop::automatic_gif_loop_ms(&self.0)
+        super::gif_loop::automatic_gif_loop_ms(&self.diagram, self.reading_ms())
+    }
+
+    pub(super) fn reading_ms(&self) -> i64 {
+        self.playback.as_ref().map_or(0, |board| board.reading_ms())
+    }
+
+    pub(super) fn moves_continuously(&self) -> bool {
+        super::gif_loop::board_moves_continuously(&self.diagram)
+    }
+
+    pub(super) fn validate_icon_loop(&self, interval_ms: u64) -> Result<(), String> {
+        super::gif_loop::validate_icon_loop(&self.diagram, interval_ms)
     }
 
     pub fn bounds(&self) -> [i64; 4] {
-        scene::diagram_bounds(&self.0)
+        scene::diagram_bounds(&self.diagram)
     }
 }
 
@@ -443,10 +483,14 @@ impl GifBoard {
             total_frames,
             &resources,
             minimum_bounds,
+            None,
+            None,
+            None,
         )
         .map_err(ExportError::from)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_target_with_resources(
         target: GifTarget,
         options: &RenderOptions,
@@ -455,11 +499,14 @@ impl GifBoard {
         total_frames: usize,
         resources: &Resources,
         minimum_bounds: Option<[i64; 4]>,
+        playback: Option<&d2_rs_render::target::TargetDiagram>,
+        icon_schedules: Option<&d2_rs_render::playback_icons::Schedules<'_>>,
+        translations: Option<&std::collections::HashMap<String, d2_rs_render::ShapeTranslation>>,
     ) -> Result<Self, GifBoardPlanError> {
         let frame = gif_frame_options(total_frames);
         let boards = i64::try_from(total_boards.max(1)).unwrap_or(i64::MAX);
         let document = build_target_document(
-            target.0,
+            target.diagram,
             options,
             sketch,
             boards,
@@ -467,12 +514,44 @@ impl GifBoard {
             resources,
             minimum_bounds,
             true,
-            None,
+            translations,
+            playback.or(target.playback.as_deref()),
+            icon_schedules,
         )
         .map_err(GifBoardPlanError::Scene)?;
         validate_gif_frame_dimensions(document.logical_width, document.logical_height)
             .map_err(GifBoardPlanError::FrameBounds)?;
         Ok(Self { document, frame })
+    }
+
+    pub(super) fn set_paint_count(&mut self, total_frames: usize) {
+        self.frame = gif_frame_options(total_frames);
+    }
+
+    pub(super) fn camera_geometry(&self) -> super::raster_camera::Geometry {
+        super::raster_camera::Geometry::new(
+            &self.document,
+            [self.document.logical_width, self.document.logical_height],
+        )
+    }
+
+    pub(super) fn paint_camera_layer(
+        &mut self,
+        canvas: &mut [u8],
+        size: [u32; 2],
+        placement: super::raster_camera::Placement,
+        pose: d2_rs_render::VideoCameraPose,
+        time_ns: i64,
+    ) -> Result<(), d2_rs_raster::RenderError> {
+        super::raster_camera::paint_layer(
+            canvas,
+            size,
+            &mut self.document,
+            &self.frame,
+            placement,
+            pose,
+            time_ns,
+        )
     }
 
     /// The planned frame bounds: the ceiling of the logical canvas.
@@ -526,8 +605,7 @@ impl GifBoard {
 pub struct VideoBoard {
     document: d2_rs_raster::SceneDocument,
     frame: FrameOptions,
-    /// Shape pulse or moving dash: each video sample renders at its own local
-    /// time instead of holding frame 0.
+    /// Each video sample renders at its own local time while the board moves.
     moves_continuously: bool,
 }
 
@@ -568,14 +646,14 @@ impl VideoBoard {
         options: &RenderOptions,
         sketch: bool,
     ) -> Result<Self, ExportError> {
-        let target = GifTarget::new(graph, result, labels, styles, options, sketch)?;
-        let moves_continuously = super::gif_loop::board_moves_continuously(&target.0);
+        let target = target_diagram(graph, result, labels, styles, options, sketch)?;
+        let moves_continuously = super::gif_loop::board_moves_continuously(&target);
         let resources = Resources::with_fonts(None)?;
         let frame = video_frame_options();
         // video_frames.go sets omitAppendix = !forceAppendix. GIF and PNG keep
         // the appendix; video follows the SVG flag.
         let document = build_target_document(
-            target.0,
+            target,
             options,
             sketch,
             1,
@@ -583,6 +661,8 @@ impl VideoBoard {
             &resources,
             None,
             options.force_appendix,
+            None,
+            None,
             None,
         )?;
         Ok(Self {
@@ -617,7 +697,7 @@ impl VideoBoard {
         self.render_rgba()
     }
 
-    /// Paint animation covers the whole board, so video must not hold frame 0.
+    /// Whether pulses, dashes or icon departures run for the entire hold.
     pub fn moves_continuously(&self) -> bool {
         self.moves_continuously
     }
@@ -662,7 +742,7 @@ fn build_document(
         diagram.root.fill = "transparent".into();
     }
     build_target_document(
-        diagram, options, sketch, count, frame, resources, None, true, None,
+        diagram, options, sketch, count, frame, resources, None, true, None, None, None,
     )
 }
 
@@ -676,8 +756,12 @@ fn target_diagram(
 ) -> Result<d2_rs_target::Diagram, ExportError> {
     let json = d2_rs_render::target_diagram_json(graph, result, labels, styles, options, sketch)
         .map_err(ExportError::Render)?;
+    decode_raster_target(&json)
+}
+
+fn decode_raster_target(json: &[u8]) -> Result<d2_rs_target::Diagram, ExportError> {
     let mut diagram: d2_rs_target::Diagram =
-        serde_json::from_slice(&json).map_err(|error| ExportError::Render(error.to_string()))?;
+        serde_json::from_slice(json).map_err(|error| ExportError::Render(error.to_string()))?;
     // Graph API callers can attach icons after layout, without a positioned
     // label state. Default them to inside-middle-center at this bridge, as the
     // earlier SVG raster bridge did; source-compiled diagrams already carry
@@ -703,6 +787,8 @@ fn build_target_document(
     minimum_bounds: Option<[i64; 4]>,
     appendix: bool,
     translations: Option<&std::collections::HashMap<String, d2_rs_render::ShapeTranslation>>,
+    playback: Option<&d2_rs_render::target::TargetDiagram>,
+    icon_schedules: Option<&d2_rs_render::playback_icons::Schedules<'_>>,
 ) -> Result<d2_rs_raster::SceneDocument, ExportError> {
     let divide = |value: i64| (value / count).max(1);
     apply_custom_fonts(&mut diagram, &options.custom_fonts)?;
@@ -715,7 +801,7 @@ fn build_target_document(
         serde_json::to_value(overrides).map_err(|error| ExportError::Render(error.to_string()))?,
     )
     .map_err(|error| ExportError::Render(error.to_string()))?;
-    scene::build_translated(
+    scene::build_playback_with_icons(
         &diagram,
         &scene::Options {
             pad: Some(options.pad as i64),
@@ -782,6 +868,8 @@ fn build_target_document(
         },
         minimum_bounds,
         translations,
+        playback,
+        icon_schedules,
     )
     .map_err(|error| ExportError::Render(error.to_string()))
 }
@@ -831,10 +919,20 @@ impl VideoSceneBuilder {
         minimum_bounds: Option<[i64; 4]>,
         translations: Option<&std::collections::HashMap<String, d2_rs_render::ShapeTranslation>>,
     ) -> Result<VideoScene, ExportError> {
+        self.build_with_icons(board, minimum_bounds, translations, None)
+    }
+
+    pub fn build_with_icons(
+        &mut self,
+        board: &d2_rs_render::target::TargetDiagram,
+        minimum_bounds: Option<[i64; 4]>,
+        translations: Option<&std::collections::HashMap<String, d2_rs_render::ShapeTranslation>>,
+        icon_schedules: Option<&d2_rs_render::playback_icons::Schedules<'_>>,
+    ) -> Result<VideoScene, ExportError> {
         let target = GifTarget::playback_frame(board, &mut self.scratch)?;
         let animated = target.is_animated();
         let options = &self.options;
-        let fill = &target.0.root.fill;
+        let fill = &target.diagram.root.fill;
         let theme = d2_rs_core::theme::palette(options.theme_id.unwrap_or(0));
         let resolve = |fill: &str| {
             let paint = options
@@ -856,7 +954,7 @@ impl VideoSceneBuilder {
             matte
         };
         let document = build_target_document(
-            target.0,
+            target.diagram,
             options,
             self.sketch,
             self.scene_divisor as i64,
@@ -865,6 +963,8 @@ impl VideoSceneBuilder {
             minimum_bounds,
             options.force_appendix,
             translations,
+            Some(board),
+            icon_schedules,
         )?;
         Ok(VideoScene {
             document,

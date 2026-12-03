@@ -208,6 +208,8 @@ fn draw(
     // diagram's Config, which enters its hash.
     let source_config = if include_config_in_hash {
         d2_rs_render::SourceRenderConfig {
+            animate_progress: config.animate_progress,
+            animate_progress_color: config.animate_progress_color.unwrap_or_default(),
             animate_interval: config.animate_interval,
             animate_duration: config.animate_duration,
             scale: config.scale,
@@ -223,7 +225,7 @@ fn draw(
         &styles,
         &options,
         sketch,
-        source_config,
+        source_config.clone(),
     )?;
     let diagram: Diagram =
         serde_json::from_slice(&target_json).map_err(|error| error.to_string())?;
@@ -257,7 +259,7 @@ fn draw(
             &styles,
             &options,
             sketch,
-            source_config,
+            source_config.clone(),
             image_size,
         )?;
         let svg = if appendix {
@@ -268,7 +270,7 @@ fn draw(
                 &styles,
                 &options,
                 sketch,
-                source_config,
+                source_config.clone(),
                 &svg,
             )?
         } else {

@@ -1439,6 +1439,7 @@ mod tests {
             animate_duration: Some(0),
             scale: Some(2.0),
             force_appendix: Some(false),
+            ..Default::default()
         };
         let options = RenderOptions {
             scale: Some(0.5),

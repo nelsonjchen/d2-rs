@@ -2191,6 +2191,8 @@ fn source_render_config(
         });
     };
     Ok(d2_rs_render::SourceRenderConfig {
+        animate_progress: configured.animate_progress,
+        animate_progress_color: configured.animate_progress_color.unwrap_or_default(),
         animate_interval: configured.animate_interval,
         animate_duration: duration.or(configured.animate_duration),
         scale: configured.scale,
@@ -2272,6 +2274,7 @@ struct SourceBoardPlan {
     postorder_targets: Vec<String>,
     root_renderable: bool,
     renderable_targets: std::collections::BTreeSet<String>,
+    icon_targets: Vec<String>,
 }
 
 fn animation_subtree_plan(
@@ -2303,22 +2306,28 @@ fn animation_subtree_plan(
             .into_iter()
             .filter(|p| p == &root || inside(p))
             .collect(),
+        icon_targets: plan
+            .icon_targets
+            .into_iter()
+            .filter(|p| p == &root || inside(p))
+            .collect(),
     };
     Ok((root, selected))
 }
 
 #[cfg(test)]
 fn source_board_plan(input: &[u8], path: &str) -> Result<SourceBoardPlan, String> {
-    source_board_plan_for_target(input, path, "").map(|(plan, _)| plan)
+    source_board_plan_for_target(input, path, "", false).map(|(plan, _)| plan)
 }
 
 fn source_board_plan_for_target(
     input: &[u8],
     path: &str,
     target: &str,
+    inspect_icons: bool,
 ) -> Result<(SourceBoardPlan, String), String> {
     let (compiler, root) = compile_board_source(input, path)?;
-    source_board_plan_from_compiled(&compiler, root, target)
+    source_board_plan_from_compiled(&compiler, root, target, inspect_icons)
 }
 
 /// Parse and compile the board tree for planning, with planning's errors.
@@ -2509,6 +2518,41 @@ fn subtree_has_step_tween(compiler: &compiler::Compiler, board: d2_rs_core::ir::
     false
 }
 
+fn source_has_annotation_fields(
+    compiler: &compiler::Compiler,
+    root: d2_rs_core::ir::NodeId,
+) -> bool {
+    use d2_rs_core::ir::Node;
+
+    // Inspect compiled maps so imported notes, class definitions and
+    // glob-applied edge fields can all select the raster playback path.
+    let mut maps = Vec::new();
+    maps.extend(compiler.arena.map(root));
+    while let Some(map) = maps.pop() {
+        let Node::Map(map) = compiler.arena.node(map) else {
+            continue;
+        };
+        for &id in map.fields.iter().flatten() {
+            if let Node::Field(field) = compiler.arena.node(id)
+                && field.name.unquoted_string.is_some()
+                && field
+                    .name
+                    .with_scalar_bytes(|name| name.eq_ignore_ascii_case(b"annotation"))
+            {
+                return true;
+            }
+            maps.extend(compiler.arena.map(id));
+        }
+        maps.extend(
+            map.edges
+                .iter()
+                .flatten()
+                .filter_map(|&id| compiler.arena.map(id)),
+        );
+    }
+    false
+}
+
 fn board_render_args(base: &[String], board: &str) -> Vec<String> {
     let mut args: Vec<String> = base
         .iter()
@@ -2523,9 +2567,8 @@ fn board_render_args(base: &[String], board: &str) -> Vec<String> {
     args
 }
 
-/// Render through the display clock when the selected board has scenarios,
-/// layers, steps, or a step tween. Static holds stay on `video::export`.
-/// Caption holds are not a dispatch flag.
+/// Render through the display clock for scenarios, layers, steps, tweens,
+/// and annotated holds. Plain static holds stay on `video::export`.
 fn export_display_clock_video(
     input: &[u8],
     input_path: &str,
@@ -2558,11 +2601,11 @@ fn export_display_clock_video(
     };
     // Steps sequence even without a value tween. A path component alone does
     // not: `steps.s1` is one board, and Go skips its incoming transition.
-    if !subtree_has_board_wrapper(&memo.compiler, board, "scenarios")
-        && !subtree_has_board_wrapper(&memo.compiler, board, "layers")
-        && !subtree_has_board_wrapper(&memo.compiler, board, "steps")
-        && !subtree_has_step_tween(&memo.compiler, board)
-    {
+    let has_timeline = subtree_has_board_wrapper(&memo.compiler, board, "scenarios")
+        || subtree_has_board_wrapper(&memo.compiler, board, "layers")
+        || subtree_has_board_wrapper(&memo.compiler, board, "steps")
+        || subtree_has_step_tween(&memo.compiler, board);
+    if !has_timeline && !source_has_annotation_fields(&memo.compiler, memo.root) {
         return Ok(None);
     }
     if !memo.compiler.errors.is_empty() {
@@ -2571,7 +2614,8 @@ fn export_display_clock_video(
                 .to_string(),
         );
     }
-    let (plan, _) = source_board_plan_from_compiled(&memo.compiler, memo.root, selected_path)?;
+    let (plan, _) =
+        source_board_plan_from_compiled(&memo.compiler, memo.root, selected_path, false)?;
     let _layouts = BoardLayoutScope::enter_unless_active();
     let mut targets = vec![selected_path.to_owned()];
     for path in &plan.all_targets {
@@ -2633,6 +2677,9 @@ fn export_display_clock_video(
             });
     let diagram =
         d2_rs_render::sampled_display_target_tree(selected_path, &frames, graphs, transitions)?;
+    if !has_timeline && !diagram.has_annotation_boards() {
+        return Ok(None);
+    }
     let board_path = if selected_path.is_empty() {
         Vec::new()
     } else {
@@ -2725,6 +2772,7 @@ fn source_board_plan_from_compiled(
     compiler: &compiler::Compiler,
     root: d2_rs_core::ir::NodeId,
     target: &str,
+    inspect_icons: bool,
 ) -> Result<(SourceBoardPlan, String), String> {
     // The Go compiler marks a board as folder-only when it has children but
     // no concrete objects of its own. Lowering the root through the same
@@ -2734,11 +2782,16 @@ fn source_board_plan_from_compiled(
         .map_err(|error| error.to_string())?;
     let mut selected_target = String::new();
     let variable_expansion_used = compiler.variable_expansion_usage().1;
-    let root_renderable =
-        compiler::board_is_renderable(compiler, root).map_err(|error| error.to_string())?;
+    let (root_renderable, root_has_icons) =
+        compiler::board_render_plan(compiler, root, inspect_icons)
+            .map_err(|error| error.to_string())?;
     let mut targets = Vec::new();
     let mut all_targets = Vec::new();
     let mut renderable_targets = std::collections::BTreeSet::new();
+    let mut icon_targets = Vec::new();
+    if root_has_icons {
+        icon_targets.push(String::new());
+    }
     for (target, board) in compiler::board_targets(compiler, root) {
         if board == selected {
             selected_target = target.clone();
@@ -2748,9 +2801,12 @@ fn source_board_plan_from_compiled(
         // every automatic copy. Child plans inspect the same compilation;
         // they must not accumulate a second document's copy work.
         compiler.restore_variable_expansion_used(variable_expansion_used);
-        let renderable =
-            compiler::board_is_renderable(compiler, board).map_err(|error| error.to_string())?;
+        let (renderable, has_icons) = compiler::board_render_plan(compiler, board, inspect_icons)
+            .map_err(|error| error.to_string())?;
         if renderable {
+            if has_icons {
+                icon_targets.push(target.clone());
+            }
             renderable_targets.insert(target.clone());
             targets.push(target);
         }
@@ -2766,6 +2822,7 @@ fn source_board_plan_from_compiled(
             all_targets,
             root_renderable,
             renderable_targets,
+            icon_targets,
         },
         selected_target,
     ))
@@ -3878,7 +3935,7 @@ fn render_source_partial_with_board_targets(
             &styles,
             &render_options,
             sketch,
-            source_config,
+            source_config.clone(),
         )
     })?;
     finish_compile_progress();
@@ -3892,7 +3949,7 @@ fn render_source_partial_with_board_targets(
                 &styles,
                 &options,
                 sketch,
-                source_config,
+                source_config.clone(),
                 Some(image_size),
             )
         })?;
@@ -4019,7 +4076,7 @@ fn render_source_target_animation(
         &styles,
         &render_options,
         sketch,
-        source_config,
+        source_config.clone(),
     )?;
     let mut asset_batches = Vec::new();
     let mut collect_assets = |graph: &Graph, styles: &BTreeMap<_, _>| {
@@ -4140,7 +4197,7 @@ fn d2svg_subtree_hash_input(
                 }
                 all_targets
                     .get_or_insert_with(|| {
-                        source_board_plan_from_compiled(compiler, *root, "")
+                        source_board_plan_from_compiled(compiler, *root, "", false)
                             .map(|(plan, _)| plan.all_targets)
                     })
                     .clone()
@@ -4727,39 +4784,44 @@ fn render_source_animated_gif(
 struct GifSchedule {
     total_boards: usize,
     total_frames: usize,
-    frames_30: usize,
-    hold_frames: usize,
     max_width: u32,
     max_height: u32,
     fonts: d2_rs_export::GifFontResources,
 }
 
 impl GifSchedule {
-    fn new(interval_ms: u64, total_boards: usize) -> Result<Self, String> {
+    fn new(interval_ms: u64, boards: &[GifSourceBoard]) -> Result<Self, String> {
         const GIF_MAX_FRAMES: usize = 1_800;
         let frames_30 = d2_rs_export::admit_gif_frames_per_board(interval_ms)
             .map_err(|error| error.to_string())?;
         let hold_frames =
             d2_rs_export::gif_still_hold_frames(interval_ms).map_err(|error| error.to_string())?;
+        let total_boards = boards.len();
         // Collect authored boards before admitting the expanded frame schedule.
         if total_boards > GIF_MAX_FRAMES {
             return Err(format!(
                 "GIF board count exceeds the {GIF_MAX_FRAMES}-frame limit"
             ));
         }
-        // raster.go charges 30fps only while that product fits. A motionless
-        // board past the count is one hold; an animated board is rejected
-        // later with the total-frame error, not a per-board reject.
-        let planning = if total_boards.saturating_mul(frames_30) <= GIF_MAX_FRAMES {
-            frames_30
-        } else {
-            hold_frames
-        };
+        // raster.go charges moving scenes at 30 fps and still holds by the
+        // number of delay fields they need. Progress splits the holds later.
+        let mut total_frames = 0usize;
+        for board in boards {
+            let frames = if board.animated() {
+                frames_30
+            } else {
+                hold_frames
+            };
+            total_frames = total_frames.saturating_add(frames);
+            if total_frames > GIF_MAX_FRAMES {
+                return Err(format!(
+                    "GIF animation exceeds the {GIF_MAX_FRAMES}-frame limit"
+                ));
+            }
+        }
         Ok(Self {
             total_boards,
-            total_frames: total_boards.saturating_mul(planning),
-            frames_30,
-            hold_frames,
+            total_frames,
             max_width: 0,
             max_height: 0,
             fonts: d2_rs_export::GifFontResources::new().map_err(|error| error.to_string())?,
@@ -4887,6 +4949,27 @@ fn render_source_gif_frames(
             },
         ..
     } = prepared;
+    // A subtree can reduce to one drawable board with its own icon clock or
+    // annotation reading time.
+    if schedule.total_boards == 1
+        && (d2_rs_export::has_connection_icon_clock(&graph)
+            || d2_rs_export::GifTarget::graph_has_annotations(&graph))
+    {
+        return d2_rs_export::render_animated_gif_with_options(
+            &graph,
+            &result,
+            &labels,
+            &styles,
+            render_options,
+            sketch,
+            interval_ms,
+            progress,
+            encoded_clock,
+            ink,
+        )
+        .map(GifBoardFrames::Encoded)
+        .map_err(|error| error.to_string());
+    }
     // Scene, planned bounds, the cumulative normalized footprint, then the
     // board's frames, in renderGIFWithSession's order.
     let minimum = target.as_ref().map(|(_, bounds)| *bounds);
@@ -5568,6 +5651,7 @@ fn run_multiboard_document(
     postorder_targets: &[String],
     root_renderable: bool,
     renderable_targets: &std::collections::BTreeSet<String>,
+    has_icon_streams: bool,
     ascii_mode: &str,
     no_xml_tag: bool,
     omit_version: bool,
@@ -5976,17 +6060,27 @@ fn run_multiboard_document(
         .flatten()
         .and_then(|config| config.animate_duration)
         .filter(|duration| *duration > 0);
+    let multiple_drawable_boards = board_targets.len() + usize::from(root_renderable) > 1;
+    let has_icon_streams = has_icon_streams && multiple_drawable_boards;
     let sampled_gif = output_format == ExportFormat::Gif
-        && (transition_ms.is_some()
+        && (has_icon_streams
+            || transition_ms.is_some()
             || reuse_compiled_source(input, input_path, false).is_some_and(|source| {
-                source.compiler.has_step_tweens()
-                    && hash_targets.iter().any(|name| {
-                        compiler::resolve_board_target(&source.compiler, source.root, name)
-                            .is_ok_and(|board| source.compiler.step_tween(board).is_some())
-                    })
+                (multiple_drawable_boards
+                    && source_has_annotation_fields(&source.compiler, source.root))
+                    || (source.compiler.has_step_tweens()
+                        && hash_targets.iter().any(|name| {
+                            compiler::resolve_board_target(&source.compiler, source.root, name)
+                                .is_ok_and(|board| source.compiler.step_tween(board).is_some())
+                        }))
             }));
     if (output_format == ExportFormat::Svg && animate_interval.is_some()) || sampled_gif {
         let interval = animate_interval.unwrap_or(1000);
+        let board_path = if animation_root_target.is_empty() {
+            Vec::new()
+        } else {
+            compiled_board_components(animation_root_target)
+        };
         let mut frames: Vec<(String, Vec<u8>, bool)> = Vec::new();
         let mut transition_graphs = Vec::new();
         let mut animation_options: Option<(d2_rs_render::RenderOptions, bool)> = None;
@@ -6063,29 +6157,36 @@ fn run_multiboard_document(
             structural: layout.eq_ignore_ascii_case("tala"),
             custom_fonts: options.custom_fonts.clone(),
         });
-        let sample_tree = if sampled_gif {
-            d2_rs_render::sampled_target_tree
-        } else {
-            d2_rs_render::sampled_display_target_tree
-        };
-        let diagram = sample_tree(
+        // d2lib.samplePlannedTransitions uses the display cadence for every
+        // export. The GIF encoder then fits those samples to centiseconds.
+        let diagram = d2_rs_render::sampled_display_target_tree(
             animation_root_target,
             &frames,
             transition_graphs,
             transitions,
         )?;
-        // A duration that produced no tween, grid, or continuity sample is the
-        // still/streaming schedule. Go's GIF for that diagram matches that path.
-        if !sampled_gif || board_needs_sampled_gif(&diagram) {
+        let gif_routes = match transition_ms.filter(|_| sampled_gif) {
+            Some(duration) => d2_rs_export::gif_layer_routes(&diagram, &board_path, duration)
+                .map_err(|error| error.to_string())?,
+            None => None,
+        };
+        // Tweens, icon schedules, annotations and linked cameras use the sampled renderer.
+        if !sampled_gif
+            || has_icon_streams
+            || gif_routes.is_some()
+            || board_needs_sampled_gif(&diagram)
+            || diagram.has_annotation_boards()
+        {
             let packaged = if sampled_gif {
                 // raster.go: a configured interval paints the progress footer and
                 // delta-encodes the overlay. An implicit 1000 ms hold does not.
-                d2_rs_export::render_target_gif_with_assets(
+                d2_rs_export::render_target_gif_with_assets_and_routes(
                     &diagram,
                     options,
                     sketch,
-                    interval,
+                    animate_interval.unwrap_or(0),
                     transition_ms.is_some(),
+                    gif_routes.as_ref(),
                     gif_progress,
                     progress_ink,
                     |options| {
@@ -6111,11 +6212,6 @@ fn run_multiboard_document(
                 )
                 .map_err(|error| error.to_string())?
             } else {
-                let board_path = if animation_root_target.is_empty() {
-                    Vec::new()
-                } else {
-                    compiled_board_components(animation_root_target)
-                };
                 let packaged = d2_rs_render::render_d2svg_playback_at_path_with(
                     &diagram,
                     &options,
@@ -6200,27 +6296,22 @@ fn run_multiboard_document(
             render_args.push(format!("--target={target}"));
             prepare_source_gif_board(input, &render_args)
         };
+        let mut prepared = targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| prepare(target).map_err(|error| scene_error(index, error)))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut viewports = gif_viewport::Viewports::new(targets.len());
         // A TALA scenario or step can continue its predecessor's layout or
         // share its authored coordinates. The whole group's bounds precede
         // scene planning.
-        let mut prepared = if layout == "tala"
+        if layout == "tala"
             && hash_targets.iter().any(|target| {
                 let path = compiled_board_components(target);
                 matches!(path[path.len() - 2].as_str(), "scenarios" | "steps")
-            }) {
-            let boards = targets
-                .iter()
-                .enumerate()
-                .map(|(index, target)| prepare(target).map_err(|error| scene_error(index, error)))
-                .collect::<Result<Vec<_>, _>>()?;
-            viewports.group_related_boards(&targets, hash_targets, &boards);
-            boards
-        } else {
-            Vec::new()
-        };
-        if animate_interval.is_none() && targets.len() == 1 && prepared.is_empty() {
-            prepared.push(prepare(targets[0]).map_err(|error| scene_error(0, error))?);
+            })
+        {
+            viewports.group_related_boards(&targets, hash_targets, &prepared);
         }
         if animate_interval.is_none() && targets.len() == 1 {
             let target = prepared[0]
@@ -6235,29 +6326,7 @@ fn run_multiboard_document(
                 Err(error) => return Err(error),
             }
         }
-        let mut schedule = GifSchedule::new(interval, targets.len())?;
-        if schedule.frames_30.saturating_mul(targets.len()) > 1_800 {
-            if prepared.len() != targets.len() {
-                prepared = targets
-                    .iter()
-                    .enumerate()
-                    .map(|(index, target)| {
-                        prepare(target).map_err(|error| scene_error(index, error))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            let mut charged = 0usize;
-            for board in &prepared {
-                charged = charged.saturating_add(if board.animated() {
-                    schedule.frames_30
-                } else {
-                    schedule.hold_frames
-                });
-                if charged > 1_800 {
-                    return Err("GIF animation exceeds the 1800-frame limit".into());
-                }
-            }
-        }
+        let mut schedule = GifSchedule::new(interval, &prepared)?;
         let mut group_bounds = BTreeMap::new();
         let exported = prepared
             .iter_mut()
@@ -6275,20 +6344,11 @@ fn run_multiboard_document(
                 Ok(Some((target, group)))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let mut exported = exported.into_iter();
-        let mut prepared = prepared.into_iter();
         let mut all_still = true;
         let mut mattes = Vec::new();
         let mut rgba_boards = Vec::new();
-        for (index, target) in targets.into_iter().enumerate() {
-            let source = prepared
-                .next()
-                .map_or_else(|| prepare(target), Ok)
-                .map_err(|error| scene_error(index, error))?;
-            let target = exported
-                .next()
-                .flatten()
-                .map(|(target, group)| (target, group_bounds[&group]));
+        for (index, (source, target)) in prepared.into_iter().zip(exported).enumerate() {
+            let target = target.map(|(target, group)| (target, group_bounds[&group]));
             let samples = render_source_gif_frames(
                 source,
                 target,
@@ -7621,11 +7681,17 @@ fn run_document_with_stdout(
                 .or(video_subtree)
                 .or(paged_target.map(|value| value.strip_suffix(".*").unwrap_or(value)))
                 .unwrap_or("");
+            let inspect_icons = output_format == ExportFormat::Gif;
             let (full_plan, preview_target) = match compiled_source.take() {
-                Some(compiled) => {
-                    source_board_plan_from_compiled(&compiled.compiler, compiled.root, plan_target)
+                Some(compiled) => source_board_plan_from_compiled(
+                    &compiled.compiler,
+                    compiled.root,
+                    plan_target,
+                    inspect_icons,
+                ),
+                None => {
+                    source_board_plan_for_target(&input, &input_path, plan_target, inspect_icons)
                 }
-                None => source_board_plan_for_target(&input, &input_path, plan_target),
             }?;
             let (animation_root, mut board_plan) = if animation_subtree.is_some()
                 || video_subtree.is_some()
@@ -7670,7 +7736,7 @@ fn run_document_with_stdout(
                         return Err("GIF animation requires at least one renderable board".into());
                     }
                     ExportFormat::Mp4 | ExportFormat::Webm => {
-                        return Err("video export requires at least one renderable board".into());
+                        return Err("video requires at least one renderable board".into());
                     }
                     _ => {}
                 }
@@ -7747,6 +7813,7 @@ fn run_document_with_stdout(
                     &board_plan.postorder_targets,
                     board_plan.root_renderable,
                     &board_plan.renderable_targets,
+                    !board_plan.icon_targets.is_empty(),
                     &ascii_mode,
                     no_xml_tag,
                     omit_version,
@@ -7882,7 +7949,7 @@ fn run_document_with_stdout(
             .map(|_| BoardLayoutScope::enter());
         let mut svg_board_path = Vec::new();
         if _board_layouts.is_some() {
-            let (plan, _) = source_board_plan_for_target(&input, &input_path, "")?;
+            let (plan, _) = source_board_plan_for_target(&input, &input_path, "", false)?;
             let mut board_args = render_args.clone();
             board_args.retain(|arg| !arg.starts_with("--target="));
             for board in std::iter::once("")
@@ -11482,11 +11549,11 @@ steps.next: {panel.vars.progress: 4; panel.vars.global: 100}
                 Some(300)
             );
             remember_source_config(input, &path, &config);
-            let expected = source_board_plan_for_target(input, &path, "one").unwrap();
+            let expected = source_board_plan_for_target(input, &path, "one", false).unwrap();
             // A document keeps its compiled view. A later watch compilation
             // must read the changed import, after the document scope ends.
             std::fs::write(&imported, "vars: {d2-config: {theme-id: 0}}\n").unwrap();
-            let plan = source_board_plan_from_compiled(&compiler, root, "one").unwrap();
+            let plan = source_board_plan_from_compiled(&compiler, root, "one", false).unwrap();
             assert_eq!(format!("{plan:?}"), format!("{expected:?}"));
             {
                 let _render = SourceConfigScope::enter(input);
@@ -12021,16 +12088,14 @@ steps.next: {panel.vars.progress: 4; panel.vars.global: 100}
                         source.to_string_lossy().into_owned(),
                         output.to_string_lossy().into_owned(),
                     ];
-                    // Pinned Go: paged.go and raster.go count renderable
-                    // boards themselves and reject an empty document.
+                    // Pinned Go counts renderable boards in paged.go,
+                    // raster.go, and video_frames.go:planVideo.
                     let expected_error = match extension {
                         "pdf" | "pptx" => {
                             Some("paged export requires at least one renderable board")
                         }
                         "gif" => Some("GIF animation requires at least one renderable board"),
-                        "mp4" | "webm" => {
-                            Some("video export requires at least one renderable board")
-                        }
+                        "mp4" | "webm" => Some("video requires at least one renderable board"),
                         _ => None,
                     };
                     if let Some(expected_error) = expected_error {
@@ -12519,6 +12584,257 @@ layers: {
             }
             assert_eq!(delays, expected);
         }
+    }
+
+    #[test]
+    fn gif_annotations_reserve_canvas_and_hold_each_board_for_reading() {
+        fn schedule(bytes: &[u8]) -> ((u16, u16), Vec<u16>) {
+            let mut decoder = gif::DecodeOptions::new().read_info(bytes).unwrap();
+            let size = (decoder.width(), decoder.height());
+            let mut delays = Vec::new();
+            while let Some(frame) = decoder.read_next_frame().unwrap() {
+                delays.push(frame.delay);
+            }
+            (size, delays)
+        }
+
+        // d2animate.AppendBoardFrames and d2cli.TestGIFProgressPreservesCaptionReadingTime.
+        let caption = b"x\nannotation: |md Pause for this caption. |\n";
+        for (interval, automatic, delay) in
+            [(1000, true, 204), (101, false, 204), (2600, false, 260)]
+        {
+            let bytes =
+                render_source_animated_gif(caption, &[], interval, false, automatic, None).unwrap();
+            assert_eq!(schedule(&bytes), ((424, 332), vec![delay]));
+        }
+
+        // Go's shared annotation canvas reserves the note below the second
+        // board's shape. The same note at its automatic side is only 369 px tall.
+        let path =
+            std::env::temp_dir().join(format!("d2-rs-gif-annotations-{}.d2", std::process::id()));
+        let mut tour = caption.to_vec();
+        tour.extend_from_slice(b"steps.next: {\n  x: {annotation: Add a note {near: bottom-center}}\n  annotation: null\n}\n");
+        std::fs::write(&path, tour).unwrap();
+        let args = [
+            "--layout=dagre".into(),
+            "--animate-interval=101".into(),
+            "--animate-progress=false".into(),
+            "--stdout-format=gif".into(),
+            path.to_string_lossy().into_owned(),
+            "-".into(),
+        ];
+        assert_eq!(
+            schedule(&run_document(&args).unwrap()),
+            ((424, 401), vec![204, 128])
+        );
+
+        std::fs::write(
+            &path,
+            b"layers.detail: {\n  x\n  annotation: |md Pause for this caption. |\n}\n",
+        )
+        .unwrap();
+        let args = [vec!["--target=layers.detail.*".into()], args.to_vec()].concat();
+        let bytes = run_document(&args).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(schedule(&bytes), ((424, 332), vec![204]));
+    }
+
+    #[test]
+    fn multiboard_gif_admits_long_still_holds_at_their_raster_frame_count() {
+        // Go raster.go counts one picture per still hold while its delay fits
+        // in a centisecond field. At 30 fps this canvas would exceed the limit.
+        let path =
+            std::env::temp_dir().join(format!("d2-rs-gif-still-holds-{}.d2", std::process::id()));
+        std::fs::write(
+            &path,
+            b"a: {width: 800; height: 600}\nlayers.detail: {b: {width: 600; height: 500}}\n",
+        )
+        .unwrap();
+        let result = run_document(&[
+            "--stdout-format=gif".into(),
+            "--animate-interval=30000".into(),
+            "--animate-progress=false".into(),
+            path.to_string_lossy().into_owned(),
+            "-".into(),
+        ]);
+        std::fs::remove_file(path).unwrap();
+        let mut gif = gif::DecodeOptions::new()
+            .read_info(std::io::Cursor::new(result.unwrap()))
+            .unwrap();
+        assert_eq!((gif.width(), gif.height()), (1002, 802));
+        for _ in 0..2 {
+            assert_eq!(gif.read_next_frame().unwrap().unwrap().delay, 3000);
+        }
+        assert!(gif.read_next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn sketch_fill_gif_samples_display_poses_on_the_gif_clock() {
+        // Go d2lib/grid_steps.go uses TweenFrameCount for pencil fills.
+        // d2cli/raster.go then selects samples at two-centisecond ticks.
+        let path =
+            std::env::temp_dir().join(format!("d2-rs-gif-sketch-fill-{}.d2", std::process::id()));
+        std::fs::write(
+            &path,
+            br#"vars.d2-config: {animate-interval: 1200ms; animate-duration: 1000ms}
+a: "" {width: 80; height: 40; style.fill: blue}
+steps.warm.a.style.fill: red
+"#,
+        )
+        .unwrap();
+        let bytes = run_document(&[
+            "--layout=elk".into(),
+            "--sketch".into(),
+            "--pad=0".into(),
+            "--animate-progress=false".into(),
+            "--stdout-format=gif".into(),
+            path.to_string_lossy().into_owned(),
+            "-".into(),
+        ]);
+        std::fs::remove_file(path).unwrap();
+        let mut animation = gif::DecodeOptions::new()
+            .read_info(std::io::Cursor::new(bytes.unwrap()))
+            .unwrap();
+        assert_eq!(animation.read_next_frame().unwrap().unwrap().delay, 120);
+        for _ in 0..50 {
+            assert_eq!(animation.read_next_frame().unwrap().unwrap().delay, 2);
+        }
+        assert_eq!(animation.read_next_frame().unwrap().unwrap().delay, 20);
+        assert!(animation.read_next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn linked_gif_extends_subtree_holds_and_pans_to_the_portal() {
+        // d2cli.TestGIFLinkedLayerZoom covers a tour rooted at a selected layer.
+        let path =
+            std::env::temp_dir().join(format!("d2-rs-gif-layer-zoom-{}.d2", std::process::id()));
+        std::fs::write(
+            &path,
+            br#"vars.d2-config: {layout-engine: tala; animate-interval: 300ms; animate-duration: 500ms}
+layers: {
+  outer: {
+    anchor: "" {left: 0; top: 0; width: 25; height: 40; style.fill: green}
+    portal: "" {left: 150; top: 0; width: 50; height: 40; style.fill: red; link: layers.inner}
+    layers: {inner: {detail: "" {left: 1200; top: 800; width: 70; height: 70; style.fill: blue; link: root.layers.outer}}}
+  }
+}
+"#,
+        )
+        .unwrap();
+        let bytes = run_document(&[
+            "--stdout-format=gif".into(),
+            "--target=layers.outer.*".into(),
+            "--tala-seeds=1".into(),
+            "--pad=6".into(),
+            "--animate-progress=false".into(),
+            path.to_string_lossy().into_owned(),
+            "-".into(),
+        ]);
+        std::fs::remove_file(path).unwrap();
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut animation = options
+            .read_info(std::io::Cursor::new(bytes.unwrap()))
+            .unwrap();
+        let mut elapsed = 0;
+        let center = f64::from(animation.width()) / 2.0;
+        let mut distance = [0.0; 2];
+        while let Some(frame) = animation.read_next_frame().unwrap() {
+            for (at, distance) in [0, 20].into_iter().zip(&mut distance) {
+                if !(elapsed..elapsed + frame.delay).contains(&at) {
+                    continue;
+                }
+                let width = usize::from(frame.width);
+                let (mut left, mut right) = (width, 0);
+                for (index, pixel) in frame.buffer.chunks_exact(4).enumerate() {
+                    if pixel[0] > 192 && pixel[1] < 112 && pixel[2] < 112 {
+                        let x = index % width;
+                        left = left.min(x);
+                        right = right.max(x + 1);
+                    }
+                }
+                assert!(right > left, "no red portal at {at}cs");
+                *distance = (center - (left + right) as f64 / 2.0).abs();
+            }
+            elapsed += frame.delay;
+        }
+        assert_eq!(elapsed, 100, "both route holds extend to 500ms");
+        assert!(distance[1] < distance[0] / 2.0, "{distance:?}");
+    }
+
+    #[test]
+    fn steady_connection_icon_gif_samples_automatic_and_explicit_holds() {
+        // d2cli/gif_loop.go admits the first centisecond at or after the
+        // authored period. raster.go samples an explicit hold on that clock too.
+        let input = b"a -> b: {icon.shape: circle; icon.style.animated: 297ms}\n";
+        for (automatic, count, total_cs) in [(true, 9, 30), (false, 13, 41)] {
+            let bytes =
+                render_source_animated_gif(input, &[], 407, false, automatic, None).unwrap();
+            let mut decoder = gif::DecodeOptions::new()
+                .read_info(std::io::Cursor::new(bytes))
+                .unwrap();
+            let mut delays = Vec::new();
+            while let Some(frame) = decoder.read_next_frame().unwrap() {
+                delays.push(frame.delay);
+            }
+            assert_eq!(delays.len(), count);
+            assert_eq!(delays.into_iter().sum::<u16>(), total_cs);
+        }
+        let error = render_source_animated_gif(input, &[], 290, false, false, None).unwrap_err();
+        assert!(
+            error.ends_with("needs an animation loop of at least 0.297s (got 0.29s)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn multiboard_gif_drains_in_flight_icons_after_departures_stop() {
+        // Go d2cli.TestGIFStopsIconDeparturesAndDrainsTheWire.
+        let path =
+            std::env::temp_dir().join(format!("d2-rs-gif-icon-drain-{}.d2", std::process::id()));
+        std::fs::write(
+            &path,
+            br##"direction: right
+vars.d2-config.animate-interval: 1500ms
+a -> b: {style.stroke: "#ff0000"; icon.style.animated: 6/s}
+steps: {stop: {(a -> b)[0].icon.style.animated: 0/s}}
+"##,
+        )
+        .unwrap();
+        let bytes = run_document(&[
+            "--pad=12".into(),
+            "--animate-progress=false".into(),
+            "--stdout-format=gif".into(),
+            path.to_string_lossy().into_owned(),
+            "-".into(),
+        ]);
+        std::fs::remove_file(path).unwrap();
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut frames = options
+            .read_info(std::io::Cursor::new(bytes.unwrap()))
+            .unwrap();
+        let mut time_cs = 0;
+        let mut red_pixels = [0; 3];
+        while let Some(frame) = frames.read_next_frame().unwrap() {
+            let end_cs = time_cs + u32::from(frame.delay);
+            for (count, at) in red_pixels.iter_mut().zip([120, 150, 280]) {
+                if (time_cs..end_cs).contains(&at) {
+                    *count = frame
+                        .buffer
+                        .chunks_exact(4)
+                        .filter(|pixel| pixel[0] > 180 && pixel[1] < 75 && pixel[2] < 75)
+                        .count();
+                }
+            }
+            time_cs = end_cs;
+        }
+        let [running, stopping, drained] = red_pixels;
+        assert_eq!(time_cs, 300);
+        assert!(
+            drained > 0 && running > drained && stopping > drained,
+            "{red_pixels:?}"
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ const TALL_SIZE: f64 = 16.0;
 const MOTION_SPEED: f64 = 180.0;
 pub const MAX_MOVING_ICONS: usize = 64;
 
-pub(super) struct IconSchedule {
+pub struct IconSchedule {
     pub fixed_layer: bool,
     pub start_ms: i64,
     pub duration_ms: i64,
@@ -29,7 +29,7 @@ pub(super) struct IconSchedule {
     pub carried: Vec<IconTrip>,
 }
 
-pub(super) struct IconTrip {
+pub struct IconTrip {
     pub progress: f64,
     pub transit: f64,
 }

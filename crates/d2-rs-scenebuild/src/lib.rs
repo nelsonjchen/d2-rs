@@ -10,6 +10,7 @@
 //! glyphs. Go's context cancellation has no equivalent here; every
 //! cancellation check is a no-op.
 
+mod annotation;
 mod appendix;
 mod assets;
 mod code_shape;
@@ -83,6 +84,7 @@ use d2_rs_target::{Connection, Diagram, Point as TargetPoint, Shape, Text, Theme
 
 pub use assets::{ImageKind, ImageResolveError, ImageResolver, ImageResource};
 pub use color::gradient_paint;
+pub use connection::connection_icon_periods;
 pub use fallback::{
     BundledFallbackLimits, BundledFallbackResolver, FallbackFont, FallbackRequest, FallbackResolver,
 };
@@ -252,6 +254,9 @@ pub(crate) struct Builder<'a> {
     pub sketch_streak_patterns: HashMap<String, d2_rs_scene::PatternPaint>,
     /// d2animate translation tracks for this frame. None keeps the static pose.
     pub translations: Option<&'a HashMap<String, d2_rs_render::ShapeTranslation>>,
+    annotations: Option<&'a d2_rs_render::target::playback::PlaybackAnnotations>,
+    playback: Option<&'a d2_rs_render::target::TargetDiagram>,
+    icon_schedules: Option<&'a d2_rs_render::playback_icons::Schedules<'a>>,
 }
 
 /// Build preflights diagram features and returns a fully resolved,
@@ -277,6 +282,36 @@ pub fn build_translated<'a>(
     options: &'a Options,
     minimum_bounds: Option<[i64; 4]>,
     translations: Option<&'a HashMap<String, d2_rs_render::ShapeTranslation>>,
+) -> Result<Document> {
+    build_playback(diagram, options, minimum_bounds, translations, None)
+}
+
+/// d2scenebuild.Build for a sampled playback pose.
+pub fn build_playback<'a>(
+    diagram: &'a Diagram,
+    options: &'a Options,
+    minimum_bounds: Option<[i64; 4]>,
+    translations: Option<&'a HashMap<String, d2_rs_render::ShapeTranslation>>,
+    playback: Option<&'a d2_rs_render::target::TargetDiagram>,
+) -> Result<Document> {
+    build_playback_with_icons(
+        diagram,
+        options,
+        minimum_bounds,
+        translations,
+        playback,
+        None,
+    )
+}
+
+/// Build a playback pose with connection-icon clocks resolved for its board.
+pub fn build_playback_with_icons<'a>(
+    diagram: &'a Diagram,
+    options: &'a Options,
+    minimum_bounds: Option<[i64; 4]>,
+    translations: Option<&'a HashMap<String, d2_rs_render::ShapeTranslation>>,
+    playback: Option<&'a d2_rs_render::target::TargetDiagram>,
+    icon_schedules: Option<&'a d2_rs_render::playback_icons::Schedules<'a>>,
 ) -> Result<Document> {
     if let Some(scale) = options.scale {
         if !finite(scale) || scale <= 0.0 {
@@ -317,6 +352,7 @@ pub fn build_translated<'a>(
     theme.apply_overrides(options.theme_overrides.as_ref());
     admit_scene_work(diagram, options)?;
 
+    let annotations = playback.and_then(d2_rs_render::target::TargetDiagram::playback_annotations);
     let mut b = Builder {
         diagram,
         options,
@@ -351,6 +387,9 @@ pub fn build_translated<'a>(
         sketch_path_commands: 0,
         sketch_streak_patterns: HashMap::new(),
         translations,
+        annotations: annotations.as_ref(),
+        playback,
+        icon_schedules,
     };
     b.preflight()?;
     b.preflight_assets()?;
@@ -781,6 +820,16 @@ impl<'a> Builder<'a> {
             // On-shape badges are part of the base viewbox.
             (tl, br) = (diagram_tl, diagram_br);
         }
+        if let Some([left, top, right, bottom]) = self.annotations.and_then(|a| a.bounds) {
+            tl.x = tl.x.min(left);
+            tl.y = tl.y.min(top);
+            br.x = br.x.max(right);
+            br.y = br.y.max(bottom);
+            diagram_tl.x = diagram_tl.x.min(left);
+            diagram_tl.y = diagram_tl.y.min(top);
+            diagram_br.x = diagram_br.x.max(right);
+            diagram_br.y = diagram_br.y.max(bottom);
+        }
         if let Some([left, top, right, bottom]) = minimum_bounds {
             tl.x = tl.x.min(left);
             tl.y = tl.y.min(top);
@@ -939,6 +988,13 @@ impl<'a> Builder<'a> {
 
         let shapes = self.diagram.shapes();
         let connections = self.diagram.connections();
+        let paint_visible_in_theme = |raw: &str| {
+            if d2_rs_target::theme::is_theme_color(raw) {
+                paint_visible(&self.theme.resolve(raw))
+            } else {
+                paint_visible(raw)
+            }
+        };
         let crossings = connection_crossings(
             connections.iter().map(|c| CrossingConnection {
                 path: connection::connection_geometry(c, self.id_to_shape.as_ref()),
@@ -949,17 +1005,19 @@ impl<'a> Builder<'a> {
                 animated: c.animated,
             }),
             self.options.sketch,
-            |raw| {
-                if d2_rs_target::theme::is_theme_color(raw) {
-                    paint_visible(&self.theme.resolve(raw))
-                } else {
-                    paint_visible(raw)
-                }
-            },
+            paint_visible_in_theme,
         );
+        let lifeline_gaps = self.playback.map_or_else(Vec::new, |pose| {
+            pose.playback_lifeline_gaps(self.options.sketch, paint_visible_in_theme)
+        });
         self.shared_strokes = Default::default();
         if !self.options.sketch && !shapes.is_empty() {
-            let blocked: Vec<bool> = crossings.iter().map(|gaps| !gaps.is_empty()).collect();
+            let blocked: Vec<bool> = (0..crossings.len().max(lifeline_gaps.len()))
+                .map(|i| {
+                    crossings.get(i).is_some_and(|gaps| !gaps.is_empty())
+                        || lifeline_gaps.get(i).is_some_and(|gaps| !gaps.is_empty())
+                })
+                .collect();
             let diagram_json = serde_json::to_vec(self.diagram)
                 .map_err(|e| Error(format!("scene: shared strokes: {e}")))?;
             let overrides_json = match &self.options.theme_overrides {
@@ -1024,24 +1082,28 @@ impl<'a> Builder<'a> {
         for object in &objects {
             if let Some(s) = object.shape {
                 let borders = self.shared_strokes.borders.get(&s.id).cloned();
+                let first_link = self.links.len();
                 let built = self.build_shape_with_borders(s, borders.as_ref())?;
+                if let Some(offset) = s.motion_offset {
+                    for link in &mut self.links[first_link..] {
+                        link.r#box.x += offset.x;
+                        link.r#box.y += offset.y;
+                    }
+                }
                 rendered_objects.push(clip_motion_node(
-                    place_translation(built, &s.id, self.translations),
+                    place_translation(built, s, self.translations),
                     s.motion_clip,
                 ));
                 positioned_tooltips.push(self.build_positioned_tooltip(s)?);
             } else {
-                let gaps = crossings
-                    .get(object.order - shapes.len())
-                    .map_or(&[][..], Vec::as_slice);
-                let mask = labels::crossing_mask(connection_view_box, gaps);
+                let index = object.order - shapes.len();
+                let gaps = crossings.get(index).map_or(&[][..], Vec::as_slice);
+                let labels = lifeline_gaps.get(index).map_or(&[][..], Vec::as_slice);
+                let mask = labels::connection_stroke_mask(connection_view_box, gaps, labels);
                 let c = object.connection.expect("connection");
-                let shared = self
-                    .shared_strokes
-                    .shafts
-                    .get(&(object.order - shapes.len()))
-                    .cloned();
-                let built = self.build_connection(c, mask, shared.as_deref())?;
+                let shared = self.shared_strokes.shafts.get(&index).cloned();
+                let built =
+                    self.build_connection(c, mask, shared.as_deref(), self.icon_schedules)?;
                 let built = clip_motion_node(built, c.motion_clip);
                 if shared.is_some() && self.connection_mask.is_some() {
                     // Composite the shared shafts and markers before the label
@@ -1085,7 +1147,7 @@ impl<'a> Builder<'a> {
                 if let Some(mut tooltip) = positioned_tooltips[index].take() {
                     tooltip.opacity = s.opacity;
                     metadata_nodes.push(clip_motion_node(
-                        place_translation(tooltip, &s.id, self.translations),
+                        place_translation(tooltip, s, self.translations),
                         s.motion_clip,
                     ));
                 }
@@ -1099,13 +1161,16 @@ impl<'a> Builder<'a> {
                 for mut icon in icons {
                     icon.opacity = s.opacity;
                     metadata_nodes.push(clip_motion_node(
-                        place_translation(icon, &s.id, self.translations),
+                        place_translation(icon, s, self.translations),
                         s.motion_clip,
                     ));
                 }
             }
         }
         root_children.extend(metadata_nodes);
+        if let Some(annotations) = self.annotations {
+            root_children.extend(self.build_annotations(annotations)?);
+        }
         if let Some(legend_node) = self.build_legend(legend_layout.as_ref())? {
             root_children.push(legend_node);
         }
@@ -1548,18 +1613,27 @@ fn clip_motion_node(node: Node, clip: Option<d2_rs_target::MotionBox>) -> Node {
     wrapper
 }
 
-/// placeMotionNode's translation half. A missing or empty track leaves the node.
+/// d2scenebuild.placeMotionNode puts translation on a parent so the shape's
+/// own animated transform can still run.
 fn place_translation(
     node: Node,
-    id: &str,
+    shape: &Shape,
     translations: Option<&HashMap<String, d2_rs_render::ShapeTranslation>>,
 ) -> Node {
-    let Some(track) = translations.and_then(|tracks| tracks.get(id)) else {
+    let Some(track) = translations
+        .and_then(|tracks| tracks.get(&shape.id))
+        .filter(|track| track.duration_ns > 0 && track.keyframes.len() >= 2)
+    else {
+        if let Some(offset) = shape.motion_offset
+            && (offset.x != 0.0 || offset.y != 0.0)
+        {
+            let mut wrapper = util::node("", None);
+            wrapper.transform = d2_rs_scene::Matrix::translate(offset.x, offset.y);
+            wrapper.children = Some(vec![node]);
+            return wrapper;
+        }
         return node;
     };
-    if track.duration_ns <= 0 || track.keyframes.len() < 2 {
-        return node;
-    }
     let keyframes: Vec<_> = track
         .keyframes
         .iter()
@@ -1625,6 +1699,16 @@ fn validate_shape_numbers(object: &str, s: &Shape) -> Result<()> {
             "strokeWidthOffset",
             Some(&fv(s.stroke_width_offset)),
             "must be subpixel and keep stroke width in range",
+        ));
+    }
+    if let Some(offset) = s.motion_offset
+        && !(offset.x.abs() < 1.0 && offset.y.abs() < 1.0)
+    {
+        return Err(invalid_field(
+            object,
+            "motionOffset",
+            Some(&format!("{{{} {}}}", fv(offset.x), fv(offset.y))),
+            "must be a finite subpixel translation",
         ));
     }
     validate_opacity(object, s.opacity)?;
@@ -1762,8 +1846,19 @@ fn validate_text_numbers(object: &str, prefix: &str, text: &Text) -> Result<()> 
 fn validate_shape_integer_bounds(object: &str, s: &Shape) -> Result<()> {
     let extent = d2_rs_target::stroke_width_extent(s.stroke_width, s.stroke_width_offset);
     let half_stroke = extent / 2 + extent % 2;
-    for (name, position, dimension) in [("pos.x", s.pos.x, s.width), ("pos.y", s.pos.y, s.height)] {
-        if checked_sub(position, half_stroke, MIN_INT, MAX_INT).is_none() {
+    let offset = s.motion_offset.unwrap_or_default();
+    for (name, position, dimension, offset) in [
+        ("pos.x", s.pos.x, s.width, offset.x),
+        ("pos.y", s.pos.y, s.height, offset.y),
+    ] {
+        if checked_sub(
+            position,
+            half_stroke - offset.floor() as i64,
+            MIN_INT,
+            MAX_INT,
+        )
+        .is_none()
+        {
             return Err(invalid_field(
                 object,
                 name,
@@ -1779,7 +1874,7 @@ fn validate_shape_integer_bounds(object: &str, s: &Shape) -> Result<()> {
                 "must fit raster bounds arithmetic with its dimension",
             ));
         };
-        if checked_add(end, half_stroke, MIN_INT, MAX_INT).is_none() {
+        if checked_add(end, half_stroke + offset.ceil() as i64, MIN_INT, MAX_INT).is_none() {
             return Err(invalid_field(
                 object,
                 name,

@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use d2_rs_core::{go_fmadd, go_fmsub, go_fnmsub};
+use d2_rs_core::{go_fmadd, go_fnmsub};
 
 use super::super::d2svg::{geo, label, shape};
 use super::super::{
@@ -34,11 +34,6 @@ pub(super) fn grid_ease(t: f64) -> f64 {
 
 pub(super) fn grid_lerp_int(a: i64, b: i64, t: f64) -> i64 {
     go_fmadd(b as f64 - a as f64, t, a as f64).round() as i64
-}
-
-/// 1 - gridEase(t): the inlined product t*t*(3-2t) fuses into FMSUBD.
-pub(super) fn grid_ease_complement(t: f64) -> f64 {
-    go_fmsub(t * t, 3.0 - 2.0 * t, 1.0)
 }
 
 /// Sample the same gesture forward for entry and backward for exit.

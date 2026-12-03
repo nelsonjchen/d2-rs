@@ -9,6 +9,7 @@
 //! `oracle-fixtures` compiles tests that read regenerated Go-oracle artifacts.
 
 mod image_mime;
+pub use target::d2svg::SequenceLabelGap;
 #[doc(hidden)]
 pub use target::d2svg::connection;
 #[doc(hidden)]
@@ -172,6 +173,15 @@ pub struct SvgPlaybackOptions {
     /// The entry diagram's transition duration when rendering a selected subtree.
     pub layer_duration_ms: Option<i64>,
 }
+
+/// Icon streams and their moving windows for native playback scenes.
+pub mod playback_icons {
+    pub use crate::target::d2svg::animate::icon_timeline::{
+        Schedules, longest_explicit_period, moving_until_ms, plan_scenes, validate_loop_duration,
+    };
+    pub use crate::target::d2svg::connection_icons::{IconSchedule, IconTrip};
+}
+
 /// One linked-layer camera move on the video display clock.
 ///
 /// `from` and `to` are playback-frame indices. The portal is in the enclosing
@@ -263,9 +273,13 @@ pub fn video_pullback_poses(
 
 /// Compiled root settings included in the target hash. Only the duration
 /// includes the compilation override. Render-only overrides are separate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceRenderConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animate_progress: Option<bool>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub animate_progress_color: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animate_interval: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5808,6 +5822,9 @@ fn sampled_target_tree_with(
         if pinned_gif {
             target::transitions::mark_pinned_gif_boards(&mut diagram, &graph);
         }
+    }
+    if diagram.has_annotation_boards() {
+        diagram.align_annotation_canvas()?;
     }
     Ok(diagram)
 }

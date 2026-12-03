@@ -72,7 +72,7 @@ pub use fields::{FieldQuery, FieldQueryResult};
 pub use graph::{
     GraphCompileError, GraphMeasurer, SourceGraph, SourceLegendGraph, SourceNodeStyle,
     SourceSqlColumn, SourceSqlText, SourceTargetAccents, board_is_renderable, board_label,
-    graph_edge_origins, lower_graph, lower_graph_with_measurer,
+    board_render_plan, graph_edge_origins, lower_graph, lower_graph_with_measurer,
     lower_graph_with_measurer_and_labels, lower_graph_with_measurer_and_labels_theme,
     lower_graph_with_measurer_and_labels_theme_options, lower_legend_source_graph,
     lower_render_graph_with_measurer,

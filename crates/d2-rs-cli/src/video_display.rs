@@ -5,7 +5,11 @@
 //! layer camera legs use the same route timing as `planVideo`. A caption or
 //! note hold uses the board's reading time as the interval floor.
 
+use d2_rs_export::raster_camera::{
+    Geometry, Placement as CameraPlacement, paint_layer, project_portal,
+};
 use d2_rs_export::{AnimationViewports, VideoScene, VideoSceneBuilder};
+use d2_rs_render::playback_icons;
 use d2_rs_render::target::TargetDiagram;
 use d2_rs_render::target::playback::PlaybackFrame;
 use std::sync::Arc;
@@ -77,7 +81,6 @@ struct Framing {
     margin_y: i32,
     art_height: i32,
     line_height: i32,
-    scale: f64,
     placements: Vec<Placement>,
     /// Shared camera canvas for a viewport group. `None` centers the board alone.
     group_canvas: Vec<Option<(u32, u32)>>,
@@ -106,7 +109,7 @@ pub(super) fn render(
         .map_err(|error| error.to_string())?;
 
     let frames = board_frames(request.root, interval_ms);
-    if frames.is_empty() {
+    if frames.poses.is_empty() {
         return Err("video requires at least one renderable board".into());
     }
     let mut planned = plan_segments(
@@ -116,11 +119,16 @@ pub(super) fn render(
         request.layer_duration_ms,
         requested_ns,
     )?;
-    let scenes = build_scenes(request, &frames, &planned)?;
+    let icons = playback_icons::plan_scenes(request.root, &frames.poses, request.layer_duration_ms);
+    let mut scenes = build_scenes(request, &frames.poses, &planned, &icons)?;
     for (segment, scene) in planned.segments.iter_mut().zip(&scenes) {
         if scene.animated {
             segment.moving_until_ns = segment.end_ns.saturating_sub(segment.start_ns);
         }
+        let frame = frames.poses[segment.source];
+        let icon_schedule = icons.get(segment.source).and_then(Option::as_ref);
+        let icon_end_ms = playback_icons::moving_until_ms(frame.diagram, icon_schedule);
+        segment.moving_until_ns = segment.moving_until_ns.max(ms_to_ns(icon_end_ms));
     }
     let framing = frame_sizes(&planned, &scenes, video, request.progress)?;
     let coded = coded_sample_count(&planned);
@@ -137,22 +145,29 @@ pub(super) fn render(
     } else {
         Vec::new()
     };
-    paint(&planned, &scenes, &framing, ink, &gaps)
+    paint(&planned, &mut scenes, &framing, ink, &gaps)
 }
 
-fn board_frames(root: &TargetDiagram, interval_ms: i64) -> Vec<PlaybackFrame<'_>> {
-    let mut frames = Vec::new();
+#[derive(Default)]
+struct BoardFrames<'a> {
+    poses: Vec<PlaybackFrame<'a>>,
+    fractional_starts_ns: Vec<u64>,
+}
+
+fn board_frames(root: &TargetDiagram, interval_ms: i64) -> BoardFrames<'_> {
+    let mut frames = BoardFrames::default();
     walk_boards(root, interval_ms, &mut frames);
     frames
 }
 
-fn walk_boards<'a>(
-    board: &'a TargetDiagram,
-    interval_ms: i64,
-    frames: &mut Vec<PlaybackFrame<'a>>,
-) {
+fn walk_boards<'a>(board: &'a TargetDiagram, interval_ms: i64, frames: &mut BoardFrames<'a>) {
     if !board.is_folder_only() {
-        frames.extend(board.playback_frames(interval_ms));
+        for (i, frame) in board.indexed_playback_frames(interval_ms) {
+            frames.poses.push(frame);
+            frames
+                .fractional_starts_ns
+                .push(board.tween_start_fraction_ns(i));
+        }
     }
     for child in board.layers().chain(board.scenarios()).chain(board.steps()) {
         walk_boards(child, interval_ms, frames);
@@ -161,23 +176,28 @@ fn walk_boards<'a>(
 
 fn plan_segments(
     root: &TargetDiagram,
-    frames: &[PlaybackFrame<'_>],
+    frames: &BoardFrames<'_>,
     board_path: &[String],
     layer_duration_ms: i64,
     requested_ns: Option<u128>,
 ) -> Result<Planned, String> {
     let departures = if layer_duration_ms > 0 {
-        d2_rs_render::video_layer_departures(root, frames, board_path)
+        d2_rs_render::video_layer_departures(root, &frames.poses, board_path)
     } else {
         Vec::new()
     };
     let viewports = AnimationViewports::new(root, layer_duration_ms > 0);
-    let mut segments: Vec<Segment> = Vec::with_capacity(frames.len());
+    let mut segments: Vec<Segment> = Vec::with_capacity(frames.poses.len());
     let mut period_ns = 0_u128;
     let mut owner = 0_usize;
-    let mut sample_index = 0_usize;
     let mut first_tween = 0_usize;
-    for (index, frame) in frames.iter().enumerate() {
+    for (index, (frame, &offset)) in frames
+        .poses
+        .iter()
+        .zip(&frames.fractional_starts_ns)
+        .enumerate()
+    {
+        let offset = u128::from(offset);
         let route = departures
             .get(index)
             .cloned()
@@ -219,7 +239,7 @@ fn plan_segments(
             source: index,
             start_ns,
             end_ns,
-            elapsed_ns: ms_to_ns(frame.elapsed_ms),
+            elapsed_ns: ms_to_ns(frame.elapsed_ms) + offset,
             moving_until_ns: 0,
             group: viewports.group(frame.diagram),
             tween_sample: frame.tween_sample,
@@ -231,8 +251,6 @@ fn plan_segments(
         };
         period_ns = end_ns;
         if frame.tween_sample {
-            let offset = frame.diagram.tween_start_fraction_ns(sample_index) as u128;
-            sample_index += 1;
             if offset != 0
                 && let Some(previous) = segments.last_mut()
             {
@@ -240,7 +258,6 @@ fn plan_segments(
                 previous.end_ns = segment.start_ns;
             }
         } else {
-            sample_index = 0;
             owner += 1;
         }
         segments.push(segment);
@@ -257,7 +274,7 @@ fn plan_segments(
     } else if let Some(wanted) = requested_ns
         && wanted > period_ns
         && layer_duration_ms > 0
-        && let Some(route) = d2_rs_render::video_layer_return_route(root, frames, board_path)
+        && let Some(route) = d2_rs_render::video_layer_return_route(root, &frames.poses, board_path)
         && route.duration_ms(layer_duration_ms) > 0
     {
         let route_ns = ms_to_ns(route.duration_ms(layer_duration_ms));
@@ -309,6 +326,7 @@ fn build_scenes(
     request: &DisplayRequest<'_>,
     frames: &[PlaybackFrame<'_>],
     planned: &Planned,
+    icons: &[Option<playback_icons::Schedules<'_>>],
 ) -> Result<Vec<VideoScene>, String> {
     let mut viewports = AnimationViewports::new(request.root, request.layer_duration_ms > 0);
     for frame in frames {
@@ -327,7 +345,12 @@ fn build_scenes(
         let frame = &frames[segment.source];
         let bounds = viewports.world_bounds(frame.diagram);
         let scene = builder
-            .build(frame.diagram, bounds, segment.translations.as_ref())
+            .build_with_icons(
+                frame.diagram,
+                bounds,
+                segment.translations.as_ref(),
+                icons.get(segment.source).and_then(Option::as_ref),
+            )
             .map_err(|error| format!("video segment {}: {error}", segment.scene))?;
         scenes.push(scene);
     }
@@ -482,7 +505,6 @@ fn frame_sizes(
         margin_y,
         art_height,
         line_height,
-        scale,
         placements,
         group_canvas,
     })
@@ -490,7 +512,7 @@ fn frame_sizes(
 
 fn paint(
     planned: &Planned,
-    scenes: &[VideoScene],
+    scenes: &mut [VideoScene],
     framing: &Framing,
     ink: Option<ProgressInk>,
     gaps: &[(i32, i32)],
@@ -532,7 +554,7 @@ fn paint(
 
 fn emit_sample(
     planned: &Planned,
-    scenes: &[VideoScene],
+    scenes: &mut [VideoScene],
     framing: &Framing,
     sampled: &Sample,
     tick: u32,
@@ -570,10 +592,10 @@ fn held_frame(
     let scene = &scenes[planned.segments[segment].scene];
     let placement = &framing.placements[segment];
     let mut document = scene.document.clone();
+    // Go loadForPlayback sets delivery dimensions before painting at scale 1.
     document.logical_width = f64::from(placement.width);
     document.logical_height = f64::from(placement.height);
     let mut frame = VideoSceneBuilder::frame_options(1);
-    frame.scale = framing.scale;
     frame.time = i64::try_from(local_ns).unwrap_or(i64::MAX);
     frame.background = Some(d2_rs_raster::Nrgba::new(
         scene.matte[0],
@@ -600,7 +622,7 @@ fn held_frame(
 
 fn camera_frame(
     planned: &Planned,
-    scenes: &[VideoScene],
+    scenes: &mut [VideoScene],
     framing: &Framing,
     sampled: &Sample,
     tick: u32,
@@ -668,22 +690,23 @@ fn camera_frame(
     );
     let parent_time = if leg.inward { sampled.local_ns } else { 0 };
     let child_time = if leg.inward { 0 } else { sampled.local_ns };
-    paint_camera_layer(
-        &mut pixels,
-        framing,
-        &scenes[parent_index],
-        parent_matrix,
-        parent_pose,
-        parent_time,
-    )?;
-    paint_camera_layer(
-        &mut pixels,
-        framing,
-        &scenes[child_index],
-        child_matrix,
-        child_pose,
-        child_time,
-    )?;
+    let size = [framing.content_w, framing.content_h];
+    let options = VideoSceneBuilder::frame_options(1);
+    for (index, placement, pose, time) in [
+        (parent_index, parent_matrix, parent_pose, parent_time),
+        (child_index, child_matrix, child_pose, child_time),
+    ] {
+        paint_layer(
+            &mut pixels,
+            size,
+            &mut scenes[index].document,
+            &options,
+            placement,
+            pose,
+            i64::try_from(time).unwrap_or(i64::MAX),
+        )
+        .map_err(|error| error.to_string())?;
+    }
     let image = d2_rs_raster::NrgbaImage {
         pix: pixels,
         stride: framing.content_w as usize * 4,
@@ -735,58 +758,20 @@ fn board_matrix(
     scenes: &[VideoScene],
     framing: &Framing,
     index: usize,
-) -> Result<PlacementMatrix, String> {
+) -> Result<CameraPlacement, String> {
     if index >= scenes.len() || index >= framing.placements.len() {
         return Err("video layer route leaves the selected boards".into());
     }
     let place = &framing.placements[index];
-    placement_matrix(
-        &scenes[index],
-        (place.width, place.height),
-        content_offset(framing, index),
-    )
-}
-
-#[derive(Clone, Copy)]
-struct PlacementMatrix {
-    a: f64,
-    d: f64,
-    e: f64,
-    f: f64,
-}
-
-fn placement_matrix(
-    scene: &VideoScene,
-    size: (u32, u32),
-    offset: (i32, i32),
-) -> Result<PlacementMatrix, String> {
-    let view = scene.document.view_box;
-    if !(view.width > 0.0 && view.height > 0.0) {
+    let document = &scenes[index].document;
+    if !(document.view_box.width > 0.0 && document.view_box.height > 0.0) {
         return Err("video layer camera: invalid viewBox".into());
     }
-    let width = f64::from(size.0);
-    let height = f64::from(size.1);
-    let scale = (width / view.width).min(height / view.height);
-    let mut dx = f64::from(offset.0);
-    let mut dy = f64::from(offset.1);
-    if scene.document.viewport_align == d2_rs_scene::ViewportAlign::X_MID_Y_MID {
-        dx += (width - view.width * scale) / 2.0;
-        dy += (height - view.height * scale) / 2.0;
-    }
-    Ok(PlacementMatrix {
-        a: scale,
-        d: scale,
-        e: dx - view.x * scale,
-        f: dy - view.y * scale,
-    })
-}
-
-fn project_portal(portal: (i64, i64, i64, i64), matrix: PlacementMatrix) -> (i64, i64, i64, i64) {
-    let x = (portal.0 as f64 * matrix.a + matrix.e).round() as i64;
-    let y = (portal.1 as f64 * matrix.d + matrix.f).round() as i64;
-    let width = (portal.2 as f64 * matrix.a).round() as i64;
-    let height = (portal.3 as f64 * matrix.d).round() as i64;
-    (x, y, width.max(1), height.max(1))
+    let (x, y) = content_offset(framing, index);
+    Ok(
+        Geometry::new(document, [f64::from(place.width), f64::from(place.height)])
+            .placement([f64::from(x), f64::from(y)]),
+    )
 }
 
 fn content_offset(framing: &Framing, index: usize) -> (i32, i32) {
@@ -799,93 +784,6 @@ fn content_offset(framing: &Framing, index: usize) -> (i32, i32) {
         (framing.content_w as i32 - group_w as i32) / 2 + ox,
         (framing.content_h as i32 - group_h as i32) / 2 + oy,
     )
-}
-
-fn paint_camera_layer(
-    canvas: &mut [u8],
-    framing: &Framing,
-    scene: &VideoScene,
-    placement: PlacementMatrix,
-    pose: d2_rs_render::VideoCameraPose,
-    local_ns: u128,
-) -> Result<(), String> {
-    let opacity = (pose.opacity * 255.0).round() as u8;
-    if opacity == 0 {
-        return Ok(());
-    }
-    let scale = pose.scale * placement.a;
-    if !scale.is_finite() || scale == 0.0 {
-        return Ok(());
-    }
-    let width = f64::from(framing.content_w);
-    let height = f64::from(framing.content_h);
-    let mut document = scene.document.clone();
-    document.logical_width = width;
-    document.logical_height = height;
-    document.view_box = d2_rs_scene::Box {
-        x: -(pose.scale * placement.e + pose.dx) / scale,
-        y: -(pose.scale * placement.f + pose.dy) / scale,
-        width: width / scale,
-        height: height / scale,
-    };
-    document.viewport_fit = d2_rs_scene::ViewportFit::STRETCH;
-    if pose.blur > 0.0 {
-        let sigma = pose.blur / scale;
-        if let Some(child) = document.root.take() {
-            let mut wrapper = d2_rs_scene::Node::new(None);
-            wrapper.children = Some(vec![*child]);
-            wrapper.filters = Some(vec![d2_rs_scene::Filter::GaussianBlur {
-                linear_rgb: false,
-                sigma_x: sigma,
-                sigma_y: sigma,
-            }]);
-            document.root = Some(std::boxed::Box::new(wrapper));
-        }
-    }
-    let mut frame = VideoSceneBuilder::frame_options(1);
-    frame.scale = 1.0;
-    frame.time = i64::try_from(local_ns).unwrap_or(i64::MAX);
-    frame.background = None;
-    let image = d2_rs_raster::render(&document, &frame).map_err(|error| error.to_string())?;
-    composite_layer(canvas, framing.content_w, &image, opacity);
-    Ok(())
-}
-
-fn composite_layer(dst: &mut [u8], dst_w: u32, src: &d2_rs_raster::NrgbaImage, opacity: u8) {
-    if opacity == 0 || dst_w == 0 {
-        return;
-    }
-    const FULL: u32 = 0xffff;
-    let mask = u32::from(opacity) * 0x101;
-    let width = src.width().min(dst_w as usize);
-    let height = src.height().min(dst.len() / (dst_w as usize * 4));
-    for y in 0..height {
-        for x in 0..width {
-            let src_at = y * src.stride + x * 4;
-            let dst_at = (y * dst_w as usize + x) * 4;
-            if src_at + 4 > src.pix.len() || dst_at + 4 > dst.len() {
-                break;
-            }
-            let s = &src.pix[src_at..src_at + 4];
-            if s[3] == 0 {
-                continue;
-            }
-            if s[3] == 255 && opacity == 255 {
-                dst[dst_at..dst_at + 4].copy_from_slice(s);
-                continue;
-            }
-            let alpha = u32::from(s[3]) * 0x101;
-            let inverse = (FULL - alpha * mask / FULL) * 0x101;
-            for channel in 0..3 {
-                let premultiplied = u32::from(s[channel]) * alpha / 0xff;
-                dst[dst_at + channel] =
-                    (((u32::from(dst[dst_at + channel]) * inverse + premultiplied * mask) / FULL)
-                        >> 8) as u8;
-            }
-            dst[dst_at + 3] =
-                (((u32::from(dst[dst_at + 3]) * inverse + alpha * mask) / FULL) >> 8) as u8;
-        }
-    }
 }
 
 fn blend_channels(from: [u8; 4], to: [u8; 4], progress: f64) -> [u8; 4] {
@@ -1413,6 +1311,24 @@ mod tests {
             planned.segments[sampled.segment].elapsed_ns,
             16 * NANOS_PER_MILLI
         );
+    }
+
+    #[test]
+    fn uniform_tween_keeps_the_fractional_boundary_and_local_time() {
+        let root = diagram(
+            r#"{"root":{},"steps":[{"root":{},"tweenDurationMS":50,"tweenFrames":[
+                {"root":{}},{"root":{}},{"root":{}}
+            ]}]}"#,
+        );
+        let frames = board_frames(&root, 34);
+        let planned = plan_segments(&root, &frames, &[], 0, None).unwrap();
+        // Go videoTimeline.sample sees the first sample until 50.666666 ms.
+        let before = sample(&planned, 3);
+        assert_eq!(before.segment, 1);
+        assert_eq!(before.local_ns, 16_000_000);
+        let after = sample(&planned, 4);
+        assert_eq!(after.segment, 2);
+        assert_eq!(after.local_ns, 32_666_666);
     }
 
     #[test]

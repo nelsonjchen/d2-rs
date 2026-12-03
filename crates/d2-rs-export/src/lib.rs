@@ -36,8 +36,8 @@ mod gif_loop;
 mod gif_playback;
 pub use gif_encode::ImageGifEncoder;
 pub use gif_playback::{
-    AnimationViewports, admit_gif_frames_per_board, render_target_gif,
-    render_target_gif_with_assets,
+    AnimationViewports, GifLayerRoutes, admit_gif_frames_per_board, gif_layer_routes,
+    render_target_gif, render_target_gif_with_assets, render_target_gif_with_assets_and_routes,
 };
 pub use gif_progress::{GifRasterMatte, gif_still_hold_frames};
 mod gif_progress;
@@ -56,6 +56,7 @@ use d2_rs_math::image_svg::svg_asset_xml;
 pub use document_links::page_fill as document_page_fill;
 pub use paged_admission::{GifBoard, GifFontResources, GifTarget, VideoScene, VideoSceneBuilder};
 pub use pptx::PptxDocumentProperties;
+pub mod raster_camera;
 mod svg_import;
 
 /// Admit an acquired image before retaining it in a raster resolver cache.
@@ -704,6 +705,11 @@ pub fn has_animated_content(graph: &Graph, styles: &BTreeMap<NodeId, SourceNodeS
         || has_animated_shapes(styles)
 }
 
+/// A source connection has its own icon clock, including a stopped stream.
+pub fn has_connection_icon_clock(graph: &Graph) -> bool {
+    graph.edge_icon_animations.iter().any(Option::is_some)
+}
+
 /// Returns whether any shape declares D2's `style.animated: true` effect.
 fn has_animated_shapes(styles: &BTreeMap<NodeId, SourceNodeStyle>) -> bool {
     styles
@@ -732,64 +738,77 @@ pub fn render_animated_gif_with_options(
     // raster.go renderGIFWithSession for a one-board schedule.
     let mut interval_ms = interval_ms;
     let mut encoded_clock = false;
+    let icon_clock = has_connection_icon_clock(graph);
+    let target = (automatic || icon_clock || GifTarget::graph_has_annotations(graph))
+        .then(|| GifTarget::new(graph, result, labels, styles, &options, sketch))
+        .transpose()?;
+    if let Some(target) = &target {
+        // d2animate.AppendBoardFrames treats the requested interval as a floor.
+        interval_ms = interval_ms.max(target.reading_ms() as u64);
+    }
     if automatic {
-        let target = GifTarget::new(graph, result, labels, styles, &options, sketch)?;
-        match target.automatic_gif_loop_ms() {
-            Ok(Some(ms)) => {
-                interval_ms = ms;
-                encoded_clock = true;
-            }
-            Ok(None) => {}
-            Err(message) => return Err(ExportError::Render(message)),
+        if let Some(ms) = target
+            .as_ref()
+            .expect("automatic GIF target")
+            .automatic_gif_loop_ms()
+            .map_err(ExportError::Render)?
+        {
+            interval_ms = ms;
+            encoded_clock = true;
         }
     }
     let frames_30 = admit_gif_frames_per_board(interval_ms)?;
+    if let Some(target) = &target {
+        target
+            .validate_icon_loop(interval_ms)
+            .map_err(ExportError::Render)?;
+    }
     let animated = if automatic {
         encoded_clock
+    } else if let Some(target) = &target {
+        encoded_clock = icon_clock;
+        target.moves_continuously()
     } else {
         has_animated_content(graph, styles)
     };
     // A still past the 30fps count is one hold. An animated board is the
     // total-frame error, before planning or rendering.
-    if !encoded_clock && animated && frames_30 > 1_800 {
+    if animated && frames_30 > 1_800 {
         return Err(ExportError::Render(
             "GIF animation exceeds the 1800-frame limit".into(),
         ));
     }
-    let frames_per_board = if frames_30 > 1_800 {
-        gif_still_hold_frames(interval_ms)?
-    } else {
+    let frames_per_board = if animated {
         frames_30
+    } else {
+        gif_still_hold_frames(interval_ms)?
     };
-    let board = plan_gif_board(
-        graph,
-        result,
-        labels,
-        styles,
-        &options,
-        sketch,
-        1,
-        frames_per_board,
-    )?;
+    let board = if let Some(target) = target {
+        GifBoard::plan_target(target, &options, sketch, 1, frames_per_board, None, None)?
+    } else {
+        plan_gif_board(
+            graph,
+            result,
+            labels,
+            styles,
+            &options,
+            sketch,
+            1,
+            frames_per_board,
+        )?
+    };
     let (width, height) = board.size();
     if let Err(error) = validate_gif_normalized_footprint(width, height, frames_per_board) {
-        if encoded_clock {
+        if automatic && encoded_clock {
             return Err(ExportError::Render(format!(
                 "automatic {interval_ms}ms GIF loop: {error}; reduce --scale or use SVG"
             )));
         }
         return Err(error);
     }
-    // An unset interval with no paint period is a still hold, even when a
-    // zero-opacity track made has_animated_content true.
-    let streaming = if automatic {
-        encoded_clock
-    } else {
-        has_animated_content(graph, styles)
-    };
     encode_planned_gif_board(
         board,
-        streaming,
+        animated,
         interval_ms,
         Some(gif_board_matte(graph, &options)),
         progress,
@@ -892,6 +911,8 @@ pub fn plan_gif_target_with_viewport(
     )
 }
 
+const GIF_MAX_NORMALIZED_PIXELS: i64 = 256 * 1024 * 1024;
+
 /// raster.go validateGIFNormalizedFootprint. v0.10.1 raises the ceiling from
 /// 160 Mi to 256 Mi (`lib/xgif/encode.go` gifMaxNormalizedPixels). Video
 /// exports do not use this budget.
@@ -900,17 +921,16 @@ pub fn validate_gif_normalized_footprint(
     height: u32,
     total_frames: usize,
 ) -> Result<(), ExportError> {
-    const MAX_NORMALIZED_PIXELS: i64 = 256 * 1024 * 1024;
     let total_frames = i64::try_from(total_frames).unwrap_or(i64::MAX);
     if width == 0 || height == 0 || total_frames <= 0 {
         return Err(ExportError::Render(
             "GIF normalized frame footprint requires positive dimensions and frame count".into(),
         ));
     }
-    let max_pixels_per_frame = MAX_NORMALIZED_PIXELS / total_frames;
+    let max_pixels_per_frame = GIF_MAX_NORMALIZED_PIXELS / total_frames;
     if i64::from(width) > max_pixels_per_frame / i64::from(height) {
         return Err(ExportError::Render(format!(
-            "GIF normalized frame footprint exceeds the {MAX_NORMALIZED_PIXELS} cumulative-pixel limit"
+            "GIF normalized frame footprint exceeds the {GIF_MAX_NORMALIZED_PIXELS} cumulative-pixel limit"
         )));
     }
     Ok(())

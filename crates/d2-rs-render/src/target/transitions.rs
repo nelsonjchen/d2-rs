@@ -10,6 +10,7 @@ use d2_rs_language::compiler::TweenSampling;
 
 use super::{GoFloat, GoSlice, TargetDiagram};
 
+mod annotation;
 mod grid;
 mod ink;
 mod step_opacity;
@@ -331,7 +332,14 @@ pub(crate) fn sample_board_transitions_with_timing(
     // d2lib compileInput attaches the root Config only after sampling
     // (d2.go:133-148), so a sample copied from the root board has none.
     let config = root.config.take();
+    let annotations = annotation::lift(root);
     let result = sample_board_transitions_inner(root, graph, timing, sketch, structural, fonts);
+    annotation::sample(
+        root,
+        &annotations,
+        if result.is_ok() { timing.duration } else { 0 },
+        timing.board_limit,
+    );
     root.config = config;
     result
 }
@@ -805,12 +813,6 @@ fn frame_elements(board: &TargetDiagram) -> i64 {
     n
 }
 
-fn lerp(start: f64, end: f64, t: f64) -> GoFloat {
-    // step_opacity.go:137 (1-t)*start + t*end: Go rounds t*end and fuses
-    // the first product on arm64 (FMADDD).
-    GoFloat(d2_rs_core::go_fmadd(1.0 - t, start, t * end))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,6 +929,36 @@ mod tests {
         assert_eq!(frames[0], 1.0);
         assert!((frames[1] - 0.835).abs() < 1e-12);
         assert!(!step.grid_motion && !step.layout_continuity);
+    }
+
+    #[test]
+    fn visibility_fade_replaces_authored_linear_samples() {
+        let mut root = tree(
+            vec![shape("a", 0, 0.0, false)],
+            vec![shape("a", 0, 1.0, false)],
+        );
+        let mut first = step(&root).detached_sample();
+        first.shapes.as_mut().unwrap()[0].opacity = GoFloat(0.0);
+        let entering = root.board_at_mut(&[(2, 0)]);
+        entering.tween_frames = Some(GoSlice::from(vec![Some(first)]));
+        entering.tween_duration_ms = 200;
+
+        sample_display_board_transitions(
+            &mut root,
+            &TransitionGraph::default(),
+            &crate::BoardTransitions {
+                duration_ms: 200,
+                sketch: false,
+                structural: false,
+                custom_fonts: Default::default(),
+            },
+        )
+        .unwrap();
+
+        // Go's opacityRange.sample eases a zero-to-one fade, even when the
+        // authored samples start at zero. At 50 ms it has reached 1/16.
+        let pose = step(&root).tween_frame_slice()[3].as_ref().unwrap();
+        assert_eq!(pose.shape_slice()[0].opacity.0, 0.0625);
     }
 
     #[test]
