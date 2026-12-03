@@ -231,6 +231,39 @@ fn moving_connection_icons_sample_a_steady_stream() {
 }
 
 #[test]
+fn moving_icon_caption_uses_current_endpoint_strokes() {
+    // The elbow from v0.10.1 d2target.TestOutsideCaptionClearsPaintedEndpoints
+    // with a triangle icon. Go's caption clears the new endpoint insets when
+    // a playback frame changes the shape strokes.
+    for (stroke_width, y) in [(1, 295.0), (15, 302.0)] {
+        let shape = |id, x| {
+            serde_json::json!({
+                "id": id, "type": "rectangle", "pos": {"x": x, "y": 0},
+                "width": 20, "height": 20, "opacity": 1, "fill": "#fff",
+                "stroke": "#000", "strokeWidth": stroke_width
+            })
+        };
+        let d = diagram(serde_json::json!({
+            "root": {"fill": "#fff"},
+            "shapes": [shape("src", 0), shape("dst", 40)],
+            "connections": [{
+                "id": "wire", "src": "src", "dst": "dst", "srcArrow": "none", "dstArrow": "arrow",
+                "route": [{"x": 129, "y": 278}, {"x": 202, "y": 278}, {"x": 202, "y": 259}],
+                "stroke": "#f00", "strokeWidth": 15, "borderRadius": 10, "opacity": 1,
+                "iconShape": "triangle", "iconAnimation": {},
+                "label": "Data in", "labelPosition": "OUTSIDE_BOTTOM_CENTER",
+                "labelWidth": 47, "labelHeight": 21, "fontSize": 16, "fontFamily": "DEFAULT",
+                "link": "https://example.com"
+            }]
+        }));
+        let document = build(&d, &probe_options()).unwrap();
+        let region = &document.links.as_ref().unwrap()[0].r#box;
+        assert_eq!((region.x, region.y), (152.0, y));
+        assert_eq!(crate::diagram_bounds(&d)[3], y as i64 + 21);
+    }
+}
+
+#[test]
 fn horizontal_gradient_connection_paints_the_shaft_and_arrowhead_in_route_space() {
     // Pinned v0.10.0 d2scenebuild.TestConnectionPulsePaintsShaftAndArrowheadOnce.
     let d = diagram(serde_json::json!({

@@ -269,6 +269,69 @@ pub fn parse_gradient(css: &str) -> Option<Gradient> {
     Some(gradient)
 }
 
+/// The stable-leaf planner accepts a change in gradient spelling when its
+/// geometry and rendered stops are identical (lib/color/gradient.go).
+pub(crate) fn same_gradient_paint(from: &str, to: &str) -> bool {
+    if from == to || !is_gradient(from) || !is_gradient(to) {
+        return false;
+    }
+    let (Some(from), Some(to)) = (parse_gradient(from), parse_gradient(to)) else {
+        return false;
+    };
+    if from.kind != to.kind
+        || from.color_stops.len() != to.color_stops.len()
+        || from.kind == "linear" && !same_linear_gradient_geometry(&from.direction, &to.direction)
+    {
+        return false;
+    }
+    let total = from.color_stops.len();
+    let mut previous = 0.0;
+    for (i, ((a, x), (b, y))) in from.color_stops.iter().zip(&to.color_stops).enumerate() {
+        if a != b
+            && !d2_rs_math::svg_color::parse_rgba(a)
+                .is_some_and(|rgba| Some(rgba) == d2_rs_math::svg_color::parse_rgba(b))
+        {
+            return false;
+        }
+        let offset = |position: &str| {
+            let authored = if position.is_empty() {
+                i as f64 / total.saturating_sub(1).max(1) as f64
+            } else {
+                authored_stop_offset(position).unwrap_or_default()
+            };
+            authored.clamp(previous, 1.0)
+        };
+        let x = offset(x);
+        if x != offset(y) {
+            return false;
+        }
+        previous = x;
+    }
+    true
+}
+
+fn same_linear_gradient_geometry(from: &str, to: &str) -> bool {
+    let valid = |direction: &str, angle: bool| {
+        angle
+            || direction.is_empty()
+            || direction.strip_prefix("to ").is_some_and(|words| {
+                words
+                    .split_whitespace()
+                    .all(|word| matches!(word, "left" | "right" | "top" | "bottom"))
+            })
+    };
+    let ([a, b, c, d], from_angle) = linear_gradient_vector(from);
+    let ([e, f, g, h], to_angle) = linear_gradient_vector(to);
+    let (x, y) = (c - a, d - b);
+    const EPSILON: f64 = 1e-12;
+    valid(from, from_angle)
+        && valid(to, to_angle)
+        && ((x * y).abs() <= EPSILON || from_angle == to_angle)
+        && (x - (g - e)).abs() < EPSILON
+        && (y - (h - f)).abs() < EPSILON
+        && go_fmadd(x, a - e, y * (b - f)).abs() < EPSILON
+}
+
 /// gradient.go canonicalGradientStopPosition: finite strconv.ParseFloat,
 /// followed by FormatFloat('g', -1, 64). Preserve the percentage suffix.
 fn canonical_stop_position(position: &str) -> Option<String> {

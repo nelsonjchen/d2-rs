@@ -225,15 +225,7 @@ pub fn encode_opaque_overlay(
         } else {
             Some(patch.palette.as_ref())
         };
-        let global_size_code = palette_layout(global.as_ref().unwrap().len()).0;
-        write_frame(
-            &mut output,
-            &patch,
-            delays[index],
-            retain,
-            local,
-            global_size_code,
-        );
+        write_frame(&mut output, &patch, delays[index], retain, local);
     }
     output.push(0x3b);
     Ok(output)
@@ -316,15 +308,7 @@ impl RetainedEncoder {
         } else {
             Some(patch.palette.as_ref())
         };
-        let global_size_code = palette_layout(global.len()).0;
-        write_frame(
-            &mut self.output,
-            &patch,
-            delay,
-            self.retain,
-            local,
-            global_size_code,
-        );
+        write_frame(&mut self.output, &patch, delay, self.retain, local);
         self.index += 1;
         Ok(())
     }
@@ -393,7 +377,6 @@ fn write_frame(
     delay: u16,
     retain: bool,
     local: Option<&[[u8; 4]]>,
-    global_size_code: u8,
 ) {
     if delay > 0 || retain {
         let mut control = [0x21, 0xf9, 0x04, 0, 0, 0, 0, 0];
@@ -403,7 +386,7 @@ fn write_frame(
         control[4..6].copy_from_slice(&delay.to_le_bytes());
         output.extend_from_slice(&control);
     }
-    let (size_code, entries) = palette_layout(local.map(<[[u8; 4]]>::len).unwrap_or(0).max(1));
+    let (size_code, entries) = palette_layout(patch.palette.len());
     let mut descriptor = [0_u8; 10];
     descriptor[0] = 0x2c;
     if retain {
@@ -416,19 +399,12 @@ fn write_frame(
         descriptor[9] = 0x80 | size_code;
     }
     output.extend_from_slice(&descriptor);
-    let table = if let Some(local) = local {
+    if let Some(local) = local {
         write_palette(output, local, entries);
-        local
-    } else {
-        &[]
-    };
-    let literal_width = if local.is_some() {
-        (size_code + 1).max(2)
-    } else {
-        // image/gif writeImageBlock uses the global table's packed exponent.
-        (global_size_code + 1).max(2)
-    };
-    let _ = table;
+    }
+    // lib/xgif/encode.go sizes LZW from the frame palette even when the
+    // color table can be inherited from the GIF header.
+    let literal_width = (size_code + 1).max(2);
     output.push(literal_width);
     let compressed = if patch.stride == patch.width {
         lzw(&patch.indices, literal_width)
@@ -466,7 +442,7 @@ mod tests {
         let white = [255, 255, 255, 255];
         let red = [255, 0, 0, 255];
         let blue = [0, 0, 255, 255];
-        let palette = [white, red, blue];
+        let palette = [white, red, blue, [0, 0, 0, 255], [0, 255, 0, 255]];
         let first = [0_u8; 16];
         let mut second = first;
         second[5] = 1;
@@ -506,6 +482,10 @@ mod tests {
         assert_eq!(parsed[2].disposal, 1);
         assert_eq!(parsed[2].delay, 30);
         assert_eq!((parsed[2].width, parsed[2].height), (1, 1));
+        // The keep patch uses white, which can reuse the global table. Its
+        // LZW literal width still follows the patch's one-entry palette.
+        assert!(!parsed[2].local_palette);
+        assert_eq!(parsed[2].literal_width, 2);
     }
 
     struct Parsed {
@@ -515,6 +495,8 @@ mod tests {
         height: u16,
         delay: u16,
         disposal: u8,
+        local_palette: bool,
+        literal_width: u8,
     }
 
     fn parse_gif(data: &[u8]) -> Vec<Parsed> {
@@ -554,10 +536,12 @@ mod tests {
             let width = u16::from_le_bytes([data[index + 5], data[index + 6]]);
             let height = u16::from_le_bytes([data[index + 7], data[index + 8]]);
             let local = data[index + 9];
+            let local_palette = local & 0x80 != 0;
             index += 10;
-            if local & 0x80 != 0 {
+            if local_palette {
                 index += 3 * (1 << ((local & 7) + 1));
             }
+            let literal_width = data[index];
             index += 1;
             while data[index] != 0 {
                 let n = data[index] as usize;
@@ -571,6 +555,8 @@ mod tests {
                 height,
                 delay,
                 disposal,
+                local_palette,
+                literal_width,
             });
         }
         frames

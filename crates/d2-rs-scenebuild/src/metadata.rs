@@ -117,7 +117,7 @@ impl Builder<'_> {
         }
         self.validate_link_fields(object, &c.link, &c.tooltip)?;
         validate_link_tooltip_security(object, &c.link, &c.tooltip)?;
-        let Some(top_left) = connection_label_top_left(c) else {
+        let Some(top_left) = self.connection_label_top_left(c) else {
             return Err(invalid_field(
                 object,
                 "labelPosition",

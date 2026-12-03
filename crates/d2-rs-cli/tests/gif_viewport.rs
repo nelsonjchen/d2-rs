@@ -138,28 +138,36 @@ fn sampled_tala_gif_keeps_pinned_boards_in_world_coordinates() {
         let width = usize::from(reader.width());
         let height = usize::from(reader.height());
         let mut screen = vec![0_u8; width * height * 4];
-        // 101 ms is 11 cs. A still hold is one graphic-control delay, then
-        // the configured interval's progress footer splits it into [3, 4, 4].
-        for x in [0, 36] {
-            for delay in [3, 4, 4] {
-                let frame = reader.read_next_frame().unwrap().unwrap();
-                assert_eq!(frame.delay, delay);
-                let frame_width = usize::from(frame.width);
-                let left = usize::from(frame.left);
-                let top = usize::from(frame.top);
-                for row in 0..usize::from(frame.height) {
-                    let src = row * frame_width * 4;
-                    let dst = ((top + row) * width + left) * 4;
-                    screen[dst..dst + frame_width * 4]
-                        .copy_from_slice(&frame.buffer[src..src + frame_width * 4]);
-                }
-                assert_eq!(
-                    screen
-                        .chunks_exact(4)
-                        .position(|pixel| pixel == [255, 0, 0, 255]),
-                    Some(x)
-                );
+        // The pinned v0.10.1 CLI splits the first hold for progress, then
+        // samples the eased pin before holding its authored destination.
+        // See d2ir/tween_style.go appendGeometry and d2cli/gif_viewport_test.go.
+        for (delay, x) in [
+            (3, 0),
+            (4, 0),
+            (4, 0),
+            (2, 0),
+            (2, 4),
+            (2, 18),
+            (2, 33),
+            (3, 36),
+        ] {
+            let frame = reader.read_next_frame().unwrap().unwrap();
+            assert_eq!(frame.delay, delay);
+            let frame_width = usize::from(frame.width);
+            let left = usize::from(frame.left);
+            let top = usize::from(frame.top);
+            for row in 0..usize::from(frame.height) {
+                let src = row * frame_width * 4;
+                let dst = ((top + row) * width + left) * 4;
+                screen[dst..dst + frame_width * 4]
+                    .copy_from_slice(&frame.buffer[src..src + frame_width * 4]);
             }
+            assert_eq!(
+                screen
+                    .chunks_exact(4)
+                    .position(|pixel| pixel == [255, 0, 0, 255]),
+                Some(x)
+            );
         }
         assert!(reader.read_next_frame().unwrap().is_none());
     }

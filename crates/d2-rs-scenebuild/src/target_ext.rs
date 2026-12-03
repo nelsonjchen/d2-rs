@@ -10,6 +10,9 @@
 //! GetArrowheadLabelPosition and Arrowhead.Dimensions are FMADDD (as the
 //! d2svg port already records).
 
+use std::collections::HashMap;
+
+use d2_rs_core::{LabelPosition, Size, connection_icon};
 use d2_rs_target::{
     ClassField, ClassMethod, Connection, Diagram, GeoPoint, Point as TargetPoint, Shape, SqlColumn,
 };
@@ -17,7 +20,7 @@ use d2_rs_target::{
 use crate::golib::geo::{self, Point, go_fmadd};
 use crate::golib::label::{self, Position};
 use crate::golib::shape::{self, D2Shape, Shape as _};
-use crate::target_geometry;
+use crate::{Builder, target_geometry};
 
 pub(crate) const DEFAULT_ICON_SIZE: i64 = 32;
 pub(crate) const MAX_ICON_SIZE: i64 = 64;
@@ -79,10 +82,16 @@ pub(crate) fn dsl_shape_to_shape_type(dsl: &str) -> &'static str {
     shape::dsl_shape_to_shape_type(dsl)
 }
 
-/// Connection.GetLabelTopLeft (nil for a non-edge position). A traced
-/// message holds its caption at the final placement.
-pub(crate) fn connection_label_top_left(c: &Connection) -> Option<Point> {
-    connection_label_on_route(c, &route_points(c))
+impl Builder<'_> {
+    /// Connection.GetLabelTopLeft, using the current frame's endpoint strokes.
+    pub(crate) fn connection_label_top_left(&self, c: &Connection) -> Option<Point> {
+        connection_label_on_route(c, &route_points(c), |id| {
+            self.id_to_shape
+                .as_ref()
+                .and_then(|shapes| shapes.get(id))
+                .map_or(0.0, Shape::rendered_stroke_width)
+        })
+    }
 }
 
 /// Shape.LabelTopLeft: a sampled caption may keep an authored placement.
@@ -172,14 +181,73 @@ pub(crate) fn drawn_outline(s: &Shape) -> Vec<Point> {
     out
 }
 
-fn connection_label_on_route(c: &Connection, route: &[Point]) -> Option<Point> {
+fn connection_label_on_route(
+    c: &Connection,
+    route: &[Point],
+    mut stroke_width: impl FnMut(&str) -> f64,
+) -> Option<Point> {
     if let Some(p) = &c.motion_label {
         return Some(Point::new(p.x as f64, p.y as f64));
     }
-    Position::from_string(&c.label_position)
+    let position = Position::from_string(&c.label_position);
+    let stroke = c.rendered_stroke_width();
+    if let Some(animation) = &c.icon_animation
+        && let Some(position) = match position {
+            Position::OutsideTopLeft => Some(LabelPosition::OutsideTopLeft),
+            Position::OutsideTopCenter => Some(LabelPosition::OutsideTopCenter),
+            Position::OutsideTopRight => Some(LabelPosition::OutsideTopRight),
+            Position::OutsideBottomLeft => Some(LabelPosition::OutsideBottomLeft),
+            Position::OutsideBottomCenter => Some(LabelPosition::OutsideBottomCenter),
+            Position::OutsideBottomRight => Some(LabelPosition::OutsideBottomRight),
+            Position::UnlockedTop => Some(LabelPosition::UnlockedTop),
+            Position::UnlockedBottom => Some(LabelPosition::UnlockedBottom),
+            _ => None,
+        }
+    {
+        let footprint = connection_icon::ConnectionIcon {
+            url: c.icon.as_ref().map(|_| ""),
+            shape: Some(&c.icon_shape),
+            animation: Some(connection_icon::ConnectionIconAnimation {
+                rate: animation.rate,
+                duration_ms: animation.duration_ms,
+            }),
+        }
+        .moving_footprint();
+        let insets = if route.len() > 2 && !c.text.label.is_empty() {
+            connection_icon::endpoint_insets(
+                stroke,
+                stroke_width(&c.src),
+                stroke_width(&c.dst),
+                c.src_arrow != NO_ARROWHEAD,
+                c.dst_arrow != NO_ARROWHEAD,
+            )
+        } else {
+            [0.0; 2]
+        };
+        let route: Vec<_> = route
+            .iter()
+            .map(|p| d2_rs_core::Point { x: p.x, y: p.y })
+            .collect();
+        return connection_icon::label_top_left(
+            &route,
+            position,
+            stroke,
+            c.label_percentage,
+            Size {
+                width: c.text.label_width as f64,
+                height: c.text.label_height as f64,
+            },
+            footprint,
+            c.border_radius,
+            c.is_curve,
+            insets,
+        )
+        .map(|p| Point::new(p.x, p.y));
+    }
+    position
         .try_get_point_on_route(
             route,
-            c.rendered_stroke_width(),
+            stroke,
             c.label_percentage,
             c.text.label_width as f64,
             c.text.label_height as f64,
@@ -201,7 +269,7 @@ fn connection_icon_on_route(c: &Connection, route: &[Point]) -> Option<Point> {
     }
     let size = c.icon_size() as f64;
     if !c.text.label.is_empty() {
-        if let Some(tl) = connection_label_on_route(c, route) {
+        if let Some(tl) = connection_label_on_route(c, route, |_| 0.0) {
             return Some(Point::new(
                 tl.x - CONNECTION_ICON_LABEL_GAP as f64 - size,
                 tl.y + c.text.label_height as f64 / 2.0 - size / 2.0,
@@ -513,6 +581,19 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
         bottom = bottom.max(y2);
     }
     let (mut x1, mut y1, mut x2, mut y2) = (left, top, right, bottom);
+    let mut stroke_widths = None;
+    let mut stroke_width = |id: &str| {
+        stroke_widths
+            .get_or_insert_with(|| {
+                shapes
+                    .iter()
+                    .map(|s| (s.id.as_str(), s.rendered_stroke_width()))
+                    .collect::<HashMap<_, _>>()
+            })
+            .get(id)
+            .copied()
+            .unwrap_or(0.0)
+    };
     for c in diagram.connections() {
         let half = half_ceil(d2_rs_target::stroke_width_extent(
             c.stroke_width,
@@ -533,7 +614,7 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
         if !c.text.label.is_empty() {
             // Go dereferences the nil point for a non-edge position (a panic);
             // preflight rejects those positions first.
-            let tl = connection_label_on_route(c, &route).unwrap_or_default();
+            let tl = connection_label_on_route(c, &route, &mut stroke_width).unwrap_or_default();
             x1 = x1.min(tl.x as i64);
             y1 = y1.min(tl.y as i64);
             x2 = x2.max(tl.x as i64 + c.text.label_width);

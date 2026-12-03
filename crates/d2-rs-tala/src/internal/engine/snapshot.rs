@@ -1754,6 +1754,26 @@ pub(crate) fn layout_result_with_cancellation(
             .unwrap_or_else(|| input.edge_is_curve(id));
         finish_edge_route(&canonical, id, is_curve, route, cancellation)?;
     }
+    if !input.tala_partial_layout && !input.sampled_pin_offsets.is_empty() {
+        // patch.go buildObjectPatch: publish the fractional position only
+        // for a top-level leaf placed at its fixed integer coordinates.
+        result.node_motion_offsets = input
+            .sampled_pin_offsets
+            .iter()
+            .filter_map(|(&id, &offset)| {
+                let node = input.node(id)?;
+                let fixed = node.locked_position?;
+                let rect = result.boxes.get(&id)?;
+                (rect.origin == fixed
+                    && node.parent.is_none()
+                    && node.grid_rows.is_none()
+                    && node.grid_columns.is_none()
+                    && !input.is_sequence_diagram(id)
+                    && !input.nodes().any(|(_, child)| child.parent == Some(id)))
+                .then_some((id, offset))
+            })
+            .collect();
+    }
     Ok(result)
 }
 
@@ -1913,6 +1933,7 @@ fn layout_result_for_seed(
             graph,
             orientation,
             result: LayoutResult {
+                node_motion_offsets: Default::default(),
                 content_aspect_ratios: Default::default(),
                 removed_edges,
                 source_edge_storage: d2_rs_core::SourceEdgeStorage::Replaced,
@@ -4362,6 +4383,7 @@ fn route_existing_impl(
     let score = evaluation::evaluate_layout(input, &boxes, &routes);
 
     Ok(LayoutResult {
+        node_motion_offsets: Default::default(),
         content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: d2_rs_core::SourceEdgeStorage::Replaced,

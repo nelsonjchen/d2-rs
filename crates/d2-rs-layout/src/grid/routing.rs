@@ -668,6 +668,7 @@ mod tests {
             );
         }
         let result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: BTreeMap::new(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Post-layout step transitions sampled into render targets.
-//! Port of d2lib/grid_steps.go at D2 v0.10.0: the board walk that plans each
-//! step's transition from its predecessor after layout, the sample schedule
+//! Post-layout board transitions sampled into render targets.
+//! Port of d2lib/grid_steps.go: the board walk that plans each transition
+//! from its predecessor after layout, the sample schedule
 //! shared by every planner, and the per-sample composition.
 
 use std::collections::HashMap;
@@ -209,9 +209,14 @@ impl TargetDiagram {
     }
 }
 
-/// d2cli.markPinnedGIFBoards applies the pin relationship after sampling.
-pub(crate) fn mark_pinned_gif_boards(board: &mut TargetDiagram, graph: &TransitionGraph) {
-    board.layout_continuity |= graph.pinned_gif_continuity;
+/// Carry the compiled layout or the post-sampling pin relationship into
+/// the target tree.
+pub(crate) fn mark_board_continuity(
+    board: &mut TargetDiagram,
+    graph: &TransitionGraph,
+    continuous: fn(&TransitionGraph) -> bool,
+) {
+    board.layout_continuity |= continuous(graph);
     for group in 0..3u8 {
         for (child, child_graph) in board
             .group_slice_mut(group)
@@ -219,7 +224,7 @@ pub(crate) fn mark_pinned_gif_boards(board: &mut TargetDiagram, graph: &Transiti
             .zip(graph.group(group))
         {
             if let Some(child) = child {
-                mark_pinned_gif_boards(child, child_graph);
+                mark_board_continuity(child, child_graph, continuous);
             }
         }
     }
@@ -228,7 +233,7 @@ pub(crate) fn mark_pinned_gif_boards(board: &mut TargetDiagram, graph: &Transiti
 #[derive(Default)]
 struct Plan {
     board: BoardPath,
-    /// An explicitly emptied step is drawable after this board.
+    /// An explicitly emptied board is drawable after this board.
     empty_after: Option<BoardPath>,
     motion: Option<grid::GridMotion>,
     ink: Option<ink::BoardInk>,
@@ -317,18 +322,7 @@ pub(crate) fn sample_board_transitions_with_timing(
 ) -> Result<(), String> {
     // d2lib compileBoard records TALA's continued layouts on the targets
     // before any transition is planned.
-    fn mark_continuity(root: &mut TargetDiagram, path: &BoardPath, graph: &TransitionGraph) {
-        root.board_at_mut(path).layout_continuity |= graph.layout_continuity;
-        for group in 0..3u8 {
-            let count = root.board_at(path).group_slice(group).len();
-            for (index, child_graph) in graph.group(group).iter().enumerate().take(count) {
-                let mut child = path.clone();
-                child.push((group, index));
-                mark_continuity(root, &child, child_graph);
-            }
-        }
-    }
-    mark_continuity(root, &Vec::new(), graph);
+    mark_board_continuity(root, graph, |graph| graph.layout_continuity);
     // d2lib compileInput attaches the root Config only after sampling
     // (d2.go:133-148), so a sample copied from the root board has none.
     let config = root.config.take();
@@ -352,16 +346,14 @@ fn sample_board_transitions_inner(
     structural: bool,
     fonts: &d2_rs_text::d2fonts::CustomFonts,
 ) -> Result<(), String> {
-    let mut step_plans: HashMap<BoardPath, Plan> = HashMap::new();
-    visit(
-        root,
-        &Vec::new(),
-        graph,
+    let mut planner = BoardTransitionPlanner {
+        plans: HashMap::new(),
+        last: None,
         sketch,
         structural,
-        &mut step_plans,
-    );
-    sample_planned_transitions(root, timing, sketch, false, step_plans, fonts)
+    };
+    planner.visit(root, &Vec::new(), graph);
+    sample_planned_transitions(root, timing, sketch, false, planner.plans, fonts)
 }
 
 /// PrepareSketchTransitions adds pencil samples when a caller enables sketch
@@ -389,91 +381,151 @@ pub fn prepare_sketch_transitions(root: &mut TargetDiagram, duration: i64) -> Re
     )
 }
 
-fn visit(
-    root: &mut TargetDiagram,
-    path: &BoardPath,
-    graph: &TransitionGraph,
+struct BoardTransitionPlanner {
+    plans: HashMap<BoardPath, Plan>,
+    last: Option<BoardPath>,
     sketch: bool,
     structural: bool,
-    step_plans: &mut HashMap<BoardPath, Plan>,
-) {
-    let empty_graph = TransitionGraph::default();
-    let step_count = root.board_at(path).group_slice(2).len();
-    let mut prev = path.clone();
-    let mut prev_graph = graph;
-    for i in 0..step_count {
-        let mut next = path.clone();
-        next.push((2, i));
-        let next_graph = graph.steps.get(i).unwrap_or(&empty_graph);
-        let previous_empty = step_plans
-            .get(&prev)
+}
+
+impl BoardTransitionPlanner {
+    fn visit(&mut self, root: &mut TargetDiagram, path: &BoardPath, graph: &TransitionGraph) {
+        let empty_graph = TransitionGraph::default();
+        let step_count = root.board_at(path).group_slice(2).len();
+        let mut prev = path.clone();
+        let mut prev_graph = graph;
+        for i in 0..step_count {
+            let mut next = path.clone();
+            next.push((2, i));
+            let next_graph = graph.steps.get(i).unwrap_or(&empty_graph);
+            self.plan_related(root, &prev, &next, prev_graph, next_graph);
+            prev = next;
+            prev_graph = next_graph;
+        }
+
+        if self.last.is_some()
+            && self
+                .plans
+                .get(path)
+                .is_some_and(|p| p.empty_after == self.last)
+        {
+            root.board_at_mut(path).is_folder_only = false;
+        }
+        if !root.board_at(path).is_folder_only {
+            self.last.get_or_insert_with(Vec::new).clone_from(path);
+        }
+        for i in 0..root.board_at(path).group_slice(0).len() {
+            let mut layer = path.clone();
+            layer.push((0, i));
+            self.visit(root, &layer, graph.layers.get(i).unwrap_or(&empty_graph));
+        }
+
+        // Scenarios branch from the parent in layout coordinates, but play
+        // from the parent or preceding sibling only while it is on screen.
+        let mut prev = path.clone();
+        let mut prev_graph = graph;
+        let mut prev_aligned = true;
+        for i in 0..root.board_at(path).group_slice(1).len() {
+            let mut next = path.clone();
+            next.push((1, i));
+            let next_graph = graph.scenarios.get(i).unwrap_or(&empty_graph);
+            let aligned_to_parent = root.board_at(&next).layout_continuity;
+            let adjacent = self.last.as_ref() == Some(&prev);
+            let discard_paint = !adjacent || root.board_at(&prev).shape_slice().is_empty();
+            let board = root.board_at_mut(&next);
+            board.layout_continuity = adjacent && aligned_to_parent && prev_aligned;
+            if discard_paint {
+                board.tween_frames = None;
+                board.tween_duration_ms = 0;
+                board.tween_frame_ends_ms = None;
+            }
+            if adjacent && (!board.is_folder_only || empty_leaf(board)) {
+                self.plan_related(root, &prev, &next, prev_graph, next_graph);
+            }
+            self.visit(root, &next, next_graph);
+            if !root.board_at(&next).is_folder_only {
+                prev = next;
+                prev_graph = next_graph;
+                prev_aligned = aligned_to_parent;
+            }
+        }
+
+        for i in 0..step_count {
+            let mut step = path.clone();
+            step.push((2, i));
+            self.visit(root, &step, graph.steps.get(i).unwrap_or(&empty_graph));
+        }
+    }
+
+    fn plan_related(
+        &mut self,
+        root: &mut TargetDiagram,
+        prev: &BoardPath,
+        next: &BoardPath,
+        prev_graph: &TransitionGraph,
+        next_graph: &TransitionGraph,
+    ) {
+        let previous_empty = self
+            .plans
+            .get(prev)
             .is_some_and(|plan| plan.empty_after.is_some());
-        let next_board = root.board_at(&next);
-        let empty_leaf = next_board.is_folder_only
-            && next_board.shape_slice().is_empty()
-            && (0..3u8).all(|group| next_board.group_slice(group).is_empty());
-        if let Some((motion, cost)) = grid::plan_grid_step(
-            root.board_at(&prev),
-            root.board_at(&next),
-            prev_graph,
-            next_graph,
-        ) {
-            root.board_at_mut(&prev).is_folder_only = false;
-            root.board_at_mut(&next).is_folder_only = false;
-            let plan = step_plans.entry(next.clone()).or_default();
+        let prev_board = root.board_at(prev);
+        let next_board = root.board_at(next);
+        let empty_leaf = empty_leaf(next_board);
+        let mut plan = Plan::default();
+        if let Some((motion, cost)) =
+            grid::plan_grid_step(prev_board, next_board, prev_graph, next_graph)
+        {
+            root.board_at_mut(prev).is_folder_only = false;
+            root.board_at_mut(next).is_folder_only = false;
             plan.motion = Some(motion);
             plan.cost = cost;
-        } else if structural
-            && (!root.board_at(&prev).is_folder_only || previous_empty)
-            && (!root.board_at(&next).is_folder_only || empty_leaf)
+        } else if (!prev_board.is_folder_only || previous_empty)
+            && (!next_board.is_folder_only || empty_leaf)
         {
-            let (prev_board, next_board) = (root.board_at(&prev), root.board_at(&next));
-            let p = structural::plan_structural_step(
-                prev_board, next_board, prev_graph, next_graph, sketch,
+            let structural = structural::plan_structural_transition(
+                prev_board,
+                next_board,
+                prev_graph,
+                next_graph,
+                self.sketch,
+                self.structural,
             );
-            let empty_after = (empty_leaf
-                && (p.departing()
-                    || previous_empty && structural::same_board_canvas(prev_board, next_board)))
-            .then(|| prev.clone());
-            let from = p.has_from().then(|| prev.clone());
-            if from.is_some() || empty_after.is_some() {
-                step_plans.insert(
-                    next.clone(),
-                    Plan {
-                        empty_after,
-                        cost: p.cost,
-                        structural: from.is_some().then_some(p),
-                        from,
-                        ..Plan::default()
-                    },
-                );
+            if empty_leaf
+                && (structural.departing()
+                    || previous_empty && structural::same_board_canvas(prev_board, next_board))
+            {
+                plan.empty_after = Some(prev.clone());
+            }
+            if structural.has_from() {
+                plan.from = Some(prev.clone());
+                plan.cost = structural.cost;
+                plan.structural = Some(structural);
             }
         }
         // Sequence tracing owns the visibility of newly exposed messages.
-        let has_sequence = step_plans
-            .get(&next)
-            .and_then(|plan| plan.structural.as_ref())
-            .is_some_and(|plan| plan.sequence.is_some());
-        let (prev_board, next_board) = (root.board_at(&prev), root.board_at(&next));
+        let has_sequence = plan
+            .structural
+            .as_ref()
+            .is_some_and(|p| p.sequence.is_some());
+        let (prev_board, next_board) = (root.board_at(prev), root.board_at(next));
         if !prev_board.is_folder_only && !next_board.is_folder_only && !has_sequence {
-            if let Some(opacity) =
-                step_opacity::plan(prev_board, next_board, &prev, prev_graph, next_graph)
-            {
-                step_plans.entry(next.clone()).or_default().opacity = Some(opacity);
-            }
+            plan.opacity = step_opacity::plan(prev_board, next_board, prev, prev_graph, next_graph);
         }
-        prev = next;
-        prev_graph = next_graph;
-    }
-    for group in 0..3u8 {
-        let count = root.board_at(path).group_slice(group).len();
-        for index in 0..count {
-            let mut child = path.clone();
-            child.push((group, index));
-            let child_graph = graph.group(group).get(index).unwrap_or(&empty_graph);
-            visit(root, &child, child_graph, sketch, structural, step_plans);
+        if plan.motion.is_some()
+            || plan.from.is_some()
+            || plan.empty_after.is_some()
+            || plan.opacity.is_some()
+        {
+            self.plans.insert(next.clone(), plan);
         }
     }
+}
+
+fn empty_leaf(board: &TargetDiagram) -> bool {
+    board.is_folder_only
+        && board.shape_slice().is_empty()
+        && (0..3).all(|group| board.group_slice(group).is_empty())
 }
 
 fn sample_planned_transitions(
@@ -481,33 +533,24 @@ fn sample_planned_transitions(
     timing: TransitionTiming,
     sketch: bool,
     pencil_only: bool,
-    mut step_plans: HashMap<BoardPath, Plan>,
+    mut board_plans: HashMap<BoardPath, Plan>,
     fonts: &d2_rs_text::d2fonts::CustomFonts,
 ) -> Result<(), String> {
     struct Walk<'a> {
         plans: Vec<Plan>,
         available: i64,
         previous: Option<BoardPath>,
-        step_plans: &'a mut HashMap<BoardPath, Plan>,
+        board_plans: &'a mut HashMap<BoardPath, Plan>,
         timing: TransitionTiming,
         sketch: bool,
         pencil_only: bool,
         fonts: &'a d2_rs_text::d2fonts::CustomFonts,
     }
-    fn walk(root: &mut TargetDiagram, path: &BoardPath, state: &mut Walk<'_>) {
+    fn walk(root: &TargetDiagram, path: &BoardPath, state: &mut Walk<'_>) {
         let board = root.board_at(path);
         state.available -= 1 + board.tween_frame_slice().len() as i64;
-        if board.is_folder_only
-            && let Some(plan) = state.step_plans.get(path)
-            && plan.empty_after.is_some()
-            && plan.empty_after == state.previous
-        {
-            // A deletion or subsequent hold makes the empty canvas visible.
-            root.board_at_mut(path).is_folder_only = false;
-        }
-        let board = root.board_at(path);
         if !board.is_folder_only {
-            let mut plan = state.step_plans.remove(path).unwrap_or_default();
+            let mut plan = state.board_plans.remove(path).unwrap_or_default();
             if plan.from.is_some() && plan.from != state.previous {
                 // A nested layer/scenario can interrupt cumulative step playback.
                 // Only draw a structural transition from the board on screen.
@@ -580,7 +623,7 @@ fn sample_planned_transitions(
         plans: Vec::new(),
         available: timing.board_limit,
         previous: None,
-        step_plans: &mut step_plans,
+        board_plans: &mut board_plans,
         timing,
         sketch,
         pencil_only,
@@ -842,7 +885,7 @@ mod tests {
 
     #[test]
     fn a_new_wire_is_traced_from_its_source_on_a_continued_layout() {
-        // d2lib planStructuralStep -> planBoardReveal: a connection added
+        // d2lib planStructuralTransition -> planBoardReveal: a connection added
         // between two stationary shapes grows from its tail, without its
         // caption, after a first frame that shows the board being left.
         let edge = serde_json::json!({
@@ -869,8 +912,8 @@ mod tests {
             true,
         )
         .unwrap();
-        let step = step(&root);
-        let frames: Vec<&TargetDiagram> = step
+        let entering = step(&root);
+        let frames: Vec<&TargetDiagram> = entering
             .tween_frame_slice()
             .iter()
             .map(|frame| frame.as_ref().unwrap())
@@ -885,22 +928,84 @@ mod tests {
         assert!(tip.x.0 > 50.0 && tip.x.0 < 250.0, "{tip:?}");
         assert_eq!(middle.motion_tip, "destination");
         assert!(middle.label.is_empty());
-        assert!(step.layout_continuity);
-        // The same edit without a continued layout has no structural plan.
+        assert!(entering.layout_continuity);
+        // Go's stable-leaf fallback can trace the same wire on an
+        // independently laid-out board when its endpoints stay fixed.
         let mut root = TargetDiagram::decode_json(&serde_json::to_vec(&json).unwrap())
             .unwrap()
             .unwrap();
         root.board_at_mut(&[(2, 0)]).layout_continuity = false;
+        let mut moved = root.clone();
+        moved.board_at_mut(&[(2, 0)]).shapes.as_mut().unwrap()[0]
+            .pos
+            .x = 1;
         sample_board_transitions(
             &mut root,
             &TransitionGraph::default(),
             300,
             MAX_RENDER_TARGET_BOARDS,
             false,
-            true,
+            false,
         )
         .unwrap();
-        assert!(root.board_at(&[(2, 0)]).tween_frames.is_none());
+        assert_eq!(step(&root).tween_frame_slice().len(), 18);
+        sample_board_transitions(
+            &mut moved,
+            &TransitionGraph::default(),
+            300,
+            MAX_RENDER_TARGET_BOARDS,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(step(&moved).tween_frame_slice().is_empty());
+    }
+
+    #[test]
+    fn independent_scenarios_animate_stable_insertion_and_removal() {
+        let mut build = shape("build", 0, 1.0, false);
+        build["fill"] = "linear-gradient(red, blue)".into();
+        let mut audit_build = build.clone();
+        audit_build["fill"] = "linear-gradient(to bottom, #ff0000 0%, blue 100%)".into();
+        let board = |name: &str, shapes: Vec<serde_json::Value>| serde_json::json!({"name": name, "shapes": shapes, "connections": [], "root": {}});
+        let mut source = board("", vec![build.clone()]);
+        source["scenarios"] = serde_json::json!([
+            board("audit", vec![audit_build, shape("review", 100, 1.0, false)]),
+            board("normal", vec![build]),
+        ]);
+        let mut root = TargetDiagram::decode_json(&serde_json::to_vec(&source).unwrap())
+            .unwrap()
+            .unwrap();
+        let graph = TransitionGraph {
+            scenarios: vec![objects(&["build", "review"]), objects(&["build"])],
+            ..Default::default()
+        };
+        sample_display_board_transitions(
+            &mut root,
+            &graph,
+            &crate::BoardTransitions {
+                duration_ms: 200,
+                sketch: false,
+                structural: false,
+                custom_fonts: Default::default(),
+            },
+        )
+        .unwrap();
+
+        // Go's planStableLeafChange keeps visually identical gradient
+        // spellings eligible and starts each transition at its predecessor.
+        let audit = root.board_at(&[(1, 0)]);
+        let normal = root.board_at(&[(1, 1)]);
+        for (prev, next) in [(&root, audit), (audit, normal)] {
+            let frames = next.tween_frame_slice();
+            assert_eq!(frames.len(), 12);
+            assert_eq!(
+                frames[0].as_ref().unwrap().shape_slice(),
+                prev.shape_slice()
+            );
+            assert!(next.layout_continuity);
+        }
+        assert_eq!(normal.shape_slice().len(), 1);
     }
 
     #[test]
@@ -959,6 +1064,60 @@ mod tests {
         // authored samples start at zero. At 50 ms it has reached 1/16.
         let pose = step(&root).tween_frame_slice()[3].as_ref().unwrap();
         assert_eq!(pose.shape_slice()[0].opacity.0, 0.0625);
+    }
+
+    #[test]
+    fn scenarios_fade_from_the_displayed_sibling_until_a_nested_board_intervenes() {
+        let board = |name: &str, opacity: f64| {
+            serde_json::json!({
+                "name": name, "shapes": [shape("a", 0, opacity, false)], "connections": [],
+                "root": {"id": "", "type": ""}, "layoutContinuity": true
+            })
+        };
+        let mut first = board("first", 1.0);
+        first["tweenFrames"] = serde_json::json!([board("sample", 0.0)]);
+        first["tweenDurationMS"] = 200.into();
+        let mut second = board("second", 0.0);
+        second["layers"] = serde_json::json!([board("detail", 0.0)]);
+        let mut source = board("", 0.0);
+        source["layers"] = serde_json::json!([board("separate", 0.0)]);
+        source["scenarios"] =
+            serde_json::json!([first, second, board("third", 1.0), board("fourth", 0.0)]);
+        let mut root = TargetDiagram::decode_json(&serde_json::to_vec(&source).unwrap())
+            .unwrap()
+            .unwrap();
+
+        sample_display_board_transitions(
+            &mut root,
+            &TransitionGraph::default(),
+            &crate::BoardTransitions {
+                duration_ms: 200,
+                sketch: false,
+                structural: false,
+                custom_fonts: Default::default(),
+            },
+        )
+        .unwrap();
+
+        // Go grid_steps.go uses the displayed predecessor and the original
+        // alignment to the parent when a subsequent sibling becomes adjacent.
+        for i in [0, 2] {
+            let scenario = root.board_at(&[(1, i)]);
+            assert!(!scenario.layout_continuity);
+            assert!(scenario.tween_frame_slice().is_empty());
+            assert_eq!(scenario.tween_duration_ms, 0);
+        }
+        for i in [1, 3] {
+            let scenario = root.board_at(&[(1, i)]);
+            assert!(scenario.layout_continuity);
+            let frames = scenario.tween_frame_slice();
+            assert_eq!(frames.len(), 12);
+            assert_eq!(frames[0].as_ref().unwrap().shape_slice()[0].opacity.0, 1.0);
+            assert_eq!(
+                frames[3].as_ref().unwrap().shape_slice()[0].opacity.0,
+                15.0 / 16.0
+            );
+        }
     }
 
     #[test]

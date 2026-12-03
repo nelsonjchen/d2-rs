@@ -99,11 +99,9 @@ impl Compiler {
     }
 
     fn record_tween_offset(&mut self, scalar: &ScalarBox, offset: f64) {
-        if offset != 0.0 {
-            let identity = numeric_identity(scalar).expect("numeric tween is unquoted");
-            std::rc::Rc::make_mut(self.tween_offsets.get_or_insert_with(Default::default))
-                .insert(identity, offset);
-        }
+        let identity = numeric_identity(scalar).expect("numeric tween is unquoted");
+        std::rc::Rc::make_mut(self.tween_offsets.get_or_insert_with(Default::default))
+            .insert(identity, offset);
     }
 
     /// Sets `scalar`'s residual to a substituted value's, as d2ir copies
@@ -173,9 +171,8 @@ impl Compiler {
         if !has_expression {
             return;
         }
-        // d2ir saveTweenBinding returns before saving when the scalar is not
-        // inside a step (stepVariableScopeCount == 0).
-        let Some(outer) = step_scope_count(&self.arena, scopes) else {
+        // d2ir saveTweenBinding retains expressions in step and scenario scopes.
+        let Some(outer) = tween_scope_count(&self.arena, scopes) else {
             return;
         };
         let module_scopes = if self.import_state.stack.len() > 1 {
@@ -326,7 +323,7 @@ impl Compiler {
             && (drawable || self.arena.board_kind(board) == "step")
         {
             let changes = step_changes(self, from, board, bindings, TweenSampling::Display);
-            if !changes.values.is_empty() {
+            if changes.has_motion() {
                 plan.transitions.push((board, changes));
             }
         }
@@ -450,22 +447,14 @@ impl Compiler {
                 TweenSampling::Display => ease_in_out(fraction),
             };
             let mut nodes = vec![(template, frame)];
-            let mut dimensions = Vec::new();
+            let mut geometry = Vec::new();
+            let mut styles = Vec::new();
             let mut template_scope_cache: HashMap<NodeId, Option<Rc<[NodeId]>>> = HashMap::new();
             while let Some((original, sample)) = nodes.pop() {
                 if let Node::Scalar(_) = self.arena.node(original) {
                     let value = if let Some(change) = changes.values.get(&original) {
                         let position = if change.geometry { travel } else { fraction };
-                        let text = change.sample(position);
-                        let offset = change.numeric_offset(position, &text);
-                        let value = ScalarBox {
-                            unquoted_string: Some(ast::Shared::new(ast::UnquotedString::flat(
-                                text,
-                            ))),
-                            ..Default::default()
-                        };
-                        self.record_tween_offset(&value, offset);
-                        Some(value)
+                        Some(self.sample_tween_value(change, position))
                     } else if let Some(binding) = tween_binding(&self.arena, bindings, original) {
                         let restore = if let Some(decl) = binding.template_vars {
                             let scopes = if let Some(cached) = template_scope_cache.get(&decl) {
@@ -524,8 +513,11 @@ impl Compiler {
                         });
                     }
                 } else {
-                    if let Some(holds) = changes.dimensions.get(&original) {
-                        dimensions.push((sample, holds));
+                    if let Some(overlays) = changes.geometry_overlays.get(&original) {
+                        geometry.push((sample, overlays));
+                    }
+                    if let Some(overlays) = changes.scenario_styles.get(&original) {
+                        styles.push((sample, overlays));
                     }
                     nodes.extend(
                         expansion::children(&self.arena, original)
@@ -537,16 +529,19 @@ impl Compiler {
             if self.stopped() {
                 break;
             }
-            for (map, holds) in dimensions {
-                for &field in holds {
-                    let Node::Field(property) = self.arena.node(field) else {
+            for (map, overlays) in geometry {
+                for overlay in overlays {
+                    let Node::Field(property) = self.arena.node(overlay.property) else {
                         unreachable!()
                     };
                     let name = property.name.clone();
                     let references = property.references.clone();
-                    let value = scalar(&self.arena, field)
-                        .expect("held dimensions have a primary")
-                        .clone();
+                    let value = match &overlay.change {
+                        Some(change) => self.sample_tween_value(change, travel),
+                        None => scalar(&self.arena, overlay.property)
+                            .expect("held geometry has a primary")
+                            .clone(),
+                    };
                     let target = self
                         .arena
                         .get_field(map, std::slice::from_ref(&name))
@@ -564,6 +559,12 @@ impl Compiler {
                         });
                     // Go tween_style.go: an unordered &Scalar{parent: target}.
                     self.set_primary_with_order(target, value, FieldOrder::default());
+                }
+            }
+            for (map, overlays) in styles {
+                self.apply_scenario_styles(map, overlays, fraction, source.as_ref());
+                if self.stopped() {
+                    break;
                 }
             }
             self.compile_substitutions(frame, outer_scopes.clone());
@@ -596,20 +597,89 @@ impl Compiler {
             );
         }
     }
+
+    fn sample_tween_value(&mut self, change: &Change, position: f64) -> ScalarBox {
+        let text = change.sample(position);
+        let offset = change.numeric_offset(position, &text);
+        let value = ScalarBox {
+            unquoted_string: Some(ast::Shared::new(ast::UnquotedString::flat(text))),
+            ..Default::default()
+        };
+        if let Some(offset) = offset {
+            self.record_tween_offset(&value, offset);
+        }
+        value
+    }
+
+    fn apply_scenario_styles(
+        &mut self,
+        map: NodeId,
+        overlays: &[PropertySample],
+        fraction: f64,
+        source: Option<&ast::Child>,
+    ) {
+        let style = if let Some(field) = self.arena.get_field_unquoted(map, &["style"]) {
+            self.arena.map(field).expect("planned style map")
+        } else {
+            let base = self.arena.parent_field(overlays[0].property).unwrap();
+            let Node::Field(base) = self.arena.node(base) else {
+                unreachable!()
+            };
+            let field = self.arena.insert(
+                Some(map),
+                Node::Field(d2_rs_core::ir::Field {
+                    name: base.name.clone(),
+                    references: base.references.clone(),
+                    ..Default::default()
+                }),
+            );
+            let style = self
+                .arena
+                .insert(Some(field), Node::Map(Default::default()));
+            self.arena.set_composite(field, Some(style));
+            if source.is_some_and(|source| !self.reserve_variable_copy(source, field)) {
+                return;
+            }
+            self.arena.append_field(map, field);
+            style
+        };
+        for overlay in overlays {
+            let property = self.arena.copy(overlay.property, Some(style));
+            if source.is_some_and(|source| !self.reserve_variable_copy(source, property)) {
+                return;
+            }
+            if let Some(change) = &overlay.change {
+                let primary = self
+                    .arena
+                    .primary(property)
+                    .expect("sampled paint has a primary");
+                let value = self.sample_tween_value(change, fraction);
+                let Node::Scalar(scalar) = self.arena.node_mut(primary) else {
+                    unreachable!()
+                };
+                scalar.value = value;
+            }
+            self.arena.append_field(style, property);
+        }
+    }
 }
 
 fn has_interpolation(slots: Option<&ast::SharedSlice<ast::InterpolationBox>>) -> bool {
     slots.is_some_and(|slots| slots.iter().any(|slot| slot.read().substitution.is_some()))
 }
 
-pub(super) fn step_scope_count(arena: &Arena, scopes: &[NodeId]) -> Option<usize> {
+fn is_tween_board(arena: &Arena, map: NodeId) -> bool {
+    matches!(arena.board_kind(map), "step" | "scenario")
+}
+
+pub(super) fn tween_scope_count(arena: &Arena, scopes: &[NodeId]) -> Option<usize> {
     let mut map = scopes.first().and_then(|scope| arena.parent_map(*scope));
     let mut count = 0;
     while let Some(current) = map {
         if scopes.get(count).and_then(|scope| arena.parent_map(*scope)) == Some(current) {
             count += 1;
         }
-        if arena.board_kind(current) == "step" {
+        if is_tween_board(arena, current) {
             return Some(count);
         }
         map = arena.parent_map(current);
@@ -640,13 +710,13 @@ enum TemplatePath {
     Edge(usize),
 }
 
-/// Locate a template declaration inside the sampled step and return the scopes
-/// that resolve its expressions. Nil means the declaration is outside the step
+/// Locate a template declaration inside the sampled board and return the scopes
+/// that resolve its expressions. Nil means the declaration is outside the board
 /// (an imported template already resolved in its module).
 /// d2ir sampledTemplateVars.
 fn sampled_template_vars(
     arena: &Arena,
-    step: NodeId,
+    board: NodeId,
     frame: NodeId,
     declaration: NodeId,
     outer: &[NodeId],
@@ -654,7 +724,7 @@ fn sampled_template_vars(
     let mut path = Vec::new();
     let mut current = Some(declaration);
     while let Some(map) = current {
-        if arena.board_kind(map) == "step" {
+        if is_tween_board(arena, map) {
             break;
         }
         let owner = arena.parent(map)?;
@@ -677,9 +747,9 @@ fn sampled_template_vars(
         current = arena.parent_map(map);
     }
     let found = current?;
-    // template.Parent() in Go is the sampled step's parent. An imported
-    // declaration's step is a different board.
-    if arena.parent(found) != arena.parent(step) {
+    // Go's template.Parent() is the sampled board's parent. An imported
+    // declaration belongs to a different board.
+    if arena.parent(found) != arena.parent(board) {
         return None;
     }
     let mut located = frame;
@@ -764,7 +834,25 @@ fn variable_scopes(arena: &Arena, mut map: Option<NodeId>) -> Vec<NodeId> {
 struct StepChanges {
     sampling: TweenSampling,
     values: HashMap<NodeId, Change>,
-    dimensions: HashMap<NodeId, Vec<NodeId>>,
+    geometry_overlays: HashMap<NodeId, Vec<PropertySample>>,
+    scenario_styles: HashMap<NodeId, Vec<PropertySample>>,
+}
+
+impl StepChanges {
+    fn has_motion(&self) -> bool {
+        !self.values.is_empty()
+            || self
+                .scenario_styles
+                .values()
+                .chain(self.geometry_overlays.values())
+                .flatten()
+                .any(|sample| sample.change.is_some())
+    }
+}
+
+struct PropertySample {
+    property: NodeId,
+    change: Option<Change>,
 }
 
 fn step_changes(
@@ -785,12 +873,24 @@ fn step_changes(
     let mut changes = StepChanges {
         sampling,
         values: HashMap::new(),
-        dimensions: HashMap::new(),
+        geometry_overlays: HashMap::new(),
+        scenario_styles: HashMap::new(),
     };
+    let scenario = arena.board_kind(step) == "scenario" && classes.is_some();
     let mut maps = vec![(previous, step)];
     while let Some((before, after)) = maps.pop() {
+        if scenario && arena.get_field_unquoted(after, &["class"]).is_some() {
+            collect_scenario_styles(
+                compiler,
+                before,
+                after,
+                (previous_classes, classes),
+                bindings,
+                &mut changes,
+            );
+        }
         if after != step && classes.is_none_or(|classes| arena.parent_map(after) != Some(classes)) {
-            append_dimensions(
+            append_geometry(
                 compiler,
                 before,
                 after,
@@ -903,6 +1003,62 @@ fn step_changes(
     changes
 }
 
+/// d2ir appendScenarioClassStyles. An omitted property can still change when
+/// scenarios switch classes or stop overriding the inherited value.
+fn collect_scenario_styles(
+    compiler: &Compiler,
+    before: NodeId,
+    after: NodeId,
+    (previous_classes, classes): (Option<NodeId>, Option<NodeId>),
+    bindings: &Bindings,
+    changes: &mut StepChanges,
+) {
+    let arena = &compiler.arena;
+    let direct = arena.get_field_unquoted(after, &["style"]);
+    let direct_map = direct.and_then(|field| arena.map(field));
+    if direct.is_some() && direct_map.is_none() {
+        return;
+    }
+    let style = ast::raw_string_box("style", true);
+    for name in [
+        "fill",
+        "stroke",
+        "font-color",
+        "opacity",
+        "stroke-width",
+        "stroke-dash",
+        "border-radius",
+        "font-size",
+    ] {
+        if direct_map.is_some_and(|map| arena.get_field_unquoted(map, &[name]).is_some()) {
+            continue;
+        }
+        let path = [style.clone(), ast::raw_string_box(name, true)];
+        let Some(end) = inherited_property(compiler, after, classes, &path) else {
+            continue;
+        };
+        let start = arena
+            .get_field_unquoted(before, &["style", name])
+            .or_else(|| inherited_property(compiler, before, previous_classes, &path));
+        let Some(start) = start else { continue };
+        let change = direct_change(arena, start, end, name, bindings, changes.sampling);
+        let hold = !same_primary_key(arena, start, end)
+            && scalar(arena, start)
+                .zip(scalar(arena, end))
+                .is_some_and(|(from, to)| from.scalar_string() == to.scalar_string());
+        if change.is_some() || hold {
+            changes
+                .scenario_styles
+                .entry(after)
+                .or_default()
+                .push(PropertySample {
+                    property: end,
+                    change,
+                });
+        }
+    }
+}
+
 fn inherited_property(
     compiler: &Compiler,
     object: NodeId,
@@ -918,7 +1074,7 @@ fn inherited_property(
     })
 }
 
-fn append_dimensions(
+fn append_geometry(
     compiler: &Compiler,
     before: NodeId,
     after: NodeId,
@@ -939,10 +1095,6 @@ fn append_dimensions(
     {
         return;
     }
-    let [width, height] = ["width", "height"].map(|name| arena.get_field_unquoted(after, &[name]));
-    if width.is_none() && height.is_none() {
-        return;
-    }
     let effective = |object, classes, name| {
         arena.get_field_unquoted(object, &[name]).or_else(|| {
             inherited_property(
@@ -953,6 +1105,46 @@ fn append_dimensions(
             )
         })
     };
+    if matches!(changes.sampling, TweenSampling::Display) {
+        for name in ["left", "top"] {
+            let (Some(start), Some(end)) = (
+                effective(before, previous_classes, name),
+                effective(after, classes, name),
+            ) else {
+                continue;
+            };
+            let change = direct_change(arena, start, end, name, bindings, changes.sampling);
+            match change {
+                Some(change) if arena.parent(end) == Some(after) => {
+                    changes.values.insert(arena.primary(end).unwrap(), change);
+                }
+                change => {
+                    let hold = change.is_none()
+                        && !same_primary_key(arena, start, end)
+                        && scalar(arena, start)
+                            .zip(scalar(arena, end))
+                            .is_some_and(|(from, to)| from.scalar_string() == to.scalar_string())
+                        && arena.primary(end).is_some_and(|primary| {
+                            tween_binding(arena, bindings, primary).is_some()
+                        });
+                    if change.is_some() || hold {
+                        changes
+                            .geometry_overlays
+                            .entry(after)
+                            .or_default()
+                            .push(PropertySample {
+                                property: end,
+                                change,
+                            });
+                    }
+                }
+            }
+        }
+    }
+    let [width, height] = ["width", "height"].map(|name| arena.get_field_unquoted(after, &[name]));
+    if width.is_none() && height.is_none() {
+        return;
+    }
     let [old_width, old_height] =
         ["width", "height"].map(|name| effective(before, previous_classes, name));
     let equal_sides = effective(after, classes, "shape")
@@ -982,10 +1174,15 @@ fn append_dimensions(
                         .primary(field)
                         .is_some_and(|primary| tween_binding(arena, bindings, primary).is_some())
                 })
-                .collect::<Vec<_>>();
-            if !held.is_empty() {
-                changes.dimensions.insert(after, held);
-            }
+                .map(|property| PropertySample {
+                    property,
+                    change: None,
+                });
+            changes
+                .geometry_overlays
+                .entry(after)
+                .or_default()
+                .extend(held);
             return;
         }
     }
@@ -1054,26 +1251,42 @@ fn append_direct_change(
     bindings: &Bindings,
     changes: &mut StepChanges,
 ) {
-    let Some(start) = start else { return };
-    let Some((scalar, from, to)) = endpoints(arena, start, end) else {
-        return;
-    };
-    let inherited = tween_binding(arena, bindings, scalar).is_some()
-        && arena
-            .last_primary_ref(start)
-            .and_then(|reference| reference.context()?.read().key.clone())
-            .zip(
-                arena
-                    .last_primary_ref(end)
-                    .and_then(|reference| reference.context()?.read().key.clone()),
-            )
-            .is_some_and(|(a, b)| a.ptr_eq(&b));
-    let geometry = matches!(name, "width" | "height");
+    if let Some(start) = start
+        && let Some(change) = direct_change(arena, start, end, name, bindings, changes.sampling)
+    {
+        changes.values.insert(arena.primary(end).unwrap(), change);
+    }
+}
+
+fn same_primary_key(arena: &Arena, start: NodeId, end: NodeId) -> bool {
+    arena
+        .last_primary_ref(start)
+        .and_then(|reference| reference.context()?.read().key.clone())
+        .zip(
+            arena
+                .last_primary_ref(end)
+                .and_then(|reference| reference.context()?.read().key.clone()),
+        )
+        .is_some_and(|(a, b)| a.ptr_eq(&b))
+}
+
+fn direct_change(
+    arena: &Arena,
+    start: NodeId,
+    end: NodeId,
+    name: &str,
+    bindings: &Bindings,
+    sampling: TweenSampling,
+) -> Option<Change> {
+    let (scalar, from, to) = endpoints(arena, start, end)?;
+    let inherited =
+        tween_binding(arena, bindings, scalar).is_some() && same_primary_key(arena, start, end);
+    let geometry = matches!(name, "left" | "top" | "width" | "height");
     // Go appendGeometryChange samples resolved dimensions even when the
     // authored binding is shared by both endpoints.
-    let samples_geometry = geometry && matches!(changes.sampling, TweenSampling::Display);
+    let samples_geometry = geometry && matches!(sampling, TweenSampling::Display);
     if inherited && !samples_geometry && !matches!(name, "fill" | "stroke" | "font-color") {
-        return;
+        return None;
     }
     let change = match name {
         "fill" | "stroke" | "font-color" => Change::paint(&from, &to, inherited),
@@ -1090,7 +1303,8 @@ fn append_direct_change(
             *precision = None;
             Some(change)
         }),
-        "width" | "height" | "stroke-width" | "stroke-dash" | "border-radius" | "font-size" => from
+        "left" | "top" | "width" | "height" | "stroke-width" | "stroke-dash" | "border-radius"
+        | "font-size" => from
             .parse::<i64>()
             .ok()
             .zip(to.parse::<i64>().ok())
@@ -1111,10 +1325,10 @@ fn append_direct_change(
             }),
         _ => None,
     };
-    if let Some(mut change) = change {
+    change.map(|mut change| {
         change.geometry = geometry;
-        changes.values.insert(scalar, change);
-    }
+        change
+    })
 }
 
 /// lib/animation.EaseInOut, sampled on the display clock.
@@ -1229,21 +1443,21 @@ impl Change {
         })
     }
 
-    fn numeric_offset(&self, fraction: f64, sample: &str) -> f64 {
+    fn numeric_offset(&self, fraction: f64, sample: &str) -> Option<f64> {
         let Value::Number {
             from,
             to,
             unit: "",
-            precision: Some(_),
+            precision,
         } = self.value
         else {
-            return 0.0;
+            return None;
         };
-        if fraction == 0.0 || fraction == 1.0 {
-            return 0.0;
+        if precision.is_none() || fraction == 0.0 || fraction == 1.0 {
+            return Some(0.0);
         }
         let exact = go_fmadd(fraction, to, (1.0 - fraction) * from);
-        exact - sample.parse::<f64>().expect("finite sampled number")
+        Some(exact - sample.parse::<f64>().expect("finite sampled number"))
     }
 
     fn sample(&self, mut fraction: f64) -> String {
@@ -1484,17 +1698,19 @@ fn general_15(value: f64) -> String {
 #[cfg(test)]
 mod template_scope_tests {
     use super::super::{
-        CompileLimits, CompileOptions, SourceAnimation, compile_ir_with_source_animation,
+        CompileLimits, CompileOptions, SourceAnimation, TweenSampling,
+        compile_ir_with_animation_sampling,
     };
     use d2_rs_core::{ast::Shared, ir::Node};
 
     fn compile(
         source: &str,
         opener: Option<crate::compiler::ImportOpener>,
+        sampling: TweenSampling,
     ) -> (crate::compiler::Compiler, d2_rs_core::ir::NodeId) {
         let parsed = crate::parse("input.d2", source.as_bytes(), None);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
-        let (compiler, root) = compile_ir_with_source_animation(
+        let (compiler, root) = compile_ir_with_animation_sampling(
             Shared::new(parsed.map),
             CompileOptions {
                 import_opener: opener,
@@ -1507,6 +1723,7 @@ mod template_scope_tests {
                 enabled: Some(true),
                 duration_ms: Some(80),
             }),
+            sampling,
         )
         .unwrap();
         assert!(
@@ -1572,7 +1789,7 @@ panel: ${card}
 inline: {vars.progress: 0; meter: ${progress}}
 steps.next: {panel.vars.progress: 4; panel.vars.global: 100; inline.vars.progress: 4; vars.global: 14}
 ";
-        let (compiler, root) = compile(source, None);
+        let (compiler, root) = compile(source, None, TweenSampling::Legacy);
         let step = step(&compiler, root, "next");
         let tween = compiler.step_tween(step).expect("step samples");
         assert_eq!(tween.frames.len(), 2);
@@ -1595,6 +1812,75 @@ steps.next: {panel.vars.progress: 4; panel.vars.global: 100; inline.vars.progres
     }
 
     #[test]
+    fn scenario_samples_resolve_labels_with_the_interpolated_variable() {
+        // d2ir/tween.go retains source expressions inside scenario scopes.
+        let source = r#"
+vars.load: 10
+vars.report: "Load ${load}"
+meter: "Load ${load}"
+report: ${report}
+scenarios: {busy: {vars.load: 20}; quiet: {vars.load: 5}}
+"#;
+        let (compiler, root) = compile(source, None, TweenSampling::Display);
+        for (name, expected) in [
+            ("busy", [10, 12, 14, 16, 18]),
+            ("quiet", [20, 17, 14, 11, 8]),
+        ] {
+            let field = compiler
+                .arena
+                .get_field_unquoted(root, &["scenarios", name])
+                .unwrap();
+            let scenario = compiler.arena.map(field).unwrap();
+            let tween = compiler.step_tween(scenario).expect("scenario samples");
+            assert_eq!(tween.frames.len(), expected.len());
+            for (&frame, load) in tween.frames.iter().zip(expected) {
+                for label in ["meter", "report"] {
+                    assert_eq!(text(&compiler, frame, &[label]), format!("Load {load}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scenario_class_changes_sample_paint_on_the_instance() {
+        // Go appendScenarioClassStyles overlays only the changed instance.
+        let source = "
+classes: {cool.style.fill: blue; hot.style.fill: red}
+a.class: cool
+b.class: hot
+scenarios.warm.a.class: hot
+";
+        let (compiler, root) = compile(source, None, TweenSampling::Display);
+        let field = compiler
+            .arena
+            .get_field_unquoted(root, &["scenarios", "warm"])
+            .unwrap();
+        let scenario = compiler.arena.map(field).unwrap();
+        let tween = compiler.step_tween(scenario).expect("class paint samples");
+        let expected = ["blue", "#3300cc", "#660099", "#990066", "#cc0033"];
+        assert_eq!(tween.frames.len(), expected.len());
+        for (&frame, fill) in tween.frames.iter().zip(expected) {
+            assert_eq!(text(&compiler, frame, &["a", "style", "fill"]), fill);
+            assert_eq!(
+                text(&compiler, frame, &["classes", "hot", "style", "fill"]),
+                "red"
+            );
+            assert!(
+                compiler
+                    .arena
+                    .get_field_unquoted(frame, &["b", "style"])
+                    .is_none()
+            );
+        }
+        assert!(
+            compiler
+                .arena
+                .get_field_unquoted(scenario, &["a", "style"])
+                .is_none()
+        );
+    }
+
+    #[test]
     fn imported_template_keeps_its_resolved_text() {
         // d2ir/tween_test.go TestTweenInheritedImportedTemplateRetainsItsValue.
         let source = "vars.x: 1\nsteps: {one: @lib.steps.one; two: {vars.n: 4; live: \"${n}\"}}";
@@ -1605,6 +1891,7 @@ steps.next: {panel.vars.progress: 4; panel.vars.global: 100; inline.vars.progres
                 assert_eq!(path, "lib.d2");
                 Ok(Box::new(std::io::Cursor::new(lib.as_bytes().to_vec())))
             })),
+            TweenSampling::Legacy,
         );
         let step = step(&compiler, root, "two");
         let tween = compiler.step_tween(step).expect("step samples");

@@ -140,14 +140,22 @@ impl<'a, 'b> Film<'a, 'b> {
         let mut clock = Vec::with_capacity(self.frames.len() + 1);
         for frame in self.frames {
             clock.push(Tick {
+                at_ms: ms as f64 + frame.uniform_start_ms.unwrap_or_default(),
                 percentage: percentage(ms, self.total, frame.uniform_start_ms),
                 tween: frame.tween_sample,
+                incoming_ms: if frame.tween_sample {
+                    0
+                } else {
+                    frame.diagram.tween_duration_ms
+                },
             });
             ms += frame.duration_ms;
         }
         clock.push(Tick {
+            at_ms: self.total as f64,
             percentage: "100%".into(),
             tween: false,
+            incoming_ms: 0,
         });
         clock
     }
@@ -359,7 +367,7 @@ fn span(
                 Some(pose)
             };
             indices.push(k);
-            poses.push(pose);
+            poses.push((pose, shape.motion_offset.is_some()));
         }
         if indices.len() != rows.len() {
             continue;

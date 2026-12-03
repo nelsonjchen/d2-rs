@@ -3927,6 +3927,7 @@ pub fn nearest_sequence_scope(graph: &Graph, id: NodeId) -> Option<NodeId> {
 
 fn empty_layout_result(options: &LayoutOptions) -> LayoutResult {
     LayoutResult {
+        node_motion_offsets: Default::default(),
         content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),
@@ -4346,6 +4347,11 @@ fn remap_result(
         .node_labels
         .into_iter()
         .filter_map(|(id, label)| node_ids.get(id.0 as usize).copied().map(|id| (id, label)))
+        .collect();
+    result.node_motion_offsets = result
+        .node_motion_offsets
+        .into_iter()
+        .filter_map(|(id, offset)| node_ids.get(id.0 as usize).copied().map(|id| (id, offset)))
         .collect();
     result.content_aspect_ratios = result
         .content_aspect_ratios

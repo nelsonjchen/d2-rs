@@ -7052,6 +7052,77 @@ mod public_compile_motion_tests {
     }
 
     #[test]
+    fn public_compile_keeps_fractional_pins_and_their_wire_ports() {
+        // d2lib/pin_motion_test.go checks an aliased left pin and a direct
+        // top pin, both sampled on the eased geometry clock.
+        let source = "vars: {x: 10; x-alias: ${x}; d2-config: {animate-duration: 100ms; animate-interval: 150ms}}
+            a: \"\" {left: \"${x-alias}\"; top: 20; width: 40; height: 40}
+            b: \"\" {left: 210; top: 20; width: 40; height: 40}
+            a -> b
+            steps: {move: {vars.x: 13; b.top: 23}}";
+        let frames = |engine| {
+            let response = compile_with(source, serde_json::json!({"layout": engine}));
+            let mut boards = Vec::new();
+            collect(&response, &mut boards, &|fields| {
+                fields.contains_key("tweenFrames")
+            });
+            assert_eq!(boards.len(), 1, "{response}");
+            assert!(
+                boards[0]["shapes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.get("motionOffset").is_none())
+            );
+            boards[0]["tweenFrames"].as_array().unwrap().clone()
+        };
+        let tala = frames("tala");
+        let dagre = frames("dagre");
+        assert_eq!(tala.len(), 6);
+        assert_eq!(dagre.len(), 6);
+        let first_route = tala[0]["connections"][0]["route"].as_array().unwrap();
+        for (frame, distance) in
+            tala.iter()
+                .zip([0.0, 1.0 / 18.0, 4.0 / 9.0, 1.5, 23.0 / 9.0, 53.0 / 18.0])
+        {
+            let coord = |point: &serde_json::Value, axis: &str| point[axis].as_f64().unwrap();
+            let a = &frame["shapes"][0];
+            let b = &frame["shapes"][1];
+            assert_eq!(a["id"], "a");
+            assert_eq!(b["id"], "b");
+            assert!(
+                (coord(&a["pos"], "x") + coord(&a["motionOffset"], "x") - 10.0 - distance).abs()
+                    < 1e-9
+            );
+            assert!(
+                (coord(&b["pos"], "y") + coord(&b["motionOffset"], "y") - 20.0 - distance).abs()
+                    < 1e-9
+            );
+        }
+        // The second sample rounds to the first layout's pins. Its only
+        // geometric change is the exported subpixel movement at each port.
+        let second_route = tala[1]["connections"][0]["route"].as_array().unwrap();
+        for (first, second, axis) in [
+            (&first_route[0], &second_route[0], "x"),
+            (
+                first_route.last().unwrap(),
+                second_route.last().unwrap(),
+                "y",
+            ),
+        ] {
+            let movement = second[axis].as_f64().unwrap() - first[axis].as_f64().unwrap();
+            assert!((movement - 1.0 / 18.0).abs() < 1e-9);
+        }
+        assert!(dagre.iter().all(|frame| {
+            frame["shapes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s.get("motionOffset").is_none())
+        }));
+    }
+
+    #[test]
     fn public_compile_samples_grid_step_motion_after_layout() {
         // d2lib.compileInput runs sampleBoardTransitions on the laid-out
         // diagram (d2.go:126-136): a cell leaving a grid moves the survivors,

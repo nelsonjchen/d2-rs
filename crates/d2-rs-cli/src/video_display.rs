@@ -597,12 +597,7 @@ fn held_frame(
     document.logical_height = f64::from(placement.height);
     let mut frame = VideoSceneBuilder::frame_options(1);
     frame.time = i64::try_from(local_ns).unwrap_or(i64::MAX);
-    frame.background = Some(d2_rs_raster::Nrgba::new(
-        scene.matte[0],
-        scene.matte[1],
-        scene.matte[2],
-        255,
-    ));
+    // Go paints the scene over white and uses the board matte for letterboxing.
     let image = d2_rs_raster::render(&document, &frame).map_err(|error| error.to_string())?;
     let (ox, oy) = content_offset(framing, segment);
     Ok(letterbox(

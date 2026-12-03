@@ -25,6 +25,7 @@ import references
 cli = importlib.import_module("differential-scoreboard")
 e2e = importlib.import_module("e2e-scoreboard")
 FORMATS = ("svg", "gif", "mp4", "webm")
+SVG_TREE_MANIFEST = "output/.d2-board-output-manifest-v1.json"
 ANIMATION = re.compile(
     r"\b(?:layers|scenarios|steps)\s*[:.]|\b(?:animated|annotat(?:e|ion)|"
     r"animate-(?:interval|duration|layer-duration|progress))\s*:",
@@ -161,6 +162,35 @@ def inspect_movie(path, fmt, ffmpeg, ffprobe, timeout):
     return streams[0], timings, hashes
 
 
+def validate_rootless_svg_tree(output, entries, files):
+    manifest_path = output / SVG_TREE_MANIFEST
+    tree = manifest_path.parent
+    for path in entries:
+        if (not path.is_relative_to(tree) or path.is_symlink()
+                or not (path.is_file() or path.is_dir())):
+            raise ValueError(f"unexpected SVG tree entry: {path.relative_to(output).as_posix()}")
+
+    # Go publishes a manifest even when every board is folder-only.
+    # Check the complete output tree before allowing the root image to be absent.
+    expected_files = []
+    for name, digest in sorted(files.items()):
+        if name == SVG_TREE_MANIFEST:
+            continue
+        if not name.endswith(".svg"):
+            raise ValueError(f"unexpected SVG tree file: {name}")
+        expected_files.append({"path": (output / name).relative_to(tree).as_posix(),
+                               "sha256": digest})
+    expected = {
+        "format": "d2-board-output",
+        "version": 1,
+        "files": expected_files,
+        "directories": sorted(path.relative_to(tree).as_posix() for path in entries
+                              if path != tree and path.is_dir()),
+    }
+    if json.loads(manifest_path.read_bytes()) != expected:
+        raise ValueError("SVG tree does not match its output manifest")
+
+
 def capture(binary, board, fmt, directory, args):
     directory.mkdir()
     source = directory / board.source_name
@@ -179,8 +209,9 @@ def capture(binary, board, fmt, directory, args):
                       cwd=directory, env={**os.environ, "NO_COLOR": "1", "GOMAXPROCS": "2"})
     except subprocess.TimeoutExpired:
         return {"status": "timeout"}, output, {}
+    entries = sorted(output.rglob("*"))
     files = {path.relative_to(output).as_posix(): references.digest(path)
-             for path in sorted(output.rglob("*")) if path.is_file()}
+             for path in entries if path.is_file()}
     result = {"status": "error", "exit": process.returncode, "files": files}
     stderr = process.stderr.decode(errors="replace")
     media = {}
@@ -196,9 +227,16 @@ def capture(binary, board, fmt, directory, args):
             else:
                 raise ValueError(f"unexpected output: {name}")
         if process.returncode == 0:
-            if not primary.is_file() and not (fmt == "svg" and (output / "output/index.svg").is_file()):
+            if primary.is_file() or (fmt == "svg" and "output/index.svg" in files):
+                result["status"] = "rendered"
+            elif fmt == "svg" and SVG_TREE_MANIFEST in files:
+                validate_rootless_svg_tree(output, entries, files)
+                result["status"] = "svg-tree"
+            elif fmt == "svg" and not entries and not board.source.strip():
+                # The Go CLI returns success without writing an empty SVG timeline.
+                result["status"] = "empty"
+            else:
                 raise ValueError("missing primary output")
-            result["status"] = "rendered"
         elif process.returncode < 0 or "panic:" in stderr:
             result["status"] = "crash"
         if process.returncode:
@@ -254,10 +292,12 @@ def compare(board, fmt, args):
         row.update(go=go, rust=rust)
         if go["status"] == rust["status"] == "error" and go == rust:
             return dict(row, outcome="error-match")
-        if go["status"] != "rendered" or rust["status"] != "rendered":
+        if go["status"] == rust["status"] == "empty":
+            return dict(row, outcome="inapplicable-empty-cli-output")
+        if go["status"] != rust["status"] or go["status"] not in ("rendered", "svg-tree"):
             return dict(row, outcome=f"{go['status']} vs {rust['status']}")
         if go["files"] == rust["files"]:
-            return dict(row, outcome="byte-match")
+            return dict(row, outcome="svg-tree-match" if go["status"] == "svg-tree" else "byte-match")
         if go["files"].keys() != rust["files"].keys():
             return dict(row, outcome="output inventory")
         if fmt == "svg":
@@ -323,7 +363,9 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))
-    return int(any(row["outcome"] not in ("byte-match", "decoded-match", "error-match") for row in rows))
+    accepted = {"byte-match", "decoded-match", "error-match", "svg-tree-match",
+                "inapplicable-empty-cli-output"}
+    return int(any(row["outcome"] not in accepted for row in rows))
 
 
 if __name__ == "__main__":

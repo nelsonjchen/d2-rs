@@ -68,7 +68,10 @@ fn shape(value: crate::HashShape) -> TargetShape {
         } else {
             value.classes.into()
         },
-        motion_offset: None,
+        motion_offset: value.motion_offset.map(|p| HashPoint {
+            x: GoFloat(p.x.0),
+            y: GoFloat(p.y.0),
+        }),
         motion_scale: GoFloat::default(),
         motion_clip: None,
         motion_label_top_left: None,
@@ -375,6 +378,7 @@ mod crease_metadata_contract {
             })
             .unwrap();
         let result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),

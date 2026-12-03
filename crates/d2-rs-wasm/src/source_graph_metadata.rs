@@ -730,6 +730,7 @@ fn legend(legend: &d2_rs_core::Legend) -> Result<Value, String> {
     // compileLegend never invokes SetDimensions or layout: source objects
     // use fixed 100x100 boxes and all edges use a two-point horizontal route.
     let mut layout = LayoutResult {
+        node_motion_offsets: Default::default(),
         content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),

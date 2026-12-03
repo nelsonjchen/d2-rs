@@ -28,6 +28,7 @@ const VIDEO_FPS: u32 = 60;
 const VIDEO_MIN_SIDE: u32 = 48;
 const VIDEO_MAX_WIDTH: u32 = 4096;
 const VIDEO_MAX_HEIGHT: u32 = 2304;
+const VIDEO_MAX_FRAME_PIXELS: u64 = 4096 * 2160;
 const VIDEO_MAX_MACROBLOCKS_PER_SECOND: u32 = 2_073_600;
 const VIDEO_MAX_TOTAL_PIXELS: i64 = 4096 * 2160 * 60 * 5 * 60;
 const NANOS_PER_MILLI: u128 = 1_000_000;
@@ -944,40 +945,82 @@ struct HeldFrame {
     repeats: u32,
 }
 
-fn render_holds(
+struct MeasuredVideoBoard {
+    source: super::GifSourceBoard,
+    width: f64,
+    height: f64,
+    moving: bool,
+}
+
+fn plan_video_scene(
+    source: &mut super::GifSourceBoard,
+    scale: f64,
+) -> Result<d2_rs_export::VideoBoard, String> {
+    source.options.scale = Some(scale);
+    let (graph, result, labels, styles) = &source.source.layout;
+    d2_rs_export::plan_video_board(
+        graph,
+        result,
+        labels,
+        styles,
+        &source.options,
+        source.sketch,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn measure_video_boards(
     input: &[u8],
     boards: &[Vec<String>],
-    options: &VideoOptions,
-) -> Result<PreparedFilm, String> {
-    let holds = plan_static_repeats(boards.len(), options.interval_ms, options.duration)?;
+) -> Result<Vec<MeasuredVideoBoard>, String> {
     let mut measured = Vec::with_capacity(boards.len());
-    for args in boards {
-        let mut prepared = super::prepare_source_gif_board(input, args)?;
-        prepared.options.scale = Some(1.0);
-        let (graph, result, labels, styles) = &prepared.source.layout;
-        let board = d2_rs_export::plan_video_board(
+    for (index, args) in boards.iter().enumerate() {
+        let mut source = super::prepare_source_gif_board(input, args)?;
+        let (graph, _, _, styles) = &source.source.layout;
+        // Go's measurement and playback pass share the scene asset resolver.
+        // Retain the loaded assets with the board for the delivery-size pass.
+        super::raster_asset::load_into_options(
+            &source.source_args,
             graph,
-            result,
-            labels,
             styles,
-            &prepared.options,
-            prepared.sketch,
+            &mut source.options,
+            Some(VIDEO_MAX_FRAME_PIXELS),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("video segment {index}: {error}"))?;
+        let board = plan_video_scene(&mut source, 1.0)?;
         let (width, height) = board.view_size();
         if !(width > 0.0 && height > 0.0) {
             return Err(format!(
                 "video canvas {width:.0}x{height:.0} exceeds the video export limits of {VIDEO_MAX_WIDTH}x{VIDEO_MAX_HEIGHT}; use --video-size=1920x1080 or reduce --scale"
             ));
         }
-        let moving = board.moves_continuously();
-        measured.push((args, width, height, moving));
+        measured.push(MeasuredVideoBoard {
+            source,
+            width,
+            height,
+            moving: board.moves_continuously(),
+        });
     }
-    if measured.iter().any(|board| board.3) {
-        return prepare_motion(input, options, &measured);
+    Ok(measured)
+}
+
+fn measured_view_size(boards: &[MeasuredVideoBoard]) -> (f64, f64) {
+    boards.iter().fold((0.0, 0.0), |(width, height), board| {
+        (width.max(board.width), height.max(board.height))
+    })
+}
+
+fn render_holds(
+    input: &[u8],
+    boards: &[Vec<String>],
+    options: &VideoOptions,
+) -> Result<PreparedFilm, String> {
+    let holds = plan_static_repeats(boards.len(), options.interval_ms, options.duration)?;
+    let measured = measure_video_boards(input, boards)?;
+    if measured.iter().any(|board| board.moving) {
+        return prepare_motion(options, measured);
     }
-    let view_w = measured.iter().map(|board| board.1).fold(0.0, f64::max);
-    let view_h = measured.iter().map(|board| board.2).fold(0.0, f64::max);
+    let (view_w, view_h) = measured_view_size(&measured);
     let framing = frame_canvas(view_w, view_h, options.authored_scale, options.size)?;
     let samples = holds.len() as i64;
     let pixels = i64::from(framing.canvas_w) * i64::from(framing.canvas_h);
@@ -988,26 +1031,20 @@ fn render_holds(
         ));
     }
     let mut rendered = Vec::with_capacity(measured.len());
-    for (args, _, _, _) in &measured {
-        let mut prepared = super::prepare_source_gif_board(input, args)?;
-        prepared.options.scale = Some(framing.scale);
-        let (graph, result, labels, styles) = &prepared.source.layout;
-        let mut board = d2_rs_export::plan_video_board(
-            graph,
-            result,
-            labels,
-            styles,
-            &prepared.options,
-            prepared.sketch,
-        )
-        .map_err(|error| error.to_string())?;
+    for mut measured in measured {
+        let matte = d2_rs_export::gif_board_matte(
+            &measured.source.source.layout.0,
+            &measured.source.options,
+        );
+        let mut board = plan_video_scene(&mut measured.source, framing.scale)?;
         let (width, height, rgba) = board.render_rgba().map_err(|error| error.to_string())?;
-        rendered.push(Arc::<[u8]>::from(place_on_canvas(
+        rendered.push(Arc::<[u8]>::from(place_on_matte(
             width,
             height,
             &rgba,
             framing.canvas_w,
             framing.canvas_h,
+            matte.board,
         )));
     }
     let mut sequence = Vec::with_capacity(holds.len());
@@ -1061,19 +1098,17 @@ impl MotionFilm {
 
 /// Paint-animated boards cannot hold frame 0. Stream each local-time sample.
 fn prepare_motion(
-    input: &[u8],
     options: &VideoOptions,
-    measured: &[(&Vec<String>, f64, f64, bool)],
+    measured: Vec<MeasuredVideoBoard>,
 ) -> Result<PreparedFilm, String> {
-    let moving: Vec<bool> = measured.iter().map(|board| board.3).collect();
+    let moving: Vec<bool> = measured.iter().map(|board| board.moving).collect();
     let timeline = build_static_timeline(
         measured.len(),
         options.interval_ms,
         options.duration,
         &moving,
     )?;
-    let view_w = measured.iter().map(|board| board.1).fold(0.0, f64::max);
-    let view_h = measured.iter().map(|board| board.2).fold(0.0, f64::max);
+    let (view_w, view_h) = measured_view_size(&measured);
     let framing = frame_canvas(view_w, view_h, options.authored_scale, options.size)?;
     let samples = static_sample_count(&timeline);
     let pixels = i64::from(framing.canvas_w) * i64::from(framing.canvas_h);
@@ -1084,23 +1119,12 @@ fn prepare_motion(
         ));
     }
     let mut rendered = Vec::with_capacity(measured.len());
-    for (args, _, _, moving) in measured {
-        let mut prepared = super::prepare_source_gif_board(input, args)?;
-        let matte = {
-            let (graph, _, _, _) = &prepared.source.layout;
-            d2_rs_export::gif_board_matte(graph, &prepared.options)
-        };
-        prepared.options.scale = Some(framing.scale);
-        let (graph, result, labels, styles) = &prepared.source.layout;
-        let mut board = d2_rs_export::plan_video_board(
-            graph,
-            result,
-            labels,
-            styles,
-            &prepared.options,
-            prepared.sketch,
-        )
-        .map_err(|error| error.to_string())?;
+    for MeasuredVideoBoard {
+        mut source, moving, ..
+    } in measured
+    {
+        let matte = d2_rs_export::gif_board_matte(&source.source.layout.0, &source.options);
+        let mut board = plan_video_scene(&mut source, framing.scale)?;
         let (width, height, rgba) = board.render_rgba().map_err(|error| error.to_string())?;
         rendered.push(MotionBoard {
             pose: Arc::from(place_on_matte(
@@ -1111,7 +1135,7 @@ fn prepare_motion(
                 framing.canvas_h,
                 matte.board,
             )),
-            moving: *moving,
+            moving,
             live: moving.then_some(board),
             fill: matte.board,
         });
@@ -1391,17 +1415,6 @@ fn validate_size(width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn place_on_canvas(width: u32, height: u32, rgba: &[u8], canvas_w: u32, canvas_h: u32) -> Vec<u8> {
-    place_on_matte(
-        width,
-        height,
-        rgba,
-        canvas_w,
-        canvas_h,
-        [255, 255, 255, 255],
-    )
-}
-
 fn place_on_matte(
     width: u32,
     height: u32,
@@ -1477,36 +1490,10 @@ fn render_progress(
 ) -> Result<ProgressFilm, String> {
     let mut timeline =
         build_static_timeline(boards.len(), options.interval_ms, options.duration, &[])?;
-    let mut measured = Vec::with_capacity(boards.len());
-    for args in boards {
-        let mut prepared = super::prepare_source_gif_board(input, args)?;
-        let matte = {
-            let (graph, _, _, _) = &prepared.source.layout;
-            d2_rs_export::gif_board_matte(graph, &prepared.options)
-        };
-        prepared.options.scale = Some(1.0);
-        let (graph, result, labels, styles) = &prepared.source.layout;
-        let board = d2_rs_export::plan_video_board(
-            graph,
-            result,
-            labels,
-            styles,
-            &prepared.options,
-            prepared.sketch,
-        )
-        .map_err(|error| error.to_string())?;
-        let (width, height) = board.view_size();
-        if !(width > 0.0 && height > 0.0) {
-            return Err(format!(
-                "video canvas {width:.0}x{height:.0} exceeds the video export limits of {VIDEO_MAX_WIDTH}x{VIDEO_MAX_HEIGHT}; use --video-size=1920x1080 or reduce --scale"
-            ));
-        }
-        measured.push((width, height, matte, board.moves_continuously()));
-    }
-    let view_w = measured.iter().map(|(w, _, _, _)| *w).fold(0.0, f64::max);
-    let view_h = measured.iter().map(|(_, h, _, _)| *h).fold(0.0, f64::max);
+    let measured = measure_video_boards(input, boards)?;
+    let (view_w, view_h) = measured_view_size(&measured);
     let framing = frame_progress_canvas(view_w, view_h, options.authored_scale, options.size)?;
-    let moving: Vec<bool> = measured.iter().map(|board| board.3).collect();
+    let moving: Vec<bool> = measured.iter().map(|board| board.moving).collect();
     if moving.iter().any(|flag| *flag) {
         timeline =
             build_static_timeline(boards.len(), options.interval_ms, options.duration, &moving)?;
@@ -1527,19 +1514,12 @@ fn render_progress(
         ));
     }
     let mut rendered = Vec::with_capacity(measured.len());
-    for (args, (_, _, matte, moving)) in boards.iter().zip(&measured) {
-        let mut prepared = super::prepare_source_gif_board(input, args)?;
-        prepared.options.scale = Some(framing.scale);
-        let (graph, result, labels, styles) = &prepared.source.layout;
-        let mut board = d2_rs_export::plan_video_board(
-            graph,
-            result,
-            labels,
-            styles,
-            &prepared.options,
-            prepared.sketch,
-        )
-        .map_err(|error| error.to_string())?;
+    for MeasuredVideoBoard {
+        mut source, moving, ..
+    } in measured
+    {
+        let matte = d2_rs_export::gif_board_matte(&source.source.layout.0, &source.options);
+        let mut board = plan_video_scene(&mut source, framing.scale)?;
         let (width, height, rgba) = board.render_rgba().map_err(|error| error.to_string())?;
         if rgba.len() != width as usize * height as usize * 4 {
             return Err(format!(
@@ -1549,10 +1529,10 @@ fn render_progress(
         }
         let (ink, track) =
             d2_rs_export::progress_ink_with_color(matte.footer, options.progress_color);
-        let live = if *moving {
+        let live = if moving {
             Some(LiveProgress {
                 board,
-                matte: *matte,
+                matte,
                 framing,
             })
         } else {
@@ -1560,7 +1540,7 @@ fn render_progress(
         };
         rendered.push(ProgressBoard {
             rgba: Arc::from(compose_progress_board(
-                width, height, &rgba, &framing, *matte,
+                width, height, &rgba, &framing, matte,
             )),
             ink,
             track,
@@ -2508,6 +2488,65 @@ mod tests {
             matches!(film, super::PreparedFilm::Motion(_)),
             "pulse held frame 0"
         );
+    }
+
+    #[test]
+    fn still_video_paints_a_relative_image_asset() {
+        let icon = tempfile_in(&std::env::temp_dir()).unwrap();
+        std::fs::write(
+            &icon,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#ad14e1"/></svg>"##,
+        )
+        .unwrap();
+        let source = format!(
+            "photo: {{shape: image; label: \"\"; width: 40; height: 40; icon: \"{}\"}}",
+            icon.file_name().unwrap().to_string_lossy()
+        );
+        let args = super::super::source_path_args(icon.to_str().unwrap());
+        let film = render_holds(
+            source.as_bytes(),
+            &[args],
+            &VideoOptions {
+                size: None,
+                quality: "high".into(),
+                duration: Some(Duration::from_millis(1)),
+                interval_ms: 1000,
+                authored_scale: 1.0,
+                progress: false,
+                progress_color: None,
+                watch_preview: false,
+            },
+        );
+        std::fs::remove_file(icon).unwrap();
+        let PreparedFilm::Holds(frames) = film.unwrap() else {
+            panic!("a stationary image must use the held-frame path");
+        };
+        let frame = &frames[0];
+        let center = ((frame.height / 2) * frame.width + (frame.width / 2)) as usize * 4;
+        assert_eq!(&frame.rgba[center..center + 4], &[0xad, 0x14, 0xe1, 0xff]);
+    }
+
+    #[test]
+    fn still_video_extends_opaque_board_fill_into_letterbox() {
+        let film = render_holds(
+            b"style.fill: \"#214365\"\na\n",
+            &[Vec::new()],
+            &VideoOptions {
+                size: Some((320, 180)),
+                quality: "high".into(),
+                duration: None,
+                interval_ms: 1000,
+                authored_scale: 1.0,
+                progress: false,
+                progress_color: None,
+                watch_preview: false,
+            },
+        )
+        .unwrap();
+        let PreparedFilm::Holds(frames) = film else {
+            panic!("still board took the motion path");
+        };
+        assert_eq!(&frames[0].rgba[..4], &[0x21, 0x43, 0x65, 0xff]);
     }
 
     #[test]

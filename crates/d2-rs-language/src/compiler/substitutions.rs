@@ -65,7 +65,7 @@ fn decode_markdown_rune(bytes: &[u8]) -> (char, usize) {
 // SPDX-License-Identifier: MPL-2.0
 // Scope lookup and IR substitution from pinned d2ir/compile.go.
 use super::{
-    Compiler, edge_creation::error, substitution_maps::SpreadSite, tween::step_scope_count,
+    Compiler, edge_creation::error, substitution_maps::SpreadSite, tween::tween_scope_count,
 };
 use d2_rs_core::{
     ast::{self, Shared},
@@ -807,7 +807,7 @@ impl Compiler {
             VariableScopes::new(scopes.to_vec())
         } else if let Some(module) = self.tweens.sample_scopes.get(&primary) {
             let scopes = vars.maps();
-            let live = step_scope_count(&self.arena, scopes).unwrap_or(0);
+            let live = tween_scope_count(&self.arena, scopes).unwrap_or(0);
             let mut restored = Vec::with_capacity(scopes.len() + module.len());
             restored.extend_from_slice(&scopes[..live]);
             restored.extend_from_slice(module);

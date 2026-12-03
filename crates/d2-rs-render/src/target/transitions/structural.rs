@@ -2,7 +2,7 @@
 //! Structural step transitions for boards that TALA continued or that keep
 //! their geometry. Port of d2lib/board_easing.go, board_reveal.go,
 //! board_transfer.go, board_outline.go, sequence_trace.go, sql_row_reveal.go
-//! and planStructuralStep (grid_steps.go) at D2 v0.10.0.
+//! and planStructuralTransition (grid_steps.go).
 //!
 //! Multiply-adds follow the arm64 FMADDD/FMSUBD/FNMSUBD sites of the v0.10.0
 //! d2lib disassembly through d2_rs_core's go_fmadd family. Go folds constant
@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use d2_rs_core::{go_fmadd, go_fmsub, go_fnmsub};
 use d2_rs_math::gomath::hypot;
 
+use super::super::d2svg::color::same_gradient_paint;
 use super::super::d2svg::connection::{ConnectionPath, PathCommand};
 use super::super::d2svg::geo::{self, go_max, go_min};
 use super::super::d2svg::label::{self, Position};
@@ -115,7 +116,7 @@ fn route_point(e: &TargetConnection, i: usize) -> geo::Point {
 pub(super) fn same_board_canvas(prev: &TargetDiagram, next: &TargetDiagram) -> bool {
     let mut root = prev.root.clone();
     root.label.clone_from(&next.root.label);
-    root == next.root
+    same_surviving_shape(&root, &next.root)
         && prev.legend == next.legend
         && prev.font_family == next.font_family
         && prev.mono_font_family == next.mono_font_family
@@ -322,56 +323,75 @@ impl StructuralPlan {
     }
 }
 
-/// planStructuralStep.
-pub(super) fn plan_structural_step(
+/// planStructuralTransition.
+pub(super) fn plan_structural_transition(
     prev: &TargetDiagram,
     next: &TargetDiagram,
     prev_graph: &TransitionGraph,
     next_graph: &TransitionGraph,
     sketch: bool,
+    tala: bool,
 ) -> StructuralPlan {
     let mut p = StructuralPlan::default();
     // Tables and sequence diagrams can prove their own anchors from the
     // rendered endpoints even when TALA did not continue the graph layout.
-    if !sketch {
+    if tala && !sketch {
         p.sequence = plan_sequence_trace(prev, next, prev_graph, next_graph);
     }
     let no_tweens = next.tween_frame_slice().is_empty();
-    if p.sequence.is_none() && no_tweens {
+    if tala && p.sequence.is_none() && no_tweens {
         p.sql_rows = plan_sql_row_reveal(prev, next);
     }
     let (prev_shapes, next_shapes) = (prev.shape_slice(), next.shape_slice());
     let (prev_edges, next_edges) = (prev.connection_slice(), next.connection_slice());
     let deletion = prev_shapes.len() > next_shapes.len() || prev_edges.len() > next_edges.len();
-    if prev_shapes.is_empty()
-        && !next_shapes.is_empty()
-        && no_tweens
-        && !next_graph.root_grid
-        && !next_graph.root_sequence
-        && same_board_canvas(prev, next)
-    {
-        // With no surviving geometry to displace, ordinary leaves can enter
-        // in their authored positions on the previously cleared canvas.
-        p.reveal = build_board_reveal(prev, next, next_graph, false)
-            .and_then(|m| m.ordinary_leaves(prev, next, next_graph));
-    } else if deletion && no_tweens && p.sql_rows.is_none() && p.sequence.is_none() {
-        p.reveal = plan_board_departure(prev, next, prev_graph);
-    } else if next.layout_continuity && no_tweens && p.sql_rows.is_none() && p.sequence.is_none() {
-        p.transfer = BoardTransfer::new(prev, next, prev_graph, next_graph);
-        if p.transfer.is_none() {
-            p.reveal = build_board_reveal(prev, next, next_graph, false);
-            if !sketch {
-                p.outline = plan_board_outline(prev, next, prev_graph, next_graph);
+    if no_tweens && p.sql_rows.is_none() && p.sequence.is_none() {
+        if deletion {
+            p.reveal = plan_stable_leaf_change(next, prev, prev_graph, true);
+        } else if tala && next.layout_continuity && !prev_shapes.is_empty() {
+            p.transfer = BoardTransfer::new(prev, next, prev_graph, next_graph);
+            if p.transfer.is_none() {
+                p.reveal = build_board_reveal(prev, next, next_graph, false);
+                if !sketch {
+                    p.outline = plan_board_outline(prev, next, prev_graph, next_graph);
+                }
+                if p.outline.as_ref().is_some_and(|o| o.needs_reveal) && p.reveal.is_none() {
+                    p.outline = None;
+                }
             }
-            if p.outline.as_ref().is_some_and(|o| o.needs_reveal) && p.reveal.is_none() {
-                p.outline = None;
-            }
+        } else if !next_graph.root_grid && !next_graph.root_sequence {
+            p.reveal = plan_stable_leaf_change(prev, next, next_graph, false);
         }
+    } else if tala && next.layout_continuity && !no_tweens && p.sequence.is_none() {
+        // The authored sampler supplies paint. A reveal can draw over it
+        // when all samples use the endpoint geometry.
+        p.reveal = build_board_reveal(prev, next, next_graph, false)
+            .filter(|_| reveal_tween_geometry_matches(next));
     }
     if p.has_from() {
         p.cost = frame_elements(prev) + frame_elements(next);
     }
     p
+}
+
+fn reveal_tween_geometry_matches(next: &TargetDiagram) -> bool {
+    let (shapes, edges) = (next.shape_slice(), next.connection_slice());
+    next.tween_frame_slice().iter().all(|frame| {
+        let Some(frame) = frame else { return false };
+        let (a, b) = (frame.shape_slice(), frame.connection_slice());
+        a.len() == shapes.len()
+            && b.len() == edges.len()
+            && a.iter().zip(shapes).all(|(a, b)| {
+                a.id == b.id
+                    && a.shape_type == b.shape_type
+                    && same_slot(a, b)
+                    && a.label_width == b.label_width
+                    && a.label_height == b.label_height
+            })
+            && b.iter()
+                .zip(edges)
+                .all(|(a, b)| a.id == b.id && a.is_curve == b.is_curve && same_points(a, b))
+    })
 }
 
 // ---- sql_row_reveal.go ----
@@ -612,35 +632,98 @@ impl TraceShapeWidths {
     }
 }
 
-/// Every survivor must keep its paint, geometry and stacking order
-/// throughout a departure (planBoardDeparture).
-fn plan_board_departure(
-    prev: &TargetDiagram,
-    next: &TargetDiagram,
+/// Without layout continuity, every survivor must keep its paint, geometry
+/// and stacking order through a pure insertion or removal.
+fn plan_stable_leaf_change(
+    short: &TargetDiagram,
+    full: &TargetDiagram,
     g: &TransitionGraph,
+    departing: bool,
 ) -> Option<BoardReveal> {
-    let (prev_shapes, next_shapes) = (prev.shape_slice(), next.shape_slice());
-    let (prev_edges, next_edges) = (prev.connection_slice(), next.connection_slice());
-    if prev_shapes.len() > 256
-        || prev_edges.len() > 256
-        || next_shapes.len() >= prev_shapes.len() && next_edges.len() >= prev_edges.len()
-        || !same_board_canvas(prev, next)
-        || !unchanged_survivors(prev_shapes, next_shapes)
-        || !unchanged_survivors(prev_edges, next_edges)
+    let (short_shapes, full_shapes) = (short.shape_slice(), full.shape_slice());
+    let (short_edges, full_edges) = (short.connection_slice(), full.connection_slice());
+    if full_shapes.len() > 256
+        || full_edges.len() > 256
+        || short_shapes.len() >= full_shapes.len() && short_edges.len() >= full_edges.len()
+        || !same_board_canvas(short, full)
+        || !unchanged_survivors(full_shapes, short_shapes, same_surviving_shape)
+        || !unchanged_survivors(full_edges, short_edges, same_surviving_connection)
     {
         return None;
     }
-    build_board_reveal(next, prev, g, true)?.ordinary_leaves(next, prev, g)
+    build_board_reveal(short, full, g, departing)?.ordinary_leaves(short, full, g)
 }
 
-fn unchanged_survivors<T: PartialEq>(before: &[T], after: &[T]) -> bool {
+fn unchanged_survivors<T>(full: &[T], short: &[T], equal: impl Fn(&T, &T) -> bool) -> bool {
     let mut j = 0;
-    for b in before {
-        if j < after.len() && *b == after[j] {
+    for item in full {
+        if j < short.len() && equal(item, &short[j]) {
             j += 1;
         }
     }
-    j == after.len()
+    j == short.len()
+}
+
+fn same_surviving_shape(from: &TargetShape, to: &TargetShape) -> bool {
+    if from.id != to.id {
+        return false;
+    }
+    if from == to {
+        return true;
+    }
+    let fill = same_gradient_paint(&from.fill, &to.fill);
+    let stroke = same_gradient_paint(&from.stroke, &to.stroke);
+    let color = same_gradient_paint(&from.color, &to.color);
+    let label_fill = same_gradient_paint(
+        from.label_fill.as_deref().unwrap_or_default(),
+        to.label_fill.as_deref().unwrap_or_default(),
+    );
+    if !(fill || stroke || color || label_fill) {
+        return false;
+    }
+    let mut shape = from.clone();
+    if fill {
+        shape.fill.clone_from(&to.fill);
+    }
+    if stroke {
+        shape.stroke.clone_from(&to.stroke);
+    }
+    if color {
+        shape.color.clone_from(&to.color);
+    }
+    if label_fill {
+        shape.label_fill.clone_from(&to.label_fill);
+    }
+    shape == *to
+}
+
+fn same_surviving_connection(from: &TargetConnection, to: &TargetConnection) -> bool {
+    if from.id != to.id {
+        return false;
+    }
+    if from == to {
+        return true;
+    }
+    let fill = same_gradient_paint(
+        from.fill.as_deref().unwrap_or_default(),
+        to.fill.as_deref().unwrap_or_default(),
+    );
+    let stroke = same_gradient_paint(&from.stroke, &to.stroke);
+    let color = same_gradient_paint(&from.color, &to.color);
+    if !(fill || stroke || color) {
+        return false;
+    }
+    let mut connection = from.clone();
+    if fill {
+        connection.fill.clone_from(&to.fill);
+    }
+    if stroke {
+        connection.stroke.clone_from(&to.stroke);
+    }
+    if color {
+        connection.color.clone_from(&to.color);
+    }
+    connection == *to
 }
 
 /// These renderers lay out the content and its body together.

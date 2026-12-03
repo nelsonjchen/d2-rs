@@ -1510,6 +1510,7 @@ fn layout_inner(
         .collect();
     let mut result = LayoutResult {
         // Extracted cloud grid actors keep the ratio their grid fit committed.
+        node_motion_offsets: Default::default(),
         content_aspect_ratios: actor_layouts
             .iter()
             .flat_map(|(actor, local)| {

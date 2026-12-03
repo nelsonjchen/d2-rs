@@ -89,6 +89,18 @@ pub(super) fn read(markup: &str, shape: &TargetShape) -> Option<(Pose, String)> 
                                     return None;
                                 }
                             }
+                            "transform" => {
+                                let coordinates =
+                                    attr.value.strip_prefix("translate(")?.strip_suffix(')')?;
+                                let mut coordinates = coordinates.split_whitespace();
+                                let dx: f64 = coordinates.next()?.parse().ok()?;
+                                let dy: f64 = coordinates.next()?.parse().ok()?;
+                                if coordinates.next().is_some() || !(dx + dy).is_finite() {
+                                    return None;
+                                }
+                                pose.x += dx;
+                                pose.y += dy;
+                            }
                             _ => return None,
                         }
                     }
@@ -209,8 +221,10 @@ pub(super) fn read(markup: &str, shape: &TargetShape) -> Option<(Pose, String)> 
 }
 
 pub(super) struct Tick {
+    pub at_ms: f64,
     pub percentage: String,
     pub tween: bool,
+    pub incoming_ms: i64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -233,39 +247,113 @@ impl std::fmt::Display for Value<'_> {
     }
 }
 
+fn write_key(css: &mut String, tick: &Tick, property: &str, value: Value<'_>, timing: &str) {
+    write!(css, "{}{{{property}:{value}", tick.percentage).unwrap();
+    if !timing.is_empty() {
+        write!(css, ";animation-timing-function:{timing}").unwrap();
+    }
+    css.push('}');
+}
+
+fn cubic_span(
+    clock: &[Tick],
+    values: &[Value<'_>],
+    smooth: &[bool],
+    i: usize,
+) -> Option<(usize, usize)> {
+    let end = i + smooth[i..].iter().take_while(|&&s| s).count();
+    let duration = clock.get(end)?.incoming_ms as f64;
+    let start = clock[i].at_ms;
+    if duration <= 0.0 || clock[end].at_ms - start != duration {
+        return None;
+    }
+    let midpoint = crate::target::cubic_motion_midpoint(
+        end - i + 1,
+        |offset| {
+            let index = i + offset;
+            let Value::Translation(x, y) = values[index] else {
+                unreachable!()
+            };
+            ((clock[index].at_ms - start) / duration, x, y)
+        },
+        0.000002,
+    );
+    (midpoint >= 0).then(|| (i + midpoint as usize, end))
+}
+
 fn write_property(
     css: &mut String,
     name: &str,
     property: &str,
     clock: &[Tick],
     values: &[Value<'_>],
-    smooth_paint: bool,
-    reduced: bool,
+    smooth: Option<&[bool]>,
 ) {
     write!(css, "@keyframes {name}{{").unwrap();
     let mut previous = 0;
     let last = values.len() - 1;
-    for (i, (tick, value)) in clock.iter().zip(values).enumerate() {
-        let smooth = smooth_paint && tick.tween;
-        if i > 0 && i < last {
-            if reduced && tick.tween {
-                continue;
-            }
-            if !reduced
-                && smooth
-                && clock[i - 1].tween
-                && values[previous] == *value
-                && *value == values[i + 1]
+    let mut i = 0;
+    while i <= last {
+        let tick = &clock[i];
+        let value = values[i];
+        if let Some(smooth) = smooth {
+            if property == "transform"
+                && tick.tween
+                && (i == 0 || !clock[i - 1].tween)
+                && let Some((mid, end)) = cubic_span(clock, values, smooth, i)
             {
+                write_key(
+                    css,
+                    tick,
+                    property,
+                    value,
+                    "cubic-bezier(.3333333333,0,.6666666667,0)",
+                );
+                write_key(
+                    css,
+                    &clock[mid],
+                    property,
+                    values[mid],
+                    "cubic-bezier(.3333333333,1,.6666666667,1)",
+                );
+                i = end;
+                previous = mid;
                 continue;
             }
+            if i > 0 && i < last && smooth[i - 1] && smooth[i] {
+                let before = values[previous];
+                let after = values[i + 1];
+                let redundant = before == value && value == after;
+                let linear = match (before, value, after) {
+                    (
+                        Value::Translation(x0, y0),
+                        Value::Translation(x, y),
+                        Value::Translation(x1, y1),
+                    ) => {
+                        let ratio = (tick.at_ms - clock[previous].at_ms)
+                            / (clock[i + 1].at_ms - clock[previous].at_ms);
+                        (x - d2_rs_core::go_fmadd(x1 - x0, ratio, x0)).abs() < 0.000002
+                            && (y - d2_rs_core::go_fmadd(y1 - y0, ratio, y0)).abs() < 0.000002
+                    }
+                    _ => false,
+                };
+                if redundant || linear {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else if i > 0 && i < last && tick.tween {
+            i += 1;
+            continue;
         }
-        write!(css, "{}{{{property}:{value}", tick.percentage).unwrap();
-        if !reduced && !smooth && i < last {
-            css.push_str(";animation-timing-function:steps(1,end)");
-        }
-        css.push('}');
+        let timing = if i < last && smooth.is_some_and(|s| !s[i]) {
+            "steps(1,end)"
+        } else {
+            ""
+        };
+        write_key(css, tick, property, value, timing);
         previous = i;
+        i += 1;
     }
     css.push('}');
 }
@@ -275,7 +363,7 @@ pub(super) fn write_tracks(
     prefix: &str,
     clock: &[Tick],
     first: &Pose,
-    poses: &[Option<Pose>],
+    poses: &[(Option<Pose>, bool)],
     total: i64,
 ) -> bool {
     let mut rules: Vec<(&str, Vec<String>)> = Vec::new();
@@ -286,7 +374,7 @@ pub(super) fn write_tracks(
         });
         let mut values = poses
             .iter()
-            .map(|pose| {
+            .map(|(pose, _)| {
                 let p = pose.as_ref().unwrap_or(first);
                 paint.map_or_else(
                     || Value::Translation(p.x - first.x, p.y - first.y),
@@ -298,16 +386,24 @@ pub(super) fn write_tracks(
             continue;
         }
         values.push(*values.last().unwrap());
+        let smooth = poses
+            .iter()
+            .enumerate()
+            .map(|(i, (_, continuous))| {
+                clock[i].tween
+                    && (paint.is_some() || *continuous || (clock[i + 1].tween && poses[i + 1].1))
+            })
+            .chain(std::iter::once(false))
+            .collect::<Vec<_>>();
         let name = format!("{prefix}-{track}");
-        write_property(css, &name, property, clock, &values, paint.is_some(), false);
+        write_property(css, &name, property, clock, &values, Some(&smooth));
         write_property(
             css,
             &format!("{name}-still"),
             property,
             clock,
             &values,
-            paint.is_some(),
-            true,
+            None,
         );
         if let Some((_, names)) = rules.iter_mut().find(|(path, _)| *path == selector) {
             names.push(name);

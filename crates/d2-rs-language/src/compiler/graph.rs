@@ -1262,6 +1262,7 @@ fn property_text_inherited(compiler: &Compiler, node: IrNodeId, path: &[&str]) -
         let text = scalar_text(&value);
         if matches!(path, ["style", "opacity" | "stroke-width"])
             && let (Some(offset), Ok(number)) = (compiler.tween_offset(&value), text.parse::<f64>())
+            && offset != 0.0
         {
             return (number + offset).to_string();
         }
@@ -5838,6 +5839,21 @@ fn apply_node_properties(
     node.constrained_x = left;
     if let (Some(x), Some(y)) = (left, top) {
         node.locked_position = Some(Point { x, y });
+        if compiler.tween_offsets.is_some() {
+            let [dx, dy] = ["left", "top"].map(|name| {
+                let scalar = property_scalar_inherited(compiler, field, &[name])?;
+                compiler.tween_offset(&scalar)
+            });
+            if dx.is_some() || dy.is_some() {
+                graph.sampled_pin_offsets.insert(
+                    graph_id,
+                    Point {
+                        x: dx.unwrap_or_default(),
+                        y: dy.unwrap_or_default(),
+                    },
+                );
+            }
+        }
     }
 }
 

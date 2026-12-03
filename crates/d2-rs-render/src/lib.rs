@@ -3359,6 +3359,8 @@ struct HashShape {
     sequence_role: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     classes: Vec<String>,
+    #[serde(rename = "motionOffset", skip_serializing_if = "Option::is_none")]
+    motion_offset: Option<HashPoint>,
     pos: HashIntPoint,
     width: i64,
     height: i64,
@@ -3899,6 +3901,10 @@ fn target_hash_shape(
     }
     let mut shape =
         target_hash_shape_for_stage(graph, result, labels, styles, id, TargetShapeStage::LaidOut)?;
+    shape.motion_offset = result.node_motion_offsets.get(&id).map(|offset| HashPoint {
+        x: GoFloat(offset.x),
+        y: GoFloat(offset.y),
+    });
     if !role.is_empty() {
         apply_sequence_v2_shape(graph, result, styles, id, role, &mut shape);
     }
@@ -4406,6 +4412,7 @@ fn target_hash_shape_for_stage(
     let code_font_color = authored_font_color && uses_syntax_highlighting(&shape_language);
     Some(HashShape {
         id: node.external_id.clone(),
+        motion_offset: None,
         sequence_role: "",
         classes: graph
             .target_node_classes
@@ -4552,6 +4559,7 @@ pub fn target_legend_metadata(
     let mut graph = source.graph.clone();
     graph.target_theme_id = theme_id;
     let result = LayoutResult {
+        node_motion_offsets: Default::default(),
         content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),
@@ -4684,7 +4692,22 @@ fn target_hash_connection(
         .and_then(|data| data.edges.get(&id));
     let label = graph.edge_label(id);
     let laid_out_label = result.edge_labels.get(&id);
-    let route = result.routes.get(&id).cloned().unwrap_or_default();
+    let route = result
+        .routes
+        .get(&id)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let from = result
+        .node_motion_offsets
+        .get(&edge.source)
+        .copied()
+        .unwrap_or_default();
+    let to = result
+        .node_motion_offsets
+        .get(&edge.target)
+        .copied()
+        .unwrap_or_default();
+    let move_ports = route.len() > 1 && (from != Point::default() || to != Point::default());
     // Object presence matters: net/url.Parse("") returns a non-nil URL.
     // The paint accessor intentionally suppresses empty icons; export must not.
     let icon = graph
@@ -4808,10 +4831,20 @@ fn target_hash_connection(
         ),
         link: graph.edge_link(id).unwrap_or_default().to_owned(),
         route: route
-            .into_iter()
-            .map(|point| HashPoint {
-                x: target_hash_route_float(point.x),
-                y: target_hash_route_float(point.y),
+            .iter()
+            .enumerate()
+            .map(|(i, &point)| {
+                let mut point = target_route_point(point);
+                // d2exporter moves the ports after the ordinary route truncation.
+                if move_ports {
+                    let t = i as f64 / (route.len() - 1) as f64;
+                    point.x += d2_rs_core::go_fmadd(to.x - from.x, t, from.x);
+                    point.y += d2_rs_core::go_fmadd(to.y - from.y, t, from.y);
+                }
+                HashPoint {
+                    x: GoFloat(point.x),
+                    y: GoFloat(point.y),
+                }
             })
             .collect(),
         // d2exporter copies edge.IsCurve verbatim; only engines that set it
@@ -5051,6 +5084,7 @@ fn target_sequence_line(
 fn target_hash_root(graph: &Graph, options: &RenderOptions) -> HashShape {
     let mut root = HashShape {
         classes: Vec::new(),
+        motion_offset: None,
         id: String::new(),
         shape_type: String::new(),
         sequence_role: if graph.is_sequence_v2(None) {
@@ -5645,7 +5679,7 @@ pub fn render_d2svg_animated_with(
 pub struct BoardTransitions {
     pub duration_ms: i64,
     pub sketch: bool,
-    /// Structural plans run for TALA only.
+    /// Enable the structural plans that depend on TALA.
     pub structural: bool,
     /// --font-regular and its siblings, for measuring plain struck words.
     pub custom_fonts: d2_rs_text::d2fonts::CustomFonts,
@@ -5787,7 +5821,8 @@ fn sampled_target_tree_with(
         .ok_or("null animation target")?;
     let transitions = transitions.filter(|transitions| transitions.duration_ms > 0);
     let pinned_gif = graphs.iter().any(|(_, graph)| graph.pinned_gif_continuity);
-    if transitions.is_some() || pinned_gif {
+    let continued = graphs.iter().any(|(_, graph)| graph.layout_continuity);
+    if transitions.is_some() || pinned_gif || continued {
         let parts = |path: &str| -> Result<Vec<String>, String> {
             if path.is_empty() {
                 return Ok(Vec::new());
@@ -5804,7 +5839,7 @@ fn sampled_target_tree_with(
             .collect::<Result<Vec<_>, String>>()?;
         let graph =
             target::transitions::TransitionGraph::tree(&root_parts, boards).unwrap_or_default();
-        if let Some(transitions) = transitions {
+        if let Some(transitions) = &transitions {
             diagram.validate_render_target()?;
             target::transitions::sample_board_transitions_with_timing(
                 &mut diagram,
@@ -5819,8 +5854,17 @@ fn sampled_target_tree_with(
                 &transitions.custom_fonts,
             )?;
         }
-        if pinned_gif {
-            target::transitions::mark_pinned_gif_boards(&mut diagram, &graph);
+        if transitions.is_none() {
+            // d2lib.compileBoard retains TALA's continuation even on a tour
+            // composed entirely of holds. Native playback shares its viewport.
+            target::transitions::mark_board_continuity(&mut diagram, &graph, |graph| {
+                graph.layout_continuity || graph.pinned_gif_continuity
+            });
+        } else if pinned_gif {
+            // d2cli.markPinnedGIFBoards applies pins after transition planning.
+            target::transitions::mark_board_continuity(&mut diagram, &graph, |graph| {
+                graph.pinned_gif_continuity
+            });
         }
     }
     if diagram.has_annotation_boards() {
@@ -6058,6 +6102,35 @@ mod tests {
     use d2_rs_language::compiler::SourceNodeStyle;
 
     use std::collections::BTreeMap;
+
+    #[test]
+    fn sampled_display_tree_retains_layout_continuity_without_tweens() {
+        use crate::target::transitions::TransitionGraph;
+
+        let frames = [
+            (String::new(), br#"{"root":{}}"#.to_vec(), true),
+            ("steps.next".to_owned(), br#"{"root":{}}"#.to_vec(), true),
+        ];
+        let diagram = super::sampled_display_target_tree(
+            "",
+            &frames,
+            vec![
+                (String::new(), TransitionGraph::default()),
+                (
+                    "steps.next".to_owned(),
+                    TransitionGraph {
+                        layout_continuity: true,
+                        ..Default::default()
+                    },
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+        let step = diagram.steps().next().unwrap();
+        assert!(step.has_layout_continuity());
+        assert!(!step.has_tween_samples());
+    }
 
     #[test]
     fn static_appendix_replaces_interactive_badges_with_numbers() {
@@ -6356,6 +6429,7 @@ mod tests {
             target: second_cell,
         });
         let result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -6448,6 +6522,7 @@ mod tests {
         };
         graph.set_edge_label(edge, Some(label.clone()));
         let mut result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -6497,6 +6572,7 @@ mod tests {
         graph.node_mut(a).unwrap().parent = Some(group);
         graph.node_mut(b).unwrap().parent = Some(group);
         let result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -6619,6 +6695,7 @@ mod tooltip_target_handoff_source_contract {
             }
             let (graph, labels, styles) = lowered.unwrap();
             let result = LayoutResult {
+                node_motion_offsets: Default::default(),
                 content_aspect_ratios: Default::default(),
                 removed_edges: Default::default(),
                 source_edge_storage: Default::default(),
@@ -7101,6 +7178,7 @@ mod lifeline_source_order_fallback_contract {
                 row["lines"]["edges"].as_array().unwrap().len()
             );
             let result = LayoutResult {
+                node_motion_offsets: Default::default(),
                 content_aspect_ratios: Default::default(),
                 boxes,
                 routes,
@@ -7302,6 +7380,7 @@ mod empty_config_target_bytes_source_contract {
             let actual = target_hash_input(
                 &graph,
                 &LayoutResult {
+                    node_motion_offsets: Default::default(),
                     content_aspect_ratios: Default::default(),
                     removed_edges: Default::default(),
                     source_edge_storage: Default::default(),

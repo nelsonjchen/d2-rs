@@ -1743,6 +1743,10 @@ pub struct Graph {
     #[serde(skip)]
     #[doc(hidden)]
     pub node_annotations: BTreeMap<NodeId, GraphAnnotation>,
+    /// Fractional remainders of sampled left/top pins. Presence includes
+    /// samples that land on whole pixels.
+    #[serde(skip)]
+    pub sampled_pin_offsets: BTreeMap<NodeId, Point>,
     /// Source node-label text retained for layout adapters that serialize
     /// labels into an engine's wire graph. It is adapter metadata rather than
     /// part of the public measured-graph JSON contract.
@@ -3539,6 +3543,9 @@ pub struct LayoutResult {
     pub sequence_v2: BTreeMap<NodeId, SequenceV2Layout>,
     /// Final node rectangles keyed by input node ID.
     pub boxes: BTreeMap<NodeId, Rect>,
+    /// Render offsets for sampled pins that the layout honored.
+    #[serde(skip)]
+    pub node_motion_offsets: BTreeMap<NodeId, Point>,
     /// Final source-to-target edge routes keyed by input edge ID.
     pub routes: BTreeMap<EdgeId, Vec<Point>>,
     /// Final edge-label placements keyed by input edge ID.

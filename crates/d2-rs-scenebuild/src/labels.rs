@@ -58,7 +58,7 @@ impl Builder<'_> {
             let hole_box;
             let mut position = c.icon_position.as_str();
             if !c.text.label.is_empty() {
-                let Some(top_left) = connection_label_top_left(c) else {
+                let Some(top_left) = self.connection_label_top_left(c) else {
                     return Err(invalid_field(
                         &format!("connection {}", q(&c.id)),
                         "labelPosition",
@@ -137,7 +137,7 @@ impl Builder<'_> {
     pub(crate) fn build_connection_labels(&mut self, c: &Connection) -> Result<Vec<Node>> {
         let mut nodes = Vec::new();
         if !c.text.label.is_empty() {
-            let Some(top_left) = connection_label_top_left(c) else {
+            let Some(top_left) = self.connection_label_top_left(c) else {
                 return Err(invalid_field(
                     &format!("connection {}", q(&c.id)),
                     "labelPosition",

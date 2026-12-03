@@ -3656,6 +3656,7 @@ mod tests {
             },
         );
         let result = d2_rs_core::LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -3820,6 +3821,7 @@ mod tests {
             target: b,
         });
         let result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -5017,6 +5019,7 @@ mod positioned_tooltip_admission_source_contract {
                 },
             )]);
             let result = LayoutResult {
+                node_motion_offsets: Default::default(),
                 content_aspect_ratios: Default::default(),
                 removed_edges: Default::default(),
                 source_edge_storage: Default::default(),
@@ -5112,6 +5115,7 @@ mod markdown_document_link_source_contract {
                 },
             )]);
             let result = LayoutResult {
+                node_motion_offsets: Default::default(),
                 content_aspect_ratios: Default::default(),
                 removed_edges: Default::default(),
                 source_edge_storage: Default::default(),

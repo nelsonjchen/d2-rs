@@ -1108,13 +1108,17 @@ fn append_translation_keyframe(keys: &mut Vec<crate::TranslationKeyframe>, t: f6
     });
 }
 
-fn cubic_motion_midpoint(count: usize, sample: impl Fn(usize) -> (f64, f64, f64)) -> i64 {
+pub(crate) fn cubic_motion_midpoint(
+    count: usize,
+    sample: impl Fn(usize) -> (f64, f64, f64),
+    tolerance: f64,
+) -> i64 {
     if count < 5 {
         return -1;
     }
     let (t0, x0, y0) = sample(0);
     let (t1, x1, y1) = sample(count - 1);
-    if t0 != 0.0 || t1 != 1.0 || f64::hypot(x1 - x0, y1 - y0) <= 1e-8 {
+    if t0 != 0.0 || t1 != 1.0 || f64::hypot(x1 - x0, y1 - y0) <= tolerance {
         return -1;
     }
     let mut mid = -1_i64;
@@ -1126,8 +1130,8 @@ fn cubic_motion_midpoint(count: usize, sample: impl Fn(usize) -> (f64, f64, f64)
             return -1;
         }
         let u = ease_in_out(t);
-        let on_x = (x - (x0 + (x1 - x0) * u)).abs() <= 1e-8;
-        let on_y = (y - (y0 + (y1 - y0) * u)).abs() <= 1e-8;
+        let on_x = (x - (x0 + (x1 - x0) * u)).abs() <= tolerance;
+        let on_y = (y - (y0 + (y1 - y0) * u)).abs() <= tolerance;
         if !on_x || !on_y {
             return -1;
         }
@@ -1268,14 +1272,18 @@ fn translation_tracks(
         if dx == 0.0 && dy == 0.0 {
             continue;
         }
-        let midpoint = cubic_motion_midpoint(samples.len() + 1, |j| {
-            if j == samples.len() {
-                (1.0, to_x, to_y)
-            } else {
-                let (x, y) = rendered_xy(&board_shapes(samples[j].as_ref().unwrap())[index]);
-                (j as f64 / samples.len() as f64, x, y)
-            }
-        });
+        let midpoint = cubic_motion_midpoint(
+            samples.len() + 1,
+            |j| {
+                if j == samples.len() {
+                    (1.0, to_x, to_y)
+                } else {
+                    let (x, y) = rendered_xy(&board_shapes(samples[j].as_ref().unwrap())[index]);
+                    (j as f64 / samples.len() as f64, x, y)
+                }
+            },
+            1e-8,
+        );
         if midpoint >= 0 {
             let first = keys[0];
             let last = *keys.last().expect("keyframes");

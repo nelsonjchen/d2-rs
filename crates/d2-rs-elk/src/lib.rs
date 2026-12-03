@@ -3882,6 +3882,7 @@ fn layout_with_wire_pipeline(
     // ELK never reads TALA seed options; this value is report metadata only.
     let seed = options.seeds.first().copied().unwrap_or(1);
     let base = LayoutResult {
+        node_motion_offsets: Default::default(),
         content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),

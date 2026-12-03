@@ -3883,6 +3883,7 @@ pub(crate) fn layout_with_cancellation(
             );
         }
         let mut result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -3984,6 +3985,7 @@ pub(crate) fn layout_with_cancellation(
         );
     }
     let mut result = LayoutResult {
+        node_motion_offsets: Default::default(),
         content_aspect_ratios: Default::default(),
         removed_edges: Default::default(),
         source_edge_storage: Default::default(),
@@ -4478,6 +4480,7 @@ mod tests {
         // deliberately has no boxes for those internals, as in D2's
         // extracted SequenceDiagram graph.
         let result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -4534,6 +4537,7 @@ mod tests {
             )
         });
         let result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -4692,6 +4696,7 @@ mod tests {
             ));
         }
         let result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -4834,6 +4839,7 @@ mod tests {
         let output = apply_scopes(
             &graph,
             LayoutResult {
+                node_motion_offsets: Default::default(),
                 content_aspect_ratios: Default::default(),
                 removed_edges: Default::default(),
                 source_edge_storage: Default::default(),
@@ -4946,6 +4952,7 @@ mod tests {
         });
         let edge = graph.add_edge(Edge { source, target });
         let mut result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
@@ -5389,6 +5396,7 @@ mod tests {
             Point { x: 60.0, y: 40.0 },
         ];
         let mut result = LayoutResult {
+            node_motion_offsets: Default::default(),
             content_aspect_ratios: Default::default(),
             removed_edges: Default::default(),
             source_edge_storage: Default::default(),
