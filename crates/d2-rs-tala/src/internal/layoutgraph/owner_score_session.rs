@@ -1690,13 +1690,13 @@ impl<'a> OwnerScoreSession<'a> {
         self.refresh_explicit_owner_projections_with_validation(workspace, &mut None)
     }
 
-    /// A compaction move refreshes geometry on the same workspace repeatedly.
-    /// The caller must start with None and keep that workspace's projection
-    /// lists and handles fixed. Node handles are dense indices, so the owner
-    /// node count is the only owner state that can affect their validity.
-    pub(super) fn refresh_explicit_owner_projections_with_validation(
+    /// Candidate reads and final publication share the same validation.
+    /// Start with None and keep the projection lists and handles fixed.
+    /// Node handles are dense indices, so only the owner node count can
+    /// affect their validity.
+    pub(super) fn validate_explicit_owner_projections(
         &self,
-        workspace: &mut ArenaGraph,
+        workspace: &ArenaGraph,
         validated_node_count: &mut Option<usize>,
     ) -> Result<(), OwnerScoreSessionError> {
         let node_count = self.owner.nodes.len();
@@ -1714,6 +1714,15 @@ impl<'a> OwnerScoreSession<'a> {
             }
             *validated_node_count = Some(node_count);
         }
+        Ok(())
+    }
+
+    pub(super) fn refresh_explicit_owner_projections_with_validation(
+        &self,
+        workspace: &mut ArenaGraph,
+        validated_node_count: &mut Option<usize>,
+    ) -> Result<(), OwnerScoreSessionError> {
+        self.validate_explicit_owner_projections(workspace, validated_node_count)?;
         for node in workspace
             .transaction_external_containers
             .iter_mut()
@@ -2070,13 +2079,21 @@ impl<'a> OwnerScoreSession<'a> {
         before: impl IntoIterator<Item = &'b ArenaNode>,
         after: impl IntoIterator<Item = &'b ArenaNode>,
     ) -> Result<(), OwnerScoreSessionError> {
-        let previous = before
-            .into_iter()
-            .filter_map(|node| {
+        self.publish_projected_direct_geometry_from_boxes(
+            before.into_iter().filter_map(|node| {
                 node.owner_geometry_source
                     .map(|canonical| (canonical, OwnerNodeGeometry::from_node(node)))
-            })
-            .collect::<BTreeMap<_, _>>();
+            }),
+            after,
+        )
+    }
+
+    pub(super) fn publish_projected_direct_geometry_from_boxes<'b>(
+        &mut self,
+        before: impl IntoIterator<Item = (NodeId, OwnerNodeGeometry)>,
+        after: impl IntoIterator<Item = &'b ArenaNode>,
+    ) -> Result<(), OwnerScoreSessionError> {
+        let previous = before.into_iter().collect::<BTreeMap<_, _>>();
         let mut updates = BTreeMap::new();
         for node in after {
             let Some(canonical) = node.owner_geometry_source else {

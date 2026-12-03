@@ -12,6 +12,7 @@ use super::limits::{OptimizationError, OptimizationWorkGuard};
 use super::optimizer_spatial_index::OptimizerSpatialIndex;
 use super::{
     ArenaGraph, CONTAINER_PADDING, NodeId, OwnerScoreSession, OwnerTopologyError, Point, Rect,
+    ShapeKind,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -63,6 +64,11 @@ fn transpose_transactions() -> u64 {
 }
 
 type PositionBits = Option<(u64, u64)>;
+
+enum CandidatePublication {
+    Complete,
+    Legacy(Option<movement_adapter::KnownMirror>),
+}
 
 fn position_bits(point: Option<Point>) -> PositionBits {
     point.map(|point| (point.x.to_bits(), point.y.to_bits()))
@@ -371,10 +377,6 @@ pub(super) struct SizedOptimizer<'a> {
     /// Lengths of the node being scored, valid while this sweep's polls
     /// cannot replace its incident or member headers.
     charge_lens: Option<scoring_work::ScoringChargeLens>,
-    /// The candidate loop's mirror state after a successful move-to-best:
-    /// the owner-session publication that follows it republishes only what
-    /// the move can have changed (movement_adapter::mirror_known).
-    finished_mirror: Option<movement_adapter::KnownMirror>,
     /// optimizer_move.go optimizerCurrentScore: the scores of a leaf at its
     /// own position that its last move-to-best computed, for the swap search
     /// that follows when the node did not move.
@@ -602,7 +604,6 @@ impl<'a> SizedOptimizer<'a> {
             position_scratch: Vec::new(),
             scoring_view: super::scoring_view::SizedScoringView::default(),
             charge_lens: None,
-            finished_mirror: None,
             current: None,
             memo_context: false,
         }
@@ -1522,7 +1523,7 @@ impl<'a> SizedOptimizer<'a> {
         scoring_context: Option<&dyn super::limits::Context>,
     ) -> Result<bool, OptimizationError> {
         if let Some(session) = owner_session {
-            let result = self.move_to_best_inner(
+            let mut result = self.move_to_best_inner(
                 node,
                 points,
                 must_improve,
@@ -1530,13 +1531,16 @@ impl<'a> SizedOptimizer<'a> {
                 owner_guard.as_deref_mut(),
                 scoring_context,
             );
-            match self.finished_mirror.take() {
-                Some(mut known) => {
-                    movement_adapter::mirror_known(self.graph, session, Some(&mut known))
+            match &mut result {
+                Ok((_, CandidatePublication::Complete)) => {}
+                Ok((_, CandidatePublication::Legacy(Some(known)))) => {
+                    movement_adapter::mirror_known(self.graph, session, Some(known))
                 }
-                None => movement_adapter::mirror(self.graph, session),
+                Ok((_, CandidatePublication::Legacy(None))) | Err(_) => {
+                    movement_adapter::mirror(self.graph, session)
+                }
             }
-            result
+            result.map(|(changed, _)| changed)
         } else {
             self.move_to_best_inner(
                 node,
@@ -1546,6 +1550,7 @@ impl<'a> SizedOptimizer<'a> {
                 owner_guard,
                 scoring_context,
             )
+            .map(|(changed, _)| changed)
         }
     }
     fn move_to_best_inner(
@@ -1556,10 +1561,9 @@ impl<'a> SizedOptimizer<'a> {
         mut owner_session: Option<&mut OwnerScoreSession>,
         mut owner_guard: Option<&mut OptimizationWorkGuard<'_>>,
         scoring_context: Option<&dyn super::limits::Context>,
-    ) -> Result<bool, OptimizationError> {
+    ) -> Result<(bool, CandidatePublication), OptimizationError> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(SizedMove);
-        self.finished_mirror = None;
         let scoring_context = scoring_context.or_else(|| owner_guard.as_ref().map(|g| g.context()));
         let mut scorer = super::scoring::SizedEdgeLengthScorer::new(node, true);
         let score_context = scoring_context.map_or_else(
@@ -1590,9 +1594,8 @@ impl<'a> SizedOptimizer<'a> {
         let exit_context = reuse_frame_validation
             && scoring_context.is_some_and(|context| context.done().is_some());
         // Go sized_optimizer.go:959–976 scores and prunes on the live owner
-        // before asking for symmetry. Ordinary edge scores need no
-        // numerical transport; publish only candidates that reach the still
-        // workspace-backed crossing/symmetry terms below.
+        // before asking for symmetry. Ordinary edge scores already read
+        // owner positions, so only workspace-backed terms need publication.
         let defer_candidate_publication = owner_session.as_deref().is_some_and(|session| {
             movement_adapter::owner_edge_score_with_inert_external(
                 self.graph,
@@ -1635,6 +1638,20 @@ impl<'a> SizedOptimizer<'a> {
                                 == Some(self.graph.nodes[node.0 as usize].tala_id)
                     })
                 }));
+        // A complete publication overwrites each position with its canonical
+        // point. Symmetry can read those points directly. Table crossing
+        // still reads the workspace, and bound workspace points can retain
+        // different values in their inline fields.
+        let owner_symmetry = defer_candidate_publication
+            && reuse_frame_validation
+            && !self.graph.has_bound_points()
+            && self.graph.nodes[node.0 as usize].shape != ShapeKind::SqlTable;
+        let mirror_for_observation = trace_move
+            || quiet::verify()
+            || crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE")
+            || crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG")
+            || crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF");
+        let publish_once = owner_symmetry && !mirror_for_observation;
         if trace_move {
             eprint!(
                 "SIZED_MOVE_RUST node={} begin current={},{} must={must_improve} descendants=",
@@ -1705,7 +1722,8 @@ impl<'a> SizedOptimizer<'a> {
         // complete now stays complete; see mirror_known), and no workspace
         // box may be bound, so that only those publications write workspace
         // positions.
-        let track_writes = reuse_frame_validation
+        let track_writes = !publish_once
+            && reuse_frame_validation
             && owner_session.as_deref().is_some_and(|session| {
                 !self.graph.has_bound_points()
                     && (defer_candidate_publication
@@ -1723,7 +1741,7 @@ impl<'a> SizedOptimizer<'a> {
             crate::internal::call_counts::count!(SizedUndoLogMove);
         }
         let mut start_positions = std::mem::take(&mut self.position_scratch);
-        if !track_writes || verify_undo_log {
+        if !publish_once && (!track_writes || verify_undo_log) {
             workspace_positions(self.graph, &mut start_positions);
         }
         // optimizer_score_memo.go: owner-scored leaves under a context whose
@@ -1896,7 +1914,7 @@ impl<'a> SizedOptimizer<'a> {
         } else {
             None
         };
-        let mut mirror_complete = reuse_frame_validation.then(|| {
+        let mut mirror_complete = (reuse_frame_validation && !publish_once).then(|| {
             let mut known = movement_adapter::KnownMirror::new(
                 movement
                     .as_ref()
@@ -2289,7 +2307,7 @@ impl<'a> SizedOptimizer<'a> {
                 }
                 continue;
             }
-            if defer_candidate_publication {
+            if defer_candidate_publication && !publish_once {
                 movement_adapter::mirror_known(
                     self.graph,
                     movement
@@ -2306,10 +2324,21 @@ impl<'a> SizedOptimizer<'a> {
                     .graph
                     .column_to_column_crossing_cost_checked(node, false, score_context)
                     .map_err(scoring_error)?;
-                let symmetry = self
-                    .graph
-                    .sized_symmetry_checked(node, true, score_context)
-                    .map_err(scoring_error)?;
+                let symmetry = if owner_symmetry {
+                    let session = movement
+                        .as_ref()
+                        .expect("owner candidate movement")
+                        .session_ref();
+                    self.graph.sized_symmetry_with_owner_positions(
+                        node,
+                        score_context,
+                        session,
+                        false,
+                    )
+                } else {
+                    self.graph.sized_symmetry_checked(node, true, score_context)
+                }
+                .map_err(scoring_error)?;
                 if let (Some(costs), Some((x, y))) = (memo_costs, key) {
                     self.memo.store(
                         node,
@@ -2407,14 +2436,24 @@ impl<'a> SizedOptimizer<'a> {
                     distance.to_bits(),
                 );
             }
-            crate::internal::pipeline::trace_placement_score_graph(
-                "total",
-                self.graph,
-                node,
-                self.graph.position(node).unwrap_or(point),
-                distance,
-                least,
-            );
+            #[cfg(feature = "diagnostic-traces")]
+            {
+                let position = if owner_symmetry {
+                    movement
+                        .as_ref()
+                        .and_then(|movement| movement.root_position())
+                } else {
+                    self.graph.position(node)
+                };
+                crate::internal::pipeline::trace_placement_score_graph(
+                    "total",
+                    self.graph,
+                    node,
+                    position.unwrap_or(point),
+                    distance,
+                    least,
+                );
+            }
             if trace_scoped_score {
                 eprintln!(
                     "SIZED_SCORE_RUST phase=total node={} point={},{} score={} least={}",
@@ -2487,13 +2526,28 @@ impl<'a> SizedOptimizer<'a> {
                 "sizedOptimizer: could not find any placement".into(),
             ));
         }
+        let mut exact_without_mirror = None;
         if let Some(movement) = movement.as_mut() {
             movement.move_abs(best, owner_guard.expect("owner final movement guard"))?;
-            movement_adapter::mirror_known(
-                self.graph,
-                movement.session(),
-                mirror_complete.as_mut(),
-            );
+            if publish_once {
+                // Go compares the captured live points on exit. Also
+                // preserve the optimizer's workspace exactness contract:
+                // a final publication can correct a stale transport slot.
+                let exact = movement.root_position() == Some(current)
+                    && movement.positions_exact()
+                    && movement_adapter::complete_positions_match(
+                        self.graph,
+                        movement.session_ref(),
+                    );
+                exact_without_mirror = Some(exact);
+                movement_adapter::publish_complete_positions(self.graph, movement.session_ref());
+            } else {
+                movement_adapter::mirror_known(
+                    self.graph,
+                    movement.session(),
+                    mirror_complete.as_mut(),
+                );
+            }
         } else {
             self.graph.move_active_node_abs_with_children(node, best);
         }
@@ -2551,29 +2605,31 @@ impl<'a> SizedOptimizer<'a> {
         // starting bits.
         let owner_exact = movement
             .as_ref()
-            .is_none_or(|movement| movement.positions_exact());
+            .is_none_or(|movement| publish_once || movement.positions_exact());
         // Only an unchanged, exact move needs the end image.
-        self.move_exact = !changed
-            && owner_exact
-            && if track_writes {
-                // A publication the log does not cover cannot run (see
-                // track_writes); were one to, the move is not exact.
-                let restored = mirror_complete
-                    .as_mut()
-                    .and_then(|known| known.writes_restored(self.graph));
-                #[cfg(feature = "diagnostic-traces")]
-                if verify_undo_log {
-                    crate::internal::call_counts::count!(SizedUndoLogVerified);
-                    assert_eq!(
-                        restored,
-                        Some(workspace_positions_equal(self.graph, &start_positions)),
-                        "sized undo log differs from the workspace position image"
-                    );
+        self.move_exact = exact_without_mirror.unwrap_or_else(|| {
+            !changed
+                && owner_exact
+                && if track_writes {
+                    // A publication the log does not cover cannot run (see
+                    // track_writes); were one to, the move is not exact.
+                    let restored = mirror_complete
+                        .as_mut()
+                        .and_then(|known| known.writes_restored(self.graph));
+                    #[cfg(feature = "diagnostic-traces")]
+                    if verify_undo_log {
+                        crate::internal::call_counts::count!(SizedUndoLogVerified);
+                        assert_eq!(
+                            restored,
+                            Some(workspace_positions_equal(self.graph, &start_positions)),
+                            "sized undo log differs from the workspace position image"
+                        );
+                    }
+                    restored.unwrap_or(false)
+                } else {
+                    workspace_positions_equal(self.graph, &start_positions)
                 }
-                restored.unwrap_or(false)
-            } else {
-                workspace_positions_equal(self.graph, &start_positions)
-            };
+        });
         #[cfg(feature = "diagnostic-traces")]
         if verify_undo_log && (changed || !owner_exact) {
             // move_exact did not read the log; check it all the same.
@@ -2608,8 +2664,12 @@ impl<'a> SizedOptimizer<'a> {
         }
         drop(movement);
         self.scoring_view = scoring_view;
-        self.finished_mirror = mirror_complete;
-        Ok(changed)
+        let publication = if publish_once {
+            CandidatePublication::Complete
+        } else {
+            CandidatePublication::Legacy(mirror_complete)
+        };
+        Ok((changed, publication))
     }
 
     fn score(

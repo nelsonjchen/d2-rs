@@ -142,6 +142,14 @@ pub(super) fn move_to_best(
         scorer.use_owner_carrier_positions();
         scorer
     });
+    // The reusable scorer admits a workspace with a complete point mapping
+    // and no active aggregate geometry. A non-table symmetry term can read
+    // the same points and external box sizes as a complete refresh.
+    let owner_symmetry = scorer.is_some()
+        && !workspace.has_bound_points()
+        && workspace.nodes[node.0 as usize].shape != ShapeKind::SqlTable;
+    let verify_owner_symmetry =
+        owner_symmetry && crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE");
     // NodeEdgeLength's sizeless preparation also depends only on topology.
     // moves.go changes geometry between candidates; retain preparation only
     // when both contexts leave the owner unchanged at their polls.
@@ -165,9 +173,9 @@ pub(super) fn move_to_best(
     // member header and starts a fresh spacing generation.
     let mut index = OptimizerSpatialIndex::default();
     // moves.go scores the owner directly. A stable scorer needs no numerical
-    // publication until a sized candidate reaches crossing/symmetry. Refresh
-    // on every exit, including cancellation, so the transport still exposes
-    // the last completed owner move at the original boundary.
+    // publication until a workspace-backed score or the search boundary.
+    // Refresh on every exit, including cancellation, so the transport
+    // exposes the last completed owner move.
     let defer_publication = scorer.is_some() || sizeless_scorer.is_some();
     let mut pending_publication = false;
     // moves.go: candidate lists end with the current position, usually also
@@ -315,15 +323,32 @@ pub(super) fn move_to_best(
                     costs
                 } else {
                     if pending_publication {
-                        pending_publication = false;
-                        refresh(workspace, session, &mut validated_projection_node_count)?;
+                        if owner_symmetry && !verify_owner_symmetry {
+                            session
+                                .validate_explicit_owner_projections(
+                                    workspace,
+                                    &mut validated_projection_node_count,
+                                )
+                                .map_err(invalid)?;
+                        } else {
+                            pending_publication = false;
+                            refresh(workspace, session, &mut validated_projection_node_count)?;
+                        }
                     }
                     let crossing = workspace
                         .column_to_column_crossing_cost_checked(node, false, score_context)
                         .map_err(compaction_candidates::optimization_error)?;
-                    let symmetry = workspace
-                        .sized_symmetry_checked(node, true, score_context)
-                        .map_err(compaction_candidates::optimization_error)?;
+                    let symmetry = if owner_symmetry {
+                        workspace.sized_symmetry_with_owner_positions(
+                            node,
+                            score_context,
+                            session,
+                            true,
+                        )
+                    } else {
+                        workspace.sized_symmetry_checked(node, true, score_context)
+                    }
+                    .map_err(compaction_candidates::optimization_error)?;
                     if let Some((_, costs)) = previous.as_mut() {
                         *costs = Some((crossing, symmetry));
                     }

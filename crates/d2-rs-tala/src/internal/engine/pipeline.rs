@@ -10713,26 +10713,7 @@ impl Pipeline {
         snapshot
     }
 
-    /// The seed coordinator owns the completed arena, like Go's seedResult
-    /// (result.go). Transfer it after collecting the snapshot records.
-    pub(super) fn into_seed_snapshot(mut self, stage: LayoutStage) -> LayoutSnapshot {
-        let mut snapshot = self.snapshot_state(stage);
-        self.graph.detach_cost_owner();
-        self.graph.projection_memo = Default::default();
-        snapshot.graph = Some(self.graph);
-        snapshot
-    }
-
     fn snapshot_state(&self, stage: LayoutStage) -> LayoutSnapshot {
-        // Public snapshots use arena allocation order, independent of the
-        // live Graph.Edges order used for scoring.
-        let mut edge_ids = self.graph.edge_order.with_header(|header| {
-            let mut ids = Vec::with_capacity(header.len());
-            header.for_each_visible(|edge| ids.extend(*edge));
-            ids
-        });
-        edge_ids.sort_unstable();
-        edge_ids.dedup();
         LayoutSnapshot {
             stage,
             cell_size: self.graph.cell_size,
@@ -10765,9 +10746,9 @@ impl Pipeline {
                     sizeless_edge_length: self.graph.sizeless_edge_length(node.input_id, true),
                 })
                 .collect(),
-            edges: edge_ids
-                .into_iter()
-                .filter_map(|id| self.graph.edge_records.get(id.0 as usize))
+            edges: self
+                .graph
+                .edges_in_arena_order()
                 .map(|edge| LayoutEdgeState {
                     edge: edge.input_id,
                     tala_id: edge.tala_id,
@@ -10785,6 +10766,22 @@ impl Pipeline {
             graph: None,
             layout_error: None,
         }
+    }
+}
+
+impl ArenaGraph {
+    fn edges_in_arena_order(&self) -> impl Iterator<Item = &ArenaEdge> {
+        // Stage snapshots use arena allocation order.
+        let mut edge_ids = self.edge_order.with_header(|header| {
+            let mut ids = Vec::with_capacity(header.len());
+            header.for_each_visible(|edge| ids.extend(*edge));
+            ids
+        });
+        edge_ids.sort_unstable();
+        edge_ids.dedup();
+        edge_ids
+            .into_iter()
+            .filter_map(|id| self.edge_records.get(id.0 as usize))
     }
 }
 

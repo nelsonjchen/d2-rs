@@ -3,7 +3,7 @@
 //! Candidate lists are actual sweep results consumed by directional validation.
 use super::*;
 use crate::internal::owner_groups::OwnerGroupKind;
-use d2_rs_core::stable_sort::StableSort;
+use crate::internal::transactions::TransactionOverlapBox;
 const NIL: &str = "runtime error: invalid memory address or nil pointer dereference";
 type PairSet = BTreeSet<(NodeId, NodeId)>;
 
@@ -62,13 +62,21 @@ impl CommitState {
                 .collect()
         })
     }
-    pub(super) fn capture(graph: &ArenaGraph, state: &PackingState) -> Self {
+    pub(super) fn capture(graph: &ArenaGraph, geometry: PackingCommitGeometry) -> Self {
         let order = primary(graph);
         Self {
             order,
-            geometry: state.commit_geometry.clone(),
-            has_fixed: state.captured_has_fixed,
+            geometry: geometry.by_node,
+            has_fixed: geometry.has_fixed,
             ordered: Default::default(),
+        }
+    }
+    pub(super) fn recycle_geometry(self) -> PackingCommitGeometry {
+        let mut by_node = self.geometry;
+        by_node.clear();
+        PackingCommitGeometry {
+            by_node,
+            has_fixed: false,
         }
     }
 }
@@ -195,21 +203,23 @@ fn candidates(
             || pa.y > pb.y + sb.height + 500.
             || pa.y + sa.height + 500. < pb.y)
     };
-    let mut invalid = vec![false; nodes.len()];
-    let mut sweep = Vec::with_capacity(nodes.len());
-    let mut dirty_count = 0;
+    let sparse = dirty_only && dirty.iter().filter(|&&changed| changed).count() * 4 < nodes.len();
+    let sweep_capacity = if sparse { 0 } else { nodes.len() };
+    let mut invalid = vec![false; sweep_capacity];
+    let mut sweep = Vec::with_capacity(sweep_capacity);
     for (i, &bounds) in geometry.iter().enumerate() {
         guard.step()?;
         guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
-        dirty_count += usize::from(dirty_only && dirty[i]);
-        // The finiteness test of the bounds read above.
+        if sparse {
+            continue;
+        }
         let (Some(p), s) = bounds else {
             continue;
         };
         if !finite_bounds(p, s) {
             invalid[i] = true
         } else {
-            sweep.push(i)
+            sweep.push((i, TransactionOverlapBox::new(p, s)));
         }
     }
     let mut retained = 0usize;
@@ -224,7 +234,7 @@ fn candidates(
         retained += 2;
         Ok(())
     };
-    if dirty_only && dirty_count * 4 < nodes.len() {
+    if sparse {
         for (i, &a) in nodes.iter().enumerate() {
             if !dirty[i] || geometry[i].0.is_none() {
                 continue;
@@ -240,44 +250,42 @@ fn candidates(
             }
         }
     } else {
-        sweep.stable_sort_by(|&i, &j| {
-            let x = geometry[i].0.expect(NIL).x;
-            let y = geometry[j].0.expect(NIL).x;
-            if x != y {
-                if x < y {
-                    std::cmp::Ordering::Less
-                } else if y < x {
-                    std::cmp::Ordering::Greater
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            } else {
-                graph
-                    .packing_ref_id(nodes[i])
-                    .cmp(&graph.packing_ref_id(nodes[j]))
-                    .then(i.cmp(&j))
-            }
+        sweep.sort_unstable_by(|&(i, a), &(j, b)| {
+            a.position
+                .x
+                .partial_cmp(&b.position.x)
+                .expect("finite left edges")
+                .then_with(|| {
+                    graph
+                        .packing_ref_id(nodes[i])
+                        .cmp(&graph.packing_ref_id(nodes[j]))
+                        .then(i.cmp(&j))
+                })
         });
-        let mut active = Vec::<usize>::new();
-        for i in sweep {
+        // The consumed prefix holds the active window and the suffix stays sorted.
+        let mut active_len = 0;
+        for cursor in 0..sweep.len() {
+            let (i, current) = sweep[cursor];
             guard.step()?;
             let mut kept = 0;
-            for index in 0..active.len() {
+            for index in 0..active_len {
                 guard.step()?;
-                let j = active[index];
-                let (p, s) = geometry[j];
-                if p.expect(NIL).x + s.width + 500. < geometry[i].0.expect(NIL).x {
+                let (j, other) = sweep[index];
+                if other.right + 500. < current.position.x {
                     continue;
                 }
-                active[kept] = j;
+                sweep[kept] = (j, other);
                 kept += 1;
-                if !interacts_at(j, i) || (dirty_only && !dirty[j] && !dirty[i]) {
+                if nodes[j] == nodes[i]
+                    || other.excludes(current)
+                    || (dirty_only && !dirty[j] && !dirty[i])
+                {
                     continue;
                 }
                 add(j, i)?
             }
-            active.truncate(kept);
-            active.push(i);
+            sweep[kept] = (i, current);
+            active_len = kept + 1;
         }
         if invalid.iter().any(|&v| v) {
             for i in 0..nodes.len() {
@@ -302,22 +310,62 @@ fn candidates(
 }
 #[derive(Default)]
 struct ExceptionScratch {
-    seen: crate::internal::IdHashSet<PackingNodeRef>,
+    seen_ancestors: crate::internal::IdHashSet<PackingNodeRef>,
     stack: Vec<PackingNodeRef>,
-    nodes: Vec<PackingNodeRef>,
 }
 
-fn append_descendants(
+/// Marks the current candidate row's exceptions. A new row has a new
+/// generation, so canonical slots need no clearing between walks.
+struct ExceptionMarks {
+    slots: Vec<u32>,
+    other: crate::internal::IdHashSet<PackingNodeRef>,
+}
+
+impl ExceptionMarks {
+    fn new(node_count: usize) -> Self {
+        Self {
+            slots: vec![0; node_count],
+            other: Default::default(),
+        }
+    }
+
+    fn begin_row(&mut self) {
+        self.other.clear();
+    }
+
+    #[inline]
+    fn insert(&mut self, node: PackingNodeRef, generation: u32) -> bool {
+        if let Some(slot) = physical(node).and_then(|id| self.slots.get_mut(id.0 as usize)) {
+            if *slot == generation {
+                return false;
+            }
+            *slot = generation;
+            true
+        } else {
+            self.other.insert(node)
+        }
+    }
+
+    #[inline]
+    fn contains(&self, node: PackingNodeRef, generation: u32) -> bool {
+        if let Some(&slot) = physical(node).and_then(|id| self.slots.get(id.0 as usize)) {
+            slot == generation
+        } else {
+            self.other.contains(&node)
+        }
+    }
+}
+
+fn walk_descendants(
     graph: &ArenaGraph,
     root: PackingNodeRef,
-    scratch: &mut ExceptionScratch,
+    stack: &mut Vec<PackingNodeRef>,
     guard: &mut limits::WorkGuard<'_>,
+    mut mark: impl FnMut(PackingNodeRef) -> bool,
 ) -> Result<(), limits::Error> {
     // Source descendant walks retain raw member pointers. Projecting a
     // member back to its vessel collapses distinct objects into the root,
     // skips emitted descendants and undercharges the real traversal.
-    scratch.seen.clear();
-    scratch.seen.insert(root);
     let push = |parent: PackingNodeRef,
                 stack: &mut Vec<PackingNodeRef>,
                 guard: &mut limits::WorkGuard<'_>|
@@ -354,27 +402,23 @@ fn append_descendants(
         }
         Ok(())
     };
-    push(root, &mut scratch.stack, guard)?;
-    let start = scratch.nodes.len();
-    while let Some(n) = scratch.stack.pop() {
+    push(root, stack, guard)?;
+    let mut retained = 0;
+    while let Some(n) = stack.pop() {
         guard.step()?;
-        if !scratch.seen.insert(n) {
+        if !mark(n) {
             continue;
         }
-        scratch.nodes.push(n);
-        push(n, &mut scratch.stack, guard)?;
+        retained += 1;
+        push(n, stack, guard)?;
     }
     // Charge the retained entries after the walk, as the legacy set insertion did.
-    for _ in start..scratch.nodes.len() {
+    for _ in 0..retained {
         guard.step()?;
     }
     guard.finish()
 }
-fn exceptions(
-    graph: &ArenaGraph,
-    node: PackingNodeRef,
-    guard: &mut limits::WorkGuard<'_>,
-) -> Result<BTreeSet<PackingNodeRef>, limits::Error> {
+fn has_descendant_children(graph: &ArenaGraph, node: PackingNodeRef) -> bool {
     let is_vessel = graph
         .sequences
         .iter()
@@ -386,10 +430,25 @@ fn exceptions(
             .enumerate()
             .any(|(i, _)| graph.packing_vessel(true, i) == node);
     let is_container = physical(node).is_some_and(|n| graph.nodes[n.0 as usize].is_container);
-    let mut result = if is_container || is_vessel {
-        let mut scratch = ExceptionScratch::default();
-        append_descendants(graph, node, &mut scratch, guard)?;
-        scratch.nodes.into_iter().collect()
+    is_container || is_vessel
+}
+fn exceptions(
+    graph: &ArenaGraph,
+    node: PackingNodeRef,
+    guard: &mut limits::WorkGuard<'_>,
+) -> Result<BTreeSet<PackingNodeRef>, limits::Error> {
+    let mut result = if has_descendant_children(graph, node) {
+        let mut seen = crate::internal::IdHashSet::default();
+        seen.insert(node);
+        let mut nodes = Vec::new();
+        walk_descendants(graph, node, &mut Vec::new(), guard, |n| {
+            let first_visit = seen.insert(n);
+            if first_visit {
+                nodes.push(n);
+            }
+            first_visit
+        })?;
+        nodes.into_iter().collect()
     } else {
         BTreeSet::new()
     };
@@ -425,61 +484,54 @@ fn exceptions(
     }
     Ok(result)
 }
-/// exceptions() as a sorted list in scratch, with the same work units: the
-/// descendant walk and ancestry walk are those of exceptions(), and each
-/// retained exception is charged as its set insertion was.
-fn exception_list(
+/// Stamp exceptions as they are visited, keeping the work charges of exceptions().
+fn collect_exceptions(
     graph: &ArenaGraph,
     node: PackingNodeRef,
     scratch: &mut ExceptionScratch,
+    marks: &mut ExceptionMarks,
+    generation: u32,
     guard: &mut limits::WorkGuard<'_>,
 ) -> Result<(), limits::Error> {
-    scratch.nodes.clear();
-    let is_vessel = graph
-        .sequences
-        .iter()
-        .enumerate()
-        .any(|(i, _)| graph.packing_vessel(false, i) == node)
-        || graph
-            .clusters
-            .iter()
-            .enumerate()
-            .any(|(i, _)| graph.packing_vessel(true, i) == node);
-    let is_container = physical(node).is_some_and(|n| graph.nodes[n.0 as usize].is_container);
-    if is_container || is_vessel {
-        append_descendants(graph, node, scratch, guard)?;
+    marks.begin_row();
+    if has_descendant_children(graph, node) {
+        // The row also marks its root to break descendant cycles. A node
+        // never overlaps itself, whether or not its row needed a walk.
+        marks.insert(node, generation);
+        walk_descendants(graph, node, &mut scratch.stack, guard, |n| {
+            marks.insert(n, generation)
+        })?;
     }
     let needs = graph.packing_raw_container(node).is_some()
         || raw_group(graph, node, OwnerGroupKind::Cluster)
         || raw_group(graph, node, OwnerGroupKind::Sequence);
     if needs {
-        scratch.seen.clear();
+        // An ancestor may also have appeared in the descendant walk. Track
+        // ancestry independently so an earlier descent does not count as a cycle.
+        scratch.seen_ancestors.clear();
         let mut current = Some(node);
-        let start = scratch.nodes.len();
         while let Some(n) = current {
             guard.step()?;
-            if !scratch.seen.insert(n) {
+            if !scratch.seen_ancestors.insert(n) {
                 return Err(limits::Error::Invalid(
                     "layout invariant violated: cycle in transaction ancestry".into(),
                 ));
             }
-            if scratch.seen.len() > 10000 {
+            if scratch.seen_ancestors.len() > 10000 {
                 return Err(limits::Error::Invalid(
                     "layout invariant violated: transaction ancestry exceeds node limit".into(),
                 ));
             }
             if n != node {
-                scratch.nodes.push(n)
+                marks.insert(n, generation);
             }
             current = parent(graph, n, false);
         }
         guard.finish()?;
-        for _ in start..scratch.nodes.len() {
+        for _ in 1..scratch.seen_ancestors.len() {
             guard.step()?;
         }
     }
-    scratch.nodes.sort_unstable();
-    scratch.nodes.dedup();
     Ok(())
 }
 fn delta(
@@ -681,7 +733,7 @@ impl CommitState {
     /// node's bounds are read once (the graph is borrowed shared), the
     /// captured geometry is read by order index, the structural loop skips
     /// the parent walk when no fixed origin exists (Go's onlyFixedTopLeft),
-    /// and overlap exceptions are a sorted list. Work units and polls are
+    /// and overlap exceptions use slot marks. Work units and polls are
     /// those of validate_legacy, in the same order.
     fn validate_stable(
         &self,
@@ -784,6 +836,7 @@ impl CommitState {
             guard,
         )?;
         let mut except = ExceptionScratch::default();
+        let mut marks = ExceptionMarks::new(graph.nodes.len());
         for (i, &n) in nodes.iter().enumerate() {
             if lists[i].is_empty() {
                 continue;
@@ -795,15 +848,15 @@ impl CommitState {
             if raw_group(graph, n, OwnerGroupKind::Cluster) {
                 continue;
             }
-            exception_list(graph, n, &mut except, guard)?;
+            // candidates() bounds the row count. Zero is reserved for unmarked slots.
+            let generation = i as u32 + 1;
+            collect_exceptions(graph, n, &mut except, &mut marks, generation, guard)?;
             let right = p.x + size.width;
             let bottom = p.y + size.height;
             for &j in &lists[i] {
                 guard.step()?;
                 let other = nodes[j];
-                if overlaps.contains(&pair(graph, n, other))
-                    || except.nodes.binary_search(&other).is_ok()
-                {
+                if overlaps.contains(&pair(graph, n, other)) || marks.contains(other, generation) {
                     continue;
                 }
                 let (q, s) = geometry[j];
@@ -1417,6 +1470,88 @@ mod containment_tests {
     use crate::internal::owner_pointer_slices::SharedEdgeSlice;
     use crate::internal::owner_points::SharedOwnerPoint;
     use std::cell::Cell;
+
+    #[test]
+    fn exception_marks_preserve_vessel_identity_and_expire_between_rows() {
+        let mut marks = ExceptionMarks::new(2);
+        let member = PackingNodeRef::Node(NodeId(0));
+        let other_member = PackingNodeRef::Node(NodeId(1));
+        let outside_arena = PackingNodeRef::Node(NodeId(2));
+        let cluster = PackingNodeRef::Cluster(0);
+        let sequence = PackingNodeRef::Sequence(0);
+
+        assert!(marks.insert(member, 1));
+        assert!(marks.insert(outside_arena, 1));
+        assert!(marks.insert(cluster, 1));
+        assert!(!marks.insert(member, 1));
+        assert!(!marks.insert(cluster, 1));
+        assert!(marks.contains(member, 1));
+        assert!(marks.contains(outside_arena, 1));
+        assert!(marks.contains(cluster, 1));
+        assert!(!marks.contains(other_member, 1));
+        assert!(!marks.contains(sequence, 1));
+
+        marks.begin_row();
+        assert!(marks.insert(other_member, 2));
+        assert!(marks.insert(sequence, 2));
+        assert!(!marks.contains(member, 2));
+        assert!(!marks.contains(outside_arena, 2));
+        assert!(!marks.contains(cluster, 2));
+        assert!(marks.contains(other_member, 2));
+        assert!(marks.contains(sequence, 2));
+    }
+
+    #[test]
+    fn exception_walk_preserves_membership_and_work_limits() {
+        let input = crate::internal::graphjson::graphjson_to_graph(
+            br#"{
+                "nodes": [{"id":1},{"id":2},{"id":3},{"id":4}],
+                "edges": [],
+                "containers": {"0":[1,4],"1":[2],"2":[3]}
+            }"#,
+        )
+        .unwrap();
+        let graph = ArenaGraph::from_input(&input);
+        let outer = PackingNodeRef::Node(NodeId(0));
+        let inner = PackingNodeRef::Node(NodeId(1));
+        let child = PackingNodeRef::Node(NodeId(2));
+        let unrelated = PackingNodeRef::Node(NodeId(3));
+        let mut marks = ExceptionMarks::new(graph.nodes.len());
+        let mut scratch = ExceptionScratch::default();
+
+        for limit in 0..=6 {
+            let generation = limit as u32 + 1;
+            let mut legacy =
+                limits::WorkGuard::new(Some(&PackingContext), "exceptions", limit).unwrap();
+            let mut stable =
+                limits::WorkGuard::new(Some(&PackingContext), "exceptions", limit).unwrap();
+            let expected = exceptions(&graph, inner, &mut legacy);
+            let actual = collect_exceptions(
+                &graph,
+                inner,
+                &mut scratch,
+                &mut marks,
+                generation,
+                &mut stable,
+            );
+            assert_eq!(legacy.used(), stable.used());
+            match expected {
+                Ok(expected) => {
+                    actual.unwrap();
+                    assert_eq!(expected, BTreeSet::from([outer, child]));
+                    assert!(marks.contains(outer, generation));
+                    assert!(marks.contains(child, generation));
+                    assert!(!marks.contains(unrelated, generation));
+                }
+                Err(error) => {
+                    assert!(limit < 6);
+                    assert_eq!(actual.unwrap_err().to_string(), error.to_string());
+                    // A validation returns on failure and discards its scratch.
+                    scratch = ExceptionScratch::default();
+                }
+            }
+        }
+    }
 
     #[test]
     fn spacing_preserves_incident_snapshot_and_charges_before_validation() {

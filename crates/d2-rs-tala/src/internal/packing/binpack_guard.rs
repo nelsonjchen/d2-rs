@@ -77,6 +77,112 @@ impl Geometry {
         node.transaction_anchor_offset = self.anchor_offset;
         node.transaction_position_was_nil = self.was_nil;
     }
+    #[cfg(any(test, feature = "diagnostic-traces"))]
+    fn bits(&self) -> ([Option<[u64; 2]>; 2], [u64; 4], bool) {
+        let point_bits = |point: Point| [point.x.to_bits(), point.y.to_bits()];
+        (
+            [
+                self.position.map(point_bits),
+                self.anchor_offset.map(point_bits),
+            ],
+            [
+                self.rect.origin.x.to_bits(),
+                self.rect.origin.y.to_bits(),
+                self.rect.size.width.to_bits(),
+                self.rect.size.height.to_bits(),
+            ],
+            self.was_nil,
+        )
+    }
+}
+
+/// Retain the captured keys and child order while storing their geometry in one buffer.
+#[derive(Default)]
+struct PackingChildGeometry {
+    groups: Vec<(i64, std::ops::Range<usize>)>,
+    geometry: Vec<Geometry>,
+}
+
+impl PackingChildGeometry {
+    fn capture(&mut self, live: &BTreeMap<i64, Vec<ArenaNode>>) {
+        self.groups.reserve(live.len());
+        self.geometry.reserve(live.values().map(Vec::len).sum());
+        for (&key, children) in live {
+            let start = self.geometry.len();
+            self.geometry.extend(children.iter().map(Geometry::capture));
+            self.groups.push((key, start..self.geometry.len()));
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_PACKING_GEOMETRY") {
+            assert_eq!(self.groups.len(), live.len());
+            for ((key, range), (live_key, children)) in self.groups.iter().zip(live) {
+                assert_eq!(key, live_key);
+                assert!(
+                    self.geometry[range.clone()]
+                        .iter()
+                        .map(Geometry::bits)
+                        .eq(children.iter().map(|child| Geometry::capture(child).bits()))
+                );
+            }
+        }
+    }
+
+    fn restore(&self, live: &mut BTreeMap<i64, Vec<ArenaNode>>) {
+        for (key, range) in &self.groups {
+            if let Some(children) = live.get_mut(key) {
+                for (node, geometry) in children.iter_mut().zip(&self.geometry[range.clone()]) {
+                    geometry.restore(node);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.groups.clear();
+        self.geometry.clear();
+    }
+}
+
+#[derive(Default)]
+struct PackingProjectionGeometry {
+    containers: Vec<Geometry>,
+    children: PackingChildGeometry,
+    aggregates: PackingChildGeometry,
+}
+
+impl PackingProjectionGeometry {
+    fn capture(&mut self, graph: &ArenaGraph) {
+        self.containers.extend(
+            graph
+                .transaction_external_containers
+                .iter()
+                .map(Geometry::capture),
+        );
+        self.children
+            .capture(&graph.transaction_external_container_children);
+        self.aggregates
+            .capture(&graph.transaction_external_aggregate_children);
+    }
+
+    fn restore(&self, graph: &mut ArenaGraph) {
+        for (node, geometry) in graph
+            .transaction_external_containers
+            .iter_mut()
+            .zip(&self.containers)
+        {
+            geometry.restore(node);
+        }
+        self.children
+            .restore(&mut graph.transaction_external_container_children);
+        self.aggregates
+            .restore(&mut graph.transaction_external_aggregate_children);
+    }
+
+    fn clear(&mut self) {
+        self.containers.clear();
+        self.children.clear();
+        self.aggregates.clear();
+    }
 }
 
 struct PackingNodeGeometry {
@@ -85,12 +191,25 @@ struct PackingNodeGeometry {
     point_bound: bool,
 }
 
+#[derive(Default)]
+struct PackingCommitGeometry {
+    by_node: crate::internal::IdHashMap<PackingNodeRef, (Option<Point>, Size)>,
+    has_fixed: bool,
+}
+
+/// Storage returned by the completed group and filled by the next capture.
+#[derive(Default)]
+pub(super) struct PackingSnapshotBuffers {
+    nodes: Vec<PackingNodeGeometry>,
+    points: Vec<(NodeId, shared_topology::OwnerNodePointSnapshot)>,
+    order: Vec<NodeId>,
+    commit: PackingCommitGeometry,
+    projections: PackingProjectionGeometry,
+}
+
 pub(super) struct PackingState {
     nodes: Vec<PackingNodeGeometry>,
-    points: BTreeMap<NodeId, shared_topology::OwnerNodePointSnapshot>,
-    virtual_nodes: BTreeMap<PackingNodeRef, (Option<Point>, Option<Size>, Option<Point>)>,
-    commit_geometry: crate::internal::IdHashMap<PackingNodeRef, (Option<Point>, Size)>,
-    captured_has_fixed: bool,
+    points: Vec<(NodeId, shared_topology::OwnerNodePointSnapshot)>,
     edge_geometry: CapturedEdgeGeometry,
     clusters: Vec<(usize, ClusterArrangement, ClusterArrangement, f64)>,
     orientations: BTreeMap<NodeId, Orientation>,
@@ -100,37 +219,42 @@ pub(super) struct PackingState {
     members: Option<shared_topology::OwnerGeometryMembersSnapshot>,
     owner_clusters: Vec<(owner_groups::OwnerGroupId, String, String, f64)>,
     owner_trees: Vec<(owner_tree_map::OwnerTreeId, i64)>,
-    // These are additional coordinate views of the same compact-arena nodes,
-    // not copies of unrelated topology, caches or arbitrary graph fields.
-    external: Vec<Geometry>,
-    children: BTreeMap<i64, Vec<Geometry>>,
-    aggregates: BTreeMap<i64, Vec<Geometry>>,
+    projections: PackingProjectionGeometry,
     vessels: BTreeMap<usize, Point>,
     serialized_vessels: BTreeMap<i64, Point>,
     serialized_sizes: BTreeMap<i64, Size>,
 }
+
+fn restore_vessel_map<K: Ord + Copy, V: Copy>(live: &mut BTreeMap<K, V>, saved: &BTreeMap<K, V>) {
+    // Geometry changes often leave the vessel keys intact. Restore the
+    // captured values into the live slots and rebuild only on a key change.
+    if live.len() == saved.len() {
+        for ((live_key, live_value), (saved_key, saved_value)) in live.iter_mut().zip(saved) {
+            if live_key != saved_key {
+                live.clone_from(saved);
+                return;
+            }
+            *live_value = *saved_value;
+        }
+        return;
+    }
+    live.clone_from(saved);
+}
+
 impl PackingState {
-    fn record_value(&mut self, graph: &ArenaGraph, node: PackingNodeRef) {
+    fn record_value(
+        &mut self,
+        graph: &ArenaGraph,
+        node: PackingNodeRef,
+        commit: Option<&mut PackingCommitGeometry>,
+    ) {
         // transaction.go::recordNode freezes validation geometry at this
         // node's charged visit, before later Context.Err callbacks can mutate it.
         let PackingNodeRef::Node(id) = node else {
-            let (position, size, _) = graph.packing_bounds_geometry(node);
-            self.commit_geometry.insert(node, (position, size));
-            let id = graph.packing_ref_id(node);
-            let pending = match node {
-                PackingNodeRef::Cluster(index) => {
-                    graph.pending_cluster_vessel_positions.get(&index).copied()
-                }
-                _ => None,
-            };
-            self.virtual_nodes.insert(
-                node,
-                (
-                    graph.serialized_vessel_positions_by_tala.get(&id).copied(),
-                    graph.serialized_vessel_sizes_by_tala.get(&id).copied(),
-                    pending,
-                ),
-            );
+            if let Some(commit) = commit {
+                let (position, size, _) = graph.packing_bounds_geometry(node);
+                commit.by_node.insert(node, (position, size));
+            }
             return;
         };
         let live = &graph.nodes[id.0 as usize];
@@ -151,22 +275,33 @@ impl PackingState {
             let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
             assert_eq!(position.map(bits), graph.position(id).map(bits));
         }
-        self.commit_geometry
-            .insert(node, (position, geometry.rect.size));
-        self.captured_has_fixed |= live.fixed_top_left.is_some();
+        if let Some(commit) = commit {
+            commit.by_node.insert(node, (position, geometry.rect.size));
+            commit.has_fixed |= live.fixed_top_left.is_some();
+        }
         self.nodes.push(PackingNodeGeometry {
             node: id,
             geometry,
             point_bound: point.is_some(),
         });
         if let Some(point) = point {
-            self.points.insert(id, point);
+            self.points.push((id, point));
         }
     }
     pub(super) fn capture(
         graph: &ArenaGraph,
         guard: &mut limits::WorkGuard<'_>,
         capture_edge_routes: bool,
+    ) -> Result<Self, limits::Error> {
+        Self::capture_with_commit_geometry(graph, guard, capture_edge_routes, None, None)
+    }
+
+    fn capture_with_commit_geometry(
+        graph: &ArenaGraph,
+        guard: &mut limits::WorkGuard<'_>,
+        capture_edge_routes: bool,
+        mut commit: Option<&mut PackingCommitGeometry>,
+        mut buffers: Option<&mut PackingSnapshotBuffers>,
     ) -> Result<Self, limits::Error> {
         use gap_transaction_work::{GeometryCaptureEvent, GeometrySnapshotObject};
         let mut state: Option<Self> = None;
@@ -181,19 +316,33 @@ impl PackingState {
             &mut |graph, event| {
                 if let GeometryCaptureEvent::Begin = event {
                     let node_capacity = graph.node_order.len().min(graph.nodes.len());
-                    state = Some(Self {
-                        nodes: Vec::with_capacity(node_capacity),
-                        points: BTreeMap::new(),
-                        virtual_nodes: BTreeMap::new(),
-                        commit_geometry: crate::internal::IdHashMap::with_capacity_and_hasher(
-                            node_capacity,
-                            Default::default(),
-                        ),
-                        captured_has_fixed: false,
-                        edge_geometry: CapturedEdgeGeometry {
-                            edges: BTreeMap::new(),
-                            routes: BTreeMap::new(),
+                    if let Some(commit) = commit.as_deref_mut() {
+                        commit.by_node.reserve(node_capacity);
+                    }
+                    let (mut nodes, points, mut order, projections) = buffers.take().map_or_else(
+                        || {
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                PackingProjectionGeometry::default(),
+                            )
                         },
+                        |buffers| {
+                            (
+                                std::mem::take(&mut buffers.nodes),
+                                std::mem::take(&mut buffers.points),
+                                std::mem::take(&mut buffers.order),
+                                std::mem::take(&mut buffers.projections),
+                            )
+                        },
+                    );
+                    nodes.reserve_exact(node_capacity);
+                    order.clone_from(&graph.node_order);
+                    state = Some(Self {
+                        nodes,
+                        points,
+                        edge_geometry: CapturedEdgeGeometry::default(),
                         clusters: graph
                             .clusters
                             .iter()
@@ -205,14 +354,12 @@ impl PackingState {
                             .iter()
                             .map(|(&node, tree)| (node, tree.orientation))
                             .collect(),
-                        order: graph.node_order.clone(),
+                        order,
                         order_membership_valid: graph.node_order_membership_valid,
                         members: graph.geometry_members_snapshot(OwnerGraphId(0)).ok(),
                         owner_clusters: Vec::new(),
                         owner_trees: Vec::new(),
-                        external: Vec::new(),
-                        children: BTreeMap::new(),
-                        aggregates: BTreeMap::new(),
+                        projections,
                         vessels: graph.pending_cluster_vessel_positions.clone(),
                         serialized_vessels: graph.serialized_vessel_positions_by_tala.clone(),
                         serialized_sizes: graph.serialized_vessel_sizes_by_tala.clone(),
@@ -222,7 +369,7 @@ impl PackingState {
                 let state = state.as_mut().expect("packing capture preflight completed");
                 match event {
                     GeometryCaptureEvent::Node(object) => {
-                        state.record_value(graph, packing_node(object))
+                        state.record_value(graph, packing_node(object), commit.as_deref_mut())
                     }
                     GeometryCaptureEvent::Cluster(group) => {
                         let policy = graph
@@ -244,25 +391,7 @@ impl PackingState {
                             .orientation,
                     )),
                     GeometryCaptureEvent::End => {
-                        state.external = graph
-                            .transaction_external_containers
-                            .iter()
-                            .map(Geometry::capture)
-                            .collect();
-                        state.children = graph
-                            .transaction_external_container_children
-                            .iter()
-                            .map(|(&key, nodes)| {
-                                (key, nodes.iter().map(Geometry::capture).collect())
-                            })
-                            .collect();
-                        state.aggregates = graph
-                            .transaction_external_aggregate_children
-                            .iter()
-                            .map(|(&key, nodes)| {
-                                (key, nodes.iter().map(Geometry::capture).collect())
-                            })
-                            .collect();
+                        state.projections.capture(graph);
                     }
                     GeometryCaptureEvent::Begin => unreachable!(),
                 }
@@ -280,9 +409,27 @@ impl PackingState {
             false,
         )?;
         let mut state = state.expect("successful packing capture begins");
+        state.order_point_restores();
         state.edge_geometry = edge_geometry.expect("packing capture visits route phase");
         Ok(state)
     }
+
+    fn order_point_restores(&mut self) {
+        // The capture walk visits each node once. A context callback can change
+        // an aliased point between visits, so restore bindings in node-ID order.
+        self.points.sort_unstable_by_key(|(node, _)| *node);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_PACKING_GEOMETRY") {
+            let bound_nodes: BTreeSet<_> = self
+                .nodes
+                .iter()
+                .filter(|saved| saved.point_bound)
+                .map(|saved| saved.node)
+                .collect();
+            assert!(self.points.iter().map(|(node, _)| *node).eq(bound_nodes));
+        }
+    }
+
     pub(super) fn restore(&self, graph: &mut ArenaGraph) {
         // Release trial bindings before writing the saved inline geometry.
         let had_bound_points = graph.has_bound_points();
@@ -294,36 +441,10 @@ impl PackingState {
                 .geometry
                 .restore(&mut graph.nodes[saved.node.0 as usize]);
         }
-        // A context callback can change an aliased point between charged
-        // visits. Preserve the previous node-ID order for those writes.
-        for (&node, point) in &self.points {
+        for (node, point) in &self.points {
             graph
-                .restore_owner_node_point(node, point)
+                .restore_owner_node_point(*node, point)
                 .expect("packing retains node point ownership");
-        }
-        for (&node, &(position, size, pending)) in &self.virtual_nodes {
-            let id = graph.packing_ref_id(node);
-            if let Some(position) = position {
-                graph
-                    .serialized_vessel_positions_by_tala
-                    .insert(id, position);
-            } else {
-                graph.serialized_vessel_positions_by_tala.remove(&id);
-            }
-            if let Some(size) = size {
-                graph.serialized_vessel_sizes_by_tala.insert(id, size);
-            } else {
-                graph.serialized_vessel_sizes_by_tala.remove(&id);
-            }
-            if let PackingNodeRef::Cluster(index) = node {
-                if let Some(pending) = pending {
-                    graph
-                        .pending_cluster_vessel_positions
-                        .insert(index, pending);
-                } else {
-                    graph.pending_cluster_vessel_positions.remove(&index);
-                }
-            }
         }
         self.edge_geometry.restore(graph);
         for (index, arrangement, desired, padding) in &self.clusters {
@@ -354,41 +475,21 @@ impl PackingState {
         }
         if let Some(members) = &self.members {
             graph
-                .restore_geometry_members(members.clone())
+                .restore_geometry_members(members)
                 .expect("packing member rollback");
         }
         graph.node_order.clone_from(&self.order);
         graph.node_order_membership_valid = false;
-        for (node, geometry) in graph
-            .transaction_external_containers
-            .iter_mut()
-            .zip(&self.external)
-        {
-            geometry.restore(node);
-        }
-        for (key, values) in &self.children {
-            if let Some(nodes) = graph.transaction_external_container_children.get_mut(key) {
-                for (node, geometry) in nodes.iter_mut().zip(values) {
-                    geometry.restore(node);
-                }
-            }
-        }
-        for (key, values) in &self.aggregates {
-            if let Some(nodes) = graph.transaction_external_aggregate_children.get_mut(key) {
-                for (node, geometry) in nodes.iter_mut().zip(values) {
-                    geometry.restore(node);
-                }
-            }
-        }
-        graph
-            .pending_cluster_vessel_positions
-            .clone_from(&self.vessels);
-        graph
-            .serialized_vessel_positions_by_tala
-            .clone_from(&self.serialized_vessels);
-        graph
-            .serialized_vessel_sizes_by_tala
-            .clone_from(&self.serialized_sizes);
+        self.projections.restore(graph);
+        restore_vessel_map(&mut graph.pending_cluster_vessel_positions, &self.vessels);
+        restore_vessel_map(
+            &mut graph.serialized_vessel_positions_by_tala,
+            &self.serialized_vessels,
+        );
+        restore_vessel_map(
+            &mut graph.serialized_vessel_sizes_by_tala,
+            &self.serialized_sizes,
+        );
         // Every input of the membership index (Graph.Nodes, members and
         // group backlinks) is restored above. Rebuild it so later trials keep
         // the indexed lookups that the captured state had.
@@ -408,19 +509,41 @@ impl PackingTrialSnapshot {
         graph: &ArenaGraph,
         capture_edge_routes: bool,
         guard: &mut limits::WorkGuard<'_>,
+        buffers: &mut PackingSnapshotBuffers,
     ) -> Result<Self, limits::Error> {
         guard.finish()?;
         guard.finish()?;
-        Self::capture_refresh(graph, capture_edge_routes, guard)
+        Self::capture_refresh(graph, capture_edge_routes, guard, buffers)
     }
     fn capture_refresh(
         graph: &ArenaGraph,
         capture_edge_routes: bool,
         guard: &mut limits::WorkGuard<'_>,
+        buffers: &mut PackingSnapshotBuffers,
     ) -> Result<Self, limits::Error> {
-        let state = PackingState::capture(graph, guard, capture_edge_routes)?;
-        let commit = commit::CommitState::capture(graph, &state);
+        let mut geometry = std::mem::take(&mut buffers.commit);
+        let state = PackingState::capture_with_commit_geometry(
+            graph,
+            guard,
+            capture_edge_routes,
+            Some(&mut geometry),
+            Some(buffers),
+        )?;
+        let commit = commit::CommitState::capture(graph, geometry);
         Ok(Self { state, commit })
+    }
+    fn recycle_into(self, buffers: &mut PackingSnapshotBuffers) {
+        let Self { mut state, commit } = self;
+        state.nodes.clear();
+        state.points.clear();
+        state.projections.clear();
+        *buffers = PackingSnapshotBuffers {
+            nodes: state.nodes,
+            points: state.points,
+            order: state.order,
+            commit: commit.recycle_geometry(),
+            projections: state.projections,
+        };
     }
     pub(super) fn trial<'a>(&'a self, graph: &'a mut ArenaGraph) -> PackingTrial<'a> {
         PackingTrial {
@@ -980,36 +1103,35 @@ impl ArenaGraph {
     }
 }
 
-/// transaction_snapshot.go278-316: the routed geometry option. The caller
-/// retains the node geometry inventory and owns the enclosing Finish polls.
-pub(super) struct CapturedEdgeGeometry {
-    edges: BTreeMap<EdgeId, ArenaEdge>,
-    routes: BTreeMap<EdgeId, route_points::RouteSnapshot>,
+struct PackingEdgeGeometry {
+    id: EdgeId,
+    value: ArenaEdge,
+    route: route_points::RouteSnapshot,
 }
+
+/// The entries follow edge ID order, including when routes share a point.
+#[derive(Default)]
+struct CapturedEdgeGeometry(Vec<PackingEdgeGeometry>);
+
 impl CapturedEdgeGeometry {
-    pub(super) fn restore(&self, graph: &mut ArenaGraph) {
-        // Capture records every edge in both maps, so the route loop below
-        // replaces each header that restore_value would have set first.
-        for (&edge, saved) in &self.edges {
-            graph.edge_records[edge.0 as usize].restore_value_except_route(saved);
-        }
-        for (&edge, saved) in &self.routes {
-            graph.edge_records[edge.0 as usize]
-                .route
-                .replace(saved.restore());
+    fn restore(&self, graph: &mut ArenaGraph) {
+        for saved in &self.0 {
+            let edge = &mut graph.edge_records[saved.id.0 as usize];
+            edge.restore_value_except_route(&saved.value);
+            saved.route.restore_into(&edge.route);
         }
     }
 }
-pub(super) fn capture_edge_geometry(
+
+/// transaction_snapshot.go:278-316. The caller retains the node inventory
+/// and owns the enclosing Finish polls.
+fn capture_edge_geometry(
     graph: &ArenaGraph,
     nodes: &[PackingNodeRef],
     guard: &mut limits::WorkGuard<'_>,
     routed: bool,
 ) -> Result<CapturedEdgeGeometry, limits::Error> {
-    let mut captured = CapturedEdgeGeometry {
-        edges: BTreeMap::new(),
-        routes: BTreeMap::new(),
-    };
+    let mut captured = Vec::new();
     if routed {
         let mut edges = BTreeSet::new();
         let primary = graph
@@ -1038,6 +1160,7 @@ pub(super) fn capture_edge_geometry(
                 }
             }
         }
+        captured.reserve_exact(edges.len());
         for edge in edges {
             guard.step()?;
             let live = &graph.edge_records[edge.0 as usize];
@@ -1047,11 +1170,14 @@ pub(super) fn capture_edge_geometry(
             for _ in 0..live.route.capacity() {
                 guard.step()?;
             }
-            captured.routes.insert(edge, live.route.snapshot());
-            captured.edges.insert(edge, live.clone());
+            captured.push(PackingEdgeGeometry {
+                id: edge,
+                route: live.route.snapshot(),
+                value: live.clone(),
+            });
         }
     }
-    Ok(captured)
+    Ok(CapturedEdgeGeometry(captured))
 }
 
 #[cfg(test)]
@@ -1187,7 +1313,13 @@ mod tests {
         };
         let mut guard =
             limits::WorkGuard::new(Some(&context), "BinPack", MAX_BIN_PACK_WORK_UNITS).unwrap();
-        let saved = PackingTrialSnapshot::capture(&graph, false, &mut guard).unwrap();
+        let saved = PackingTrialSnapshot::capture(
+            &graph,
+            false,
+            &mut guard,
+            &mut PackingSnapshotBuffers::default(),
+        )
+        .unwrap();
         let node = NodeId(0);
         let point = graph.owner_node_point(node).unwrap();
         {
@@ -1209,6 +1341,108 @@ mod tests {
             trial.translate_owner_point(node, 55.0, 67.0);
         }
         assert_eq!(geometry(&graph), original);
+    }
+
+    #[test]
+    fn packing_group_recapture_reuses_storage_and_records_the_accepted_geometry() {
+        let mut graph = prepared();
+        graph.initialize_shared_topology();
+        let node = NodeId(0);
+        graph.materialize_owner_node_point(node).unwrap();
+        let mut child = graph.nodes[1].clone();
+        child.rect.size.width = -0.0;
+        graph.transaction_external_containers.push(child.clone());
+        graph
+            .transaction_external_container_children
+            .insert(2, vec![child.clone()]);
+        graph
+            .transaction_external_aggregate_children
+            .insert(3, vec![child.clone()]);
+        let context = PollContext {
+            polls: Cell::new(0),
+            cancel_at: 0,
+            deadline: false,
+        };
+        let mut guard =
+            limits::WorkGuard::new(Some(&context), "BinPack", MAX_BIN_PACK_WORK_UNITS).unwrap();
+        let mut buffers = PackingSnapshotBuffers::default();
+        let first =
+            PackingGeometryTransaction::capture(&graph, false, &mut guard, &mut buffers).unwrap();
+        let first_snapshot = first.snapshot();
+        let nodes = first_snapshot.state.nodes.as_ptr();
+        let order = first_snapshot.state.order.as_ptr();
+        let projected = &first_snapshot.state.projections;
+        let containers = projected.containers.as_ptr();
+        let children = projected.children.geometry.as_ptr();
+        let aggregates = projected.aggregates.geometry.as_ptr();
+        {
+            let mut trial = first_snapshot.trial(&mut graph);
+            trial.translate_owner_point(node, 10.0, 20.0);
+            trial.accept();
+        }
+        drop(first_snapshot);
+        first.recycle_snapshot(&mut buffers);
+        assert!(buffers.points.is_empty());
+        assert!(buffers.commit.by_node.is_empty());
+
+        graph.release_materialized_owner_node_point(node);
+        let accepted = graph.position(node);
+        // Change the projected child key and the saved bits for the next group.
+        graph.transaction_external_container_children.clear();
+        child.position = None;
+        child.transaction_position_was_nil = true;
+        let accepted_child = Geometry::capture(&child).bits();
+        graph
+            .transaction_external_container_children
+            .insert(4, vec![child.clone()]);
+        let next =
+            PackingGeometryTransaction::capture(&graph, false, &mut guard, &mut buffers).unwrap();
+        let next_snapshot = next.snapshot();
+        assert_eq!(next_snapshot.state.nodes.as_ptr(), nodes);
+        assert_eq!(next_snapshot.state.order.as_ptr(), order);
+        let projected = &next_snapshot.state.projections;
+        assert_eq!(projected.containers.as_ptr(), containers);
+        assert_eq!(projected.children.geometry.as_ptr(), children);
+        assert_eq!(projected.aggregates.geometry.as_ptr(), aggregates);
+        {
+            let mut trial = next_snapshot.trial(&mut graph);
+            trial.translate_owner_point(node, 30.0, 40.0);
+            trial.transaction_external_containers[0].rect.size.width = 41.0;
+            trial
+                .transaction_external_container_children
+                .get_mut(&4)
+                .unwrap()[0]
+                .rect
+                .size
+                .width = 42.0;
+            let mut new_child = child.clone();
+            new_child.rect.size.width = 43.0;
+            trial
+                .transaction_external_container_children
+                .get_mut(&4)
+                .unwrap()
+                .push(new_child);
+            trial.transaction_external_aggregate_children.remove(&3);
+        }
+        assert_eq!(graph.position(node), accepted);
+        assert!(graph.owner_node_point(node).is_err());
+        assert_eq!(
+            graph.transaction_external_containers[0]
+                .rect
+                .size
+                .width
+                .to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        let children = &graph.transaction_external_container_children[&4];
+        assert_eq!(Geometry::capture(&children[0]).bits(), accepted_child);
+        assert_eq!(children[1].rect.size.width, 43.0);
+        assert!(
+            !graph
+                .transaction_external_container_children
+                .contains_key(&2)
+        );
+        assert!(graph.transaction_external_aggregate_children.is_empty());
     }
 
     #[test]
@@ -1238,6 +1472,56 @@ mod tests {
     }
 
     #[test]
+    fn packing_rollback_restores_vessel_keys_and_value_bits() {
+        let mut graph = prepared();
+        graph.initialize_shared_topology();
+        let origin = Point { x: -0.0, y: 1.0 };
+        let size = Size {
+            width: -0.0,
+            height: 2.0,
+        };
+        graph.pending_cluster_vessel_positions.insert(0, origin);
+        graph.serialized_vessel_positions_by_tala.insert(1, origin);
+        graph.serialized_vessel_positions_by_tala.insert(2, origin);
+        graph.serialized_vessel_sizes_by_tala.insert(1, size);
+
+        let context = PackingContext;
+        let mut guard =
+            limits::WorkGuard::new(Some(&context), "BinPack", MAX_BIN_PACK_WORK_UNITS).unwrap();
+        let saved = PackingState::capture(&graph, &mut guard, false).unwrap();
+        let moved = Point { x: 0.0, y: 5.0 };
+        graph.pending_cluster_vessel_positions.insert(0, moved);
+        graph.serialized_vessel_positions_by_tala.insert(1, moved);
+        graph.serialized_vessel_positions_by_tala.remove(&2);
+        graph.serialized_vessel_positions_by_tala.insert(3, moved);
+        graph.serialized_vessel_sizes_by_tala.clear();
+
+        saved.restore(&mut graph);
+
+        assert_eq!(graph.pending_cluster_vessel_positions, saved.vessels);
+        assert_eq!(
+            graph.serialized_vessel_positions_by_tala,
+            saved.serialized_vessels
+        );
+        assert_eq!(
+            graph.serialized_vessel_sizes_by_tala,
+            saved.serialized_sizes
+        );
+        assert_eq!(
+            graph.pending_cluster_vessel_positions[&0].x.to_bits(),
+            origin.x.to_bits()
+        );
+        assert_eq!(
+            graph.serialized_vessel_positions_by_tala[&1].x.to_bits(),
+            origin.x.to_bits()
+        );
+        assert_eq!(
+            graph.serialized_vessel_sizes_by_tala[&1].width.to_bits(),
+            size.width.to_bits()
+        );
+    }
+
+    #[test]
     fn rollback_of_aliases_keeps_node_id_order_when_capture_order_differs() {
         let mut graph = prepared();
         graph.initialize_shared_topology();
@@ -1249,18 +1533,22 @@ mod tests {
         let mut guard =
             limits::WorkGuard::new(Some(&context), "BinPack", MAX_BIN_PACK_WORK_UNITS).unwrap();
         let mut saved = PackingState::capture(&graph, &mut guard, false).unwrap();
+        let mut commit = PackingCommitGeometry::default();
         saved.nodes.clear();
         graph.bind_owner_node_point(higher, point.clone()).unwrap();
-        saved.record_value(&graph, PackingNodeRef::Node(higher));
+        saved.record_value(&graph, PackingNodeRef::Node(higher), Some(&mut commit));
         // Simulate a context callback between the two charged visits.
-        graph
-            .write_owner_point(&point, Point { x: 21.0, y: 34.0 })
-            .unwrap();
+        let moved = Point { x: 21.0, y: 34.0 };
+        graph.write_owner_point(&point, moved).unwrap();
         graph.bind_owner_node_point(lower, point.clone()).unwrap();
-        saved.record_value(&graph, PackingNodeRef::Node(lower));
+        saved.record_value(&graph, PackingNodeRef::Node(lower), Some(&mut commit));
+        saved.order_point_restores();
+        let commit = commit::CommitState::capture(&graph, commit);
 
         saved.restore(&mut graph);
 
+        assert_eq!(commit.original_point(higher), Some(original));
+        assert_eq!(commit.original_point(lower), Some(moved));
         assert_eq!(graph.position(lower), Some(original));
         assert_eq!(graph.position(higher), Some(original));
         assert!(
@@ -1321,6 +1609,14 @@ mod tests {
         let with_tail_work = guard.used();
         graph
             .write_owner_point(&hidden, Point { x: 90.0, y: 91.0 })
+            .unwrap();
+        saved.restore(&mut graph);
+        assert_eq!(hidden.get(), Some(Point { x: 30.0, y: 40.0 }));
+
+        let nil = graph.allocate_owner_node_point(None);
+        graph.write_owner_route_slot(&route, 4, &nil).unwrap();
+        graph
+            .write_owner_point(&hidden, Point { x: 80.0, y: 81.0 })
             .unwrap();
         let empty = graph.allocate_owner_route_header(&[], 0, false).unwrap();
         graph.bind_owner_edge_route(EdgeId(0), empty).unwrap();

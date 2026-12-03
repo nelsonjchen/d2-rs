@@ -35,11 +35,13 @@ impl<'op> PackingGeometryTransaction<'op> {
         graph: &ArenaGraph,
         capture_edge_routes: bool,
         guard: &mut limits::WorkGuard<'_>,
+        buffers: &mut PackingSnapshotBuffers,
     ) -> Result<Self, limits::Error> {
-        Self::capture_with_options(
+        Self::capture_with_buffers(
             graph,
             GeometryTransactionOptions::packing(capture_edge_routes),
             guard,
+            buffers,
         )
     }
     pub(in crate::internal) fn capture_with_options(
@@ -47,7 +49,21 @@ impl<'op> PackingGeometryTransaction<'op> {
         options: GeometryTransactionOptions,
         guard: &mut limits::WorkGuard<'_>,
     ) -> Result<Self, limits::Error> {
-        let prior = PackingTrialSnapshot::capture(graph, options.affect_edge_routes, guard)?;
+        Self::capture_with_buffers(
+            graph,
+            options,
+            guard,
+            &mut PackingSnapshotBuffers::default(),
+        )
+    }
+    fn capture_with_buffers(
+        graph: &ArenaGraph,
+        options: GeometryTransactionOptions,
+        guard: &mut limits::WorkGuard<'_>,
+        buffers: &mut PackingSnapshotBuffers,
+    ) -> Result<Self, limits::Error> {
+        let prior =
+            PackingTrialSnapshot::capture(graph, options.affect_edge_routes, guard, buffers)?;
         let overlaps = graph.transaction_overlap_snapshot_checked(guard)?;
         guard.finish()?;
         Ok(Self {
@@ -65,6 +81,11 @@ impl<'op> PackingGeometryTransaction<'op> {
     }
     pub(in crate::internal) fn overlaps(&self) -> (&Pairs, &Pairs) {
         (&self.overlaps.0, &self.overlaps.1)
+    }
+    pub(in crate::internal) fn recycle_snapshot(self, buffers: &mut PackingSnapshotBuffers) {
+        if let Some(prior) = Rc::into_inner(self.prior) {
+            prior.into_inner().recycle_into(buffers);
+        }
     }
     pub(in crate::internal) fn operations(&self) -> PackingOperations<'op> {
         self.operations.clone()
@@ -95,6 +116,7 @@ impl<'op> PackingGeometryTransaction<'op> {
             graph,
             self.options.affect_edge_routes,
             guard,
+            &mut PackingSnapshotBuffers::default(),
         ) {
             Ok(updated) => updated,
             Err(error) => {

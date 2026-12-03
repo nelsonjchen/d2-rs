@@ -808,6 +808,7 @@ pub(super) struct OwnerGeometryMembersSnapshot {
     field: OwnerGraphNodesField,
     header: OwnerMemberHeader,
     visible: Vec<Option<NodeId>>,
+    largest_node: Option<NodeId>,
 }
 
 impl OwnerGeometryMembersSnapshot {
@@ -3084,36 +3085,64 @@ impl ArenaGraph {
         receiver: OwnerGraphId,
     ) -> Result<OwnerGeometryMembersSnapshot, OwnerTopologyError> {
         let header = self.owner_graph_member_header(receiver)?;
+        let mut largest_node = None;
+        let visible = header
+            .slice
+            .borrowed_slot_readers()
+            .readers()
+            .map(|slot| slot.get())
+            .inspect(|&node| largest_node = largest_node.max(node))
+            .collect();
         Ok(OwnerGeometryMembersSnapshot {
             receiver,
             field: self.retain_owner_graph_nodes_field(receiver)?,
-            visible: header.visible_slots(),
             header,
+            visible,
+            largest_node,
         })
     }
 
     pub(super) fn restore_geometry_members(
         &mut self,
-        saved: OwnerGeometryMembersSnapshot,
+        saved: &OwnerGeometryMembersSnapshot,
     ) -> Result<(), OwnerTopologyError> {
         self.validate_owner_member_header(&saved.header)?;
         let field = self.retain_owner_graph_nodes_field(saved.receiver)?;
         if !field.same_field(&saved.field) {
             return Err(OwnerTopologyError::ForeignMemberScope);
         }
-        for &node in saved.visible.iter().flatten() {
-            self.require_topology_node(node)?;
+        // Membership handles are dense arena indices. On malformed input,
+        // keep reporting the first missing handle in slice order.
+        if saved
+            .largest_node
+            .is_some_and(|node| node.0 as usize >= self.nodes.len())
+        {
+            for &node in saved.visible.iter().flatten() {
+                self.require_topology_node(node)?;
+            }
         }
-        // transaction.go1412 copies original length only. Spare-capacity writes
-        // and longer held aliases must retain their live tail slots.
-        for (index, node) in saved.visible.into_iter().enumerate() {
-            saved
-                .header
-                .slice
-                .write_capacity_slot(index, node)
-                .map_err(|error| OwnerTopologyError::ContainerSlice(error.to_string()))?;
+        // Transaction.Rollback copies the original length only. Spare-capacity
+        // writes and longer held aliases must retain their live tail slots.
+        let backing = &saved.header.slice;
+        if !backing
+            .borrowed_slot_readers()
+            .readers()
+            .map(|slot| slot.get())
+            .eq(saved.visible.iter().copied())
+        {
+            for (index, node) in saved.visible.iter().copied().enumerate() {
+                backing
+                    .write_capacity_slot(index, node)
+                    .map_err(|error| OwnerTopologyError::ContainerSlice(error.to_string()))?;
+            }
         }
-        saved.field.replace(saved.header.slice);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE")
+            || crate::internal::trace_env_enabled("D2RS_VERIFY_PACKING_GEOMETRY")
+        {
+            assert_eq!(backing.visible_slots(), saved.visible);
+        }
+        saved.field.replace(backing.clone());
         Ok(())
     }
 
@@ -6364,6 +6393,47 @@ mod live_node_graph_field_tests {
 #[cfg(test)]
 mod live_graph_nodes_field_tests {
     use super::*;
+    #[test]
+    fn geometry_rollback_reattaches_unchanged_members_and_repairs_only_visible_slots() {
+        let mut input = Graph::default();
+        for name in ["a", "b", "c"] {
+            input.add_node(crate::Node::new(
+                name,
+                Size {
+                    width: 20.0,
+                    height: 30.0,
+                },
+            ));
+        }
+        let mut graph = ArenaGraph::from_input(&input);
+        graph.initialize_shared_topology();
+        let receiver = OwnerGraphId(0);
+        let header = graph
+            .allocate_owner_member_header(&[Some(NodeId(0)), None], 3)
+            .unwrap();
+        graph
+            .set_owner_graph_member_header(receiver, header)
+            .unwrap();
+        let field = graph.retain_owner_graph_nodes_field(receiver).unwrap();
+        let original = field.header();
+        let snapshot = graph.geometry_members_snapshot(receiver).unwrap();
+
+        field.replace(SharedNodeSlice::nil());
+        graph.restore_geometry_members(&snapshot).unwrap();
+        assert!(field.header().same_header(&original));
+        assert_eq!(field.visible_slots(), [Some(NodeId(0)), None]);
+
+        original.write_capacity_slot(1, Some(NodeId(1))).unwrap();
+        original.write_capacity_slot(2, Some(NodeId(2))).unwrap();
+        field.replace(SharedNodeSlice::nil());
+        graph.restore_geometry_members(&snapshot).unwrap();
+        assert!(field.header().same_header(&original));
+        assert_eq!(
+            original.capacity_slots(),
+            [Some(NodeId(0)), None, Some(NodeId(2))]
+        );
+    }
+
     #[test]
     fn member_field_replacement_keeps_ranges_and_rollback_repairs_original_aliases() {
         let mut input = Graph::default();

@@ -193,7 +193,17 @@ impl ArenaGraph {
         if let Some(value) = snapshot.value {
             snapshot.header.point.as_ref().unwrap().set(value);
         }
-        self.bind_owner_node_point(node, snapshot.header.clone())
+        self.require_topology_node(node)?;
+        self.trial_geometry_writes.record_node(node);
+        // Equality here compares allocations and distinguishes an unbound slot
+        // from a bound nil. Restore the saved value even if the binding survived.
+        if self.shared_topology.points.get(&node) != Some(&snapshot.header.point) {
+            self.shared_topology
+                .points
+                .insert(node, snapshot.header.point.clone());
+        }
+        self.nodes.edit_position(node, |record| record.position = None);
+        Ok(())
     }
     #[cfg(any(test, feature = "diagnostic-traces"))]
     pub(super) fn owner_bound_point_address(&self, node: NodeId) -> Option<Option<usize>> {

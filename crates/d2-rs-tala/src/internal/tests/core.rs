@@ -1445,6 +1445,52 @@ fn projected_sync_nested_pads_cluster_container_member_children() {
 }
 
 #[test]
+fn projected_cluster_resize_publishes_sizes_before_a_nil_vessel_skips_arrangement() {
+    let mut input = Graph::default();
+    let vessel = input.add_node(node("vessel", 10.0, 10.0));
+    let first = input.add_node(node("first", 90.0, 65.0));
+    let second = input.add_node(node("second", 70.0, 85.0));
+    let mut arena = ArenaGraph::from_input(&input);
+    let vessel_tala_id = arena.nodes[vessel.0 as usize].tala_id;
+    let first_position = Point { x: 5.0, y: 7.0 };
+    arena.set_position(first, first_position);
+    arena.transaction_external_aggregate_children.insert(
+        vessel_tala_id,
+        vec![
+            arena.nodes[first.0 as usize].clone(),
+            arena.nodes[second.0 as usize].clone(),
+        ],
+    );
+    arena.transaction_external_cluster_layouts.insert(
+        vessel_tala_id,
+        ExternalClusterLayout {
+            arrangement: ClusterArrangement::Row,
+            padding: 20.0,
+            fixed_size: false,
+        },
+    );
+
+    arena.sync_external_cluster(vessel_tala_id);
+
+    assert_eq!(arena.position(vessel), None);
+    assert_eq!(arena.nodes[vessel.0 as usize].rect.size.width, 200.0);
+    assert_eq!(arena.nodes[vessel.0 as usize].rect.size.height, 85.0);
+    for (member, position) in arena.transaction_external_aggregate_children[&vessel_tala_id]
+        .iter()
+        .zip([Some(first_position), None])
+    {
+        assert_eq!(member.position, position);
+        assert_eq!(
+            member.rect.size,
+            Size {
+                width: 90.0,
+                height: 85.0
+            }
+        );
+    }
+}
+
+#[test]
 fn projected_cluster_arrange_preserves_nil_member_through_anchor_materialization() {
     const VESSEL_TALA_ID: i64 = 1_543_039_099_823_358_511;
     const MEMBER_TALA_ID: i64 = 1_788_937_150;
@@ -1533,6 +1579,53 @@ fn projected_cluster_arrange_preserves_nil_member_through_anchor_materialization
         Some(Point { x: 753.0, y: 159.0 }),
         "outer shared-pointer copyback must preserve both recovered deltas"
     );
+}
+
+#[test]
+fn projected_subtree_translation_follows_both_child_maps() {
+    let mut input = Graph::default();
+    let outer = input.add_node(node("outer", 10.0, 10.0));
+    let vessel = input.add_node(node("vessel", 10.0, 10.0));
+    let member = input.add_node(node("member", 10.0, 10.0));
+    let leaf = input.add_node(node("leaf", 10.0, 10.0));
+    let mut arena = ArenaGraph::from_input(&input);
+    let [outer_id, vessel_id, member_id, leaf_id] =
+        [outer, vessel, member, leaf].map(|node| arena.nodes[node.0 as usize].tala_id);
+    let start = Point { x: 10.0, y: 20.0 };
+    for node in [outer, vessel, member, leaf] {
+        arena.set_position(node, start);
+    }
+    let mut leaf_alias = arena.nodes[leaf.0 as usize].clone();
+    leaf_alias.position = None;
+    leaf_alias.transaction_anchor_tala_id = Some(member_id);
+    leaf_alias.transaction_anchor_offset = Some(start);
+    arena.transaction_external_container_children.insert(
+        outer_id,
+        vec![arena.nodes[vessel.0 as usize].clone()],
+    );
+    arena.transaction_external_aggregate_children.insert(
+        vessel_id,
+        vec![
+            arena.nodes[member.0 as usize].clone(),
+            arena.nodes[leaf.0 as usize].clone(),
+        ],
+    );
+    arena
+        .transaction_external_container_children
+        .insert(member_id, vec![leaf_alias]);
+
+    arena.translate_projected_subtrees(&[outer_id], Point { x: 3.0, y: -2.0 });
+
+    let target = Some(Point { x: 13.0, y: 18.0 });
+    for node in [outer, vessel, member, leaf] {
+        assert_eq!(arena.nodes[node.0 as usize].position, target);
+    }
+    let aggregate_leaf = &arena.transaction_external_aggregate_children[&vessel_id][1];
+    assert_eq!(aggregate_leaf.tala_id, leaf_id);
+    assert_eq!(aggregate_leaf.position, target);
+    let detached_leaf = &arena.transaction_external_container_children[&member_id][0];
+    assert_eq!(detached_leaf.position, None);
+    assert_eq!(detached_leaf.transaction_anchor_offset, Some(start));
 }
 
 #[test]

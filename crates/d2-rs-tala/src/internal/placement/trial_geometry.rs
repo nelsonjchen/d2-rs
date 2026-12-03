@@ -597,7 +597,7 @@ impl ArenaGraph {
             self.set_owner_tree_orientation(tree, orientation)
                 .expect("geometry Tree rollback");
         }
-        if let Some(members) = snapshot.members {
+        if let Some(members) = &snapshot.members {
             self.restore_geometry_members(members)
                 .expect("geometry member rollback");
         }
@@ -706,7 +706,7 @@ impl ArenaGraph {
                 .expect("geometry Tree rollback");
         }
         if let Some(members) = &snapshot.members {
-            self.restore_geometry_members(members.clone())
+            self.restore_geometry_members(members)
                 .expect("geometry member rollback");
         }
         if self.node_order != snapshot.legacy_node_order {

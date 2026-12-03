@@ -61,6 +61,118 @@ fn go_round(value: f64) -> f64 {
     }
 }
 
+struct ExternalClusterMove {
+    tala_id: i64,
+    old_position: Option<Point>,
+    target: Point,
+    is_container: bool,
+    position_was_nil: bool,
+}
+
+fn external_cluster_moves(
+    members: &[ArenaNode],
+    layout: ExternalClusterLayout,
+    equalized_size: Option<Size>,
+    vessel: Size,
+    vessel_top_left: Point,
+) -> Vec<ExternalClusterMove> {
+    let mut targets = Vec::with_capacity(members.len());
+    match layout.arrangement {
+        ClusterArrangement::Row => {
+            let center = vessel_top_left.y + vessel.height / 2.0;
+            let mut position = vessel_top_left.x;
+            for member in members {
+                let size = equalized_size.unwrap_or(member.rect.size);
+                let point = if let Some(old_position) = member.position {
+                    Point {
+                        x: position,
+                        // ArrangeClusterNodes moves existing pointers by
+                        // a rounded delta. This differs from rounding the
+                        // absolute target at half-pixel centers because
+                        // Go's math.Round is applied to the displacement.
+                        y: old_position.y + go_round(center - (old_position.y + size.height / 2.0)),
+                    }
+                } else {
+                    Point {
+                        x: position,
+                        y: (center - size.height / 2.0).round(),
+                    }
+                };
+                targets.push(ExternalClusterMove {
+                    tala_id: member.tala_id,
+                    old_position: member.position,
+                    target: point,
+                    is_container: member.is_container,
+                    position_was_nil: member.transaction_position_was_nil,
+                });
+                position += size.width + layout.padding;
+            }
+        }
+        ClusterArrangement::Column => {
+            let center = vessel_top_left.x + vessel.width / 2.0;
+            let mut position = vessel_top_left.y;
+            for member in members {
+                let size = equalized_size.unwrap_or(member.rect.size);
+                let point = if let Some(old_position) = member.position {
+                    Point {
+                        x: old_position.x + go_round(center - (old_position.x + size.width / 2.0)),
+                        y: position,
+                    }
+                } else {
+                    Point {
+                        x: (center - size.width / 2.0).round(),
+                        y: position,
+                    }
+                };
+                targets.push(ExternalClusterMove {
+                    tala_id: member.tala_id,
+                    old_position: member.position,
+                    target: point,
+                    is_container: member.is_container,
+                    position_was_nil: member.transaction_position_was_nil,
+                });
+                position += size.height + layout.padding;
+            }
+        }
+    }
+    targets
+}
+
+#[cfg(feature = "diagnostic-traces")]
+#[cold]
+fn verify_external_cluster_moves(
+    mut mirror: Vec<ArenaNode>,
+    layout: ExternalClusterLayout,
+    equalized_size: Option<Size>,
+    vessel: Size,
+    vessel_top_left: Option<Point>,
+    moves: &[ExternalClusterMove],
+) {
+    if let Some(size) = equalized_size {
+        for member in &mut mirror {
+            member.rect.size = size;
+        }
+    }
+    let expected = vessel_top_left
+        .map(|position| external_cluster_moves(&mirror, layout, None, vessel, position))
+        .unwrap_or_default();
+    let point_bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+    assert_eq!(moves.len(), expected.len());
+    for (actual, expected) in moves.iter().zip(expected) {
+        assert_eq!(actual.tala_id, expected.tala_id);
+        assert_eq!(
+            actual.old_position.map(point_bits),
+            expected.old_position.map(point_bits)
+        );
+        assert_eq!(point_bits(actual.target), point_bits(expected.target));
+        assert_eq!(actual.is_container, expected.is_container);
+        assert_eq!(actual.position_was_nil, expected.position_was_nil);
+    }
+    for _ in &mirror {
+        crate::internal::call_counts::count!(ExternalClusterMemberVerified);
+    }
+}
+
 fn cluster_precision_compare(left: f64, right: f64) -> Ordering {
     if (left - right).abs() < CLUSTER_PRECISION {
         Ordering::Equal
@@ -3846,16 +3958,16 @@ impl ArenaGraph {
                     .collect::<Vec<_>>()
             );
         }
-        let Some(mut members) = self
+        let Some(members) = self
             .transaction_external_aggregate_children
             .get(&vessel_tala_id)
-            .cloned()
+            .filter(|members| !members.is_empty())
         else {
             return;
         };
-        if members.is_empty() {
-            return;
-        }
+        #[cfg(feature = "diagnostic-traces")]
+        let mirror =
+            crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE").then(|| members.clone());
         // Cluster.sync begins with Cluster.Resize. Non-fixed clusters publish
         // the maximum width and height to every retained member pointer before
         // computing the temporary vessel dimensions.
@@ -3867,12 +3979,14 @@ impl ArenaGraph {
             });
         // Every member publication and the vessel's below form one ordered
         // batch: nothing between them reads the projected sizes.
-        let mut size_updates = Vec::with_capacity(members.len() + 1);
-        if !layout.fixed_size {
-            for member in &mut members {
-                member.rect.size = maximum;
-                size_updates.push((member.tala_id, maximum));
-            }
+        let equalized_size = (!layout.fixed_size).then_some(maximum);
+        let mut size_updates = Vec::with_capacity(if layout.fixed_size {
+            1
+        } else {
+            members.len() + 1
+        });
+        if let Some(size) = equalized_size {
+            size_updates.extend(members.iter().map(|member| (member.tala_id, size)));
         }
         let count = members.len() as f64;
         let gaps = layout.padding * (count - 1.0).max(0.0);
@@ -3890,16 +4004,18 @@ impl ArenaGraph {
         // temporary vessel. FixedSize gates only the member equalization
         // above; it does not preserve the vessel's previous dimensions.
         size_updates.push((vessel_tala_id, vessel));
-        self.set_projected_node_sizes(&size_updates);
-
-        // Cluster.sync always runs Resize first. ArrangeClusterNodes alone
-        // returns for a nil TopLeft. Resolve the distinct vessel pointer from
-        // the current Graph.Nodes slice or any retained container/aggregate
-        // alias only after publishing all Resize mutations.
-        let Some(vessel_top_left) = self.projected_node_position_by_tala(vessel_tala_id) else {
-            return;
-        };
-        if crate::internal::trace_env_enabled("TALA_TRACE_SYNC_EXTERNAL_DETAIL") {
+        // Resize changes sizes only. Capture the ordered moves from the
+        // retained members while borrowing their boxes, then publish Resize
+        // before applying any move. A nil vessel still receives its new size.
+        let vessel_top_left = self.projected_node_position_by_tala(vessel_tala_id);
+        let targets = vessel_top_left
+            .map(|position| {
+                external_cluster_moves(members, layout, equalized_size, vessel, position)
+            })
+            .unwrap_or_default();
+        if let Some(vessel_top_left) = vessel_top_left
+            && crate::internal::trace_env_enabled("TALA_TRACE_SYNC_EXTERNAL_DETAIL")
+        {
             eprintln!(
                 "SYNC_EXTERNAL_DETAIL_RUST before vessel={} pos={:?} members={:?}",
                 vessel_tala_id,
@@ -3910,70 +4026,29 @@ impl ArenaGraph {
                     .collect::<Vec<_>>()
             );
         }
-        let mut targets = Vec::with_capacity(members.len());
-        match layout.arrangement {
-            ClusterArrangement::Row => {
-                let center = vessel_top_left.y + vessel.height / 2.0;
-                let mut position = vessel_top_left.x;
-                for member in &members {
-                    let point = if let Some(old_position) = member.position {
-                        Point {
-                            x: position,
-                            // ArrangeClusterNodes moves existing pointers by
-                            // a rounded delta. This differs from rounding the
-                            // absolute target at half-pixel centers because
-                            // Go's math.Round is applied to the displacement.
-                            y: old_position.y
-                                + go_round(
-                                    center - (old_position.y + member.rect.size.height / 2.0),
-                                ),
-                        }
-                    } else {
-                        Point {
-                            x: position,
-                            y: (center - member.rect.size.height / 2.0).round(),
-                        }
-                    };
-                    targets.push((
-                        member.tala_id,
-                        member.position,
-                        point,
-                        member.is_container,
-                        member.transaction_position_was_nil,
-                    ));
-                    position += member.rect.size.width + layout.padding;
-                }
-            }
-            ClusterArrangement::Column => {
-                let center = vessel_top_left.x + vessel.width / 2.0;
-                let mut position = vessel_top_left.y;
-                for member in &members {
-                    let point = if let Some(old_position) = member.position {
-                        Point {
-                            x: old_position.x
-                                + go_round(
-                                    center - (old_position.x + member.rect.size.width / 2.0),
-                                ),
-                            y: position,
-                        }
-                    } else {
-                        Point {
-                            x: (center - member.rect.size.width / 2.0).round(),
-                            y: position,
-                        }
-                    };
-                    targets.push((
-                        member.tala_id,
-                        member.position,
-                        point,
-                        member.is_container,
-                        member.transaction_position_was_nil,
-                    ));
-                    position += member.rect.size.height + layout.padding;
-                }
-            }
+        self.set_projected_node_sizes(&size_updates);
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(mirror) = mirror {
+            verify_external_cluster_moves(
+                mirror,
+                layout,
+                equalized_size,
+                vessel,
+                self.projected_node_position_by_tala(vessel_tala_id),
+                &targets,
+            );
         }
-        for (member_tala_id, old_position, target, is_container, position_was_nil) in targets {
+        if vessel_top_left.is_none() {
+            return;
+        }
+        for ExternalClusterMove {
+            tala_id: member_tala_id,
+            old_position,
+            target,
+            is_container,
+            position_was_nil,
+        } in targets
+        {
             if position_was_nil {
                 self.set_projected_node_position(member_tala_id, target);
                 if is_container {

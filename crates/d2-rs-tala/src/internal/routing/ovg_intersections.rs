@@ -7,6 +7,8 @@ use super::ovg_ports::{PortBuild, PortList};
 use super::route_search_guard::OvgBuildBudget;
 use super::{ArenaGraph, NodeId, Point, Rect};
 use crate::internal::owner_groups::OwnerGroupKind::{Cluster, Sequence};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::internal::snapshot::{routing_helper_scope, routing_parallelism, seed_parallelism};
 use d2_rs_core::stable_sort::StableSort;
 use std::collections::{BTreeMap, BTreeSet};
 pub(super) type Budget<'a, 'b> = &'a OvgBuildBudget<'b>;
@@ -418,6 +420,8 @@ impl PortBuild {
         if let Some(results) =
             evaluate_candidates_parallel(x_order, y_order, &rows, &view.parts(), &column)
         {
+            let added = results.iter().map(|result| (result & 1) as usize).sum();
+            self.reserve_intersection_nodes(added);
             for (i, &x) in x_order.iter().enumerate() {
                 for (j, &y) in y_order.iter().enumerate() {
                     let result = results[i * y_order.len() + j];
@@ -488,13 +492,11 @@ where
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     // Retain Go's 20,000-candidate cutoff and eight-participant cap
     // (ovg_fastpath.go:335–370), with the seed worker evaluating columns too.
-    let limit = crate::internal::snapshot::seed_parallelism()
-        .min(8)
-        .min(x_order.len());
+    let limit = seed_parallelism().min(8).min(x_order.len());
     if limit <= 1 || x_order.len().saturating_mul(y_order.len()) < parallel_candidate_threshold() {
         return None;
     }
-    let workers = limit.min(rayon::current_num_threads());
+    let workers = limit.min(routing_parallelism());
     if workers <= 1 {
         return None;
     }
@@ -525,7 +527,7 @@ where
             panicked.store(true, Ordering::Relaxed);
         }
     };
-    rayon::in_place_scope(|scope| {
+    routing_helper_scope(|scope| {
         for _ in 1..workers {
             scope.spawn(|_| work());
         }
@@ -1347,7 +1349,7 @@ mod tests {
         }
         assert_eq!(failures, 9, "every limit case fails part-way");
         #[cfg(not(target_arch = "wasm32"))]
-        if rayon::current_num_threads() > 1 {
+        if routing_parallelism() > 1 {
             assert!(
                 TEST_PARALLEL.with(std::cell::Cell::get).1 > 0,
                 "a parallel sweep ran"

@@ -423,11 +423,12 @@ fn refit_container_bad_state(
             .iter()
             .enumerate()
             .any(|(i, _)| graph.packing_vessel(true, i) == node);
-    let mut exceptions = if container || is_vessel {
-        refit_descendants_checked(graph, node, guard)?
-    } else {
-        Vec::new()
-    };
+    let walk = &mut pass.walk;
+    walk.exceptions.clear();
+    if container || is_vessel {
+        walk.collect_descendants(graph, node, guard)?;
+    }
+    let exceptions = &mut walk.exceptions;
     if graph.packing_raw_container(node).is_some()
         || raw_group(graph, node, OwnerGroupKind::Cluster)
         || raw_group(graph, node, OwnerGroupKind::Sequence)
@@ -457,7 +458,7 @@ fn refit_container_bad_state(
     let right = point.x + size.width;
     let bottom = point.y + size.height;
     let mut except = RefitNodeSet::new(graph);
-    for exception in exceptions {
+    for &exception in exceptions.iter() {
         guard.step()?;
         except.insert(exception);
     }
@@ -536,6 +537,7 @@ struct RefitMember {
 struct RefitPass {
     members: Vec<RefitMember>,
     fixed_origins: Vec<(NodeId, Option<Point>)>,
+    walk: RefitWalkScratch,
 }
 
 impl RefitPass {
@@ -589,6 +591,7 @@ impl RefitPass {
         Self {
             members,
             fixed_origins,
+            walk: RefitWalkScratch::default(),
         }
     }
 }
@@ -628,7 +631,7 @@ impl RefitNodeSet {
 
 // Preserve packing's current concrete/virtual member projection and snapshot
 // each complete child list before charging work, just as the generic walk does.
-// The buffer is local to this read-only walk; nothing is cached across calls.
+// The walk reuses capacity across checks and reads the current child lists.
 fn refit_descendant_children(
     graph: &ArenaGraph,
     node: PackingNodeRef,
@@ -687,35 +690,42 @@ fn refit_descendant_children(
     }
 }
 
-fn refit_descendants_checked(
-    graph: &ArenaGraph,
-    root: PackingNodeRef,
-    guard: &mut limits::WorkGuard<'_>,
-) -> Result<Vec<PackingNodeRef>, limits::Error> {
-    let mut seen = RefitNodeSet::new(graph);
-    seen.insert(root);
-    let mut stack = Vec::new();
-    let mut children = Vec::new();
-    let mut result = Vec::new();
-    refit_descendant_children(graph, root, &mut children);
-    for &child in &children {
-        guard.step()?;
-        stack.push(child);
-    }
-    while let Some(node) = stack.pop() {
-        guard.step()?;
-        if !seen.insert(node) {
-            continue;
-        }
-        result.push(node);
-        refit_descendant_children(graph, node, &mut children);
-        for &child in &children {
+#[derive(Default)]
+struct RefitWalkScratch {
+    stack: Vec<PackingNodeRef>,
+    children: Vec<PackingNodeRef>,
+    exceptions: Vec<PackingNodeRef>,
+}
+
+impl RefitWalkScratch {
+    fn collect_descendants(
+        &mut self,
+        graph: &ArenaGraph,
+        root: PackingNodeRef,
+        guard: &mut limits::WorkGuard<'_>,
+    ) -> Result<(), limits::Error> {
+        let mut seen = RefitNodeSet::new(graph);
+        seen.insert(root);
+        self.stack.clear();
+        refit_descendant_children(graph, root, &mut self.children);
+        for &child in &self.children {
             guard.step()?;
-            stack.push(child);
+            self.stack.push(child);
         }
+        while let Some(node) = self.stack.pop() {
+            guard.step()?;
+            if !seen.insert(node) {
+                continue;
+            }
+            self.exceptions.push(node);
+            refit_descendant_children(graph, node, &mut self.children);
+            for &child in &self.children {
+                guard.step()?;
+                self.stack.push(child);
+            }
+        }
+        guard.finish()
     }
-    guard.finish()?;
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -769,8 +779,11 @@ mod refit_walk_tests {
             }
         }
         let mut guard = limits::WorkGuard::new(Some(&Background), "RefitWalkTest", 100).unwrap();
+        let mut walk = RefitWalkScratch::default();
+        walk.collect_descendants(&graph, PackingNodeRef::Node(NodeId(0)), &mut guard)
+            .unwrap();
         assert_eq!(
-            refit_descendants_checked(&graph, PackingNodeRef::Node(NodeId(0)), &mut guard).unwrap(),
+            walk.exceptions,
             vec![
                 PackingNodeRef::Node(NodeId(1)),
                 PackingNodeRef::Node(NodeId(3)),
@@ -778,6 +791,19 @@ mod refit_walk_tests {
             ]
         );
         assert_eq!(guard.used(), 10);
+
+        walk.exceptions.clear();
+        walk.collect_descendants(&graph, PackingNodeRef::Node(NodeId(1)), &mut guard)
+            .unwrap();
+        assert_eq!(
+            walk.exceptions,
+            [
+                PackingNodeRef::Node(NodeId(3)),
+                PackingNodeRef::Node(NodeId(0)),
+                PackingNodeRef::Node(NodeId(2)),
+            ]
+        );
+        assert_eq!(guard.used(), 20);
     }
 }
 

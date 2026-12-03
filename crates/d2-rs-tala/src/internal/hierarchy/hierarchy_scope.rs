@@ -14,6 +14,200 @@ use super::node_near_map::NodeNearMap;
 use super::owner_groups::OwnerGroupKind;
 use super::*;
 
+/// Box state read when publishing the changes from an induced `Graph.direct`.
+/// Go mutates the same child pointers in place. Keep the old boxes for
+/// comparison without copying the node's adjacency, labels or other metadata.
+struct DirectExternalNode {
+    tala_id: i64,
+    source: Option<NodeId>,
+    geometry: OwnerNodeGeometry,
+}
+
+impl DirectExternalNode {
+    fn capture(nodes: &[ArenaNode]) -> Vec<Self> {
+        #[cfg(feature = "diagnostic-traces")]
+        let eager =
+            crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE").then(|| nodes.to_vec());
+        let captured = nodes
+            .iter()
+            .map(|node| Self {
+                tala_id: node.tala_id,
+                source: node.owner_geometry_source,
+                geometry: OwnerNodeGeometry::from_node(node),
+            })
+            .collect::<Vec<_>>();
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(eager) = eager {
+            for (value, node) in captured.iter().zip(eager) {
+                crate::internal::call_counts::count!(DirectExternalBoxVerified);
+                assert_eq!(value.tala_id, node.tala_id);
+                assert_eq!(value.source, node.owner_geometry_source);
+                let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+                assert_eq!(value.geometry.position.map(bits), node.position.map(bits));
+                assert_eq!(bits(value.geometry.rect.origin), bits(node.rect.origin));
+                assert_eq!(
+                    value.geometry.rect.size.width.to_bits(),
+                    node.rect.size.width.to_bits()
+                );
+                assert_eq!(
+                    value.geometry.rect.size.height.to_bits(),
+                    node.rect.size.height.to_bits()
+                );
+            }
+        }
+        captured
+    }
+
+    fn capture_children(children: &BTreeMap<i64, Vec<ArenaNode>>) -> BTreeMap<i64, Vec<Self>> {
+        children
+            .iter()
+            .map(|(&parent, children)| (parent, Self::capture(children)))
+            .collect()
+    }
+
+    fn box_changed<'a>(node: &ArenaNode, before: impl IntoIterator<Item = &'a Self>) -> bool {
+        before
+            .into_iter()
+            .find(|previous| previous.tala_id == node.tala_id)
+            .is_none_or(|previous| previous.geometry != OwnerNodeGeometry::from_node(node))
+    }
+
+    fn owner_geometry(&self) -> Option<(NodeId, OwnerNodeGeometry)> {
+        self.source.map(|source| (source, self.geometry))
+    }
+}
+
+struct DirectExternalBaseline<'a> {
+    containers: &'a [DirectExternalNode],
+    children: &'a BTreeMap<i64, Vec<DirectExternalNode>>,
+    aggregates: &'a BTreeMap<i64, Vec<DirectExternalNode>>,
+}
+
+/// The retained inventories exposed to copyback. Direct placement selects
+/// whole child slices when any member changed in that component's frame.
+struct InducedExternalGeometry<'a> {
+    graph: &'a ArenaGraph,
+    baseline: Option<DirectExternalBaseline<'a>>,
+}
+
+impl<'a> InducedExternalGeometry<'a> {
+    fn containers(&self) -> impl Iterator<Item = &'a ArenaNode> + Clone {
+        self.graph
+            .transaction_external_containers
+            .iter()
+            .filter(|node| {
+                self.baseline
+                    .as_ref()
+                    .is_none_or(|before| DirectExternalNode::box_changed(node, before.containers))
+            })
+    }
+
+    fn children(&self) -> impl Iterator<Item = (i64, &'a [ArenaNode])> + Clone {
+        Self::child_lists(
+            &self.graph.transaction_external_container_children,
+            self.baseline.as_ref().map(|before| before.children),
+        )
+    }
+
+    fn aggregates(&self) -> impl Iterator<Item = (i64, &'a [ArenaNode])> + Clone {
+        Self::child_lists(
+            &self.graph.transaction_external_aggregate_children,
+            self.baseline.as_ref().map(|before| before.aggregates),
+        )
+    }
+
+    fn child_lists(
+        children: &'a BTreeMap<i64, Vec<ArenaNode>>,
+        baseline: Option<&'a BTreeMap<i64, Vec<DirectExternalNode>>>,
+    ) -> impl Iterator<Item = (i64, &'a [ArenaNode])> + Clone {
+        children.iter().filter_map(move |(&parent, children)| {
+            baseline
+                .is_none_or(|baseline| {
+                    let before = baseline.get(&parent);
+                    children.iter().any(|child| {
+                        DirectExternalNode::box_changed(child, before.into_iter().flatten())
+                    })
+                })
+                .then_some((parent, children.as_slice()))
+        })
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_direct_selection(&self) {
+        let baseline = self.baseline.as_ref().expect("direct placement baseline");
+        let changed = |node: &ArenaNode, before: &[DirectExternalNode]| {
+            before
+                .iter()
+                .find(|previous| previous.tala_id == node.tala_id)
+                .is_none_or(|previous| previous.geometry != OwnerNodeGeometry::from_node(node))
+        };
+        let copyback_fields = |node: &ArenaNode| {
+            let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+            (
+                node.tala_id,
+                node.is_container,
+                node.position.map(bits),
+                bits(node.rect.origin),
+                node.rect.size.width.to_bits(),
+                node.rect.size.height.to_bits(),
+            )
+        };
+        let containers = self
+            .graph
+            .transaction_external_containers
+            .iter()
+            .filter(|node| changed(node, baseline.containers))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            self.containers()
+                .map(copyback_fields)
+                .eq(containers.iter().map(copyback_fields))
+        );
+        let verify_children =
+            |all: &BTreeMap<i64, Vec<ArenaNode>>,
+             before: &BTreeMap<i64, Vec<DirectExternalNode>>,
+             actual: &mut dyn Iterator<Item = (i64, &'a [ArenaNode])>| {
+                let eager = all
+                    .iter()
+                    .filter(|(parent, children)| {
+                        let before = before.get(parent).map_or(&[][..], Vec::as_slice);
+                        children.iter().any(|child| changed(child, before))
+                    })
+                    .map(|(&parent, children)| (parent, children.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                for (parent, children) in eager {
+                    let (actual_parent, actual_children) =
+                        actual.next().expect("missing borrowed child list");
+                    assert_eq!(parent, actual_parent);
+                    assert!(
+                        actual_children
+                            .iter()
+                            .map(copyback_fields)
+                            .eq(children.iter().map(copyback_fields))
+                    );
+                    for _ in children {
+                        crate::internal::call_counts::count!(DirectExternalCopybackVerified);
+                    }
+                }
+                assert!(actual.next().is_none(), "unexpected borrowed child list");
+            };
+        verify_children(
+            &self.graph.transaction_external_container_children,
+            baseline.children,
+            &mut self.children(),
+        );
+        verify_children(
+            &self.graph.transaction_external_aggregate_children,
+            baseline.aggregates,
+            &mut self.aggregates(),
+        );
+        for _ in containers {
+            crate::internal::call_counts::count!(DirectExternalCopybackVerified);
+        }
+    }
+}
+
 struct DetachedPlacementNears(Vec<(NodeNearMap, NodeId)>);
 
 impl DetachedPlacementNears {
@@ -322,6 +516,82 @@ mod owner_initialization_publication_tests {
             assert_eq!(owner.position(node), retained.get());
             assert_eq!(owner.nodes[node.0 as usize].position, retained.get());
         }
+    }
+
+    #[test]
+    fn direct_copyback_borrows_all_children_of_a_changed_list() {
+        let mut input = Graph::default();
+        let [moved, nil_child, unrelated] = ["moved", "nil", "unrelated"].map(|name| {
+            input.add_node(crate::Node::new(
+                name,
+                Size {
+                    width: 70.0,
+                    height: 30.0,
+                },
+            ))
+        });
+        let mut owner = ArenaGraph::from_input(&input);
+        let owner_position = Point { x: 90.0, y: 90.0 };
+        for node in [moved, nil_child, unrelated] {
+            owner.set_position(node, owner_position);
+        }
+        owner.transaction_external_container_children.insert(
+            1001,
+            vec![
+                owner.nodes[moved.0 as usize].clone(),
+                owner.nodes[nil_child.0 as usize].clone(),
+            ],
+        );
+        owner
+            .transaction_external_container_children
+            .insert(1002, vec![owner.nodes[unrelated.0 as usize].clone()]);
+
+        let mut placed = ArenaGraph::from_input(&Graph::default());
+        placed.transaction_external_container_children =
+            owner.transaction_external_container_children.clone();
+        placed
+            .transaction_external_container_children
+            .get_mut(&1001)
+            .unwrap()[1]
+            .position = None;
+        let unrelated_alias = &mut placed
+            .transaction_external_container_children
+            .get_mut(&1002)
+            .unwrap()[0];
+        unrelated_alias.position = Some(Point { x: 10.0, y: 10.0 });
+        let before =
+            DirectExternalNode::capture_children(&placed.transaction_external_container_children);
+        let moved_position = Point { x: 60.0, y: 60.0 };
+        let moved_alias = &mut placed
+            .transaction_external_container_children
+            .get_mut(&1001)
+            .unwrap()[0];
+        moved_alias.position = Some(moved_position);
+        moved_alias.rect.origin = moved_position;
+
+        let geometry = InducedExternalGeometry {
+            graph: &placed,
+            baseline: Some(DirectExternalBaseline {
+                containers: &[],
+                children: &before,
+                aggregates: &BTreeMap::new(),
+            }),
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        geometry.verify_direct_selection();
+        Pipeline::publish_induced_external_geometry_from(&mut owner, &geometry);
+
+        assert_eq!(owner.position(moved), Some(moved_position));
+        assert_eq!(owner.position(nil_child), Some(owner_position));
+        assert_eq!(
+            owner.transaction_external_container_children[&1001][1].position,
+            None
+        );
+        assert_eq!(owner.position(unrelated), Some(owner_position));
+        assert_eq!(
+            owner.transaction_external_container_children[&1002][0].position,
+            Some(owner_position)
+        );
     }
 
     #[test]
@@ -1000,6 +1270,84 @@ mod owner_initialization_publication_tests {
         assert_eq!(pipeline.graph.edge_records[second.0 as usize].to, peer);
         assert!(original_nears.same_allocation(&pipeline.graph.nodes[a.0 as usize].nears));
         assert!(pipeline.graph.nodes[peer.0 as usize].nears.contains(&a));
+    }
+
+    #[test]
+    fn owner_frame_prepares_bindings_before_projecting_retained_boxes() {
+        let mut input = Graph::default();
+        let container = input.add_node(crate::Node::new("container", Size::default()));
+        let [first, second] = ["first", "second"].map(|name| {
+            let mut child = crate::Node::new(
+                name,
+                Size {
+                    width: 30.0,
+                    height: 20.0,
+                },
+            );
+            child.parent = Some(container);
+            input.add_node(child)
+        });
+        let outside = input.add_node(crate::Node::new(
+            "outside",
+            Size {
+                width: 30.0,
+                height: 20.0,
+            },
+        ));
+        let edge = input.add_edge(crate::Edge {
+            source: first,
+            target: outside,
+        });
+        let mut pipeline = Pipeline::new_untraced(&input, 1, false, true);
+        pipeline.graph.clusters.push(ClusterState {
+            members: vec![first, second],
+            arrangement: ClusterArrangement::Row,
+            desired_arrangement: ClusterArrangement::Row,
+            padding: 10.0,
+            vessel_tala_id: 10001,
+            fixed_size: true,
+        });
+        for member in [first, second] {
+            pipeline.graph.nodes[member.0 as usize].cluster = Some(0);
+        }
+        pipeline.graph.rebuild_active_aggregate_node_order();
+        let materialized = BTreeSet::new();
+        let root = Some(container);
+        let frame = pipeline
+            .build_placement_scope_owner_frame(root, &materialized)
+            .unwrap();
+        assert!(frame.transaction_external_container_children.is_empty());
+        assert!(frame.transaction_external_aggregate_children.is_empty());
+        assert!(frame.transaction_external_cluster_layouts.is_empty());
+
+        let prepared = pipeline
+            .prepare_placement_owner_frame(root, &materialized)
+            .unwrap()
+            .unwrap();
+        let vessel = pipeline
+            .graph
+            .topology_vessel_node(TopologyVessel::Cluster(0))
+            .unwrap();
+        assert!(![first, second].contains(&vessel));
+        assert_eq!(pipeline.graph.edge_records[edge.0 as usize].from, vessel);
+        let placement = pipeline
+            .refresh_prepared_placement_scope(root, &materialized, &prepared)
+            .unwrap();
+        let container_tala_id = pipeline.graph.nodes[container.0 as usize].tala_id;
+        assert!(
+            placement
+                .transaction_external_container_children
+                .contains_key(&container_tala_id)
+        );
+        assert_eq!(
+            placement.transaction_external_aggregate_children[&10001].len(),
+            2
+        );
+        assert!(
+            placement
+                .transaction_external_cluster_layouts
+                .contains_key(&10001)
+        );
     }
 
     #[test]
@@ -3140,15 +3488,15 @@ impl Pipeline {
         self.prepare_placement_scope_with(root, materialized, false)
     }
 
-    /// `prepare_placement_scope_after` for a caller that keeps only the
-    /// prepared owner frame. The returned placement lacks the carriers that
-    /// `build_placement_scope_owner_frame` omits.
+    /// Prepare the shared owner entities before recursing into child scopes.
     pub(super) fn prepare_placement_owner_frame(
         &mut self,
         root: Option<NodeId>,
         materialized: &BTreeSet<Option<NodeId>>,
-    ) -> Result<Option<(PlacementScope, Option<PreparedOwnerScope>)>, crate::LayoutError> {
-        self.prepare_placement_scope_with(root, materialized, true)
+    ) -> Result<Option<PreparedOwnerScope>, crate::LayoutError> {
+        Ok(self
+            .prepare_placement_scope_with(root, materialized, true)?
+            .and_then(|(_, owner)| owner))
     }
 
     fn prepare_placement_scope_with(
@@ -3920,14 +4268,10 @@ impl Pipeline {
         self.build_placement_scope_graph_with_order(scope, materialized_parent_scopes, None, false)
     }
 
-    /// The scope graph as `prepare_placement_scope_after` reads it when the
-    /// caller drops the returned placement: group scopes and recursive owner
-    /// frames. Preparation reads only the node, edge and tree mappings, the
-    /// scoring metadata, the abduction records and the input graph. It never
-    /// reads the `Transaction.Commit` carrier (`projected_transaction_nodes`)
-    /// or the diagnostic hierarchy copy (`trace_container_children`), and the
-    /// builder computes neither before its last use of anything else, so both
-    /// stay empty here.
+    /// Build the bindings for group discovery and recursive owner frames.
+    /// Go's `placeNodes` shares the owner maps before descending and uses the
+    /// updated containers after recursion. Only the later placement build
+    /// needs detached transaction geometry and the optimizer's node count.
     fn build_placement_scope_owner_frame(
         &self,
         scope: Option<NodeId>,
@@ -3939,17 +4283,33 @@ impl Pipeline {
             None,
             true,
         );
-        if crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW") {
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE")
+            || crate::internal::trace_env_enabled("D2RS_VERIFY_PERF_ARROW")
+        {
             let full = self.build_placement_scope_graph_after(scope, materialized_parent_scopes);
             let cleared = full.map(|mut full| {
+                for _ in full.transaction_external_containers.iter().chain(
+                    full.transaction_external_container_children
+                        .values()
+                        .chain(full.transaction_external_aggregate_children.values())
+                        .flatten(),
+                ) {
+                    crate::internal::call_counts::count!(OwnerFrameExternalNodeOmitted);
+                }
+                full.transaction_external_containers.clear();
+                full.transaction_external_container_children.clear();
+                full.transaction_external_aggregate_children.clear();
+                full.transaction_external_cluster_layouts.clear();
                 full.projected_transaction_nodes = Arc::default();
                 full.trace_container_children = Default::default();
+                full.owning_graph_node_count = 0;
                 full
             });
             assert_eq!(
                 format!("{placement:?}"),
                 format!("{cleared:?}"),
-                "perf-arrow: owner-frame placement scope differs from the full builder"
+                "owner-frame placement scope differs from the full builder"
             );
         }
         placement
@@ -6752,9 +7112,12 @@ impl Pipeline {
         // that are absent from the temporary graph's Nodes slice. Project
         // those non-active keys too so committed Rust transactions preserve
         // the same shared-container side effects.
-        let transaction_external_containers = self
-            .graph
-            .nodes
+        let external_source_nodes = if owner_frame_only {
+            &[]
+        } else {
+            self.graph.nodes.as_slice()
+        };
+        let transaction_external_containers = external_source_nodes
             .iter()
             // Graph.CopyEntitiesFrom retains every source container pointer in
             // the temporary graph's Containers map, including the scope
@@ -6878,9 +7241,7 @@ impl Pipeline {
                     .collect::<Vec<_>>()
             );
         }
-        let transaction_external_container_children: BTreeMap<i64, Vec<ArenaNode>> = self
-            .graph
-            .nodes
+        let transaction_external_container_children = external_source_nodes
             .iter()
             // SplitSubgraphs shares the complete Containers map, including a
             // container whose TopLeft is still nil. InitializeNodes may place
@@ -6978,7 +7339,7 @@ impl Pipeline {
                 }
                 (!children.is_empty()).then_some((container.tala_id, children))
             })
-            .collect();
+            .collect::<BTreeMap<i64, Vec<ArenaNode>>>();
         let mut transaction_external_aggregate_children: BTreeMap<i64, Vec<ArenaNode>> =
             BTreeMap::new();
         let mut transaction_external_cluster_layouts =
@@ -7000,8 +7361,17 @@ impl Pipeline {
             }
             false
         };
-        let mut transaction_aggregates = aggregate_by_owner.values().copied().collect::<Vec<_>>();
-        for (sequence_index, sequence) in self.graph.sequences.iter().enumerate() {
+        let mut transaction_aggregates = if owner_frame_only {
+            Vec::new()
+        } else {
+            aggregate_by_owner.values().copied().collect()
+        };
+        let (sequences, clusters): (&[SequenceState], &[ClusterState]) = if owner_frame_only {
+            (&[], &[])
+        } else {
+            (&self.graph.sequences, &self.graph.clusters)
+        };
+        for (sequence_index, sequence) in sequences.iter().enumerate() {
             let Some(&owner) = sequence.members.first() else {
                 continue;
             };
@@ -7019,7 +7389,7 @@ impl Pipeline {
                 }
             }
         }
-        for (cluster_index, cluster) in self.graph.clusters.iter().enumerate() {
+        for (cluster_index, cluster) in clusters.iter().enumerate() {
             let Some(&owner) = cluster.members.first() else {
                 continue;
             };
@@ -7501,7 +7871,9 @@ impl Pipeline {
                 .filter(|cluster| self.graph.cluster_is_active(cluster))
                 .map(|cluster| cluster.vessel_tala_id),
         );
-        let mut owning_graph_node_count = scope
+        let mut owning_graph_node_count = (!owner_frame_only)
+            .then_some(scope)
+            .flatten()
             .and_then(|owner| {
                 let owner_tala_id = self.graph.nodes[owner.0 as usize].tala_id;
                 transaction_external_container_children
@@ -7509,7 +7881,7 @@ impl Pipeline {
                     .map(Vec::len)
             })
             .filter(|count| *count > 0)
-            .unwrap_or(self.graph.nodes.len());
+            .unwrap_or_default();
         // Go's recursive placeNodes receives the owning graph, whose Nodes
         // slice still contains every descendant of a container. The Rust
         // placement projection may expose only one direct carrier and keep
@@ -7517,7 +7889,7 @@ impl Pipeline {
         // incorrectly takes the singleton fast path. Reconstruct the source
         // subtree cardinality from durable TALA identities before deciding
         // whether ordinary placement passes run.
-        if let Some(owner) = scope {
+        if !owner_frame_only && let Some(owner) = scope {
             let owner_tala_id = self.graph.nodes[owner.0 as usize].tala_id;
             let subtree_count = source_tala_ids
                 .iter()
@@ -7549,12 +7921,14 @@ impl Pipeline {
         // `Graph.Nodes` slice, but the owning Go graph still counts those
         // direct children when deciding whether to run its placement passes.
         // Include the auxiliary tree nodes in that lifecycle count.
-        owning_graph_node_count = owning_graph_node_count.max(
-            self.graph
-                .nodes
-                .len()
-                .saturating_add(tree_auxiliary_nodes.len()),
-        );
+        if !owner_frame_only {
+            owning_graph_node_count = owning_graph_node_count.max(
+                self.graph
+                    .nodes
+                    .len()
+                    .saturating_add(tree_auxiliary_nodes.len()),
+            );
+        }
         let mut restored_endpoint_order = Vec::new();
         for abduction in &sized_edge_abductions {
             let original_edge = abduction.source_edge;
@@ -8049,14 +8423,26 @@ impl Pipeline {
 
     #[cfg_attr(feature = "diagnostic-traces", track_caller)]
     pub(super) fn publish_induced_external_geometry(owner: &mut ArenaGraph, placed: &ArenaGraph) {
+        let geometry = InducedExternalGeometry {
+            graph: placed,
+            baseline: None,
+        };
+        Self::publish_induced_external_geometry_from(owner, &geometry);
+    }
+
+    #[cfg_attr(feature = "diagnostic-traces", track_caller)]
+    fn publish_induced_external_geometry_from(
+        owner: &mut ArenaGraph,
+        geometry: &InducedExternalGeometry<'_>,
+    ) {
+        let placed = geometry.graph;
         let trace_aggregate_copyback =
             crate::internal::trace_env_value("TALA_TRACE_AGG_COPYBACK_TARGET")
                 .and_then(|target| target.parse::<i64>().ok());
         if let Some(target) = trace_aggregate_copyback
-            && (placed
-                .transaction_external_aggregate_children
-                .values()
-                .flatten()
+            && (geometry
+                .aggregates()
+                .flat_map(|(_, children)| children)
                 .any(|node| node.tala_id == target)
                 || owner
                     .transaction_external_aggregate_children
@@ -8064,33 +8450,37 @@ impl Pipeline {
                     .flatten()
                     .any(|node| node.tala_id == target))
         {
-            let compact = |graph: &ArenaGraph| {
+            let owner_geometry = InducedExternalGeometry {
+                graph: owner,
+                baseline: None,
+            };
+            let compact = |geometry: &InducedExternalGeometry<'_>| {
                 let mut rows = Vec::new();
-                for (vessel, children) in &graph.transaction_external_aggregate_children {
+                for (vessel, children) in geometry.aggregates() {
                     for child in children {
                         if child.tala_id == target {
-                            rows.push((*vessel, child.position, child.rect.size));
+                            rows.push((vessel, child.position, child.rect.size));
                         }
                     }
                 }
                 rows
             };
-            let nested_frame = |graph: &ArenaGraph| {
+            let nested_frame = |geometry: &InducedExternalGeometry<'_>| {
+                let graph = geometry.graph;
                 (
                     graph
                         .nodes
                         .iter()
                         .find(|node| node.tala_id == 3677471320)
                         .map(|node| node.position),
-                    graph
-                        .transaction_external_containers
-                        .iter()
+                    geometry
+                        .containers()
                         .find(|node| node.tala_id == 3677471320)
                         .map(|node| node.position),
-                    graph
-                        .transaction_external_container_children
-                        .get(&3677471320)
-                        .map(|children| {
+                    geometry
+                        .children()
+                        .find(|(parent, _)| *parent == 3677471320)
+                        .map(|(_, children)| {
                             children
                                 .iter()
                                 .map(|node| (node.tala_id, node.position))
@@ -8123,7 +8513,7 @@ impl Pipeline {
                     .find(|node| node.tala_id == target)
                     .map(|node| node.position),
                 member_state(owner),
-                compact(owner),
+                compact(&owner_geometry),
                 owner
                     .transaction_external_aggregate_children
                     .iter()
@@ -8137,28 +8527,26 @@ impl Pipeline {
                         .find(|node| node.tala_id == target)
                         .map(|child| (*parent, child.position)))
                     .collect::<Vec<_>>(),
-                nested_frame(owner),
+                nested_frame(&owner_geometry),
                 placed
                     .nodes
                     .iter()
                     .find(|node| node.tala_id == target)
                     .map(|node| node.position),
                 member_state(placed),
-                compact(placed),
-                placed
-                    .transaction_external_aggregate_children
-                    .iter()
-                    .map(|(v, c)| (*v, c.iter().map(|n| n.tala_id).collect::<Vec<_>>()))
+                compact(geometry),
+                geometry
+                    .aggregates()
+                    .map(|(v, c)| (v, c.iter().map(|n| n.tala_id).collect::<Vec<_>>()))
                     .collect::<Vec<_>>(),
-                placed
-                    .transaction_external_container_children
-                    .iter()
+                geometry
+                    .children()
                     .filter_map(|(parent, children)| children
                         .iter()
                         .find(|node| node.tala_id == target)
-                        .map(|child| (*parent, child.position)))
+                        .map(|child| (parent, child.position)))
                     .collect::<Vec<_>>(),
-                nested_frame(placed),
+                nested_frame(geometry),
             );
         }
         let trace_target_copyback = crate::internal::trace_env_value("TALA_TRACE_COPYBACK_TARGET")
@@ -8166,11 +8554,11 @@ impl Pipeline {
                 target == "all" || target.parse::<i64>().ok() == Some(3471367806)
             });
         if trace_target_copyback {
-            let compact = |graph: &ArenaGraph| {
-                graph
-                    .transaction_external_container_children
-                    .get(&4254926550)
-                    .map(|children| {
+            let compact = |geometry: &InducedExternalGeometry<'_>| {
+                geometry
+                    .children()
+                    .find(|(parent, _)| *parent == 4254926550)
+                    .map(|(_, children)| {
                         children
                             .iter()
                             .map(|child| (child.tala_id, child.position))
@@ -8184,40 +8572,44 @@ impl Pipeline {
                     .iter()
                     .map(|node| node.tala_id)
                     .collect::<Vec<_>>(),
-                compact(owner),
+                compact(&InducedExternalGeometry {
+                    graph: owner,
+                    baseline: None
+                }),
                 placed
                     .nodes
                     .iter()
                     .map(|node| node.tala_id)
                     .collect::<Vec<_>>(),
-                compact(placed),
+                compact(geometry),
             );
         }
         owner.trace_target_shared_geometry("copyback-before");
-        placed.trace_target_shared_geometry("copyback-placed");
+        placed.trace_target_shared_geometry_from(
+            "copyback-placed",
+            geometry.containers(),
+            geometry.children(),
+        );
         let trace_copyback = crate::internal::trace_env_enabled("TALA_TRACE_COPYBACK")
             && (owner.nodes.iter().any(|node| node.tala_id == 3248328362)
                 || placed.nodes.iter().any(|node| node.tala_id == 3248328362)
                 || owner
                     .transaction_external_container_children
                     .contains_key(&3248328362)
-                || placed
-                    .transaction_external_container_children
-                    .contains_key(&3248328362));
+                || geometry.children().any(|(parent, _)| parent == 3248328362));
         if trace_copyback {
-            let compact = |graph: &ArenaGraph| {
-                graph
-                    .transaction_external_container_children
-                    .iter()
+            let compact = |geometry: &InducedExternalGeometry<'_>| {
+                geometry
+                    .children()
                     .filter(|(parent, children)| {
-                        **parent == 3248328362
+                        *parent == 3248328362
                             || children.iter().any(|child| {
                                 matches!(child.tala_id, 3248328362 | 3680227035 | 1832207848)
                             })
                     })
                     .map(|(parent, children)| {
                         (
-                            *parent,
+                            parent,
                             children
                                 .iter()
                                 .filter(|child| {
@@ -8237,14 +8629,17 @@ impl Pipeline {
                     .filter(|node| matches!(node.tala_id, 3248328362 | 3680227035 | 1832207848))
                     .map(|node| (node.tala_id, node.position, node.rect.size))
                     .collect::<Vec<_>>(),
-                compact(owner),
+                compact(&InducedExternalGeometry {
+                    graph: owner,
+                    baseline: None
+                }),
                 placed
                     .nodes
                     .iter()
                     .filter(|node| matches!(node.tala_id, 3248328362 | 3680227035 | 1832207848))
                     .map(|node| (node.tala_id, node.position, node.rect.size))
                     .collect::<Vec<_>>(),
-                compact(placed),
+                compact(geometry),
             );
         }
         if crate::internal::trace_env_enabled("TALA_TRACE_HIDDEN_EXTERNAL") {
@@ -8263,10 +8658,9 @@ impl Pipeline {
                 .map(|node| (node.tala_id, node.position))
                 .collect::<Vec<_>>();
             if !placed_values.is_empty() {
-                let placed_aliases = placed
-                    .transaction_external_container_children
-                    .values()
-                    .flatten()
+                let placed_aliases = geometry
+                    .children()
+                    .flat_map(|(_, children)| children)
                     .filter(|node| tracked.contains(&node.tala_id))
                     .map(|node| (node.tala_id, node.position))
                     .collect::<Vec<_>>();
@@ -8288,18 +8682,16 @@ impl Pipeline {
                     ))
                     .map(|node| (node.tala_id, node.position, node.rect.size))
                     .collect::<Vec<_>>(),
-                placed
-                    .transaction_external_containers
-                    .iter()
+                geometry
+                    .containers()
                     .filter(|node| matches!(
                         node.tala_id,
                         3447521236 | 5577006791947779410 | 1445424226 | 2895098185
                     ))
                     .map(|node| (node.tala_id, node.position, node.rect.size))
                     .collect::<Vec<_>>(),
-                placed
-                    .transaction_external_container_children
-                    .iter()
+                geometry
+                    .children()
                     .flat_map(
                         |(parent, children)| children.iter().filter_map(move |child| {
                             matches!(
@@ -8307,7 +8699,7 @@ impl Pipeline {
                                 3447521236 | 5577006791947779410 | 1445424226 | 2895098185
                             )
                             .then_some((
-                                *parent,
+                                parent,
                                 child.tala_id,
                                 child.position,
                                 child.rect.size,
@@ -8315,9 +8707,8 @@ impl Pipeline {
                         })
                     )
                     .collect::<Vec<_>>(),
-                placed
-                    .transaction_external_aggregate_children
-                    .iter()
+                geometry
+                    .aggregates()
                     .flat_map(
                         |(parent, children)| children.iter().filter_map(move |child| {
                             matches!(
@@ -8325,7 +8716,7 @@ impl Pipeline {
                                 3447521236 | 5577006791947779410 | 1445424226 | 2895098185
                             )
                             .then_some((
-                                *parent,
+                                parent,
                                 child.tala_id,
                                 child.position,
                                 child.rect.size,
@@ -8339,7 +8730,7 @@ impl Pipeline {
         // pointers in the numerical scope. Source PlaceVessel reads their
         // positioned bounds; publish that same real vessel before the parent
         // takes a Containers snapshot (sequence.go:105–115).
-        for (&tala_id, members) in &placed.transaction_external_aggregate_children {
+        for (tala_id, members) in geometry.aggregates() {
             let Some((index, sequence)) = owner
                 .sequences
                 .iter()
@@ -8409,7 +8800,7 @@ impl Pipeline {
         // TALA's induced graph shares the owning graph's node pointers.
         // Publish container boxes refitted through its hidden Containers map
         // before copying the component's visible Graph.Nodes back.
-        for external in &placed.transaction_external_containers {
+        for external in geometry.containers() {
             let stable_carrier_member_size = owner
                 .nodes
                 .iter()
@@ -8446,8 +8837,7 @@ impl Pipeline {
             owner.nodes[owner_index].rect.origin = external.rect.origin;
             owner.nodes[owner_index].rect.size = published_size;
         }
-        for (&container_tala_id, placed_children) in &placed.transaction_external_container_children
-        {
+        for (container_tala_id, placed_children) in geometry.children() {
             if !owner
                 .transaction_external_container_children
                 .contains_key(&container_tala_id)
@@ -8522,11 +8912,7 @@ impl Pipeline {
         // the Rust arena.  They are still the same shared Go pointers, so a
         // direct mirror must publish their positions to every owner view
         // before component packing translates the enclosing container.
-        for placed_child in placed
-            .transaction_external_aggregate_children
-            .values()
-            .flatten()
-        {
+        for placed_child in geometry.aggregates().flat_map(|(_, children)| children) {
             let stable_carrier_member_size = owner
                 .nodes
                 .iter()
@@ -12164,11 +12550,38 @@ impl Pipeline {
                     .refresh_explicit_owner_projections(&mut directed)
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
             }
-            let pre_direct_external_children =
-                directed.transaction_external_container_children.clone();
-            let pre_direct_external_aggregate_children =
-                directed.transaction_external_aggregate_children.clone();
-            let pre_direct_external_containers = directed.transaction_external_containers.clone();
+            let pre_direct_external_children = DirectExternalNode::capture_children(
+                &directed.transaction_external_container_children,
+            );
+            let pre_direct_external_aggregate_children = DirectExternalNode::capture_children(
+                &directed.transaction_external_aggregate_children,
+            );
+            let pre_direct_external_containers =
+                DirectExternalNode::capture(&directed.transaction_external_containers);
+            // The special mirror replay needs the original loop and label
+            // metadata for a container with a hidden aggregate child.
+            // Unchecked direct changes geometry and orientation, leaving the
+            // vessel inventories in place. Save full records only for those
+            // containers that can reach the replay.
+            let pre_direct_mirror_children = if (4..50).contains(&members.len()) {
+                directed
+                    .transaction_external_container_children
+                    .iter()
+                    .filter(|(_, children)| {
+                        children.iter().any(|child| {
+                            directed
+                                .transaction_external_cluster_layouts
+                                .contains_key(&child.tala_id)
+                                || directed
+                                    .transaction_external_aggregate_children
+                                    .contains_key(&child.tala_id)
+                        })
+                    })
+                    .map(|(&parent, children)| (parent, children.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            } else {
+                BTreeMap::new()
+            };
 
             // `restoreEdgeAbductions` runs before `Graph.direct` in the Go
             // implementation.  The arena keeps the edge endpoints projected
@@ -12472,15 +12885,15 @@ impl Pipeline {
                             if let Some(after) = after_children
                                 .iter()
                                 .find(|candidate| candidate.tala_id == before.tala_id)
-                                && (before.position != after.position
-                                    || before.rect.size != after.rect.size)
+                                && (before.geometry.position != after.position
+                                    || before.geometry.rect.size != after.rect.size)
                             {
                                 changed.push((
                                     *parent,
                                     before.tala_id,
-                                    before.position,
+                                    before.geometry.position,
                                     after.position,
-                                    before.rect.size,
+                                    before.geometry.rect.size,
                                     after.rect.size,
                                 ));
                             }
@@ -12604,40 +13017,40 @@ impl Pipeline {
                         .collect::<Vec<_>>()
                 );
             }
-            let directed_tala_ids = directed
-                .nodes
-                .iter()
-                .map(|node| node.tala_id)
-                .collect::<BTreeSet<_>>();
-            let projected_vessel_tala_ids = directed
-                .transaction_external_cluster_layouts
-                .keys()
-                .copied()
-                .chain(
-                    directed
-                        .transaction_external_aggregate_children
-                        .keys()
-                        .copied(),
-                )
-                .collect::<BTreeSet<_>>();
-            let has_external_hidden_aggregate =
-                pre_direct_external_children.values().any(|children| {
-                    Self::external_children_have_hidden_aggregate(
-                        children,
-                        &directed_tala_ids,
-                        &projected_vessel_tala_ids,
+            if mirrors != (false, false) && (4..50).contains(&members.len()) {
+                let directed_tala_ids = directed
+                    .nodes
+                    .iter()
+                    .map(|node| node.tala_id)
+                    .collect::<BTreeSet<_>>();
+                let projected_vessel_tala_ids = directed
+                    .transaction_external_cluster_layouts
+                    .keys()
+                    .copied()
+                    .chain(
+                        directed
+                            .transaction_external_aggregate_children
+                            .keys()
+                            .copied(),
                     )
-                });
-            let publish_external_mirror_offsets = mirrors != (false, false)
-                && (4..50).contains(&members.len())
-                && has_external_hidden_aggregate;
-            if publish_external_mirror_offsets {
+                    .collect::<BTreeSet<_>>();
+                #[cfg(feature = "diagnostic-traces")]
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+                    for (&parent, children) in &pre_direct_external_children {
+                        if children.iter().any(|child| {
+                            !directed_tala_ids.contains(&child.tala_id)
+                                && projected_vessel_tala_ids.contains(&child.tala_id)
+                        }) {
+                            assert!(pre_direct_mirror_children.contains_key(&parent));
+                        }
+                    }
+                }
                 // A container that is itself present in this directed graph
                 // is refitted in that graph's absolute coordinate frame.
                 // Publish those offsets at every recursive scope: replaying
                 // the fit after translating the stable arena can change the
                 // release's absolute half-value rounding by one pixel.
-                for (&container_tala_id, children) in &pre_direct_external_children {
+                for (&container_tala_id, children) in &pre_direct_mirror_children {
                     // Shared-pointer refitting belongs to the container that
                     // directly owns the hidden aggregate carrier. A carrier
                     // elsewhere in the temporary graph does not make an
@@ -12718,8 +13131,11 @@ impl Pipeline {
                     .publish_component_direct_geometry(&updates)
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
                 session
-                    .publish_projected_direct_geometry(
-                        pre_direct_external_children.values().flatten(),
+                    .publish_projected_direct_geometry_from_boxes(
+                        pre_direct_external_children
+                            .values()
+                            .flatten()
+                            .filter_map(DirectExternalNode::owner_geometry),
                         directed
                             .transaction_external_container_children
                             .values()
@@ -12727,8 +13143,11 @@ impl Pipeline {
                     )
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
                 session
-                    .publish_projected_direct_geometry(
-                        pre_direct_external_aggregate_children.values().flatten(),
+                    .publish_projected_direct_geometry_from_boxes(
+                        pre_direct_external_aggregate_children
+                            .values()
+                            .flatten()
+                            .filter_map(DirectExternalNode::owner_geometry),
                         directed
                             .transaction_external_aggregate_children
                             .values()
@@ -12736,8 +13155,10 @@ impl Pipeline {
                     )
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
                 session
-                    .publish_projected_direct_geometry(
-                        pre_direct_external_containers.iter(),
+                    .publish_projected_direct_geometry_from_boxes(
+                        pre_direct_external_containers
+                            .iter()
+                            .filter_map(DirectExternalNode::owner_geometry),
                         directed.transaction_external_containers.iter(),
                     )
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
@@ -12790,18 +13211,11 @@ impl Pipeline {
                 .transaction_external_aggregate_children
                 .values()
                 .flatten()
-                .cloned()
-                .collect::<Vec<_>>()
             {
-                let changed = pre_direct_external_aggregate_children
-                    .values()
-                    .flatten()
-                    .find(|before| before.tala_id == placed_child.tala_id)
-                    .is_none_or(|before| {
-                        before.position != placed_child.position
-                            || before.rect.origin != placed_child.rect.origin
-                            || before.rect.size != placed_child.rect.size
-                    });
+                let changed = DirectExternalNode::box_changed(
+                    placed_child,
+                    pre_direct_external_aggregate_children.values().flatten(),
+                );
                 if !changed {
                     continue;
                 }
@@ -12862,78 +13276,19 @@ impl Pipeline {
             // shared pointers; publishing unchanged snapshots from an
             // unrelated component would overwrite the owner with that
             // component's local coordinate frame.
-            let selected_containers = directed
-                .transaction_external_containers
-                .iter()
-                .filter(|external| {
-                    pre_direct_external_containers
-                        .iter()
-                        .find(|before| before.tala_id == external.tala_id)
-                        .is_none_or(|before| {
-                            before.position != external.position
-                                || before.rect.origin != external.rect.origin
-                                || before.rect.size != external.rect.size
-                        })
-                })
-                .cloned()
-                .collect();
-            let selected_children = directed
-                .transaction_external_container_children
-                .iter()
-                .filter(|(parent, children)| {
-                    let before_children = pre_direct_external_children.get(parent);
-                    children.iter().any(|child| {
-                        before_children
-                            .into_iter()
-                            .flatten()
-                            .find(|before| before.tala_id == child.tala_id)
-                            .is_none_or(|before| {
-                                before.position != child.position
-                                    || before.rect.origin != child.rect.origin
-                                    || before.rect.size != child.rect.size
-                            })
-                    })
-                })
-                .map(|(&parent, children)| (parent, children.clone()))
-                .collect();
-            let selected_aggregates = directed
-                .transaction_external_aggregate_children
-                .iter()
-                .filter(|(parent, children)| {
-                    let before_children = pre_direct_external_aggregate_children.get(parent);
-                    children.iter().any(|child| {
-                        before_children
-                            .into_iter()
-                            .flatten()
-                            .find(|before| before.tala_id == child.tala_id)
-                            .is_none_or(|before| {
-                                before.position != child.position
-                                    || before.rect.origin != child.rect.origin
-                                    || before.rect.size != child.rect.size
-                            })
-                    })
-                })
-                .map(|(&parent, children)| (parent, children.clone()))
-                .collect();
-            // Publication only reads the selected numerical geometry. Keep the
-            // directed graph's other state in place instead of detaching its
-            // topology, routes and cost owners for this one read-only call.
-            let original_containers = std::mem::replace(
-                &mut directed.transaction_external_containers,
-                selected_containers,
-            );
-            let original_children = std::mem::replace(
-                &mut directed.transaction_external_container_children,
-                selected_children,
-            );
-            let original_aggregates = std::mem::replace(
-                &mut directed.transaction_external_aggregate_children,
-                selected_aggregates,
-            );
-            Self::publish_induced_external_geometry(&mut scope.graph, &directed);
-            directed.transaction_external_containers = original_containers;
-            directed.transaction_external_container_children = original_children;
-            directed.transaction_external_aggregate_children = original_aggregates;
+            let geometry = InducedExternalGeometry {
+                graph: &directed,
+                baseline: Some(DirectExternalBaseline {
+                    containers: &pre_direct_external_containers,
+                    children: &pre_direct_external_children,
+                    aggregates: &pre_direct_external_aggregate_children,
+                }),
+            };
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+                geometry.verify_direct_selection();
+            }
+            Self::publish_induced_external_geometry_from(&mut scope.graph, &geometry);
             if crate::internal::trace_env_value("TALA_TRACE_FLAT_SCOPE_PHASES").is_some_and(
                 |target| {
                     target == "all"

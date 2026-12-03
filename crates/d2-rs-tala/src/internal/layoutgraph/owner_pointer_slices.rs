@@ -782,6 +782,7 @@ impl<T: OwnerPointer> SharedOwnerPointerSlice<T> {
     pub(super) fn snapshot(&self) -> SharedOwnerPointerSliceSnapshot<T> {
         SharedOwnerPointerSliceSnapshot {
             original: self.clone(),
+            slot_writes: self.slot_writes(),
             capacity_values: self.capacity_slots(),
         }
     }
@@ -816,10 +817,29 @@ impl<T: OwnerPointer> SharedOwnerPointerSlice<T> {
 #[derive(Clone, Debug)]
 pub(super) struct SharedOwnerPointerSliceSnapshot<T: OwnerPointer> {
     original: SharedOwnerPointerSlice<T>,
+    slot_writes: u64,
     capacity_values: Vec<Option<T>>,
 }
 
 impl<T: OwnerPointer> SharedOwnerPointerSliceSnapshot<T> {
+    pub(super) fn saved_slots(&self) -> &[Option<T>] {
+        &self.capacity_values
+    }
+
+    pub(super) fn restore_changed_slots(&self) -> SharedOwnerPointerSlice<T> {
+        // The counter belongs to the backing, so writes through any alias
+        // trigger restoration even if the original field was replaced.
+        if self.original.slot_writes() == self.slot_writes {
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_PACKING_GEOMETRY") {
+                assert_eq!(self.original.capacity_slots(), self.capacity_values);
+            }
+            self.original.clone()
+        } else {
+            self.restore()
+        }
+    }
+
     /// Repair exactly [start,start+cap), never the entire Box. Writes through
     /// aliases outside every captured header's window must survive rollback.
     pub(super) fn restore(&self) -> SharedOwnerPointerSlice<T> {

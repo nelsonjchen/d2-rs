@@ -349,20 +349,18 @@ impl RoutePoints {
 #[derive(Clone, Debug)]
 pub(super) struct RouteSnapshot {
     backing: super::owner_pointer_slices::SharedPointSliceSnapshot,
-    points: Vec<(SharedOwnerPoint, Point)>,
+    points: Vec<Point>,
 }
 impl RoutePoints {
     pub(super) fn snapshot(&self) -> RouteSnapshot {
-        RouteSnapshot {
-            backing: self.header().snapshot(),
-            points: (0..self.capacity())
-                .filter_map(|i| self.header().read_capacity_slot(i).flatten())
-                .map(|p| {
-                    let v = p.get();
-                    (p, v)
-                })
-                .collect(),
-        }
+        let backing = self.header().snapshot();
+        let points = backing
+            .saved_slots()
+            .iter()
+            .flatten()
+            .map(SharedOwnerPoint::get)
+            .collect();
+        RouteSnapshot { backing, points }
     }
     #[cfg(any(test, feature = "diagnostic-traces"))]
     pub(super) fn backing_identity(&self) -> Option<usize> {
@@ -371,10 +369,25 @@ impl RoutePoints {
 }
 impl RouteSnapshot {
     pub(super) fn restore(&self) -> RoutePoints {
-        for (point, value) in &self.points {
+        self.restore_point_values();
+        RoutePoints::from_header(self.backing.restore())
+    }
+
+    pub(super) fn restore_into(&self, route: &RoutePoints) {
+        self.restore_point_values();
+        route.replace_header(self.backing.restore_changed_slots());
+    }
+
+    fn restore_point_values(&self) {
+        for (point, value) in self
+            .backing
+            .saved_slots()
+            .iter()
+            .flatten()
+            .zip(&self.points)
+        {
             point.set(*value);
         }
-        RoutePoints::from_header(self.backing.restore())
     }
 }
 

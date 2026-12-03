@@ -1557,12 +1557,68 @@ struct SymmetryOrderCache {
 struct SymmetryTopology {
     orders: Vec<(Option<NodeId>, std::rc::Rc<[NodeId]>)>,
     abduction_aggregate: Option<Vec<bool>>,
+    external_children: ExternalChildRelations,
 }
 
 impl SymmetryTopology {
     fn clear(&mut self) {
         self.orders.clear();
         self.abduction_aggregate = None;
+        self.external_children = ExternalChildRelations::default();
+    }
+}
+
+/// The Go symmetry walk follows Node.Container and the Cluster/Sequence
+/// vessel pointers directly. Index the same relationships for a stable
+/// Rust score, leaving the child boxes with their live geometry readers.
+#[derive(Default)]
+struct ExternalChildRelations {
+    containers: Option<IdHashMap<i64, i64>>,
+    aggregates: Option<IdHashMap<i64, i64>>,
+}
+
+impl ExternalChildRelations {
+    fn parent(
+        parents: Option<&mut Option<IdHashMap<i64, i64>>>,
+        children: &BTreeMap<i64, Vec<ArenaNode>>,
+        child: i64,
+    ) -> Option<i64> {
+        if children.is_empty() {
+            return None;
+        }
+        let scan = || {
+            children.iter().find_map(|(&parent, members)| {
+                members
+                    .iter()
+                    .any(|member| member.tala_id == child)
+                    .then_some(parent)
+            })
+        };
+        let Some(parents) = parents else {
+            return scan();
+        };
+        let parent = parents
+            .get_or_insert_with(|| Self::index(children))
+            .get(&child)
+            .copied();
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            crate::internal::call_counts::count!(SymmetryExternalParent);
+            assert_eq!(parent, scan(), "symmetry external parent for TALA {child}");
+        }
+        parent
+    }
+
+    #[cold]
+    fn index(children: &BTreeMap<i64, Vec<ArenaNode>>) -> IdHashMap<i64, i64> {
+        let mut parents = IdHashMap::default();
+        for (&parent, members) in children {
+            for member in members {
+                // The detached scan returns the first matching map key.
+                parents.entry(member.tala_id).or_insert(parent);
+            }
+        }
+        parents
     }
 }
 
@@ -1575,6 +1631,127 @@ struct SymmetryFrame {
     original_children: Vec<AbductedNodeRef>,
     used: Vec<bool>,
     matched: Vec<bool>,
+}
+
+/// Positions a complete sized candidate publication would put in the
+/// workspace. The optimizer borrows the canonical mapping and reads the
+/// owner after each move, while symmetry keeps its existing topology.
+struct OwnerSymmetryPositions<'a> {
+    owner: &'a ArenaGraph,
+    nodes: &'a [NodeId],
+    refresh_external_sizes: bool,
+    #[cfg(feature = "diagnostic-traces")]
+    verify: bool,
+}
+
+impl OwnerSymmetryPositions<'_> {
+    #[inline]
+    fn local(&self, workspace: &ArenaGraph, node: NodeId) -> Option<Point> {
+        let point = self.owner.position(self.nodes[node.0 as usize]);
+        #[cfg(feature = "diagnostic-traces")]
+        if self.verify {
+            Self::verify_position(
+                point,
+                workspace.position(node),
+                workspace.nodes[node.0 as usize].tala_id,
+            );
+        }
+        #[cfg(not(feature = "diagnostic-traces"))]
+        let _ = workspace;
+        point
+    }
+
+    #[inline]
+    fn external(&self, node: &ArenaNode) -> Option<Point> {
+        let point = node
+            .owner_geometry_source
+            .map_or(node.position, |source| self.owner.position(source));
+        #[cfg(feature = "diagnostic-traces")]
+        if self.verify {
+            Self::verify_position(point, node.position, node.tala_id);
+        }
+        point
+    }
+
+    #[inline]
+    fn external_size(&self, node: &ArenaNode) -> Size {
+        if self.refresh_external_sizes
+            && let Some(source) = node.owner_geometry_source
+        {
+            let size = self.owner.nodes[source.0 as usize].rect.size;
+            #[cfg(feature = "diagnostic-traces")]
+            if self.verify {
+                let bits = |size: Size| (size.width.to_bits(), size.height.to_bits());
+                assert_eq!(
+                    bits(size),
+                    bits(node.rect.size),
+                    "owner symmetry size for TALA {}",
+                    node.tala_id
+                );
+            }
+            size
+        } else {
+            node.rect.size
+        }
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    #[cold]
+    fn verify_position(actual: Option<Point>, mirrored: Option<Point>, tala_id: i64) {
+        let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+        assert_eq!(
+            actual.map(bits),
+            mirrored.map(bits),
+            "owner symmetry position for TALA {tala_id}"
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SymmetryPositions<'a>(Option<&'a OwnerSymmetryPositions<'a>>);
+
+impl SymmetryPositions<'_> {
+    const WORKSPACE: Self = Self(None);
+
+    #[inline]
+    fn position(self, workspace: &ArenaGraph, node: NodeId) -> Option<Point> {
+        self.0.map_or_else(
+            || workspace.position(node),
+            |owner| owner.local(workspace, node),
+        )
+    }
+
+    #[inline]
+    fn active(self, workspace: &ArenaGraph, node: NodeId) -> Option<Point> {
+        self.0.map_or_else(
+            || workspace.active_node_position(node),
+            |owner| owner.local(workspace, node),
+        )
+    }
+
+    fn inline(self, workspace: &ArenaGraph, node: NodeId) -> Option<Point> {
+        self.0.map_or_else(
+            || workspace.nodes[node.0 as usize].position,
+            |owner| owner.local(workspace, node),
+        )
+    }
+
+    #[inline]
+    fn external(self, node: &ArenaNode) -> Option<Point> {
+        self.0.map_or(node.position, |owner| owner.external(node))
+    }
+
+    #[inline]
+    fn external_size(self, node: &ArenaNode) -> Size {
+        self.0
+            .map_or(node.rect.size, |owner| owner.external_size(node))
+    }
+}
+
+struct SymmetryEvaluation<'a, 'g> {
+    context: ScoreContext<'a>,
+    memo: &'a mut [Option<f64>],
+    positions: SymmetryPositions<'g>,
 }
 
 /// symmetry.go's symmetryWorkspace: the frame stack and tables of one
@@ -1598,6 +1775,11 @@ thread_local! {
 }
 
 impl SymmetryWorkspace {
+    fn external_children(&mut self) -> Option<&mut ExternalChildRelations> {
+        self.from_scope
+            .then_some(&mut self.topology.external_children)
+    }
+
     fn begin(graph: &ArenaGraph, tables: bool) -> Self {
         let mut workspace = SYMMETRY_WORKSPACE
             .with(|slot| slot.borrow_mut().take())
@@ -3109,36 +3291,48 @@ impl ArenaGraph {
         position
     }
 
-    fn retained_original_position(&self, tala_id: i64) -> Option<Option<Point>> {
+    fn retained_original_position(
+        &self,
+        tala_id: i64,
+        positions: SymmetryPositions<'_>,
+    ) -> Option<Option<Point>> {
         // Stop at a found node even when its real TopLeft is nil. A
         // positive-only lookup could resurrect an older aggregate copy.
         self.nodes
             .iter()
             .find(|node| node.tala_id == tala_id && self.node_order.contains(&node.input_id))
-            .map(|node| self.active_node_position(node.input_id))
+            .map(|node| positions.active(self, node.input_id))
             .or_else(|| {
                 self.transaction_external_containers
                     .iter()
                     .find(|node| node.tala_id == tala_id)
-                    .map(|node| node.position)
+                    .map(|node| positions.external(node))
             })
             .or_else(|| {
                 self.transaction_external_container_children
                     .values()
                     .flatten()
                     .find(|node| node.tala_id == tala_id)
-                    .map(|node| node.position)
+                    .map(|node| positions.external(node))
             })
             .or_else(|| {
                 self.transaction_external_aggregate_children
                     .values()
                     .flatten()
                     .find(|node| node.tala_id == tala_id)
-                    .map(|node| node.position)
+                    .map(|node| positions.external(node))
             })
     }
 
     fn abducted_node_projection(&self, original: AbductedNodeRef) -> Option<ProjectedAdjacent> {
+        self.abducted_node_projection_with_positions(original, SymmetryPositions::WORKSPACE)
+    }
+
+    fn abducted_node_projection_with_positions(
+        &self,
+        original: AbductedNodeRef,
+        positions: SymmetryPositions<'_>,
+    ) -> Option<ProjectedAdjacent> {
         let local_owner = original.owner?;
         original.projection().or_else(|| {
             let bound_cluster_owner = self
@@ -3151,11 +3345,11 @@ impl ArenaGraph {
                         .get(node.0 as usize)
                         .is_some_and(|node| node.tala_id == original.tala_id)
                 }) {
-                self.position(original.source_node.unwrap())?
+                positions.position(self, original.source_node.unwrap())?
             } else {
-                self.retained_original_position(original.tala_id)??
+                self.retained_original_position(original.tala_id, positions)??
             };
-            let owner = self.position(local_owner)?;
+            let owner = positions.position(self, local_owner)?;
             Some(ProjectedAdjacent {
                 owner: local_owner,
                 tala_id: original.tala_id,
@@ -11309,6 +11503,7 @@ impl ArenaGraph {
             b,
             ScoreContext::none(),
             &mut SymmetryScanTables::None,
+            SymmetryPositions::WORKSPACE,
         )
         .expect("unchecked scoring context cannot cancel")
     }
@@ -11377,6 +11572,7 @@ impl ArenaGraph {
         b: NodeId,
         context: ScoreContext<'_>,
         tables: &mut SymmetryScanTables<'_>,
+        positions: SymmetryPositions<'_>,
     ) -> Result<bool, limits::Error> {
         let center_scope = self.nodes[center.0 as usize].container;
         let a_scope = self.nodes[a.0 as usize].container;
@@ -11385,7 +11581,7 @@ impl ArenaGraph {
             (a_scope != center_scope).then_some(a_scope),
         ];
         let geometry = |node| {
-            let (position, size) = self.symmetry_active_geometry(node);
+            let (position, size) = self.symmetry_active_geometry(node, positions);
             let position = position.expect("positioned active node");
             (
                 Point {
@@ -11420,15 +11616,16 @@ impl ArenaGraph {
                     continue;
                 }
                 // A plain sibling's active position is its position.
-                let (sibling_position, sibling_size) = match self.symmetry_plain_geometry(sibling) {
-                    Some((None, _)) => continue,
-                    Some(geometry) => geometry,
-                    None if self.position(sibling).is_none() => continue,
-                    None => (
-                        self.active_node_position(sibling),
-                        self.active_node_size(sibling),
-                    ),
-                };
+                let (sibling_position, sibling_size) =
+                    match self.symmetry_plain_geometry(sibling, positions) {
+                        Some((None, _)) => continue,
+                        Some(geometry) => geometry,
+                        None if positions.position(self, sibling).is_none() => continue,
+                        None => (
+                            positions.active(self, sibling),
+                            self.active_node_size(sibling),
+                        ),
+                    };
                 if bounds.excludes(sibling_position, sibling_size) {
                     continue;
                 }
@@ -11451,7 +11648,7 @@ impl ArenaGraph {
                     record_symmetry_box(
                         SymmetryRead::Obstruction,
                         self.active_node_tala_id(sibling),
-                        self.active_node_position(sibling),
+                        positions.active(self, sibling),
                         self.active_node_size(sibling),
                     );
                 }
@@ -11535,6 +11732,7 @@ impl ArenaGraph {
         b: SymmetryNeighbor,
         context: ScoreContext<'_>,
         tables: &mut SymmetryScanTables<'_>,
+        positions: SymmetryPositions<'_>,
     ) -> Result<bool, limits::Error> {
         let trace_pair_target = crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_PAIR")
             .is_some_and(|targets| {
@@ -11594,24 +11792,25 @@ impl ArenaGraph {
                     // that live TopLeft during symmetry scoring, so resolve
                     // the stable identity back to the active arena before
                     // discarding an otherwise valid obstruction.
-                    let position = sibling.position.or_else(|| {
+                    let external_position = positions.external(sibling);
+                    let position = external_position.or_else(|| {
                         self.nodes
                             .iter()
-                            .find(|candidate| candidate.tala_id == sibling.tala_id)
-                            .and_then(|candidate| candidate.position)
+                            .position(|candidate| candidate.tala_id == sibling.tala_id)
+                            .and_then(|index| positions.inline(self, NodeId(index as u32)))
                     });
                     let Some(position) = position else {
                         continue;
                     };
-                    let sibling_size = if sibling.position.is_some() {
-                        sibling.rect.size
+                    let sibling_size = if external_position.is_some() {
+                        positions.external_size(sibling)
                     } else {
                         self.nodes
                             .iter()
                             .enumerate()
                             .find(|(_, candidate)| candidate.tala_id == sibling.tala_id)
                             .map(|(index, _)| self.active_node_size(NodeId(index as u32)))
-                            .unwrap_or(sibling.rect.size)
+                            .unwrap_or_else(|| positions.external_size(sibling))
                     };
                     if bounds.excludes(Some(position), sibling_size) {
                         continue;
@@ -11699,7 +11898,10 @@ impl ArenaGraph {
                         continue;
                     }
                     let sibling_ref = &self.nodes[sibling.0 as usize];
-                    if bounds.excludes(self.position(sibling), self.active_node_size(sibling)) {
+                    if bounds.excludes(
+                        positions.position(self, sibling),
+                        self.active_node_size(sibling),
+                    ) {
                         continue;
                     }
                     if self.symmetry_neighbor_has_ancestor_relation(
@@ -11722,23 +11924,23 @@ impl ArenaGraph {
                         record_symmetry_box(
                             SymmetryRead::Obstruction,
                             sibling_identity,
-                            self.position(sibling),
+                            positions.position(self, sibling),
                             self.active_node_size(sibling),
                         );
                     }
                     if Self::segment_intersects_box(
                         center_point,
                         a_point,
-                        self.position(sibling).unwrap(),
+                        positions.position(self, sibling).unwrap(),
                         self.active_node_size(sibling),
                     ) || Self::segment_intersects_box(
                         center_point,
                         b_point,
-                        self.position(sibling).unwrap(),
+                        positions.position(self, sibling).unwrap(),
                         self.active_node_size(sibling),
                     ) {
                         if trace_pair_target {
-                            let position = self.position(sibling).unwrap();
+                            let position = positions.position(self, sibling).unwrap();
                             let size = self.active_node_size(sibling);
                             eprintln!(
                                 "SYMMETRY_BLOCKER_RUST center={} scope={} sibling={} pos={},{} size={},{}",
@@ -11772,7 +11974,10 @@ impl ArenaGraph {
                         continue;
                     }
                     let sibling_ref = &self.nodes[sibling.0 as usize];
-                    if bounds.excludes(self.position(sibling), self.active_node_size(sibling)) {
+                    if bounds.excludes(
+                        positions.position(self, sibling),
+                        self.active_node_size(sibling),
+                    ) {
                         continue;
                     }
                     if self.symmetry_neighbor_has_ancestor_relation(
@@ -11795,19 +12000,19 @@ impl ArenaGraph {
                         record_symmetry_box(
                             SymmetryRead::Obstruction,
                             self.nodes[sibling.0 as usize].tala_id,
-                            self.position(sibling),
+                            positions.position(self, sibling),
                             self.active_node_size(sibling),
                         );
                     }
                     if Self::segment_intersects_box(
                         center_point,
                         a_point,
-                        self.position(sibling).unwrap(),
+                        positions.position(self, sibling).unwrap(),
                         self.active_node_size(sibling),
                     ) || Self::segment_intersects_box(
                         center_point,
                         b_point,
-                        self.position(sibling).unwrap(),
+                        positions.position(self, sibling).unwrap(),
                         self.active_node_size(sibling),
                     ) {
                         return Ok(true);
@@ -11826,11 +12031,11 @@ impl ArenaGraph {
         let neighbors = neighbors
             .iter()
             .copied()
-            .map(|owner| self.direct_symmetry_neighbor(owner))
+            .map(|owner| self.direct_symmetry_neighbor(owner, SymmetryPositions::WORKSPACE))
             .collect::<Vec<_>>();
         let (score, matched) = self
             .symmetry_pair_score_from_center_checked::<false>(
-                self.direct_symmetry_neighbor(center),
+                self.direct_symmetry_neighbor(center, SymmetryPositions::WORKSPACE),
                 &neighbors,
                 ScoreContext::none(),
             )
@@ -11896,7 +12101,17 @@ impl ArenaGraph {
     }
 
     #[inline(always)]
-    fn symmetry_plain_geometry(&self, node: NodeId) -> Option<(Option<Point>, Size)> {
+    fn symmetry_plain_geometry(
+        &self,
+        node: NodeId,
+        positions: SymmetryPositions<'_>,
+    ) -> Option<(Option<Point>, Size)> {
+        if let Some(owner) = positions.0 {
+            return Some((
+                owner.local(self, node),
+                self.nodes[node.0 as usize].rect.size,
+            ));
+        }
         let geometry = self
             .plain_scoring_node(node)
             .map(|live| (self.position(node), live.rect.size));
@@ -11914,13 +12129,21 @@ impl ArenaGraph {
 
     /// `(active_node_position, active_node_size)`.
     #[inline(always)]
-    fn symmetry_active_geometry(&self, node: NodeId) -> (Option<Point>, Size) {
-        self.symmetry_plain_geometry(node)
-            .unwrap_or_else(|| (self.active_node_position(node), self.active_node_size(node)))
+    fn symmetry_active_geometry(
+        &self,
+        node: NodeId,
+        positions: SymmetryPositions<'_>,
+    ) -> (Option<Point>, Size) {
+        self.symmetry_plain_geometry(node, positions)
+            .unwrap_or_else(|| (positions.active(self, node), self.active_node_size(node)))
     }
 
-    fn direct_symmetry_neighbor(&self, owner: NodeId) -> SymmetryNeighbor {
-        let (position, size) = self.symmetry_active_geometry(owner);
+    fn direct_symmetry_neighbor(
+        &self,
+        owner: NodeId,
+        positions: SymmetryPositions<'_>,
+    ) -> SymmetryNeighbor {
+        let (position, size) = self.symmetry_active_geometry(owner, positions);
         SymmetryNeighbor {
             identity: self.nodes[owner.0 as usize].tala_id,
             owner,
@@ -11943,8 +12166,12 @@ impl ArenaGraph {
         }
     }
 
-    fn projected_symmetry_neighbor(&self, projected: ProjectedAdjacent) -> SymmetryNeighbor {
-        let owner = self.active_node_position(projected.owner);
+    fn projected_symmetry_neighbor(
+        &self,
+        projected: ProjectedAdjacent,
+        positions: SymmetryPositions<'_>,
+    ) -> SymmetryNeighbor {
+        let owner = positions.active(self, projected.owner);
         // AddSequence and AddCluster clear each member's Node.Container and
         // attach ancestry through the temporary vessel instead. Keep that
         // direct-pointer relationship for computeSymmetryScore's sibling
@@ -11971,16 +12198,22 @@ impl ArenaGraph {
                 // Go symmetry.go:169/329 uses the retained child's actual
                 // TopLeft even when its current carrier has no position.
                 // Read that value; a nil carrier is not a zero origin.
-                None => self.retained_original_position(projected.tala_id).flatten(),
+                None => self
+                    .retained_original_position(projected.tala_id, positions)
+                    .flatten(),
             },
             size: projected.size,
         }
     }
 
-    fn abducted_symmetry_neighbor(&self, original: AbductedNodeRef) -> Option<SymmetryNeighbor> {
+    fn abducted_symmetry_neighbor(
+        &self,
+        original: AbductedNodeRef,
+        positions: SymmetryPositions<'_>,
+    ) -> Option<SymmetryNeighbor> {
         let owner = original.owner?;
-        if let Some(projected) = self.abducted_node_projection(original) {
-            return Some(self.projected_symmetry_neighbor(projected));
+        if let Some(projected) = self.abducted_node_projection_with_positions(original, positions) {
+            return Some(self.projected_symmetry_neighbor(projected, positions));
         }
         Some(SymmetryNeighbor {
             identity: original.tala_id,
@@ -11997,8 +12230,9 @@ impl ArenaGraph {
             // Position reconciliation cannot form an owner-relative offset
             // while the owner is nil. The original child's actual position
             // can still exist independently of that missing projection.
-            position: if self.active_node_position(owner).is_none() {
-                self.retained_original_position(original.tala_id).flatten()
+            position: if positions.active(self, owner).is_none() {
+                self.retained_original_position(original.tala_id, positions)
+                    .flatten()
             } else {
                 None
             },
@@ -12009,13 +12243,17 @@ impl ArenaGraph {
     fn abducted_symmetry_neighbor_with_active_vessel(
         &self,
         original: AbductedNodeRef,
+        positions: SymmetryPositions<'_>,
+        children: Option<&mut ExternalChildRelations>,
     ) -> Option<SymmetryNeighbor> {
         let owner = original.owner?;
-        if let Some(projected) = self.abducted_node_projection(original) {
-            Some(self.projected_symmetry_neighbor_with_active_vessel(projected))
+        if let Some(projected) = self.abducted_node_projection_with_positions(original, positions) {
+            Some(
+                self.projected_symmetry_neighbor_with_active_vessel(projected, positions, children),
+            )
         } else {
-            self.active_aggregate_vessel_neighbor(original.tala_id, owner)
-                .or_else(|| self.abducted_symmetry_neighbor(original))
+            self.active_aggregate_vessel_neighbor(original.tala_id, owner, positions, children)
+                .or_else(|| self.abducted_symmetry_neighbor(original, positions))
         }
     }
 
@@ -12023,21 +12261,20 @@ impl ArenaGraph {
         &self,
         identity: i64,
         fallback_owner: NodeId,
+        positions: SymmetryPositions<'_>,
+        mut children: Option<&mut ExternalChildRelations>,
     ) -> Option<SymmetryNeighbor> {
         // A temporary Go cluster/sequence vessel remains a child of the
         // owning container.  The Rust snapshot is keyed by that container
         // but the copied vessel itself has no arena parent, so recover the
         // pointer-keyed scope from the external child inventory before
         // comparing symmetry neighbors.
-        let snapshot_container = |vessel_tala_id: i64| {
-            self.transaction_external_container_children
-                .iter()
-                .find_map(|(&container_tala_id, children)| {
-                    children
-                        .iter()
-                        .any(|child| child.tala_id == vessel_tala_id)
-                        .then_some(container_tala_id)
-                })
+        let snapshot_container = |children: Option<&mut ExternalChildRelations>, vessel_tala_id| {
+            ExternalChildRelations::parent(
+                children.map(|children| &mut children.containers),
+                &self.transaction_external_container_children,
+                vessel_tala_id,
+            )
         };
         if let Some(cluster_index) = self.active_cluster_index(fallback_owner) {
             let cluster = &self.clusters[cluster_index];
@@ -12051,13 +12288,14 @@ impl ArenaGraph {
                     identity: cluster.vessel_tala_id,
                     owner: vessel_owner,
                     projected: true,
-                    container_tala_id: snapshot_container(cluster.vessel_tala_id).or_else(|| {
-                        self.nodes[vessel_owner.0 as usize]
-                            .container
-                            .map(|container| self.nodes[container.0 as usize].tala_id)
-                            .or(self.nodes[vessel_owner.0 as usize].scoring_container_parent)
-                    }),
-                    position: self.active_node_position(vessel_owner),
+                    container_tala_id: snapshot_container(children, cluster.vessel_tala_id)
+                        .or_else(|| {
+                            self.nodes[vessel_owner.0 as usize]
+                                .container
+                                .map(|container| self.nodes[container.0 as usize].tala_id)
+                                .or(self.nodes[vessel_owner.0 as usize].scoring_container_parent)
+                        }),
+                    position: positions.active(self, vessel_owner),
                     size: self.cluster_vessel_size(cluster_index),
                 });
             }
@@ -12074,14 +12312,13 @@ impl ArenaGraph {
             .get(&identity)
             .copied()
             .or_else(|| {
-                self.transaction_external_aggregate_children
-                    .iter()
-                    .find_map(|(&vessel_tala_id, members)| {
-                        members
-                            .iter()
-                            .any(|member| member.tala_id == identity)
-                            .then_some(vessel_tala_id)
-                    })
+                ExternalChildRelations::parent(
+                    children
+                        .as_deref_mut()
+                        .map(|children| &mut children.aggregates),
+                    &self.transaction_external_aggregate_children,
+                    identity,
+                )
             })?;
         let local_vessel = if self.node_order_membership_valid {
             self.active_aggregate_vessel_nodes
@@ -12089,10 +12326,10 @@ impl ArenaGraph {
                 .copied()
                 .map(|node| (node.0 as usize, &self.nodes[node.0 as usize]))
         } else {
-            self.nodes.iter().enumerate().find(|(_, node)| {
+            self.nodes.iter().enumerate().find(|(index, node)| {
                 node.tala_id == vessel_tala_id
                     && node.scoring_is_aggregate_vessel
-                    && node.position.is_some()
+                    && positions.inline(self, NodeId(*index as u32)).is_some()
             })
         };
         let external_vessel = || {
@@ -12103,26 +12340,26 @@ impl ArenaGraph {
                         .values()
                         .flatten(),
                 )
-                .find(|node| node.tala_id == vessel_tala_id && node.position.is_some())
+                .find(|node| node.tala_id == vessel_tala_id && positions.external(node).is_some())
         };
         let (vessel_owner, vessel_position, vessel_size, vessel_container) =
             if let Some((index, vessel)) = local_vessel {
                 let vessel_tala_id = vessel.tala_id;
                 (
                     NodeId(index as u32),
-                    vessel.position.unwrap(),
+                    positions.inline(self, NodeId(index as u32)).unwrap(),
                     self.active_node_size(NodeId(index as u32)),
                     vessel
                         .container
                         .map(|container| self.nodes[container.0 as usize].tala_id)
-                        .or_else(|| snapshot_container(vessel_tala_id)),
+                        .or_else(|| snapshot_container(children, vessel_tala_id)),
                 )
             } else if let Some(vessel) = external_vessel() {
                 (
                     fallback_owner,
-                    vessel.position.unwrap(),
-                    vessel.rect.size,
-                    snapshot_container(vessel.tala_id).or_else(|| {
+                    positions.external(vessel).unwrap(),
+                    positions.external_size(vessel),
+                    snapshot_container(children, vessel.tala_id).or_else(|| {
                         vessel.container.and_then(|container| {
                             self.nodes
                                 .get(container.0 as usize)
@@ -12144,9 +12381,9 @@ impl ArenaGraph {
                 let vessel_owner = *cluster.members.first()?;
                 (
                     vessel_owner,
-                    self.active_node_position(vessel_owner)?,
+                    positions.active(self, vessel_owner)?,
                     self.cluster_vessel_size(cluster_index),
-                    snapshot_container(vessel_tala_id),
+                    snapshot_container(children, vessel_tala_id),
                 )
             };
         Some(SymmetryNeighbor {
@@ -12167,6 +12404,8 @@ impl ArenaGraph {
     fn projected_symmetry_neighbor_with_active_vessel(
         &self,
         projected: ProjectedAdjacent,
+        positions: SymmetryPositions<'_>,
+        children: Option<&mut ExternalChildRelations>,
     ) -> SymmetryNeighbor {
         // A cluster that is active in the current placement scope has a real
         // temporary vessel in this graph, while its stable members remain in
@@ -12176,9 +12415,12 @@ impl ArenaGraph {
         // getSymmetry replaces either member with the vessel before
         // deduplication, so consult the live aggregate inventory for every
         // projected identity before falling back to member geometry.
-        if let Some(vessel) =
-            self.active_aggregate_vessel_neighbor(projected.tala_id, projected.owner)
-        {
+        if let Some(vessel) = self.active_aggregate_vessel_neighbor(
+            projected.tala_id,
+            projected.owner,
+            positions,
+            children,
+        ) {
             return vessel;
         }
         let Some(vessel) = projected
@@ -12189,9 +12431,9 @@ impl ArenaGraph {
             })
             .flatten()
         else {
-            return self.projected_symmetry_neighbor(projected);
+            return self.projected_symmetry_neighbor(projected, positions);
         };
-        let owner = self.active_node_position(projected.owner).unwrap();
+        let owner = positions.active(self, projected.owner).unwrap();
         SymmetryNeighbor {
             identity: vessel.vessel_tala_id,
             owner: projected.owner,
@@ -12215,6 +12457,7 @@ impl ArenaGraph {
         seen: &mut Vec<i64>,
         adjacent: &mut Vec<SymmetryNeighbor>,
         context: ScoreContext<'_>,
+        positions: SymmetryPositions<'_>,
     ) -> Result<(), limits::Error> {
         let recovered_endpoint =
             |original: Option<AbductedNodeRef>, current: Option<AbductionCurrentNodeRef>| {
@@ -12224,8 +12467,10 @@ impl ArenaGraph {
                 // original member pointer a cluster/sequence vessel in Go.
                 let keeps_current = self.nodes[current.0 as usize].scoring_is_aggregate_vessel;
                 match original {
-                    Some(original) if !keeps_current => self.abducted_symmetry_neighbor(original),
-                    _ => Some(self.direct_symmetry_neighbor(current)),
+                    Some(original) if !keeps_current => {
+                        self.abducted_symmetry_neighbor(original, positions)
+                    }
+                    _ => Some(self.direct_symmetry_neighbor(current, positions)),
                 }
             };
         for (index, abduction) in self.sized_edge_abductions.iter().enumerate() {
@@ -12284,9 +12529,12 @@ impl ArenaGraph {
         let result = self.projected_original_symmetry_framed::<CAPTURE>(
             center,
             check_neighbors,
-            context,
             &mut workspace,
-            &mut [],
+            &mut SymmetryEvaluation {
+                context,
+                memo: &mut [],
+                positions: SymmetryPositions::WORKSPACE,
+            },
         );
         workspace.end();
         result
@@ -12296,18 +12544,16 @@ impl ArenaGraph {
         &self,
         center: SymmetryNeighbor,
         check_neighbors: bool,
-        context: ScoreContext<'_>,
         workspace: &mut SymmetryWorkspace,
-        memo: &mut [Option<f64>],
+        evaluation: &mut SymmetryEvaluation<'_, '_>,
     ) -> Result<f64, limits::Error> {
         let mut frame = workspace.push(0);
         let result = self.projected_original_symmetry_in_frame::<CAPTURE>(
             center,
             check_neighbors,
-            context,
             workspace,
             &mut frame,
-            memo,
+            evaluation,
         );
         workspace.pop(frame);
         result
@@ -12317,11 +12563,11 @@ impl ArenaGraph {
         &self,
         center: SymmetryNeighbor,
         check_neighbors: bool,
-        context: ScoreContext<'_>,
         workspace: &mut SymmetryWorkspace,
         frame: &mut SymmetryFrame,
-        memo: &mut [Option<f64>],
+        evaluation: &mut SymmetryEvaluation<'_, '_>,
     ) -> Result<f64, limits::Error> {
+        let (context, positions) = (evaluation.context, evaluation.positions);
         score_poll!(context, self, "symmetry-entry", Some(center.owner), None)?;
         let (seen, adjacent) = (&mut frame.seen, &mut frame.adjacent);
         // Go follows the live Cluster.Vessel pointer when scoring a peer's
@@ -12348,9 +12594,14 @@ impl ArenaGraph {
                     index
                 )?;
                 let owner = self.active_adjacent(center.owner, edge);
-                let candidate = self.direct_symmetry_neighbor(owner);
+                let candidate = self.direct_symmetry_neighbor(owner, positions);
                 let candidate = self
-                    .active_aggregate_vessel_neighbor(candidate.identity, candidate.owner)
+                    .active_aggregate_vessel_neighbor(
+                        candidate.identity,
+                        candidate.owner,
+                        positions,
+                        workspace.external_children(),
+                    )
                     .unwrap_or(candidate);
                 if !seen.contains(&candidate.identity) {
                     seen.push(candidate.identity);
@@ -12373,14 +12624,20 @@ impl ArenaGraph {
                     Some(center.owner),
                     index
                 )?;
-                let candidate = self.projected_symmetry_neighbor_with_active_vessel(projected);
+                let candidate = self.projected_symmetry_neighbor_with_active_vessel(
+                    projected,
+                    positions,
+                    workspace.external_children(),
+                );
                 if !seen.contains(&candidate.identity) {
                     seen.push(candidate.identity);
                     adjacent.push(candidate);
                 }
             }
         }
-        self.recover_symmetry_abduction_neighbors_checked(center, seen, adjacent, context)?;
+        self.recover_symmetry_abduction_neighbors_checked(
+            center, seen, adjacent, context, positions,
+        )?;
         self.filter_symmetry_neighbors_checked::<CAPTURE>(center, adjacent, context)?;
         let tables = workspace.tables;
         let mut score = self.symmetry_pair_score_into::<CAPTURE>(
@@ -12394,6 +12651,7 @@ impl ArenaGraph {
             } else {
                 SymmetryScanTables::None
             },
+            positions,
         )?;
         let matched = &frame.matched;
         let trace_symmetry_detail =
@@ -12445,15 +12703,14 @@ impl ArenaGraph {
                 }
                 let child_score = if candidate.projected {
                     self.projected_original_symmetry_framed::<CAPTURE>(
-                        candidate, false, context, workspace, memo,
+                        candidate, false, workspace, evaluation,
                     )?
                 } else {
                     self.sized_symmetry_framed::<CAPTURE>(
                         candidate.owner,
                         false,
-                        context,
                         workspace,
-                        memo,
+                        evaluation,
                     )?
                 };
                 if trace_symmetry_detail {
@@ -12624,6 +12881,7 @@ impl ArenaGraph {
             &mut matched.0,
             false,
             SymmetryScanTables::None,
+            SymmetryPositions::WORKSPACE,
         )?;
         Ok((score, matched))
     }
@@ -12640,6 +12898,7 @@ impl ArenaGraph {
         matched: &mut Vec<bool>,
         unique_neighbors: bool,
         tables: SymmetryScanTables<'_>,
+        positions: SymmetryPositions<'_>,
     ) -> Result<f64, limits::Error> {
         score_poll!(
             context,
@@ -12756,6 +13015,7 @@ impl ArenaGraph {
                             *second,
                             context,
                             &mut tables,
+                            positions,
                         )?
                     } else {
                         self.symmetry_pair_obstructed_checked::<CAPTURE>(
@@ -12764,6 +13024,7 @@ impl ArenaGraph {
                             second.owner,
                             context,
                             &mut tables,
+                            positions,
                         )?
                     };
                     if crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_PAIR").is_some_and(
@@ -12858,13 +13119,58 @@ impl ArenaGraph {
         context: ScoreContext<'_>,
         memo: &mut [Option<f64>],
     ) -> Result<f64, limits::Error> {
+        self.sized_symmetry_using_positions(
+            node,
+            check_neighbors,
+            context,
+            memo,
+            SymmetryPositions::WORKSPACE,
+        )
+    }
+
+    pub(super) fn sized_symmetry_with_owner_positions(
+        &self,
+        node: NodeId,
+        context: ScoreContext<'_>,
+        session: &OwnerScoreSession<'_>,
+        refresh_external_sizes: bool,
+    ) -> Result<f64, limits::Error> {
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(SizedOwnerSymmetry);
+        let owner = OwnerSymmetryPositions {
+            owner: session.owner(),
+            nodes: session.current_mapping().nodes(),
+            refresh_external_sizes,
+            #[cfg(feature = "diagnostic-traces")]
+            verify: crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE"),
+        };
+        self.sized_symmetry_using_positions(
+            node,
+            true,
+            context,
+            &mut [],
+            SymmetryPositions(Some(&owner)),
+        )
+    }
+
+    fn sized_symmetry_using_positions(
+        &self,
+        node: NodeId,
+        check_neighbors: bool,
+        context: ScoreContext<'_>,
+        memo: &mut [Option<f64>],
+        positions: SymmetryPositions<'_>,
+    ) -> Result<f64, limits::Error> {
         let mut workspace = SymmetryWorkspace::begin(self, context.stable_owner());
         let result = self.sized_symmetry_framed::<false>(
             node,
             check_neighbors,
-            context,
             &mut workspace,
-            memo,
+            &mut SymmetryEvaluation {
+                context,
+                memo,
+                positions,
+            },
         );
         workspace.end();
         result
@@ -12881,9 +13187,12 @@ impl ArenaGraph {
         self.sized_symmetry_framed::<true>(
             node,
             check_neighbors,
-            ScoreContext::none(),
             workspace,
-            &mut [],
+            &mut SymmetryEvaluation {
+                context: ScoreContext::none(),
+                memo: &mut [],
+                positions: SymmetryPositions::WORKSPACE,
+            },
         )
         .expect("an unchecked symmetry term cannot be cancelled")
     }
@@ -12908,9 +13217,8 @@ impl ArenaGraph {
         &self,
         node: NodeId,
         check_neighbors: bool,
-        context: ScoreContext<'_>,
         workspace: &mut SymmetryWorkspace,
-        memo: &mut [Option<f64>],
+        evaluation: &mut SymmetryEvaluation<'_, '_>,
     ) -> Result<f64, limits::Error> {
         #[cfg(any(not(target_arch = "wasm32"), feature = "diagnostic-traces"))]
         if CAPTURE {
@@ -12918,13 +13226,12 @@ impl ArenaGraph {
                 self.sized_symmetry_evaluate::<CAPTURE>(
                     node,
                     check_neighbors,
-                    context,
                     workspace,
-                    memo,
+                    evaluation,
                 )
             });
         }
-        if !check_neighbors && let Some(entry) = memo.get(node.0 as usize) {
+        if !check_neighbors && let Some(entry) = evaluation.memo.get(node.0 as usize) {
             if let Some(value) = *entry {
                 #[cfg(feature = "diagnostic-traces")]
                 {
@@ -12933,9 +13240,12 @@ impl ArenaGraph {
                         let full = self.sized_symmetry_framed::<CAPTURE>(
                             node,
                             false,
-                            context,
                             workspace,
-                            &mut [],
+                            &mut SymmetryEvaluation {
+                                context: evaluation.context,
+                                memo: &mut [],
+                                positions: evaluation.positions,
+                            },
                         )?;
                         assert_eq!(value.to_bits(), full.to_bits(), "symmetry memo at {node:?}");
                     }
@@ -12945,29 +13255,27 @@ impl ArenaGraph {
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(SymmetryMemoMiss);
             let value =
-                self.sized_symmetry_evaluate::<CAPTURE>(node, false, context, workspace, memo)?;
-            memo[node.0 as usize] = Some(value);
+                self.sized_symmetry_evaluate::<CAPTURE>(node, false, workspace, evaluation)?;
+            evaluation.memo[node.0 as usize] = Some(value);
             return Ok(value);
         }
-        self.sized_symmetry_evaluate::<CAPTURE>(node, check_neighbors, context, workspace, memo)
+        self.sized_symmetry_evaluate::<CAPTURE>(node, check_neighbors, workspace, evaluation)
     }
 
     fn sized_symmetry_evaluate<const CAPTURE: bool>(
         &self,
         node: NodeId,
         check_neighbors: bool,
-        context: ScoreContext<'_>,
         workspace: &mut SymmetryWorkspace,
-        memo: &mut [Option<f64>],
+        evaluation: &mut SymmetryEvaluation<'_, '_>,
     ) -> Result<f64, limits::Error> {
         let mut frame = workspace.push(self.sized_edge_abductions.len());
         let result = self.sized_symmetry_in_frame::<CAPTURE>(
             node,
             check_neighbors,
-            context,
             workspace,
             &mut frame,
-            memo,
+            evaluation,
         );
         workspace.pop(frame);
         result
@@ -12977,13 +13285,13 @@ impl ArenaGraph {
         &self,
         node: NodeId,
         check_neighbors: bool,
-        context: ScoreContext<'_>,
         workspace: &mut SymmetryWorkspace,
         frame: &mut SymmetryFrame,
-        memo: &mut [Option<f64>],
+        evaluation: &mut SymmetryEvaluation<'_, '_>,
     ) -> Result<f64, limits::Error> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(NodeSymmetry);
+        let (context, positions) = (evaluation.context, evaluation.positions);
         score_poll!(context, self, "symmetry-entry", Some(node), None)?;
         let (seen, adjacent) = (&mut frame.seen, &mut frame.adjacent);
         let mut score = 0.0;
@@ -13098,9 +13406,8 @@ impl ArenaGraph {
                     let child_score = self.sized_symmetry_framed::<CAPTURE>(
                         active_child,
                         check_neighbors,
-                        context,
                         workspace,
-                        memo,
+                        evaluation,
                     )?;
                     score += child_score;
                     if crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_NODE").is_some_and(
@@ -13162,7 +13469,9 @@ impl ArenaGraph {
                 );
             }
             for (child_index, original_child) in original_children.iter().copied().enumerate() {
-                let Some(original_child) = self.abducted_symmetry_neighbor(original_child) else {
+                let Some(original_child) =
+                    self.abducted_symmetry_neighbor(original_child, positions)
+                else {
                     continue;
                 };
                 if seen.contains(&original_child.identity) {
@@ -13179,9 +13488,8 @@ impl ArenaGraph {
                 let child_score = self.projected_original_symmetry_framed::<CAPTURE>(
                     original_child,
                     check_neighbors,
-                    context,
                     workspace,
-                    memo,
+                    evaluation,
                 )?;
                 score += child_score;
                 if crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_NODE").is_some_and(
@@ -13345,10 +13653,21 @@ impl ArenaGraph {
                     .map(AbductedNodeRef::from);
             }
             let candidate = projected_candidate
-                .and_then(|original| self.abducted_symmetry_neighbor_with_active_vessel(original))
-                .unwrap_or_else(|| self.direct_symmetry_neighbor(owner));
+                .and_then(|original| {
+                    self.abducted_symmetry_neighbor_with_active_vessel(
+                        original,
+                        positions,
+                        workspace.external_children(),
+                    )
+                })
+                .unwrap_or_else(|| self.direct_symmetry_neighbor(owner, positions));
             let candidate = self
-                .active_aggregate_vessel_neighbor(candidate.identity, candidate.owner)
+                .active_aggregate_vessel_neighbor(
+                    candidate.identity,
+                    candidate.owner,
+                    positions,
+                    workspace.external_children(),
+                )
                 .unwrap_or(candidate);
             if !seen.contains(&candidate.identity) {
                 seen.push(candidate.identity);
@@ -13360,8 +13679,10 @@ impl ArenaGraph {
         {
             workspace.topology.abduction_aggregate = Some(flags);
         }
-        let center = self.direct_symmetry_neighbor(node);
-        self.recover_symmetry_abduction_neighbors_checked(center, seen, adjacent, context)?;
+        let center = self.direct_symmetry_neighbor(node, positions);
+        self.recover_symmetry_abduction_neighbors_checked(
+            center, seen, adjacent, context, positions,
+        )?;
         self.filter_symmetry_neighbors_checked::<CAPTURE>(center, adjacent, context)?;
         let tables = workspace.tables;
         let direct_score = self.symmetry_pair_score_into::<CAPTURE>(
@@ -13375,6 +13696,7 @@ impl ArenaGraph {
             } else {
                 SymmetryScanTables::None
             },
+            positions,
         )?;
         let matched = &frame.matched;
         let trace_sized_detail = crate::internal::trace_env_enabled("TALA_TRACE_SYMMETRY_DETAIL")
@@ -13430,15 +13752,14 @@ impl ArenaGraph {
                 }
                 let child_score = if candidate.projected {
                     self.projected_original_symmetry_framed::<CAPTURE>(
-                        candidate, false, context, workspace, memo,
+                        candidate, false, workspace, evaluation,
                     )?
                 } else {
                     self.sized_symmetry_framed::<CAPTURE>(
                         candidate.owner,
                         false,
-                        context,
                         workspace,
-                        memo,
+                        evaluation,
                     )?
                 };
                 if trace_sized_detail {
@@ -13468,8 +13789,8 @@ impl ArenaGraph {
             eprint!(
                 "SYMMETRY_RUST node={} pos={},{} adjacent=",
                 self.nodes[node.0 as usize].tala_id,
-                self.position(node).unwrap().x,
-                self.position(node).unwrap().y
+                positions.position(self, node).unwrap().x,
+                positions.position(self, node).unwrap().y
             );
             for candidate in adjacent.iter() {
                 eprint!("{},", candidate.identity);
@@ -14507,7 +14828,7 @@ mod projected_symmetry_tests {
     #[test]
     fn checked_symmetry_distance_filter_repolls_index_after_removal() {
         let (arena, center_id) = checked_scoring_fixture(0);
-        let center = arena.direct_symmetry_neighbor(center_id);
+        let center = arena.direct_symmetry_neighbor(center_id, SymmetryPositions::WORKSPACE);
         let neighbor = |identity, x| SymmetryNeighbor {
             identity,
             position: Some(Point { x, y: 0.0 }),
@@ -14863,7 +15184,7 @@ mod projected_symmetry_tests {
             },
         );
 
-        let center = arena.projected_symmetry_neighbor(child);
+        let center = arena.projected_symmetry_neighbor(child, SymmetryPositions::WORKSPACE);
         assert_eq!(center.container_tala_id, None);
         // The raw OriginallyTo pointer identifies CHILD_TALA_ID. Only after
         // that comparison may getSymmetry substitute VESSEL_TALA_ID. Its
@@ -14871,6 +15192,110 @@ mod projected_symmetry_tests {
         // uses the same root sibling scope as Go. The unmatched coordinator
         // then contributes its left/right symmetry.
         assert_eq!(arena.projected_original_symmetry(center, true), 2.0 / 3.0);
+    }
+
+    #[test]
+    fn indexed_symmetry_relations_preserve_alias_order_and_read_live_vessel_geometry() {
+        let mut input = Graph::default();
+        let carrier = input.add_node(node("carrier", 20.0, 20.0));
+        let mut arena = ArenaGraph::from_input(&input);
+        let member = arena.nodes[carrier.0 as usize].clone();
+        let mut vessel = member.clone();
+        vessel.tala_id = 100;
+        vessel.position = None;
+        arena
+            .transaction_external_aggregate_children
+            .insert(100, vec![member.clone()]);
+        arena
+            .transaction_external_aggregate_children
+            .insert(200, vec![member.clone()]);
+        arena
+            .transaction_external_container_children
+            .insert(10, vec![vessel.clone()]);
+        vessel.position = Some(Point { x: 40.0, y: 60.0 });
+        arena
+            .transaction_external_container_children
+            .insert(20, vec![vessel]);
+
+        let resolve = |arena: &ArenaGraph| {
+            let mut workspace = SymmetryWorkspace::begin(arena, true);
+            let neighbor = arena.active_aggregate_vessel_neighbor(
+                member.tala_id,
+                carrier,
+                SymmetryPositions::WORKSPACE,
+                workspace.external_children(),
+            );
+            workspace.end();
+            neighbor.unwrap()
+        };
+        {
+            let _scope = SymmetryOrderCacheScope::open(&arena);
+            let before = resolve(&arena);
+            assert_eq!(before.identity, 100);
+            assert_eq!(before.container_tala_id, Some(10));
+            assert_eq!(before.position, Some(Point { x: 40.0, y: 60.0 }));
+            arena
+                .transaction_external_container_children
+                .get_mut(&20)
+                .unwrap()[0]
+                .position = Some(Point { x: 70.0, y: 80.0 });
+            let after = resolve(&arena);
+            assert_eq!(after.container_tala_id, Some(10));
+            assert_eq!(after.position, Some(Point { x: 70.0, y: 80.0 }));
+        }
+
+        arena.transaction_external_container_children.remove(&10);
+        let _scope = SymmetryOrderCacheScope::open(&arena);
+        assert_eq!(resolve(&arena).container_tala_id, Some(20));
+    }
+
+    #[test]
+    fn sized_symmetry_reads_the_mapped_owner_before_publication() {
+        let mut input = Graph::default();
+        let center = input.add_node(node("center", 100.0, 100.0));
+        let left = input.add_node(node("left", 100.0, 100.0));
+        let right = input.add_node(node("right", 100.0, 100.0));
+        let blocker = input.add_node(node("blocker", 40.0, 40.0));
+        for target in [left, right] {
+            input.add_edge(Edge {
+                source: center,
+                target,
+            });
+        }
+        let mut workspace = ArenaGraph::from_input(&input);
+        workspace.cell_size = 100.0;
+        for (node, point) in [
+            (center, Point { x: 200.0, y: 100.0 }),
+            (left, Point { x: 0.0, y: 100.0 }),
+            (right, Point { x: 400.0, y: 100.0 }),
+            (blocker, Point { x: 325.0, y: 130.0 }),
+        ] {
+            workspace.set_position(node, point);
+        }
+        let mut owner = workspace.clone();
+        // The workspace's left endpoint maps to a different canonical slot.
+        let nodes = [center, right, blocker, left];
+        owner.set_position(right, workspace.position(left).unwrap());
+        owner.set_position(blocker, workspace.position(right).unwrap());
+        owner.set_position(left, Point { x: 325.0, y: 330.0 });
+        let positions = OwnerSymmetryPositions {
+            owner: &owner,
+            nodes: &nodes,
+            refresh_external_sizes: false,
+            #[cfg(feature = "diagnostic-traces")]
+            verify: false,
+        };
+        assert_eq!(workspace.sized_symmetry(center, true), 0.0);
+        let score = workspace
+            .sized_symmetry_using_positions(
+                center,
+                true,
+                ScoreContext::none(),
+                &mut [],
+                SymmetryPositions(Some(&positions)),
+            )
+            .unwrap();
+        assert_eq!(score, 1.0);
     }
 
     #[test]
@@ -14934,13 +15359,44 @@ mod projected_symmetry_tests {
             ],
         );
 
-        let direct_center = arena.direct_symmetry_neighbor(center);
+        let direct_center = arena.direct_symmetry_neighbor(center, SymmetryPositions::WORKSPACE);
         assert_eq!(
             arena.symmetry_pair_score_from_center(direct_center, &[first, second]),
             (0.0, Vec::new())
         );
 
         let clear_position = Point { x: 500.0, y: 500.0 };
+        let mut owner = arena.clone();
+        arena
+            .transaction_external_container_children
+            .get_mut(&carrier_tala_id)
+            .unwrap()[2]
+            .owner_geometry_source = Some(carrier);
+        for (point, expected) in [(clear_position, 0.5), (Point { x: 120.0, y: 5.0 }, 0.0)] {
+            owner.set_position(carrier, point);
+            // Only the owner's larger box can reach the ray from the second
+            // test position.
+            let positions = OwnerSymmetryPositions {
+                owner: &owner,
+                nodes: &[center, carrier],
+                refresh_external_sizes: true,
+                #[cfg(feature = "diagnostic-traces")]
+                verify: false,
+            };
+            let score = arena
+                .symmetry_pair_score_into::<false>(
+                    direct_center,
+                    &[first, second],
+                    ScoreContext::none(),
+                    &mut Vec::new(),
+                    true, // The two neighbors have distinct identities.
+                    SymmetryScanTables::None,
+                    SymmetryPositions(Some(&positions)),
+                )
+                .unwrap();
+            assert_eq!(score, expected);
+        }
+
         let obstruction = &mut arena
             .transaction_external_container_children
             .get_mut(&carrier_tala_id)
@@ -15136,12 +15592,18 @@ mod projected_symmetry_tests {
             .insert(original.container_tala_id.unwrap(), vec![child]);
         for offset in [original.offset, None] {
             let retained = AbductedNodeRef { offset, ..original };
-            let neighbor = arena.abducted_symmetry_neighbor(retained).unwrap();
+            let neighbor = arena
+                .abducted_symmetry_neighbor(retained, SymmetryPositions::WORKSPACE)
+                .unwrap();
             assert_eq!(neighbor.identity, original.tala_id);
             assert_eq!(neighbor.position, Some(Point { x: 20.0, y: 20.0 }));
             assert_eq!(
                 arena
-                    .abducted_symmetry_neighbor_with_active_vessel(retained)
+                    .abducted_symmetry_neighbor_with_active_vessel(
+                        retained,
+                        SymmetryPositions::WORKSPACE,
+                        None,
+                    )
                     .unwrap()
                     .position,
                 neighbor.position
@@ -15173,7 +15635,7 @@ mod projected_symmetry_tests {
         // An offset alone cannot establish actual child geometry.
         assert!(
             arena
-                .abducted_symmetry_neighbor(original)
+                .abducted_symmetry_neighbor(original, SymmetryPositions::WORKSPACE)
                 .unwrap()
                 .position
                 .is_none()
@@ -15188,14 +15650,18 @@ mod projected_symmetry_tests {
             let retained = AbductedNodeRef { offset, ..original };
             assert!(
                 arena
-                    .abducted_symmetry_neighbor(retained)
+                    .abducted_symmetry_neighbor(retained, SymmetryPositions::WORKSPACE)
                     .unwrap()
                     .position
                     .is_none()
             );
             assert!(
                 arena
-                    .abducted_symmetry_neighbor_with_active_vessel(retained)
+                    .abducted_symmetry_neighbor_with_active_vessel(
+                        retained,
+                        SymmetryPositions::WORKSPACE,
+                        None,
+                    )
                     .unwrap()
                     .position
                     .is_none()
@@ -15252,14 +15718,14 @@ mod projected_symmetry_tests {
     #[test]
     fn symmetry_pair_filters_and_cancellation_precede_nil_center_geometry() {
         let (mut arena, owner) = checked_scoring_fixture(0);
-        let mut first = arena.direct_symmetry_neighbor(owner);
+        let mut first = arena.direct_symmetry_neighbor(owner, SymmetryPositions::WORKSPACE);
         let mut second = first;
         first.identity = 100;
         first.container_tala_id = Some(1);
         second.identity = 101;
         second.container_tala_id = Some(2);
         arena.clear_position(owner);
-        let center = arena.direct_symmetry_neighbor(owner);
+        let center = arena.direct_symmetry_neighbor(owner, SymmetryPositions::WORKSPACE);
         let context = PollContext {
             polls: Cell::new(0),
             cancel_at: None,

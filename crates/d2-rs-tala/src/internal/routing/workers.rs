@@ -4,6 +4,8 @@
 //! coordinator.go: recover each worker, cancel siblings, and join before return.
 
 use crate::LayoutError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::internal::snapshot::{routing_helper_scope, routing_parallelism, seed_parallelism};
 use d2_rs_core::CancellationToken;
 
 pub(super) fn generate<T: Send, R: Send>(
@@ -34,9 +36,9 @@ pub(super) fn generate<T: Send, R: Send>(
     // its routing work. The result slots preserve declared order.
     #[cfg(not(target_arch = "wasm32"))]
     let results: Vec<_> = {
-        let limit = crate::internal::snapshot::seed_parallelism().min(routers.len());
+        let limit = seed_parallelism().min(routers.len());
         let participants = if limit > 1 {
-            limit.min(rayon::current_num_threads())
+            limit.min(routing_parallelism())
         } else {
             limit
         };
@@ -44,7 +46,7 @@ pub(super) fn generate<T: Send, R: Send>(
             routers.into_iter().map(run).collect()
         } else {
             let mut slots = [const { None }; 3];
-            rayon::in_place_scope(|scope| {
+            routing_helper_scope(|scope| {
                 let run = &run;
                 for (index, (slot, router)) in slots.iter_mut().zip(routers).enumerate() {
                     if index < participants - 1 {

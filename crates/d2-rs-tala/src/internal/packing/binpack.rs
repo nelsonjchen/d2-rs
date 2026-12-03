@@ -2243,6 +2243,7 @@ impl ArenaGraph {
 
         let mut accepted_candidates = Vec::<Point>::new();
         let mut failed = false;
+        let mut snapshot_buffers = binpack_guard::PackingSnapshotBuffers::default();
         while !to_pack.is_empty() {
             guard.step()?;
             let (hierarchy_boxes, mut candidates, packed_top_left) = self
@@ -2285,8 +2286,12 @@ impl ArenaGraph {
                     y: packed_top_left.y - current_size.height - 20.0,
                 });
             }
-            let transaction =
-                binpack_guard::PackingGeometryTransaction::capture(self, edges_placed, guard)?;
+            let transaction = binpack_guard::PackingGeometryTransaction::capture(
+                self,
+                edges_placed,
+                guard,
+                &mut snapshot_buffers,
+            )?;
             let trial_snapshot = transaction.snapshot();
             // BinPack candidates commit through a ValidateBadState
             // transaction. Its overlap inventory covers the complete graph,
@@ -2719,6 +2724,8 @@ impl ArenaGraph {
                 }
                 committed.accept();
             }
+            drop(trial_snapshot);
+            transaction.recycle_snapshot(&mut snapshot_buffers);
             // Each speculative and selected operation now crosses the actual
             // per-trial synchronization and validation boundary above.
             accepted_candidates.push(candidate);

@@ -483,9 +483,10 @@ pub(super) fn positioned_arrowhead_label_overlaps_route(
     candidate: &PositionedArrowheadLabel,
     route: &[Point],
 ) -> bool {
+    let bounds = SegmentOverlapBounds::new(candidate.rect, 0.0);
     route
         .windows(2)
-        .any(|segment| rect_overlaps_segment(candidate.rect, segment[0], segment[1], 0.0))
+        .any(|segment| bounds.overlaps_segment(segment[0], segment[1]))
 }
 
 fn arrowhead_label_rect(edge: &ArenaEdge, is_target: bool) -> Option<Rect> {
@@ -545,13 +546,6 @@ fn overlap_area(left: Rect, right: Rect) -> f64 {
     width.max(0.0) * height.max(0.0)
 }
 
-fn contains(rect: Rect, point: Point, delta: f64) -> bool {
-    rect.origin.x - delta <= point.x
-        && point.x <= rect.origin.x + rect.size.width + delta
-        && rect.origin.y - delta <= point.y
-        && point.y <= rect.origin.y + rect.size.height + delta
-}
-
 pub(super) fn orientation(p: Point, q: Point, r: Point) -> f64 {
     let pq_x = q.x - p.x;
     let pq_y = q.y - p.y;
@@ -587,39 +581,71 @@ fn closed_intervals_overlap(a1: f64, a2: f64, b1: f64, b2: f64) -> bool {
 
 #[inline(always)]
 fn segments_intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
-    // layoutgraph.intersects evaluates all four sides before distinguishing
-    // collinear intervals from straddling lines. Its comparison semantics also
-    // apply when finite coordinates overflow or underflow during orientation.
     let abc = orientation(a, b, c);
     let abd = orientation(a, b, d);
+    // The all-zero case straddles too, so a failed first test rules out both
+    // branches of Go's intersects, including underflow to signed zero.
+    if !straddles_line(abc, abd) {
+        return false;
+    }
     let cda = orientation(c, d, a);
     let cdb = orientation(c, d, b);
     if abc == 0.0 && abd == 0.0 && cda == 0.0 && cdb == 0.0 {
         return closed_intervals_overlap(a.x, b.x, c.x, d.x)
             && closed_intervals_overlap(a.y, b.y, c.y, d.y);
     }
-    straddles_line(abc, abd) && straddles_line(cda, cdb)
+    straddles_line(cda, cdb)
 }
 
-fn rect_overlaps_segment(rect: Rect, start: Point, end: Point, delta: f64) -> bool {
-    if contains(rect, start, delta) || contains(rect, end, delta) {
-        return true;
+struct SegmentOverlapBounds {
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+}
+
+impl SegmentOverlapBounds {
+    fn new(rect: Rect, delta: f64) -> Self {
+        Self {
+            left: rect.origin.x - delta,
+            right: rect.origin.x + rect.size.width + delta,
+            top: rect.origin.y - delta,
+            bottom: rect.origin.y + rect.size.height + delta,
+        }
     }
-    let left = rect.origin.x - delta;
-    let right = rect.origin.x + rect.size.width + delta;
-    let top = rect.origin.y - delta;
-    let bottom = rect.origin.y + rect.size.height + delta;
-    let top_left = Point { x: left, y: top };
-    let top_right = Point { x: right, y: top };
-    let bottom_left = Point { x: left, y: bottom };
-    let bottom_right = Point {
-        x: right,
-        y: bottom,
-    };
-    segments_intersect(top_left, top_right, start, end)
-        || segments_intersect(top_right, bottom_right, start, end)
-        || segments_intersect(bottom_right, bottom_left, start, end)
-        || segments_intersect(bottom_left, top_left, start, end)
+
+    fn contains(&self, point: Point) -> bool {
+        self.left <= point.x
+            && point.x <= self.right
+            && self.top <= point.y
+            && point.y <= self.bottom
+    }
+
+    fn overlaps_segment(&self, start: Point, end: Point) -> bool {
+        if self.contains(start) || self.contains(end) {
+            return true;
+        }
+        let top_left = Point {
+            x: self.left,
+            y: self.top,
+        };
+        let top_right = Point {
+            x: self.right,
+            y: self.top,
+        };
+        let bottom_left = Point {
+            x: self.left,
+            y: self.bottom,
+        };
+        let bottom_right = Point {
+            x: self.right,
+            y: self.bottom,
+        };
+        segments_intersect(top_left, top_right, start, end)
+            || segments_intersect(top_right, bottom_right, start, end)
+            || segments_intersect(bottom_right, bottom_left, start, end)
+            || segments_intersect(bottom_left, top_left, start, end)
+    }
 }
 
 fn edge_overlap_count(
@@ -628,13 +654,14 @@ fn edge_overlap_count(
     graph: &ArenaGraph,
     delta: f64,
 ) -> usize {
+    let bounds = SegmentOverlapBounds::new(rect, delta);
     edges
         .map(|edge_index| {
             graph.edge_records[edge_index]
                 .route
                 .read()
                 .windows(2)
-                .filter(|segment| rect_overlaps_segment(rect, segment[0], segment[1], delta))
+                .filter(|segment| bounds.overlaps_segment(segment[0], segment[1]))
                 .count()
         })
         .sum()
@@ -2327,12 +2354,13 @@ mod tests {
         ] {
             assert_eq!(side, 0.0);
         }
-        assert!(!contains(rect, start, 0.0));
-        assert!(!contains(rect, end, 0.0));
+        let bounds = SegmentOverlapBounds::new(rect, 0.0);
+        assert!(!bounds.contains(start));
+        assert!(!bounds.contains(end));
         // Go's all-zero branch tests closed coordinate intervals, including
         // this crossing whose endpoints lie outside the opposite segment.
         assert!(segments_intersect(top_right, bottom_right, start, end));
-        assert!(rect_overlaps_segment(rect, start, end, 0.0));
+        assert!(bounds.overlaps_segment(start, end));
     }
 
     #[test]

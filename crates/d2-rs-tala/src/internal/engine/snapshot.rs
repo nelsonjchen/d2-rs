@@ -11,7 +11,6 @@ use super::*;
 use crate::RaceScoreComponents;
 use crate::internal::owner_placement::go_general_float;
 use container_orientation::OrientationTrial;
-use d2_rs_core::stable_sort::StableSort;
 use hierarchy_placement::HierarchySpacing;
 use std::borrow::Cow;
 use std::cmp::Ordering as CandidateOrdering;
@@ -43,7 +42,6 @@ struct SeedAttemptOptions<'a> {
     port_sizing: Option<&'a port_sizing::PortSizing>,
     orientation: Option<OrientationTrial>,
     placement_input: Option<&'a SeedPlacementInput>,
-    keep_completed_arena: bool,
 }
 
 /// Runs one seeded candidate through a requested diagnostic boundary.
@@ -51,15 +49,26 @@ struct SeedAttemptOptions<'a> {
 /// This compatibility entry point is not a stable application API. Use
 /// [`crate::Engine::layout`] for production layout.
 pub fn layout_snapshot(input: &Graph, seed: i64, stage: LayoutStage) -> LayoutSnapshot {
-    layout_snapshot_with_options(input, seed, stage, SeedAttemptOptions::default())
+    run_layout_pipeline(
+        input,
+        seed,
+        stage,
+        SeedAttemptOptions::default(),
+        |pipeline, result| {
+            let mut snapshot = pipeline.snapshot(stage);
+            snapshot.layout_error = result.err();
+            snapshot
+        },
+    )
 }
 
-fn layout_snapshot_with_options(
+fn run_layout_pipeline<T>(
     input: &Graph,
     seed: i64,
     stage: LayoutStage,
     options: SeedAttemptOptions<'_>,
-) -> LayoutSnapshot {
+    finish: impl FnOnce(Pipeline, Result<(), LayoutError>) -> T,
+) -> T {
     // engine.Layout (v0.10.0): container fitting, alignment, edge labels and
     // packing can enlarge an automatically ranked split and rejoin beyond its
     // discovery estimate. Retry the same seed with ordinary placement only on
@@ -71,34 +80,37 @@ fn layout_snapshot_with_options(
             options.latest_hierarchy_ranks,
             options.reorder_hierarchy_layers,
         );
-        let snapshot = layout_snapshot_attempt(input, seed, stage, options);
+        let _transactions = limits::AutolayoutTransactionScope::enter();
+        #[cfg(feature = "diagnostic-traces")]
+        crate::internal::call_counts::count!(Layout);
+        let mut pipeline = if let Some(placement_input) = options.placement_input {
+            Pipeline::new_seed(&placement_input.source, seed, &placement_input.prepared)
+        } else {
+            Pipeline::new(input, seed, false, false)
+        };
+        let result = run_layout_stages(&mut pipeline, seed, stage, options);
         let retry = !skip
             && options.hierarchy_spacing == HierarchySpacing::Ordinary
-            && matches!(
-                snapshot.layout_error,
-                Some(LayoutError::StageDimensions { .. })
-            )
+            && matches!(result, Err(LayoutError::StageDimensions { .. }))
             && hierarchy_assignment::used_directed_split_join();
+        if retry {
+            skip = true;
+            continue;
+        }
+        let output = finish(pipeline, result);
         hierarchy_assignment::set_skip_directed_split_joins(false);
         hierarchy_assignment::set_flexible_ranks(false, false);
-        if !retry {
-            return snapshot;
-        }
-        skip = true;
+        return output;
     }
 }
 
-fn layout_snapshot_attempt(
-    input: &Graph,
+fn run_layout_stages(
+    pipeline: &mut Pipeline,
     seed: i64,
-    stage: LayoutStage,
+    requested_stage: LayoutStage,
     options: SeedAttemptOptions<'_>,
-) -> LayoutSnapshot {
-    let _transactions = limits::AutolayoutTransactionScope::enter();
-    #[cfg(feature = "diagnostic-traces")]
-    crate::internal::call_counts::count!(Layout);
-    let requested_stage = stage;
-    let stage = match stage {
+) -> Result<(), LayoutError> {
+    let stage = match requested_stage {
         LayoutStage::EdgeRouting
         | LayoutStage::Crosshatch
         | LayoutStage::Dejitter
@@ -112,7 +124,7 @@ fn layout_snapshot_attempt(
         | LayoutStage::ReorderDuplicates
         | LayoutStage::PlaceLabels
         | LayoutStage::Normalize => LayoutStage::Rescale,
-        stage => stage,
+        other => other,
     };
     let scope_owned_placement = matches!(
         stage,
@@ -130,15 +142,12 @@ fn layout_snapshot_attempt(
             | LayoutStage::FirstBinPack
             | LayoutStage::Rescale
     );
-    let mut pipeline = if let Some(placement_input) = options.placement_input {
-        Pipeline::new_seed(&placement_input.source, seed, &placement_input.prepared)
-    } else {
-        Pipeline::new(input, seed, false, false)
-    };
     macro_rules! cancellation_boundary {
         () => {
             if crate::internal::cancellation_requested() {
-                return pipeline.snapshot(requested_stage);
+                // The diagnostic caller can snapshot this stage. The seed
+                // caller checks its cancellation token before evaluation.
+                return Ok(());
             }
         };
     }
@@ -202,20 +211,14 @@ fn layout_snapshot_attempt(
                 "Normalize" => crate::internal::call_counts::Counter::StageNormalize,
                 _ => unreachable!(),
             });
-            if let Err(error) = pipeline.check_stage_dimensions($name) {
-                let mut snapshot = pipeline.snapshot(requested_stage);
-                snapshot.layout_error = Some(error);
-                return snapshot;
-            }
+            pipeline.check_stage_dimensions($name)?;
         };
     }
     macro_rules! checked_compaction {
         ($optimizer:ident, $horizontal:expr) => {
             if let Err(error) = $optimizer.compact($horizontal, 3.0) {
                 drop($optimizer);
-                let mut snapshot = pipeline.snapshot(requested_stage);
-                snapshot.layout_error = Some(LayoutError::PlacementTransaction(error.to_string()));
-                return snapshot;
+                return Err(LayoutError::PlacementTransaction(error.to_string()));
             }
         };
     }
@@ -237,7 +240,7 @@ fn layout_snapshot_attempt(
     pipeline.trace_node_stage("Prescale");
     stage_boundary!("Prescale");
     if stage == LayoutStage::Prescale {
-        return pipeline.snapshot(requested_stage);
+        return Ok(());
     }
     pipeline.run_preprocess_sequences();
     cancellation_boundary!();
@@ -252,18 +255,15 @@ fn layout_snapshot_attempt(
     pipeline.trace_node_stage("PreprocessTrees");
     stage_boundary!("PreprocessTrees");
     pipeline.run_preprocess_containers();
-    if let Err(error) = pipeline
-        .run_preprocess_hierarchies_with_spacing(options.hierarchy_spacing, options.loop_clearance)
-    {
-        let mut snapshot = pipeline.snapshot(requested_stage);
-        snapshot.layout_error = Some(error);
-        return snapshot;
-    }
+    pipeline.run_preprocess_hierarchies_with_spacing(
+        options.hierarchy_spacing,
+        options.loop_clearance,
+    )?;
     cancellation_boundary!();
     pipeline.trace_node_stage("PreprocessHierarchies");
     stage_boundary!("PreprocessHierarchies");
     if stage == LayoutStage::PreprocessHierarchies {
-        return pipeline.snapshot(requested_stage);
+        return Ok(());
     }
     pipeline.run_preprocess_clusters();
     cancellation_boundary!();
@@ -332,11 +332,7 @@ fn layout_snapshot_attempt(
         if pipeline.graph.cell_size == 0.0 {
             pipeline.graph.compute_cell_size();
         }
-        if let Err(error) = pipeline.run_initialize_nodes() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_initialize_nodes()?;
         cancellation_boundary!();
     }
     if stage == LayoutStage::SizelessOptimize && !hierarchy_owned_placement {
@@ -497,9 +493,7 @@ fn layout_snapshot_attempt(
             match pipeline.place_nodes_recursively() {
                 Ok(placed) => placed,
                 Err(error) => {
-                    let mut snapshot = pipeline.snapshot(requested_stage);
-                    snapshot.layout_error = Some(error);
-                    return snapshot;
+                    return Err(error);
                 }
             }
         } else {
@@ -584,14 +578,12 @@ fn layout_snapshot_attempt(
                 .graph
                 .combine_placement_components(true, false, false)
             {
-                let mut snapshot = pipeline.snapshot(requested_stage);
-                snapshot.layout_error = Some(container_orientation::layout_error_for_work(
+                return Err(container_orientation::layout_error_for_work(
                     error,
                     seed,
                     "CombineSubgraphs",
                     limits::MAX_ENGINE_WORK_UNITS,
                 ));
-                return snapshot;
             }
         }
         pipeline.refresh_connected_container_child_order_from_live_slices();
@@ -785,9 +777,7 @@ fn layout_snapshot_attempt(
                 Ok(changed) => pipeline.run_align_axis = changed,
                 Err(error) => {
                     pipeline.run_align_axis = false;
-                    let mut snapshot = pipeline.snapshot(requested_stage);
-                    snapshot.layout_error = Some(error);
-                    return snapshot;
+                    return Err(error);
                 }
             }
             cancellation_boundary!();
@@ -807,9 +797,7 @@ fn layout_snapshot_attempt(
             stage_boundary!("AlignAxes");
             if let Err(error) = pipeline.optimize_clusters_stage() {
                 pipeline.run_align_axis = false;
-                let mut snapshot = pipeline.snapshot(requested_stage);
-                snapshot.layout_error = Some(error);
-                return snapshot;
+                return Err(error);
             }
             cancellation_boundary!();
             if crate::internal::trace_env_enabled("TALA_TRACE_CLUSTER_FLIP") {
@@ -867,14 +855,12 @@ fn layout_snapshot_attempt(
             pipeline.trace_node_stage("AlignAxes");
             stage_boundary!("AlignAxes");
             if let Err(error) = pipeline.graph.bin_pack_recovered() {
-                let mut snapshot = pipeline.snapshot(requested_stage);
-                snapshot.layout_error = Some(container_orientation::layout_error_for_work(
+                return Err(container_orientation::layout_error_for_work(
                     error,
                     seed,
                     "BinPack",
                     binpack_guard::MAX_BIN_PACK_WORK_UNITS,
                 ));
-                return snapshot;
             }
             pipeline.graph.apply_canvas_positions();
             pipeline.graph.publish_aggregate_projection_geometry();
@@ -909,11 +895,7 @@ fn layout_snapshot_attempt(
             | LayoutStage::PlaceLabels
             | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_edge_routing_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_edge_routing_checked()?;
         stage_boundary!("EdgeRouting");
         cancellation_boundary!();
     }
@@ -932,11 +914,7 @@ fn layout_snapshot_attempt(
             | LayoutStage::PlaceLabels
             | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_crosshatch() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_crosshatch()?;
         stage_boundary!("Crosshatch");
         cancellation_boundary!();
     }
@@ -971,11 +949,7 @@ fn layout_snapshot_attempt(
             | LayoutStage::PlaceLabels
             | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_second_edge_routing() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_second_edge_routing()?;
         stage_boundary!("EdgeRouting");
         cancellation_boundary!();
     }
@@ -991,11 +965,7 @@ fn layout_snapshot_attempt(
             | LayoutStage::PlaceLabels
             | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_simplify_edge_routes_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_simplify_edge_routes_checked()?;
         stage_boundary!("SimplifyEdgeRoutes");
         cancellation_boundary!();
     }
@@ -1010,11 +980,7 @@ fn layout_snapshot_attempt(
             | LayoutStage::PlaceLabels
             | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_swap_edge_ports_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_swap_edge_ports_checked()?;
         stage_boundary!("SwapEdgePorts");
         cancellation_boundary!();
     }
@@ -1028,11 +994,7 @@ fn layout_snapshot_attempt(
             | LayoutStage::PlaceLabels
             | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_straight_edges_fallback_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_straight_edges_fallback_checked()?;
         stage_boundary!("StraightEdgesFallback");
         cancellation_boundary!();
     }
@@ -1045,11 +1007,7 @@ fn layout_snapshot_attempt(
             | LayoutStage::PlaceLabels
             | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_balance_edge_segments_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_balance_edge_segments_checked()?;
         stage_boundary!("BalanceEdgeSegments");
         cancellation_boundary!();
     }
@@ -1061,11 +1019,7 @@ fn layout_snapshot_attempt(
             | LayoutStage::PlaceLabels
             | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_fix_cluster_edge_branching_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_fix_cluster_edge_branching_checked()?;
         stage_boundary!("FixClusterEdgeBranching");
         cancellation_boundary!();
     }
@@ -1076,11 +1030,7 @@ fn layout_snapshot_attempt(
             | LayoutStage::PlaceLabels
             | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_trace_edges_to_shape_border_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_trace_edges_to_shape_border_checked()?;
         stage_boundary!("TraceEdgesToShapeBorder");
         cancellation_boundary!();
     }
@@ -1088,11 +1038,7 @@ fn layout_snapshot_attempt(
         requested_stage,
         LayoutStage::ReorderDuplicates | LayoutStage::PlaceLabels | LayoutStage::Normalize
     ) {
-        if let Err(error) = pipeline.run_reorder_duplicates_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_reorder_duplicates_checked()?;
         cancellation_boundary!();
         pipeline.trace_node_stage("ReorderDuplicates");
         stage_boundary!("ReorderDuplicates");
@@ -1102,53 +1048,31 @@ fn layout_snapshot_attempt(
         LayoutStage::PlaceLabels | LayoutStage::Normalize
     ) {
         if let Err(error) = pipeline.run_second_bin_pack() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(container_orientation::layout_error_for_work(
+            return Err(container_orientation::layout_error_for_work(
                 error,
                 seed,
                 "BinPack",
                 binpack_guard::MAX_BIN_PACK_WORK_UNITS,
             ));
-            return snapshot;
         }
         pipeline.trace_node_stage("BinPack");
         stage_boundary!("BinPack");
-        if let Err(error) = pipeline.run_place_labels() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_place_labels()?;
         pipeline.trace_node_stage("PlaceLabels");
         stage_boundary!("PlaceLabels");
-        if let Err(error) = pipeline.run_nudge_edge_channels_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_nudge_edge_channels_checked()?;
         stage_boundary!("NudgeEdgeChannels");
-        if let Err(error) = pipeline.run_shortcut_edge_routes_checked() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_shortcut_edge_routes_checked()?;
         stage_boundary!("ShortcutEdgeRoutes");
         cancellation_boundary!();
     }
     if requested_stage == LayoutStage::Normalize {
-        if let Err(error) = pipeline.run_normalize() {
-            let mut snapshot = pipeline.snapshot(requested_stage);
-            snapshot.layout_error = Some(error);
-            return snapshot;
-        }
+        pipeline.run_normalize()?;
         cancellation_boundary!();
         pipeline.trace_node_stage("Normalize");
         stage_boundary!("Normalize");
     }
-    if options.keep_completed_arena {
-        pipeline.into_seed_snapshot(requested_stage)
-    } else {
-        pipeline.snapshot(requested_stage)
-    }
+    Ok(())
 }
 
 pub(super) fn prepare_compound_candidate_state(graph: &mut ArenaGraph) {
@@ -1213,11 +1137,20 @@ fn reset_compound_route_state(graph: &mut ArenaGraph) {
     }
 }
 
-fn graph_race_score(
+struct ScoredSeedRoutes {
+    routes: BTreeMap<EdgeId, Vec<Point>>,
+    edge_order: Vec<EdgeId>,
+    breakdown: evaluation::RaceScoreBreakdown,
+    input_crossings: Option<u64>,
+}
+
+fn score_seed_routes(
     graph: &ArenaGraph,
-) -> Result<(evaluation::RaceScoreBreakdown, Vec<EdgeId>), LayoutError> {
+    include_input_crossings: bool,
+) -> Result<ScoredSeedRoutes, LayoutError> {
     // Like quality.evaluateWithAreaLimit, traverse the live edge order.
-    // Keep it for the crossing score and the public candidate report.
+    // The result map shares these route values, while crossings use the live
+    // edge order and the public geometry score uses the map's input-ID order.
     let edges = graph.member_edges();
     let mut edge_order = Vec::with_capacity(edges.size_hint().0);
     let mut routes = BTreeMap::new();
@@ -1231,21 +1164,27 @@ fn graph_race_score(
             clustered_edges.insert(edge.input_id);
         }
     }
-    let breakdown = evaluation::evaluate_race_seed_layout(
+    let (breakdown, input_crossings) = evaluation::evaluate_race_seed_layout(
         &routes,
         &clustered_edges,
         labels::score_existing_label_placements_checked(graph)?,
         &edge_order,
+        include_input_crossings,
     );
-    Ok((breakdown, edge_order))
+    Ok(ScoredSeedRoutes {
+        routes,
+        edge_order,
+        breakdown,
+        input_crossings,
+    })
 }
 
 fn graph_race_selection_score(
     graph: &ArenaGraph,
 ) -> Result<evaluation::RaceSelectionScore, LayoutError> {
-    let (race, _) = graph_race_score(graph)?;
+    let ScoredSeedRoutes { breakdown, .. } = score_seed_routes(graph, false)?;
     Ok(evaluation::RaceSelectionScore {
-        penalty: race.selection_penalty(),
+        penalty: breakdown.selection_penalty(),
         area: evaluation::race_seed_graph_area(graph),
     })
 }
@@ -1256,6 +1195,12 @@ fn refresh_seed_layout_result(
     graph: &ArenaGraph,
     result: &mut LayoutResult,
 ) -> Result<evaluation::RaceSelectionScore, LayoutError> {
+    let ScoredSeedRoutes {
+        routes,
+        edge_order,
+        breakdown: race,
+        input_crossings,
+    } = score_seed_routes(graph, true)?;
     result.boxes = graph
         .nodes
         .iter()
@@ -1276,10 +1221,7 @@ fn refresh_seed_layout_result(
             ))
         })
         .collect();
-    result.routes = graph
-        .member_edges()
-        .map(|edge| (edge.input_id, edge.route.read().into_vec()))
-        .collect();
+    result.routes = routes;
     result.edge_labels = graph
         .member_edges()
         .filter_map(|edge| edge.label.clone().map(|label| (edge.input_id, label)))
@@ -1300,8 +1242,12 @@ fn refresh_seed_layout_result(
             )
         })
         .collect();
-    let score = evaluation::evaluate_layout(input, &result.boxes, &result.routes);
-    let (race, edge_order) = graph_race_score(graph)?;
+    let score = evaluation::evaluate_layout_with_crossings(
+        input,
+        &result.boxes,
+        &result.routes,
+        input_crossings,
+    );
     let selection = evaluation::RaceSelectionScore {
         penalty: race.selection_penalty(),
         area: evaluation::race_seed_graph_area(graph),
@@ -1316,7 +1262,7 @@ fn refresh_seed_layout_result(
         candidate.race_score_components = Some(RaceScoreComponents {
             route_turns: race.route_turns,
             diagonal_segments: race.diagonal_segments,
-            crossings: race.crossings,
+            crossings: race.crossings as f64,
             label_score: race.label_score,
             label_penalty: race.label_penalty,
             selection_area: selection.area,
@@ -1815,121 +1761,63 @@ struct SeedCandidate<T> {
 }
 
 /// The completed ordinary candidate and its arena state. The arena is kept
-/// only inside the seed race so the adapter can run one post-selection
-/// `CompoundCandidate` trial without replaying layout or changing tracing.
+/// through post-selection refinements so they can use the completed placement.
 struct SeedLayout {
     result: LayoutResult,
     graph: ArenaGraph,
     orientation: OrientationTrial,
 }
 
-struct SeedRace<T> {
-    winner: SeedCandidate<T>,
-    received: Vec<SeedCandidate<T>>,
+struct ScoredSeedLayout {
+    graph: ArenaGraph,
+    orientation: OrientationTrial,
+    boxes: BTreeMap<NodeId, Rect>,
+    routes: BTreeMap<EdgeId, Vec<Point>>,
+    report: CandidateReport,
 }
 
-fn layout_result_for_seed(
-    input: &Graph,
-    seed: i64,
-    cancellation: Option<&CancellationToken>,
-    options: SeedAttemptOptions<'_>,
-) -> Result<SeedCandidate<SeedLayout>, LayoutError> {
-    if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return Err(cancellation
-            .as_ref()
-            .and_then(|token| token.error())
-            .unwrap_or(LayoutError::Cancelled));
-    }
-    let (mut snapshot, orientation) = with_cancellation(cancellation, || {
-        container_orientation::with_orientation_trial(options.orientation, seed, || {
-            layout_snapshot_with_options(
-                input,
-                seed,
-                LayoutStage::Normalize,
-                SeedAttemptOptions {
-                    keep_completed_arena: true,
-                    ..options
-                },
-            )
-        })
-    })?;
-    if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return Err(cancellation
-            .as_ref()
-            .and_then(|token| token.error())
-            .unwrap_or(LayoutError::Cancelled));
-    }
-    if let Some(error) = snapshot.layout_error.take() {
-        return Err(error);
-    }
-    // result.go evaluateSeedResult: validateCompletedGraph runs before the
-    // topology and metadata checks and before scoring.
-    if let Some(error) = snapshot.graph.as_ref().and_then(completed_graph_error) {
-        return Err(error);
-    }
-    let boxes = snapshot
-        .nodes
-        .iter()
-        .map(|node| (node.node, node.rect))
-        .collect::<BTreeMap<_, _>>();
-    let mut routes = BTreeMap::new();
-    let mut edge_labels = BTreeMap::new();
-    for edge in snapshot.edges {
-        routes.insert(edge.edge, edge.points);
-        if let Some(label) = edge.label {
-            edge_labels.insert(edge.edge, label);
-        }
-    }
-    // d2talalayout.buildLayoutPatch (patch.go:215–239) replaces Graph.Edges
-    // with the surviving input edges. BuildSequence has permanently removed
-    // the defining step connections; a missing route is not an exported edge.
-    let removed_edges = input
-        .edges()
-        .map(|(id, _)| id)
-        .filter(|id| !routes.contains_key(id))
-        .collect();
-    let node_labels = snapshot
-        .nodes
-        .iter()
-        .map(|node| {
-            (
-                node.node,
-                NodeLabelState {
-                    font_size_committed: true,
-                    size: node.label_size,
-                    font_size: node.font_size,
-                    position: node.label_position,
-                    icon_position: node.icon_position,
-                },
-            )
-        })
-        .collect();
-    let score = evaluation::evaluate_layout(input, &boxes, &routes);
-    let graph = snapshot
-        .graph
-        .take()
-        .ok_or(LayoutError::TimedOut("missing completed TALA graph"))?;
-    if let Some(error) = authored_position_metadata_error(input, &graph) {
-        return Err(error);
-    }
-    let (race_breakdown, race_seed_edge_order) = graph_race_score(&graph)?;
-    let selection_score = evaluation::RaceSelectionScore {
-        penalty: race_breakdown.selection_penalty(),
-        area: evaluation::race_seed_graph_area(&graph),
-    };
-    // result.go evaluateSeedResult: quality.EvaluateWithArea follows the
-    // metadata validation, and a non-finite penalty fails this seed.
-    if !selection_score.penalty.is_finite() {
-        return Err(LayoutError::EngineValidation(
-            "TALA seed result has a non-finite score".into(),
-        ));
-    }
-    let race_score = selection_score.penalty;
-    Ok(SeedCandidate {
-        index: 0,
-        seed,
-        score: selection_score,
-        value: SeedLayout {
+impl SeedCandidate<ScoredSeedLayout> {
+    fn into_layout(self, input: &Graph) -> SeedCandidate<SeedLayout> {
+        let ScoredSeedLayout {
+            graph,
+            orientation,
+            boxes,
+            routes,
+            report,
+        } = self.value;
+        let node_labels = graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                graph.topology_arena_id().is_none()
+                    || graph.topology_source_input_node(node.input_id).is_some()
+            })
+            .map(|node| {
+                (
+                    node.input_id,
+                    NodeLabelState {
+                        font_size_committed: true,
+                        size: node.label_size,
+                        font_size: node.font_size,
+                        position: node.label_position,
+                        icon_position: node.icon_position,
+                    },
+                )
+            })
+            .collect();
+        let edge_labels = graph
+            .member_edges()
+            .filter_map(|edge| edge.label.clone().map(|label| (edge.input_id, label)))
+            .collect();
+        // d2talalayout.buildLayoutPatch (patch.go:215–239) replaces Graph.Edges
+        // with the surviving input edges. BuildSequence has permanently removed
+        // the defining step connections; a missing route is not an exported edge.
+        let removed_edges = input
+            .edges()
+            .map(|(id, _)| id)
+            .filter(|id| !routes.contains_key(id))
+            .collect();
+        let value = SeedLayout {
             graph,
             orientation,
             result: LayoutResult {
@@ -1947,28 +1835,133 @@ fn layout_result_for_seed(
                 edge_labels,
                 node_labels,
                 report: LayoutReport {
-                    selected_seed: seed,
+                    selected_seed: self.seed,
                     selected_pass: 0,
-                    score: score.clone(),
+                    score: report.score.clone(),
                     improvement_passes: 1,
-                    candidates: vec![CandidateReport {
-                        seed,
-                        pass: 0,
-                        accepted: score.invalidities == 0,
-                        score,
-                        race_score: Some(race_score),
-                        race_score_components: Some(RaceScoreComponents {
-                            route_turns: race_breakdown.route_turns,
-                            diagonal_segments: race_breakdown.diagonal_segments,
-                            crossings: race_breakdown.crossings,
-                            label_score: race_breakdown.label_score,
-                            label_penalty: race_breakdown.label_penalty,
-                            selection_area: selection_score.area,
-                        }),
-                        race_seed_edge_order: Some(race_seed_edge_order),
-                    }],
+                    candidates: vec![report],
                     warnings: Vec::new(),
                 },
+            },
+        };
+        SeedCandidate {
+            index: self.index,
+            seed: self.seed,
+            score: self.score,
+            value,
+        }
+    }
+}
+
+fn layout_result_for_seed(
+    input: &Graph,
+    seed: i64,
+    cancellation: Option<&CancellationToken>,
+    options: SeedAttemptOptions<'_>,
+) -> Result<SeedCandidate<SeedLayout>, LayoutError> {
+    Ok(score_seed_layout(input, seed, cancellation, options)?.into_layout(input))
+}
+
+fn score_seed_layout(
+    input: &Graph,
+    seed: i64,
+    cancellation: Option<&CancellationToken>,
+    options: SeedAttemptOptions<'_>,
+) -> Result<SeedCandidate<ScoredSeedLayout>, LayoutError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(cancellation
+            .as_ref()
+            .and_then(|token| token.error())
+            .unwrap_or(LayoutError::Cancelled));
+    }
+    let (completed, orientation) = with_cancellation(cancellation, || {
+        container_orientation::with_orientation_trial(options.orientation, seed, || {
+            run_layout_pipeline(
+                input,
+                seed,
+                LayoutStage::Normalize,
+                options,
+                |mut pipeline, result| {
+                    result?;
+                    // evaluateSeedResult receives the completed graph directly
+                    // (result.go). Diagnostic stage records are built on demand.
+                    pipeline.graph.detach_cost_owner();
+                    pipeline.graph.projection_memo = Default::default();
+                    Ok(pipeline.graph)
+                },
+            )
+        })
+    })?;
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(cancellation
+            .as_ref()
+            .and_then(|token| token.error())
+            .unwrap_or(LayoutError::Cancelled));
+    }
+    let graph = completed?;
+    // result.go evaluateSeedResult: validateCompletedGraph runs before the
+    // topology and metadata checks and before scoring.
+    if let Some(error) = completed_graph_error(&graph) {
+        return Err(error);
+    }
+    if let Some(error) = authored_position_metadata_error(input, &graph) {
+        return Err(error);
+    }
+    let ScoredSeedRoutes {
+        routes,
+        edge_order: race_seed_edge_order,
+        breakdown: race_breakdown,
+        input_crossings,
+    } = score_seed_routes(&graph, true)?;
+    let selection_score = evaluation::RaceSelectionScore {
+        penalty: race_breakdown.selection_penalty(),
+        area: evaluation::race_seed_graph_area(&graph),
+    };
+    // result.go evaluateSeedResult: quality.EvaluateWithArea follows the
+    // metadata validation, and a non-finite penalty fails this seed.
+    if !selection_score.penalty.is_finite() {
+        return Err(LayoutError::EngineValidation(
+            "TALA seed result has a non-finite score".into(),
+        ));
+    }
+    let mut boxes = BTreeMap::new();
+    for node in graph.nodes.iter().filter(|node| {
+        graph.topology_arena_id().is_none()
+            || graph.topology_source_input_node(node.input_id).is_some()
+    }) {
+        boxes.insert(
+            node.input_id,
+            Rect {
+                origin: graph.position(node.input_id).unwrap_or_default(),
+                size: node.rect.size,
+            },
+        );
+    }
+    let score = evaluation::evaluate_layout_with_crossings(input, &boxes, &routes, input_crossings);
+    Ok(SeedCandidate {
+        index: 0,
+        seed,
+        score: selection_score,
+        value: ScoredSeedLayout {
+            graph,
+            orientation,
+            boxes,
+            routes,
+            report: CandidateReport {
+                seed,
+                pass: 0,
+                accepted: score.invalidities == 0,
+                score,
+                race_score: Some(selection_score.penalty),
+                race_score_components: Some(RaceScoreComponents {
+                    route_turns: race_breakdown.route_turns,
+                    diagonal_segments: race_breakdown.diagonal_segments,
+                    crossings: race_breakdown.crossings as f64,
+                    label_score: race_breakdown.label_score,
+                    label_penalty: race_breakdown.label_penalty,
+                    selection_area: selection_score.area,
+                }),
+                race_seed_edge_order: Some(race_seed_edge_order),
             },
         },
     })
@@ -2369,8 +2362,7 @@ fn build_compact_hierarchy_candidate(
                 },
             )
         },
-    )?
-    .winner;
+    )?;
     #[cfg(feature = "diagnostic-traces")]
     if trace_env_enabled("TALA_TRACE_COMPACT") {
         eprintln!(
@@ -2604,8 +2596,7 @@ fn flexible_rank_trial(
                     },
                 )
             },
-        )?
-        .winner;
+        )?;
         if !same_ranked_members(&incumbent.value.graph, &candidate.value.graph) {
             return Ok(None);
         }
@@ -2844,8 +2835,7 @@ fn build_loop_clearance_candidate(
                 },
             )
         },
-    )?
-    .winner;
+    )?;
     if !inspect(&candidate.value.graph)?.improves(&before) {
         return Ok(None);
     }
@@ -3274,12 +3264,13 @@ fn race_seed_layouts(
     };
     let multiple_seeds = seeds.len() > 1;
     let worker_cancellation = cancellation.clone();
-    let race = race_seed_candidates_with_cancellation(
+    let mut reports = vec![None; seeds.len()];
+    let winner = coordinate_seed_candidates(
         seeds,
         max_concurrency,
         cancellation.clone(),
         move |index, seed| {
-            let mut candidate = layout_result_for_seed(
+            let mut candidate = score_seed_layout(
                 &worker_input.source,
                 seed,
                 worker_cancellation.as_ref(),
@@ -3292,28 +3283,17 @@ fn race_seed_layouts(
             candidate.index = index;
             Ok(candidate)
         },
+        |candidate| {
+            reports[candidate.index] = Some(candidate.value.report);
+        },
     )?;
 
-    let mut winner = race.winner;
-    let mut candidates = race
-        .received
-        .into_iter()
-        .map(|candidate| {
-            let mut report = candidate.value.result.report.candidates[0].clone();
-            report.seed = candidate.seed;
-            (candidate.index, report)
-        })
-        .collect::<Vec<_>>();
-    candidates.push((winner.index, {
-        let mut report = winner.value.result.report.candidates[0].clone();
-        report.seed = winner.seed;
-        report
-    }));
-    candidates.stable_sort_by_key(|(index, _)| *index);
-    let candidates = candidates
-        .into_iter()
-        .map(|(_, report)| report)
-        .collect::<Vec<_>>();
+    reports[winner.index] = Some(winner.value.report.clone());
+    // Go's coordinator selects from scored attempts (layout.go:183–213)
+    // before building the output patch. Keep Rust's per-seed geometry scores
+    // for the public report and collect the publication fields once here.
+    let mut winner = winner.into_layout(&input);
+    let candidates = reports.into_iter().flatten().collect::<Vec<_>>();
     let mut warnings = Vec::new();
     if candidates.len() < seeds.len() {
         warnings.push(format!(
@@ -3735,6 +3715,68 @@ pub(super) fn available_parallelism() -> usize {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn configured_helper_parallelism() -> Option<usize> {
+    static CONFIGURED: OnceLock<Option<usize>> = OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn scoring_parallelism() -> usize {
+    static PARTICIPANTS: OnceLock<usize> = OnceLock::new();
+    *PARTICIPANTS.get_or_init(|| {
+        configured_helper_parallelism()
+            .filter(|&value| value > 0)
+            .unwrap_or(6)
+            .min(available_parallelism())
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn seed_helper_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        // Go schedules EdgeLength and routing helpers on the same processors.
+        // Keep the small pool the frequent EdgeLength scopes already use.
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(scoring_parallelism().saturating_sub(1).max(1))
+            .build()
+            .expect("TALA helper pool should build")
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn routing_parallelism() -> usize {
+    if rayon::current_thread_index().is_some() {
+        return rayon::current_num_threads();
+    }
+    static PARTICIPANTS: OnceLock<usize> = OnceLock::new();
+    *PARTICIPANTS.get_or_init(|| {
+        configured_helper_parallelism()
+            .or_else(|| {
+                std::env::var("RAYON_RS_NUM_CPUS")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+            })
+            .filter(|&value| value > 0)
+            .unwrap_or_else(scoring_parallelism)
+            .min(scoring_parallelism())
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn routing_helper_scope<'scope, R>(body: impl FnOnce(&rayon::Scope<'scope>) -> R) -> R {
+    if rayon::current_thread_index().is_some() {
+        rayon::in_place_scope(body)
+    } else {
+        seed_helper_pool().in_place_scope(body)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn spawn_seed_worker(work: impl FnOnce() + Send + Clone + 'static) {
     for size in SEED_WORKER_STACK_SIZES {
         if thread::Builder::new()
@@ -3749,12 +3791,13 @@ fn spawn_seed_worker(work: impl FnOnce() + Send + Clone + 'static) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn race_seed_candidates_with_cancellation<T, F>(
+fn coordinate_seed_candidates<T, F>(
     seeds: &[i64],
     max_concurrency: usize,
     cancellation: Option<CancellationToken>,
     run_candidate: F,
-) -> Result<SeedRace<T>, LayoutError>
+    mut discard: impl FnMut(SeedCandidate<T>),
+) -> Result<SeedCandidate<T>, LayoutError>
 where
     T: Send + 'static,
     F: Fn(usize, i64) -> Result<SeedCandidate<T>, LayoutError> + Send + Sync + 'static,
@@ -3807,16 +3850,13 @@ where
     }
     drop(sender);
 
-    let mut best_position = None;
-    let mut received = Vec::with_capacity(seeds.len());
+    let mut winner = None;
     let mut attempt_errors = vec![None; seeds.len()];
     let mut completed = 0;
     let mut cancellation_observed = false;
 
-    // D2 v0.9.0's coordinateLocalSeeds drains every configured attempt before
-    // reducing the completed results. Do not let worker completion timing
-    // select a partial seed set; a caller deadline is conveyed through the
-    // cancellation token and checked by each candidate's work guards.
+    // coordinateLocalSeeds (layout.go:183–204) keeps one incumbent while
+    // draining every attempt. Check cancellation after the queue drains.
     while completed < seeds.len() {
         cancellation_observed |= cancellation
             .as_ref()
@@ -3831,12 +3871,7 @@ where
 
         match result {
             Ok((_, _, Ok(candidate))) => {
-                if best_position
-                    .is_none_or(|position| candidate_is_better(&candidate, &received[position]))
-                {
-                    best_position = Some(received.len());
-                }
-                received.push(candidate);
+                consider_seed_candidate(&mut winner, candidate, &mut discard);
                 completed += 1;
             }
             Ok((index, seed, Err(error))) => {
@@ -3862,29 +3897,14 @@ where
             ),
         });
     }
-    let Some(best_position) = best_position else {
+    winner.ok_or_else(|| {
         let attempts = attempt_errors.into_iter().flatten().collect::<Vec<_>>();
-        return Err(if attempts.is_empty() {
+        if attempts.is_empty() {
             LayoutError::TimedOut("Autolayout")
         } else {
             LayoutError::AllSeedAttemptsFailed { attempts }
-        });
-    };
-    let winner = received.swap_remove(best_position);
-    Ok(SeedRace { winner, received })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn race_seed_candidates<T, F>(
-    seeds: &[i64],
-    max_concurrency: usize,
-    run_candidate: F,
-) -> Result<SeedRace<T>, LayoutError>
-where
-    T: Send + 'static,
-    F: Fn(usize, i64) -> Result<SeedCandidate<T>, LayoutError> + Send + Sync + 'static,
-{
-    race_seed_candidates_with_cancellation(seeds, max_concurrency, None, run_candidate)
+        }
+    })
 }
 
 /// Browsers do not provide the blocking threads used by the native seed
@@ -3892,12 +3912,13 @@ where
 /// score/tie reduction instead. This keeps the WASM API synchronous and usable
 /// without cross-origin-isolated shared memory.
 #[cfg(target_arch = "wasm32")]
-fn race_seed_candidates_with_cancellation<T, F>(
+fn coordinate_seed_candidates<T, F>(
     seeds: &[i64],
     max_concurrency: usize,
     cancellation: Option<CancellationToken>,
     run_candidate: F,
-) -> Result<SeedRace<T>, LayoutError>
+    mut discard: impl FnMut(SeedCandidate<T>),
+) -> Result<SeedCandidate<T>, LayoutError>
 where
     F: Fn(usize, i64) -> Result<SeedCandidate<T>, LayoutError>,
 {
@@ -3905,20 +3926,14 @@ where
         return Err(LayoutError::NoSeeds);
     }
 
-    let mut best_position = None;
-    let mut received = Vec::with_capacity(seeds.len());
+    let mut winner = None;
     let mut attempt_errors = vec![None; seeds.len()];
 
     let _ = max_concurrency;
     for (index, seed) in seeds.iter().copied().enumerate() {
         match run_candidate(index, seed) {
             Ok(candidate) => {
-                if best_position
-                    .is_none_or(|position| candidate_is_better(&candidate, &received[position]))
-                {
-                    best_position = Some(received.len());
-                }
-                received.push(candidate);
+                consider_seed_candidate(&mut winner, candidate, &mut discard);
             }
             Err(error) => attempt_errors[index] = Some((seed, error)),
         }
@@ -3938,28 +3953,45 @@ where
             ),
         });
     }
-    let Some(best_position) = best_position else {
+    winner.ok_or_else(|| {
         let attempts = attempt_errors.into_iter().flatten().collect::<Vec<_>>();
-        return Err(if attempts.is_empty() {
+        if attempts.is_empty() {
             LayoutError::TimedOut("Autolayout")
         } else {
             LayoutError::AllSeedAttemptsFailed { attempts }
-        });
-    };
-    let winner = received.swap_remove(best_position);
-    Ok(SeedRace { winner, received })
+        }
+    })
 }
 
-#[cfg(target_arch = "wasm32")]
-fn race_seed_candidates<T, F>(
+fn consider_seed_candidate<T>(
+    winner: &mut Option<SeedCandidate<T>>,
+    candidate: SeedCandidate<T>,
+    discard: &mut impl FnMut(SeedCandidate<T>),
+) {
+    let losing = if winner
+        .as_ref()
+        .is_none_or(|incumbent| candidate_is_better(&candidate, incumbent))
+    {
+        winner.replace(candidate)
+    } else {
+        Some(candidate)
+    };
+    if let Some(losing) = losing {
+        discard(losing);
+    }
+}
+
+fn race_seed_candidates_with_cancellation<T, F>(
     seeds: &[i64],
     max_concurrency: usize,
+    cancellation: Option<CancellationToken>,
     run_candidate: F,
-) -> Result<SeedRace<T>, LayoutError>
+) -> Result<SeedCandidate<T>, LayoutError>
 where
-    F: Fn(usize, i64) -> Result<SeedCandidate<T>, LayoutError>,
+    T: Send + 'static,
+    F: Fn(usize, i64) -> Result<SeedCandidate<T>, LayoutError> + Send + Sync + 'static,
 {
-    race_seed_candidates_with_cancellation(seeds, max_concurrency, None, run_candidate)
+    coordinate_seed_candidates(seeds, max_concurrency, cancellation, run_candidate, drop)
 }
 
 pub(crate) fn route_existing(
@@ -6662,6 +6694,23 @@ mod race_seed_tests {
         candidate_with_area(index, seed, penalty, 1.0)
     }
 
+    fn race_seed_candidates<T, F>(
+        seeds: &[i64],
+        max_concurrency: usize,
+        run_candidate: F,
+    ) -> Result<(SeedCandidate<T>, Vec<i64>), LayoutError>
+    where
+        T: Send + 'static,
+        F: Fn(usize, i64) -> Result<SeedCandidate<T>, LayoutError> + Send + Sync + 'static,
+    {
+        let mut discarded = Vec::new();
+        let winner =
+            coordinate_seed_candidates(seeds, max_concurrency, None, run_candidate, |losing| {
+                discarded.push(losing.seed);
+            })?;
+        Ok((winner, discarded))
+    }
+
     fn candidate_with_area(
         index: usize,
         seed: i64,
@@ -6679,7 +6728,7 @@ mod race_seed_tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn race_seed_ties_choose_the_highest_requested_index() {
-        let race = race_seed_candidates(&[11, 22, 33], 3, |index, seed| {
+        let (winner, mut discarded) = race_seed_candidates(&[11, 22, 33], 3, |index, seed| {
             // Deliberately deliver the candidates out of order. The
             // published choice must remain independent of completion
             // order when TALA treats the scores as equal.
@@ -6688,9 +6737,10 @@ mod race_seed_tests {
         })
         .expect("all test candidates should finish");
 
-        assert_eq!(race.winner.index, 2);
-        assert_eq!(race.winner.seed, 33);
-        assert_eq!(race.received.len(), 2);
+        assert_eq!(winner.index, 2);
+        assert_eq!(winner.seed, 33);
+        discarded.sort_unstable();
+        assert_eq!(discarded, vec![11, 22]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -6703,20 +6753,22 @@ mod race_seed_tests {
         let maximum = Arc::new(AtomicUsize::new(0));
         let active_for_run = Arc::clone(&active);
         let maximum_for_run = Arc::clone(&maximum);
-        let race = race_seed_candidates(&[1, 2, 3, 4, 5, 6], 2, move |index, seed| {
-            let cpus = available_parallelism();
-            assert_eq!(seed_parallelism(), cpus / cpus.min(2));
-            let current = active_for_run.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-            maximum_for_run.fetch_max(current, AtomicOrdering::SeqCst);
-            thread::sleep(Duration::from_millis(10));
-            active_for_run.fetch_sub(1, AtomicOrdering::SeqCst);
-            Ok(candidate(index, seed, seed as f64))
-        })
-        .expect("bounded seed attempts should finish");
+        let (winner, mut discarded) =
+            race_seed_candidates(&[1, 2, 3, 4, 5, 6], 2, move |index, seed| {
+                let cpus = available_parallelism();
+                assert_eq!(seed_parallelism(), cpus / cpus.min(2));
+                let current = active_for_run.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                maximum_for_run.fetch_max(current, AtomicOrdering::SeqCst);
+                thread::sleep(Duration::from_millis(10));
+                active_for_run.fetch_sub(1, AtomicOrdering::SeqCst);
+                Ok(candidate(index, seed, seed as f64))
+            })
+            .expect("bounded seed attempts should finish");
 
-        assert_eq!(race.winner.seed, 1);
+        assert_eq!(winner.seed, 1);
         assert!(maximum.load(AtomicOrdering::SeqCst) <= 2);
-        assert_eq!(race.received.len(), 5);
+        discarded.sort_unstable();
+        assert_eq!(discarded, vec![2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -6752,7 +6804,7 @@ mod race_seed_tests {
 
         let slow_candidate_finished = Arc::new(AtomicBool::new(false));
         let slow_candidate_finished_by_run = Arc::clone(&slow_candidate_finished);
-        let race = race_seed_candidates(&[11, 22], 2, move |index, seed| {
+        let (winner, discarded) = race_seed_candidates(&[11, 22], 2, move |index, seed| {
             if seed == 11 {
                 thread::sleep(Duration::from_millis(50));
                 slow_candidate_finished_by_run.store(true, AtomicOrdering::SeqCst);
@@ -6763,9 +6815,44 @@ mod race_seed_tests {
         })
         .expect("all configured seed attempts should finish");
 
-        assert_eq!(race.winner.seed, 11);
-        assert_eq!(race.received.len(), 1);
+        assert_eq!(winner.seed, 11);
+        assert_eq!(discarded, vec![22]);
         assert!(slow_candidate_finished.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn race_seed_discards_losing_candidates_while_the_queue_is_active() {
+        let (sender, receiver) = mpsc::channel();
+        let receiver = std::sync::Mutex::new(receiver);
+        let mut discarded = Vec::new();
+        let winner = coordinate_seed_candidates(
+            &[11, 22, 33],
+            1,
+            None,
+            move |index, seed| {
+                if seed == 33 {
+                    assert_eq!(
+                        receiver
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5)),
+                        Ok(22)
+                    );
+                }
+                let penalty = if seed == 33 { 0.0 } else { seed as f64 };
+                Ok(candidate(index, seed, penalty))
+            },
+            |losing| {
+                if losing.seed == 22 {
+                    sender.send(losing.seed).unwrap();
+                }
+                discarded.push(losing.seed);
+            },
+        )
+        .unwrap();
+        assert_eq!(winner.seed, 33);
+        assert_eq!(discarded, vec![22, 11]);
     }
 
     #[test]

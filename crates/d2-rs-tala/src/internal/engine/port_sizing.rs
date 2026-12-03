@@ -153,8 +153,7 @@ pub(super) fn build_candidate(
                 },
             )
         },
-    )?
-    .winner;
+    )?;
     let after = &candidate.value.graph;
     if turn_sources
         && (!candidate.value.orientation.source_eligible

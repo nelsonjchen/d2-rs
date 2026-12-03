@@ -32,6 +32,57 @@ fn size_bits(size: Size) -> (u64, u64) {
     (size.width.to_bits(), size.height.to_bits())
 }
 
+struct RefitContainer {
+    node: NodeId,
+    area: f64,
+    tala_id: i64,
+    slot: usize,
+}
+
+#[derive(Default)]
+struct ContainerRefitScratch {
+    containers: Vec<RefitContainer>,
+    children: Vec<NodeId>,
+    geometry_before_refit: Vec<(Option<Point>, Size)>,
+}
+
+thread_local! {
+    static CONTAINER_REFIT_SCRATCH: std::cell::Cell<ContainerRefitScratch> =
+        const { std::cell::Cell::new(ContainerRefitScratch {
+            containers: Vec::new(),
+            children: Vec::new(),
+            geometry_before_refit: Vec::new(),
+        }) };
+}
+
+struct ContainerRefitScratchLease(ContainerRefitScratch);
+
+impl ContainerRefitScratchLease {
+    fn new() -> Self {
+        Self(
+            CONTAINER_REFIT_SCRATCH
+                .try_with(std::cell::Cell::take)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+impl Drop for ContainerRefitScratchLease {
+    fn drop(&mut self) {
+        const MAX_RETAINED_ENTRIES: usize = 4096;
+        let scratch = &mut self.0;
+        if scratch.containers.capacity() <= MAX_RETAINED_ENTRIES
+            && scratch.children.capacity() <= MAX_RETAINED_ENTRIES
+            && scratch.geometry_before_refit.capacity() <= MAX_RETAINED_ENTRIES
+        {
+            scratch.containers.clear();
+            scratch.children.clear();
+            scratch.geometry_before_refit.clear();
+            let _ = CONTAINER_REFIT_SCRATCH.try_with(|slot| slot.set(std::mem::take(scratch)));
+        }
+    }
+}
+
 /// The last projected wrap for each container in one stable transpose.
 /// The child entries that refits can replace with full node copies are
 /// excluded, since their non-geometric inputs can change within the trial.
@@ -404,16 +455,16 @@ fn transaction_overlap_prefilter_excludes_pair(
 /// A positioned box in one overlap pass. As in Go's transaction validation,
 /// compute the far edges before scanning pairs.
 #[derive(Clone, Copy)]
-struct TransactionOverlapBox {
-    position: Point,
-    right: f64,
+pub(super) struct TransactionOverlapBox {
+    pub(super) position: Point,
+    pub(super) right: f64,
     bottom: f64,
     #[cfg(feature = "diagnostic-traces")]
     size: Size,
 }
 
 impl TransactionOverlapBox {
-    fn new(position: Point, size: Size) -> Self {
+    pub(super) fn new(position: Point, size: Size) -> Self {
         Self {
             position,
             right: position.x + size.width,
@@ -424,7 +475,7 @@ impl TransactionOverlapBox {
     }
 
     #[inline]
-    fn excludes(self, other: Self) -> bool {
+    pub(super) fn excludes(self, other: Self) -> bool {
         const MAX_SAFE_DELTA: f64 = 500.0;
         self.position.x > other.right + MAX_SAFE_DELTA
             || self.right + MAX_SAFE_DELTA < other.position.x
@@ -457,10 +508,9 @@ impl TransactionOverlapBox {
 fn transaction_broad_phase_pairs(
     boxes: &[Option<TransactionOverlapBox>],
     dirty: Option<&[bool]>,
-    scratch: &mut Vec<usize>,
     mut visit: impl FnMut(usize, usize) -> bool,
 ) -> bool {
-    let found = transaction_broad_phase_pairs_unverified(boxes, dirty, scratch, &mut visit);
+    let found = transaction_broad_phase_pairs_unverified(boxes, dirty, &mut visit);
     #[cfg(feature = "diagnostic-traces")]
     if crate::internal::trace_env_enabled("D2RS_VERIFY_BROAD_PHASE") {
         // Every pair, in index order, through the same prefilter.
@@ -492,7 +542,6 @@ fn transaction_broad_phase_pairs(
 fn transaction_broad_phase_pairs_unverified(
     boxes: &[Option<TransactionOverlapBox>],
     dirty: Option<&[bool]>,
-    scratch: &mut Vec<usize>,
     mut visit: impl FnMut(usize, usize) -> bool,
 ) -> bool {
     const MAX_SAFE_DELTA: f64 = 500.0;
@@ -519,25 +568,39 @@ fn transaction_broad_phase_pairs_unverified(
             return false;
         }
     }
-    scratch.clear();
-    scratch.extend(
+    let mut order = Vec::with_capacity(boxes.len());
+    order.extend(
         (0..boxes.len())
             .filter(|&index| boxes[index].is_some_and(|geometry| !geometry.position.x.is_nan())),
     );
-    scratch.sort_unstable_by(|&a, &b| {
+    order.sort_unstable_by(|&a, &b| {
         let (a, b) = (boxes[a].unwrap().position.x, boxes[b].unwrap().position.x);
         a.partial_cmp(&b).expect("ordered left edges")
     });
-    let mut window = Vec::new();
-    for &current in scratch.iter() {
-        let current_x = boxes[current].unwrap().position.x;
-        window.retain(|&other: &usize| !(current_x > boxes[other].unwrap().right + MAX_SAFE_DELTA));
-        for &other in &window {
-            if kept(other, current) && visit(other, current) {
+    // Compact the active window in the consumed prefix of the sorted order.
+    // The untouched suffix still holds the remaining boxes in sweep order.
+    let mut active_len = 0;
+    for cursor in 0..order.len() {
+        let current = order[cursor];
+        let current_box = boxes[current].unwrap();
+        let mut retained = 0;
+        for index in 0..active_len {
+            let other = order[index];
+            let other_box = boxes[other].unwrap();
+            if current_box.position.x > other_box.right + MAX_SAFE_DELTA {
+                continue;
+            }
+            order[retained] = other;
+            retained += 1;
+            if dirty.is_none_or(|dirty| dirty[other] || dirty[current])
+                && !other_box.excludes(current_box)
+                && visit(other, current)
+            {
                 return true;
             }
         }
-        window.push(current);
+        order[retained] = current;
+        active_len = retained + 1;
     }
     let unordered =
         |index: usize| boxes[index].is_some_and(|geometry| geometry.position.x.is_nan());
@@ -898,6 +961,21 @@ impl ArenaGraph {
     /// deliberately opt-in so release builds never pay for formatting or
     /// walking the projection maps.
     pub(super) fn trace_target_shared_geometry(&self, phase: &str) {
+        self.trace_target_shared_geometry_from(
+            phase,
+            self.transaction_external_containers.iter(),
+            self.transaction_external_container_children
+                .iter()
+                .map(|(&parent, children)| (parent, children.as_slice())),
+        );
+    }
+
+    pub(super) fn trace_target_shared_geometry_from<'a>(
+        &self,
+        phase: &str,
+        containers: impl Iterator<Item = &'a ArenaNode>,
+        children: impl Iterator<Item = (i64, &'a [ArenaNode])>,
+    ) {
         let Some(trace_mode) = crate::internal::trace_env_value("TALA_TRACE_TARGET_GEOMETRY")
         else {
             return;
@@ -931,22 +1009,18 @@ impl ArenaGraph {
             .filter(|node| ids.contains(&node.tala_id))
             .map(|node| (node.tala_id, node.position, node.rect.size))
             .collect::<Vec<_>>();
-        let external_containers = self
-            .transaction_external_containers
-            .iter()
+        let external_containers = containers
             .filter(|node| ids.contains(&node.tala_id))
             .map(|node| (node.tala_id, node.position, node.rect.size))
             .collect::<Vec<_>>();
-        let ordinary = self
-            .transaction_external_container_children
-            .iter()
+        let ordinary = children
             .filter_map(|(parent, children)| {
                 let selected = children
                     .iter()
                     .filter(|child| ids.contains(&child.tala_id))
                     .map(|child| (child.tala_id, child.position, child.rect.size))
                     .collect::<Vec<_>>();
-                (!selected.is_empty() || ids.contains(parent)).then_some((*parent, selected))
+                (!selected.is_empty() || ids.contains(&parent)).then_some((parent, selected))
             })
             .collect::<Vec<_>>();
         if trace_mode == "copyback-negative" {
@@ -2381,24 +2455,15 @@ impl ArenaGraph {
         }
     }
 
-    fn sync_nested_projected_ordinary_container(&mut self, container: NodeId) {
-        let container_tala_id = self.nodes[container.0 as usize].tala_id;
-        let Some(children) = self
-            .transaction_external_container_children
-            .get(&container_tala_id)
-            .cloned()
-        else {
-            return;
-        };
-        let Some((mut top_left, mut bottom_right)) = Self::fixed_external_node_bounds(&children)
-        else {
-            return;
-        };
+    fn projected_child_fit_bounds(
+        container: &ArenaNode,
+        children: &[ArenaNode],
+    ) -> Option<(Point, Point)> {
+        let (mut top_left, mut bottom_right) = Self::fixed_external_node_bounds(children)?;
         // Node.expandForLabels expands only a boundary child whose label
         // is wider than its shape box.
-        let wide_automatic =
-            self.nodes[container.0 as usize].needs_automatic_caption_room(children.iter());
-        for child in &children {
+        let wide_automatic = container.needs_automatic_caption_room(children.iter());
+        for child in children {
             let Some(label_size) = child.label_size else {
                 continue;
             };
@@ -2416,6 +2481,52 @@ impl ArenaGraph {
                     .max((position.x + child.rect.size.width + overhang).ceil());
             }
         }
+        Some((top_left, bottom_right))
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    #[cold]
+    fn verify_projected_child_fit(
+        container: &ArenaNode,
+        children: &[ArenaNode],
+        bounds: Option<(Point, Point)>,
+    ) {
+        let old_container = container.clone();
+        let old_children = children.to_vec();
+        let old_bounds = Self::projected_child_fit_bounds(&old_container, &old_children);
+        let bounds_bits =
+            |(top_left, bottom_right)| (point_bits(top_left), point_bits(bottom_right));
+        assert_eq!(bounds.map(bounds_bits), old_bounds.map(bounds_bits));
+        assert_eq!(
+            container.position.map(point_bits),
+            old_container.position.map(point_bits)
+        );
+        assert!(
+            children
+                .iter()
+                .map(|child| child.tala_id)
+                .eq(old_children.iter().map(|child| child.tala_id))
+        );
+        crate::internal::call_counts::count!(ProjectedChildFitVerified);
+    }
+
+    fn sync_nested_projected_ordinary_container(&mut self, container: NodeId) {
+        let container_node = &self.nodes[container.0 as usize];
+        let container_tala_id = container_node.tala_id;
+        let Some(children) = self
+            .transaction_external_container_children
+            .get(&container_tala_id)
+        else {
+            return;
+        };
+        let bounds = Self::projected_child_fit_bounds(container_node, children);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            Self::verify_projected_child_fit(container_node, children, bounds);
+        }
+        let Some((top_left, bottom_right)) = bounds else {
+            return;
+        };
         let content = Size {
             width: bottom_right.x - top_left.x,
             height: bottom_right.y - top_left.y,
@@ -2492,32 +2603,63 @@ impl ArenaGraph {
     /// pointers. This pass deliberately moves each direct child, not the
     /// member or vessel itself.
     pub(super) fn sync_nested_projected_cluster_member_children(&mut self, vessel_tala_id: i64) {
-        let members = self
+        let Some(members) = self
             .transaction_external_aggregate_children
             .get(&vessel_tala_id)
-            .cloned()
-            .unwrap_or_default();
-        for member in members.into_iter().filter(|member| member.is_container) {
-            let children = self
+        else {
+            return;
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        let old_members =
+            crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE").then(|| members.clone());
+        // Subtree translation changes positions and anchor offsets. The slice
+        // order and the size, label and inset data used for padding stay live.
+        for index in 0..members.len() {
+            let member = &self.transaction_external_aggregate_children[&vessel_tala_id][index];
+            #[cfg(feature = "diagnostic-traces")]
+            let old_member = old_members.as_ref().map(|members| {
+                let old_member = &members[index];
+                assert_eq!(member.tala_id, old_member.tala_id);
+                assert_eq!(member.is_container, old_member.is_container);
+                old_member
+            });
+            if !member.is_container {
+                continue;
+            }
+            let Some(children) = self
                 .transaction_external_container_children
                 .get(&member.tala_id)
-                .cloned()
-                .unwrap_or_default();
+            else {
+                continue;
+            };
             if children.is_empty() {
                 continue;
             }
-            let padding = Self::projected_container_padding(&member, &children, true);
+            let padding = Self::projected_container_padding(member, children, true);
             let child_tala_ids = children
                 .iter()
                 .map(|child| child.tala_id)
                 .collect::<Vec<_>>();
-            self.translate_projected_subtrees(
-                &child_tala_ids,
-                Point {
-                    x: padding.left,
-                    y: padding.top,
-                },
-            );
+            let delta = Point {
+                x: padding.left,
+                y: padding.top,
+            };
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(old_member) = old_member {
+                let old_children = children.clone();
+                let old_padding =
+                    Self::projected_container_padding(old_member, &old_children, true);
+                assert_eq!(delta.x.to_bits(), old_padding.left.to_bits());
+                assert_eq!(delta.y.to_bits(), old_padding.top.to_bits());
+                assert!(
+                    child_tala_ids
+                        .iter()
+                        .copied()
+                        .eq(old_children.iter().map(|child| child.tala_id))
+                );
+                crate::internal::call_counts::count!(ProjectedChildFitVerified);
+            }
+            self.translate_projected_subtrees(&child_tala_ids, delta);
         }
     }
 
@@ -2560,24 +2702,24 @@ impl ArenaGraph {
             );
         }
         let mut moved_tala_ids = roots.iter().copied().collect::<BTreeSet<_>>();
-        loop {
-            let mut changed = false;
+        let mut pending = moved_tala_ids.iter().copied().collect::<Vec<_>>();
+        while let Some(parent) = pending.pop() {
             for children_by_parent in [
                 &self.transaction_external_container_children,
                 &self.transaction_external_aggregate_children,
             ] {
-                for (&parent_tala_id, children) in children_by_parent {
-                    if !moved_tala_ids.contains(&parent_tala_id) {
-                        continue;
-                    }
+                if let Some(children) = children_by_parent.get(&parent) {
                     for child in children {
-                        changed |= moved_tala_ids.insert(child.tala_id);
+                        if moved_tala_ids.insert(child.tala_id) {
+                            pending.push(child.tala_id);
+                        }
                     }
                 }
             }
-            if !changed {
-                break;
-            }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            self.verify_projected_subtree_closure(roots, &moved_tala_ids);
         }
 
         let trace_object2 = crate::internal::trace_env_enabled("TALA_TRACE_OBJECT2")
@@ -2731,6 +2873,32 @@ impl ArenaGraph {
                 });
             eprintln!("OBJECT2_TRANSLATE_RUST_AFTER {:?}", positions);
         }
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    #[cold]
+    fn verify_projected_subtree_closure(&self, roots: &[i64], actual: &BTreeSet<i64>) {
+        let mut expected = roots.iter().copied().collect::<BTreeSet<_>>();
+        loop {
+            let mut changed = false;
+            for children_by_parent in [
+                &self.transaction_external_container_children,
+                &self.transaction_external_aggregate_children,
+            ] {
+                for (&parent, children) in children_by_parent {
+                    if expected.contains(&parent) {
+                        for child in children {
+                            changed |= expected.insert(child.tala_id);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        assert_eq!(*actual, expected);
+        crate::internal::call_counts::count!(ProjectedSubtreeVerified);
     }
 
     fn projected_node_ref_by_tala(&self, tala_id: i64) -> Option<&ArenaNode> {
@@ -3349,7 +3517,7 @@ impl ArenaGraph {
                     .split(',')
                     .any(|id| id.trim().parse::<i64>().ok() == Some(container_tala_id))
         });
-        let Some(container) = self.projected_node_by_tala(container_tala_id) else {
+        let Some(container) = self.projected_node_ref_by_tala(container_tala_id) else {
             return false;
         };
         if !container.is_container {
@@ -3358,46 +3526,30 @@ impl ArenaGraph {
         let Some(children) = self
             .transaction_external_container_children
             .get(&container_tala_id)
-            .cloned()
         else {
             return false;
         };
-        let Some((mut top_left, mut bottom_right)) = Self::fixed_external_node_bounds(&children)
-        else {
-            return false;
-        };
-        let wide_automatic = container.needs_automatic_caption_room(children.iter());
-        for child in &children {
-            let Some(label_size) = child.label_size else {
-                continue;
-            };
-            let Some(position) = child.position else {
-                continue;
-            };
-            if position.x != top_left.x && position.x + child.rect.size.width != bottom_right.x {
-                continue;
-            }
-            if child.needs_centered_label_width(wide_automatic) {
-                let overhang = (label_size.width - child.rect.size.width) * 0.5;
-                top_left.x = top_left.x.min((position.x - overhang).floor());
-                bottom_right.x = bottom_right
-                    .x
-                    .max((position.x + child.rect.size.width + overhang).ceil());
-            }
+        let bounds = Self::projected_child_fit_bounds(container, children);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            Self::verify_projected_child_fit(container, children, bounds);
         }
+        let Some((top_left, bottom_right)) = bounds else {
+            return false;
+        };
         let content = Size {
             width: bottom_right.x - top_left.x,
             height: bottom_right.y - top_left.y,
         };
         let padding = if with_padding {
-            Self::projected_container_padding(&container, &children, false)
+            Self::projected_container_padding(container, children, false)
         } else {
             Insets::uniform(0.0)
         };
         let Some(origin) = container.position else {
             return false;
         };
-        let inside = Self::shape_inside_placement_at_node(&container, content, padding, origin);
+        let inside = Self::shape_inside_placement_at_node(container, content, padding, origin);
         let child_tala_ids = children
             .iter()
             .map(|child| child.tala_id)
@@ -6498,43 +6650,37 @@ impl ArenaGraph {
                 position.map(|position| TransactionOverlapBox::new(position, size))
             })
             .collect::<Vec<_>>();
-        let mut scratch = Vec::new();
-        let bad = transaction_broad_phase_pairs(
-            &boxes,
-            dirty_flags.as_deref(),
-            &mut scratch,
-            |first, second| {
-                let (first_receives, second_receives) = (receivers[first], receivers[second]);
-                if !first_receives && !second_receives {
-                    return false;
-                }
-                // Prior overlap and ancestry are pair-wide exceptions. The
-                // broad phase already restricts pairs to dirty candidates.
-                if existing_overlaps.contains(&(first.min(second), first.max(second))) {
-                    return false;
-                }
-                let a = &state.nodes[first];
-                let b = &state.nodes[second];
-                if a.structural_ancestor_tala_ids.contains(&b.node.tala_id)
-                    || b.structural_ancestor_tala_ids.contains(&a.node.tala_id)
-                {
-                    return false;
-                }
-                let (Some(a_box), Some(b_box)) = (boxes[first], boxes[second]) else {
-                    return false;
-                };
-                (first_receives
-                    && a_box.overlaps(
-                        b_box,
-                        Self::projected_transaction_spacing_delta(a, a_box, b, b_box),
+        let bad = transaction_broad_phase_pairs(&boxes, dirty_flags.as_deref(), |first, second| {
+            let (first_receives, second_receives) = (receivers[first], receivers[second]);
+            if !first_receives && !second_receives {
+                return false;
+            }
+            // Prior overlap and ancestry are pair-wide exceptions. The
+            // broad phase already restricts pairs to dirty candidates.
+            if existing_overlaps.contains(&(first.min(second), first.max(second))) {
+                return false;
+            }
+            let a = &state.nodes[first];
+            let b = &state.nodes[second];
+            if a.structural_ancestor_tala_ids.contains(&b.node.tala_id)
+                || b.structural_ancestor_tala_ids.contains(&a.node.tala_id)
+            {
+                return false;
+            }
+            let (Some(a_box), Some(b_box)) = (boxes[first], boxes[second]) else {
+                return false;
+            };
+            (first_receives
+                && a_box.overlaps(
+                    b_box,
+                    Self::projected_transaction_spacing_delta(a, a_box, b, b_box),
+                ))
+                || (second_receives
+                    && b_box.overlaps(
+                        a_box,
+                        Self::projected_transaction_spacing_delta(b, b_box, a, a_box),
                     ))
-                    || (second_receives
-                        && b_box.overlaps(
-                            a_box,
-                            Self::projected_transaction_spacing_delta(b, b_box, a, a_box),
-                        ))
-            },
-        );
+        });
         !bad
     }
 
@@ -7492,8 +7638,7 @@ impl ArenaGraph {
             }
             false
         };
-        let mut scratch = Vec::new();
-        transaction_broad_phase_pairs(&boxes, None, &mut scratch, |first, second| {
+        transaction_broad_phase_pairs(&boxes, None, |first, second| {
             pair_is_bad(first, second) || pair_is_bad(second, first)
         })
     }
@@ -7785,22 +7930,33 @@ impl ArenaGraph {
                 sync_aggregates, active, external, keys, children, target_children
             );
         }
-        let mut containers = self
-            .nodes
-            .iter()
-            .filter(|node| node.is_container && node.position.is_some())
-            .map(|node| node.input_id)
-            .collect::<Vec<_>>();
-        containers.stable_sort_by(|left, right| {
-            let left_node = &self.nodes[left.0 as usize];
-            let right_node = &self.nodes[right.0 as usize];
-            let left_area = left_node.rect.size.width * left_node.rect.size.height;
-            let right_area = right_node.rect.size.width * right_node.rect.size.height;
-            left_area
-                .total_cmp(&right_area)
-                .then_with(|| left_node.tala_id.cmp(&right_node.tala_id))
+        // Go reuses its commit's container-order buffer. Take ownership of the
+        // scratch while refitting so nested refits can use their own buffers.
+        let mut lease = ContainerRefitScratchLease::new();
+        let scratch = &mut lease.0;
+        scratch.containers.extend(
+            self.nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.is_container && node.position.is_some())
+                .map(|(slot, node)| {
+                    let geometry = &self.nodes[node.input_id.0 as usize];
+                    RefitContainer {
+                        node: node.input_id,
+                        area: geometry.rect.size.width * geometry.rect.size.height,
+                        tala_id: geometry.tala_id,
+                        slot,
+                    }
+                }),
+        );
+        // The arena slot preserves the stable order of equal keys.
+        scratch.containers.sort_unstable_by(|left, right| {
+            left.area
+                .total_cmp(&right.area)
+                .then_with(|| left.tala_id.cmp(&right.tala_id))
+                .then_with(|| left.slot.cmp(&right.slot))
         });
-        let has_active_containers = !containers.is_empty();
+        let has_active_containers = !scratch.containers.is_empty();
 
         let trace_wrap_target = crate::internal::trace_env_value("TALA_TRACE_WRAP_CHILDREN");
         let trace_wrap_pass_active = !crate::internal::trace_env_enabled("TALA_TRACE_SIZED_PASS")
@@ -7813,12 +7969,13 @@ impl ArenaGraph {
         // Graph.Containers map, then refits that shared set smallest to
         // largest. Refit projected descendants before active ancestors so
         // an enclosing active container sees their final wrapped bounds.
-        let active_geometry_before_refit = has_active_containers.then(|| {
-            self.nodes
-                .iter()
-                .map(|node| (node.position, node.rect.size))
-                .collect::<Vec<_>>()
-        });
+        if has_active_containers {
+            scratch.geometry_before_refit.extend(
+                self.nodes
+                    .iter()
+                    .map(|node| (node.position, node.rect.size)),
+            );
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let external_valid = if CACHE_WRAPS {
             self.reposition_external_containers_filtered::<true>(
@@ -7834,10 +7991,8 @@ impl ArenaGraph {
         if !external_valid {
             return false;
         }
-        // One child buffer for every container's order (Go reads the
-        // Containers slice in place).
-        let mut children_buf = Vec::new();
-        for container in containers {
+        for entry in &scratch.containers {
+            let container = entry.node;
             #[cfg(feature = "diagnostic-traces")]
             crate::internal::call_counts::count!(OrdinaryRefitVisit);
             let container_tala_id = self.nodes[container.0 as usize].tala_id;
@@ -7962,8 +8117,8 @@ impl ArenaGraph {
                 }
                 continue;
             }
-            self.container_node_order_into(Some(container), &mut children_buf);
-            let children = &children_buf[..];
+            self.container_node_order_into(Some(container), &mut scratch.children);
+            let children = &scratch.children[..];
             // container_memo.go wrap: unchanged inputs write the last output.
             #[cfg(not(target_arch = "wasm32"))]
             let memoized = if trace_wrap {
@@ -8148,31 +8303,29 @@ impl ArenaGraph {
         // Refit projected parents only when an active node changed, so an
         // unrelated active container cannot trigger a second wrap of fixed
         // external children.
-        let changed_active_tala_ids = active_geometry_before_refit
-            .as_ref()
-            .map(|geometry_before_refit| {
-                self.nodes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, node)| {
-                        geometry_before_refit
-                            .get(index)
-                            .is_none_or(|(position, size)| {
-                                node.position != *position || node.rect.size != *size
-                            })
-                            .then_some(node.tala_id)
-                    })
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        if has_active_containers
-            && !changed_active_tala_ids.is_empty()
-            && !self.reposition_external_containers_for_changed_geometry(
-                validate_external_each_step,
-                &changed_active_tala_ids,
-            )
-        {
-            return false;
+        if has_active_containers {
+            let changed_active_tala_ids = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, node)| {
+                    scratch
+                        .geometry_before_refit
+                        .get(index)
+                        .is_none_or(|(position, size)| {
+                            node.position != *position || node.rect.size != *size
+                        })
+                        .then_some(node.tala_id)
+                })
+                .collect::<BTreeSet<_>>();
+            if !changed_active_tala_ids.is_empty()
+                && !self.reposition_external_containers_for_changed_geometry(
+                    validate_external_each_step,
+                    &changed_active_tala_ids,
+                )
+            {
+                return false;
+            }
         }
         // Transaction.Commit immediately follows repositionContainers with
         // Graph.syncClusters. Without that synchronization, independently
@@ -10652,11 +10805,12 @@ impl ArenaGraph {
             // Go's sumNodeEdgeLengths (edge_length_fanout.go:85) shares the
             // evaluation only when edgeLengthHelpers grants a helper, for
             // checked and unchecked callers alike.
-            let participants = scoring_parallelism().min(super::snapshot::seed_parallelism());
+            let participants =
+                super::snapshot::scoring_parallelism().min(super::snapshot::seed_parallelism());
             let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), participants);
             if helpers > 0 {
                 return scoring_result_sum_shared(
-                    scoring_pool(),
+                    super::snapshot::seed_helper_pool(),
                     helpers,
                     nodes,
                     symmetry_memo_slots,
@@ -10679,7 +10833,7 @@ impl ArenaGraph {
                         .saturating_sub(1)
                         .min(participants - 1);
                     let worker = scoring_result_sum_shared(
-                        scoring_pool(),
+                        super::snapshot::seed_helper_pool(),
                         helpers,
                         nodes,
                         symmetry_memo_slots,
@@ -10716,12 +10870,17 @@ impl ArenaGraph {
         #[cfg(not(target_arch = "wasm32"))]
         if scoring_uses_worker_boundary(nodes.len(), force_serial, tracing_enabled) {
             // Same sharing rule as the checked sum: edgeLengthHelpers.
-            let participants = scoring_parallelism().min(super::snapshot::seed_parallelism());
+            let participants =
+                super::snapshot::scoring_parallelism().min(super::snapshot::seed_parallelism());
             let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), participants);
             if helpers > 0 {
-                return scoring_result_sum_shared(scoring_pool(), helpers, nodes, 0, |node, _| {
-                    Ok::<_, limits::Error>(compute(node))
-                })
+                return scoring_result_sum_shared(
+                    super::snapshot::seed_helper_pool(),
+                    helpers,
+                    nodes,
+                    0,
+                    |node, _| Ok::<_, limits::Error>(compute(node)),
+                )
                 .expect("infallible scoring terms");
             }
             let inline = || {
@@ -10774,12 +10933,12 @@ where
     let next = AtomicUsize::new(0);
     let panicked = AtomicBool::new(false);
     let work = || {
+        let mut chunk = next.fetch_add(1, Ordering::Relaxed);
+        if chunk >= chunks {
+            return;
+        }
         let mut memo = vec![None; symmetry_memo_slots];
-        loop {
-            let chunk = next.fetch_add(1, Ordering::Relaxed);
-            if chunk >= chunks {
-                return;
-            }
+        while chunk < chunks {
             let start = chunk * EDGE_LENGTH_CHUNK_NODES;
             let end = (start + EDGE_LENGTH_CHUNK_NODES).min(nodes.len());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -10796,13 +10955,11 @@ where
             if result.is_err() {
                 panicked.store(true, Ordering::Relaxed);
             }
+            chunk = next.fetch_add(1, Ordering::Relaxed);
         }
     };
     pool.in_place_scope(|scope| {
-        let work = &work;
-        for _ in 0..helpers {
-            scope.spawn(move |_| work());
-        }
+        start_scoring_helpers(scope, helpers, chunks, &next, &work);
         work();
     });
     if panicked.load(Ordering::Relaxed) {
@@ -10814,6 +10971,24 @@ where
     Ok(costs.iter().fold(0.0, |total, cost| {
         total + f64::from_bits(cost.load(Ordering::Relaxed))
     }))
+}
+
+/// Go's edgeLengthBatch.startHelper (edge_length_fanout.go:160–185) has
+/// each helper launch the next so the seed caller only wakes one worker.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_scoring_helpers<'scope>(
+    scope: &rayon::Scope<'scope>,
+    helpers: usize,
+    chunks: usize,
+    next: &'scope std::sync::atomic::AtomicUsize,
+    work: &'scope (impl Fn() + Sync),
+) {
+    if helpers > 0 && next.load(std::sync::atomic::Ordering::Relaxed) < chunks {
+        scope.spawn(move |scope| {
+            start_scoring_helpers(scope, helpers - 1, chunks, next, work);
+            work();
+        });
+    }
 }
 
 /// Go's edgeLengthHelpers (edge_length_fanout.go:35), using the CPU share of
@@ -10849,37 +11024,10 @@ fn scoring_uses_worker_boundary(
 ) -> bool {
     // Go's edgeLengthWorkerCount returns one for ten or fewer nodes.
     // These callers can finish without starting the scoring pool at all.
-    !force_serial && node_count > 10 && !tracing_enabled && scoring_parallelism() > 1
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn scoring_parallelism() -> usize {
-    static PARTICIPANTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *PARTICIPANTS.get_or_init(|| {
-        let available = super::snapshot::available_parallelism();
-        std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|&value| value > 0)
-            .unwrap_or(6)
-            .min(available)
-    })
-}
-
-/// The global score's node terms are independent but relatively fine-grained:
-/// a full machine-sized Rayon pool spends more time scheduling and waiting than
-/// computing on the recovered transaction workload. Keep a small dedicated
-/// pool for this one fan-out, while retaining `RAYON_NUM_THREADS` as an
-/// explicit tuning escape hatch for benchmark and deployment experiments.
-#[cfg(not(target_arch = "wasm32"))]
-fn scoring_pool() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(scoring_parallelism().saturating_sub(1).max(1))
-            .build()
-            .expect("global scoring Rayon pool should build")
-    })
+    !force_serial
+        && node_count > 10
+        && !tracing_enabled
+        && super::snapshot::scoring_parallelism() > 1
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -10934,15 +11082,35 @@ mod checked_scoring_worker_tests {
             .num_threads(2)
             .build()
             .unwrap();
-        let nodes = (0..12).map(NodeId).collect::<Vec<_>>();
-        let mut terms = [1.0; 12];
+        let nodes = (0..20).map(NodeId).collect::<Vec<_>>();
+        let mut terms = [1.0; 20];
         terms[0] = 1e16;
         terms[8] = -1e16;
-        let result =
-            scoring_result_sum_shared(&pool, 1, &nodes, 0, |node, _| Ok(terms[node.0 as usize]))
-                .unwrap();
+        let started = std::sync::Mutex::new(0);
+        let all_started = std::sync::Condvar::new();
+        let result = scoring_result_sum_shared(&pool, 2, &nodes, 0, |node, _| {
+            let index = node.0 as usize;
+            if index.is_multiple_of(EDGE_LENGTH_CHUNK_NODES) {
+                // The caller and both helpers must reach a chunk before
+                // anyone can take another one.
+                let mut count = started.lock().unwrap();
+                *count += 1;
+                all_started.notify_all();
+                let (count, _) = all_started
+                    .wait_timeout_while(count, std::time::Duration::from_secs(5), |count| {
+                        *count < 3
+                    })
+                    .unwrap();
+                assert_eq!(*count, 3);
+            }
+            Ok(terms[index])
+        })
+        .unwrap();
         let ordered = terms.iter().fold(0.0, |sum, term| sum + term);
-        let chunk_sum = terms[..8].iter().sum::<f64>() + terms[8..].iter().sum::<f64>();
+        let chunk_sum = terms
+            .chunks(EDGE_LENGTH_CHUNK_NODES)
+            .map(|chunk| chunk.iter().sum::<f64>())
+            .sum::<f64>();
         assert_ne!(ordered.to_bits(), chunk_sum.to_bits());
         assert_eq!(result.to_bits(), ordered.to_bits());
     }

@@ -48,11 +48,56 @@ pub(super) fn mirror(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>
     // replaying that movement through the projected Containers hierarchy does
     // no useful work. Keep the legacy bridge for scopes with implicit geometry.
     if complete_position_projection(workspace, session, true) {
-        publish_positions(workspace, session);
-        publish_external_positions(workspace, session);
+        publish_complete_positions(workspace, session);
         return;
     }
     mirror_with_descendants(workspace, session);
+}
+
+pub(super) fn publish_complete_positions(
+    workspace: &mut ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+) {
+    publish_positions(workspace, session);
+    publish_external_positions(workspace, session);
+}
+
+/// Check whether a complete publication into an untouched workspace
+/// changes any of its original position bits.
+pub(super) fn complete_positions_match(
+    workspace: &ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+) -> bool {
+    let owner = session.owner();
+    session
+        .current_mapping()
+        .nodes()
+        .iter()
+        .enumerate()
+        .all(|(index, &canonical)| {
+            position_bits(workspace.position(NodeId(index as u32)))
+                == position_bits(owner.position(canonical))
+        })
+        && workspace
+            .transaction_external_containers
+            .iter()
+            .chain(
+                workspace
+                    .transaction_external_container_children
+                    .values()
+                    .flatten(),
+            )
+            .chain(
+                workspace
+                    .transaction_external_aggregate_children
+                    .values()
+                    .flatten(),
+            )
+            .all(|node| {
+                node.owner_geometry_source.is_none_or(|canonical| {
+                    position_bits(node.position) == position_bits(owner.position(canonical))
+                })
+            })
 }
 
 /// `mirror` for the publications of one candidate loop. With `complete`,

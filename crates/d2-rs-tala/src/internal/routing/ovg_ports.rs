@@ -649,6 +649,21 @@ impl PortBuild {
                 .insert(super::go_point_map_key(point), occupant_entry(point, index));
         }
     }
+
+    /// Go's reserveNodes (ovg_fastpath.go) sizes Nodes and OccupiedPoints
+    /// from the completed parallel sweep before charging and adding points.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reserve_intersection_nodes(&mut self, added: usize) {
+        let len = self.members.len();
+        let capacity = crate::internal::container_slices::go127_pointer_growth_capacity(
+            self.members.capacity(),
+            len + added,
+        )
+        .expect("OVG pointer slice capacity");
+        self.members.reserve_exact(capacity - len);
+        self.occupied.reserve(added);
+    }
+
     pub(super) fn member_nodes(&self) -> impl Iterator<Item = &SharedPortNode> {
         self.members.iter().map(|&index| &self.nodes[index])
     }

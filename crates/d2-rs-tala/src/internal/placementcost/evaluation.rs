@@ -15,6 +15,15 @@ pub(super) fn evaluate_layout(
     boxes: &BTreeMap<NodeId, Rect>,
     routes: &BTreeMap<EdgeId, Vec<Point>>,
 ) -> Score {
+    evaluate_layout_with_crossings(graph, boxes, routes, None)
+}
+
+pub(super) fn evaluate_layout_with_crossings(
+    graph: &Graph,
+    boxes: &BTreeMap<NodeId, Rect>,
+    routes: &BTreeMap<EdgeId, Vec<Point>>,
+    input_crossings: Option<u64>,
+) -> Score {
     let mut invalidities = 0;
     let mut node_area = 0.0;
     let mut max_right: f64 = 0.0;
@@ -88,11 +97,16 @@ pub(super) fn evaluate_layout(
         })
         .count() as u64;
 
-    let edge_order = routes.keys().copied().collect::<Vec<_>>();
     Score {
         invalidities,
         route_collisions,
-        crossings: count_crossings(routes, &edge_order),
+        crossings: input_crossings.unwrap_or_else(|| {
+            let ordered = routes
+                .iter()
+                .map(|(&id, route)| (id, route.as_slice()))
+                .collect::<Vec<_>>();
+            count_ordered_crossings::<false>(&ordered).0
+        }),
         label_collisions: 0,
         bends,
         route_length_milli: (route_length * 1000.0).max(0.0) as u64,
@@ -108,7 +122,7 @@ pub(super) fn evaluate_layout(
 pub(super) struct RaceScoreBreakdown {
     pub(super) route_turns: f64,
     pub(super) diagonal_segments: f64,
-    pub(super) crossings: f64,
+    pub(super) crossings: u64,
     pub(super) label_score: f64,
     pub(super) label_penalty: f64,
 }
@@ -116,7 +130,7 @@ pub(super) struct RaceScoreBreakdown {
 impl RaceScoreBreakdown {
     /// Penalty compared first by D2 v0.9.0's RaceSeeds wrapper.
     pub(super) fn selection_penalty(self) -> f64 {
-        self.route_turns + self.diagonal_segments + self.crossings + self.label_penalty
+        self.route_turns + self.diagonal_segments + self.crossings as f64 + self.label_penalty
     }
 }
 
@@ -152,7 +166,8 @@ pub(super) fn evaluate_race_seed_layout(
     clustered_edges: &BTreeSet<EdgeId>,
     label_score: f64,
     edge_order: &[EdgeId],
-) -> RaceScoreBreakdown {
+    include_input_crossings: bool,
+) -> (RaceScoreBreakdown, Option<u64>) {
     let mut route_turns = 0.0;
     let mut diagonal_segments = 0.0;
     for (edge_id, route) in routes {
@@ -166,15 +181,18 @@ pub(super) fn evaluate_race_seed_layout(
             }
         }
     }
-    let crossings = count_crossings(routes, edge_order) as f64;
+    let (crossings, input_crossings) = seed_crossings(routes, edge_order, include_input_crossings);
 
-    RaceScoreBreakdown {
-        route_turns,
-        diagonal_segments,
-        crossings,
-        label_score,
-        label_penalty: 1.0 - label_score,
-    }
+    (
+        RaceScoreBreakdown {
+            route_turns,
+            diagonal_segments,
+            crossings,
+            label_score,
+            label_penalty: 1.0 - label_score,
+        },
+        input_crossings,
+    )
 }
 
 /// Recovered TALA graph bounds, with the node rounding mode selected by the
@@ -377,32 +395,70 @@ fn segment_hits_rect(first: Point, second: Point, rect: Rect) -> bool {
     }
 }
 
-fn count_crossings(routes: &BTreeMap<EdgeId, Vec<Point>>, edge_order: &[EdgeId]) -> u64 {
-    let mut crossings = 0;
-    let routed = edge_order
+// `edge_order` records every insertion into `routes`. A repeated ID makes
+// the inventories differ and requires an independent input-order count.
+fn seed_crossings(
+    routes: &BTreeMap<EdgeId, Vec<Point>>,
+    edge_order: &[EdgeId],
+    include_input_crossings: bool,
+) -> (u64, Option<u64>) {
+    let ordered = edge_order
         .iter()
-        .filter_map(|edge_id| routes.get(edge_id).map(|route| (edge_id, route)))
+        .filter_map(|id| routes.get(id).map(|route| (*id, route.as_slice())))
         .collect::<Vec<_>>();
-    for (index, (_edge_id, route)) in routed.iter().enumerate() {
-        for (_other_id, other_route) in routed.iter().skip(index + 1) {
-            for first in route.windows(2) {
-                for second in other_route.windows(2) {
-                    if segments_cross(first[0], first[1], second[0], second[1]) {
-                        crossings += 1;
-                    }
+    if !include_input_crossings || routes.len() != edge_order.len() {
+        return (count_ordered_crossings::<false>(&ordered).0, None);
+    }
+    if edge_order.is_sorted() {
+        let count = count_ordered_crossings::<false>(&ordered).0;
+        return (count, Some(count));
+    }
+    let (race, input) = count_ordered_crossings::<true>(&ordered);
+    (race, Some(input))
+}
+
+fn count_ordered_crossings<const BOTH_ORDERS: bool>(routes: &[(EdgeId, &[Point])]) -> (u64, u64) {
+    let mut race = 0;
+    let mut input = 0;
+    for (index, &(id, route)) in routes.iter().enumerate() {
+        for &(other_id, other_route) in &routes[index + 1..] {
+            if BOTH_ORDERS && id > other_id {
+                let (forward, reverse) = count_route_crossings::<true>(route, other_route);
+                race += forward;
+                input += reverse;
+            } else {
+                let (forward, _) = count_route_crossings::<false>(route, other_route);
+                race += forward;
+                if BOTH_ORDERS {
+                    input += forward;
                 }
             }
         }
     }
-    crossings
+    (race, input)
 }
 
-fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
-    // TALA's Edge.nonSharedCrossingCount first calls nonParallelIntersection
-    // (the orientation test below), then suppresses intersections where an
-    // endpoint of the other segment lies on the current segment's axis. It
-    // does not identify shared graph endpoints; this is why the graph-edge
-    // identity shortcut is intentionally absent from count_crossings.
+fn count_route_crossings<const BOTH_ORDERS: bool>(route: &[Point], other: &[Point]) -> (u64, u64) {
+    let mut forward = 0;
+    let mut reverse = 0;
+    for first in route.windows(2) {
+        for second in other.windows(2) {
+            let (a, b, c, d) = (first[0], first[1], second[0], second[1]);
+            if intersects_in_both_directions(a, b, c, d) {
+                // Go scores in live edge order (quality/crossings.go:19).
+                // Its orientation tests are symmetric, but the endpoint
+                // exclusion applies to the first route's axis (line 81).
+                forward += u64::from(!axis_endpoint_contact(a, b, c, d));
+                if BOTH_ORDERS {
+                    reverse += u64::from(!axis_endpoint_contact(c, d, a, b));
+                }
+            }
+        }
+    }
+    (forward, reverse)
+}
+
+fn intersects_in_both_directions(a: Point, b: Point, c: Point, d: Point) -> bool {
     let first_orientation = orientation(a, b, c);
     let second_orientation = orientation(a, b, d);
     if equal_signs(first_orientation, second_orientation) {
@@ -410,17 +466,11 @@ fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
     }
     let third_orientation = orientation(c, d, a);
     let fourth_orientation = orientation(c, d, b);
-    if equal_signs(third_orientation, fourth_orientation) {
-        return false;
-    }
+    !equal_signs(third_orientation, fourth_orientation)
+}
 
-    if a.x == b.x && (c.x == a.x || d.x == a.x) {
-        return false;
-    }
-    if a.y == b.y && (c.y == a.y || d.y == a.y) {
-        return false;
-    }
-    true
+fn axis_endpoint_contact(a: Point, b: Point, c: Point, d: Point) -> bool {
+    (a.x == b.x && (c.x == a.x || d.x == a.x)) || (a.y == b.y && (c.y == a.y || d.y == a.y))
 }
 
 fn orientation(p: Point, q: Point, r: Point) -> f64 {
@@ -445,11 +495,12 @@ mod tests {
             EdgeId(0),
             vec![point(0.0, 0.0), point(5.0, 5.0), point(20.0, 20.0)],
         )]);
-        let breakdown = evaluate_race_seed_layout(&routes, &BTreeSet::new(), 0.75, &[EdgeId(0)]);
+        let (breakdown, _) =
+            evaluate_race_seed_layout(&routes, &BTreeSet::new(), 0.75, &[EdgeId(0)], false);
 
         assert_eq!(breakdown.route_turns, 0.5);
         assert_eq!(breakdown.diagonal_segments, 6.0);
-        assert_eq!(breakdown.crossings, 0.0);
+        assert_eq!(breakdown.crossings, 0);
         assert_eq!(breakdown.label_score, 0.75);
         assert_eq!(breakdown.label_penalty, 0.25);
         assert_eq!(breakdown.selection_penalty(), 6.75);
@@ -461,12 +512,17 @@ mod tests {
             EdgeId(0),
             vec![point(0.0, 0.0), point(5.0, 5.0), point(20.0, 20.0)],
         )]);
-        let breakdown =
-            evaluate_race_seed_layout(&routes, &BTreeSet::from([EdgeId(0)]), 1.0, &[EdgeId(0)]);
+        let (breakdown, _) = evaluate_race_seed_layout(
+            &routes,
+            &BTreeSet::from([EdgeId(0)]),
+            1.0,
+            &[EdgeId(0)],
+            false,
+        );
 
         assert_eq!(breakdown.route_turns, 0.0);
         assert_eq!(breakdown.diagonal_segments, 0.0);
-        assert_eq!(breakdown.crossings, 0.0);
+        assert_eq!(breakdown.crossings, 0);
         assert_eq!(breakdown.label_penalty, 0.0);
         assert_eq!(breakdown.selection_penalty(), 0.0);
     }
@@ -475,7 +531,8 @@ mod tests {
     fn race_score_clamps_turns_for_routes_shorter_than_two_points() {
         for points in [Vec::new(), vec![point(3.0, 7.0)]] {
             let routes = BTreeMap::from([(EdgeId(0), points)]);
-            let breakdown = evaluate_race_seed_layout(&routes, &BTreeSet::new(), 1.0, &[EdgeId(0)]);
+            let (breakdown, _) =
+                evaluate_race_seed_layout(&routes, &BTreeSet::new(), 1.0, &[EdgeId(0)], false);
             assert_eq!(breakdown.route_turns, 0.0);
             assert_eq!(breakdown.selection_penalty(), 0.0);
         }
@@ -487,7 +544,14 @@ mod tests {
             (EdgeId(0), vec![point(0.0, 0.0), point(10.0, 10.0)]),
             (EdgeId(1), vec![point(0.0, 10.0), point(10.0, 0.0)]),
         ]);
-        assert_eq!(count_crossings(&routes, &[EdgeId(0), EdgeId(1)]), 1);
+        assert_eq!(
+            seed_crossings(&routes, &[EdgeId(0), EdgeId(1)], true),
+            (1, Some(1))
+        );
+        assert_eq!(
+            seed_crossings(&routes, &[EdgeId(1), EdgeId(0)], true),
+            (1, Some(1))
+        );
     }
 
     #[test]
@@ -496,7 +560,10 @@ mod tests {
             (EdgeId(0), vec![point(0.0, 0.0), point(10.0, 0.0)]),
             (EdgeId(1), vec![point(5.0, 0.0), point(5.0, 10.0)]),
         ]);
-        assert_eq!(count_crossings(&routes, &[EdgeId(0), EdgeId(1)]), 0);
+        assert_eq!(
+            seed_crossings(&routes, &[EdgeId(0), EdgeId(1)], true),
+            (0, Some(0))
+        );
     }
 
     #[test]
@@ -510,7 +577,13 @@ mod tests {
         // to the edge on the left side of the pair only.  The final scalar
         // therefore depends on Graph.Edges order, even though the geometry
         // and the pair set are unchanged.
-        assert_eq!(count_crossings(&routes, &[EdgeId(0), EdgeId(1)]), 0);
-        assert_eq!(count_crossings(&routes, &[EdgeId(1), EdgeId(0)]), 1);
+        let input_order = [EdgeId(0), EdgeId(1)];
+        let reversed_order = [EdgeId(1), EdgeId(0)];
+        assert_eq!(seed_crossings(&routes, &input_order, true), (0, Some(0)));
+        assert_eq!(seed_crossings(&routes, &reversed_order, true), (1, Some(0)));
+        assert_eq!(
+            seed_crossings(&routes, &[EdgeId(1), EdgeId(0), EdgeId(0)], true),
+            (2, None),
+        );
     }
 }

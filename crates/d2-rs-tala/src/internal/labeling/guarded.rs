@@ -926,6 +926,7 @@ fn edge_count(
     padding: f64,
     work: &Work<'_>,
 ) -> Result<usize, Error> {
+    let bounds = SegmentOverlapBounds::new(rect, padding);
     let mut count = 0;
     for &id in edges {
         work.step()?;
@@ -933,7 +934,7 @@ fn edge_count(
         while i < graph.edge_records[id].route.len() {
             work.step()?;
             let route = &graph.edge_records[id].route;
-            if rect_overlaps_segment(rect, route.point(i - 1), route.point(i), padding) {
+            if bounds.overlaps_segment(route.point(i - 1), route.point(i)) {
                 count += 1;
             }
             i += 1;
