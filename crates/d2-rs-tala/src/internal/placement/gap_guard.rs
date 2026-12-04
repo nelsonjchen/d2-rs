@@ -9,6 +9,7 @@
 //! rollback deliberately keeps memoized costs. The enclosing failed stage is
 //! responsible for consuming and restoring this optional snapshot.
 
+use crate::internal::binpack_guard::CommitCandidateScratch;
 use crate::internal::limits::{Error, WorkGuard};
 use crate::internal::{ArenaGraph, GeometryCheckpoint, NodeId, PlacementCostSnapshot, limits};
 use std::collections::BTreeSet;
@@ -127,6 +128,7 @@ pub(super) struct GapWork<'guard, 'context> {
     placement_costs: Option<PlacementCostSnapshot>,
     capture_costs: bool,
     anchored_overlaps: Option<AnchoredGapOverlaps>,
+    commit_candidates: CommitCandidateScratch,
     new_request_pending: bool,
     pub(super) noops: GapNoopReplay,
 }
@@ -143,6 +145,7 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
             placement_costs: None,
             capture_costs,
             anchored_overlaps: None,
+            commit_candidates: CommitCandidateScratch::default(),
             new_request_pending: false,
             noops: GapNoopReplay::default(),
         }
@@ -238,6 +241,7 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
             overlaps.exact_pairs(),
             self.operation_context,
             self.guard,
+            &mut self.commit_candidates,
         )
     }
 

@@ -56,9 +56,28 @@ fn refresh(
     session: &OwnerScoreSession<'_>,
     validated_projection_node_count: &mut Option<usize>,
 ) -> Result<(), OptimizationError> {
+    let inline_points = !workspace.has_bound_points();
+    #[cfg(feature = "diagnostic-traces")]
+    let verify_inline =
+        inline_points && crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE");
     for (index, &canonical) in session.current_mapping().nodes().iter().enumerate() {
         let node = NodeId(index as u32);
         let value = session.owner().position(canonical);
+        if inline_points && let Some(position) = value {
+            // The unbound setter already writes both fields and records the
+            // write for rollback. Go's moves update the live point once.
+            workspace.set_position(node, position);
+            #[cfg(feature = "diagnostic-traces")]
+            if verify_inline {
+                assert!(workspace.owner_node_point(node).is_err());
+                let record = &workspace.nodes[index];
+                let bits = |p: Point| (p.x.to_bits(), p.y.to_bits());
+                assert_eq!(record.position.map(bits), Some(bits(position)));
+                assert_eq!(bits(record.rect.origin), bits(position));
+                crate::internal::call_counts::count!(CompactionInlinePositionVerified);
+            }
+            continue;
+        }
         if let (Some(value), Ok(point)) = (value, workspace.owner_node_point(node)) {
             if let Some(point) = point.shared_point() {
                 point.set(value);

@@ -1688,6 +1688,67 @@ impl ArenaGraph {
         self.shared_topology.group_bindings.is_empty() && self.shared_topology.vessels.is_empty()
     }
 
+    /// A refreshed numerical owner index with no sequence or cluster rows.
+    /// A rollback or rewrite that invalidates membership takes the live path.
+    #[inline]
+    pub(super) fn scope_has_no_aggregate_rows(&self) -> bool {
+        self.node_order_membership_valid
+            && self.active_cluster_flags.is_empty()
+            && self.active_sequence_flags.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn scope_has_external_children(&self) -> bool {
+        !self.transaction_external_container_children.is_empty()
+            || !self.transaction_external_aggregate_children.is_empty()
+    }
+
+    pub(super) fn scope_topology(&self) -> super::model::ScopeTopology {
+        let mut topology = super::model::ScopeTopology {
+            has_containers: self.node_order_membership_valid
+                && self.active_node_containers.iter().any(Option::is_some),
+            // Canonical groups can survive in an owner view independently of
+            // the numerical vectors in the placement graph.
+            has_aggregates: !self.clusters.is_empty()
+                || !self.sequences.is_empty()
+                || !self.shared_topology.groups.is_empty()
+                || !self.shared_topology.cluster_vessel_flags.is_empty()
+                || !self.topology_has_no_vessels(),
+            has_abductions: !self.shared_topology.records.is_empty()
+                || self.sized_edge_abductions_present
+                || !self.sized_edge_abductions.is_empty(),
+            has_external_carriers: self.scope_has_external_children()
+                || !self.transaction_external_containers.is_empty()
+                || !self.transaction_validation_external_containers.is_empty()
+                || !self.transaction_external_cluster_layouts.is_empty()
+                || !self.projected_transaction_nodes.is_empty()
+                || self.external_edge_counts.iter().any(|&count| count != 0),
+            has_herds: !self.shared_topology.node_herds.is_empty(),
+            has_nears: false,
+        };
+        for node in &self.nodes {
+            topology.has_containers |= node.is_container
+                || node.scoring_is_container
+                || node.container.is_some()
+                || node.scoring_container_parent.is_some();
+            topology.has_aggregates |= node.cluster.is_some()
+                || node.sequence.is_some()
+                || node.scoring_is_aggregate_vessel;
+            topology.has_external_carriers |=
+                node.owner_geometry_anchor.is_some() || node.scoring_cluster_vessel.is_some();
+            topology.has_herds |= node.herd_assignment.is_some();
+            // Near maps can be populated through a retained header without a
+            // write to ArenaNodes. Read their live contents at this boundary.
+            topology.has_nears |= !node.nears.is_empty();
+        }
+        if !topology.has_containers {
+            self.containers.for_each_entry(|parent, _| {
+                topology.has_containers |= parent.is_some();
+            });
+        }
+        topology
+    }
+
     pub(super) fn topology_node_vessel(&self, node: NodeId) -> Option<TopologyVessel> {
         if let Some(vessel) =
             self.shared_topology

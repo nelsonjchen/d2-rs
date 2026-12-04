@@ -15,9 +15,10 @@ impl GeometryCheckpoint {
         exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
         context: &dyn limits::Context,
         guard: &mut limits::WorkGuard<'_>,
+        scratch: &mut binpack_guard::CommitCandidateScratch,
     ) -> Result<bool, limits::Error> {
         self.prior
-            .validate_commit(graph, overlaps, exact_overlaps, context, guard)
+            .validate_commit(graph, overlaps, exact_overlaps, context, guard, scratch)
     }
     /// NewRequestTransaction with an existing aggregate guard first checks
     /// ensureTransactionWorkGuard, then newTransactionWithOptionsContext.

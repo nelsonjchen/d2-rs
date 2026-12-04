@@ -12,6 +12,7 @@ use super::model::{
     ProjectedTransactionEdge, ProjectedTransactionNode, retain_projected_transaction_nodes,
 };
 use super::node_near_map::NodeNearMap;
+use super::optimization::DirectProjectedGeometry;
 use super::owner_groups::OwnerGroupKind;
 use super::*;
 
@@ -5191,6 +5192,22 @@ impl Pipeline {
             .collect::<BTreeSet<_>>();
         let parent_scope =
             scope.and_then(|container| self.graph.nodes[container.0 as usize].container);
+        // The owner topology is fixed for this build. Edges, Nears and
+        // obstructions can all revisit the same source node, including
+        // endpoints outside this scope.
+        let mut projected_owners = vec![None; self.graph.nodes.len()];
+        let mut projected_owner = |node: NodeId| {
+            let resolve = || {
+                self.projected_child_in_scope(node, scope)
+                    .map(|child| scope_owner.get(&child).copied().unwrap_or(child))
+            };
+            let owner = *projected_owners[node.0 as usize].get_or_insert_with(resolve);
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+                assert_eq!(owner, resolve(), "placement scope owner of {node:?}");
+            }
+            owner
+        };
         if crate::internal::trace_env_enabled("TALA_TRACE_PLACEMENT_EDGES") {
             let root_tala_id = scope
                 .map(|node| self.graph.nodes[node.0 as usize].tala_id)
@@ -5221,12 +5238,8 @@ impl Pipeline {
             // non-branching trees before placeNodes builds childrenGraph;
             // branching trees remain represented by Graph.Trees until
             // subgraph.PlaceTrees reconnects them.
-            let source = self
-                .projected_child_in_scope(edge.source, scope)
-                .map(|child| scope_owner.get(&child).copied().unwrap_or(child));
-            let target = self
-                .projected_child_in_scope(edge.target, scope)
-                .map(|child| scope_owner.get(&child).copied().unwrap_or(child));
+            let source = projected_owner(edge.source);
+            let target = projected_owner(edge.target);
             if extracted_tree_edges.contains(&edge_id) {
                 // ExtractTrees removes the sentinel from the temporary
                 // graph's routable edge inventory, but the original child
@@ -5712,10 +5725,7 @@ impl Pipeline {
         }
         for child in preprocessed_children.iter().copied() {
             for near in input_near_targets(child) {
-                let Some(projected_near) = self
-                    .projected_child_in_scope(near, scope)
-                    .map(|near| scope_owner.get(&near).copied().unwrap_or(near))
-                else {
+                let Some(projected_near) = projected_owner(near) else {
                     continue;
                 };
                 if projected_near != child {
@@ -6044,10 +6054,7 @@ impl Pipeline {
         for child in scope_children.iter().copied() {
             let projected_child = old_to_new[&child];
             for near in input_near_targets(child) {
-                let Some(projected_near) = self
-                    .projected_child_in_scope(near, scope)
-                    .map(|near| scope_owner.get(&near).copied().unwrap_or(near))
-                else {
+                let Some(projected_near) = projected_owner(near) else {
                     continue;
                 };
                 if projected_near == child {
@@ -6576,7 +6583,7 @@ impl Pipeline {
             // for every projected edge, not only edges whose endpoint was
             // abducted. The receiver endpoint is walked first, so the
             // observable inventory is directional.
-            let project_obstructions = |first_endpoint: NodeId, second_endpoint: NodeId| {
+            let mut project_obstructions = |first_endpoint: NodeId, second_endpoint: NodeId| {
                 let mut obstructions = Vec::new();
                 let candidate_sets = self.graph.edge_obstruction_sets_for_materialized(
                     first_endpoint,
@@ -6610,14 +6617,9 @@ impl Pipeline {
                     {
                         continue;
                     }
-                    let Some(projected_child) = self.projected_child_in_scope(candidate_id, scope)
-                    else {
+                    let Some(owner) = projected_owner(candidate_id) else {
                         continue;
                     };
-                    let owner = scope_owner
-                        .get(&projected_child)
-                        .copied()
-                        .unwrap_or(projected_child);
                     let Some(&projected_owner) = old_to_new.get(&owner) else {
                         continue;
                     };
@@ -6763,12 +6765,7 @@ impl Pipeline {
                                         .graph
                                         .nodes
                                         .get(input_candidate.0 as usize)
-                                        .and_then(|_| {
-                                            self.projected_child_in_scope(input_candidate, scope)
-                                        })
-                                        .map(|child| {
-                                            scope_owner.get(&child).copied().unwrap_or(child)
-                                        });
+                                        .and_then(|_| projected_owner(input_candidate));
                                     let local_owner =
                                         owner.and_then(|owner| old_to_new.get(&owner).copied());
                                     let projection = local_owner.and_then(|local_owner| {
@@ -12992,15 +12989,37 @@ impl Pipeline {
                     );
                 }
             }
-            if let Some(session) = owner_session.as_deref() {
+            let direct_session = owner_session.as_deref();
+            let mut validated_projections = None;
+            if let Some(session) = direct_session {
                 session
-                    .refresh_explicit_owner_projections(&mut directed)
+                    .validate_explicit_owner_projections(&directed, &mut validated_projections)
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
             }
-            #[cfg(feature = "diagnostic-traces")]
-            let eager_direct_baseline =
-                crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE")
-                    .then(|| DirectExternalBaseline::capture(&directed));
+            let mut refresh_direct = |graph: &mut ArenaGraph| {
+                if let Some(session) = direct_session {
+                    session
+                        .refresh_explicit_owner_projections_with_validation(
+                            graph,
+                            &mut validated_projections,
+                        )
+                        .expect("direct projections were validated against the same owner");
+                }
+            };
+            // These diagnostics inspect the retained records themselves.
+            // Keep their eager view when tracing a component.
+            let trace_direct_projections = [
+                "TALA_TRACE_PLACEMENT",
+                "TALA_TRACE_DIRECT_ROOT",
+                "TALA_TRACE_DIRECT_204",
+                "TALA_TRACE_DEBUG_PARENT",
+                "TALA_TRACE_MOVE_PROJECTION",
+            ]
+            .into_iter()
+            .any(crate::internal::trace_env_enabled);
+            if trace_direct_projections {
+                refresh_direct(&mut directed);
+            }
 
             // `restoreEdgeAbductions` runs before `Graph.direct` in the Go
             // implementation.  The arena keeps the edge endpoints projected
@@ -13216,11 +13235,38 @@ impl Pipeline {
             let mut reachable_containers = None;
             let mut direct_baseline = None;
             let mut pre_direct_mirror_children = BTreeMap::new();
+            #[cfg(feature = "diagnostic-traces")]
+            let eager_direct_graph = crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE")
+                .then(|| {
+                    let mut eager = directed.clone();
+                    if let Some(session) = direct_session {
+                        session
+                            .refresh_explicit_owner_projections(&mut eager)
+                            .expect("eager direct projection refresh");
+                    }
+                    eager
+                });
+            #[cfg(feature = "diagnostic-traces")]
+            let eager_direct_baseline = eager_direct_graph
+                .as_ref()
+                .map(DirectExternalBaseline::capture);
+            #[cfg(feature = "diagnostic-traces")]
+            let unrefreshed_direct_baseline = eager_direct_graph
+                .as_ref()
+                .map(|_| DirectExternalBaseline::capture(&directed));
+            let projected = DirectProjectedGeometry {
+                owner: direct_session.map(OwnerScoreSession::owner),
+                #[cfg(feature = "diagnostic-traces")]
+                eager: eager_direct_graph.as_ref(),
+            };
             let (mirrors, projected_mirror_refits) =
-                directed.direct_with_mirror_scope(false, |directed| {
+                directed.direct_with_mirror_scope(false, projected, |directed| {
                     // Go direct returns before mirrorAxes when the current
-                    // direction already agrees. Capture projected boxes only
-                    // when their shared pointers can be mutated.
+                    // direction already agrees. Mirror traversal still writes
+                    // the scope's retained records, so materialize them here.
+                    if !trace_direct_projections {
+                        refresh_direct(directed);
+                    }
                     direct_baseline = Some(DirectExternalBaseline::capture(directed));
                     // Replaying a hidden aggregate refit also needs the
                     // original loop and label metadata of its siblings.
@@ -13259,6 +13305,36 @@ impl Pipeline {
                     reachable_containers = Some(Arc::new(owner));
                     Some(local)
                 });
+            let publish_root_child_sizes = root_scope && scope.graph.nodes.len() == members.len();
+            if direct_baseline.is_none() {
+                #[cfg(feature = "diagnostic-traces")]
+                if let Some(before) = &unrefreshed_direct_baseline {
+                    before.verify_matches(&DirectExternalBaseline::capture(&directed));
+                }
+                if publish_root_child_sizes && !trace_direct_projections {
+                    // The enclosing root fit reads child sizes after this
+                    // scope publishes its concrete nodes. Take those sizes
+                    // from the same owner state as the direction vote.
+                    for (_parent, children) in &mut directed.transaction_external_container_children
+                    {
+                        #[cfg(feature = "diagnostic-traces")]
+                        if let Some(eager) = projected.eager {
+                            let expected = &eager.transaction_external_container_children[_parent];
+                            assert_eq!(children.len(), expected.len());
+                            for (child, expected) in children.iter().zip(expected) {
+                                projected.verify_read(child, expected);
+                            }
+                        }
+                        for child in children {
+                            child.rect.size = projected.read(child).1;
+                        }
+                    }
+                }
+                #[cfg(feature = "diagnostic-traces")]
+                if unrefreshed_direct_baseline.is_some() && !trace_direct_projections {
+                    refresh_direct(&mut directed);
+                }
+            }
             // The scope graph publishes Tree orientations for its owner;
             // carry the shared-Tree flips of projected tree members with it.
             scope
@@ -13873,7 +13949,7 @@ impl Pipeline {
                 };
                 eprintln!("DIRECT_204_RUST_AFTER_PUBLISH {:?}", dump(&scope.graph));
             }
-            if root_scope && scope.graph.nodes.len() == members.len() {
+            if publish_root_child_sizes {
                 // Root direct can refit containers through projected aliases;
                 // their dimensions are shared pointer state, while positions
                 // remain in the temporary combine frame. Carry sizes only so

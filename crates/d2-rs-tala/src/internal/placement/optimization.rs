@@ -14,6 +14,41 @@ use super::transactions::CrossingSession;
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
 
+/// Geometry of retained pointers in the temporary placement graph. Local
+/// topology and member order stay in the scope, while explicit projections
+/// read the live Source TopLeft and box through their canonical handles.
+#[derive(Clone, Copy, Default)]
+pub(super) struct DirectProjectedGeometry<'a> {
+    pub(super) owner: Option<&'a ArenaGraph>,
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) eager: Option<&'a ArenaGraph>,
+}
+
+impl DirectProjectedGeometry<'_> {
+    pub(super) fn read(self, node: &ArenaNode) -> (Option<Point>, Size) {
+        if let (Some(owner), Some(canonical)) = (self.owner, node.owner_geometry_source) {
+            (
+                owner.position(canonical),
+                owner.nodes[canonical.0 as usize].rect.size,
+            )
+        } else {
+            (node.position, node.rect.size)
+        }
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) fn verify_read(self, node: &ArenaNode, eager: &ArenaNode) {
+        assert_eq!(node.tala_id, eager.tala_id);
+        let (position, size) = self.read(node);
+        let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+        assert_eq!(position.map(bits), eager.position.map(bits));
+        assert_eq!(size.width.to_bits(), eager.rect.size.width.to_bits());
+        assert_eq!(size.height.to_bits(), eager.rect.size.height.to_bits());
+    }
+}
+
+type DirectEndpointBox = (i64, (Point, Size));
+
 #[derive(Clone)]
 struct SwapTrialSnapshot {
     geometry: super::trial_geometry::TrialGeometrySnapshot,
@@ -321,7 +356,12 @@ impl ArenaGraph {
 
     // Direct translations of moveNodeWithChildren and moveNodeAbsWithChildren.
     pub(super) fn direction_transforms(&self, container: Option<NodeId>) -> (bool, bool) {
-        self.direction_transforms_with_mode(container, false, None)
+        self.direction_transforms_with_mode(
+            container,
+            false,
+            None,
+            DirectProjectedGeometry::default(),
+        )
     }
 
     // TALA's initial direct(false) call walks the temporary graph, where a
@@ -334,9 +374,10 @@ impl ArenaGraph {
         container: Option<NodeId>,
         active_vessel_view: bool,
         component_size: Option<usize>,
+        projected: DirectProjectedGeometry<'_>,
     ) -> (bool, bool) {
         let (counts, edge_count) = self
-            .count_edge_directions(container, active_vessel_view, None)
+            .count_edge_directions(container, active_vessel_view, None, projected)
             .expect("ordinary direction count has no work guard");
         let requested = self
             .scoring_directions
@@ -361,8 +402,12 @@ impl ArenaGraph {
                     "DistinctEdgeDirections",
                     limits::MAX_ENGINE_EDGES,
                 )?;
-                let (counts, _) =
-                    self.count_edge_directions(container, active_vessel_view, Some(&mut guard))?;
+                let (counts, _) = self.count_edge_directions(
+                    container,
+                    active_vessel_view,
+                    Some(&mut guard),
+                    projected,
+                )?;
                 guard.finish()?;
                 Ok(Self::direction_transforms_for_counts(counts, requested))
             })();
@@ -391,6 +436,7 @@ impl ArenaGraph {
         container: Option<NodeId>,
         active_vessel_view: bool,
         mut distinct_guard: Option<&mut limits::WorkGuard<'_>>,
+        projected: DirectProjectedGeometry<'_>,
     ) -> Result<([(Orientation, usize); 4], usize), limits::Error> {
         let mut counts = [
             (Orientation::Right, 0_usize),
@@ -552,122 +598,14 @@ impl ArenaGraph {
                     // pointers, so aggregate members must be measured using
                     // the live vessel box rather than the sized scoring
                     // override for the original leaf endpoint.
-                    let direct_box_for_tala = |tala_id: i64| {
-                        // AddClusters reconnects an edge to its synthetic
-                        // vessel before Graph.direct runs. The stable arena
-                        // keeps the original member ID in the source table,
-                        // so recover that pointer-visible vessel box from
-                        // the projected aggregate members first. Returning a
-                        // member's raw box here makes a large column appear
-                        // as a stack of unrelated nodes and changes the
-                        // diagonal direction counts used by direct(false).
-                        if let Some((vessel_tala_id, members)) = self
-                            .transaction_external_aggregate_children
-                            .iter()
-                            .find(|(_, members)| members.iter().any(|node| node.tala_id == tala_id))
-                        {
-                            let positioned = members
-                                .iter()
-                                .filter_map(|node| {
-                                    node.position.map(|position| (position, node.rect.size))
-                                })
-                                .collect::<Vec<_>>();
-                            if !positioned.is_empty() {
-                                let origin = Point {
-                                    x: positioned
-                                        .iter()
-                                        .map(|(position, _)| position.x)
-                                        .fold(f64::INFINITY, f64::min),
-                                    y: positioned
-                                        .iter()
-                                        .map(|(position, _)| position.y)
-                                        .fold(f64::INFINITY, f64::min),
-                                };
-                                let layout = self
-                                    .transaction_external_cluster_layouts
-                                    .get(vessel_tala_id);
-                                let arrangement = layout.map(|layout| layout.arrangement);
-                                let padding = layout.map(|layout| layout.padding).unwrap_or(20.0);
-                                let size = match arrangement {
-                                    Some(ClusterArrangement::Row) => Size {
-                                        width: positioned
-                                            .iter()
-                                            .map(|(_, size)| size.width)
-                                            .sum::<f64>()
-                                            + padding * positioned.len().saturating_sub(1) as f64,
-                                        height: positioned
-                                            .iter()
-                                            .map(|(_, size)| size.height)
-                                            .fold(0.0, f64::max),
-                                    },
-                                    Some(ClusterArrangement::Column) => Size {
-                                        width: positioned
-                                            .iter()
-                                            .map(|(_, size)| size.width)
-                                            .fold(0.0, f64::max),
-                                        height: positioned
-                                            .iter()
-                                            .map(|(_, size)| size.height)
-                                            .sum::<f64>()
-                                            + padding * positioned.len().saturating_sub(1) as f64,
-                                    },
-                                    // A projected aggregate without cluster
-                                    // policy is a sequence vessel. Go's direct
-                                    // reads its live box, sized by Sequence's
-                                    // overlapping horizontal steps rather
-                                    // than a column with cluster padding.
-                                    None => super::sequences::sequence_geometry(
-                                        members.iter().map(|node| node.rect.size),
-                                    ),
-                                };
-                                return Some((*vessel_tala_id, (origin, size)));
-                            }
-                        }
-                        if let Some((index, _)) = self
-                            .nodes
-                            .iter()
-                            .enumerate()
-                            .find(|(_, node)| node.tala_id == tala_id)
-                        {
-                            let node = NodeId(index as u32);
-                            if let Some(position) = self.active_node_position(node) {
-                                return Some((tala_id, (position, self.active_node_size(node))));
-                            }
-                        }
-                        if crate::internal::trace_env_enabled("TALA_TRACE_DIRECT_ROOT") {
-                            eprintln!(
-                                "DIRECT_BOX_FALLBACK_RUST tala={} aggregates={:?} containers={:?}",
-                                tala_id,
-                                self.transaction_external_aggregate_children
-                                    .iter()
-                                    .map(|(owner, children)| (
-                                        *owner,
-                                        children
-                                            .iter()
-                                            .map(|node| (
-                                                node.tala_id,
-                                                node.position,
-                                                node.rect.size
-                                            ))
-                                            .collect::<Vec<_>>(),
-                                    ))
-                                    .collect::<Vec<_>>(),
-                                self.transaction_external_containers
-                                    .iter()
-                                    .map(|node| (node.tala_id, node.position, node.rect.size))
-                                    .collect::<Vec<_>>()
-                            );
-                        }
-                        self.projected_node_by_tala(tala_id).and_then(|node| {
-                            node.position
-                                .map(|position| (tala_id, (position, node.rect.size)))
-                        })
-                    };
                     if let Some((from_tala, to_tala)) = direct_source_tala {
-                        let Some((from_id, from_box)) = direct_box_for_tala(from_tala) else {
+                        let Some((from_id, from_box)) =
+                            self.direct_endpoint_box(from_tala, projected)
+                        else {
                             continue;
                         };
-                        let Some((to_id, to_box)) = direct_box_for_tala(to_tala) else {
+                        let Some((to_id, to_box)) = self.direct_endpoint_box(to_tala, projected)
+                        else {
                             continue;
                         };
                         endpoints = (from_id, to_id);
@@ -763,6 +701,169 @@ impl ArenaGraph {
         }
 
         Ok((counts, seen.len()))
+    }
+
+    fn direct_box_for_tala(
+        &self,
+        tala_id: i64,
+        projected: DirectProjectedGeometry<'_>,
+    ) -> Option<DirectEndpointBox> {
+        // AddClusters reconnects an edge to its synthetic
+        // vessel before Graph.direct runs. The stable arena
+        // keeps the original member ID in the source table,
+        // so recover that pointer-visible vessel box from
+        // the projected aggregate members first. Returning a
+        // member's raw box here makes a large column appear
+        // as a stack of unrelated nodes and changes the
+        // diagonal direction counts used by direct(false).
+        if let Some((vessel_tala_id, members)) = self
+            .transaction_external_aggregate_children
+            .iter()
+            .find(|(_, members)| members.iter().any(|node| node.tala_id == tala_id))
+        {
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(eager) = projected.eager {
+                let eager = &eager.transaction_external_aggregate_children[vessel_tala_id];
+                assert_eq!(members.len(), eager.len());
+                for (member, expected) in members.iter().zip(eager) {
+                    projected.verify_read(member, expected);
+                }
+            }
+            let positioned = members
+                .iter()
+                .filter_map(|node| {
+                    let (position, size) = projected.read(node);
+                    position.map(|point| (point, size))
+                })
+                .collect::<Vec<_>>();
+            if !positioned.is_empty() {
+                let origin = Point {
+                    x: positioned
+                        .iter()
+                        .map(|(position, _)| position.x)
+                        .fold(f64::INFINITY, f64::min),
+                    y: positioned
+                        .iter()
+                        .map(|(position, _)| position.y)
+                        .fold(f64::INFINITY, f64::min),
+                };
+                let layout = self
+                    .transaction_external_cluster_layouts
+                    .get(vessel_tala_id);
+                let arrangement = layout.map(|layout| layout.arrangement);
+                let padding = layout.map(|layout| layout.padding).unwrap_or(20.0);
+                let size = match arrangement {
+                    Some(ClusterArrangement::Row) => Size {
+                        width: positioned.iter().map(|(_, size)| size.width).sum::<f64>()
+                            + padding * positioned.len().saturating_sub(1) as f64,
+                        height: positioned
+                            .iter()
+                            .map(|(_, size)| size.height)
+                            .fold(0.0, f64::max),
+                    },
+                    Some(ClusterArrangement::Column) => Size {
+                        width: positioned
+                            .iter()
+                            .map(|(_, size)| size.width)
+                            .fold(0.0, f64::max),
+                        height: positioned.iter().map(|(_, size)| size.height).sum::<f64>()
+                            + padding * positioned.len().saturating_sub(1) as f64,
+                    },
+                    // A projected aggregate without cluster
+                    // policy is a sequence vessel. Go's direct
+                    // reads its live box, sized by Sequence's
+                    // overlapping horizontal steps rather
+                    // than a column with cluster padding.
+                    None => super::sequences::sequence_geometry(
+                        members.iter().map(|node| projected.read(node).1),
+                    ),
+                };
+                return Some((*vessel_tala_id, (origin, size)));
+            }
+        }
+        if let Some((index, _)) = self
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, node)| node.tala_id == tala_id)
+        {
+            let node = NodeId(index as u32);
+            if let Some(position) = self.active_node_position(node) {
+                return Some((tala_id, (position, self.active_node_size(node))));
+            }
+        }
+        if crate::internal::trace_env_enabled("TALA_TRACE_DIRECT_ROOT") {
+            eprintln!(
+                "DIRECT_BOX_FALLBACK_RUST tala={} aggregates={:?} containers={:?}",
+                tala_id,
+                self.transaction_external_aggregate_children
+                    .iter()
+                    .map(|(owner, children)| (
+                        *owner,
+                        children
+                            .iter()
+                            .map(|node| (node.tala_id, node.position, node.rect.size))
+                            .collect::<Vec<_>>(),
+                    ))
+                    .collect::<Vec<_>>(),
+                self.transaction_external_containers
+                    .iter()
+                    .map(|node| (node.tala_id, node.position, node.rect.size))
+                    .collect::<Vec<_>>()
+            );
+        }
+        // The fallback historically prioritizes a current Graph.Nodes
+        // entry, even if its live TopLeft was nil above. Only a retained
+        // projection uses a canonical geometry handle.
+        let (position, size) = if let Some(current) = self
+            .node_order
+            .iter()
+            .map(|node| &self.nodes[node.0 as usize])
+            .find(|node| node.tala_id == tala_id)
+        {
+            (current.position, current.rect.size)
+        } else {
+            let retained = self.retained_projected_node_ref_by_tala(tala_id)?;
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(eager) = projected.eager {
+                projected.verify_read(
+                    retained,
+                    eager
+                        .retained_projected_node_ref_by_tala(tala_id)
+                        .expect("eager direct endpoint"),
+                );
+            }
+            projected.read(retained)
+        };
+        position.map(|point| (tala_id, (point, size)))
+    }
+
+    fn direct_endpoint_box(
+        &self,
+        tala_id: i64,
+        projected: DirectProjectedGeometry<'_>,
+    ) -> Option<DirectEndpointBox> {
+        let actual = self.direct_box_for_tala(tala_id, projected);
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(eager) = projected.eager {
+            let bits = |(id, (point, size)): DirectEndpointBox| {
+                (
+                    id,
+                    point.x.to_bits(),
+                    point.y.to_bits(),
+                    size.width.to_bits(),
+                    size.height.to_bits(),
+                )
+            };
+            assert_eq!(
+                actual.map(bits),
+                eager
+                    .direct_box_for_tala(tala_id, DirectProjectedGeometry::default())
+                    .map(bits),
+                "direct endpoint geometry for TALA node {tala_id}"
+            );
+        }
+        actual
     }
 
     fn direction_transforms_for_counts(
@@ -1045,7 +1146,11 @@ impl ArenaGraph {
         &mut self,
         check_edge_length: bool,
     ) -> ((bool, bool), BTreeSet<i64>) {
-        self.direct_with_mirror_scope(check_edge_length, |_| None)
+        self.direct_with_mirror_scope(
+            check_edge_length,
+            DirectProjectedGeometry::default(),
+            |_| None,
+        )
     }
 
     /// Upstream `hasFixedDescendant` follows original container and aggregate
@@ -1129,6 +1234,7 @@ impl ArenaGraph {
     pub(super) fn direct_with_mirror_scope(
         &mut self,
         check_edge_length: bool,
+        projected: DirectProjectedGeometry<'_>,
         prepare_mirror_scope: impl FnOnce(&mut Self) -> Option<BTreeSet<Option<NodeId>>>,
     ) -> ((bool, bool), BTreeSet<i64>) {
         #[cfg(feature = "diagnostic-traces")]
@@ -1216,8 +1322,12 @@ impl ArenaGraph {
         // direct(false) is the temporary placement graph; direct(true) is the
         // post-placement SwapStuff graph whose aggregate vessel is exposed by
         // the active carrier view.
-        let (mirror_x, mirror_y) =
-            self.direction_transforms_with_mode(None, check_edge_length, Some(current_nodes.len()));
+        let (mirror_x, mirror_y) = self.direction_transforms_with_mode(
+            None,
+            check_edge_length,
+            Some(current_nodes.len()),
+            projected,
+        );
         if !mirror_x && !mirror_y {
             return ((false, false), BTreeSet::new());
         }

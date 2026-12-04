@@ -2244,6 +2244,7 @@ impl ArenaGraph {
         let mut accepted_candidates = Vec::<Point>::new();
         let mut failed = false;
         let mut snapshot_buffers = binpack_guard::PackingSnapshotBuffers::default();
+        let mut commit_candidates = binpack_guard::CommitCandidateScratch::default();
         while !to_pack.is_empty() {
             guard.step()?;
             let (hierarchy_boxes, mut candidates, packed_top_left) = self
@@ -2333,15 +2334,19 @@ impl ArenaGraph {
                 // evaluate commits the translation to candidate and runs the
                 // checks that follow it; a valid candidate reports the
                 // packing's score there. The trial is rolled back either way.
-                let evaluate = |graph: &mut ArenaGraph,
-                                candidate: Point,
-                                guard: &mut limits::WorkGuard<'_>|
-                 -> Result<Option<binpack_score::PackingScore>, limits::Error> {
+                let mut evaluate = |graph: &mut ArenaGraph,
+                                    candidate: Point,
+                                    guard: &mut limits::WorkGuard<'_>|
+                 -> Result<
+                    Option<binpack_score::PackingScore>,
+                    limits::Error,
+                > {
                     let mut trial = trial_snapshot.trial(graph);
                     let commit_result = trial.apply_packing_commit_checked(
                         existing_overlaps,
                         existing_exact_overlaps,
                         guard,
+                        &mut commit_candidates,
                         |graph, guard| {
                             graph.packing_translate_refs_checked(
                                 &current_refs,
@@ -2701,6 +2706,7 @@ impl ArenaGraph {
                     existing_overlaps,
                     existing_exact_overlaps,
                     guard,
+                    &mut commit_candidates,
                     |graph, guard| {
                         graph.packing_translate_refs_checked(
                             &current_refs,

@@ -23,6 +23,14 @@ impl ConnectedNode {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum ConnectedVessel {
+    #[default]
+    Ordinary,
+    Sequence,
+    Cluster(usize),
+}
+
 // A walk has no callbacks or writes. Read each live ownership pointer once,
 // retaining the distinction between a vessel and its first retained member.
 #[derive(Default)]
@@ -155,10 +163,12 @@ struct ConnectedWalkScratch {
     by_tala_id: IdHashMap<i64, NodeId>,
     child_marks: Vec<u32>,
     child_order: Vec<NodeId>,
+    aggregate_scopes: Vec<bool>,
     children: Vec<ConnectedNode>,
     containers: Vec<(ConnectedNode, Range<usize>)>,
     cluster_rows: Vec<Range<usize>>,
     clusters: Vec<(ConnectedNode, Range<usize>)>,
+    vessels: Vec<ConnectedVessel>,
     included_containers: Vec<usize>,
     excluded_flags: Vec<bool>,
     seen: Vec<bool>,
@@ -179,6 +189,9 @@ impl ConnectedWalkScratch {
             && self.included_containers.capacity() <= MAX_POOLED_NODES
             && self.container_links.neighbors.capacity() <= MAX_POOLED_LINKS
             && self.cluster_parents.neighbors.capacity() <= MAX_POOLED_LINKS
+            // Flat walks can grow these without preparing per-node rows.
+            && self.seen.capacity() <= 2 * MAX_POOLED_NODES
+            && self.queue.capacity() <= MAX_POOLED_LINKS
     }
 }
 
@@ -191,6 +204,7 @@ thread_local! {
 pub(super) struct ConnectedWalks<'a> {
     graph: &'a ArenaGraph,
     scratch: Option<Box<ConnectedWalkScratch>>,
+    flat: bool,
     #[cfg(feature = "diagnostic-traces")]
     used: bool,
 }
@@ -201,11 +215,35 @@ impl ConnectedWalks<'_> {
         start: ConnectedNode,
         excluded: &[ConnectedNode],
     ) -> Vec<ConnectedNode> {
-        let result = self.graph.connected_node_views_with_scratch(
-            start,
-            excluded,
-            self.scratch.as_mut().expect("connected walk scratch"),
-        );
+        let scratch = self.scratch.as_mut().expect("connected walk scratch");
+        if self.flat {
+            if let ConnectedNode::Active(start) = start
+                && excluded
+                    .iter()
+                    .all(|node| matches!(node, ConnectedNode::Active(_)))
+            {
+                let result = self
+                    .graph
+                    .connected_node_views_flat(start, excluded, scratch);
+                #[cfg(feature = "diagnostic-traces")]
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_SCOPE_TOPOLOGY") {
+                    self.graph.prepare_connected_rows(scratch);
+                    assert_eq!(
+                        result,
+                        self.graph.connected_node_views_with_scratch(
+                            ConnectedNode::Active(start),
+                            excluded,
+                            scratch,
+                        )
+                    );
+                }
+                return result;
+            }
+            self.graph.prepare_connected_rows(scratch);
+        }
+        let result = self
+            .graph
+            .connected_node_views_with_scratch(start, excluded, scratch);
         #[cfg(feature = "diagnostic-traces")]
         if std::mem::replace(&mut self.used, true)
             && crate::internal::trace_env_enabled("D2RS_VERIFY_CONNECTED_ROWS")
@@ -389,13 +427,63 @@ impl ArenaGraph {
             .ok()
             .flatten()
             .unwrap_or_default();
-        self.prepare_connected_rows(&mut scratch);
+        let flat = self.scope_has_no_aggregate_rows()
+            && !crate::internal::trace_env_enabled("D2RS_TRACE_CONNECTED_ORDER")
+            && {
+                let topology = self.scope_topology();
+                !topology.has_containers && !topology.has_aggregates && !topology.has_abductions
+            };
+        if !flat {
+            self.prepare_connected_rows(&mut scratch);
+        }
         ConnectedWalks {
             graph: self,
             scratch: Some(scratch),
+            flat,
             #[cfg(feature = "diagnostic-traces")]
             used: false,
         }
+    }
+
+    fn connected_node_views_flat(
+        &self,
+        start: NodeId,
+        excluded: &[ConnectedNode],
+        scratch: &mut ConnectedWalkScratch,
+    ) -> Vec<ConnectedNode> {
+        // Without an ownership chain an excluded node only excludes itself.
+        // The retained Node.Edges slices still determine enqueue order.
+        let seen = &mut scratch.seen;
+        seen.clear();
+        seen.resize(self.nodes.len(), false);
+        for &node in excluded {
+            seen[node.arena_node().0 as usize] = true;
+        }
+        if std::mem::replace(&mut seen[start.0 as usize], true) {
+            return Vec::new();
+        }
+        let queue = &mut scratch.queue;
+        queue.clear();
+        queue.push_back(ConnectedNode::Active(start));
+        let mut result = Vec::new();
+        while let Some(current) = queue.pop_front() {
+            result.push(current);
+            let node = current.arena_node();
+            self.nodes[node.0 as usize].edges.with_header(|edges| {
+                edges.for_each_value(|edge| {
+                    let edge = &self.edge_records[edge.0 as usize];
+                    let adjacent = if node == edge.from {
+                        edge.to
+                    } else {
+                        edge.from
+                    };
+                    if !std::mem::replace(&mut seen[adjacent.0 as usize], true) {
+                        queue.push_back(ConnectedNode::Active(adjacent));
+                    }
+                });
+            });
+        }
+        result
     }
 
     fn prepare_connected_rows(&self, scratch: &mut ConnectedWalkScratch) {
@@ -404,16 +492,19 @@ impl ArenaGraph {
             by_tala_id,
             child_marks,
             child_order,
+            aggregate_scopes,
             children,
             containers,
             cluster_rows,
             clusters,
+            vessels,
             ..
         } = scratch;
         let node_count = self.nodes.len();
         nodes.clear();
         nodes.resize_with(node_count, ConnectedWalkNode::default);
         let view = ConnectedWalkView { graph: self, nodes };
+        self.mark_container_order_aggregates(aggregate_scopes);
         // Both child orders use active owners. Stamp each owner once per
         // source slice for duplicate suppression and the subset test.
         let mut child_stamp = 0u32;
@@ -425,8 +516,17 @@ impl ArenaGraph {
             let n = node.input_id;
             let container = view.retained(n);
             let start = children.len();
+            let has_aggregates = aggregate_scopes[n.0 as usize];
             let mut append_active = |children: &mut Vec<_>| {
-                self.container_node_order_into(Some(n), child_order);
+                self.container_node_order_into_with_aggregates(
+                    Some(n),
+                    has_aggregates,
+                    child_order,
+                );
+                #[cfg(feature = "diagnostic-traces")]
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_CONNECTED_ROWS") {
+                    assert_eq!(*child_order, self.container_node_order(Some(n)));
+                }
                 children.extend(
                     child_order
                         .iter()
@@ -462,9 +562,11 @@ impl ArenaGraph {
                         children.push(ConnectedNode::Active(child));
                     }
                 }
-                if !self.container_node_order_all(Some(n), |child| {
-                    child_marks[view.owner(child).0 as usize] == child_stamp
-                }) {
+                if !self.container_node_order_all_with_aggregates(
+                    Some(n),
+                    has_aggregates,
+                    |child| child_marks[view.owner(child).0 as usize] == child_stamp,
+                ) {
                     children.truncate(start);
                     append_active(children);
                 }
@@ -478,6 +580,8 @@ impl ArenaGraph {
         // their container ranges without a second per-node index.
         cluster_rows.clear();
         clusters.clear();
+        vessels.clear();
+        vessels.resize(node_count, ConnectedVessel::Ordinary);
         for cluster in self.clusters.iter().filter(|c| self.cluster_is_active(c)) {
             let start = cluster_rows.len();
             for &member in &cluster.members {
@@ -488,10 +592,40 @@ impl ArenaGraph {
                     cluster_rows.push(containers[index].1.clone());
                 }
             }
-            clusters.push((
-                ConnectedNode::Active(cluster.members[0]),
-                start..cluster_rows.len(),
-            ));
+            let owner = cluster.members[0];
+            if let Some(vessel @ ConnectedVessel::Ordinary) = vessels.get_mut(owner.0 as usize) {
+                // Forward expansion used the first cluster row for this owner.
+                *vessel = ConnectedVessel::Cluster(clusters.len());
+            }
+            clusters.push((ConnectedNode::Active(owner), start..cluster_rows.len()));
+        }
+        for sequence in self.sequences.iter().filter(|s| self.sequence_is_active(s)) {
+            let owner = sequence.members[0];
+            if let Some(vessel @ ConnectedVessel::Ordinary) = vessels.get_mut(owner.0 as usize)
+                && self.active_cluster_owner(owner) == owner
+            {
+                *vessel = ConnectedVessel::Sequence;
+            }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_CONNECTED_ROWS") {
+            for (index, &vessel) in vessels.iter().enumerate() {
+                let node = NodeId(index as u32);
+                assert_eq!(
+                    !matches!(vessel, ConnectedVessel::Ordinary),
+                    self.active_aggregate_members(node).is_some()
+                );
+                let cluster = match vessel {
+                    ConnectedVessel::Cluster(row) => Some(row),
+                    _ => None,
+                };
+                assert_eq!(
+                    cluster,
+                    clusters
+                        .iter()
+                        .position(|(owner, _)| *owner == ConnectedNode::Active(node))
+                );
+            }
         }
         // Go's ConnectedNodeSet delegates to connectedNodes below 32 nodes,
         // which ranges over Graph.Containers and Graph.Clusters maps. Go 1.27
@@ -517,6 +651,7 @@ impl ArenaGraph {
             containers,
             cluster_rows,
             clusters,
+            vessels,
             included_containers,
             excluded_flags,
             seen,
@@ -705,14 +840,20 @@ impl ArenaGraph {
                         add(next);
                     }
                 };
-                if self.active_aggregate_members(n).is_some() {
-                    self.active_edge_ids(n).into_iter().for_each(visit_edge);
-                } else {
+                let vessel = vessels[n.0 as usize];
+                #[cfg(feature = "diagnostic-traces")]
+                if crate::internal::trace_env_enabled("TALA_TRACE_CLUSTER_ACTIVE_DETAIL") {
+                    let _ = self.active_aggregate_members(n);
+                }
+                if matches!(vessel, ConnectedVessel::Ordinary) {
                     self.nodes[n.0 as usize].edges.with_header(|edges| {
                         edges.for_each_value(|&edge| visit_edge(edge));
                     });
+                } else {
+                    self.active_edge_ids(n).into_iter().for_each(visit_edge);
                 }
-                if let Some((_, rows)) = clusters.iter().find(|(vessel, _)| *vessel == current) {
+                if let ConnectedVessel::Cluster(index) = vessel {
+                    let (_, rows) = &clusters[index];
                     for range in &cluster_rows[rows.clone()] {
                         for &child in &children[range.clone()] {
                             add(child);
@@ -774,6 +915,48 @@ mod walk_view_tests {
         ids.iter()
             .map(|&id| ConnectedNode::Active(NodeId(id - 1)))
             .collect()
+    }
+
+    #[test]
+    fn flat_walk_reuses_the_view_across_changes_to_exclusions() {
+        let mut input = crate::Graph::default();
+        let [start, first, second, end] = ["start", "first", "second", "end"].map(|name| {
+            input.add_node(crate::Node::new(
+                name,
+                crate::Size {
+                    width: 20.0,
+                    height: 20.0,
+                },
+            ))
+        });
+        for (source, target) in [(start, second), (start, first), (second, end), (first, end)] {
+            input.add_edge(crate::Edge { source, target });
+        }
+        let mut graph = ArenaGraph::from_input(&input);
+        graph.refresh_node_order_membership();
+        assert!(!graph.scope_topology().has_nears);
+        graph
+            .owner_node_near_map(start)
+            .unwrap()
+            .insert(Some(first))
+            .unwrap();
+        assert!(graph.scope_topology().has_nears);
+        let mut walks = graph.connected_walks();
+        assert!(walks.flat || crate::internal::trace_env_enabled("D2RS_TRACE_CONNECTED_ORDER"));
+        let excluded = [ConnectedNode::Active(second)];
+        assert_eq!(
+            walks.collect(ConnectedNode::Active(start), &excluded),
+            active(&[1, 2, 4]),
+        );
+        assert_eq!(
+            walks.collect(ConnectedNode::Active(start), &[]),
+            active(&[1, 3, 2, 4]),
+        );
+        assert!(
+            walks
+                .collect(ConnectedNode::Active(second), &excluded)
+                .is_empty()
+        );
     }
 
     #[test]

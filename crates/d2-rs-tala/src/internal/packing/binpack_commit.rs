@@ -190,6 +190,31 @@ fn finite_bounds(p: Point, s: Size) -> bool {
         && (p.x + s.width).is_finite()
         && (p.y + s.height).is_finite()
 }
+
+/// Post-state overlap candidates in graph order, rebuilt for each commit.
+#[derive(Default)]
+pub(in crate::internal) struct CommitCandidateScratch {
+    rows: Vec<Vec<usize>>,
+    filled: Vec<usize>,
+    invalid: Vec<bool>,
+    sweep: Vec<(usize, TransactionOverlapBox)>,
+}
+
+impl CommitCandidateScratch {
+    fn reset(&mut self, count: usize) {
+        // A rejected or interrupted build can leave partially filled rows.
+        // Clear them before changing the active row count.
+        for index in self.filled.drain(..) {
+            self.rows[index].clear();
+        }
+        if self.rows.len() < count {
+            self.rows.resize_with(count, Vec::new);
+        }
+        self.invalid.clear();
+        self.sweep.clear();
+    }
+}
+
 fn candidates(
     graph: &ArenaGraph,
     nodes: &[PackingNodeRef],
@@ -198,13 +223,20 @@ fn candidates(
     dirty_only: bool,
     operation_context: Option<&dyn limits::Context>,
     guard: &mut limits::WorkGuard<'_>,
-) -> Result<Vec<Vec<usize>>, limits::Error> {
+    scratch: &mut CommitCandidateScratch,
+) -> Result<(), limits::Error> {
     if nodes.len() > 10000 {
         return Err(limits::Error::Invalid(
             "TALA transaction node count exceeds limit 10000".into(),
         ));
     }
-    let mut result = vec![Vec::new(); nodes.len()];
+    scratch.reset(nodes.len());
+    let CommitCandidateScratch {
+        rows,
+        filled,
+        invalid,
+        sweep,
+    } = scratch;
     let interacts_at = |i: usize, j: usize| {
         if nodes[i] == nodes[j] {
             return false;
@@ -219,9 +251,10 @@ fn candidates(
             || pa.y + sa.height + 500. < pb.y)
     };
     let sparse = dirty_only && dirty.iter().filter(|&&changed| changed).count() * 4 < nodes.len();
-    let sweep_capacity = if sparse { 0 } else { nodes.len() };
-    let mut invalid = vec![false; sweep_capacity];
-    let mut sweep = Vec::with_capacity(sweep_capacity);
+    if !sparse {
+        invalid.resize(nodes.len(), false);
+        sweep.reserve(nodes.len());
+    }
     for (i, &bounds) in geometry.iter().enumerate() {
         guard.step()?;
         guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
@@ -244,8 +277,14 @@ fn candidates(
                 "TALA transaction overlap references exceed limit 4000000".into(),
             ));
         }
-        result[a].push(b);
-        result[b].push(a);
+        if rows[a].is_empty() {
+            filled.push(a);
+        }
+        rows[a].push(b);
+        if rows[b].is_empty() {
+            filled.push(b);
+        }
+        rows[b].push(a);
         retained += 2;
         Ok(())
     };
@@ -316,12 +355,16 @@ fn candidates(
             }
         }
     }
-    for list in &mut result {
-        guard.step()?;
-        list.sort_unstable();
+    filled.sort_unstable();
+    for &index in filled.iter() {
+        rows[index].sort_unstable();
     }
-    guard.finish()?;
-    Ok(result)
+    // Charge every row even when only the filled lists need sorting. A
+    // custom context can consume shared transaction work during a poll.
+    for _ in nodes {
+        guard.step()?;
+    }
+    guard.finish()
 }
 #[derive(Default)]
 struct ExceptionScratch {
@@ -642,7 +685,15 @@ impl CommitState {
         exact_overlaps: &PairSet,
         guard: &mut limits::WorkGuard<'_>,
     ) -> Result<bool, limits::Error> {
-        self.validate_with_options(graph, overlaps, exact_overlaps, true, guard)
+        self.validate_with_context_options(
+            graph,
+            overlaps,
+            exact_overlaps,
+            true,
+            None,
+            guard,
+            &mut CommitCandidateScratch::default(),
+        )
     }
     pub(super) fn original_point(&self, node: NodeId) -> Option<Point> {
         self.geometry
@@ -656,6 +707,7 @@ impl CommitState {
         exact_overlaps: &PairSet,
         ignore_container_escape: bool,
         guard: &mut limits::WorkGuard<'_>,
+        scratch: &mut CommitCandidateScratch,
     ) -> Result<bool, limits::Error> {
         self.validate_with_context_options(
             graph,
@@ -664,6 +716,7 @@ impl CommitState {
             ignore_container_escape,
             None,
             guard,
+            scratch,
         )
     }
     pub(in crate::internal) fn validate_with_context_options(
@@ -674,6 +727,7 @@ impl CommitState {
         ignore_container_escape: bool,
         operation_context: Option<&dyn limits::Context>,
         guard: &mut limits::WorkGuard<'_>,
+        scratch: &mut CommitCandidateScratch,
     ) -> Result<bool, limits::Error> {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(TransactionValidate);
@@ -713,6 +767,7 @@ impl CommitState {
                 ignore_container_escape,
                 operation_context,
                 guard,
+                scratch,
             );
             // A live token can be canceled between the two validations; each
             // then legitimately stops at a different poll. Only completed
@@ -742,6 +797,7 @@ impl CommitState {
             ignore_container_escape,
             operation_context,
             guard,
+            scratch,
         )
     }
     /// validate_legacy for a context whose polls cannot move a node: every
@@ -758,6 +814,7 @@ impl CommitState {
         ignore_container_escape: bool,
         operation_context: Option<&dyn limits::Context>,
         guard: &mut limits::WorkGuard<'_>,
+        scratch: &mut CommitCandidateScratch,
     ) -> Result<bool, limits::Error> {
         let nodes = primary(graph);
         let same_order = nodes == self.order;
@@ -841,7 +898,7 @@ impl CommitState {
                 }
             }
         }
-        let lists = candidates(
+        candidates(
             graph,
             &nodes,
             &geometry,
@@ -849,13 +906,12 @@ impl CommitState {
             same_order,
             operation_context,
             guard,
+            scratch,
         )?;
         let mut except = ExceptionScratch::default();
         let mut marks = ExceptionMarks::new(graph.nodes.len());
-        for (i, &n) in nodes.iter().enumerate() {
-            if lists[i].is_empty() {
-                continue;
-            }
+        for &i in &scratch.filled {
+            let n = nodes[i];
             guard.step()?;
             guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
             let (p, size) = geometry[i];
@@ -868,7 +924,7 @@ impl CommitState {
             collect_exceptions(graph, n, &mut except, &mut marks, generation, guard)?;
             let right = p.x + size.width;
             let bottom = p.y + size.height;
-            for &j in &lists[i] {
+            for &j in &scratch.rows[i] {
                 guard.step()?;
                 let other = nodes[j];
                 if overlaps.contains(&pair(graph, n, other)) || marks.contains(other, generation) {
@@ -1006,7 +1062,8 @@ impl CommitState {
                 (point, size)
             })
             .collect::<Vec<_>>();
-        let lists = candidates(
+        let mut scratch = CommitCandidateScratch::default();
+        candidates(
             graph,
             &nodes,
             &geometry,
@@ -1014,9 +1071,10 @@ impl CommitState {
             same_order,
             operation_context,
             guard,
+            &mut scratch,
         )?;
         for (i, &n) in nodes.iter().enumerate() {
-            if lists[i].is_empty() {
+            if scratch.rows[i].is_empty() {
                 continue;
             }
             guard.step()?;
@@ -1029,7 +1087,7 @@ impl CommitState {
             let except = exceptions(graph, n, guard)?;
             let right = p.x + size.width;
             let bottom = p.y + size.height;
-            for &j in &lists[i] {
+            for &j in &scratch.rows[i] {
                 guard.step()?;
                 let other = nodes[j];
                 if overlaps.contains(&pair(graph, n, other)) || except.contains(&other) {
@@ -1485,6 +1543,66 @@ mod containment_tests {
     use crate::internal::owner_pointer_slices::SharedEdgeSlice;
     use crate::internal::owner_points::SharedOwnerPoint;
     use std::cell::Cell;
+
+    #[test]
+    fn candidate_rows_can_be_reused_after_an_interrupted_sweep() {
+        let input = crate::internal::graphjson::graphjson_to_graph(
+            br#"{"nodes":[{"id":1},{"id":2},{"id":3}],"edges":[],"containers":{"0":[1,2,3]}}"#,
+        )
+        .unwrap();
+        let graph = ArenaGraph::from_input(&input);
+        let nodes = primary(&graph);
+        let geometry = [
+            (Some(Point { x: 0., y: 0. }), Size::default()),
+            (Some(Point { x: 1., y: 0. }), Size::default()),
+            (Some(Point { x: 2., y: 0. }), Size::default()),
+        ];
+        let mut scratch = CommitCandidateScratch::default();
+        let mut guard = limits::WorkGuard::new(Some(&PackingContext), "candidates", 6).unwrap();
+        assert!(matches!(
+            candidates(
+                &graph,
+                &nodes,
+                &geometry,
+                &[true; 3],
+                true,
+                None,
+                &mut guard,
+                &mut scratch
+            ),
+            Err(limits::Error::Limit { .. })
+        ));
+        assert_eq!(guard.used(), 7);
+        assert_eq!(scratch.filled, [0, 1]);
+
+        let mut guard = limits::WorkGuard::new(Some(&PackingContext), "candidates", 100).unwrap();
+        candidates(
+            &graph,
+            &nodes[..1],
+            &geometry[..1],
+            &[false],
+            true,
+            None,
+            &mut guard,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(scratch.filled.is_empty());
+        assert_eq!(guard.used(), 2);
+        candidates(
+            &graph,
+            &nodes,
+            &geometry,
+            &[true; 3],
+            true,
+            None,
+            &mut guard,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(scratch.filled, [0, 1, 2]);
+        assert_eq!(scratch.rows, [vec![1, 2], vec![0, 2], vec![0, 1]]);
+    }
 
     #[test]
     fn exception_marks_preserve_vessel_identity_and_expire_between_rows() {

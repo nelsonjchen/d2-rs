@@ -17,6 +17,7 @@
 use super::model::{ClusterArrangement, HerdAssignment, Orientation};
 use super::shared_topology::OwnerNodePointSnapshot;
 use super::{ArenaGraph, NodeId};
+use std::ops::Range;
 
 /// The options a compaction call is a function of (compactionScheduleKey;
 /// the edge abductions and move work limit are fixed per call site).
@@ -42,35 +43,38 @@ struct NodeImage {
     position: Option<(u64, u64)>,
     origin: (u64, u64),
     size: (u64, u64),
-    herd: Option<HerdImage>,
 }
 
-#[derive(PartialEq)]
 struct HerdImage {
+    node: usize,
     orientation: Orientation,
     value: u64,
-    same_side: Vec<i64>,
-    opposite_side: Vec<i64>,
+    same_side: Range<usize>,
+    opposite_side: Range<usize>,
 }
 
 impl HerdImage {
-    fn of(herd: &HerdAssignment) -> Self {
+    fn capture(node: usize, herd: &HerdAssignment, pairs: &mut Vec<i64>) -> Self {
+        let start = pairs.len();
+        pairs.extend(herd.same_side_paired.iter().copied());
+        let middle = pairs.len();
+        pairs.extend(herd.opposite_side_paired.iter().copied());
         Self {
+            node,
             orientation: herd.orientation,
             value: herd.value.to_bits(),
-            same_side: herd.same_side_paired.iter().copied().collect(),
-            opposite_side: herd.opposite_side_paired.iter().copied().collect(),
+            same_side: start..middle,
+            opposite_side: middle..pairs.len(),
         }
     }
-}
 
-impl HerdImage {
-    fn matches(&self, herd: &HerdAssignment) -> bool {
+    fn matches(&self, herd: &HerdAssignment, pairs: &[i64]) -> bool {
         self.orientation == herd.orientation
             && self.value == herd.value.to_bits()
-            && self.same_side.iter().eq(herd.same_side_paired.iter())
-            && self
-                .opposite_side
+            && pairs[self.same_side.clone()]
+                .iter()
+                .eq(herd.same_side_paired.iter())
+            && pairs[self.opposite_side.clone()]
                 .iter()
                 .eq(herd.opposite_side_paired.iter())
     }
@@ -82,19 +86,7 @@ impl NodeImage {
             position: n.position.map(|p| (p.x.to_bits(), p.y.to_bits())),
             origin: (n.rect.origin.x.to_bits(), n.rect.origin.y.to_bits()),
             size: (n.rect.size.width.to_bits(), n.rect.size.height.to_bits()),
-            herd: n.herd_assignment.as_ref().map(HerdImage::of),
         }
-    }
-
-    fn matches(&self, n: &super::model::ArenaNode) -> bool {
-        self.position == n.position.map(|p| (p.x.to_bits(), p.y.to_bits()))
-            && self.origin == (n.rect.origin.x.to_bits(), n.rect.origin.y.to_bits())
-            && self.size == (n.rect.size.width.to_bits(), n.rect.size.height.to_bits())
-            && match (&self.herd, &n.herd_assignment) {
-                (None, None) => true,
-                (Some(image), Some(herd)) => image.matches(herd),
-                _ => false,
-            }
     }
 }
 
@@ -110,12 +102,17 @@ struct ClusterImage {
 #[derive(Default)]
 struct GraphImage {
     nodes: Vec<NodeImage>,
+    // As in optimizerStateImage, only assigned nodes need a herd record.
+    herds: Vec<HerdImage>,
+    herd_pairs: Vec<i64>,
     bound_points: Vec<(NodeId, OwnerNodePointSnapshot)>,
     pending: Vec<(usize, (u64, u64))>,
     clusters: Vec<ClusterImage>,
     sequences: usize,
     node_order: Vec<NodeId>,
     routing: (u64, u64, u64),
+    #[cfg(feature = "diagnostic-traces")]
+    reference_nodes: Option<Vec<(NodeImage, Option<HerdAssignment>)>>,
 }
 
 /// The nodes whose geometry the image records, in a fixed order: the arena
@@ -142,6 +139,8 @@ fn image_nodes(graph: &ArenaGraph) -> impl Iterator<Item = &super::model::ArenaN
 impl GraphImage {
     fn capture(&mut self, graph: &ArenaGraph) {
         self.nodes.clear();
+        self.herds.clear();
+        self.herd_pairs.clear();
         let node_count = graph.nodes.len()
             + graph.transaction_external_containers.len()
             + graph
@@ -155,7 +154,21 @@ impl GraphImage {
                 .map(Vec::len)
                 .sum::<usize>();
         self.nodes.reserve(node_count);
-        self.nodes.extend(image_nodes(graph).map(NodeImage::of));
+        for (index, node) in image_nodes(graph).enumerate() {
+            self.nodes.push(NodeImage::of(node));
+            if let Some(herd) = &node.herd_assignment {
+                self.herds
+                    .push(HerdImage::capture(index, herd, &mut self.herd_pairs));
+            }
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            self.reference_nodes = Some(
+                image_nodes(graph)
+                    .map(|node| (NodeImage::of(node), node.herd_assignment.clone()))
+                    .collect(),
+            );
+        }
         self.bound_points.clear();
         if graph.has_bound_points() {
             self.bound_points
@@ -171,19 +184,77 @@ impl GraphImage {
                 .iter()
                 .map(|(&key, p)| (key, (p.x.to_bits(), p.y.to_bits()))),
         );
-        self.clusters.clear();
+        self.clusters.truncate(graph.clusters.len());
+        for (image, cluster) in self.clusters.iter_mut().zip(&graph.clusters) {
+            image.arrangement = cluster.arrangement;
+            image.desired = cluster.desired_arrangement;
+            image.padding = cluster.padding.to_bits();
+            image.fixed_size = cluster.fixed_size;
+            image.members.clone_from(&cluster.members);
+        }
         self.clusters
-            .extend(graph.clusters.iter().map(|cluster| ClusterImage {
-                arrangement: cluster.arrangement,
-                desired: cluster.desired_arrangement,
-                padding: cluster.padding.to_bits(),
-                fixed_size: cluster.fixed_size,
-                members: cluster.members.clone(),
-            }));
+            .extend(
+                graph.clusters[self.clusters.len()..]
+                    .iter()
+                    .map(|cluster| ClusterImage {
+                        arrangement: cluster.arrangement,
+                        desired: cluster.desired_arrangement,
+                        padding: cluster.padding.to_bits(),
+                        fixed_size: cluster.fixed_size,
+                        members: cluster.members.clone(),
+                    }),
+            );
         self.sequences = graph.sequences.len();
         self.node_order.clone_from(&graph.node_order);
         let (ports, turns, crossings) = graph.cost_cache.raw();
         self.routing = (ports.to_bits(), turns.to_bits(), crossings.to_bits());
+    }
+
+    fn matches_nodes(&self, graph: &ArenaGraph) -> bool {
+        let mut nodes = image_nodes(graph);
+        let mut herds = self.herds.iter();
+        for (index, image) in self.nodes.iter().enumerate() {
+            let Some(node) = nodes.next() else {
+                return false;
+            };
+            if *image != NodeImage::of(node) {
+                return false;
+            }
+            if let Some(herd) = &node.herd_assignment
+                && !herds.next().is_some_and(|saved| {
+                    saved.node == index && saved.matches(herd, &self.herd_pairs)
+                })
+            {
+                return false;
+            }
+        }
+        nodes.next().is_none() && herds.next().is_none()
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_nodes(&self, graph: &ArenaGraph, matches: bool) {
+        let Some(reference) = &self.reference_nodes else {
+            return;
+        };
+        let mut live = image_nodes(graph);
+        let expected = reference.iter().all(|(geometry, herd)| {
+            let Some(node) = live.next() else {
+                return false;
+            };
+            *geometry == NodeImage::of(node)
+                && match (herd, &node.herd_assignment) {
+                    (None, None) => true,
+                    (Some(saved), Some(live)) => {
+                        saved.orientation == live.orientation
+                            && saved.value.to_bits() == live.value.to_bits()
+                            && saved.same_side_paired == live.same_side_paired
+                            && saved.opposite_side_paired == live.opposite_side_paired
+                    }
+                    _ => false,
+                }
+        }) && live.next().is_none();
+        assert_eq!(matches, expected, "compaction node image comparison");
+        crate::internal::call_counts::count!(CompactionGraphImageVerified);
     }
 
     /// Compare directly with the live graph using the capture's bitwise representation.
@@ -202,14 +273,10 @@ impl GraphImage {
         {
             return false;
         }
-        let mut nodes = image_nodes(graph);
-        for image in &self.nodes {
-            match nodes.next() {
-                Some(node) if image.matches(node) => {}
-                _ => return false,
-            }
-        }
-        if nodes.next().is_some() {
+        let nodes_match = self.matches_nodes(graph);
+        #[cfg(feature = "diagnostic-traces")]
+        self.verify_nodes(graph, nodes_match);
+        if !nodes_match {
             return false;
         }
         if !self
@@ -406,5 +473,61 @@ mod tests {
         let before = schedule.capture_before(&level, &owner);
         assert_eq!(before.level.nodes.as_ptr(), allocation);
         assert!(before.matches(&level, Some(&owner)));
+    }
+
+    #[test]
+    fn recaptured_schedule_image_keeps_herd_node_and_pair_identity() {
+        let mut input = Graph::default();
+        for name in ["first", "second"] {
+            input.add_node(Node::new(
+                name,
+                Size {
+                    width: 30.,
+                    height: 20.,
+                },
+            ));
+        }
+        let level = ArenaGraph::from_input(&input);
+        let mut owner = ArenaGraph::from_input(&input);
+        let initial = Point { x: -0.0, y: 4. };
+        owner.set_position(NodeId(0), initial);
+        let herd = HerdAssignment {
+            orientation: Orientation::Left,
+            value: -0.0,
+            same_side_paired: [-1, 1].into(),
+            opposite_side_paired: [2].into(),
+        };
+        owner.nodes[0].herd_assignment = Some(herd.clone());
+        let mut schedule = CompactionSchedule::default();
+        let key = CompactionKey::new(true, 1., true);
+
+        let before = schedule.capture_before(&level, &owner);
+        schedule.record_before(key, before, &level, &owner);
+        assert!(schedule.known_no_op(key, &level, Some(&owner)));
+
+        owner.set_position(NodeId(0), Point { x: 0.0, ..initial });
+        assert!(!schedule.known_no_op(key, &level, Some(&owner)));
+        owner.set_position(NodeId(0), initial);
+
+        let current = owner.nodes[0].herd_assignment.as_mut().unwrap();
+        std::mem::swap(
+            &mut current.same_side_paired,
+            &mut current.opposite_side_paired,
+        );
+        assert!(!schedule.known_no_op(key, &level, Some(&owner)));
+        owner.nodes[0].herd_assignment = None;
+        owner.nodes[1].herd_assignment = Some(herd);
+        assert!(!schedule.known_no_op(key, &level, Some(&owner)));
+
+        let before = schedule.capture_before(&level, &owner);
+        schedule.record_before(key, before, &level, &owner);
+        assert!(schedule.known_no_op(key, &level, Some(&owner)));
+
+        // The next capture reuses the evicted image, including its pair
+        // storage. The previous herd must disappear from the record.
+        owner.nodes[1].herd_assignment = None;
+        let before = schedule.capture_before(&level, &owner);
+        schedule.record_before(key, before, &level, &owner);
+        assert!(schedule.known_no_op(key, &level, Some(&owner)));
     }
 }

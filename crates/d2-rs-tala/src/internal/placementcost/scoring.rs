@@ -13289,6 +13289,160 @@ impl ArenaGraph {
         result
     }
 
+    // Go checks current endpoint vessels inside the edge-abduction walk.
+    // Keep endpoint recovery off the ordinary Node.Adjacent path.
+    #[inline(never)]
+    fn symmetry_abducted_edge_neighbor(
+        &self,
+        node: NodeId,
+        owner: NodeId,
+        edge: EdgeId,
+        workspace: &mut SymmetryWorkspace,
+        used_edge_abductions: &mut [bool],
+        abduction_has_aggregate_endpoint: &mut Option<Vec<bool>>,
+        context: ScoreContext<'_>,
+        positions: SymmetryPositions<'_>,
+    ) -> Result<Option<SymmetryNeighbor>, limits::Error> {
+        let is_container = self.nodes[node.0 as usize].scoring_is_container;
+        let has_abductions = self.has_sized_edge_abductions();
+        let arena_edge = &self.edge_records[edge.0 as usize];
+        let current_from = self.active_aggregate_owner(arena_edge.from);
+        let current_to = self.active_aggregate_owner(arena_edge.to);
+        let mut exact_reverse_abduction_consumed = false;
+        if is_container && has_abductions {
+            let mut connected_to_child = false;
+            for (index, abduction) in self.sized_edge_abductions.iter().enumerate() {
+                score_interval!(
+                    context,
+                    self,
+                    "symmetry-connected-child-abduction",
+                    Some(node),
+                    index
+                )?;
+                if abduction
+                    .current_from
+                    .and_then(|endpoint| endpoint.local_node())
+                    == Some(node)
+                    && abduction
+                        .current_to
+                        .and_then(|endpoint| endpoint.local_node())
+                        == Some(owner)
+                    && abduction.originally_from.is_some()
+                {
+                    connected_to_child = true;
+                    break;
+                }
+                if abduction
+                    .current_from
+                    .and_then(|endpoint| endpoint.local_node())
+                    == Some(owner)
+                    && abduction
+                        .current_to
+                        .and_then(|endpoint| endpoint.local_node())
+                        == Some(node)
+                {
+                    used_edge_abductions[index] = true;
+                    if abduction.originally_to.is_some() {
+                        connected_to_child = true;
+                        break;
+                    }
+                }
+            }
+            if connected_to_child {
+                return Ok(None);
+            }
+        } else if is_container {
+            if current_from == node && self.sized_adjacent_overrides.contains_key(&(owner, edge)) {
+                // Forward abduction from a child of this container:
+                // the child pre-scan above owns the recursive score and
+                // this current carrier edge is skipped.
+                return Ok(None);
+            }
+            if current_to == node && self.sized_adjacent_overrides.contains_key(&(node, edge)) {
+                // The reverse container scan marks the abduction used
+                // before testing its nil OriginallyTo field. Preserve that
+                // consumption so the later direct-neighbor loop cannot
+                // restore OriginallyFrom onto this edge.
+                exact_reverse_abduction_consumed = true;
+            }
+        }
+        // getSymmetry deliberately skips EdgeAbductions whose current
+        // endpoint is a cluster or sequence vessel, then replaces the
+        // adjacent original with that active vessel. Multiple member
+        // edges therefore deduplicate as one neighbor here even though
+        // edgeLength restores each member's projected geometry.
+        let aggregate_endpoint = [current_from, current_to].into_iter().any(|endpoint| {
+            self.active_node_is_aggregate(endpoint)
+                || self.nodes[endpoint.0 as usize].scoring_is_aggregate_vessel
+        });
+        let mut projected_candidate = None;
+        if !aggregate_endpoint && has_abductions {
+            for (index, abduction) in self.sized_edge_abductions.iter().enumerate() {
+                score_interval!(
+                    context,
+                    self,
+                    "symmetry-adjacent-abduction",
+                    Some(node),
+                    index
+                )?;
+                if used_edge_abductions[index] {
+                    continue;
+                }
+                if abduction_has_aggregate_endpoint.get_or_insert_with(|| {
+                    self.symmetry_abduction_aggregate(
+                        workspace.tables.then_some(&mut workspace.topology),
+                    )
+                })[index]
+                {
+                    continue;
+                }
+                if abduction
+                    .current_from
+                    .and_then(|endpoint| endpoint.local_node())
+                    == Some(node)
+                    && abduction
+                        .current_to
+                        .and_then(|endpoint| endpoint.local_node())
+                        == Some(owner)
+                {
+                    used_edge_abductions[index] = true;
+                    projected_candidate = abduction.originally_to;
+                    break;
+                }
+                if abduction
+                    .current_from
+                    .and_then(|endpoint| endpoint.local_node())
+                    == Some(owner)
+                    && abduction
+                        .current_to
+                        .and_then(|endpoint| endpoint.local_node())
+                        == Some(node)
+                {
+                    used_edge_abductions[index] = true;
+                    projected_candidate = abduction.originally_from;
+                    break;
+                }
+            }
+        } else if !has_abductions && !aggregate_endpoint && !exact_reverse_abduction_consumed {
+            projected_candidate = self
+                .sized_adjacent_overrides
+                .get(&(node, edge))
+                .copied()
+                .map(AbductedNodeRef::from);
+        }
+        Ok(Some(
+            projected_candidate
+                .and_then(|original| {
+                    self.abducted_symmetry_neighbor_with_active_vessel(
+                        original,
+                        positions,
+                        workspace.external_children(),
+                    )
+                })
+                .unwrap_or_else(|| self.direct_symmetry_neighbor(owner, positions)),
+        ))
+    }
+
     fn sized_symmetry_in_frame<const CAPTURE: bool>(
         &self,
         node: NodeId,
@@ -13529,146 +13683,26 @@ impl ArenaGraph {
                 edge_index
             )?;
             let owner = self.active_adjacent(node, edge);
-            let arena_edge = &self.edge_records[edge.0 as usize];
-            let current_from = self.active_aggregate_owner(arena_edge.from);
-            let current_to = self.active_aggregate_owner(arena_edge.to);
-            let mut exact_reverse_abduction_consumed = false;
-            if self.nodes[node.0 as usize].scoring_is_container && self.has_sized_edge_abductions()
+            let candidate = if self.sized_edge_abductions.is_empty()
+                && (self.sized_edge_abductions_present || self.sized_adjacent_overrides.is_empty())
             {
-                let mut connected_to_child = false;
-                for (index, abduction) in self.sized_edge_abductions.iter().enumerate() {
-                    score_interval!(
-                        context,
-                        self,
-                        "symmetry-connected-child-abduction",
-                        Some(node),
-                        index
-                    )?;
-                    if abduction
-                        .current_from
-                        .and_then(|endpoint| endpoint.local_node())
-                        == Some(node)
-                        && abduction
-                            .current_to
-                            .and_then(|endpoint| endpoint.local_node())
-                            == Some(owner)
-                        && abduction.originally_from.is_some()
-                    {
-                        connected_to_child = true;
-                        break;
-                    }
-                    if abduction
-                        .current_from
-                        .and_then(|endpoint| endpoint.local_node())
-                        == Some(owner)
-                        && abduction
-                            .current_to
-                            .and_then(|endpoint| endpoint.local_node())
-                            == Some(node)
-                    {
-                        used_edge_abductions[index] = true;
-                        if abduction.originally_to.is_some() {
-                            connected_to_child = true;
-                            break;
-                        }
-                    }
-                }
-                if connected_to_child {
+                self.direct_symmetry_neighbor(owner, positions)
+            } else {
+                let Some(candidate) = self.symmetry_abducted_edge_neighbor(
+                    node,
+                    owner,
+                    edge,
+                    workspace,
+                    used_edge_abductions,
+                    &mut abduction_has_aggregate_endpoint,
+                    context,
+                    positions,
+                )?
+                else {
                     continue;
-                }
-            } else if self.nodes[node.0 as usize].scoring_is_container {
-                if current_from == node
-                    && self.sized_adjacent_overrides.contains_key(&(owner, edge))
-                {
-                    // Forward abduction from a child of this container:
-                    // the child pre-scan above owns the recursive score and
-                    // this current carrier edge is skipped.
-                    continue;
-                }
-                if current_to == node && self.sized_adjacent_overrides.contains_key(&(node, edge)) {
-                    // The reverse container scan marks the abduction used
-                    // before testing its nil OriginallyTo field. Preserve that
-                    // consumption so the later direct-neighbor loop cannot
-                    // restore OriginallyFrom onto this edge.
-                    exact_reverse_abduction_consumed = true;
-                }
-            }
-            // getSymmetry deliberately skips EdgeAbductions whose current
-            // endpoint is a cluster or sequence vessel, then replaces the
-            // adjacent original with that active vessel. Multiple member
-            // edges therefore deduplicate as one neighbor here even though
-            // edgeLength restores each member's projected geometry.
-            let aggregate_endpoint = [current_from, current_to].into_iter().any(|endpoint| {
-                self.active_node_is_aggregate(endpoint)
-                    || self.nodes[endpoint.0 as usize].scoring_is_aggregate_vessel
-            });
-            let mut projected_candidate = None;
-            if !aggregate_endpoint && self.has_sized_edge_abductions() {
-                for (index, abduction) in self.sized_edge_abductions.iter().enumerate() {
-                    score_interval!(
-                        context,
-                        self,
-                        "symmetry-adjacent-abduction",
-                        Some(node),
-                        index
-                    )?;
-                    if used_edge_abductions[index] {
-                        continue;
-                    }
-                    if abduction_has_aggregate_endpoint.get_or_insert_with(|| {
-                        self.symmetry_abduction_aggregate(
-                            workspace.tables.then_some(&mut workspace.topology),
-                        )
-                    })[index]
-                    {
-                        continue;
-                    }
-                    if abduction
-                        .current_from
-                        .and_then(|endpoint| endpoint.local_node())
-                        == Some(node)
-                        && abduction
-                            .current_to
-                            .and_then(|endpoint| endpoint.local_node())
-                            == Some(owner)
-                    {
-                        used_edge_abductions[index] = true;
-                        projected_candidate = abduction.originally_to;
-                        break;
-                    }
-                    if abduction
-                        .current_from
-                        .and_then(|endpoint| endpoint.local_node())
-                        == Some(owner)
-                        && abduction
-                            .current_to
-                            .and_then(|endpoint| endpoint.local_node())
-                            == Some(node)
-                    {
-                        used_edge_abductions[index] = true;
-                        projected_candidate = abduction.originally_from;
-                        break;
-                    }
-                }
-            } else if !self.has_sized_edge_abductions()
-                && !aggregate_endpoint
-                && !exact_reverse_abduction_consumed
-            {
-                projected_candidate = self
-                    .sized_adjacent_overrides
-                    .get(&(node, edge))
-                    .copied()
-                    .map(AbductedNodeRef::from);
-            }
-            let candidate = projected_candidate
-                .and_then(|original| {
-                    self.abducted_symmetry_neighbor_with_active_vessel(
-                        original,
-                        positions,
-                        workspace.external_children(),
-                    )
-                })
-                .unwrap_or_else(|| self.direct_symmetry_neighbor(owner, positions));
+                };
+                candidate
+            };
             let candidate = self
                 .active_aggregate_vessel_neighbor(
                     candidate.identity,
@@ -13688,9 +13722,11 @@ impl ArenaGraph {
             workspace.topology.abduction_aggregate = Some(flags);
         }
         let center = self.direct_symmetry_neighbor(node, positions);
-        self.recover_symmetry_abduction_neighbors_checked(
-            center, seen, adjacent, context, positions,
-        )?;
+        if !self.sized_edge_abductions.is_empty() {
+            self.recover_symmetry_abduction_neighbors_checked(
+                center, seen, adjacent, context, positions,
+            )?;
+        }
         self.filter_symmetry_neighbors_checked::<CAPTURE>(center, adjacent, context)?;
         let tables = workspace.tables;
         let direct_score = self.symmetry_pair_score_into::<CAPTURE>(

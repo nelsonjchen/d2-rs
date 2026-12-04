@@ -3014,23 +3014,20 @@ impl ArenaGraph {
             .iter()
             .map(|node| &self.nodes[node.0 as usize])
             .find(|node| node.tala_id == tala_id)
-            .or_else(|| {
-                self.transaction_external_container_children
-                    .values()
-                    .flatten()
-                    .find(|node| node.tala_id == tala_id)
-            })
-            .or_else(|| {
+            .or_else(|| self.retained_projected_node_ref_by_tala(tala_id))
+    }
+
+    pub(super) fn retained_projected_node_ref_by_tala(&self, tala_id: i64) -> Option<&ArenaNode> {
+        self.transaction_external_container_children
+            .values()
+            .flatten()
+            .chain(
                 self.transaction_external_aggregate_children
                     .values()
-                    .flatten()
-                    .find(|node| node.tala_id == tala_id)
-            })
-            .or_else(|| {
-                self.transaction_external_containers
-                    .iter()
-                    .find(|node| node.tala_id == tala_id)
-            })
+                    .flatten(),
+            )
+            .chain(&self.transaction_external_containers)
+            .find(|node| node.tala_id == tala_id)
     }
 
     pub(super) fn projected_node_by_tala(&self, tala_id: i64) -> Option<ArenaNode> {
@@ -9986,10 +9983,9 @@ impl ArenaGraph {
                         .collect::<Vec<_>>()
                 );
             }
-            let cost = sized + column
-                - self.sized_symmetry(node, true)
-                    * self.cell_size
-                    * self.scoring_edge_count(node) as f64;
+            // The EdgeLength term evaluates symmetry once. Share that value
+            // with the alignment trace above.
+            let cost = sized + column - symmetry;
             #[cfg(feature = "diagnostic-traces")]
             if let Some(terms) = &alignment_trace_terms {
                 terms.lock().expect("alignment trace mutex poisoned").insert(
@@ -10398,15 +10394,11 @@ impl ArenaGraph {
             )?;
             Ok(value)
         };
+        let trace_symmetry = crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_NODE").is_some()
+            || crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_PAIR").is_some();
         let edge_length = match context {
             None => {
-                // Use a private memo on each scoring stripe. Checked callers
-                // keep their original cancellation and observation points.
-                let memo_slots = if tree_children_restored
-                    && nodes.len() > 10
-                    && crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_NODE").is_none()
-                    && crate::internal::trace_env_value("TALA_TRACE_SYMMETRY_PAIR").is_none()
-                {
+                let memo_slots = if tree_children_restored && nodes.len() > 10 && !trace_symmetry {
                     self.nodes.len()
                 } else {
                     0
@@ -10419,12 +10411,26 @@ impl ArenaGraph {
                 )?
             }
             Some(context) => match context.shared_scoring_context() {
-                Some(shared) => self.ordered_global_scoring_result_sum(
-                    &nodes,
-                    force_serial,
-                    0,
-                    |node, memo| compute(node, ScoreContext::new(shared), memo),
-                )?,
+                Some(shared) => {
+                    // edge_length_fanout.go enables a private symmetry memo per
+                    // participant when the poll has a Done channel. These
+                    // contexts only observe cancellation and keep the geometry
+                    // fixed for the duration of the evaluation.
+                    let memo_slots = if !trace_symmetry
+                        && shared.polls_cannot_move_nodes()
+                        && shared.done().is_some()
+                    {
+                        self.nodes.len()
+                    } else {
+                        0
+                    };
+                    self.ordered_global_scoring_result_sum(
+                        &nodes,
+                        force_serial,
+                        memo_slots,
+                        |node, memo| compute(node, ScoreContext::new(shared), memo),
+                    )?
+                }
                 None => {
                     // Cell/RefCell diagnostic contexts explicitly model the
                     // source's one-worker path and never cross a thread boundary.

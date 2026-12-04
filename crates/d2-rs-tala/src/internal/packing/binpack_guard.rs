@@ -10,8 +10,9 @@ use super::*;
 use binpack_traversal::PackingNodeRef;
 #[path = "binpack_commit.rs"]
 mod commit;
-pub(super) use commit::CommitState as GeometryCommitState;
-pub(super) use commit::PackingPrefilter;
+pub(super) use commit::{
+    CommitCandidateScratch, CommitState as GeometryCommitState, PackingPrefilter,
+};
 #[path = "binpack_operations.rs"]
 mod operations;
 pub(super) use operations::PackingOperations;
@@ -605,6 +606,7 @@ impl PackingTrial<'_> {
         overlaps: &BTreeSet<(NodeId, NodeId)>,
         exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
         guard: &mut limits::WorkGuard<'_>,
+        scratch: &mut CommitCandidateScratch,
         operation: impl FnOnce(&mut ArenaGraph, &mut limits::WorkGuard<'_>) -> Result<(), limits::Error>,
     ) -> Result<bool, limits::Error> {
         self.apply_packing_operations_checked(
@@ -612,6 +614,7 @@ impl PackingTrial<'_> {
             exact_overlaps,
             guard,
             GeometryTransactionOptions::packing(false),
+            scratch,
             || std::iter::once(operation),
         )
     }
@@ -638,16 +641,22 @@ impl PackingTrial<'_> {
         operations: &PackingOperations<'_>,
         options: GeometryTransactionOptions,
     ) -> Result<bool, limits::Error> {
-        self.apply_packing_operations_checked(overlaps, exact_overlaps, guard, options, || {
-            operations.range().map(|operation| {
-                move |graph: &mut ArenaGraph, guard: &mut limits::WorkGuard<'_>| {
-                    operation
-                        .expect("runtime error: invalid memory address or nil pointer dereference")(
-                        graph, guard,
-                    )
-                }
-            })
-        })
+        self.apply_packing_operations_checked(
+            overlaps,
+            exact_overlaps,
+            guard,
+            options,
+            &mut CommitCandidateScratch::default(),
+            || {
+                operations.range().map(|operation| {
+                    move |graph: &mut ArenaGraph, guard: &mut limits::WorkGuard<'_>| {
+                        operation.expect(
+                            "runtime error: invalid memory address or nil pointer dereference",
+                        )(graph, guard)
+                    }
+                })
+            },
+        )
     }
     fn apply_packing_operations_checked<I, F>(
         &mut self,
@@ -655,6 +664,7 @@ impl PackingTrial<'_> {
         exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
         guard: &mut limits::WorkGuard<'_>,
         options: GeometryTransactionOptions,
+        scratch: &mut CommitCandidateScratch,
         operations: impl FnOnce() -> I,
     ) -> Result<bool, limits::Error>
     where
@@ -692,6 +702,7 @@ impl PackingTrial<'_> {
                 exact_overlaps,
                 options.ignore_container_escape,
                 guard,
+                scratch,
             )
         })();
         if !matches!(result, Ok(true)) {

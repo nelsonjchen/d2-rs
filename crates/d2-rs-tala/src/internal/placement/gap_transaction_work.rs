@@ -442,22 +442,49 @@ impl ArenaGraph {
         let mut overlaps = BTreeSet::new();
         let mut exact_overlaps = BTreeSet::new();
         let padding = self.gap_transaction_sweep_padding_work(guard)?;
+        // Go keeps positioned node pointers for the sort and sweep. Rust can
+        // retain their resolved boxes across cancellation-only polls, avoiding
+        // another projection lookup for every comparison or pair.
+        let reuse_boxes = guard.context().polls_cannot_move_nodes();
+        #[cfg(feature = "diagnostic-traces")]
+        let verify_boxes =
+            reuse_boxes && crate::internal::trace_env_enabled("D2RS_VERIFY_GAP_OVERLAP_BOXES");
+        let live_box = |captured: &GapTransactionBox| {
+            if !reuse_boxes {
+                return self.transaction_live_box(captured.node);
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            if verify_boxes {
+                let current = self.transaction_live_box(captured.node);
+                let bits = |b: GapTransactionBox| {
+                    (
+                        b.tala_id,
+                        b.position.map(|p| (p.x.to_bits(), p.y.to_bits())),
+                        b.size.width.to_bits(),
+                        b.size.height.to_bits(),
+                    )
+                };
+                assert_eq!(bits(*captured), bits(current), "stale gap overlap box");
+            }
+            *captured
+        };
         let mut placed = Vec::new();
         let members = self.owner_graph_member_header(OwnerGraphId(0)).ok();
         for (index, node) in self.transaction_member_range(members).enumerate() {
             guard.step()?;
             let node =
                 node.expect("runtime error: invalid memory address or nil pointer dereference");
-            if self.transaction_live_box(node).finite() {
-                placed.push((index, node));
+            let bounds = self.transaction_live_box(node);
+            if bounds.finite() {
+                placed.push((index, bounds));
             }
         }
         guard.step()?;
-        // Collection retains pointers, not boxes. The pre-sort Step can mutate
-        // positions after their finite-box check, including introducing NaN.
+        // A mutable callback can change positions after their finite-box
+        // check, including introducing NaN during the pre-sort Step.
         placed.stable_sort_by(|(left_index, left), (right_index, right)| {
-            let left = self.transaction_live_box(*left);
-            let right = self.transaction_live_box(*right);
+            let left = live_box(left);
+            let right = live_box(right);
             let left_x = left
                 .position
                 .expect("runtime error: invalid memory address or nil pointer dereference")
@@ -479,21 +506,21 @@ impl ArenaGraph {
                 .cmp(&right.tala_id)
                 .then(left_index.cmp(right_index))
         });
-        let mut active: Vec<NodeId> = Vec::new();
+        let mut active: Vec<&GapTransactionBox> = Vec::new();
         let mut retained_references = 0;
-        for (_, current_node) in placed {
+        for (_, current_box) in &placed {
             guard.step()?;
             let mut kept = 0;
             // Compact in place like Go's active[:0]. Read each original entry
             // before writing it back, with polling before the live box reads.
             for index in 0..active.len() {
-                let other_node = active[index];
+                let other_box = active[index];
                 guard.step()?;
-                if other_node == current_node {
+                if other_box.node == current_box.node {
                     continue;
                 }
-                let current = self.transaction_live_box(current_node);
-                let other = self.transaction_live_box(other_node);
+                let current = live_box(current_box);
+                let other = live_box(other_box);
                 let position = current
                     .position
                     .expect("runtime error: invalid memory address or nil pointer dereference");
@@ -503,7 +530,7 @@ impl ArenaGraph {
                 if other_position.x + other.size.width + padding <= position.x {
                     continue;
                 }
-                active[kept] = other_node;
+                active[kept] = other_box;
                 kept += 1;
                 if other_position.y >= position.y + current.size.height + padding
                     || position.y >= other_position.y + other.size.height + padding
@@ -536,7 +563,7 @@ impl ArenaGraph {
                 }
             }
             active.truncate(kept);
-            active.push(current_node);
+            active.push(current_box);
         }
         guard.finish()?;
         Ok((overlaps, exact_overlaps))
@@ -887,11 +914,19 @@ mod tests {
         let mut capture = limits::WorkGuard::new(Some(&Background), "Transaction", 1000).unwrap();
         let prior = GeometryCheckpoint::capture(&graph, &mut capture).unwrap();
         let overlaps = BTreeSet::new();
+        let mut commit_candidates = binpack_guard::CommitCandidateScratch::default();
         let mut noop = limits::WorkGuard::new(Some(&Background), "Transaction", 1000).unwrap();
         noop.step().unwrap();
         assert!(
             prior
-                .validate_commit(&graph, &overlaps, &overlaps, &Background, &mut noop)
+                .validate_commit(
+                    &graph,
+                    &overlaps,
+                    &overlaps,
+                    &Background,
+                    &mut noop,
+                    &mut commit_candidates,
+                )
                 .unwrap()
         );
         assert_eq!(noop.used(), 11);
@@ -900,7 +935,14 @@ mod tests {
         moved.step().unwrap();
         assert!(
             prior
-                .validate_commit(&graph, &overlaps, &overlaps, &Background, &mut moved)
+                .validate_commit(
+                    &graph,
+                    &overlaps,
+                    &overlaps,
+                    &Background,
+                    &mut moved,
+                    &mut commit_candidates,
+                )
                 .unwrap()
         );
         assert_eq!(moved.used(), 20);

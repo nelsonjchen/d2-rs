@@ -3370,6 +3370,18 @@ impl IntoIterator for ArenaNodes {
     }
 }
 
+/// Features present in a placement graph. Capture these once at a boundary
+/// that holds topology fixed. A true flag may include retained owner state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ScopeTopology {
+    pub(super) has_containers: bool,
+    pub(super) has_aggregates: bool,
+    pub(super) has_abductions: bool,
+    pub(super) has_external_carriers: bool,
+    pub(super) has_herds: bool,
+    pub(super) has_nears: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct ArenaGraph {
     pub(super) trial_geometry_writes: super::trial_geometry::TrialGeometryWrites,

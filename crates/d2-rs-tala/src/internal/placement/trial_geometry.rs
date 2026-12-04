@@ -211,6 +211,7 @@ impl TrialGeometrySnapshot {
         exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
         context: &dyn limits::Context,
         guard: &mut limits::WorkGuard<'_>,
+        scratch: &mut super::binpack_guard::CommitCandidateScratch,
     ) -> Result<bool, limits::Error> {
         assert!(
             self.commit_recorded,
@@ -223,6 +224,7 @@ impl TrialGeometrySnapshot {
             false,
             Some(context),
             guard,
+            scratch,
         )
     }
     pub(super) fn original_size(&self, node: NodeId) -> Option<Size> {
