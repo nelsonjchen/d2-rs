@@ -55,6 +55,8 @@ impl ArenaGraph {
                     })
             })
             .collect();
+        let has_active_aggregates =
+            self.active_sequence_flags.contains(&true) || self.active_cluster_flags.contains(&true);
         let bound_sequence_indices = self
             .sequences
             .iter()
@@ -104,6 +106,19 @@ impl ArenaGraph {
         let mut aggregate_vessel_nodes = crate::internal::IdHashMap::default();
         for (index, node) in self.nodes.iter().enumerate() {
             let id = NodeId(index as u32);
+            if node.scoring_is_aggregate_vessel && node.position.is_some() {
+                aggregate_vessel_nodes.entry(node.tala_id).or_insert(id);
+            }
+            // Go reads the direct container when neither vessel is active.
+            // Retained group bindings and member backlinks may still exist.
+            if !has_active_aggregates {
+                self.active_sequence_indices.push(None);
+                self.active_sequence_owners.push(id);
+                self.active_cluster_indices.push(None);
+                self.active_cluster_owners.push(id);
+                active_containers.push(node.container);
+                continue;
+            }
             let sequence = sequence_for(id, node);
             self.active_sequence_indices.push(sequence);
             let sequence_owner = sequence
@@ -147,9 +162,6 @@ impl ArenaGraph {
                 node.container
             };
             active_containers.push(container);
-            if node.scoring_is_aggregate_vessel && node.position.is_some() {
-                aggregate_vessel_nodes.entry(node.tala_id).or_insert(id);
-            }
         }
         self.active_aggregate_vessel_nodes = Arc::new(aggregate_vessel_nodes);
         // Lookup-only (never iterated): the identity hasher cannot reach
@@ -579,18 +591,7 @@ impl ArenaGraph {
         let cluster_owners = self
             .clusters
             .iter()
-            .filter(|cluster| {
-                cluster.members.len() > 1
-                    && cluster
-                        .members
-                        .iter()
-                        .all(|member| self.nodes[member.0 as usize].container == scope)
-                    && cluster
-                        .members
-                        .iter()
-                        .skip(1)
-                        .any(|member| !self.node_order_contains(*member))
-            })
+            .filter(|cluster| self.container_order_absorbs_cluster(cluster, scope))
             .filter_map(|cluster| cluster.members.first().copied())
             .collect::<Vec<_>>();
         let Some(preprocessed) = self.preprocessed_tree_children.get(&scope) else {
@@ -599,15 +600,10 @@ impl ArenaGraph {
             // the preprocessing passes have restored ordinary children. Keep
             // that source order for the unaggregated case. Aggregate scopes
             // still use the lifecycle-aware general helper below.
-            let active_sequence = self.sequences.iter().any(|sequence| {
-                sequence.container == scope
-                    && sequence.members.len() > 1
-                    && sequence
-                        .members
-                        .iter()
-                        .skip(1)
-                        .any(|member| !self.node_order_contains(*member))
-            });
+            let active_sequence = self
+                .sequences
+                .iter()
+                .any(|sequence| self.container_order_absorbs_sequence(sequence, scope));
             if !active_sequence && cluster_owners.is_empty() {
                 if crate::internal::trace_env_enabled("TALA_TRACE_OBSTRUCTION_ORDER") {
                     eprintln!(
@@ -658,20 +654,25 @@ impl ArenaGraph {
         // With no active cluster owner in this scope, the existing
         // preprocessed child order is already the complete result. Avoid the
         // temporary membership set and filtering pass on every edge-length
-        // route probe; the materialized append path below remains unchanged.
+        // route probe.
         if cluster_owners.is_empty()
             && (!allow_materialized
                 || self.containers.with_header_entry(&scope, |current| {
                     current.is_none_or(|current| {
                         // Reading the old owned row also checked each slot.
-                        current.all_nodes(|_| true) && current.len() <= preprocessed.len()
+                        current.require_non_nil();
+                        #[cfg(feature = "diagnostic-traces")]
+                        if crate::internal::trace_env_enabled("D2RS_VERIFY_OBSTRUCTION_ORDER") {
+                            assert!(current.all_nodes(|_| true));
+                        }
+                        current.len() <= preprocessed.len()
                     })
                 }))
         {
             return Cow::Borrowed(preprocessed);
         }
 
-        let active_cluster_members = self
+        let mut active_cluster_rows = self
             .clusters
             .iter()
             .filter(|cluster| {
@@ -680,8 +681,23 @@ impl ArenaGraph {
                     .first()
                     .is_some_and(|owner| cluster_owners.contains(owner))
             })
-            .flat_map(|cluster| cluster.members.iter().copied())
-            .collect::<Vec<_>>();
+            .map(|cluster| cluster.members.as_slice());
+        // One vessel can use the original member slice. With multiple
+        // matching rows, retain the membership of every row, including
+        // projected rows that share the same numerical owner.
+        let first_members = active_cluster_rows.next().unwrap_or_default();
+        let active_cluster_members = if let Some(second_members) = active_cluster_rows.next() {
+            Cow::Owned(
+                first_members
+                    .iter()
+                    .chain(second_members)
+                    .chain(active_cluster_rows.flatten())
+                    .copied()
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(first_members)
+        };
         // Graph.Nodes may still contain only an active sequence vessel after
         // a nested scope has materialized the sequence's original pointers
         // back into the shared Graph.Containers slice. Do not reinterpret
@@ -702,17 +718,17 @@ impl ArenaGraph {
         // members that TALA replaced with aggregate vessels, so preserve the
         // aggregate-aware order above and append only genuinely restored
         // current children.
-        if allow_materialized
-            && let Some(current) = self.containers.get(&scope)
-            && current.len() > preprocessed.len()
-        {
-            for candidate in current.iter().copied() {
-                if ordered.contains(&candidate)
-                    || self.active_aggregate_owner(candidate) != candidate
-                {
-                    continue;
-                }
-                ordered.push(candidate);
+        if allow_materialized && let Some(current) = self.containers.get_header(&scope) {
+            if current.len() <= preprocessed.len() {
+                current.require_non_nil();
+            } else {
+                current.for_each_node(|candidate| {
+                    if !ordered.contains(&candidate)
+                        && self.active_aggregate_owner(candidate) == candidate
+                    {
+                        ordered.push(candidate);
+                    }
+                });
             }
         }
         Cow::Owned(ordered)
@@ -1821,6 +1837,35 @@ mod tests {
     }
 
     #[test]
+    fn restored_sequence_members_use_their_direct_container() {
+        let mut graph = Graph::default();
+        let parent = graph.add_node(node("parent"));
+        let first = graph.add_node(node("first"));
+        let second = graph.add_node(node("second"));
+        let mut arena = ArenaGraph::from_input(&graph);
+        arena.sequences.push(SequenceState {
+            members: vec![first, second],
+            vessel_tala_id: 501,
+            container: Some(parent),
+            has_edge_abductions: false,
+        });
+        for member in [first, second] {
+            arena.nodes[member.0 as usize].sequence = Some(0);
+        }
+
+        arena.node_order = vec![parent, first];
+        arena.refresh_node_order_membership();
+        assert_eq!(arena.active_sequence_owner(second), first);
+        assert_eq!(arena.active_node_container(second), Some(parent));
+
+        arena.node_order.push(second);
+        arena.refresh_node_order_membership();
+        assert_eq!(arena.active_sequence_index(second), None);
+        assert_eq!(arena.active_sequence_owner(second), second);
+        assert_eq!(arena.active_node_container(second), None);
+    }
+
+    #[test]
     fn completed_sequence_projection_updates_the_retained_vessel_geometry() {
         let mut graph = Graph::default();
         let first = graph.add_node(node("first"));
@@ -2210,6 +2255,32 @@ mod tests {
     }
 
     #[test]
+    fn preprocessed_obstruction_order_checks_replaced_and_aliased_headers() {
+        let mut graph = Graph::default();
+        let target = graph.add_node(node("target"));
+        let restored = graph.add_node(node("restored"));
+        let mut arena = ArenaGraph::from_input(&graph);
+        let backing = SharedNodeSlice::from_nodes(&[target, restored]).unwrap();
+        arena
+            .containers
+            .replace_header(None, backing.reslice(0, 1).unwrap());
+        arena.preprocessed_tree_children.insert(None, vec![target]);
+        let order = || arena.obstruction_container_node_order_with_materialized(None, true);
+        assert_eq!(order(), vec![target]);
+
+        backing.write_capacity_slot(1, None).unwrap();
+        assert_eq!(order(), vec![target]);
+        backing.write_capacity_slot(0, None).unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(order)).is_err());
+        backing.write_capacity_slot(0, Some(target)).unwrap();
+        backing.write_capacity_slot(1, Some(restored)).unwrap();
+        assert_eq!(order(), vec![target]);
+
+        arena.containers.replace_header(None, backing);
+        assert_eq!(order(), vec![target, restored]);
+    }
+
+    #[test]
     fn materialized_obstruction_order_preserves_aggregates_and_adds_restored_children() {
         let mut graph = Graph::default();
         let scope = graph.add_node(node("scope"));
@@ -2266,6 +2337,20 @@ mod tests {
             arena.obstruction_container_node_order_with_materialized(Some(scope), true),
             vec![target, sequence_owner, cluster_owner, restored]
         );
+
+        let retained =
+            SharedNodeSlice::from_nodes(&[target, sequence_owner, cluster_owner]).unwrap();
+        arena
+            .containers
+            .replace_header(Some(scope), retained.clone());
+        let order = || arena.obstruction_container_node_order_with_materialized(Some(scope), true);
+        assert_eq!(order(), vec![target, sequence_owner, cluster_owner]);
+        retained.write_capacity_slot(1, None).unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(order)).is_err());
+        retained
+            .write_capacity_slot(1, Some(sequence_owner))
+            .unwrap();
+        assert_eq!(order(), vec![target, sequence_owner, cluster_owner]);
     }
 
     #[test]

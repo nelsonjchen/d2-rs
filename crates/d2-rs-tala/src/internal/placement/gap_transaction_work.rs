@@ -913,20 +913,13 @@ mod tests {
         let mut graph = two_node_graph();
         let mut capture = limits::WorkGuard::new(Some(&Background), "Transaction", 1000).unwrap();
         let prior = GeometryCheckpoint::capture(&graph, &mut capture).unwrap();
-        let overlaps = BTreeSet::new();
-        let mut commit_candidates = binpack_guard::CommitCandidateScratch::default();
+        let overlaps = crate::internal::binpack_guard::CommitOverlaps::default();
+        let mut candidates = crate::internal::binpack_guard::CommitCandidateScratch::default();
         let mut noop = limits::WorkGuard::new(Some(&Background), "Transaction", 1000).unwrap();
         noop.step().unwrap();
         assert!(
             prior
-                .validate_commit(
-                    &graph,
-                    &overlaps,
-                    &overlaps,
-                    &Background,
-                    &mut noop,
-                    &mut commit_candidates,
-                )
+                .validate_commit(&graph, &overlaps, &Background, &mut noop, &mut candidates,)
                 .unwrap()
         );
         assert_eq!(noop.used(), 11);
@@ -935,14 +928,7 @@ mod tests {
         moved.step().unwrap();
         assert!(
             prior
-                .validate_commit(
-                    &graph,
-                    &overlaps,
-                    &overlaps,
-                    &Background,
-                    &mut moved,
-                    &mut commit_candidates,
-                )
+                .validate_commit(&graph, &overlaps, &Background, &mut moved, &mut candidates,)
                 .unwrap()
         );
         assert_eq!(moved.used(), 20);

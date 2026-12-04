@@ -9,7 +9,7 @@
 //! rollback deliberately keeps memoized costs. The enclosing failed stage is
 //! responsible for consuming and restoring this optional snapshot.
 
-use crate::internal::binpack_guard::CommitCandidateScratch;
+use crate::internal::binpack_guard::{CommitCandidateScratch, CommitOverlaps};
 use crate::internal::limits::{Error, WorkGuard};
 use crate::internal::{ArenaGraph, GeometryCheckpoint, NodeId, PlacementCostSnapshot, limits};
 use std::collections::BTreeSet;
@@ -104,30 +104,12 @@ impl limits::Context for BackgroundContext {
 /// The stage's request transaction owns one aggregate guard and one lazy cost
 /// journal. Nested geometry transactions share both; ordinary rejection never
 /// restores the journal. The stage restores it only on an error or unwind.
-#[derive(Clone)]
-pub(super) struct AnchoredGapOverlaps {
-    pairs: Arc<BTreeSet<(NodeId, NodeId)>>,
-    exact: Arc<BTreeSet<(NodeId, NodeId)>>,
-}
-impl AnchoredGapOverlaps {
-    pub(super) fn pairs(&self) -> &BTreeSet<(NodeId, NodeId)> {
-        &self.pairs
-    }
-    pub(super) fn exact_pairs(&self) -> &BTreeSet<(NodeId, NodeId)> {
-        &self.exact
-    }
-    #[cfg(test)]
-    pub(super) fn shares_sets(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.pairs, &other.pairs) && Arc::ptr_eq(&self.exact, &other.exact)
-    }
-}
-
 pub(super) struct GapWork<'guard, 'context> {
     pub(super) guard: &'guard mut WorkGuard<'context>,
     pub(super) operation_context: &'guard dyn limits::Context,
     placement_costs: Option<PlacementCostSnapshot>,
     capture_costs: bool,
-    anchored_overlaps: Option<AnchoredGapOverlaps>,
+    anchored_overlaps: Option<Arc<CommitOverlaps>>,
     commit_candidates: CommitCandidateScratch,
     new_request_pending: bool,
     pub(super) noops: GapNoopReplay,
@@ -187,10 +169,7 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
         exact: BTreeSet<(NodeId, NodeId)>,
     ) {
         if self.anchored_overlaps.is_none() {
-            self.anchored_overlaps = Some(AnchoredGapOverlaps {
-                pairs: Arc::new(pairs),
-                exact: Arc::new(exact),
-            });
+            self.anchored_overlaps = Some(Arc::new(CommitOverlaps::new(pairs, exact)));
         }
     }
     pub(super) fn anchor_numeric_overlaps(
@@ -206,7 +185,7 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
             );
         }
     }
-    pub(super) fn overlap_snapshot(&self) -> Option<AnchoredGapOverlaps> {
+    pub(super) fn overlap_snapshot(&self) -> Option<Arc<CommitOverlaps>> {
         self.anchored_overlaps.clone()
     }
     pub(super) fn refit_containers(
@@ -220,7 +199,7 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
             .expect("geometry transaction overlap construction");
         graph.transaction_refit_containers_checked(
             checkpoint,
-            overlaps.pairs(),
+            overlaps,
             self.operation_context,
             self.guard,
         )
@@ -237,8 +216,7 @@ impl<'guard, 'context> GapWork<'guard, 'context> {
             .expect("geometry transaction overlap construction");
         checkpoint.validate_commit(
             graph,
-            overlaps.pairs(),
-            overlaps.exact_pairs(),
+            overlaps,
             self.operation_context,
             self.guard,
             &mut self.commit_candidates,

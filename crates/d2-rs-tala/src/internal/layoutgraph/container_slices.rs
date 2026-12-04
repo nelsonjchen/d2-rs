@@ -41,7 +41,7 @@ use crate::internal::go_cell::GoCell;
 use d2_rs_core::stable_sort::StableSort;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -69,7 +69,13 @@ struct NodeSliceBacking {
 /// workers only read, so relaxed loads and stores (plain ldr/str on arm64)
 /// replace a lock round trip per slot. A slot holds `NodeId.0`, or
 /// `NIL_SLOT` for a nil pointer; `NodeId::ROOT` (u32::MAX) stays distinct.
-struct NodeSlots(Box<[AtomicU64]>);
+struct NodeSlots {
+    values: Box<[AtomicU64]>,
+    // Only a nil write can invalidate a prefix already checked by an
+    // obstruction-order reader. Store the bound on the backing, since a
+    // different header can write into this window.
+    non_nil_prefix: AtomicUsize,
+}
 const NIL_SLOT: u64 = u64::MAX;
 
 /// A reference into a captured header's fixed backing, not a captured value.
@@ -96,20 +102,44 @@ impl<'a> BorrowedNodeSlots<'a> {
 }
 
 impl NodeSlots {
-    fn new(len: usize) -> Self {
-        Self((0..len).map(|_| AtomicU64::new(NIL_SLOT)).collect())
+    fn new(values: Box<[AtomicU64]>) -> Self {
+        Self {
+            values,
+            non_nil_prefix: AtomicUsize::new(0),
+        }
     }
     fn len(&self) -> usize {
-        self.0.len()
+        self.values.len()
     }
     fn load(&self, index: usize) -> Option<NodeId> {
-        match self.0[index].load(Relaxed) {
+        match self.values[index].load(Relaxed) {
             NIL_SLOT => None,
             id => Some(NodeId(id as u32)),
         }
     }
     fn store(&self, index: usize, value: Option<NodeId>) {
-        self.0[index].store(value.map_or(NIL_SLOT, |id| u64::from(id.0)), Relaxed);
+        self.values[index].store(value.map_or(NIL_SLOT, |id| u64::from(id.0)), Relaxed);
+        if value.is_none() && index < self.non_nil_prefix.load(Relaxed) {
+            self.non_nil_prefix.fetch_min(index, Relaxed);
+        }
+    }
+
+    #[inline]
+    fn require_non_nil(&self, start: usize, end: usize) {
+        let prefix = self.non_nil_prefix.load(Relaxed);
+        if end > prefix {
+            self.extend_non_nil_prefix(start, end, prefix);
+        }
+    }
+
+    #[cold]
+    fn extend_non_nil_prefix(&self, start: usize, end: usize, prefix: usize) {
+        for slot in &self.values[start.max(prefix)..end] {
+            assert!(slot.load(Relaxed) != NIL_SLOT, "nil container child");
+        }
+        if start <= prefix {
+            self.non_nil_prefix.fetch_max(end, Relaxed);
+        }
     }
     fn copy_out(&self, range: std::ops::Range<usize>) -> Vec<Option<NodeId>> {
         range.map(|index| self.load(index)).collect()
@@ -128,7 +158,7 @@ impl NodeSlots {
     }
     #[cfg(any(test, feature = "diagnostic-traces"))]
     fn as_ptr(&self) -> *const AtomicU64 {
-        self.0.as_ptr()
+        self.values.as_ptr()
     }
 }
 
@@ -139,7 +169,7 @@ fn allocated_zero_backing() -> Arc<NodeSliceBacking> {
     static ZERO: OnceLock<Arc<NodeSliceBacking>> = OnceLock::new();
     Arc::clone(ZERO.get_or_init(|| {
         Arc::new(NodeSliceBacking {
-            slots: NodeSlots::new(1),
+            slots: NodeSlots::new(Box::new([AtomicU64::new(NIL_SLOT)])),
         })
     }))
 }
@@ -155,7 +185,7 @@ fn allocate_backing(capacity: usize) -> Result<Arc<NodeSliceBacking>, ContainerS
         .map_err(|error| ContainerSliceError::Allocation(error.to_string()))?;
     slots.extend((0..capacity).map(|_| AtomicU64::new(NIL_SLOT)));
     Ok(Arc::new(NodeSliceBacking {
-        slots: NodeSlots(slots.into_boxed_slice()),
+        slots: NodeSlots::new(slots.into_boxed_slice()),
     }))
 }
 
@@ -265,7 +295,7 @@ impl SharedNodeSlice {
     /// an item poll. The backing never moves and its slots remain atomic.
     pub(super) fn borrowed_slot_readers(&self) -> BorrowedNodeSlots<'_> {
         BorrowedNodeSlots(self.backing.as_ref().map_or(&[], |backing| {
-            &backing.slots.0[self.start..self.start + self.len]
+            &backing.slots.values[self.start..self.start + self.len]
         }))
     }
 
@@ -307,6 +337,17 @@ impl SharedNodeSlice {
         };
         (self.start..self.start + self.len)
             .all(|index| keep(backing.slots.load(index).expect("nil container child")))
+    }
+
+    /// Validate a captured child window when the caller only needs to know it
+    /// contains no nil pointers. A retained alias can invalidate the check.
+    #[inline]
+    pub(super) fn require_non_nil(&self) {
+        if let Some(backing) = &self.backing {
+            backing
+                .slots
+                .require_non_nil(self.start, self.start + self.len);
+        }
     }
 
     /// `copied_nodes` filtered and mapped by `keep`, without the

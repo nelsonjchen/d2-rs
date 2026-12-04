@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! transaction.go repositionContainers and Commit's immediately following validation.
+use super::binpack_guard::CommitOverlaps;
 use super::shared_topology::OwnerGraphId;
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
 
 impl ArenaGraph {
-    fn transaction_wrap_container(&mut self, container: NodeId) {
+    fn transaction_wrap_container(&mut self, container: NodeId, children: &mut Vec<NodeId>) {
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::call_counts::count!(ContainerWrap);
         if !self.nodes[container.0 as usize].is_container {
@@ -15,27 +16,22 @@ impl ArenaGraph {
         let receiver = self
             .topology_node_owner(container)
             .expect("runtime error: invalid memory address or nil pointer dereference");
-        let children = self
+        let child_row = self
             .owner_container_map(receiver)
             .expect("container Graph")
             .get(Some(container));
-        let children = children
-            .map(|h| {
-                h.iter_slots()
-                    .map(|n| {
-                        n.expect("runtime error: invalid memory address or nil pointer dereference")
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        children.clear();
+        if let Some(row) = child_row {
+            children.extend(row.iter_slots().map(|child| child.expect(NIL)));
+        }
         let padding = self.shape_fit_padding(container);
         let (mut low, mut high) = self
-            .fixed_node_bounds(&children)
+            .fixed_node_bounds(children)
             .expect("runtime error: invalid memory address or nil pointer dereference");
         let wide_automatic = self.nodes[container.0 as usize].needs_automatic_caption_room(
             children.iter().map(|&child| &self.nodes[child.0 as usize]),
         );
-        for &child in &children {
+        for &child in children.iter() {
             let node = &self.nodes[child.0 as usize];
             let position = self.position(child).expect("positioned child");
             if let Some(label) = node.label_size {
@@ -111,7 +107,7 @@ impl ArenaGraph {
     pub(super) fn transaction_refit_containers_checked(
         &mut self,
         checkpoint: &GeometryCheckpoint,
-        overlaps: &BTreeSet<(NodeId, NodeId)>,
+        overlaps: &CommitOverlaps,
         context: &dyn limits::Context,
         guard: &mut limits::WorkGuard<'_>,
     ) -> Result<bool, limits::Error> {
@@ -127,7 +123,7 @@ impl ArenaGraph {
     pub(super) fn transaction_refit_containers_with_options_checked(
         &mut self,
         original_point: impl Fn(NodeId) -> Option<Point>,
-        overlaps: &BTreeSet<(NodeId, NodeId)>,
+        overlaps: &CommitOverlaps,
         ignore_container_escape: bool,
         context: Option<&dyn limits::Context>,
         guard: &mut limits::WorkGuard<'_>,
@@ -161,13 +157,14 @@ impl ArenaGraph {
                 std::cmp::Ordering::Equal
             }
         });
+        let mut children = Vec::new();
         for container in containers {
             if let Some(context) = context {
                 guard.check_context_with(context)?;
             } else {
                 guard.check_context()?;
             }
-            self.transaction_wrap_container(container);
+            self.transaction_wrap_container(container, &mut children);
             guard.step()?;
         }
         guard.finish()?;
@@ -175,7 +172,6 @@ impl ArenaGraph {
         let map = self
             .owner_container_map(OwnerGraphId(0))
             .expect("transaction receiver Containers");
-        let mut overlap_index = None;
         let mut pass = None;
         for (container, _) in map.live_entries() {
             guard.step()?;
@@ -192,8 +188,7 @@ impl ArenaGraph {
                     self,
                     container,
                     || original_point(container),
-                    overlap_index
-                        .get_or_insert_with(|| RefitOverlapIndex::new(overlaps, self.nodes.len())),
+                    overlaps,
                     ignore_container_escape,
                     &mut pass,
                     guard,
@@ -210,7 +205,6 @@ impl ArenaGraph {
 use super::binpack_traversal::PackingNodeRef;
 use super::owner_groups::OwnerGroupKind;
 const NIL: &str = "runtime error: invalid memory address or nil pointer dereference";
-type PairSet = BTreeSet<(NodeId, NodeId)>;
 fn physical(node: PackingNodeRef) -> Option<NodeId> {
     if let PackingNodeRef::Node(n) = node {
         Some(n)
@@ -376,7 +370,7 @@ fn refit_container_bad_state(
     graph: &ArenaGraph,
     node_id: NodeId,
     original_point: impl FnOnce() -> Option<Point>,
-    overlaps: &RefitOverlapIndex<'_>,
+    overlaps: &CommitOverlaps,
     ignore_container_escape: bool,
     pass: &mut Option<RefitPass>,
     guard: &mut limits::WorkGuard<'_>,
@@ -463,10 +457,10 @@ fn refit_container_bad_state(
         except.insert(exception);
     }
     // Both exception sets are immutable during this check. Go resolves the
-    // moved node's existing-overlap row once (graph.go:367). Merge that row
+    // moved node's existing-overlap row once (transaction.go:1655). Merge it
     // into the already allocated membership flags without charging work:
     // pairwise map reads never charged work in the original loop.
-    for &other in overlaps.row(node_id) {
+    for other in overlaps.refit_partners(node_id) {
         except.insert(PackingNodeRef::Node(other));
     }
     let mut incidents = None;
@@ -485,7 +479,6 @@ fn refit_container_bad_state(
             || right_pad < member.left
             || point.y > member.bottom_pad
             || bottom_pad < member.top
-            || overlaps.out_of_range_contains(node_id, member.id)
             || except.contains(&PackingNodeRef::Node(member.id))
         {
             continue;
@@ -807,109 +800,40 @@ mod refit_walk_tests {
     }
 }
 
-// An immutable overlap snapshot, indexed only for this refit invocation.
-// Two passes produce sorted adjacency rows without per-node allocations.
-// Canonical pairs have a < b; reversed and self entries were never looked up.
-struct RefitOverlapIndex<'a> {
-    source: &'a PairSet,
-    offsets: Vec<usize>,
-    members: Vec<NodeId>,
-    node_count: usize,
-}
-impl<'a> RefitOverlapIndex<'a> {
-    fn new(source: &'a PairSet, node_count: usize) -> Self {
-        if source.is_empty() {
-            return Self {
-                source,
-                offsets: Vec::new(),
-                members: Vec::new(),
-                node_count,
-            };
-        }
-        let mut offsets = vec![0; node_count + 1];
-        for &(a, b) in source {
-            if a < b && (b.0 as usize) < node_count {
-                offsets[a.0 as usize] += 1;
-                offsets[b.0 as usize] += 1;
-            }
-        }
-        let mut total = 0;
-        for offset in &mut offsets {
-            total += *offset;
-            *offset = total;
-        }
-        let mut members = vec![NodeId(0); total];
-        // Fill backwards; offsets are left at the beginning of every row.
-        for &(a, b) in source.iter().rev() {
-            if a < b && (b.0 as usize) < node_count {
-                offsets[a.0 as usize] -= 1;
-                members[offsets[a.0 as usize]] = b;
-                offsets[b.0 as usize] -= 1;
-                members[offsets[b.0 as usize]] = a;
-            }
-        }
-        Self {
-            source,
-            offsets,
-            members,
-            node_count,
-        }
-    }
-    fn row(&self, node: NodeId) -> &[NodeId] {
-        let i = node.0 as usize;
-        if self.offsets.is_empty() || i >= self.node_count {
-            return &[];
-        }
-        &self.members[self.offsets[i]..self.offsets[i + 1]]
-    }
-    #[inline]
-    fn out_of_range_contains(&self, a: NodeId, b: NodeId) -> bool {
-        ((a.0 as usize) >= self.node_count || (b.0 as usize) >= self.node_count)
-            && self.source.contains(&if a < b { (a, b) } else { (b, a) })
-    }
-}
-
 #[cfg(test)]
 mod refit_pair_tests {
     use super::*;
 
     #[test]
     fn refit_pair_rows_preserve_canonical_identity_and_sparse_membership() {
-        let source: PairSet = [
-            (0, 1),
-            (0, 4),
-            (1, 3),
-            (1, 4),
-            (3, 4),
-            (2, 2),
-            (4, 1),
-            (1, 100),
-        ]
-        .into_iter()
-        .map(|(a, b)| (NodeId(a), NodeId(b)))
-        .collect();
-        let index = RefitOverlapIndex::new(&source, 6);
-        // Self is rejected by the overlap scan before consulting exceptions.
-        // Reversed input entries must not create a new canonical exception.
-        for a in [0, 1, 2, 3, 4, 5, 6, 100] {
-            for b in [0, 1, 2, 3, 4, 5, 6, 100] {
-                if a == b {
-                    continue;
-                }
-                let (a, b) = (NodeId(a), NodeId(b));
-                assert_eq!(
-                    index.row(a).contains(&b) || index.out_of_range_contains(a, b),
-                    source.contains(&if a < b { (a, b) } else { (b, a) })
-                );
+        for distant in [100, u32::MAX] {
+            let source = [
+                (0, 1),
+                (0, 4),
+                (1, 3),
+                (1, 4),
+                (3, 4),
+                (2, 2),
+                (4, 1),
+                (4, 2),
+                (1, distant),
+            ]
+            .map(|(a, b)| (NodeId(a), NodeId(b)));
+            let overlaps = CommitOverlaps::new(BTreeSet::from(source), BTreeSet::new());
+            for id in [0, 1, 2, 3, 4, 5, 6, distant] {
+                let id = NodeId(id);
+                let expected = source
+                    .iter()
+                    .filter(|&&(a, b)| a < b && (a == id || b == id))
+                    .map(|&(a, b)| if a == id { b } else { a });
+                assert!(overlaps.refit_partners(id).eq(expected));
             }
         }
-        let reversed_only = PairSet::from([(NodeId(4), NodeId(2))]);
-        let index = RefitOverlapIndex::new(&reversed_only, 6);
-        assert!(index.row(NodeId(2)).is_empty());
-        assert!(index.row(NodeId(4)).is_empty());
-        let empty = PairSet::new();
-        let index = RefitOverlapIndex::new(&empty, 0);
-        assert!(index.row(NodeId(0)).is_empty());
-        assert!(!index.out_of_range_contains(NodeId(0), NodeId(1)));
+        assert!(
+            CommitOverlaps::default()
+                .refit_partners(NodeId(0))
+                .next()
+                .is_none()
+        );
     }
 }

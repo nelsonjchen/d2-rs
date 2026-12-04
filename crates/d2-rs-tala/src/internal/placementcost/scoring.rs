@@ -2123,7 +2123,8 @@ impl ObstructionRoute {
         corner_a_blocked: bool,
         corner_b_blocked: bool,
         direct_blocked: bool,
-        alternate_route_blocked: bool,
+        alternate_a_blocked: bool,
+        alternate_b_blocked: bool,
     ) -> (bool, bool, bool, bool, bool) {
         let Self {
             start,
@@ -2181,11 +2182,16 @@ impl ObstructionRoute {
                     obstruction_position,
                     obstruction_size,
                 );
-            let (alternate_a, alternate_b) = if let Some(alternate) = &self.alternate
-                && (direct_blocked || direct)
-                && !alternate_route_blocked
+            let (alternate_a, alternate_b) = if (direct_blocked || direct)
+                && !(alternate_a_blocked && alternate_b_blocked)
+                && let Some(alternate) = &self.alternate
             {
-                alternate.hits(obstruction_position, obstruction_size)
+                alternate.hits(
+                    obstruction_position,
+                    obstruction_size,
+                    alternate_a_blocked,
+                    alternate_b_blocked,
+                )
             } else {
                 (false, false)
             };
@@ -2201,7 +2207,15 @@ struct AlternateObstructionRoute {
 }
 
 impl AlternateObstructionRoute {
-    fn hits(&self, obstruction_position: Point, obstruction_size: Size) -> (bool, bool) {
+    // Go's alternate scan checks each corridor only until it becomes blocked.
+    #[inline(never)]
+    fn hits(
+        &self,
+        obstruction_position: Point,
+        obstruction_size: Size,
+        a_blocked: bool,
+        b_blocked: bool,
+    ) -> (bool, bool) {
         let intersects = |a: Point, b: Point| {
             ArenaGraph::segment_intersects_box(a, b, obstruction_position, obstruction_size)
         };
@@ -2218,7 +2232,9 @@ impl AlternateObstructionRoute {
                 let ceiling = (a_position.x + a_size.width).min(b_position.x + b_size.width);
                 let minimum = a_position.x.min(b_position.x);
                 let lower = minimum + (floor - minimum).abs() * 0.5;
-                let lower_blocked = if a_position.x < b_position.x {
+                let lower_blocked = if b_blocked {
+                    false
+                } else if a_position.x < b_position.x {
                     intersects(
                         Point {
                             x: lower,
@@ -2257,7 +2273,9 @@ impl AlternateObstructionRoute {
                 };
                 let maximum = (a_position.x + a_size.width).max(b_position.x + b_size.width);
                 let upper = maximum - (ceiling - maximum).abs() * 0.5;
-                let upper_blocked = if a_position.x + a_size.width > b_position.x + b_size.width {
+                let upper_blocked = if a_blocked {
+                    false
+                } else if a_position.x + a_size.width > b_position.x + b_size.width {
                     intersects(
                         Point {
                             x: upper,
@@ -2301,7 +2319,9 @@ impl AlternateObstructionRoute {
                 let ceiling = (a_position.y + a_size.height).min(b_position.y + b_size.height);
                 let minimum = a_position.y.min(b_position.y);
                 let lower = minimum + (floor - minimum).abs() * 0.5;
-                let lower_blocked = if a_position.y < b_position.y {
+                let lower_blocked = if a_blocked {
+                    false
+                } else if a_position.y < b_position.y {
                     intersects(
                         Point {
                             x: a_center.x,
@@ -2340,7 +2360,9 @@ impl AlternateObstructionRoute {
                 };
                 let maximum = (a_position.y + a_size.height).max(b_position.y + b_size.height);
                 let upper = maximum - (ceiling - maximum).abs() * 0.5;
-                let upper_blocked = if a_position.y + a_size.height > b_position.y + b_size.height {
+                let upper_blocked = if b_blocked {
+                    false
+                } else if a_position.y + a_size.height > b_position.y + b_size.height {
                     intersects(
                         Point {
                             x: a_center.x,
@@ -6461,7 +6483,8 @@ impl ArenaGraph {
                         corner_a_blocked,
                         corner_b_blocked,
                         direct_blocked,
-                        alternate_route_blocked,
+                        alternate_a_blocked,
+                        alternate_b_blocked,
                     )
                 }
             }};
@@ -7770,17 +7793,13 @@ impl ArenaGraph {
                 cluster_records = Some(records);
             }
         }
-        let mut matched = ScoringScratchVec::<bool>::take();
-        matched.resize(
-            cluster_records
-                .as_ref()
-                .map_or(self.sized_edge_abductions.len(), |records| records.len()),
-            false,
-        );
+        let abduction_count = cluster_records
+            .as_ref()
+            .map_or(self.sized_edge_abductions.len(), |records| records.len());
         // These are the three real scratch-slice boundaries in upstream
         // prepareNodeEdgeLength. Rust stores both replacement sides together;
         // their independent source cancellation boundaries remain distinct.
-        for _index in (0..matched.len()).step_by(64) {
+        for _index in (0..abduction_count).step_by(64) {
             score_poll!(
                 context,
                 self,
@@ -7815,6 +7834,22 @@ impl ArenaGraph {
         let replacements_needed = cluster_records.is_some()
             || !self.sized_edge_abductions.is_empty()
             || !no_aggregate_projection;
+        if !replacements_needed && owner_frame.is_none() {
+            // Go's empty abduction loop leaves both endpoints as they are.
+            // The implicit workspace replacements need only the edge polls.
+            if !context.is_none() {
+                for _index in (0..active_edges.len()).step_by(64) {
+                    score_poll!(context, self, "node-prepare-edge", Some(node), Some(_index))?;
+                }
+            }
+            return Ok(None);
+        }
+        let mut matched_storage = (abduction_count != 0).then(|| {
+            let mut flags = ScoringScratchVec::<bool>::take();
+            flags.resize(abduction_count, false);
+            flags
+        });
+        let matched = matched_storage.as_deref_mut().unwrap_or(&mut []);
         let mut replacements =
             replacements_needed.then(ScoringScratchVec::<SizedRestoredEndpoints>::take);
         for (edge_index, edge_id) in active_edges.iter().copied().enumerate() {

@@ -11,7 +11,7 @@ use binpack_traversal::PackingNodeRef;
 #[path = "binpack_commit.rs"]
 mod commit;
 pub(super) use commit::{
-    CommitCandidateScratch, CommitState as GeometryCommitState, PackingPrefilter,
+    CommitCandidateScratch, CommitOverlaps, CommitState as GeometryCommitState, PackingPrefilter,
 };
 #[path = "binpack_operations.rs"]
 mod operations;
@@ -603,15 +603,13 @@ impl PackingTrial<'_> {
     /// candidate is restored before the caller can poll its own work guard.
     pub(super) fn apply_packing_commit_checked(
         &mut self,
-        overlaps: &BTreeSet<(NodeId, NodeId)>,
-        exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
+        overlaps: &CommitOverlaps,
         guard: &mut limits::WorkGuard<'_>,
         scratch: &mut CommitCandidateScratch,
         operation: impl FnOnce(&mut ArenaGraph, &mut limits::WorkGuard<'_>) -> Result<(), limits::Error>,
     ) -> Result<bool, limits::Error> {
         self.apply_packing_operations_checked(
             overlaps,
-            exact_overlaps,
             guard,
             GeometryTransactionOptions::packing(false),
             scratch,
@@ -620,14 +618,12 @@ impl PackingTrial<'_> {
     }
     pub(super) fn apply_queued_packing_commit_checked(
         &mut self,
-        overlaps: &BTreeSet<(NodeId, NodeId)>,
-        exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
+        overlaps: &CommitOverlaps,
         guard: &mut limits::WorkGuard<'_>,
         operations: &PackingOperations<'_>,
     ) -> Result<bool, limits::Error> {
         self.apply_queued_transaction_commit_checked(
             overlaps,
-            exact_overlaps,
             guard,
             operations,
             GeometryTransactionOptions::packing(false),
@@ -635,15 +631,13 @@ impl PackingTrial<'_> {
     }
     pub(super) fn apply_queued_transaction_commit_checked(
         &mut self,
-        overlaps: &BTreeSet<(NodeId, NodeId)>,
-        exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
+        overlaps: &CommitOverlaps,
         guard: &mut limits::WorkGuard<'_>,
         operations: &PackingOperations<'_>,
         options: GeometryTransactionOptions,
     ) -> Result<bool, limits::Error> {
         self.apply_packing_operations_checked(
             overlaps,
-            exact_overlaps,
             guard,
             options,
             &mut CommitCandidateScratch::default(),
@@ -660,8 +654,7 @@ impl PackingTrial<'_> {
     }
     fn apply_packing_operations_checked<I, F>(
         &mut self,
-        overlaps: &BTreeSet<(NodeId, NodeId)>,
-        exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
+        overlaps: &CommitOverlaps,
         guard: &mut limits::WorkGuard<'_>,
         options: GeometryTransactionOptions,
         scratch: &mut CommitCandidateScratch,
@@ -699,7 +692,6 @@ impl PackingTrial<'_> {
             self.commit.validate_with_options(
                 self.graph,
                 overlaps,
-                exact_overlaps,
                 options.ignore_container_escape,
                 guard,
                 scratch,

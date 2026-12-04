@@ -3,7 +3,6 @@
 use super::*;
 use std::cell::{Ref, RefCell};
 use std::rc::Rc;
-type Pairs = BTreeSet<(NodeId, NodeId)>;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::internal) struct GeometryTransactionOptions {
@@ -26,7 +25,7 @@ pub(in crate::internal) struct PackingGeometryTransaction<'op> {
     spare: Option<Rc<RefCell<PackingTrialSnapshot>>>,
     prior_shared: bool,
     options: GeometryTransactionOptions,
-    overlaps: Rc<(Pairs, Pairs)>,
+    overlaps: Rc<CommitOverlaps>,
     operations: PackingOperations<'op>,
     placement_costs: Option<PlacementCostSnapshot>,
 }
@@ -64,14 +63,14 @@ impl<'op> PackingGeometryTransaction<'op> {
     ) -> Result<Self, limits::Error> {
         let prior =
             PackingTrialSnapshot::capture(graph, options.affect_edge_routes, guard, buffers)?;
-        let overlaps = graph.transaction_overlap_snapshot_checked(guard)?;
+        let (pairs, exact) = graph.transaction_overlap_snapshot_checked(guard)?;
         guard.finish()?;
         Ok(Self {
             prior: Rc::new(RefCell::new(prior)),
             spare: None,
             prior_shared: false,
             options,
-            overlaps: Rc::new(overlaps),
+            overlaps: Rc::new(CommitOverlaps::new(pairs, exact)),
             operations: PackingOperations::new(),
             placement_costs: None,
         })
@@ -79,8 +78,8 @@ impl<'op> PackingGeometryTransaction<'op> {
     pub(in crate::internal) fn snapshot(&self) -> Ref<'_, PackingTrialSnapshot> {
         self.prior.borrow()
     }
-    pub(in crate::internal) fn overlaps(&self) -> (&Pairs, &Pairs) {
-        (&self.overlaps.0, &self.overlaps.1)
+    pub(in crate::internal) fn overlaps(&self) -> &CommitOverlaps {
+        &self.overlaps
     }
     pub(in crate::internal) fn recycle_snapshot(self, buffers: &mut PackingSnapshotBuffers) {
         if let Some(prior) = Rc::into_inner(self.prior) {
@@ -186,8 +185,7 @@ impl<'op> PackingGeometryTransaction<'op> {
         let prior = self.prior.borrow();
         let mut trial = prior.trial(graph);
         let accepted = trial.apply_queued_transaction_commit_checked(
-            &self.overlaps.0,
-            &self.overlaps.1,
+            &self.overlaps,
             guard,
             &self.operations,
             self.options,

@@ -2297,7 +2297,7 @@ impl ArenaGraph {
             // BinPack candidates commit through a ValidateBadState
             // transaction. Its overlap inventory covers the complete graph,
             // not only groups already packed in this hierarchy scope.
-            let (existing_overlaps, existing_exact_overlaps) = transaction.overlaps();
+            let existing_overlaps = transaction.overlaps();
             // Every trial below calls Node.translate only for currPacking.
             // GraphState still snapshots the whole graph once, but unchanged
             // pairs cannot become newly overlapping during this candidate.
@@ -2344,7 +2344,6 @@ impl ArenaGraph {
                     let mut trial = trial_snapshot.trial(graph);
                     let commit_result = trial.apply_packing_commit_checked(
                         existing_overlaps,
-                        existing_exact_overlaps,
                         guard,
                         &mut commit_candidates,
                         |graph, guard| {
@@ -2596,7 +2595,7 @@ impl ArenaGraph {
                             prefilter.rejected(
                                 &trial,
                                 &original_positions,
-                                existing_overlaps,
+                                existing_overlaps.pairs(),
                                 guard.context(),
                             )
                         }) {
@@ -2704,7 +2703,6 @@ impl ArenaGraph {
                 let mut committed = trial_snapshot.trial(self);
                 let commit_result = committed.apply_packing_commit_checked(
                     existing_overlaps,
-                    existing_exact_overlaps,
                     guard,
                     &mut commit_candidates,
                     |graph, guard| {

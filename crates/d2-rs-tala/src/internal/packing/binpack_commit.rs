@@ -7,6 +7,219 @@ use crate::internal::transactions::TransactionOverlapBox;
 const NIL: &str = "runtime error: invalid memory address or nil pointer dereference";
 type PairSet = BTreeSet<(NodeId, NodeId)>;
 
+/// Original overlap exceptions shared by the request's geometry trials.
+#[derive(Default)]
+pub(in crate::internal) struct CommitOverlaps {
+    pairs: PairSet,
+    exact: PairSet,
+    rows: std::sync::OnceLock<OverlapRows>,
+}
+
+impl CommitOverlaps {
+    pub(in crate::internal) fn new(pairs: PairSet, exact: PairSet) -> Self {
+        Self {
+            pairs,
+            exact,
+            rows: Default::default(),
+        }
+    }
+
+    pub(in crate::internal) fn pairs(&self) -> &PairSet {
+        &self.pairs
+    }
+
+    pub(in crate::internal) fn refit_partners(
+        &self,
+        node: NodeId,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        let row = self.rows().row(node);
+        let canonical = row
+            .iter()
+            .filter(|partner| partner.canonical)
+            .map(|partner| partner.node);
+        #[cfg(feature = "diagnostic-traces")]
+        if verify_commit_validation() {
+            let expected = self.pairs.iter().filter_map(|&(a, b)| {
+                if a >= b {
+                    None
+                } else if a == node {
+                    Some(b)
+                } else if b == node {
+                    Some(a)
+                } else {
+                    None
+                }
+            });
+            assert!(
+                canonical.clone().eq(expected),
+                "refit overlap row for {node:?}"
+            );
+        }
+        canonical
+    }
+
+    fn rows(&self) -> &OverlapRows {
+        self.rows
+            .get_or_init(|| OverlapRows::new(&self.pairs, &self.exact))
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_rows(&self) {
+        let rows = self.rows();
+        let mut expected = BTreeMap::<_, Vec<_>>::new();
+        for &(a, b) in &self.pairs {
+            expected.entry(a).or_default().push(b);
+            expected.entry(b).or_default().push(a);
+        }
+        assert_eq!(rows.ends.len(), expected.len());
+        let mut start = 0;
+        for ((a, neighbors), &(row, end)) in expected.into_iter().zip(&rows.ends) {
+            assert_eq!(a, row);
+            assert_eq!(neighbors.len(), end - start);
+            for (b, partner) in neighbors.into_iter().zip(&rows.partners[start..end]) {
+                assert_eq!(partner.node, b);
+                assert_eq!(partner.exact, self.exact.contains(&(a.min(b), a.max(b))));
+            }
+            start = end;
+        }
+        assert_eq!(start, rows.partners.len());
+    }
+
+    /// A pair that overlapped only with padding at request capture must
+    /// still have no exact overlap. Keep the stepped validation order even
+    /// when a context callback can observe work or move a node.
+    fn check_regressions(
+        &self,
+        graph: &ArenaGraph,
+        same_order: bool,
+        is_changed: impl Fn(NodeId) -> bool,
+        operation_context: Option<&dyn limits::Context>,
+        guard: &mut limits::WorkGuard<'_>,
+    ) -> Result<bool, limits::Error> {
+        let rows = self.rows();
+        let mut start = 0;
+        for &(a, end) in &rows.ends {
+            guard.step()?;
+            guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
+            let check_all = !same_order || is_changed(a);
+            for &OverlapPartner {
+                node: b,
+                exact: was_exact,
+                ..
+            } in &rows.partners[start..end]
+            {
+                if !check_all && !is_changed(b) {
+                    continue;
+                }
+                guard.step()?;
+                guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
+                if !was_exact && exact(graph, PackingNodeRef::Node(a), PackingNodeRef::Node(b)) {
+                    return Ok(false);
+                }
+            }
+            start = end;
+        }
+        guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
+        guard.finish()?;
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OverlapPartner {
+    node: NodeId,
+    exact: bool,
+    canonical: bool,
+}
+
+#[derive(Default)]
+struct OverlapRows {
+    ends: Vec<(NodeId, usize)>,
+    partners: Vec<OverlapPartner>,
+}
+
+impl OverlapRows {
+    fn row(&self, node: NodeId) -> &[OverlapPartner] {
+        let Ok(index) = self.ends.binary_search_by_key(&node, |&(id, _)| id) else {
+            return &[];
+        };
+        let start = if index == 0 {
+            0
+        } else {
+            self.ends[index - 1].1
+        };
+        &self.partners[start..self.ends[index].1]
+    }
+
+    fn new(pairs: &PairSet, exact: &PairSet) -> Self {
+        let Some(max_id) = pairs.iter().map(|&(a, b)| a.0.max(b.0)).max() else {
+            return Self::default();
+        };
+        // Size the temporary arrays by the actual pair count on sparse IDs.
+        if max_id as usize >= pairs.len().saturating_mul(8).max(1024) {
+            return Self::sparse(pairs, exact);
+        }
+        let size = max_id as usize + 1;
+        let mut offsets = vec![0usize; size + 1];
+        for &(a, b) in pairs {
+            offsets[a.0 as usize + 1] += 1;
+            offsets[b.0 as usize + 1] += 1;
+        }
+        for index in 0..size {
+            offsets[index + 1] += offsets[index];
+        }
+        let mut partners = vec![
+            OverlapPartner {
+                node: NodeId(0),
+                exact: false,
+                canonical: false,
+            };
+            offsets[size]
+        ];
+        let mut cursor = offsets[..size].to_vec();
+        // Preserve the traversal of the ordered pair set inside each row.
+        for &(a, b) in pairs {
+            let exact = exact.contains(&(a.min(b), a.max(b)));
+            for (node, partner) in [(a, b), (b, a)] {
+                let index = &mut cursor[node.0 as usize];
+                partners[*index] = OverlapPartner {
+                    node: partner,
+                    exact,
+                    canonical: a < b,
+                };
+                *index += 1;
+            }
+        }
+        let ends = offsets
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, row)| (row[0] != row[1]).then_some((NodeId(i as u32), row[1])))
+            .collect();
+        Self { ends, partners }
+    }
+
+    fn sparse(pairs: &PairSet, exact: &PairSet) -> Self {
+        let mut rows = BTreeMap::<_, Vec<_>>::new();
+        for &(a, b) in pairs {
+            let exact = exact.contains(&(a.min(b), a.max(b)));
+            for (node, partner) in [(a, b), (b, a)] {
+                rows.entry(node).or_default().push(OverlapPartner {
+                    node: partner,
+                    exact,
+                    canonical: a < b,
+                });
+            }
+        }
+        let mut ends = Vec::with_capacity(rows.len());
+        let mut partners = Vec::with_capacity(pairs.len() * 2);
+        for (node, row) in rows {
+            partners.extend(row);
+            ends.push((node, partners.len()));
+        }
+        Self { ends, partners }
+    }
+}
+
 /// `D2RS_VERIFY_COMMIT_VALIDATION=1` (diagnostic builds) runs the per-read
 /// commit validation beside the stable-context one and asserts equal results
 /// and equal work.
@@ -681,14 +894,12 @@ impl CommitState {
     pub(super) fn validate(
         &self,
         graph: &ArenaGraph,
-        overlaps: &PairSet,
-        exact_overlaps: &PairSet,
+        overlaps: &CommitOverlaps,
         guard: &mut limits::WorkGuard<'_>,
     ) -> Result<bool, limits::Error> {
         self.validate_with_context_options(
             graph,
             overlaps,
-            exact_overlaps,
             true,
             None,
             guard,
@@ -703,8 +914,7 @@ impl CommitState {
     pub(super) fn validate_with_options(
         &self,
         graph: &ArenaGraph,
-        overlaps: &PairSet,
-        exact_overlaps: &PairSet,
+        overlaps: &CommitOverlaps,
         ignore_container_escape: bool,
         guard: &mut limits::WorkGuard<'_>,
         scratch: &mut CommitCandidateScratch,
@@ -712,7 +922,6 @@ impl CommitState {
         self.validate_with_context_options(
             graph,
             overlaps,
-            exact_overlaps,
             ignore_container_escape,
             None,
             guard,
@@ -722,8 +931,7 @@ impl CommitState {
     pub(in crate::internal) fn validate_with_context_options(
         &self,
         graph: &ArenaGraph,
-        overlaps: &PairSet,
-        exact_overlaps: &PairSet,
+        overlaps: &CommitOverlaps,
         ignore_container_escape: bool,
         operation_context: Option<&dyn limits::Context>,
         guard: &mut limits::WorkGuard<'_>,
@@ -741,7 +949,6 @@ impl CommitState {
             return self.validate_legacy(
                 graph,
                 overlaps,
-                exact_overlaps,
                 ignore_container_escape,
                 operation_context,
                 guard,
@@ -753,7 +960,6 @@ impl CommitState {
             let legacy = self.validate_legacy(
                 graph,
                 overlaps,
-                exact_overlaps,
                 ignore_container_escape,
                 operation_context,
                 guard,
@@ -763,7 +969,6 @@ impl CommitState {
             let stable = self.validate_stable(
                 graph,
                 overlaps,
-                exact_overlaps,
                 ignore_container_escape,
                 operation_context,
                 guard,
@@ -793,7 +998,6 @@ impl CommitState {
         self.validate_stable(
             graph,
             overlaps,
-            exact_overlaps,
             ignore_container_escape,
             operation_context,
             guard,
@@ -809,8 +1013,7 @@ impl CommitState {
     fn validate_stable(
         &self,
         graph: &ArenaGraph,
-        overlaps: &PairSet,
-        exact_overlaps: &PairSet,
+        overlaps: &CommitOverlaps,
         ignore_container_escape: bool,
         operation_context: Option<&dyn limits::Context>,
         guard: &mut limits::WorkGuard<'_>,
@@ -927,7 +1130,9 @@ impl CommitState {
             for &j in &scratch.rows[i] {
                 guard.step()?;
                 let other = nodes[j];
-                if overlaps.contains(&pair(graph, n, other)) || marks.contains(other, generation) {
+                if overlaps.pairs().contains(&pair(graph, n, other))
+                    || marks.contains(other, generation)
+                {
                     continue;
                 }
                 let (q, s) = geometry[j];
@@ -957,21 +1162,12 @@ impl CommitState {
             Some(&flag) => flag,
             None => changed.contains(&PackingNodeRef::Node(n)),
         };
-        regressions(
-            graph,
-            overlaps,
-            exact_overlaps,
-            same_order,
-            is_changed,
-            operation_context,
-            guard,
-        )
+        overlaps.check_regressions(graph, same_order, is_changed, operation_context, guard)
     }
     fn validate_legacy(
         &self,
         graph: &ArenaGraph,
-        overlaps: &PairSet,
-        exact_overlaps: &PairSet,
+        overlaps: &CommitOverlaps,
         ignore_container_escape: bool,
         operation_context: Option<&dyn limits::Context>,
         guard: &mut limits::WorkGuard<'_>,
@@ -1090,7 +1286,7 @@ impl CommitState {
             for &j in &scratch.rows[i] {
                 guard.step()?;
                 let other = nodes[j];
-                if overlaps.contains(&pair(graph, n, other)) || except.contains(&other) {
+                if overlaps.pairs().contains(&pair(graph, n, other)) || except.contains(&other) {
                     continue;
                 }
                 // interacts(n, other) with n's bounds already in hand; the
@@ -1122,75 +1318,12 @@ impl CommitState {
             Some(&flag) => flag,
             None => changed.contains(&PackingNodeRef::Node(n)),
         };
-        regressions(
-            graph,
-            overlaps,
-            exact_overlaps,
-            same_order,
-            is_changed,
-            operation_context,
-            guard,
-        )
-    }
-}
-
-/// Transaction.checkExistingOverlapRegressions: a pair that overlapped with
-/// padding but not exactly when the trial began must not overlap exactly now.
-fn regressions(
-    graph: &ArenaGraph,
-    overlaps: &PairSet,
-    exact_overlaps: &PairSet,
-    same_order: bool,
-    is_changed: impl Fn(NodeId) -> bool,
-    operation_context: Option<&dyn limits::Context>,
-    guard: &mut limits::WorkGuard<'_>,
-) -> Result<bool, limits::Error> {
-    // Each node's partners in pair order, visited by ascending node id:
-    // the BTreeMap<NodeId, Vec<NodeId>> adjacency, laid out in two passes.
-    let size = overlaps
-        .iter()
-        .map(|&(a, b)| a.0.max(b.0) as usize + 1)
-        .max()
-        .unwrap_or(0);
-    let mut offsets = vec![0usize; size + 1];
-    for &(a, b) in overlaps {
-        offsets[a.0 as usize + 1] += 1;
-        offsets[b.0 as usize + 1] += 1;
-    }
-    for index in 0..size {
-        offsets[index + 1] += offsets[index];
-    }
-    let mut cursor = offsets.clone();
-    let mut partners = vec![NodeId(0); offsets[size]];
-    for &(a, b) in overlaps {
-        partners[cursor[a.0 as usize]] = b;
-        cursor[a.0 as usize] += 1;
-        partners[cursor[b.0 as usize]] = a;
-        cursor[b.0 as usize] += 1;
-    }
-    for index in 0..size {
-        let others = &partners[offsets[index]..offsets[index + 1]];
-        if others.is_empty() {
-            continue;
+        #[cfg(feature = "diagnostic-traces")]
+        if verify_commit_validation() {
+            overlaps.verify_rows();
         }
-        let a = NodeId(index as u32);
-        guard.step()?;
-        guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
-        for &b in others {
-            if same_order && !is_changed(a) && !is_changed(b) {
-                continue;
-            }
-            let (a, b) = (PackingNodeRef::Node(a), PackingNodeRef::Node(b));
-            guard.step()?;
-            guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
-            if !exact_overlaps.contains(&pair(graph, a, b)) && exact(graph, a, b) {
-                return Ok(false);
-            }
-        }
+        overlaps.check_regressions(graph, same_order, is_changed, operation_context, guard)
     }
-    guard.check_context_with(operation_context.unwrap_or_else(|| guard.context()))?;
-    guard.finish()?;
-    Ok(true)
 }
 
 /// layoutgraph/graph.go::isBadStateContext with a nil GraphState. This path
@@ -1543,6 +1676,52 @@ mod containment_tests {
     use crate::internal::owner_pointer_slices::SharedEdgeSlice;
     use crate::internal::owner_points::SharedOwnerPoint;
     use std::cell::Cell;
+
+    #[test]
+    fn original_overlap_rows_reuse_exceptions_and_read_live_geometry() {
+        let mut input = crate::Graph::default();
+        let size = Size {
+            width: 10.0,
+            height: 10.0,
+        };
+        let a = input.add_node(crate::Node::new("a", size));
+        let far = input.add_node(crate::Node::new("far", size));
+        let b = input.add_node(crate::Node::new("b", size));
+        let moved = input.add_node(crate::Node::new("moved", size));
+        let mut graph = ArenaGraph::from_input(&input);
+        for (node, x) in [(a, 0.0), (far, 1000.0), (b, 5.0), (moved, 20.0)] {
+            graph.set_position(node, Point { x, y: 0.0 });
+        }
+        let mut capture = limits::WorkGuard::new(Some(&PackingContext), "capture", 100).unwrap();
+        let (pairs, exact) = graph
+            .transaction_overlap_snapshot_checked(&mut capture)
+            .unwrap();
+        assert_eq!(pairs, BTreeSet::from([(a, b), (a, moved), (b, moved)]));
+        assert_eq!(exact, BTreeSet::from([(a, b)]));
+        let overlaps = CommitOverlaps::new(pairs, exact);
+        let check = |graph: &ArenaGraph, same_order, limit| {
+            let mut guard =
+                limits::WorkGuard::new(Some(&PackingContext), "regression", limit).unwrap();
+            let result =
+                overlaps.check_regressions(graph, same_order, |id| id == moved, None, &mut guard);
+            (result, guard.used())
+        };
+
+        let (result, used) = check(&graph, true, 2);
+        assert!(matches!(result, Err(limits::Error::Limit { .. })));
+        assert_eq!(used, 3);
+        let (result, used) = check(&graph, true, 100);
+        assert!(result.unwrap());
+        assert_eq!(used, 7);
+
+        graph.set_position(moved, Point { x: 8.0, y: 0.0 });
+        let (result, used) = check(&graph, true, 100);
+        assert!(!result.unwrap());
+        assert_eq!(used, 2);
+        let (result, used) = check(&graph, false, 100);
+        assert!(!result.unwrap());
+        assert_eq!(used, 3);
+    }
 
     #[test]
     fn candidate_rows_can_be_reused_after_an_interrupted_sweep() {

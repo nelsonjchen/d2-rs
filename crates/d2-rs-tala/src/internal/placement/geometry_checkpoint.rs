@@ -11,14 +11,13 @@ impl GeometryCheckpoint {
     pub(super) fn validate_commit(
         &self,
         graph: &ArenaGraph,
-        overlaps: &BTreeSet<(NodeId, NodeId)>,
-        exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
+        overlaps: &binpack_guard::CommitOverlaps,
         context: &dyn limits::Context,
         guard: &mut limits::WorkGuard<'_>,
         scratch: &mut binpack_guard::CommitCandidateScratch,
     ) -> Result<bool, limits::Error> {
         self.prior
-            .validate_commit(graph, overlaps, exact_overlaps, context, guard, scratch)
+            .validate_commit(graph, overlaps, context, guard, scratch)
     }
     /// NewRequestTransaction with an existing aggregate guard first checks
     /// ensureTransactionWorkGuard, then newTransactionWithOptionsContext.

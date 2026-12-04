@@ -207,8 +207,7 @@ impl TrialGeometrySnapshot {
     pub(super) fn validate_commit(
         &self,
         graph: &ArenaGraph,
-        overlaps: &BTreeSet<(NodeId, NodeId)>,
-        exact_overlaps: &BTreeSet<(NodeId, NodeId)>,
+        overlaps: &super::binpack_guard::CommitOverlaps,
         context: &dyn limits::Context,
         guard: &mut limits::WorkGuard<'_>,
         scratch: &mut super::binpack_guard::CommitCandidateScratch,
@@ -220,7 +219,6 @@ impl TrialGeometrySnapshot {
         self.commit_state.validate_with_context_options(
             graph,
             overlaps,
-            exact_overlaps,
             false,
             Some(context),
             guard,
