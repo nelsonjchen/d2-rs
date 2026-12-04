@@ -497,12 +497,9 @@ impl Position {
             UnlockedBottom => offset_at(unlocked_position, false),
             _ => return None,
         };
-        // Go's case blocks shadow `index` with `:=`, so offset cases return
-        // the named result's zero value.
-        let index = match self {
-            InsideMiddleLeft | InsideMiddleCenter | InsideMiddleRight | UnlockedMiddle => index,
-            _ => 0,
-        };
+        // label.go:668-704 (v0.10.1) assigns the named `index` result in
+        // every case (`basePoint, index = ...`), so offset positions return
+        // the segment their base point lies on, as on-edge positions do.
         label_center.x = chop_precision(label_center.x - width / 2.0);
         label_center.y = chop_precision(label_center.y - height / 2.0);
         Some((label_center, index))
