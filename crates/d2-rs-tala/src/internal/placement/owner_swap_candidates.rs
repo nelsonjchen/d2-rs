@@ -52,7 +52,20 @@ impl OwnerSizelessOptimizer {
         let mut adjacent = SharedNodeSlice::with_len_cap(0, 4)
             .map_err(|e| OwnerTopologyError::ContainerSlice(e.to_string()))?;
         let node = node.expect("runtime error: invalid memory address or nil pointer dereference");
-        let tl = owner.owner_node_point(node)?;
+        // Go retains TopLeft across all four polls (sizeless_optimizer.go:667).
+        // An inline point has no alias and a stable poll cannot change it.
+        let (binding, inline) = match owner.owner_node_point(node) {
+            Ok(binding) => (Some(binding), None),
+            Err(OwnerTopologyError::UnboundNodePoint(_))
+                if guard.context().stable_sized_owner() =>
+            {
+                (None, owner.position(node))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(feature = "diagnostic-traces")]
+        let verify_inline =
+            binding.is_none() && crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE");
         let mut adjacent_error = None;
         for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
             #[cfg(feature = "diagnostic-traces")]
@@ -63,8 +76,14 @@ impl OwnerSizelessOptimizer {
                 adjacent_error = Some(OwnerPlacementError::Optimization(error));
                 continue;
             }
-            let tl = tl
-                .get()
+            #[cfg(feature = "diagnostic-traces")]
+            if verify_inline {
+                let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+                assert_eq!(inline.map(bits), owner.position(node).map(bits));
+            }
+            let tl = binding
+                .as_ref()
+                .map_or(inline, |point| point.get())
                 .expect("runtime error: invalid memory address or nil pointer dereference");
             let candidate = self.occupied().borrow().lookup(Point {
                 x: tl.x + dx,

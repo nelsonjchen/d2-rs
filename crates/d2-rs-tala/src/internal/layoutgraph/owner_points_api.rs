@@ -220,6 +220,22 @@ impl ArenaGraph {
     pub(super) fn has_bound_points(&self) -> bool {
         !self.shared_topology.points.is_empty()
     }
+
+    /// Snapshot explicit TopLeft bindings, including bound nils, in NodeId order.
+    pub(super) fn bound_point_snapshots(
+        &self,
+    ) -> impl Iterator<Item = (NodeId, OwnerNodePointSnapshot)> + '_ {
+        self.shared_topology
+            .points
+            .iter()
+            .take_while(|(node, _)| (node.0 as usize) < self.nodes.len())
+            .map(|(node, point)| {
+                let header = self.wrap_owner_point(point.clone());
+                let value = header.get();
+                (node, OwnerNodePointSnapshot { header, value })
+            })
+    }
+
     pub(super) fn owner_bound_point_allocation(&self, node: NodeId) -> Option<usize> {
         self.shared_topology
             .points

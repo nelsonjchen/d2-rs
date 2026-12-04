@@ -15,6 +15,7 @@ use d2_rs_core::stable_sort::StableSort;
 // the positions that movement can touch, without replacing node identities,
 // sizes, routes, or scoring caches. These are numerical workspace copies; the
 // separate owner snapshot below preserves the actual point allocations.
+#[derive(Default)]
 pub(super) struct CompactionWorkspacePositions {
     bound_points: Vec<(NodeId, shared_topology::OwnerNodePointSnapshot)>,
     positions: Vec<(Option<Point>, Point)>,
@@ -22,33 +23,63 @@ pub(super) struct CompactionWorkspacePositions {
 }
 impl CompactionWorkspacePositions {
     pub(super) fn capture(graph: &ArenaGraph) -> Self {
-        Self {
-            bound_points: (0..graph.nodes.len())
-                .filter_map(|i| {
-                    let n = NodeId(i as u32);
-                    graph.owner_node_point(n).ok().map(|p| (n, p.snapshot()))
-                })
-                .collect(),
-            positions: graph
-                .nodes
-                .iter()
-                .chain(graph.transaction_external_containers.iter())
-                .chain(
-                    graph
-                        .transaction_external_container_children
-                        .values()
-                        .flatten(),
-                )
-                .chain(
-                    graph
-                        .transaction_external_aggregate_children
-                        .values()
-                        .flatten(),
-                )
-                .map(|node| (node.position, node.rect.origin))
-                .collect(),
-            pending: graph.pending_cluster_vessel_positions.clone(),
+        let mut positions = Self::default();
+        positions.recapture(graph);
+        positions
+    }
+
+    pub(super) fn recapture(&mut self, graph: &ArenaGraph) {
+        self.bound_points.clear();
+        if graph.has_bound_points() {
+            self.bound_points.extend(graph.bound_point_snapshots());
         }
+        self.positions.clear();
+        self.positions.extend(workspace_geometry(graph));
+        self.pending
+            .clone_from(&graph.pending_cluster_vessel_positions);
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
+            let mut snapshots = self.bound_points.iter();
+            for index in 0..graph.nodes.len() {
+                let node = NodeId(index as u32);
+                if let Ok(expected) = graph.owner_node_point(node) {
+                    let (saved_node, saved) = snapshots.next().expect("workspace point binding");
+                    assert_eq!(*saved_node, node);
+                    assert!(saved.same_state(&expected.snapshot()));
+                }
+            }
+            assert!(snapshots.next().is_none());
+            crate::internal::call_counts::count!(CompactionWorkspaceCaptureVerified);
+        }
+    }
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) fn verify_current(&self, graph: &ArenaGraph) {
+        let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+        let geometry_bits =
+            |(position, origin): (Option<Point>, Point)| (position.map(bits), bits(origin));
+        assert!(
+            workspace_geometry(graph).map(geometry_bits).eq(self
+                .positions
+                .iter()
+                .copied()
+                .map(geometry_bits))
+        );
+        assert!(
+            self.pending
+                .iter()
+                .map(|(id, &point)| (id, bits(point)))
+                .eq(graph
+                    .pending_cluster_vessel_positions
+                    .iter()
+                    .map(|(id, &point)| (id, bits(point))))
+        );
+        let mut bindings = graph.bound_point_snapshots();
+        for (saved_node, saved) in &self.bound_points {
+            let (live_node, live) = bindings.next().expect("eager workspace binding");
+            assert_eq!(*saved_node, live_node);
+            assert!(saved.same_state(&live));
+        }
+        assert!(bindings.next().is_none());
     }
     pub(super) fn restore_projections(&self, graph: &mut ArenaGraph) {
         let count = graph.nodes.len();
@@ -105,6 +136,26 @@ impl CompactionWorkspacePositions {
             .pending_cluster_vessel_positions
             .clone_from(&self.pending);
     }
+}
+
+fn workspace_geometry(graph: &ArenaGraph) -> impl Iterator<Item = (Option<Point>, Point)> + '_ {
+    graph
+        .nodes
+        .iter()
+        .chain(graph.transaction_external_containers.iter())
+        .chain(
+            graph
+                .transaction_external_container_children
+                .values()
+                .flatten(),
+        )
+        .chain(
+            graph
+                .transaction_external_aggregate_children
+                .values()
+                .flatten(),
+        )
+        .map(|node| (node.position, node.rect.origin))
 }
 
 impl ArenaGraph {
@@ -695,6 +746,8 @@ impl ArenaGraph {
             .filter(|node| self.nodes[node.0 as usize].fixed_top_left.is_some())
             .collect();
         let mut changed = false;
+        let mut positions = CompactionWorkspacePositions::default();
+        let defer_workspace = context.stable_compaction_workspace() && owner_session.is_some();
         for root in roots {
             let subgraph = subgraphs[&root].clone();
             let subgraph_set: BTreeSet<_> = subgraph.iter().copied().collect();
@@ -764,7 +817,17 @@ impl ArenaGraph {
             } else {
                 None
             };
-            let positions = CompactionWorkspacePositions::capture(self);
+            // Go captures the selected owner positions below before any
+            // trials. A cancellation-only workspace needs its own copy
+            // only when a trial first translates it.
+            let mut workspace_ready = !defer_workspace;
+            if workspace_ready {
+                positions.recapture(self);
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            let mut eager_workspace = (defer_workspace
+                && crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE"))
+            .then(|| CompactionWorkspacePositions::capture(self));
             // compaction.go zeroDeltaIsBase: a zero-delta move moves nothing,
             // so when every earlier trial was undone exactly it scores the
             // geometry the base distance was computed for. With an owner
@@ -839,6 +902,15 @@ impl ArenaGraph {
                     }
                     continue;
                 }
+                if !workspace_ready {
+                    #[cfg(feature = "diagnostic-traces")]
+                    if let Some(eager) = eager_workspace.take() {
+                        eager.verify_current(self);
+                        crate::internal::call_counts::count!(CompactionWorkspaceDeferredVerified);
+                    }
+                    positions.recapture(self);
+                    workspace_ready = true;
+                }
                 let translation = if horizontal {
                     Point { x: -delta, y: 0.0 }
                 } else {
@@ -888,6 +960,11 @@ impl ArenaGraph {
                         target, distance, best_distance, best_delta, overlaps
                     );
                 }
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(eager) = eager_workspace {
+                eager.verify_current(self);
+                crate::internal::call_counts::count!(CompactionWorkspaceSkippedVerified);
             }
             drop(owner_positions);
             if best_delta != 0.0 {

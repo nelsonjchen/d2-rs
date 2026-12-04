@@ -393,7 +393,7 @@ pub(super) struct SizelessOptimizer<'a> {
     rng: OwnerOptimizerRng,
     owner_optimizer: Option<OwnerSizelessOptimizer>,
     scoring_view: Option<ScoringView>,
-    materialized_owner_points: Vec<NodeId>,
+    materialized_owner_points: Option<Vec<NodeId>>,
     materialized_owner_incidents: Vec<NodeId>,
     owner_positions_pending: bool,
 }
@@ -672,7 +672,7 @@ impl<'a> SizelessOptimizer<'a> {
             rng: OwnerOptimizerRng::new(rng),
             owner_optimizer: None,
             scoring_view: None,
-            materialized_owner_points: Vec::new(),
+            materialized_owner_points: None,
             materialized_owner_incidents: Vec::new(),
             owner_positions_pending: false,
         };
@@ -703,7 +703,12 @@ impl<'a> SizelessOptimizer<'a> {
         session: &mut OwnerScoreSession<'_>,
         context: &dyn Context,
     ) -> Result<(), OptimizationError> {
-        if self.owner_optimizer.is_none() {
+        let stable_owner = context.stable_sized_owner();
+        // Go moves the level's existing TopLeft values. Rust's inline slots
+        // serve the same role when polls cannot bind or retain point handles.
+        // A context with owner callbacks still sees the materialized slots.
+        if !stable_owner && self.materialized_owner_points.is_none() {
+            let materialized = self.materialized_owner_points.insert(Vec::new());
             for index in 0..session.owner().nodes.len() {
                 let node = NodeId(index as u32);
                 if session
@@ -711,8 +716,13 @@ impl<'a> SizelessOptimizer<'a> {
                     .materialize_owner_node_point(node)
                     .map_err(|e| OptimizationError::Invalid(e.to_string()))?
                 {
-                    self.materialized_owner_points.push(node);
+                    materialized.push(node);
                 }
+            }
+        }
+        if self.owner_optimizer.is_none() {
+            for index in 0..session.owner().nodes.len() {
+                let node = NodeId(index as u32);
                 if session
                     .owner_mut()
                     .materialize_owner_node_incident_header(node)
@@ -736,7 +746,7 @@ impl<'a> SizelessOptimizer<'a> {
         // geometry journal, so a real compaction ends the view's lifetime.
         // Taking it here also discards it on errors or unwind from the pass.
         let mut view = self.scoring_view.take();
-        if context.stable_sized_owner() {
+        if stable_owner {
             view.get_or_insert_with(|| ScoringView::new(session.owner()));
         } else {
             view = None;
@@ -761,7 +771,7 @@ impl<'a> SizelessOptimizer<'a> {
         // Go's annealing passes read the live subgraph (node_placement.go:295).
         // Compaction and the sized phase read the Rust workspace, so publish
         // at those boundaries. Tracing can observe the workspace every pass.
-        if cfg!(feature = "diagnostic-traces") || result.is_err() || !context.stable_sized_owner() {
+        if cfg!(feature = "diagnostic-traces") || result.is_err() || !stable_owner {
             self.publish_owner_positions(session);
         }
         result
@@ -782,10 +792,31 @@ impl<'a> SizelessOptimizer<'a> {
     pub(super) fn release_owner_geometry(&mut self, session: &mut OwnerScoreSession<'_>) {
         self.publish_owner_positions(session);
         self.scoring_view = None;
-        for node in self.materialized_owner_points.drain(..) {
-            session
-                .owner_mut()
-                .release_materialized_owner_node_point(node);
+        if let Some(materialized) = self.materialized_owner_points.take() {
+            for node in materialized {
+                session
+                    .owner_mut()
+                    .release_materialized_owner_node_point(node);
+            }
+        } else if self.owner_optimizer.is_some() {
+            // Preserve the final origin synchronization that the materialized
+            // path performs when it transfers its temporary points back.
+            let owner = session.owner_mut();
+            for index in 0..owner.nodes.len() {
+                let node = NodeId(index as u32);
+                let live = &owner.nodes[index];
+                let Some(position) = live.position else {
+                    continue;
+                };
+                let origin = live.rect.origin;
+                if (origin.x.to_bits(), origin.y.to_bits())
+                    != (position.x.to_bits(), position.y.to_bits())
+                    && owner.owner_bound_point_value(node).is_none()
+                {
+                    owner.trial_geometry_writes.record_node(node);
+                    owner.nodes[node.0 as usize].rect.origin = position;
+                }
+            }
         }
         for node in self.materialized_owner_incidents.drain(..) {
             session
@@ -1594,6 +1625,62 @@ mod tests {
         assert!(session.owner().position(second).is_some());
         let rng = optimizer.into_rng();
         assert!(rng.draw_count() > 0);
+    }
+
+    #[test]
+    fn stable_owner_iteration_uses_inline_positions_and_preserves_explicit_bindings() {
+        struct StableOwnerSearchContext;
+        impl Context for StableOwnerSearchContext {
+            fn stable_sized_owner(&self) -> bool {
+                true
+            }
+            fn done(&self) -> Option<bool> {
+                None
+            }
+            fn error(&self) -> Option<limits::ContextError> {
+                None
+            }
+        }
+
+        let (mut owner, first, second) = production_eligibility_fixture();
+        let mut workspace = owner.clone();
+        let point = owner.allocate_owner_node_point(Some(Point::default()));
+        owner.bind_owner_node_point(first, point.clone()).unwrap();
+        let arena = owner.topology_arena_id().unwrap();
+        let mapping =
+            CanonicalScoreMapping::new(arena, vec![first, second], vec![super::super::EdgeId(0)]);
+        let mut session =
+            OwnerScoreSession::new(&mut owner, OwnerGraphId(0), mapping, None).unwrap();
+        let mut optimizer = SizelessOptimizer::new(&mut workspace, 1);
+        optimizer
+            .optimize_with_owner_session(0.0, &mut session, &StableOwnerSearchContext)
+            .unwrap();
+        assert!(matches!(
+            session.owner().owner_node_point(second),
+            Err(super::super::OwnerTopologyError::UnboundNodePoint(node)) if node == second
+        ));
+        let mut guard = OptimizationWorkGuard::new(
+            Some(&StableOwnerSearchContext),
+            "sizelessOptimizer.optimize",
+            1_000,
+        )
+        .unwrap();
+        optimizer
+            .owner_optimizer
+            .as_ref()
+            .unwrap()
+            .swap_candidates_guarded(session.owner_mut(), Some(second), &mut guard)
+            .unwrap();
+        let position = session.owner().position(second).unwrap();
+        optimizer.release_owner_geometry(&mut session);
+        assert_eq!(optimizer.graph().position(second), Some(position));
+        assert!(
+            session
+                .owner()
+                .owner_node_point(first)
+                .unwrap()
+                .same_allocation(&point)
+        );
     }
 
     #[test]
@@ -2524,7 +2611,7 @@ mod tests {
             rng: OwnerOptimizerRng::new(GoRng::new(1)),
             owner_optimizer: None,
             scoring_view: None,
-            materialized_owner_points: Vec::new(),
+            materialized_owner_points: None,
             materialized_owner_incidents: Vec::new(),
             owner_positions_pending: false,
         };

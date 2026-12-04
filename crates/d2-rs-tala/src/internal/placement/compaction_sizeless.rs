@@ -198,7 +198,8 @@ impl ArenaGraph {
         mut owner_session: Option<&mut OwnerScoreSession>,
         context: &dyn limits::Context,
     ) -> Result<bool, limits::OptimizationError> {
-        let stable_workspace = context.stable_compaction_workspace()
+        let defer_workspace = context.stable_compaction_workspace() && owner_session.is_some();
+        let stable_workspace = defer_workspace
             && owner_session
                 .as_deref()
                 .is_some_and(|s| geometry::detached(self, s.owner()));
@@ -244,6 +245,7 @@ impl ArenaGraph {
             .filter(|node| self.nodes[node.0 as usize].fixed_top_left.is_some())
             .collect();
         let mut changed = false;
+        let mut positions = compaction_sized::CompactionWorkspacePositions::default();
 
         for root in roots {
             let subgraph = subgraphs[&root].clone();
@@ -303,18 +305,15 @@ impl ArenaGraph {
             } else {
                 None
             };
-            let footprints = stable_workspace.then(|| {
-                subgraph
-                    .iter()
-                    .map(|&n| geometry::Footprint::capture(self, n))
-                    .collect::<Vec<_>>()
-            });
-            let journal = footprints
-                .as_ref()
-                .map(|f| geometry::Journal::capture(self, f));
-            let positions = journal
-                .is_none()
-                .then(|| compaction_sized::CompactionWorkspacePositions::capture(self));
+            let mut workspace_ready = !defer_workspace;
+            let mut sparse_workspace = None;
+            if workspace_ready {
+                positions.recapture(self);
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            let mut eager_workspace = (defer_workspace
+                && crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE"))
+            .then(|| compaction_sized::CompactionWorkspacePositions::capture(self));
             // compaction.go zeroDeltaIsBase: a zero-delta move moves nothing,
             // so when every earlier trial was undone exactly it scores the
             // geometry the base distance was computed for. With an owner
@@ -394,12 +393,30 @@ impl ArenaGraph {
                     }
                     continue;
                 }
+                if !workspace_ready {
+                    #[cfg(feature = "diagnostic-traces")]
+                    if let Some(eager) = eager_workspace.take() {
+                        eager.verify_current(self);
+                        crate::internal::call_counts::count!(CompactionWorkspaceDeferredVerified);
+                    }
+                    if stable_workspace {
+                        let footprints = subgraph
+                            .iter()
+                            .map(|&n| geometry::Footprint::capture(self, n))
+                            .collect::<Vec<_>>();
+                        let journal = geometry::Journal::capture(self, &footprints);
+                        sparse_workspace = Some((footprints, journal));
+                    } else {
+                        positions.recapture(self);
+                    }
+                    workspace_ready = true;
+                }
                 let translation = if horizontal {
                     Point { x: -delta, y: 0.0 }
                 } else {
                     Point { x: 0.0, y: -delta }
                 };
-                if let Some(footprints) = &footprints {
+                if let Some((footprints, _)) = &sparse_workspace {
                     for footprint in footprints {
                         footprint.apply(self, translation);
                     }
@@ -413,11 +430,11 @@ impl ArenaGraph {
                 drop(trial_session);
                 if let Some(snapshot) = direct_positions.as_mut() {
                     snapshot.restore(self);
-                    positions.as_ref().unwrap().restore_projections(self);
-                } else if let Some(journal) = &journal {
+                    positions.restore_projections(self);
+                } else if let Some((_, journal)) = &sparse_workspace {
                     journal.restore(self);
                 } else {
-                    positions.as_ref().unwrap().restore(self);
+                    positions.restore(self);
                 }
                 if let Some(snapshot) = owner_positions.as_mut() {
                     snapshot.restore();
@@ -430,6 +447,11 @@ impl ArenaGraph {
                     best_distance = distance;
                     best_delta = delta;
                 }
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(eager) = eager_workspace {
+                eager.verify_current(self);
+                crate::internal::call_counts::count!(CompactionWorkspaceSkippedVerified);
             }
             drop(owner_positions);
             if best_delta != 0.0 {
