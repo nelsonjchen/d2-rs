@@ -3612,6 +3612,51 @@ impl Pipeline {
                 // external transaction view, not by Graph.Nodes.
                 continue;
             };
+            let owner = &self.graph.nodes[old.0 as usize];
+            let projected = &root.nodes[local.0 as usize];
+            if placed_root.uses_owner_root_geometry
+                && !owner.is_container
+                && !projected.scoring_is_aggregate_vessel
+                && root.node_order_contains(local)
+                && root.active_aggregate_owner(local) == local
+                && !root_cluster_member_positions.contains_key(&owner.tala_id)
+                && self.graph.owner_bound_point_allocation(old).is_none()
+                && owner
+                    .position
+                    .is_none_or(|p| !p.x.is_nan() && !p.y.is_nan())
+                && !crate::internal::trace_env_enabled("TALA_TRACE_REPLAY_ROOT_MIRRORS")
+                && !crate::internal::trace_env_enabled("TALA_TRACE_ROOT_COPYBACK")
+            {
+                // The packed session wrote the original node through the
+                // scope's canonical mapping. Containers and aggregate
+                // projections can still require the descendant replay below.
+                #[cfg(feature = "diagnostic-traces")]
+                if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+                    let point_bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+                    assert_eq!(
+                        self.graph.position(old).map(point_bits),
+                        root.position(local).map(point_bits),
+                        "owner-backed packed root position: {old:?}"
+                    );
+                    assert_eq!(
+                        point_bits(owner.rect.origin),
+                        point_bits(projected.rect.origin),
+                        "owner-backed packed root origin: {old:?}"
+                    );
+                    assert_eq!(
+                        (
+                            owner.rect.size.width.to_bits(),
+                            owner.rect.size.height.to_bits()
+                        ),
+                        (
+                            projected.rect.size.width.to_bits(),
+                            projected.rect.size.height.to_bits()
+                        ),
+                        "owner-backed packed root size: {old:?}"
+                    );
+                }
+                continue;
+            }
             let trace_root_copyback = crate::internal::trace_env_value("TALA_TRACE_ROOT_COPYBACK")
                 .is_some_and(|target| {
                     target == "all"

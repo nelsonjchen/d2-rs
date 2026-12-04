@@ -619,20 +619,26 @@ enum CandidateScoringView<'a> {
 }
 
 impl CandidateScoringView<'_> {
-    fn publish(&mut self, owner: &ArenaGraph, index: usize, node: NodeId, point: Option<Point>) {
-        #[cfg(not(feature = "diagnostic-traces"))]
-        let _ = owner;
+    #[inline]
+    fn publish(
+        &mut self,
+        owner: &ArenaGraph,
+        _index: usize,
+        node: NodeId,
+        position: impl FnOnce(&ArenaGraph) -> Option<Point>,
+    ) {
         match self {
             Self::Sizeless(view) => {
-                view.set_position(node, point);
+                view.set_position(node, position(owner));
                 #[cfg(feature = "diagnostic-traces")]
                 view.verify_geometry(owner);
             }
-            Self::Sized(view) => {
-                view.set_position(index, point);
-                #[cfg(feature = "diagnostic-traces")]
+            #[cfg(feature = "diagnostic-traces")]
+            Self::Sized(view) if view.verification_enabled() => {
+                view.set_position(_index, position(owner));
                 view.verify_positions(owner);
             }
+            Self::Sized(_) => {}
         }
     }
 }
@@ -786,9 +792,14 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
     pub(super) fn root_position(&self) -> Option<Point> {
         match &self.scoring_view {
             Some(CandidateScoringView::Sized(view)) => {
+                let position = view.root_position(self.session.owner);
                 #[cfg(feature = "diagnostic-traces")]
-                view.verify_candidate(self.session.owner, self.positions.as_slice()[0].node);
-                view.root_position()
+                view.verify_candidate(
+                    self.session.owner,
+                    self.positions.as_slice()[0].node,
+                    position,
+                );
+                position
             }
             _ => self
                 .session
@@ -821,7 +832,7 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
             self.positions
                 .as_slice()
                 .iter()
-                .map(|saved| (saved.node, saved.position)),
+                .map(|saved| (saved.node, saved.position, saved.binding.is_some())),
         );
         self.scoring_view = Some(CandidateScoringView::Sized(view));
     }
@@ -908,23 +919,17 @@ impl<'session, 'owner> OwnerCandidateMovement<'session, 'owner> {
         let owner = &mut *self.session.owner;
         owner.translate_owner_point(root, delta.x, delta.y);
         if let Some(view) = &mut self.scoring_view {
-            view.publish(
-                owner,
-                0,
-                root,
-                Some(owner.nodes[root.0 as usize].rect.origin),
-            );
+            view.publish(owner, 0, root, |owner| {
+                Some(owner.nodes[root.0 as usize].rect.origin)
+            });
         }
         for (index, saved) in positions.iter().enumerate().skip(1) {
             step_candidate_owner(owner, guard)?;
             owner.translate_owner_point(saved.node, delta.x, delta.y);
             if let Some(view) = &mut self.scoring_view {
-                view.publish(
-                    owner,
-                    index,
-                    saved.node,
-                    Some(owner.nodes[saved.node.0 as usize].rect.origin),
-                );
+                view.publish(owner, index, saved.node, |owner| {
+                    Some(owner.nodes[saved.node.0 as usize].rect.origin)
+                });
             }
         }
         Ok(())
@@ -966,7 +971,7 @@ impl Drop for OwnerCandidateMovement<'_, '_> {
                     });
                 }
                 if let Some(view) = &mut self.scoring_view {
-                    view.publish(self.session.owner, index, node, saved.position);
+                    view.publish(self.session.owner, index, node, |_| saved.position);
                 }
             }
         }
@@ -6454,8 +6459,8 @@ mod tests {
             .optimizer_candidate_movement(leaf, &mut guard)
             .unwrap();
         movement.attach_sized_view(&mut view);
-        let (session, scoring_view) = movement.sized_score_inputs();
-        let geometry = session
+        let (trial_session, scoring_view) = movement.sized_score_inputs();
+        let geometry = trial_session
             .with_frame(|frame| scoring_view.unwrap().capture_box(frame, alias))
             .unwrap()
             .unwrap();
@@ -6469,12 +6474,14 @@ mod tests {
                 .rect
                 .size
         );
-        let (session, scoring_view) = movement.sized_score_inputs();
+        let (trial_session, scoring_view) = movement.sized_score_inputs();
         assert_eq!(
-            scoring_view.unwrap().position(geometry.position),
+            scoring_view
+                .unwrap()
+                .position(trial_session.owner(), geometry.position),
             Some(target)
         );
-        assert_eq!(session.owner().position(alias), Some(target));
+        assert_eq!(trial_session.owner().position(alias), Some(target));
         movement
             .move_abs(Point { x: 1e20, y: 9.0 }, &mut guard)
             .unwrap();
@@ -6483,9 +6490,9 @@ mod tests {
             .unwrap();
         assert_eq!(movement.root_position(), Some(Point { x: 0.0, y: 9.0 }));
         drop(movement);
-        let position = view.position(geometry.position).unwrap();
+        let position = view.position(session.owner(), geometry.position).unwrap();
         assert_eq!(
-            view.root_position().unwrap().x.to_bits(),
+            view.root_position(session.owner()).unwrap().x.to_bits(),
             original.x.to_bits()
         );
         assert_eq!(position.x.to_bits(), original.x.to_bits());

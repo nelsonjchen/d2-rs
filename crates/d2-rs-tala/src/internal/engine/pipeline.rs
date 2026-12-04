@@ -10329,9 +10329,7 @@ impl Pipeline {
                     if let Some(session) = owner_session.as_deref_mut() {
                         // compactionSchedule.run: skip a compaction known to
                         // change nothing.
-                        use crate::internal::compaction_schedule::{
-                            CompactionImage, CompactionKey,
-                        };
+                        use crate::internal::compaction_schedule::CompactionKey;
                         let key = CompactionKey::new(horizontal_compaction, factor, true);
                         if sized_compactions.known_no_op(
                             key,
@@ -10344,18 +10342,18 @@ impl Pipeline {
                                 )));
                             }
                         } else {
-                            let before =
-                                CompactionImage::capture(optimizer.graph(), Some(session.owner()));
+                            let before = sized_compactions
+                                .capture_before(optimizer.graph(), session.owner());
                             optimizer
                                 .compact_with_owner_nears(horizontal_compaction, factor, session)
                                 .map_err(|error| {
                                     crate::LayoutError::PlacementTransaction(error.to_string())
                                 })?;
-                            sized_compactions.record(
+                            sized_compactions.record_before(
                                 key,
                                 before,
                                 optimizer.graph(),
-                                Some(session.owner()),
+                                session.owner(),
                             );
                         }
                     } else {

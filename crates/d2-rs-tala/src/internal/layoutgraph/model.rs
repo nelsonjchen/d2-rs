@@ -2150,6 +2150,9 @@ pub(super) struct SubtreeMirror {
 #[derive(Clone, Debug)]
 pub(super) struct FlatScopePlacement {
     pub(super) graph: ArenaGraph,
+    /// The canonical members of the packed scope already have their final
+    /// geometry in the owner arena.
+    pub(super) uses_owner_root_geometry: bool,
     /// Whether the final source-container transaction committed an interior
     /// rotation. Go's temporary scope aliases the owner nodes, so the owner
     /// observes these coordinates before its subsequent container fit.
@@ -3225,14 +3228,16 @@ where
 /// Generations of the six sized projection caches, in field order.
 pub(super) type ProjectionGenerations = [u64; 6];
 
+pub(super) type ReconcileOwnerPosition = (NodeId, Option<(u64, u64)>);
+
 /// Inputs of a projection pass that left the caches at a fixpoint.
 #[derive(Debug, Default)]
 pub(super) struct ProjectionMemo {
     /// Recent `reconcile_projected_offsets_from_positions` fixpoints: the
-    /// cache generations, owner positions and child positions (as bits).
+    /// cache generations, consulted owner positions and child positions (as bits).
     pub(super) reconciled: Vec<(
         ProjectionGenerations,
-        Vec<Option<(u64, u64)>>,
+        Vec<ReconcileOwnerPosition>,
         Vec<(i64, Option<(u64, u64)>)>,
     )>,
     /// Recent `set_projected_cache_sizes` fixpoints: generations and updates.
@@ -3247,7 +3252,7 @@ pub(super) struct ProjectionMemo {
 #[derive(Debug, Default)]
 pub(super) struct ExternalReconcileState {
     pub(super) generations: ProjectionGenerations,
-    pub(super) owners: Vec<Option<(u64, u64)>>,
+    pub(super) owners: Vec<ReconcileOwnerPosition>,
     pub(super) children: Vec<(i64, Option<(u64, u64)>)>,
 }
 

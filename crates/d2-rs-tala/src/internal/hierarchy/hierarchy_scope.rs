@@ -4618,6 +4618,21 @@ impl Pipeline {
                 full.projected_transaction_nodes = Arc::default();
                 full.trace_container_children = Default::default();
                 full.owning_graph_node_count = 0;
+                full.source_orientation = SourceOrientationContext::default();
+                full.projected_clusters.clear();
+                let graph = Arc::make_mut(&mut full.graph);
+                graph.source_positions_by_tala.clear();
+                graph.source_parent_tala_by_tala.clear();
+                graph.source_edge_endpoints.clear();
+                graph.source_edge_endpoints_by_id.clear();
+                full.sized_projected_obstructions.clear();
+                full.sized_projected_obstruction_sets.clear();
+                for abduction in &mut full.sized_edge_abductions {
+                    abduction.obstructions_from_to.clear();
+                    abduction.obstructions_to_from.clear();
+                    abduction.obstruction_sets_from_to = Default::default();
+                    abduction.obstruction_sets_to_from = Default::default();
+                }
                 full
             });
             assert_eq!(
@@ -4910,10 +4925,12 @@ impl Pipeline {
             explicit_direction: scope
                 .and_then(|container| self.input.node(container)?.direction)
                 .or(self.input.explicit_direction.filter(|_| scope.is_none())),
-            source_positions_by_tala: self.graph.source_positions_by_tala.clone(),
-            source_parent_tala_by_tala: self.graph.source_parent_tala_by_tala.clone(),
             ..Graph::default()
         };
+        if !owner_frame_only && order_only.is_none() {
+            graph.source_positions_by_tala = self.graph.source_positions_by_tala.clone();
+            graph.source_parent_tala_by_tala = self.graph.source_parent_tala_by_tala.clone();
+        }
         let mut projected_edges = Vec::new();
         let mut detached_container_edges = Vec::<(EdgeId, NodeId)>::new();
         let mut collapsed_symmetry_edges = Vec::<(NodeId, NodeId, NodeId)>::new();
@@ -6346,6 +6363,12 @@ impl Pipeline {
                     obstruction_sets_from_to: OrderedObstructionInventory::default(),
                     obstruction_sets_to_from: OrderedObstructionInventory::default(),
                 });
+            }
+            // Before child recursion the scope only installs the canonical
+            // abduction pointers. Its scoring obstructions are read from the
+            // owner when the prepared frame is used after recursion.
+            if owner_frame_only {
+                continue;
             }
             // The temporary SplitSubgraphs graph has its own Graph.Nodes
             // slice, but Node.edgeLength still observes the parent graph's
@@ -8039,6 +8062,7 @@ impl Pipeline {
         }
         let projected_clusters: Vec<ProjectedCluster> = aggregate_by_owner
             .iter()
+            .filter(|_| !owner_frame_only)
             .filter_map(|(&owner, aggregate)| {
                 let PlacementAggregate::Cluster(cluster_index) = *aggregate else {
                     return None;
@@ -8139,50 +8163,49 @@ impl Pipeline {
         // adapter metadata attached to this new Graph so the next
         // ArenaGraph::from_input does not fall back to the projected carrier
         // endpoints.
-        graph.source_edge_endpoints = self.graph.source_edge_endpoints.clone();
         // Preserve the owning arena's reconstructed stable map. The adapter
         // input can have no graphjson map (measured graphs only carry the
         // endpoint vector), while the arena has already keyed that vector by
         // each edge's durable TALA identity before preprocessing reordered it.
-        graph.source_edge_endpoints_by_id = self.graph.source_edge_endpoints_by_id.clone();
+        if !owner_frame_only {
+            graph.source_edge_endpoints = self.graph.source_edge_endpoints.clone();
+            graph.source_edge_endpoints_by_id = self.graph.source_edge_endpoints_by_id.clone();
+        }
         // CombineSubgraphs starts with each active direct child and also adds
         // every descendant of that child to its returned graph. Keep the
         // complete source inventory here so the later source-orientation pass
         // sees the same node count as Go's combined graph, including tree and
         // aggregate members that are carried outside this projected arena.
         let mut source_tala_ids = BTreeSet::new();
-        source_tala_ids.extend(self.graph.nodes.iter().map(|node| node.tala_id));
-        source_tala_ids.extend(
-            self.graph
-                .transaction_external_containers
-                .iter()
-                .map(|node| node.tala_id),
-        );
-        source_tala_ids.extend(
-            self.graph
-                .transaction_external_container_children
-                .values()
-                .flatten()
-                .map(|node| node.tala_id),
-        );
-        source_tala_ids.extend(
-            self.graph
-                .transaction_external_aggregate_children
-                .values()
-                .flatten()
-                .map(|node| node.tala_id),
-        );
-        // CombineSubgraphs includes each active cluster vessel in its returned
-        // Graph.Nodes inventory even though the stable source arena keeps the
-        // member nodes as the cluster's identity carrier. Include that runtime
-        // node when reconstructing the source graph's node count.
-        source_tala_ids.extend(
-            self.graph
-                .clusters
-                .iter()
-                .filter(|cluster| self.graph.cluster_is_active(cluster))
-                .map(|cluster| cluster.vessel_tala_id),
-        );
+        if !owner_frame_only {
+            source_tala_ids.extend(
+                self.graph
+                    .nodes
+                    .iter()
+                    .chain(&self.graph.transaction_external_containers)
+                    .chain(
+                        self.graph
+                            .transaction_external_container_children
+                            .values()
+                            .flatten(),
+                    )
+                    .chain(
+                        self.graph
+                            .transaction_external_aggregate_children
+                            .values()
+                            .flatten(),
+                    )
+                    .map(|node| node.tala_id),
+            );
+            // CombineSubgraphs adds active vessels as well as ordinary nodes.
+            source_tala_ids.extend(
+                self.graph
+                    .clusters
+                    .iter()
+                    .filter(|cluster| self.graph.cluster_is_active(cluster))
+                    .map(|cluster| cluster.vessel_tala_id),
+            );
+        }
         let mut owning_graph_node_count = (!owner_frame_only)
             .then_some(scope)
             .flatten()
@@ -8312,7 +8335,9 @@ impl Pipeline {
                 }
             }
         }
-        let source_orientation = if let Some(root_id) = scope {
+        let source_orientation = if owner_frame_only {
+            SourceOrientationContext::default()
+        } else if let Some(root_id) = scope {
             let root = &self.graph.nodes[root_id.0 as usize];
             let (root_adjacency_edge_count, root_edges) =
                 self.graph.source_orientation_boundary_edge_context(root_id);
@@ -14556,6 +14581,9 @@ impl Pipeline {
         }
         Ok(FlatScopePlacement {
             graph: scope.graph,
+            uses_owner_root_geometry: !singleton_root
+                && owner_session.is_some()
+                && placement.source_orientation.root.is_none(),
             source_orientation_applied,
             next_rng_float,
             descendant_mirrors,

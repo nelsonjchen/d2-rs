@@ -412,12 +412,13 @@ impl ScoringView {
 }
 
 /// Sized sweeps can move descendants and can start after a non-candidate
-/// geometry change (swap, transpose, or fence sync). Keep only the points
-/// owned by the current movement journal. Stationary boxes are read once
-/// when their incident or obstruction rows are first reached.
+/// geometry change (swap, transpose, or fence sync). Read moved points from
+/// the owner and cache stationary boxes when their incident or obstruction
+/// rows are first reached.
 #[derive(Default)]
 pub(super) struct SizedScoringView {
     movers: Vec<SizedMover>,
+    #[cfg(feature = "diagnostic-traces")]
     positions: Vec<Option<Point>>,
     root_size: Size,
     has_shared_points: bool,
@@ -428,13 +429,21 @@ pub(super) struct SizedScoringView {
 struct SizedMover {
     node: NodeId,
     allocation: Option<usize>,
-    row: usize,
+    position: SizedMovingPosition,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SizedMovingPosition {
+    node: NodeId,
+    bound: bool,
+    #[cfg(feature = "diagnostic-traces")]
+    mirror_row: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum SizedScoringPosition {
     Fixed(Option<Point>),
-    Moving(usize),
+    Moving(SizedMovingPosition),
 }
 
 #[derive(Clone, Copy)]
@@ -447,47 +456,59 @@ impl SizedScoringView {
     pub(super) fn reset(
         &mut self,
         owner: &ArenaGraph,
-        movement: impl Iterator<Item = (NodeId, Option<Point>)>,
+        movement: impl Iterator<Item = (NodeId, Option<Point>, bool)>,
     ) {
         self.movers.clear();
-        self.positions.clear();
+        #[cfg(feature = "diagnostic-traces")]
+        {
+            self.positions.clear();
+            self.verify = crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE")
+                || crate::internal::trace_env_enabled("D2RS_VERIFY_SCORING_VIEW");
+        }
         self.has_shared_points = false;
-        for (node, position) in movement {
-            let allocation = owner.owner_bound_point_allocation(node);
-            let row = if let Some(allocation) = allocation {
+        for (node, _point, bound) in movement {
+            let allocation = bound
+                .then(|| owner.owner_bound_point_allocation(node))
+                .flatten();
+            let alias = allocation.and_then(|allocation| {
                 self.has_shared_points = true;
                 self.movers
                     .iter()
                     .find(|mover| mover.allocation == Some(allocation))
-                    .map_or(self.positions.len(), |mover| mover.row)
-            } else {
-                self.positions.len()
-            };
-            if row == self.positions.len() {
-                self.positions.push(position);
-            }
+                    .map(|mover| mover.position)
+            });
+            let position = alias.unwrap_or_else(|| SizedMovingPosition {
+                node,
+                bound,
+                #[cfg(feature = "diagnostic-traces")]
+                mirror_row: {
+                    let row = self.positions.len();
+                    if self.verify {
+                        self.positions.push(_point);
+                    }
+                    row
+                },
+            });
             self.movers.push(SizedMover {
                 node,
                 allocation,
-                row,
+                position,
             });
         }
         self.root_size = owner.nodes[self.movers[0].node.0 as usize].rect.size;
         #[cfg(feature = "diagnostic-traces")]
-        {
-            self.verify = crate::internal::trace_env_enabled("D2RS_VERIFY_SCORING_VIEW");
-            self.verify_positions(owner);
+        self.verify_positions(owner);
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    pub(super) fn set_position(&mut self, index: usize, point: Option<Point>) {
+        if self.verify {
+            self.positions[self.movers[index].position.mirror_row] = point;
         }
     }
 
-    pub(super) fn set_position(&mut self, index: usize, point: Option<Point>) {
-        self.positions[self.movers[index].row] = point;
-    }
-
-    pub(super) fn root_position(&self) -> Option<Point> {
-        // The movement journal captures the root first, so even an alias
-        // written by a descendant updates the root in row zero.
-        self.positions[0]
+    pub(super) fn root_position(&self, owner: &ArenaGraph) -> Option<Point> {
+        self.position(owner, SizedScoringPosition::Moving(self.movers[0].position))
     }
 
     pub(super) fn root_size(&self) -> Size {
@@ -495,12 +516,14 @@ impl SizedScoringView {
     }
 
     #[cfg(feature = "diagnostic-traces")]
-    pub(super) fn verify_candidate(&self, owner: &ArenaGraph, root: NodeId) {
+    pub(super) fn verify_candidate(
+        &self,
+        owner: &ArenaGraph,
+        root: NodeId,
+        position: Option<Point>,
+    ) {
         if self.verify {
-            assert_eq!(
-                point_bits(self.root_position()),
-                point_bits(owner.position(root))
-            );
+            assert_eq!(point_bits(position), point_bits(owner.position(root)));
             let size = owner.nodes[root.0 as usize].rect.size;
             assert_eq!(self.root_size.width.to_bits(), size.width.to_bits());
             assert_eq!(self.root_size.height.to_bits(), size.height.to_bits());
@@ -523,15 +546,34 @@ impl SizedScoringView {
             mover.node == node || (allocation.is_some() && allocation == mover.allocation)
         });
         let position = mover.map_or(SizedScoringPosition::Fixed(position), |mover| {
-            SizedScoringPosition::Moving(mover.row)
+            SizedScoringPosition::Moving(mover.position)
         });
         Ok(SizedScoringBox { position, size })
     }
 
-    pub(super) fn position(&self, position: SizedScoringPosition) -> Option<Point> {
+    #[inline]
+    pub(super) fn position(
+        &self,
+        owner: &ArenaGraph,
+        position: SizedScoringPosition,
+    ) -> Option<Point> {
         match position {
             SizedScoringPosition::Fixed(point) => point,
-            SizedScoringPosition::Moving(row) => self.positions[row],
+            SizedScoringPosition::Moving(mover) => {
+                let live = if mover.bound {
+                    owner.position(mover.node)
+                } else {
+                    owner.nodes[mover.node.0 as usize].position
+                };
+                #[cfg(feature = "diagnostic-traces")]
+                if self.verify {
+                    assert_eq!(
+                        point_bits(live),
+                        point_bits(self.positions[mover.mirror_row])
+                    );
+                }
+                live
+            }
         }
     }
 
@@ -550,7 +592,7 @@ impl SizedScoringView {
         if self.verify {
             let (position, size) = frame.position_and_size(node).unwrap();
             assert_eq!(
-                point_bits(self.position(geometry.position)),
+                point_bits(self.position(frame.owner(), geometry.position)),
                 point_bits(position),
                 "sized scoring view TopLeft for {node:?}",
             );
@@ -567,7 +609,7 @@ impl SizedScoringView {
         }
         for mover in &self.movers {
             assert_eq!(
-                point_bits(self.positions[mover.row]),
+                point_bits(self.positions[mover.position.mirror_row]),
                 point_bits(owner.position(mover.node)),
                 "sized scoring view journal TopLeft for {:?}",
                 mover.node,

@@ -12,7 +12,7 @@
 use super::model::eager_projected_transaction_nodes;
 use super::model::{
     ProjectedTransactionEdge, ProjectedTransactionNode, ProjectedTransactionState,
-    retain_projected_transaction_nodes,
+    ReconcileOwnerPosition, retain_projected_transaction_nodes,
 };
 use super::scoring_context::{ScoreContext, score_entry, score_interval, score_poll};
 use super::*;
@@ -1326,8 +1326,8 @@ impl ArenaGraph {
                 owner.position, direct, aggregate
             );
         }
-        self.reconcile_projected_offsets_from_positions(&positions);
-        self.record_external_reconcile();
+        let memo_entry = self.reconcile_projected_offsets_from_positions(&positions);
+        self.record_external_reconcile(memo_entry);
     }
 
     /// Child positions of the external carriers: direct container children,
@@ -1382,15 +1382,17 @@ impl ArenaGraph {
             && last.children.iter().copied().eq(self.external_child_bits())
     }
 
-    fn reconcile_owner_positions_match(&self, owners: &[Option<(u64, u64)>]) -> bool {
-        owners.len() == self.nodes.len()
-            && owners
-                .iter()
-                .zip(&self.nodes)
-                .all(|(bits, node)| *bits == node.position.map(point_bits))
+    fn reconcile_owner_positions_match(&self, owners: &[ReconcileOwnerPosition]) -> bool {
+        owners.iter().all(|&(owner, bits)| {
+            self.nodes
+                .get(owner.0 as usize)
+                .and_then(|node| node.position)
+                .map(point_bits)
+                == bits
+        })
     }
 
-    fn record_external_reconcile(&mut self) {
+    fn record_external_reconcile(&mut self, memo_entry: Option<usize>) {
         let generations = self.projection_generations();
         let mut state = self
             .projection_memo
@@ -1399,9 +1401,11 @@ impl ArenaGraph {
             .unwrap_or_default();
         state.generations = generations;
         state.owners.clear();
-        state
-            .owners
-            .extend(self.nodes.iter().map(|node| node.position.map(point_bits)));
+        if let Some(entry) = memo_entry {
+            state
+                .owners
+                .extend_from_slice(&self.projection_memo.reconciled[entry].1);
+        }
         state.children.clear();
         state.children.extend(self.external_child_bits());
         self.projection_memo.last_external = Some(state);
@@ -1495,28 +1499,31 @@ impl ArenaGraph {
     fn reconcile_projected_offsets_from_positions(
         &mut self,
         positions: &IdHashMap<i64, Option<Point>>,
-    ) {
+    ) -> Option<usize> {
         if positions.is_empty() || !self.has_sized_projections() {
-            return;
+            return None;
         }
         let generations = self.projection_generations();
-        let memo_hit = !crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE")
-            && self.projection_memo.reconciled.iter().rev().any(
+        let memo_entry = if crate::internal::trace_env_enabled("TALA_TRACE_PROJECTED_RECONCILE") {
+            None
+        } else {
+            self.projection_memo.reconciled.iter().rposition(
                 |(recorded_generations, recorded_owners, recorded_positions)| {
                     *recorded_generations == generations
                         && Self::reconcile_child_positions_match(recorded_positions, positions)
                         && self.reconcile_owner_positions_match(recorded_owners)
                 },
-            );
-        if memo_hit && !verify_external_reconcile() {
-            return;
+            )
+        };
+        if memo_entry.is_some() && !verify_external_reconcile() {
+            return memo_entry;
         }
-        self.reconcile_projected_offsets_from_positions_impl(
+        Some(self.reconcile_projected_offsets_from_positions_impl(
             positions,
             None,
             generations,
-            memo_hit,
-        );
+            memo_entry.is_some(),
+        ))
     }
 
     fn reconcile_child_positions_match(
@@ -1537,7 +1544,7 @@ impl ArenaGraph {
         ordered_vessel: Option<i64>,
         generations: ProjectionGenerations,
         memo_hit: bool,
-    ) {
+    ) -> usize {
         // Projections retain stable arena IDs. Borrow the owner nodes while
         // updating the separate caches, as Go reads the retained node pointers.
         let nodes = &self.nodes;
@@ -1550,102 +1557,121 @@ impl ArenaGraph {
         // A child outside this summary has no live position here, so no
         // projection of it can change (exact: absent bits mean absent keys).
         let positions_bloom = super::model::projection_positions_bloom(positions);
-        let offset_for_owner = |owner: NodeId, child: Point| {
-            let index = owner.0 as usize;
-            let offset = nodes
-                .get(index)
-                .and_then(|node| node.position)
-                .map(|owner| Point {
+        // Only an owner consulted for a positioned child can affect this
+        // pass. Include nil owners so later placement invalidates the memo.
+        let mut owner_positions = Vec::new();
+        let offset_for_owner =
+            |owner: NodeId, child: Point, owner_positions: &mut Vec<ReconcileOwnerPosition>| {
+                let index = owner.0 as usize;
+                let position = nodes.get(index).and_then(|node| node.position);
+                if owner_positions
+                    .last()
+                    .is_none_or(|&(last, _)| last != owner)
+                {
+                    owner_positions.push((owner, position.map(point_bits)));
+                }
+                let offset = position.map(|owner| Point {
                     x: child.x - owner.x,
                     y: child.y - owner.y,
                 });
-            #[cfg(feature = "diagnostic-traces")]
-            if let Some(eager) = &eager_owner_positions {
-                let expected = eager.get(index).copied().flatten().map(|owner| Point {
-                    x: child.x - owner.x,
-                    y: child.y - owner.y,
-                });
-                assert_eq!(offset.map(point_bits), expected.map(point_bits));
-            }
-            offset
-        };
-        let reconcile = |projected: &mut ProjectedAdjacent| {
-            if !trace_reconcile
-                && !super::model::projection_bloom_may_contain(positions_bloom, projected.tala_id)
-            {
                 #[cfg(feature = "diagnostic-traces")]
-                if verify_external_reconcile() {
-                    assert!(
-                        positions
-                            .get(&projected.tala_id)
-                            .copied()
-                            .flatten()
-                            .is_none(),
-                        "projection summary skipped a child with a live position"
+                if let Some(eager) = &eager_owner_positions {
+                    let expected = eager.get(index).copied().flatten().map(|owner| Point {
+                        x: child.x - owner.x,
+                        y: child.y - owner.y,
+                    });
+                    assert_eq!(offset.map(point_bits), expected.map(point_bits));
+                }
+                offset
+            };
+        let reconcile =
+            |projected: &mut ProjectedAdjacent,
+             owner_positions: &mut Vec<ReconcileOwnerPosition>| {
+                if !trace_reconcile
+                    && !super::model::projection_bloom_may_contain(
+                        positions_bloom,
+                        projected.tala_id,
+                    )
+                {
+                    #[cfg(feature = "diagnostic-traces")]
+                    if verify_external_reconcile() {
+                        assert!(
+                            positions
+                                .get(&projected.tala_id)
+                                .copied()
+                                .flatten()
+                                .is_none(),
+                            "projection summary skipped a child with a live position"
+                        );
+                    }
+                    return;
+                }
+                let Some(child_position) = positions.get(&projected.tala_id).copied().flatten()
+                else {
+                    return;
+                };
+                let Some(offset) =
+                    offset_for_owner(projected.owner, child_position, owner_positions)
+                else {
+                    return;
+                };
+                if point_bits(offset) != point_bits(projected.offset) {
+                    changed.set(true);
+                }
+                projected.offset = offset;
+                if trace_reconcile
+                    && (crate::internal::trace_env_value("TALA_TRACE_PROJECTED_RECONCILE")
+                        .as_deref()
+                        == Some("all")
+                        || crate::internal::trace_env_value("TALA_TRACE_PROJECTED_RECONCILE")
+                            .and_then(|target| target.parse::<i64>().ok())
+                            == Some(projected.tala_id))
+                {
+                    let owner = &nodes[projected.owner.0 as usize];
+                    let owner_position = owner.position.unwrap();
+                    eprintln!(
+                        "PROJECTED_RECONCILE_RUST child={} owner={} child_pos={},{} owner_pos={},{} offset={},{}",
+                        projected.tala_id,
+                        owner.tala_id,
+                        child_position.x,
+                        child_position.y,
+                        owner_position.x,
+                        owner_position.y,
+                        projected.offset.x,
+                        projected.offset.y
                     );
                 }
-                return;
-            }
-            let Some(child_position) = positions.get(&projected.tala_id).copied().flatten() else {
-                return;
             };
-            let Some(offset) = offset_for_owner(projected.owner, child_position) else {
-                return;
-            };
-            if point_bits(offset) != point_bits(projected.offset) {
-                changed.set(true);
-            }
-            projected.offset = offset;
-            if trace_reconcile
-                && (crate::internal::trace_env_value("TALA_TRACE_PROJECTED_RECONCILE").as_deref()
-                    == Some("all")
-                    || crate::internal::trace_env_value("TALA_TRACE_PROJECTED_RECONCILE")
-                        .and_then(|target| target.parse::<i64>().ok())
-                        == Some(projected.tala_id))
-            {
-                let owner = &nodes[projected.owner.0 as usize];
-                let owner_position = owner.position.unwrap();
-                eprintln!(
-                    "PROJECTED_RECONCILE_RUST child={} owner={} child_pos={},{} owner_pos={},{} offset={},{}",
-                    projected.tala_id,
-                    owner.tala_id,
-                    child_position.x,
-                    child_position.y,
-                    owner_position.x,
-                    owner_position.y,
-                    projected.offset.x,
-                    projected.offset.y
-                );
-            }
-        };
         for projected in self.sized_adjacent_overrides.values_mut() {
-            reconcile(projected);
+            reconcile(projected, &mut owner_positions);
         }
         // A known nil TopLeft differs from an absent lookup entry. Retained
         // originals observe later child placement and rollback on the same
         // identity; only actual child/owner positions create an offset.
-        let reconcile_original = |original: &mut AbductedNodeRef| {
-            let Some(position) = positions.get(&original.tala_id) else {
-                return;
+        let reconcile_original =
+            |original: &mut AbductedNodeRef, owner_positions: &mut Vec<ReconcileOwnerPosition>| {
+                let Some(position) = positions.get(&original.tala_id) else {
+                    return;
+                };
+                let offset = position
+                    .and_then(|child| offset_for_owner(original.owner?, child, owner_positions));
+                if offset.map(point_bits) != original.offset.map(point_bits) {
+                    changed.set(true);
+                }
+                original.offset = offset;
             };
-            let offset = position.and_then(|child| offset_for_owner(original.owner?, child));
-            if offset.map(point_bits) != original.offset.map(point_bits) {
-                changed.set(true);
-            }
-            original.offset = offset;
-        };
         for abduction in &mut self.sized_edge_abductions {
             if let Some(original) = &mut abduction.originally_from {
-                reconcile_original(original);
+                reconcile_original(original, &mut owner_positions);
             }
             if let Some(original) = &mut abduction.originally_to {
-                reconcile_original(original);
+                reconcile_original(original, &mut owner_positions);
             }
             for neighbor in &mut abduction.originally_from_table_neighbors {
-                reconcile(&mut neighbor.other);
+                reconcile(&mut neighbor.other, &mut owner_positions);
             }
             for neighbor in &mut abduction.originally_to_table_neighbors {
-                reconcile(&mut neighbor.other);
+                reconcile(&mut neighbor.other, &mut owner_positions);
             }
         }
         for projected in self
@@ -1653,11 +1679,11 @@ impl ArenaGraph {
             .values_mut()
             .flatten()
         {
-            reconcile(projected);
+            reconcile(projected, &mut owner_positions);
         }
         for geometry in self.sized_cluster_distance_boxes.values_mut() {
             for projected in &mut geometry.external_connected {
-                reconcile(projected);
+                reconcile(projected, &mut owner_positions);
             }
         }
         #[cfg(feature = "diagnostic-traces")]
@@ -1666,7 +1692,7 @@ impl ArenaGraph {
                 &mut self.sized_edge_abductions,
                 &mut self.sized_projected_obstructions,
                 &mut self.sized_projected_obstruction_sets,
-                reconcile,
+                |projected| reconcile(projected, &mut owner_positions),
             );
         }
         if verify_external_reconcile() {
@@ -1695,21 +1721,27 @@ impl ArenaGraph {
                 .collect(),
         };
         let generations = self.projection_generations();
-        let owner_bits = self
-            .nodes
-            .iter()
-            .map(|node| node.position.map(point_bits))
-            .collect::<Vec<_>>();
+        owner_positions.sort_unstable_by_key(|&(owner, _)| owner);
+        owner_positions.dedup_by_key(|&mut (owner, _)| owner);
         #[cfg(feature = "diagnostic-traces")]
         if let Some(eager) = eager_owner_positions {
-            let expected = eager.into_iter().map(|position| position.map(point_bits));
-            assert!(owner_bits.iter().copied().eq(expected));
+            for &(owner, bits) in &owner_positions {
+                assert_eq!(
+                    bits,
+                    eager
+                        .get(owner.0 as usize)
+                        .copied()
+                        .flatten()
+                        .map(point_bits)
+                );
+            }
         }
         let memo = &mut self.projection_memo.reconciled;
         if memo.len() == PROJECTION_MEMO_ENTRIES {
             memo.remove(0);
         }
-        memo.push((generations, owner_bits, recorded_positions));
+        memo.push((generations, owner_positions, recorded_positions));
+        memo.len() - 1
     }
 
     /// Generation stamps of the six sized projection caches.
@@ -4320,6 +4352,44 @@ impl ArenaGraph {
         } else {
             self.active_descendants(node)
         };
+        let tala_id = self.nodes[node.0 as usize].tala_id;
+        // With no descendant or vessel to expand, the receiver is the entire
+        // move. Retained copies can still alias its point and need the update.
+        if active_descendants.is_empty()
+            && self
+                .transaction_external_container_children
+                .get(&tala_id)
+                .is_none_or(Vec::is_empty)
+            && self
+                .transaction_external_aggregate_children
+                .get(&tala_id)
+                .is_none_or(Vec::is_empty)
+            && self
+                .clusters
+                .iter()
+                .all(|cluster| cluster.vessel_tala_id != tala_id)
+            && self
+                .sequences
+                .iter()
+                .all(|sequence| sequence.vessel_tala_id != tala_id)
+            && !trace_projection
+            && crate::internal::trace_env_value("TALA_TRACE_MOVE_CONTAINS").is_none()
+            && crate::internal::trace_env_value("TALA_TRACE_MOVE_CHILD").is_none()
+        {
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_TRANSLATE_CLOSURE") {
+                let moved = IdHashSet::from_iter([node]);
+                let moved_tala_ids = IdHashSet::from_iter([tala_id]);
+                self.verify_translate_closure(
+                    (moved.clone(), moved_tala_ids.clone()),
+                    &IdHashSet::default(),
+                    (&moved, &moved_tala_ids, &IdHashSet::default()),
+                );
+            }
+            self.translate_subtree_projections(|id| id == tala_id, delta);
+            self.translate_subtree_node(node, delta);
+            return;
+        }
         // These are stable owner nodes standing in for aggregate vessels in
         // an ordinary container's recovered Containers traversal. Keep the
         // distinction from `node` itself: optimizer operations may move one
@@ -4559,44 +4629,7 @@ impl ArenaGraph {
             Some(list) => list.contains(&tala_id),
             None => moved_tala_ids.contains(&tala_id),
         };
-        for children in self.transaction_external_container_children.values_mut() {
-            for child in children {
-                if is_moved(child.tala_id)
-                    && let Some(position) = child.position.as_mut()
-                {
-                    self.trial_geometry_writes.external_container_children = true;
-                    position.x += delta.x;
-                    position.y += delta.y;
-                    child.rect.origin = *position;
-                }
-            }
-        }
-        for children in self.transaction_external_aggregate_children.values_mut() {
-            for child in children {
-                if is_moved(child.tala_id)
-                    && let Some(position) = child.position.as_mut()
-                {
-                    self.trial_geometry_writes.external_aggregate_children = true;
-                    position.x += delta.x;
-                    position.y += delta.y;
-                    child.rect.origin = *position;
-                }
-            }
-        }
-        // Graph.Containers and Graph.Nodes hold the same Go *Node pointers.
-        // Keep the flattened external container carrier in that same move
-        // set; otherwise a later refit reads an old container origin while
-        // its projected child aliases have already translated.
-        for container in &mut self.transaction_external_containers {
-            if is_moved(container.tala_id)
-                && let Some(position) = container.position.as_mut()
-            {
-                self.trial_geometry_writes.external_containers = true;
-                position.x += delta.x;
-                position.y += delta.y;
-                container.rect.origin = *position;
-            }
-        }
+        self.translate_subtree_projections(is_moved, delta);
         for (&cluster_index, position) in &mut self.pending_cluster_vessel_positions {
             if moved_cluster_vessels.contains(&cluster_index) {
                 self.trial_geometry_writes.pending_vessel_positions = true;
@@ -4614,13 +4647,7 @@ impl ArenaGraph {
                     self.position(moved)
                 );
             }
-            // Node.translate mutates the actual TopLeft allocation. A bound
-            // vessel can retain an older inline point after placement; moving
-            // only that copy leaves transaction validation at its old origin.
-            if self.position(moved).is_some() {
-                self.record_trial_node_translation(moved);
-                self.translate_owner_point(moved, delta.x, delta.y);
-            }
+            self.translate_subtree_node(moved, delta);
         }
         if let Some(target) = trace_move_child {
             eprintln!(
@@ -4673,6 +4700,58 @@ impl ArenaGraph {
                     ))
                     .collect::<Vec<_>>()
             );
+        }
+    }
+
+    fn translate_subtree_projections(&mut self, is_moved: impl Fn(i64) -> bool, delta: Point) {
+        let translate = |node: &mut ArenaNode, written: &mut bool| {
+            if is_moved(node.tala_id)
+                && let Some(position) = node.position.as_mut()
+            {
+                *written = true;
+                position.x += delta.x;
+                position.y += delta.y;
+                node.rect.origin = *position;
+            }
+        };
+        for child in self
+            .transaction_external_container_children
+            .values_mut()
+            .flatten()
+        {
+            translate(
+                child,
+                &mut self.trial_geometry_writes.external_container_children,
+            );
+        }
+        for child in self
+            .transaction_external_aggregate_children
+            .values_mut()
+            .flatten()
+        {
+            translate(
+                child,
+                &mut self.trial_geometry_writes.external_aggregate_children,
+            );
+        }
+        // Graph.Containers and Graph.Nodes hold the same Go *Node pointers.
+        // Move the external container carriers along with the child aliases.
+        for container in &mut self.transaction_external_containers {
+            translate(
+                container,
+                &mut self.trial_geometry_writes.external_containers,
+            );
+        }
+    }
+
+    #[inline]
+    fn translate_subtree_node(&mut self, node: NodeId, delta: Point) {
+        // Node.translate mutates the actual TopLeft allocation. A bound
+        // vessel can retain an older inline point after placement; moving
+        // only that copy leaves transaction validation at its old origin.
+        if self.position(node).is_some() {
+            self.record_trial_node_translation(node);
+            self.translate_owner_point(node, delta.x, delta.y);
         }
     }
 
@@ -11973,6 +12052,51 @@ mod routing_cost_owner_tests {
 }
 
 #[cfg(test)]
+mod subtree_translation_tests {
+    use super::*;
+
+    #[test]
+    fn moving_one_node_translates_all_positioned_aliases() {
+        let mut input = Graph::default();
+        let node = input.add_node(crate::Node::new("leaf", Size::default()));
+        let mut graph = ArenaGraph::from_input(&input);
+        let start = Point { x: 2.0, y: 3.0 };
+        graph.set_position(node, start);
+        let alias = graph.nodes[node.0 as usize].clone();
+        let mut unpositioned_alias = alias.clone();
+        unpositioned_alias.position = None;
+        let ordinary_parent = alias.tala_id + 1;
+        let aggregate_parent = alias.tala_id + 2;
+        graph.transaction_external_containers.push(alias.clone());
+        graph
+            .transaction_external_container_children
+            .insert(ordinary_parent, vec![alias.clone(), unpositioned_alias]);
+        graph
+            .transaction_external_aggregate_children
+            .insert(aggregate_parent, vec![alias]);
+
+        graph.translate_node_with_children(node, Point { x: 5.0, y: -7.0 });
+
+        let expected = Point { x: 7.0, y: -4.0 };
+        assert_eq!(graph.position(node), Some(expected));
+        let children = &graph.transaction_external_container_children[&ordinary_parent];
+        for alias in [
+            &children[0],
+            &graph.transaction_external_aggregate_children[&aggregate_parent][0],
+            &graph.transaction_external_containers[0],
+        ] {
+            assert_eq!(alias.position, Some(expected));
+            assert_eq!(alias.rect.origin, expected);
+        }
+        assert_eq!(children[1].position, None);
+        assert_eq!(children[1].rect.origin, start);
+        assert!(graph.trial_geometry_writes.external_container_children);
+        assert!(graph.trial_geometry_writes.external_aggregate_children);
+        assert!(graph.trial_geometry_writes.external_containers);
+    }
+}
+
+#[cfg(test)]
 mod abducted_geometry_tests {
     use super::*;
 
@@ -12086,6 +12210,26 @@ mod abducted_geometry_tests {
                 .is_none()
         );
         assert!(arena.position(owner).is_none());
+
+        let owner_tala_id = arena.nodes[owner.0 as usize].tala_id;
+        let external_child = arena.nodes[child.0 as usize].clone();
+        arena
+            .transaction_external_container_children
+            .insert(owner_tala_id, vec![external_child]);
+        arena.reconcile_projected_offsets_after_rollback();
+        assert_eq!(
+            arena.projection_memo.last_external.as_ref().unwrap().owners,
+            [(owner, None)]
+        );
+        arena.set_position(child, Point { x: 150.0, y: 160.0 });
+        assert!(arena.external_reconcile_unchanged());
+        arena.set_position(owner, Point { x: 80.0, y: 80.0 });
+        assert!(!arena.external_reconcile_unchanged());
+        arena.reconcile_projected_offsets_after_rollback();
+        assert_eq!(
+            arena.sized_edge_abductions[0].originally_to.unwrap().offset,
+            Some(Point { x: 20.0, y: 30.0 })
+        );
 
         // An owner change between signed zeros can change an offset's bits
         // even though the coordinates compare equal.

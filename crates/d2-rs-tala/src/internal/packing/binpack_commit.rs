@@ -44,6 +44,19 @@ impl CommitState {
             ordered: Default::default(),
         }
     }
+    pub(in crate::internal) fn recapture(&mut self, graph: &ArenaGraph) {
+        self.order.clear();
+        self.order.extend(primary_nodes(graph));
+        self.geometry.clear();
+        self.geometry.reserve(self.order.len());
+        self.has_fixed = false;
+        self.ordered.take();
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
+            assert_eq!(self.order, primary(graph));
+            assert!(self.geometry.is_empty() && !self.has_fixed && self.ordered.get().is_none());
+        }
+    }
     pub(in crate::internal) fn record_geometry(
         &mut self,
         graph: &ArenaGraph,
@@ -81,11 +94,13 @@ impl CommitState {
     }
 }
 fn primary(graph: &ArenaGraph) -> Vec<PackingNodeRef> {
+    primary_nodes(graph).collect()
+}
+fn primary_nodes(graph: &ArenaGraph) -> impl ExactSizeIterator<Item = PackingNodeRef> + '_ {
     graph
         .node_order
         .iter()
         .map(|&n| graph.packing_effective_node(n))
-        .collect()
 }
 fn physical(node: PackingNodeRef) -> Option<NodeId> {
     if let PackingNodeRef::Node(n) = node {

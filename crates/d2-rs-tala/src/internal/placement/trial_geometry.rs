@@ -489,21 +489,132 @@ impl ArenaGraph {
         }
     }
 
-    /// Build a new immutable checkpoint while the source traversal charges it.
-    /// Errors discard the partial snapshot; the caller owns prior-state rollback.
-    pub(super) fn trial_geometry_snapshot_with_guard(
+    fn recapture_trial_geometry_adapter(&self, snapshot: &mut TrialGeometrySnapshot) {
+        snapshot.commit_state.recapture(self);
+        snapshot.commit_recorded = true;
+        snapshot.members = self
+            .geometry_members_snapshot(super::shared_topology::OwnerGraphId(0))
+            .ok();
+        snapshot.legacy_node_order.clone_from(&self.node_order);
+        snapshot.tree_orientations.clear();
+        snapshot.nodes.clear();
+        snapshot.owner_points.clear();
+        snapshot.cluster_policies.clear();
+        snapshot
+            .cluster_policies
+            .extend(self.clusters.iter().map(|cluster| {
+                (
+                    cluster.arrangement,
+                    cluster.desired_arrangement,
+                    cluster.padding,
+                )
+            }));
+        snapshot.owner_cluster_policies.clear();
+        snapshot
+            .cluster_vessel_sizes
+            .clone_from(&self.cluster_vessel_sizes);
+        snapshot.transaction_external_containers.clear();
+        snapshot.transaction_external_containers.extend(
+            self.transaction_external_containers
+                .iter()
+                .map(TrialNodeGeometry::capture),
+        );
+        snapshot
+            .transaction_external_container_children
+            .capture(&self.transaction_external_container_children);
+        snapshot
+            .transaction_external_aggregate_children
+            .capture(&self.transaction_external_aggregate_children);
+        snapshot
+            .sized_adjacent_overrides
+            .clone_from(&self.sized_adjacent_overrides);
+        snapshot
+            .sized_cluster_distance_boxes
+            .clone_from(&self.sized_cluster_distance_boxes);
+        snapshot
+            .sized_edge_abductions
+            .clone_from(&self.sized_edge_abductions);
+        snapshot.sized_edge_abductions_present = self.sized_edge_abductions_present;
+        snapshot
+            .sized_projected_obstructions
+            .clone_from(&self.sized_projected_obstructions);
+        snapshot
+            .sized_projected_obstruction_sets
+            .clone_from(&self.sized_projected_obstruction_sets);
+        snapshot
+            .sized_collapsed_symmetry_neighbors
+            .clone_from(&self.sized_collapsed_symmetry_neighbors);
+        snapshot
+            .pending_cluster_vessel_positions
+            .clone_from(&self.pending_cluster_vessel_positions);
+
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
+            let fresh = self.trial_geometry_adapter_snapshot(true);
+            assert_eq!(snapshot.legacy_node_order, fresh.legacy_node_order);
+            assert!(match (&snapshot.members, &fresh.members) {
+                (Some(saved), Some(fresh)) => saved.same_state(fresh),
+                (None, None) => true,
+                _ => false,
+            });
+            assert!(snapshot.nodes.is_empty() && snapshot.owner_points.is_empty());
+            assert!(
+                snapshot.tree_orientations.is_empty() && snapshot.owner_cluster_policies.is_empty()
+            );
+            assert!(
+                snapshot
+                    .cluster_policies
+                    .iter()
+                    .zip(&fresh.cluster_policies)
+                    .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && same_f64(a.2, b.2))
+            );
+            assert_eq!(
+                snapshot.cluster_policies.len(),
+                fresh.cluster_policies.len()
+            );
+            assert!(same_vessel_sizes(
+                &snapshot.cluster_vessel_sizes,
+                &fresh.cluster_vessel_sizes
+            ));
+            assert!(same_vessel_positions(
+                &snapshot.pending_cluster_vessel_positions,
+                &fresh.pending_cluster_vessel_positions
+            ));
+            assert!(same_geometry_list(
+                &snapshot.transaction_external_containers,
+                &fresh.transaction_external_containers
+            ));
+            crate::internal::call_counts::count!(TrialCheckpointReuseVerified);
+        }
+    }
+
+    /// Capture into private storage while the source traversal charges it.
+    /// The image can be partial on error. The caller owns prior-state rollback.
+    pub(super) fn capture_trial_geometry_with_guard(
         &self,
         guard: &mut limits::WorkGuard<'_>,
-    ) -> Result<TrialGeometrySnapshot, limits::Error> {
+        captured: &mut Option<Arc<TrialGeometrySnapshot>>,
+    ) -> Result<(), limits::Error> {
         use super::gap_transaction_work::{GeometryCaptureEvent, GeometrySnapshotObject};
-        let mut captured: Option<TrialGeometrySnapshot> = None;
-        self.geometry_transaction_capture_walk(guard, &mut |graph, event| {
+        let mut storage = captured.take();
+        let mut snapshot = storage
+            .as_mut()
+            .map(|image| Arc::get_mut(image).expect("geometry capture storage is private"));
+        let mut fresh = None;
+        let result = self.geometry_transaction_capture_walk(guard, &mut |graph, event| {
             if let GeometryCaptureEvent::Begin = event {
                 // originalNodesRef and its visible copy precede the first poll.
-                captured = Some(graph.trial_geometry_adapter_snapshot(true));
+                if let Some(snapshot) = snapshot.as_deref_mut() {
+                    graph.recapture_trial_geometry_adapter(snapshot);
+                } else {
+                    fresh = Some(graph.trial_geometry_adapter_snapshot(true));
+                }
                 return;
             }
-            let snapshot = captured.as_mut().expect("capture begins after preflight");
+            let snapshot = snapshot
+                .as_deref_mut()
+                .or(fresh.as_mut())
+                .expect("capture begins after preflight");
             if let GeometryCaptureEvent::Node(object) = event {
                 use super::binpack_traversal::PackingNodeRef;
                 let node = match object {
@@ -548,8 +659,9 @@ impl ArenaGraph {
                 GeometryCaptureEvent::Begin => unreachable!(),
                 GeometryCaptureEvent::End => {}
             }
-        })?;
-        Ok(captured.expect("successful geometry capture begins"))
+        });
+        *captured = storage.or_else(|| fresh.map(Arc::new));
+        result
     }
 
     /// A cluster optimization transaction changes geometry on existing source
@@ -1387,11 +1499,13 @@ mod tests {
         let before = graph.geometry_fingerprint();
         let checkpoint = graph.trial_geometry_rollback_snapshot();
         let checked = super::super::gap_guard::with_background_work(|work| {
-            graph.trial_geometry_snapshot_with_guard(work.guard)
+            let mut captured = None;
+            graph.capture_trial_geometry_with_guard(work.guard, &mut captured)?;
+            Ok(captured.unwrap())
         });
         assert_eq!(checked.nodes[0].0, untouched);
 
-        for (snapshot, x) in [(&checkpoint, 10.), (&checked, 80.)] {
+        for (snapshot, x) in [(&checkpoint, 10.), (&*checked, 80.)] {
             graph.begin_trial_geometry_writes();
             graph.translate_node_with_children(first, Point { x, y: 0. });
             graph.set_position(untouched, Point { x, y: 4. });

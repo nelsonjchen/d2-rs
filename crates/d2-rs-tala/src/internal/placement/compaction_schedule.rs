@@ -256,6 +256,7 @@ pub(super) struct CompactionImage {
 }
 
 impl CompactionImage {
+    #[cfg(feature = "diagnostic-traces")]
     pub(super) fn capture(level: &ArenaGraph, owner: Option<&ArenaGraph>) -> Self {
         let mut image = Self::default();
         image.recapture(level, owner);
@@ -298,15 +299,26 @@ pub(super) struct CompactionSchedule {
 }
 
 impl CompactionSchedule {
-    /// Reuse the previous capture or the image evicted by `record_before`, as Go's
-    /// compactionSchedule swaps its before image with the cached entry.
+    /// Reuse the previous capture or the image evicted by `record_before`, as in
+    /// Go's compactionSchedule.run (placement/compaction_schedule.go:90–111).
     pub(super) fn capture_before(
         &mut self,
         level: &ArenaGraph,
         owner: &ArenaGraph,
     ) -> CompactionImage {
-        let mut image = self.before.take().unwrap_or_default();
+        let previous = self.before.take();
+        #[cfg(feature = "diagnostic-traces")]
+        let reused = previous.is_some();
+        let mut image = previous.unwrap_or_default();
         image.recapture(level, Some(owner));
+        #[cfg(feature = "diagnostic-traces")]
+        if reused && crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            assert!(
+                image.matches(level, Some(owner)),
+                "reused compaction image differs from live state"
+            );
+            crate::internal::call_counts::count!(CompactionImageReuseVerified);
+        }
         image
     }
 
@@ -324,17 +336,7 @@ impl CompactionSchedule {
         image.matches(level, owner)
     }
 
-    /// Records the image captured by the caller if compaction left it unchanged.
-    pub(super) fn record(
-        &mut self,
-        key: CompactionKey,
-        before: CompactionImage,
-        level: &ArenaGraph,
-        owner: Option<&ArenaGraph>,
-    ) {
-        drop(self.record_image(key, before, level, owner));
-    }
-
+    /// Cache unchanged state or keep the image as scratch for the next capture.
     pub(super) fn record_before(
         &mut self,
         key: CompactionKey,
@@ -342,19 +344,9 @@ impl CompactionSchedule {
         level: &ArenaGraph,
         owner: &ArenaGraph,
     ) {
-        self.before = self.record_image(key, before, level, Some(owner));
-    }
-
-    /// Return the unused image or the previous image from the reused entry.
-    fn record_image(
-        &mut self,
-        key: CompactionKey,
-        before: CompactionImage,
-        level: &ArenaGraph,
-        owner: Option<&ArenaGraph>,
-    ) -> Option<CompactionImage> {
-        if !before.matches(level, owner) {
-            return Some(before);
+        if !before.matches(level, Some(owner)) {
+            self.before = Some(before);
+            return;
         }
         let slot = self
             .entries
@@ -365,8 +357,54 @@ impl CompactionSchedule {
                 self.next = (self.next + 1) % ENTRIES;
                 slot
             });
-        self.entries[slot]
+        self.before = self.entries[slot]
             .replace((key, before))
-            .map(|(_, image)| image)
+            .map(|(_, image)| image);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Graph, Node, Point, Size};
+
+    #[test]
+    fn sized_schedule_recaptures_changed_and_evicted_images() {
+        let mut input = Graph::default();
+        input.add_node(Node::new(
+            "node",
+            Size {
+                width: 30.,
+                height: 20.,
+            },
+        ));
+        let level = ArenaGraph::from_input(&input);
+        let mut owner = ArenaGraph::from_input(&input);
+        let node = NodeId(0);
+        owner.set_position(node, Point { x: -0.0, y: 4. });
+        let mut schedule = CompactionSchedule::default();
+        let key = CompactionKey::new(true, 1., true);
+
+        let before = schedule.capture_before(&level, &owner);
+        let allocation = before.level.nodes.as_ptr();
+        owner.set_position(node, Point { x: 0.0, y: 4. });
+        schedule.record_before(key, before, &level, &owner);
+        assert!(!schedule.known_no_op(key, &level, Some(&owner)));
+
+        let before = schedule.capture_before(&level, &owner);
+        assert_eq!(before.level.nodes.as_ptr(), allocation);
+        schedule.record_before(key, before, &level, &owner);
+        assert!(schedule.known_no_op(key, &level, Some(&owner)));
+
+        owner.set_position(node, Point { x: -0.0, y: 4. });
+        assert!(!schedule.known_no_op(key, &level, Some(&owner)));
+        let before = schedule.capture_before(&level, &owner);
+        schedule.record_before(key, before, &level, &owner);
+        assert!(schedule.known_no_op(key, &level, Some(&owner)));
+
+        owner.clear_position(node);
+        let before = schedule.capture_before(&level, &owner);
+        assert_eq!(before.level.nodes.as_ptr(), allocation);
+        assert!(before.matches(&level, Some(&owner)));
     }
 }

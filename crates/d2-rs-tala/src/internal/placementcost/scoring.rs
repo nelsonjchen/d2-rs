@@ -14,7 +14,9 @@ use super::edge_length_session::{
     record_unresolved_length_read, score_symmetry_unit,
 };
 use super::scoring_context::{ScoreContext, score_entry, score_interval, score_poll};
-use super::scoring_view::{ScoringView, SizedScoringBox, SizedScoringPosition, SizedScoringView};
+use super::scoring_view::{
+    ScoringView, SizedMovingPosition, SizedScoringBox, SizedScoringPosition, SizedScoringView,
+};
 use super::*;
 use crate::internal::limits;
 use std::borrow::Cow;
@@ -2098,7 +2100,10 @@ struct OwnerSweepObstacle {
 
 enum SweepObstacleGeometry {
     Fixed(RouteObstructionBox),
-    Moving { row: usize, size: Size },
+    Moving {
+        position: SizedMovingPosition,
+        size: Size,
+    },
 }
 
 struct ObstructionRoute {
@@ -2467,8 +2472,8 @@ impl OwnerSweepEdge {
                 }
                 let geometry = view.capture_box(frame, node)?;
                 let geometry = match geometry.position {
-                    SizedScoringPosition::Moving(row) => SweepObstacleGeometry::Moving {
-                        row,
+                    SizedScoringPosition::Moving(position) => SweepObstacleGeometry::Moving {
+                        position,
                         size: geometry.size,
                     },
                     SizedScoringPosition::Fixed(Some(position)) => SweepObstacleGeometry::Fixed(
@@ -6020,8 +6025,8 @@ impl ArenaGraph {
                         position: SizedScoringPosition::Fixed(Some(bounds.position)),
                         size: bounds.size,
                     },
-                    SweepObstacleGeometry::Moving { row, size } => SizedScoringBox {
-                        position: SizedScoringPosition::Moving(row),
+                    SweepObstacleGeometry::Moving { position, size } => SizedScoringBox {
+                        position: SizedScoringPosition::Moving(position),
                         size,
                     },
                 };
@@ -6053,8 +6058,10 @@ impl ArenaGraph {
             }
             let bounds = match obstacle.geometry {
                 SweepObstacleGeometry::Fixed(fixed) => fixed,
-                SweepObstacleGeometry::Moving { row, size } => {
-                    let Some(position) = view.position(SizedScoringPosition::Moving(row)) else {
+                SweepObstacleGeometry::Moving { position, size } => {
+                    let Some(position) =
+                        view.position(frame.owner(), SizedScoringPosition::Moving(position))
+                    else {
                         continue;
                     };
                     let live = RouteObstructionBox::new(position, size);
@@ -9449,7 +9456,7 @@ impl ArenaGraph {
                     let carrier_box = view
                         .capture_box(frame, carrier)
                         .map_err(owner_score_error)?;
-                    if view.position(carrier_box.position).is_none() {
+                    if view.position(frame.owner(), carrier_box.position).is_none() {
                         continue;
                     }
                     let (left, right) = route_replacements(frame, adjacent, edge_index)?;
@@ -9477,7 +9484,7 @@ impl ArenaGraph {
                     let carrier = frame.canonical_node(adjacent).unwrap();
                     assert_eq!((term.adjacent, term.carrier), (adjacent, carrier));
                     assert_eq!(
-                        view.position(term.carrier_position)
+                        view.position(frame.owner(), term.carrier_position)
                             .map(|p| (p.x.to_bits(), p.y.to_bits())),
                         frame
                             .position(carrier)
@@ -9568,14 +9575,14 @@ impl ArenaGraph {
                 )
             };
             let live_owner_box = |second: bool| -> Result<Option<(Point, Size)>, limits::Error> {
-                if let Some((view, _, term)) = term {
+                if let Some((view, frame, term)) = term {
                     let geometry = if second {
                         term.right_box
                     } else {
                         term.left_box
                     };
                     return Ok(Some((
-                        view.position(geometry.position)
+                        view.position(frame.owner(), geometry.position)
                             .expect("TALA edge scoring requires original endpoint geometry"),
                         geometry.size,
                     )));
@@ -9987,8 +9994,8 @@ impl ArenaGraph {
                 }
                 .expect("positioned scoring carrier");
                 let node_size = node_ref.rect.size;
-                let adjacent_position = if let Some((view, _, term)) = term {
-                    view.position(term.carrier_position)
+                let adjacent_position = if let Some((view, frame, term)) = term {
+                    view.position(frame.owner(), term.carrier_position)
                 } else if let Some(frame) = alignment_frame {
                     frame.local_position(adjacent).map_err(owner_score_error)?
                 } else {
