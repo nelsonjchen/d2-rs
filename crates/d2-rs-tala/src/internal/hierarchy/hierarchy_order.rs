@@ -9,6 +9,7 @@
 
 use super::*;
 use d2_rs_core::stable_sort::StableSort;
+use std::borrow::Cow;
 
 impl ArenaGraph {
     pub(super) fn invalidate_node_order_membership(&mut self) {
@@ -64,103 +65,86 @@ impl ArenaGraph {
                     .filter(|vessel| !self.node_order_contains(*vessel))
                     .map(|vessel| (vessel, index))
             })
-            .collect::<HashMap<_, _>>();
-        self.active_sequence_indices = self
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| {
-                bound_sequence_indices
-                    .get(&NodeId(index as u32))
+            .collect::<crate::internal::IdHashMap<_, _>>();
+        self.active_sequence_indices.clear();
+        self.active_sequence_indices.reserve(self.nodes.len());
+        self.active_sequence_owners.clear();
+        self.active_sequence_owners.reserve(self.nodes.len());
+        for (index, node) in self.nodes.iter().enumerate() {
+            let id = NodeId(index as u32);
+            let sequence = bound_sequence_indices
+                .get(&id)
+                .copied()
+                .or(node.sequence)
+                .filter(|&index| self.active_sequence_flags.get(index) == Some(&true));
+            self.active_sequence_indices.push(sequence);
+            self.active_sequence_owners.push(
+                sequence
+                    .and_then(|index| self.sequences[index].members.first())
                     .copied()
-                    .or(node.sequence)
-                    .filter(|&sequence_index| {
-                        self.active_sequence_flags
-                            .get(sequence_index)
-                            .copied()
-                            .unwrap_or(false)
+                    .unwrap_or(id),
+            );
+        }
+
+        let mut bound_cluster_indices = crate::internal::IdHashMap::default();
+        for (index, &active) in self.active_cluster_flags.iter().enumerate() {
+            if active
+                && let Some(vessel) = self.topology_vessel_node(TopologyVessel::Cluster(index))
+            {
+                bound_cluster_indices.entry(vessel).or_insert(index);
+            }
+        }
+
+        self.active_cluster_indices.clear();
+        self.active_cluster_indices.reserve(self.nodes.len());
+        self.active_cluster_owners.clear();
+        self.active_cluster_owners.reserve(self.nodes.len());
+        // Graph copies can retain the previous parent view. Reuse the old
+        // buffer only when it is uniquely held.
+        let active_containers = match Arc::get_mut(&mut self.active_node_containers) {
+            Some(containers) => containers,
+            None => {
+                self.active_node_containers = Arc::default();
+                Arc::get_mut(&mut self.active_node_containers).expect("new parent view")
+            }
+        };
+        active_containers.clear();
+        active_containers.reserve(self.nodes.len());
+        for (index, &sequence_owner) in self.active_sequence_owners.iter().enumerate() {
+            let cluster = bound_cluster_indices
+                .get(&sequence_owner)
+                .copied()
+                .or(self.nodes[sequence_owner.0 as usize].cluster)
+                .filter(|&index| self.active_cluster_flags.get(index) == Some(&true));
+            self.active_cluster_indices.push(cluster);
+            let owner = cluster
+                .and_then(|index| self.clusters[index].members.first())
+                .copied()
+                .unwrap_or(sequence_owner);
+            self.active_cluster_owners.push(owner);
+            let container = if let Some(cluster) = cluster {
+                if let Some(sequence) = self.active_sequence_indices[owner.0 as usize] {
+                    self.sequences[sequence].container
+                } else if let Some(container_tala_id) = self
+                    .serialized_cluster_containers_by_tala
+                    .get(&self.clusters[cluster].vessel_tala_id)
+                {
+                    container_tala_id.and_then(|container_tala_id| {
+                        self.nodes
+                            .iter()
+                            .find(|candidate| candidate.tala_id == container_tala_id)
+                            .map(|candidate| candidate.input_id)
                     })
-            })
-            .collect();
-        self.active_sequence_owners = (0..self.nodes.len())
-            .map(|index| {
-                let node = NodeId(index as u32);
-                self.active_sequence_indices[index]
-                    .and_then(|sequence_index| self.sequences[sequence_index].members.first())
-                    .copied()
-                    .unwrap_or(node)
-            })
-            .collect();
-        let bound_cluster_indices = self
-            .clusters
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| self.active_cluster_flags[*index])
-            .filter_map(|(index, _)| {
-                self.topology_vessel_node(TopologyVessel::Cluster(index))
-                    .map(|vessel| (vessel, index))
-            })
-            .fold(HashMap::new(), |mut indices, (vessel, index)| {
-                indices.entry(vessel).or_insert(index);
-                indices
-            });
-        self.active_cluster_indices = self
-            .active_sequence_owners
-            .iter()
-            .map(|sequence_owner| {
-                bound_cluster_indices
-                    .get(sequence_owner)
-                    .copied()
-                    .or(self.nodes[sequence_owner.0 as usize].cluster)
-                    .filter(|&cluster_index| {
-                        self.active_cluster_flags
-                            .get(cluster_index)
-                            .copied()
-                            .unwrap_or(false)
-                    })
-            })
-            .collect();
-        self.active_cluster_owners = self
-            .active_sequence_owners
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, sequence_owner)| {
-                self.active_cluster_indices[index]
-                    .and_then(|cluster_index| self.clusters[cluster_index].members.first())
-                    .copied()
-                    .unwrap_or(sequence_owner)
-            })
-            .collect();
-        self.active_node_containers = Arc::new(
-            (0..self.nodes.len())
-                .map(|index| {
-                    if let Some(cluster_index) = self.active_cluster_indices[index] {
-                        let first = *self.clusters[cluster_index].members.first()?;
-                        if let Some(sequence_index) = self.active_sequence_indices[first.0 as usize]
-                        {
-                            return self.sequences[sequence_index].container;
-                        }
-                        if let Some(container_tala_id) = self
-                            .serialized_cluster_containers_by_tala
-                            .get(&self.clusters[cluster_index].vessel_tala_id)
-                        {
-                            return container_tala_id.and_then(|container_tala_id| {
-                                self.nodes
-                                    .iter()
-                                    .find(|candidate| candidate.tala_id == container_tala_id)
-                                    .map(|candidate| candidate.input_id)
-                            });
-                        }
-                        return self.nodes[first.0 as usize].container;
-                    }
-                    if let Some(sequence_index) = self.active_sequence_indices[index] {
-                        return self.sequences[sequence_index].container;
-                    }
-                    self.nodes[index].container
-                })
-                .collect(),
-        );
+                } else {
+                    self.nodes[owner.0 as usize].container
+                }
+            } else if let Some(sequence) = self.active_sequence_indices[index] {
+                self.sequences[sequence].container
+            } else {
+                self.nodes[index].container
+            };
+            active_containers.push(container);
+        }
         // Lookup-only (never iterated): the identity hasher cannot reach
         // output.
         let mut aggregate_vessels_by_member: crate::internal::IdHashMap<i64, i64> =
@@ -182,11 +166,7 @@ impl ArenaGraph {
             }
         }
         self.active_aggregate_vessels_by_member = Arc::new(aggregate_vessels_by_member);
-        let mut aggregate_vessel_nodes: crate::internal::IdHashMap<i64, NodeId> =
-            std::collections::HashMap::with_capacity_and_hasher(
-                self.nodes.len(),
-                Default::default(),
-            );
+        let mut aggregate_vessel_nodes = crate::internal::IdHashMap::default();
         for (index, node) in self.nodes.iter().enumerate() {
             if node.scoring_is_aggregate_vessel && node.position.is_some() {
                 aggregate_vessel_nodes
@@ -201,19 +181,18 @@ impl ArenaGraph {
                 self.node_order.len(),
                 Default::default(),
             );
+        self.active_graph_node_order.clear();
+        self.active_graph_node_order.reserve(self.node_order.len());
         for &node in &self.node_order {
             let carrier = tala_carriers
                 .entry(self.nodes[node.0 as usize].tala_id)
                 .or_insert((node, false));
             carrier.1 |= carrier.0 != node;
+            if self.active_cluster_owners[node.0 as usize] == node {
+                self.active_graph_node_order.push(node);
+            }
         }
         self.node_order_tala_carriers = Some(Arc::new(tala_carriers));
-        self.active_graph_node_order = self
-            .node_order
-            .iter()
-            .copied()
-            .filter(|node| self.active_aggregate_owner(*node) == *node)
-            .collect();
     }
 
     #[inline]
@@ -532,7 +511,8 @@ impl ArenaGraph {
     /// obstruction scan is the one release path where that temporal order is
     /// observable; other layout traversals continue to use
     /// `container_node_order`'s active-arena view.
-    fn obstruction_container_node_order(&self, scope: Option<NodeId>) -> Vec<NodeId> {
+    #[cfg(test)]
+    fn obstruction_container_node_order(&self, scope: Option<NodeId>) -> Cow<'_, [NodeId]> {
         self.obstruction_container_node_order_with_materialized(scope, false)
     }
 
@@ -540,7 +520,7 @@ impl ArenaGraph {
         &self,
         scope: Option<NodeId>,
         allow_materialized: bool,
-    ) -> Vec<NodeId> {
+    ) -> Cow<'_, [NodeId]> {
         let cluster_owners = self
             .clusters
             .iter()
@@ -586,14 +566,16 @@ impl ArenaGraph {
                         }),
                     );
                 }
-                return self
-                    .containers
-                    .filtered_nodes(&scope, |candidate| {
-                        (self.nodes[candidate.0 as usize].container == scope).then_some(candidate)
-                    })
-                    .unwrap_or_default();
+                return Cow::Owned(
+                    self.containers
+                        .filtered_nodes(&scope, |candidate| {
+                            (self.nodes[candidate.0 as usize].container == scope)
+                                .then_some(candidate)
+                        })
+                        .unwrap_or_default(),
+                );
             }
-            return self.container_node_order(scope);
+            return Cow::Owned(self.container_node_order(scope));
         };
 
         if crate::internal::trace_env_enabled("TALA_TRACE_OBSTRUCTION_ORDER") {
@@ -624,12 +606,14 @@ impl ArenaGraph {
         // route probe; the materialized append path below remains unchanged.
         if cluster_owners.is_empty()
             && (!allow_materialized
-                || self
-                    .containers
-                    .get(&scope)
-                    .is_none_or(|current| current.len() <= preprocessed.len()))
+                || self.containers.with_header_entry(&scope, |current| {
+                    current.is_none_or(|current| {
+                        // Reading the old owned row also checked each slot.
+                        current.all_nodes(|_| true) && current.len() <= preprocessed.len()
+                    })
+                }))
         {
-            return preprocessed.clone();
+            return Cow::Borrowed(preprocessed);
         }
 
         let active_cluster_members = self
@@ -667,18 +651,16 @@ impl ArenaGraph {
             && let Some(current) = self.containers.get(&scope)
             && current.len() > preprocessed.len()
         {
-            let mut present = ordered.clone();
             for candidate in current.iter().copied() {
-                if present.contains(&candidate)
+                if ordered.contains(&candidate)
                     || self.active_aggregate_owner(candidate) != candidate
                 {
                     continue;
                 }
-                present.push(candidate);
                 ordered.push(candidate);
             }
         }
-        ordered
+        Cow::Owned(ordered)
     }
 
     /// Returns the current recovered `Graph.Nodes` ownership order.
@@ -1346,7 +1328,7 @@ impl ArenaGraph {
     /// each visited `Graph.Containers[scope]` slice in graph order.
     pub(super) fn edge_obstruction_nodes(&self, node: NodeId, adjacent: NodeId) -> Vec<NodeId> {
         self.edge_obstruction_nodes_from(node, adjacent, |graph, scope| {
-            graph.obstruction_container_node_order(scope)
+            graph.obstruction_container_node_order_with_materialized(scope, false)
         })
     }
 
@@ -1431,10 +1413,13 @@ impl ArenaGraph {
                             .is_some_and(|owner| self.nodes[owner.0 as usize].container == current)
                     })
                 {
-                    Some(self.obstruction_container_node_order_with_materialized(
-                        current,
-                        materialized_scopes.contains(&current),
-                    ))
+                    Some(
+                        self.obstruction_container_node_order_with_materialized(
+                            current,
+                            materialized_scopes.contains(&current),
+                        )
+                        .into_owned(),
+                    )
                 } else {
                     self.containers.get(&current)
                 };
@@ -1449,11 +1434,11 @@ impl ArenaGraph {
         sets
     }
 
-    fn edge_obstruction_nodes_from(
-        &self,
+    fn edge_obstruction_nodes_from<'a>(
+        &'a self,
         node: NodeId,
         adjacent: NodeId,
-        children: impl Fn(&ArenaGraph, Option<NodeId>) -> Vec<NodeId>,
+        children: impl Fn(&'a ArenaGraph, Option<NodeId>) -> Cow<'a, [NodeId]>,
     ) -> Vec<NodeId> {
         fn container_chain(graph: &ArenaGraph, node: NodeId) -> Vec<Option<NodeId>> {
             let mut chain = Vec::new();
@@ -1501,7 +1486,7 @@ impl ArenaGraph {
                             .collect::<Vec<_>>(),
                     );
                 }
-                obstructions.extend(scope_children);
+                obstructions.extend_from_slice(&scope_children);
                 let Some(container) = current else {
                     break;
                 };

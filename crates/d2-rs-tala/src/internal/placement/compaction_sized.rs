@@ -756,16 +756,11 @@ impl ArenaGraph {
             let base_distance = best_distance;
             let mut best_delta = 0.0;
             let mut direct_positions = if owner_session.is_none() {
-                let slots = subgraph.iter().copied().map(Some).collect::<Vec<_>>();
-                let roots = self
-                    .allocate_owner_member_header(&slots, slots.len())
-                    .map_err(|e| limits::OptimizationError::Invalid(e.to_string()))?;
-                Some(
-                    compaction_checkpoint::CapturedCompactionPositions::capture(
-                        self, roots, context,
-                    )
-                    .map_err(compaction_candidates::optimization_error)?,
-                )
+                let mut positions = compaction_checkpoint::CapturedCompactionPositions::default();
+                positions
+                    .capture_selected(self, &subgraph, context)
+                    .map_err(compaction_candidates::optimization_error)?;
+                Some(positions)
             } else {
                 None
             };

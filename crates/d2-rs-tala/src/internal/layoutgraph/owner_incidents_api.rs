@@ -290,8 +290,7 @@ impl ArenaGraph {
 }
 
 impl ArenaGraph {
-    fn visit_incident_nodes(&self, mut visit: impl FnMut(&ArenaNode)) {
-        for node in &self.nodes { visit(node); }
+    pub(super) fn visit_external_incident_nodes(&self, mut visit: impl FnMut(&ArenaNode)) {
         for node in &self.transaction_external_containers { visit(node); }
         for node in &self.transaction_validation_external_containers { visit(node); }
         for projected in self.projected_transaction_nodes.iter() { visit(&projected.node); }
@@ -301,8 +300,7 @@ impl ArenaGraph {
             for node in nodes { visit(node); }
         }
     }
-    fn visit_incident_nodes_mut(&mut self, mut visit: impl FnMut(&mut ArenaNode)) {
-        for node in &mut self.nodes { visit(node); }
+    pub(super) fn visit_external_incident_nodes_mut(&mut self, mut visit: impl FnMut(&mut ArenaNode)) {
         for node in &mut self.transaction_external_containers { visit(node); }
         for node in &mut self.transaction_validation_external_containers { visit(node); }
         for projected in Arc::make_mut(&mut self.projected_transaction_nodes) {
@@ -312,26 +310,6 @@ impl ArenaGraph {
             .chain(self.transaction_external_aggregate_children.values_mut())
             .chain(self.trace_container_children.values_mut()) {
             for node in nodes { visit(node); }
-        }
-    }
-    /// Fork once per real backing across Node.Edges, retained projections and
-    /// Graph.Edges. Per-node numerical clones alone would break internal aliases.
-    pub(super) fn detach_incident_storage_from(&mut self, original: &Self) {
-        let mut headers = Vec::new();
-        original.visit_incident_nodes(|node| headers.push(node.edges.header().clone()));
-        headers.extend(original.shared_topology.views.iter().flatten()
-            .map(|view| view.edges.header()));
-        let mut detached = SharedEdgeSlice::fork_storage_batch(&headers)
-            .expect("numerical incidence backing").into_iter();
-        self.visit_incident_nodes_mut(|node| {
-            node.edges = IncidentEdges::from_header(detached.next().expect("detached node incidence"));
-        });
-        for view in self.shared_topology.views.iter_mut().flatten() {
-            view.edges.replace_header(detached.next().expect("detached graph edges"));
-        }
-        assert!(detached.next().is_none());
-        if let Some(view) = self.shared_topology.views.first().and_then(Option::as_ref) {
-            self.edge_order = view.edges.share_graph();
         }
     }
 }

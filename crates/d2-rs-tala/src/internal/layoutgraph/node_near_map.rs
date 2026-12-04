@@ -170,6 +170,26 @@ impl NodeNearMap {
             .collect()
     }
 
+    /// Build a compact scope's Near map in source slot order, using its local
+    /// node identities. Distinct source nodes can map to the same vessel.
+    pub(super) fn project(&self, mut remap: impl FnMut(NodeId) -> Option<NodeId>) -> Self {
+        let mut projected = NearSlots::default();
+        let _: Result<(), std::convert::Infallible> = self.try_for_each_raw_key(|key| {
+            let key = key.expect("ordinary Near traversal requires a nonnil node key");
+            if let Some(node) = remap(key) {
+                let slot = Some(Some(node));
+                if !projected.slots.contains(&slot) {
+                    projected.slots.push(slot);
+                }
+            }
+            Ok(())
+        });
+        projected.len = projected.slots.len();
+        Self {
+            storage: Some(Arc::new(GoCell::new(projected))),
+        }
+    }
+
     pub(super) fn raw_keys(&self) -> Vec<Option<NodeId>> {
         self.storage.as_ref().map_or_else(Vec::new, |storage| {
             storage

@@ -81,6 +81,32 @@ impl ArenaGraph {
         self.shared_topology.node_herds.get(&node)
             .map_or_else(|| self.nodes[node.0 as usize].herd_assignment.is_some(), Option::is_some)
     }
+
+    /// Read the scalar pairing policy without materializing either map's keys.
+    pub(super) fn herd_pair_counts(
+        &self,
+        node: NodeId,
+    ) -> Option<(super::Orientation, usize, usize)> {
+        if let Some(binding) = self.shared_topology.node_herds.get(&node) {
+            let herd = binding.as_ref()?;
+            let fields = herd.fields.read().expect("owner herd read");
+            return Some((
+                Self::herd_orientation_from_raw(fields.orientation),
+                fields.same_side.len(),
+                fields.opposite_side.len(),
+            ));
+        }
+        self.nodes[node.0 as usize]
+            .herd_assignment
+            .as_ref()
+            .map(|assignment| {
+                (
+                    assignment.orientation,
+                    assignment.same_side_paired.len(),
+                    assignment.opposite_side_paired.len(),
+                )
+            })
+    }
     /// Numeric placement projections read values from the actual record. Pair
     /// keys here are canonical owner indices (nil=-1), never TALA entity IDs.
     /// This value copy does not replace the owner's record or map headers.
@@ -118,6 +144,7 @@ impl ArenaGraph {
     /// The orientation and value of `herd_assignment_snapshot`, read from the
     /// same record without copying its pairing sets. Node.edgeLength's fence
     /// term reads only these two fields.
+    #[inline]
     pub(super) fn herd_fence_snapshot(&self, node: NodeId) -> Option<(super::Orientation, f64)> {
         let fence = if let Some(binding) = self.shared_topology.node_herds.get(&node) {
             let herd = binding.as_ref()?;

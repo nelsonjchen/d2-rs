@@ -5835,9 +5835,7 @@ impl ArenaGraph {
         {
             return Cow::Borrowed(preprocessed);
         }
-        Cow::Owned(
-            self.obstruction_container_node_order_with_materialized(scope, allow_materialized),
-        )
+        self.obstruction_container_node_order_with_materialized(scope, allow_materialized)
     }
 
     /// Retain Graph.Containers slice boundaries as well as the existing
@@ -5961,10 +5959,13 @@ impl ArenaGraph {
                 if !seen.insert(scope) {
                     break;
                 }
-                sets.push(self.obstruction_container_node_order_with_materialized(
-                    scope,
-                    tree_children_restored,
-                ));
+                sets.push(
+                    self.obstruction_container_node_order_with_materialized(
+                        scope,
+                        tree_children_restored,
+                    )
+                    .into_owned(),
+                );
                 let Some(parent) = scope else { break };
                 scope = self.nodes[parent.0 as usize].container;
                 if scope == ancestor {
@@ -15002,7 +15003,7 @@ mod projected_symmetry_tests {
             let mut child = arena.nodes[carrier.0 as usize].clone();
             child.tala_id = child_id;
             child.scoring_container_parent = Some(parent_id);
-            child.scoring_container_ancestors = vec![parent_id];
+            child.scoring_container_ancestors = [parent_id].into_iter().collect();
             match retained_view {
                 0 => arena.transaction_external_containers.push(child),
                 1 => {
@@ -15021,7 +15022,7 @@ mod projected_symmetry_tests {
                         structural_ancestor_tala_ids: vec![parent_id],
                         node: child,
                         container_tala_id: Some(parent_id),
-                        ancestor_tala_ids: vec![parent_id],
+                        ancestor_tala_ids: [parent_id].into_iter().collect(),
                         child_tala_ids: Vec::new(),
                         edges: Vec::new(),
                     },
@@ -15462,7 +15463,7 @@ mod projected_symmetry_tests {
                 child.rect.origin = position;
                 child.rect.size = size;
                 child.scoring_container_parent = parent;
-                child.scoring_container_ancestors = ancestors.to_vec();
+                child.scoring_container_ancestors = ancestors.iter().copied().collect();
                 child
             };
         arena.transaction_external_container_children.insert(

@@ -183,8 +183,10 @@ pub(super) struct OwnerOptimizerMutationSnapshot {
     arena: Option<OwnerArenaId>,
     receiver: Option<OwnerGraphId>,
     nodes: Vec<(NodeId, OwnerNodeGeometry)>,
-    point_snapshots: Vec<Option<super::shared_topology::OwnerNodePointSnapshot>>,
-    seen_nodes: BTreeSet<NodeId>,
+    // Only explicitly bound positions need a point allocation snapshot.
+    // The index is the node's slot in discovery order, including bound nils.
+    point_snapshots: Vec<(usize, OwnerNodePointSnapshot)>,
+    seen_nodes: Vec<bool>,
     clusters: Vec<(super::owner_groups::OwnerGroupId, String, String, f64)>,
     seen_clusters: BTreeSet<super::owner_groups::OwnerGroupId>,
     herds: Vec<(
@@ -261,6 +263,7 @@ impl OwnerOptimizerMutationSnapshot {
         self.cost_snapshot = Some(costs);
         self.arena = owner.topology_arena_id();
         self.receiver = Some(receiver);
+        self.seen_nodes.resize(owner.nodes.len(), false);
 
         // Go's range retains this header once, after cost Finish. Every
         // nullable pointer slot is loaded from its live backing before its
@@ -281,11 +284,22 @@ impl OwnerOptimizerMutationSnapshot {
             // No IsContainer condition: source captures even a non-container
             // parent's keyed child header. Each slot is loaded before its
             // enqueue Step, with all backing locks released before callbacks.
-            if let Some(children) = owner
-                .owner_container_map(receiver)
-                .expect("validated receiver")
-                .get(Some(node))
-            {
+            let children = owner
+                .with_owner_container_entry(receiver, Some(node), |slice| slice.cloned())
+                .expect("validated receiver");
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
+                let eager = owner
+                    .owner_container_map(receiver)
+                    .expect("validated receiver")
+                    .get_slice(Some(node));
+                match (&children, eager) {
+                    (None, None) => {}
+                    (Some(children), Some(eager)) => assert!(children.same_header(&eager)),
+                    _ => panic!("optimizer snapshot selected a different child header"),
+                }
+            }
+            if let Some(children) = children {
                 if children.len() > 10_000 {
                     return Err(OptimizationError::Invalid(format!(
                         "TALA {} container child references exceed node limit 10000",
@@ -381,6 +395,10 @@ impl OwnerOptimizerMutationSnapshot {
             }
         }
         self.complete = true;
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
+            crate::internal::call_counts::count!(OwnerOptimizerCaptureVerified);
+        }
         Ok(())
     }
 
@@ -440,10 +458,18 @@ impl OwnerOptimizerMutationSnapshot {
         let node = node.ok_or_else(|| {
             OptimizationError::Invalid(format!("TALA {} found a nil graph node", guard.location()))
         })?;
-        if self.seen_nodes.contains(&node) {
+        let index = node.0 as usize;
+        let seen = self.seen_nodes.get(index) == Some(&true);
+        #[cfg(feature = "diagnostic-traces")]
+        let verify = crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE");
+        #[cfg(feature = "diagnostic-traces")]
+        if verify {
+            assert_eq!(seen, self.nodes.iter().any(|&(saved, _)| saved == node));
+        }
+        if seen {
             return Ok(());
         }
-        if self.seen_nodes.len() >= 10_000 {
+        if self.nodes.len() >= 10_000 {
             return Err(OptimizationError::Invalid(format!(
                 "TALA {} snapshot node count exceeds limit 10000",
                 guard.location()
@@ -452,19 +478,42 @@ impl OwnerOptimizerMutationSnapshot {
         let live = owner.topology_node(node).ok_or_else(|| {
             OptimizationError::Invalid(OwnerTopologyError::UnknownNode(node).to_string())
         })?;
-        self.seen_nodes.insert(node);
         let mut geometry = OwnerNodeGeometry::from_node(live);
-        let point = match owner.owner_node_point(node) {
-            Ok(point) => {
-                let snapshot = point.snapshot();
-                geometry.position = snapshot.captured_value();
-                Some(snapshot)
+        #[cfg(feature = "diagnostic-traces")]
+        let previous_points = self.point_snapshots.len();
+        if owner.has_bound_points() {
+            match owner.owner_node_point(node) {
+                Ok(point) => {
+                    let snapshot = point.snapshot();
+                    geometry.position = snapshot.captured_value();
+                    self.point_snapshots.push((self.nodes.len(), snapshot));
+                }
+                Err(OwnerTopologyError::UnboundNodePoint(_)) => {}
+                Err(e) => return Err(OptimizationError::Invalid(e.to_string())),
             }
-            Err(OwnerTopologyError::UnboundNodePoint(_)) => None,
-            Err(e) => return Err(OptimizationError::Invalid(e.to_string())),
-        };
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if verify {
+            let eager = owner
+                .owner_node_point(node)
+                .ok()
+                .map(|point| point.snapshot());
+            let saved = self.point_snapshots.get(previous_points);
+            match (saved, eager) {
+                (None, None) => {}
+                (Some((slot, saved)), Some(eager)) => {
+                    assert_eq!(*slot, self.nodes.len());
+                    assert!(saved.same_state(&eager));
+                }
+                _ => panic!("optimizer snapshot retained a different point binding"),
+            }
+        }
+        // Owner-aware polls may append nodes during the walk.
+        if index >= self.seen_nodes.len() {
+            self.seen_nodes.resize(owner.nodes.len(), false);
+        }
+        self.seen_nodes[index] = true;
         self.nodes.push((node, geometry));
-        self.point_snapshots.push(point);
         Ok(())
     }
 
@@ -506,8 +555,9 @@ impl OwnerOptimizerMutationSnapshot {
         let costs = self.cost_snapshot.as_ref().ok_or_else(|| {
             OptimizationError::Invalid("completed owner optimizer snapshot has no costs".into())
         })?;
+        let mut point_snapshots = self.point_snapshots.iter().peekable();
         for (index, &(node, geometry)) in self.nodes.iter().enumerate() {
-            if let Some(point) = &self.point_snapshots[index] {
+            if let Some((_, point)) = point_snapshots.next_if(|(slot, _)| *slot == index) {
                 owner
                     .restore_owner_node_point(node, point)
                     .map_err(|e| OptimizationError::Invalid(e.to_string()))?;
@@ -934,12 +984,6 @@ impl Drop for OwnerCandidateMovement<'_, '_> {
 /// the opposite translation would accumulate floating-point error.
 pub(super) struct OwnerCompactionPositions<'session, 'owner> {
     session: &'session mut OwnerScoreSession<'owner>,
-    positions: Vec<(
-        NodeId,
-        Option<Point>,
-        Point,
-        Option<super::shared_topology::OwnerNodePointSnapshot>,
-    )>,
     entry: Option<super::compaction_checkpoint::CapturedCompactionState>,
     selected: Option<super::compaction_checkpoint::CapturedCompactionPositions>,
     complete: bool,
@@ -959,27 +1003,18 @@ impl<'owner> OwnerCompactionPositions<'_, 'owner> {
 
         if let Some(selected) = &self.selected {
             selected.restore(self.session.owner);
-            return;
-        }
-        for (node, position, origin, point) in &self.positions {
-            if let Some(point) = point {
-                self.session
-                    .owner
-                    .restore_owner_node_point(*node, point)
-                    .expect("captured compaction point scope");
-            } else {
-                self.session.owner.nodes[node.0 as usize].position = *position;
-            }
-            self.session.owner.nodes[node.0 as usize].rect.origin = *origin;
         }
     }
 }
 impl Drop for OwnerCompactionPositions<'_, '_> {
     fn drop(&mut self) {
-        if self.complete {
-            return;
+        if !self.complete {
+            self.restore();
         }
-        self.restore();
+        if let Some(mut selected) = self.selected.take() {
+            selected.release();
+            self.session.compaction_scratch = selected;
+        }
     }
 }
 
@@ -1040,6 +1075,7 @@ pub(super) struct OwnerScoreSession<'a> {
     ownership_committed: bool,
     trials: Vec<GeometryTrial>,
     candidate_scratch: OwnerCandidateScratch,
+    compaction_scratch: super::compaction_checkpoint::CapturedCompactionPositions,
 }
 
 impl<'a> OwnerScoreSession<'a> {
@@ -1078,6 +1114,7 @@ impl<'a> OwnerScoreSession<'a> {
             ownership_committed: false,
             trials: Vec::new(),
             candidate_scratch: OwnerCandidateScratch::default(),
+            compaction_scratch: Default::default(),
         })
     }
 
@@ -2485,7 +2522,6 @@ impl<'a> OwnerScoreSession<'a> {
         )?;
         Ok(OwnerCompactionPositions {
             session: self,
-            positions: Vec::new(),
             entry: Some(state),
             selected: None,
             complete: false,
@@ -2502,91 +2538,12 @@ impl<'a> OwnerScoreSession<'a> {
             .map(|&local| self.canonical_node(local))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| super::limits::Error::Invalid(e.to_string()))?;
-        let slots = roots.iter().copied().map(Some).collect::<Vec<_>>();
-        let roots = self
-            .owner
-            .allocate_owner_member_header(&slots, slots.len())
-            .map_err(|e| super::limits::Error::Invalid(e.to_string()))?;
-        let selected = super::compaction_checkpoint::CapturedCompactionPositions::capture(
-            self.owner, roots, context,
-        )?;
+        let mut selected = std::mem::take(&mut self.compaction_scratch);
+        selected.capture_selected(self.owner, &roots, context)?;
         Ok(OwnerCompactionPositions {
             session: self,
-            positions: Vec::new(),
             entry: None,
             selected: Some(selected),
-            complete: false,
-        })
-    }
-
-    pub(super) fn compaction_positions<'session>(
-        &'session mut self,
-        roots: &[NodeId],
-    ) -> Result<OwnerCompactionPositions<'session, 'a>, OwnerScoreSessionError> {
-        let mut queue = roots
-            .iter()
-            .map(|&local| {
-                let node = self.canonical_node(local)?;
-                Ok((Some(node), self.owner.topology_node_owner(node)))
-            })
-            .collect::<Result<Vec<_>, OwnerScoreSessionError>>()?;
-        let mut seen = BTreeSet::new();
-        let mut positions = Vec::new();
-        let mut index = 0;
-        while index < queue.len() {
-            let (node, receiver) = queue[index];
-            index += 1;
-            let Some(node) = node else { continue };
-            if !seen.insert(node) {
-                continue;
-            }
-            let live = self
-                .owner
-                .topology_node(node)
-                .ok_or(OwnerTopologyError::UnknownNode(node))?;
-            let point = match self.owner.owner_node_point(node) {
-                Ok(point) => Some(point.snapshot()),
-                Err(OwnerTopologyError::UnboundNodePoint(_)) => None,
-                Err(error) => return Err(error.into()),
-            };
-            let position = point
-                .as_ref()
-                .map_or(live.position, OwnerNodePointSnapshot::captured_value);
-            positions.push((node, position, live.rect.origin, point));
-            let Some(receiver) = receiver else { continue };
-            if live.is_container {
-                let map = self
-                    .owner
-                    .owner_container_map(receiver)
-                    .ok_or(OwnerTopologyError::UnknownGraph(receiver))?;
-                if let Some(children) = map.get(Some(node)) {
-                    queue.extend((0..children.len()).map(|index| {
-                        (
-                            children.get(index).expect("retained container slot"),
-                            Some(receiver),
-                        )
-                    }));
-                }
-            }
-            for kind in [OwnerGroupKind::Cluster, OwnerGroupKind::Sequence] {
-                if kind == OwnerGroupKind::Cluster && !self.owner.owner_is_cluster_vessel(node) {
-                    continue;
-                }
-                if let Some(group) = self
-                    .owner
-                    .owner_graph_group_entry(receiver, kind, Some(node))?
-                    .flatten()
-                {
-                    let children = self.owner.owner_group_fields(group)?.nodes;
-                    queue.extend(children.iter_slots().map(|child| (child, Some(receiver))));
-                }
-            }
-        }
-        Ok(OwnerCompactionPositions {
-            session: self,
-            positions,
-            entry: None,
-            selected: None,
             complete: false,
         })
     }
@@ -2888,6 +2845,7 @@ impl<'a> OwnerScoreSession<'a> {
             ownership_committed: false,
             trials: Vec::new(),
             candidate_scratch: OwnerCandidateScratch::default(),
+            compaction_scratch: Default::default(),
         }
     }
 
@@ -3539,12 +3497,18 @@ mod tests {
         let mut session =
             OwnerScoreSession::new(&mut owner, OwnerGraphId(0), canonical, None).unwrap();
         {
-            let mut snapshot = session.compaction_positions(&[c, c]).unwrap();
+            let mut snapshot = session
+                .compaction_positions_with_context(
+                    &[c, c],
+                    &super::super::compaction_candidates::CompactionContext,
+                )
+                .unwrap();
             assert_eq!(
                 snapshot
-                    .positions
-                    .iter()
-                    .map(|row| row.0)
+                    .selected
+                    .as_ref()
+                    .unwrap()
+                    .captured_nodes()
                     .collect::<Vec<_>>(),
                 [c, child]
             );
@@ -5545,6 +5509,68 @@ mod tests {
         snapshot.release();
         assert!(!snapshot.is_complete());
         assert_eq!(snapshot.captured_nodes().len(), 0);
+    }
+
+    #[test]
+    fn optimizer_state_restores_sparse_point_bindings_in_node_discovery_order() {
+        let (mut owner, [container, child, nil, _, inline], receiver, _) =
+            optimizer_state_fixture();
+        owner
+            .set_owner_graph_members(receiver, vec![container, inline, nil], vec![])
+            .unwrap();
+        let original = Point { x: -0.0, y: 5.0 };
+        let shared = owner.allocate_owner_node_point(Some(original));
+        let bound_nil = owner.allocate_owner_node_point(None);
+        owner
+            .bind_owner_node_point(container, shared.clone())
+            .unwrap();
+        owner.bind_owner_node_point(child, shared.clone()).unwrap();
+        owner.bind_owner_node_point(nil, bound_nil).unwrap();
+        let inline_before = owner.position(inline);
+        let child_before = owner.nodes[child.0 as usize].rect.origin;
+
+        let mut snapshot = OwnerOptimizerMutationSnapshot::default();
+        let mut guard =
+            OptimizationWorkGuard::new(Some(&MovementContext), "snapshot", 1000).unwrap();
+        snapshot
+            .capture_into(&mut owner, receiver, &mut guard)
+            .unwrap();
+        assert_eq!(
+            snapshot.captured_nodes().take(4).collect::<Vec<_>>(),
+            [container, inline, nil, child]
+        );
+        assert_eq!(
+            snapshot
+                .point_snapshots
+                .iter()
+                .map(|&(slot, _)| slot)
+                .collect::<Vec<_>>(),
+            [0, 2, 3]
+        );
+
+        let replacement = Point { x: 7.0, y: 8.0 };
+        owner.write_owner_point(&shared, replacement).unwrap();
+        owner.set_position(inline, replacement);
+        owner.set_position(nil, replacement);
+        owner.clear_position(child);
+        snapshot.restore(&mut owner).unwrap();
+
+        assert_eq!(owner.position(inline), inline_before);
+        assert_eq!(owner.owner_bound_point_value(nil), Some(None));
+        assert_eq!(owner.nodes[child.0 as usize].rect.origin, child_before);
+        for node in [container, child] {
+            assert_eq!(
+                owner.position(node).unwrap().x.to_bits(),
+                original.x.to_bits()
+            );
+            assert_eq!(owner.position(node).unwrap().y, original.y);
+            assert!(
+                owner
+                    .owner_node_point(node)
+                    .unwrap()
+                    .same_allocation(&shared)
+            );
+        }
     }
 
     #[test]

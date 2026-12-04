@@ -515,7 +515,7 @@ impl ArenaGraph {
                 }
             }
         }
-        let overlap_geometry = self.refinement_validation_geometry();
+        let mut overlap_validation = self.refinement_overlap_validation();
         let (existing_overlaps, existing_exact_overlaps) = self.refinement_overlap_pairs();
         let mut score_move_once = |graph: &mut Self,
                                    moved: &[NodeId],
@@ -580,7 +580,7 @@ impl ArenaGraph {
             let (new_overlap, bad_state_overlap) = graph.refinement_validation_overlaps(
                 &existing_overlaps,
                 true,
-                overlap_geometry.as_deref(),
+                &mut overlap_validation,
             );
             let spacing_exact = graph.existing_spacing_overlap_became_exact(
                 &existing_overlaps,

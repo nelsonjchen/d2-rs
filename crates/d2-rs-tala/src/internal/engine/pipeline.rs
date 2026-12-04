@@ -9144,6 +9144,7 @@ impl Pipeline {
             fixed_sizes,
             true,
             None,
+            Default::default(),
         )
     }
 
@@ -9161,6 +9162,7 @@ impl Pipeline {
             false,
             true,
             Some(placement_input),
+            Default::default(),
         )
     }
 
@@ -9180,6 +9182,7 @@ impl Pipeline {
             fixed_sizes,
             false,
             None,
+            Default::default(),
         )
     }
 
@@ -9196,7 +9199,16 @@ impl Pipeline {
             fixed_sizes,
             false,
             None,
+            Default::default(),
         )
+    }
+
+    pub(super) fn new_placement_scope(
+        input: &Arc<Graph>,
+        seed: i64,
+        storage: super::arena::PlacementArenaStorage,
+    ) -> Self {
+        Self::new_with_rng_trace(Arc::clone(input), seed, false, true, false, None, storage)
     }
 
     fn new_with_rng_trace(
@@ -9206,6 +9218,7 @@ impl Pipeline {
         fixed_sizes: bool,
         trace_rng_init: bool,
         placement_input: Option<&std::sync::OnceLock<Arc<Graph>>>,
+        storage: super::arena::PlacementArenaStorage,
     ) -> Self {
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_enabled("TALA_TRACE_PIPELINE_NEW") {
@@ -9274,7 +9287,7 @@ impl Pipeline {
                 directions.clear();
             }
         }
-        let mut graph = ArenaGraph::from_input(&input);
+        let mut graph = ArenaGraph::from_input_reusing(&input, storage);
         if !prearranged && !fixed_sizes {
             // A source Graph starts with CellSize == 0 in D2 v0.9.0. The Go
             // NodePlacement stage computes the root cell size only after

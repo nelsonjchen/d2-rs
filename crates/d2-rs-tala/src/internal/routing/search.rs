@@ -308,16 +308,16 @@ fn route_edge_debug_id(graph: &ArenaGraph, edge_index: usize) -> String {
     let from_node = &graph.nodes[edge.from.0 as usize];
     let mut from = from_node
         .d2_id
-        .clone()
-        .unwrap_or_else(|| from_node.tala_id.to_string());
+        .as_deref()
+        .map_or_else(|| from_node.tala_id.to_string(), str::to_owned);
     if let Some(column) = edge.source_table_column {
         from.push_str(&format!("[{column}]"));
     }
     let to_node = &graph.nodes[edge.to.0 as usize];
     let mut to = to_node
         .d2_id
-        .clone()
-        .unwrap_or_else(|| to_node.tala_id.to_string());
+        .as_deref()
+        .map_or_else(|| to_node.tala_id.to_string(), str::to_owned);
     if let Some(column) = edge.target_table_column {
         to.push_str(&format!("[{column}]"));
     }

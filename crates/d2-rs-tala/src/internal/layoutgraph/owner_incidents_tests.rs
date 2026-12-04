@@ -300,6 +300,22 @@ fn numerical_edge_fork_preserves_graph_incident_aliases_and_rejects_parent_scope
     );
 }
 #[test]
+fn standalone_incident_fork_retains_offset_and_spare_slots() {
+    let source =
+        SharedEdgeSlice::from_slots(&[Some(EdgeId(0)), None, Some(EdgeId(1)), None]).unwrap();
+    let window = source.reslice_with_capacity(1, 2, 4).unwrap();
+    let copied = window.fork_storage().unwrap();
+
+    assert_eq!(
+        (copied.offset(), copied.len(), copied.capacity()),
+        (1, 1, 3)
+    );
+    assert_eq!(copied.capacity_slots(), [None, Some(EdgeId(1)), None]);
+    assert!(!copied.same_backing_allocation(&window));
+    copied.write_capacity_slot(1, Some(EdgeId(2))).unwrap();
+    assert_eq!(window.capacity_slots(), [None, Some(EdgeId(1)), None]);
+}
+#[test]
 fn nullable_reconnect_panics_before_incidence_mutation_and_nil_endpoint_restores() {
     let (mut owner, nodes, edges) = fixture();
     let h = header(&mut owner, &[Some(edges[0]), None], 3);

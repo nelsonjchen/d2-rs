@@ -4857,7 +4857,7 @@ mod tests {
             structural_ancestor_tala_ids: Vec::new(),
             node: prior_spacing_node,
             container_tala_id: None,
-            ancestor_tala_ids: Vec::new(),
+            ancestor_tala_ids: Default::default(),
             child_tala_ids: Vec::new(),
             edges: Vec::new(),
         });
@@ -5011,7 +5011,7 @@ mod tests {
             structural_ancestor_tala_ids: Vec::new(),
             node: global,
             container_tala_id: None,
-            ancestor_tala_ids: Vec::new(),
+            ancestor_tala_ids: Default::default(),
             child_tala_ids: Vec::new(),
             edges: Vec::new(),
         });
@@ -5158,7 +5158,7 @@ mod tests {
             structural_ancestor_tala_ids: Vec::new(),
             node: fallback.clone(),
             container_tala_id: None,
-            ancestor_tala_ids: Vec::new(),
+            ancestor_tala_ids: Default::default(),
             child_tala_ids: Vec::new(),
             edges: Vec::new(),
         });
@@ -5245,7 +5245,7 @@ mod tests {
             structural_ancestor_tala_ids: Vec::new(),
             node: global,
             container_tala_id: None,
-            ancestor_tala_ids: Vec::new(),
+            ancestor_tala_ids: Default::default(),
             child_tala_ids: Vec::new(),
             edges: Vec::new(),
         });

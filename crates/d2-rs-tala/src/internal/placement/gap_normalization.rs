@@ -1066,7 +1066,7 @@ impl ArenaGraph {
             let trace_gap = crate::internal::trace_env_enabled("TALA_TRACE_GAP");
             #[cfg(feature = "diagnostic-traces")]
             let mut trace_excluded = trace_gap.then(|| vec![node]);
-            if let Some(herd) = self.herd_assignment_snapshot(self.gap_herd_node(node)) {
+            if let Some((orientation, _)) = self.herd_fence_snapshot(self.gap_herd_node(node)) {
                 // Go reads the live Containers slice after sequence/cluster
                 // replacement. Reconstruct that slice here so hidden aggregate
                 // members do not reappear as duplicate vessel siblings.
@@ -1078,8 +1078,8 @@ impl ArenaGraph {
                         continue;
                     }
                     if self
-                        .herd_assignment_snapshot(self.gap_herd_node(sibling))
-                        .is_some_and(|assignment| assignment.orientation == herd.orientation)
+                        .herd_fence_snapshot(self.gap_herd_node(sibling))
+                        .is_some_and(|(sibling_orientation, _)| sibling_orientation == orientation)
                     {
                         excluded.push(sibling);
                         #[cfg(feature = "diagnostic-traces")]
@@ -1089,7 +1089,8 @@ impl ArenaGraph {
                     }
                 }
             }
-            let connected_for_between = self.connected_node_views(
+            let mut connected_walks = self.connected_walks();
+            let connected_for_between = connected_walks.collect(
                 ConnectedNode::Active(nearest),
                 &excluded
                     .iter()
@@ -1128,7 +1129,7 @@ impl ArenaGraph {
             if let Some(trace_excluded) = &mut trace_excluded {
                 trace_excluded.extend(trace_fixed_nodes.iter().copied());
             }
-            let connected = self.connected_node_views(
+            let connected = connected_walks.collect(
                 ConnectedNode::Active(nearest),
                 &excluded
                     .iter()
@@ -1136,6 +1137,7 @@ impl ArenaGraph {
                     .map(ConnectedNode::Active)
                     .collect::<Vec<_>>(),
             );
+            drop(connected_walks);
             #[cfg(feature = "diagnostic-traces")]
             if let Some(trace_excluded) = &trace_excluded {
                 eprintln!(

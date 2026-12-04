@@ -1257,6 +1257,8 @@ impl Pipeline {
     ) -> Result<bool, crate::LayoutError> {
         self.source_orientation_disabled_for_loop =
             self.graph.source_orientation_disabled_for_loop(self.seed)?;
+        let mut scope_storage = super::arena::PlacementArenaStorage::default();
+        let mut component_storage = super::arena::PlacementArenaStorage::default();
         #[cfg(feature = "diagnostic-traces")]
         macro_rules! trace_root_geometry {
             ($phase:expr) => {
@@ -1490,8 +1492,12 @@ impl Pipeline {
                 &trace_root,
                 &self.graph,
             );
-            let placed_scope =
-                self.solve_prepared_owner_scope_inner(&mut placement, prepared_owner.as_ref())?;
+            let placed_scope = self.solve_prepared_owner_scope_inner(
+                &mut placement,
+                prepared_owner.as_ref(),
+                std::mem::take(&mut scope_storage),
+                &mut component_storage,
+            )?;
             self.next_rng_float = placed_scope.next_rng_float;
             self.copy_tree_edge_label_placements(&placement, &placed_scope.graph);
             if crate::internal::trace_env_enabled("TALA_TRACE_CLUSTER_STATE") {
@@ -2215,6 +2221,7 @@ impl Pipeline {
             };
             let Some((mut top_left, mut bottom_right)) = fit_bounds else {
                 obstacle_frames.exit(Some(container));
+                scope_storage.recycle(scope);
                 continue;
             };
             // `Node.fitNodeToGraph` calls `expandForLabels` between the
@@ -2282,7 +2289,7 @@ impl Pipeline {
                         String,
                         Option<Point>,
                         Size,
-                        Vec<i64>,
+                        super::model::ContainerAncestors,
                         Option<usize>,
                         bool,
                         Option<i64>,
@@ -2934,6 +2941,7 @@ impl Pipeline {
                         .collect::<Vec<_>>()
                 );
             }
+            scope_storage.recycle(scope);
             // The upstream recursive placeNodes path only fits the container
             // here. Its descendants remain in the local frame until the
             // parent scope places the fitted carrier; calling
@@ -3137,8 +3145,12 @@ impl Pipeline {
         };
         #[cfg(feature = "diagnostic-traces")]
         crate::internal::pipeline::trace_placement_state("after-herds", "top", &self.graph);
-        let placed_root =
-            self.solve_prepared_owner_scope_inner(&mut placement, prepared_owner.as_ref())?;
+        let placed_root = self.solve_prepared_owner_scope_inner(
+            &mut placement,
+            prepared_owner.as_ref(),
+            scope_storage,
+            &mut component_storage,
+        )?;
         if crate::internal::trace_env_enabled("TALA_TRACE_ROOT_STEPS") {
             eprintln!("ROOT_STEP_RUST after_place_flat");
         }

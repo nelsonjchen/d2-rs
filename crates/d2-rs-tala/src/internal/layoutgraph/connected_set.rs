@@ -146,9 +146,8 @@ impl ConnectedLinks {
     }
 }
 
-/// The ordered walk keeps its own result and reuses only temporary storage.
-/// As in Go's connectedSetScratch, each walk rebuilds all membership and
-/// ownership information from the live graph.
+/// Topology rows can be reused while the graph is borrowed. The queue and
+/// reverse links still depend on each walk's exclusions.
 #[derive(Default)]
 struct ConnectedWalkScratch {
     nodes: Vec<ConnectedWalkNode>,
@@ -160,6 +159,7 @@ struct ConnectedWalkScratch {
     containers: Vec<(ConnectedNode, Range<usize>)>,
     cluster_rows: Vec<Range<usize>>,
     clusters: Vec<(ConnectedNode, Range<usize>)>,
+    included_containers: Vec<usize>,
     excluded_flags: Vec<bool>,
     seen: Vec<bool>,
     container_links: ConnectedLinks,
@@ -176,6 +176,7 @@ impl ConnectedWalkScratch {
             && self.child_order.capacity() <= MAX_POOLED_LINKS
             && self.children.capacity() <= MAX_POOLED_LINKS
             && self.cluster_rows.capacity() <= MAX_POOLED_LINKS
+            && self.included_containers.capacity() <= MAX_POOLED_NODES
             && self.container_links.neighbors.capacity() <= MAX_POOLED_LINKS
             && self.cluster_parents.neighbors.capacity() <= MAX_POOLED_LINKS
     }
@@ -186,6 +187,44 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Several connected traversals over the same read-only graph segment.
+pub(super) struct ConnectedWalks<'a> {
+    graph: &'a ArenaGraph,
+    scratch: Option<Box<ConnectedWalkScratch>>,
+    #[cfg(feature = "diagnostic-traces")]
+    used: bool,
+}
+
+impl ConnectedWalks<'_> {
+    pub(super) fn collect(
+        &mut self,
+        start: ConnectedNode,
+        excluded: &[ConnectedNode],
+    ) -> Vec<ConnectedNode> {
+        let result = self.graph.connected_node_views_with_scratch(
+            start,
+            excluded,
+            self.scratch.as_mut().expect("connected walk scratch"),
+        );
+        #[cfg(feature = "diagnostic-traces")]
+        if std::mem::replace(&mut self.used, true)
+            && crate::internal::trace_env_enabled("D2RS_VERIFY_CONNECTED_ROWS")
+        {
+            assert_eq!(result, self.graph.connected_node_views(start, excluded));
+        }
+        result
+    }
+}
+
+impl Drop for ConnectedWalks<'_> {
+    fn drop(&mut self) {
+        let scratch = self.scratch.take().expect("connected walk scratch");
+        if scratch.retainable() {
+            let _ = CONNECTED_WALK_SCRATCH.try_with(|slot| slot.set(Some(scratch)));
+        }
+    }
+}
+
 impl ArenaGraph {
     pub(super) fn connected_node_id(&self, node: ConnectedNode) -> i64 {
         match node {
@@ -194,6 +233,7 @@ impl ArenaGraph {
         }
     }
 
+    #[inline]
     pub(super) fn connected_node_box(&self, node: ConnectedNode) -> Option<(Point, Size)> {
         match node {
             ConnectedNode::Active(n) => {
@@ -340,27 +380,27 @@ impl ArenaGraph {
         start: ConnectedNode,
         excluded: &[ConnectedNode],
     ) -> Vec<ConnectedNode> {
+        self.connected_walks().collect(start, excluded)
+    }
+
+    pub(super) fn connected_walks(&self) -> ConnectedWalks<'_> {
         let mut scratch = CONNECTED_WALK_SCRATCH
             .try_with(std::cell::Cell::take)
             .ok()
             .flatten()
             .unwrap_or_default();
-        let result = self.connected_node_views_with_scratch(start, excluded, &mut scratch);
-        if scratch.retainable() {
-            let _ = CONNECTED_WALK_SCRATCH.try_with(|slot| slot.set(Some(scratch)));
+        self.prepare_connected_rows(&mut scratch);
+        ConnectedWalks {
+            graph: self,
+            scratch: Some(scratch),
+            #[cfg(feature = "diagnostic-traces")]
+            used: false,
         }
-        result
     }
 
-    fn connected_node_views_with_scratch(
-        &self,
-        start: ConnectedNode,
-        excluded_nodes: &[ConnectedNode],
-        scratch: &mut ConnectedWalkScratch,
-    ) -> Vec<ConnectedNode> {
+    fn prepare_connected_rows(&self, scratch: &mut ConnectedWalkScratch) {
         let ConnectedWalkScratch {
             nodes,
-            excluded,
             by_tala_id,
             child_marks,
             child_order,
@@ -368,24 +408,12 @@ impl ArenaGraph {
             containers,
             cluster_rows,
             clusters,
-            excluded_flags,
-            seen,
-            container_links,
-            cluster_parents,
-            queue,
+            ..
         } = scratch;
         let node_count = self.nodes.len();
         nodes.clear();
         nodes.resize_with(node_count, ConnectedWalkNode::default);
         let view = ConnectedWalkView { graph: self, nodes };
-        let start = view.canonical(start);
-        excluded.clear();
-        excluded.extend(excluded_nodes.iter().copied().map(|n| view.canonical(n)));
-        #[cfg(feature = "diagnostic-traces")]
-        let trace_connected = crate::internal::trace_env_value("D2RS_TRACE_CONNECTED_ORDER")
-            .is_some_and(|target| {
-                target == "all" || target == self.connected_node_id(start).to_string()
-            });
         // Both child orders use active owners. Stamp each owner once per
         // source slice for duplicate suppression and the subset test.
         let mut child_stamp = 0u32;
@@ -474,6 +502,38 @@ impl ArenaGraph {
         if self.nodes.len() < 32 {
             containers.sort_by_key(|(container, _)| self.connected_node_id(*container));
         }
+    }
+
+    fn connected_node_views_with_scratch(
+        &self,
+        start: ConnectedNode,
+        excluded_nodes: &[ConnectedNode],
+        scratch: &mut ConnectedWalkScratch,
+    ) -> Vec<ConnectedNode> {
+        let ConnectedWalkScratch {
+            nodes,
+            excluded,
+            children,
+            containers,
+            cluster_rows,
+            clusters,
+            included_containers,
+            excluded_flags,
+            seen,
+            container_links,
+            cluster_parents,
+            queue,
+            ..
+        } = scratch;
+        let view = ConnectedWalkView { graph: self, nodes };
+        let start = view.canonical(start);
+        excluded.clear();
+        excluded.extend(excluded_nodes.iter().copied().map(|n| view.canonical(n)));
+        #[cfg(feature = "diagnostic-traces")]
+        let trace_connected = crate::internal::trace_env_value("D2RS_TRACE_CONNECTED_ORDER")
+            .is_some_and(|target| {
+                target == "all" || target == self.connected_node_id(start).to_string()
+            });
         #[cfg(feature = "diagnostic-traces")]
         let (trace_cluster_order, trace_container_order) = if trace_connected {
             (
@@ -563,7 +623,7 @@ impl ArenaGraph {
         }
         // Flags are membership only: queue order still comes from the same
         // edge, cluster and container slices as the pointer walk.
-        let slots = node_count * 2;
+        let slots = nodes.len() * 2;
         excluded_flags.clear();
         excluded_flags.resize(slots, false);
         for &node in excluded.iter() {
@@ -574,12 +634,18 @@ impl ArenaGraph {
         // inverse links in container order once, rather than scan all entries
         // and their children again for every dequeued node. Forward and inverse
         // links share a list so nested-container enqueue order stays exact.
-        containers.retain(|(container, range)| {
-            !is_excluded(*container) && !children[range.clone()].iter().copied().any(is_excluded)
-        });
+        included_containers.clear();
+        included_containers.extend(containers.iter().enumerate().filter_map(
+            |(index, (container, range))| {
+                (!is_excluded(*container)
+                    && !children[range.clone()].iter().copied().any(is_excluded))
+                .then_some(index)
+            },
+        ));
         container_links.rebuild(
             slots,
-            containers.iter().flat_map(|(container, range)| {
+            included_containers.iter().flat_map(|&index| {
+                let (container, range) = &containers[index];
                 let row = &children[range.clone()];
                 let container = *container;
                 row.iter()
@@ -713,19 +779,21 @@ mod walk_view_tests {
     #[test]
     fn nested_links_interleave_forward_and_inverse_entries_in_source_order() {
         let graph = nested();
+        let mut walks = graph.connected_walks();
         assert_eq!(
-            graph.connected_node_views(active(&[2])[0], &[]),
+            walks.collect(active(&[2])[0], &[]),
             active(&[2, 1, 3, 4, 5])
         );
-        assert_eq!(
-            graph.connected_node_views(active(&[3])[0], &active(&[4])),
-            active(&[3])
-        );
+        assert_eq!(walks.collect(active(&[3])[0], &active(&[4])), active(&[3]));
         // An excluded descendant blocks that container's links, but does not
         // block the ancestors of the starting container or their other children.
         assert_eq!(
-            graph.connected_node_views(active(&[2])[0], &active(&[4])),
+            walks.collect(active(&[2])[0], &active(&[4])),
             active(&[2, 1, 5])
+        );
+        assert_eq!(
+            walks.collect(active(&[2])[0], &[]),
+            active(&[2, 1, 3, 4, 5])
         );
     }
 

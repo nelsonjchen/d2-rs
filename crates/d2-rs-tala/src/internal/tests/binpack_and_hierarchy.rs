@@ -508,7 +508,7 @@ fn three_node_chain_matches_recovered_cell_lattice() {
     external_container.is_container = true;
     external_container.scoring_is_container = true;
     external_container.scoring_container_parent = Some(3_211_751_022);
-    external_container.scoring_container_ancestors = vec![3_211_751_022];
+    external_container.scoring_container_ancestors = [3_211_751_022].into_iter().collect();
     scope
         .graph
         .transaction_external_containers

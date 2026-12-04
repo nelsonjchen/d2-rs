@@ -104,6 +104,7 @@ impl ArenaGraph {
             }
         });
     }
+    #[inline]
     fn validate_owner_point(&self, point: &OwnerNodePoint) -> Result<(), OwnerTopologyError> {
         if Some(point.arena) != self.topology_arena_id() {
             return Err(OwnerTopologyError::ForeignArena {
@@ -184,6 +185,7 @@ impl ArenaGraph {
             .set(value);
         Ok(())
     }
+    #[inline]
     pub(super) fn restore_owner_node_point(
         &mut self,
         node: NodeId,
@@ -263,6 +265,7 @@ impl ArenaGraph {
         }
     }
     #[track_caller]
+    #[inline]
     pub(super) fn translate_owner_point(&mut self, node: NodeId, dx: f64, dy: f64) {
         #[cfg(feature = "diagnostic-traces")]
         self.trace_owner_point_write(
@@ -280,8 +283,7 @@ impl ArenaGraph {
             let point = point
                 .as_ref()
                 .expect("runtime error: invalid memory address or nil pointer dereference");
-            point.translate(dx, dy);
-            *origin = point.get();
+            *origin = point.translate(dx, dy);
         } else {
             let point = inline
                 .expect("runtime error: invalid memory address or nil pointer dereference");

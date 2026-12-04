@@ -6429,7 +6429,7 @@ fn transaction_rejects_a_local_node_that_escapes_an_external_container() {
     external.is_container = true;
     external.scoring_is_container = true;
     let container_tala_id = external.tala_id;
-    arena.nodes[child.0 as usize].scoring_container_ancestors = vec![container_tala_id];
+    arena.nodes[child.0 as usize].scoring_container_ancestors = [container_tala_id].into_iter().collect();
     arena.transaction_external_containers.push(external);
 
     // Ancestor relationships exempt spacing overlap, but the child must still
@@ -6645,7 +6645,7 @@ fn transaction_keeps_the_refitted_origin_for_a_live_external_container() {
     parent.is_container = true;
     parent.scoring_is_container = true;
 
-    arena.nodes[local.0 as usize].scoring_container_ancestors = vec![parent_tala_id];
+    arena.nodes[local.0 as usize].scoring_container_ancestors = [parent_tala_id].into_iter().collect();
     let mut child_projection = arena.nodes[local.0 as usize].clone();
     child_projection.input_id = NodeId(u32::MAX - 1);
     arena
@@ -6704,7 +6704,7 @@ fn external_transaction_container_tracks_its_represented_ancestor() {
     external.tala_id = -1_i64;
     external.position = Some(Point { x: 50.0, y: 0.0 });
     external.rect.origin = Point { x: 50.0, y: 0.0 };
-    external.scoring_container_ancestors = vec![anchor_tala_id];
+    external.scoring_container_ancestors = [anchor_tala_id].into_iter().collect();
     external.transaction_anchor_tala_id = Some(anchor_tala_id);
     external.transaction_anchor_offset = Some(Point { x: 50.0, y: 0.0 });
     arena.transaction_external_containers.push(external);
@@ -9943,7 +9943,7 @@ fn direct_skips_a_fixed_descendant_absent_from_placement_nodes() {
     fixed_child.rect.origin = child_position;
     fixed_child.fixed_top_left = Some(child_position);
     fixed_child.scoring_container_parent = Some(group_tala_id);
-    fixed_child.scoring_container_ancestors = vec![group_tala_id];
+    fixed_child.scoring_container_ancestors = [group_tala_id].into_iter().collect();
 
     // An unrelated fixed snapshot is not a descendant of either current node.
     let mut control = arena.clone();

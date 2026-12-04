@@ -776,8 +776,8 @@ fn geometry(graph: &ArenaGraph, nodes: &[NodeId]) -> Vec<Geometry> {
                 graph.active_node_position(node),
                 graph.active_node_size(node),
                 graph
-                    .herd_assignment_snapshot(node)
-                    .map(|herd| (herd.orientation, herd.value.to_bits())),
+                    .herd_fence_snapshot(node)
+                    .map(|(orientation, value)| (orientation, value.to_bits())),
             )
         })
         .collect()
@@ -1300,11 +1300,11 @@ struct ScanIndex {
 }
 
 impl ScanIndex {
-    fn rebuild(
+    fn rebuild<Children: AsRef<[NodeId]>>(
         &mut self,
         slots: usize,
         scans: Vec<(usize, ScanDependency)>,
-        children: impl Fn(Option<NodeId>) -> Vec<NodeId>,
+        children: impl Fn(Option<NodeId>) -> Children,
     ) {
         // Like Go's keyScans, each scope's scans occupy a contiguous row.
         // Slot keys and root key 0 retain the original scope order.
@@ -1323,6 +1323,7 @@ impl ScanIndex {
             }
             let scope = key.checked_sub(1).map(|slot| NodeId(slot as u32));
             let children = children(scope);
+            let children = children.as_ref();
             for scan in scope_scans.iter_mut() {
                 if scan.reached == 0 {
                     scan.reached = children.len();

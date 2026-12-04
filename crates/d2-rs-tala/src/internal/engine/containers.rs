@@ -25,7 +25,7 @@ impl ArenaGraph {
             node.container = None;
             node.is_container = false;
             node.scoring_container_parent = None;
-            node.scoring_container_ancestors.clear();
+            node.scoring_container_ancestors = Default::default();
         }
         if self.nodes.is_empty() {
             return;
@@ -122,17 +122,13 @@ impl ArenaGraph {
             }
         }
         for index in 0..self.nodes.len() {
-            let mut current = self.nodes[index].container;
+            let current = self.nodes[index].container;
             self.nodes[index].scoring_container_parent =
                 current.map(|container| self.nodes[container.0 as usize].tala_id);
-            while let Some(container) = current {
-                let container_tala_id = self.nodes[container.0 as usize].tala_id;
-                let parent = self.nodes[container.0 as usize].container;
-                self.nodes[index]
-                    .scoring_container_ancestors
-                    .push(container_tala_id);
-                current = parent;
-            }
+            self.nodes[index].scoring_container_ancestors =
+                std::iter::successors(current, |parent| self.nodes[parent.0 as usize].container)
+                    .map(|parent| self.nodes[parent.0 as usize].tala_id)
+                    .collect();
         }
         #[cfg(feature = "diagnostic-traces")]
         if crate::internal::trace_env_enabled("TALA_TRACE_PREARRANGED_CONTAINERS") {

@@ -613,6 +613,35 @@ pub(super) const STAGES: &[Stage] = &[
     Stage::Normalize,
 ];
 
+/// Immutable scoring ancestry shared by an owner, its scope metadata, and
+/// numerical node copies. Root nodes have no allocation or reference count.
+#[derive(Clone, Default)]
+pub(super) struct ContainerAncestors(Option<Arc<[i64]>>);
+
+impl std::ops::Deref for ContainerAncestors {
+    type Target = [i64];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for ContainerAncestors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl FromIterator<i64> for ContainerAncestors {
+    fn from_iter<T: IntoIterator<Item = i64>>(ancestors: T) -> Self {
+        let mut ancestors = ancestors.into_iter().peekable();
+        if ancestors.peek().is_none() {
+            return Self::default();
+        }
+        Self(Some(ancestors.collect()))
+    }
+}
+
 // Keep the box and flags first, followed by the trial frame, owner and
 // ancestry fields, and the spacing and incidence inputs for placement scans.
 #[repr(C, align(64))]
@@ -674,7 +703,7 @@ pub(super) struct ArenaNode {
     /// still validate every entry in the shared `Graph.Containers` map.  The
     /// chain is therefore needed to distinguish an external obstacle from an
     /// ancestor that `Graph.IsBadState` places in its exception set.
-    pub(super) scoring_container_ancestors: Vec<i64>,
+    pub(super) scoring_container_ancestors: ContainerAncestors,
     /// Source label text can be explicitly empty while measured dimensions
     /// remain present. Routing excludes those labels from obstacle scans.
     pub(super) label_text_present: bool,
@@ -687,7 +716,7 @@ pub(super) struct ArenaNode {
     /// emit the same IDs after the owning Graph has been projected away.
     pub external_id: String,
     /// Adapter-set D2ID pointer used by source errors; absent for raw TALA nodes.
-    pub d2_id: Option<String>,
+    pub d2_id: Option<Arc<str>>,
     pub declared_size: Option<Size>,
     /// Serialized position hint used by order-sensitive preprocessing. This
     /// is intentionally separate from `fixed_top_left` and does not constrain
@@ -836,18 +865,12 @@ impl std::fmt::Debug for ArenaNode {
 }
 
 // Field-wise derived Clone. `clone_from` is the derived `*self = source.clone()`
-// assigned field by field: owned strings and the ancestor chain reuse their
-// buffers, and edge and near-map storage is refilled in place only where no
-// other handle can observe it (see their clone_from).
+// assigned field by field: the owned debug name reuses its buffer, the
+// ancestry and D2 ID share storage, and edge and near-map storage is refilled
+// where no other handle can observe it (see their clone_from).
 impl Clone for ArenaNode {
     fn clone(&self) -> Self {
-        self.clone_with_buffers(
-            self.external_id.clone(),
-            self.d2_id.clone(),
-            self.scoring_container_ancestors.clone(),
-            self.edges.clone(),
-            self.nears.clone(),
-        )
+        self.clone_with_handles(self.edges.clone(), self.nears.clone())
     }
 
     fn clone_from(&mut self, source: &Self) {
@@ -1005,7 +1028,7 @@ impl ArenaNode {
             container: None,
             cluster: None,
             sequence: None,
-            scoring_container_ancestors: Vec::new(),
+            scoring_container_ancestors: ContainerAncestors::default(),
             external_id: String::new(),
             d2_id: None,
             declared_size: None,
@@ -1058,28 +1081,11 @@ impl ArenaNode {
         edges: IncidentEdges,
         nears: super::node_near_map::NodeNearMap,
     ) -> Self {
-        self.clone_with_buffers(
-            self.external_id.clone(),
-            self.d2_id.clone(),
-            self.scoring_container_ancestors.clone(),
-            edges,
-            nears,
-        )
-    }
-
-    fn clone_with_buffers(
-        &self,
-        external_id: String,
-        d2_id: Option<String>,
-        scoring_container_ancestors: Vec<i64>,
-        edges: IncidentEdges,
-        nears: super::node_near_map::NodeNearMap,
-    ) -> Self {
         Self {
             label_text_present: self.label_text_present,
             input_id: self.input_id,
-            external_id,
-            d2_id,
+            external_id: self.external_id.clone(),
+            d2_id: self.d2_id.clone(),
             tala_id: self.tala_id,
             rect: self.rect,
             declared_size: self.declared_size,
@@ -1116,7 +1122,7 @@ impl ArenaNode {
             scoring_cluster_arrangement: self.scoring_cluster_arrangement,
             scoring_is_aggregate_vessel: self.scoring_is_aggregate_vessel,
             scoring_cluster_vessel: self.scoring_cluster_vessel,
-            scoring_container_ancestors,
+            scoring_container_ancestors: self.scoring_container_ancestors.clone(),
             owner_geometry_source: self.owner_geometry_source,
             owner_geometry_anchor: self.owner_geometry_anchor,
             transaction_anchor_tala_id: self.transaction_anchor_tala_id,
@@ -1743,7 +1749,7 @@ pub(super) struct ScopeNodeMetadata {
     /// root-scope nodes.
     pub(super) parent_container: Option<NodeId>,
     pub(super) parent_tala_id: Option<i64>,
-    pub(super) container_ancestors: Vec<i64>,
+    pub(super) container_ancestors: ContainerAncestors,
     pub(super) herd_assignment: Option<HerdAssignment>,
     pub(super) tala_id: Option<i64>,
     pub(super) hierarchy: Option<HierarchyMembership>,
@@ -1805,7 +1811,7 @@ pub(super) struct ProjectedTransactionNode {
     pub(super) structural_ancestor_tala_ids: Vec<i64>,
     pub(super) node: ArenaNode,
     pub(super) container_tala_id: Option<i64>,
-    pub(super) ancestor_tala_ids: Vec<i64>,
+    pub(super) ancestor_tala_ids: ContainerAncestors,
     pub(super) child_tala_ids: Vec<i64>,
     pub(super) edges: Vec<ProjectedTransactionEdge>,
 }
@@ -1847,7 +1853,7 @@ pub(super) fn eager_projected_transaction_nodes(
 /// sees exactly the values it would own. No `&self` path writes a node's
 /// interior storage (Node.Edges headers, Nears slots, hierarchy records)
 /// or retains a handle to it through this map: its only interior readers are
-/// `visit_incident_nodes` (header identity for the batch fork) and the
+/// `visit_external_incident_nodes` (header identity for the batch fork) and the
 /// diagnostic projections.
 #[derive(Default)]
 pub(super) struct SharedNodeChildren {

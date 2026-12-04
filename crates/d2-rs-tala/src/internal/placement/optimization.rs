@@ -3635,6 +3635,7 @@ impl ArenaGraph {
         let mut container_wraps = super::transactions::TransposeContainerWraps::new(
             self,
             &original_aliased_external_children,
+            &original_aliased_aggregate_children,
         );
         let mut original_projected_adjacent_overrides = self.sized_adjacent_overrides.clone();
         let mut original_projected_edge_abductions = self.sized_edge_abductions.clone();
@@ -3669,7 +3670,7 @@ impl ArenaGraph {
             self.sized_collapsed_symmetry_neighbors.clone();
         let mut original_projected_cluster_boxes = self.sized_cluster_distance_boxes.clone();
         let original_projection_generations = self.projection_generations();
-        let overlap_geometry = self.refinement_validation_geometry();
+        let mut overlap_validation = self.refinement_overlap_validation();
         let (existing_overlaps, existing_exact_overlaps) = self.refinement_overlap_pairs();
         // transaction.go Commit uses the directional IsBadState pass. With
         // distinct, non-cluster nodes it includes every unordered pair tested
@@ -3771,7 +3772,7 @@ impl ArenaGraph {
             let (has_new_overlap, bad_state_overlap) = self.refinement_validation_overlaps(
                 &existing_overlaps,
                 symmetric_overlap_required,
-                overlap_geometry.as_deref(),
+                &mut overlap_validation,
             );
             let spacing_became_exact = self.existing_spacing_overlap_became_exact(
                 &existing_overlaps,

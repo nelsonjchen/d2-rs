@@ -101,7 +101,7 @@ impl ArenaGraph {
             return group
                 .map(|group| match self.owner_group(group) {
                     Some(record) => Ok(record.vessel()),
-                    None => self.require_owner_group(group).map(|()| unreachable!()),
+                    None => Err(self.missing_owner_group(group)),
                 })
                 .transpose();
         }
@@ -153,6 +153,7 @@ impl ArenaGraph {
         self.require_owner_group(id)?;
         Ok(Arc::clone(&self.shared_topology.groups[id.index()].1))
     }
+    #[inline]
     pub(super) fn owner_group(&self, id: OwnerGroupId) -> Option<&OwnerGroupRecord> {
         (Some(id.arena()) == self.topology_arena_id())
             .then(|| self.shared_topology.groups.get(id.index()))
@@ -160,16 +161,23 @@ impl ArenaGraph {
             .filter(|(actual, _)| *actual == id)
             .map(|(_, record)| record.as_ref())
     }
-    fn require_owner_group(&self, id: OwnerGroupId) -> Result<(), OwnerTopologyError> {
+    #[cold]
+    fn missing_owner_group(&self, id: OwnerGroupId) -> OwnerTopologyError {
         if Some(id.arena()) != self.topology_arena_id() {
-            return Err(OwnerTopologyError::ForeignArena {
+            OwnerTopologyError::ForeignArena {
                 expected: self.topology_arena_id(),
                 actual: Some(id.arena()),
-            });
+            }
+        } else {
+            OwnerTopologyError::UnknownGroup(id)
         }
+    }
+
+    #[inline]
+    fn require_owner_group(&self, id: OwnerGroupId) -> Result<(), OwnerTopologyError> {
         self.owner_group(id)
-            .ok_or(OwnerTopologyError::UnknownGroup(id))?;
-        Ok(())
+            .map(|_| ())
+            .ok_or_else(|| self.missing_owner_group(id))
     }
     pub(super) fn owner_group_fields(
         &self,
@@ -474,15 +482,18 @@ impl ArenaGraph {
         }
         Ok(self.owner_group(id).unwrap().read_policy())
     }
+    #[inline]
     pub(super) fn owner_cluster_policy(
         &self,
         id: OwnerGroupId,
     ) -> Result<super::owner_groups::OwnerClusterPolicy, OwnerTopologyError> {
-        self.require_owner_group(id)?;
+        let group = self
+            .owner_group(id)
+            .ok_or_else(|| self.missing_owner_group(id))?;
         if id.kind() != OwnerGroupKind::Cluster {
             return Err(OwnerTopologyError::GroupKindMismatch);
         }
-        Ok(self.owner_group(id).unwrap().policy())
+        Ok(group.policy())
     }
     pub(super) fn owner_sequence_abductions(
         &self,
@@ -552,6 +563,7 @@ impl ArenaGraph {
         self.owner_group(id).unwrap().set_orientation_policy(arrangement, desired, padding);
         Ok(())
     }
+    #[inline]
     pub(super) fn owner_graph_group_entry(
         &self,
         receiver: OwnerGraphId,

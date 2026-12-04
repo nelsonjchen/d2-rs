@@ -373,6 +373,7 @@ pub(super) struct SizedOptimizer<'a> {
     /// starting bits (Go's moveExact, with "not moved").
     move_exact: bool,
     position_scratch: Vec<PositionBits>,
+    published_positions: movement_adapter::PublishedPositions,
     scoring_view: super::scoring_view::SizedScoringView,
     /// Lengths of the node being scored, valid while this sweep's polls
     /// cannot replace its incident or member headers.
@@ -602,6 +603,7 @@ impl<'a> SizedOptimizer<'a> {
             memo: Default::default(),
             move_exact: false,
             position_scratch: Vec::new(),
+            published_positions: movement_adapter::PublishedPositions::default(),
             scoring_view: super::scoring_view::SizedScoringView::default(),
             charge_lens: None,
             current: None,
@@ -1523,6 +1525,9 @@ impl<'a> SizedOptimizer<'a> {
         scoring_context: Option<&dyn super::limits::Context>,
     ) -> Result<bool, OptimizationError> {
         if let Some(session) = owner_session {
+            if self.graph.has_bound_points() || session.owner().has_bound_points() {
+                self.published_positions.invalidate();
+            }
             let mut result = self.move_to_best_inner(
                 node,
                 points,
@@ -1531,6 +1536,9 @@ impl<'a> SizedOptimizer<'a> {
                 owner_guard.as_deref_mut(),
                 scoring_context,
             );
+            if !matches!(result, Ok((_, CandidatePublication::Complete))) {
+                self.published_positions.invalidate();
+            }
             match &mut result {
                 Ok((_, CandidatePublication::Complete)) => {}
                 Ok((_, CandidatePublication::Legacy(Some(known)))) => {
@@ -1597,7 +1605,7 @@ impl<'a> SizedOptimizer<'a> {
         // before asking for symmetry. Ordinary edge scores already read
         // owner positions, so only workspace-backed terms need publication.
         let defer_candidate_publication = owner_session.as_deref().is_some_and(|session| {
-            movement_adapter::owner_edge_score_with_inert_external(
+            self.published_positions.allows_owner_score(
                 self.graph,
                 session,
                 node,
@@ -1648,10 +1656,15 @@ impl<'a> SizedOptimizer<'a> {
             && self.graph.nodes[node.0 as usize].shape != ShapeKind::SqlTable;
         let mirror_for_observation = trace_move
             || quiet::verify()
-            || crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE")
             || crate::internal::trace_env_enabled("D2RS_VERIFY_SIZED_UNDO_LOG")
             || crate::internal::trace_env_enabled("D2RS_VERIFY_UX_PERF");
         let publish_once = owner_symmetry && !mirror_for_observation;
+        // Compare owner symmetry reads with an eager mirror without changing
+        // the live workspace that the publication verifier checks at exit.
+        #[cfg(feature = "diagnostic-traces")]
+        let mut symmetry_reference = (publish_once
+            && crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE"))
+        .then(|| self.graph.clone());
         if trace_move {
             eprint!(
                 "SIZED_MOVE_RUST node={} begin current={},{} must={must_improve} descendants=",
@@ -1776,16 +1789,22 @@ impl<'a> SizedOptimizer<'a> {
             // different reassociation/rounding on a few non-integral scores.
             let mut known = score_memo::Slot::default();
             let mut key = None;
-            let mut owner_authoritative = false;
+            let mut owner_authoritative = owner_session.as_deref().is_some_and(|session| {
+                optimizer
+                    .published_positions
+                    .members_are_current(optimizer.graph, session)
+            });
             if let Some(costs) = memo_costs
                 && let Some(session) = owner_session.as_deref_mut()
             {
                 // The publication candidate_edge_length makes first, so the
                 // key is the position the score sees.
-                session
-                    .update_current_member_positions(optimizer.graph)
-                    .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
-                owner_authoritative = true;
+                if !owner_authoritative {
+                    session
+                        .update_current_member_positions(optimizer.graph)
+                        .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
+                    owner_authoritative = true;
+                }
                 key = Self::memo_key(session, node);
                 if let Some((x, y)) = key {
                     known = optimizer.memo.lookup(node, x, y, costs);
@@ -2329,12 +2348,16 @@ impl<'a> SizedOptimizer<'a> {
                         .as_ref()
                         .expect("owner candidate movement")
                         .session_ref();
-                    self.graph.sized_symmetry_with_owner_positions(
-                        node,
-                        score_context,
-                        session,
-                        false,
-                    )
+                    #[cfg(feature = "diagnostic-traces")]
+                    let graph = if let Some(reference) = &mut symmetry_reference {
+                        movement_adapter::publish_complete_positions(reference, session);
+                        reference
+                    } else {
+                        &*self.graph
+                    };
+                    #[cfg(not(feature = "diagnostic-traces"))]
+                    let graph = &*self.graph;
+                    graph.sized_symmetry_with_owner_positions(node, score_context, session, false)
                 } else {
                     self.graph.sized_symmetry_checked(node, true, score_context)
                 }
@@ -2535,12 +2558,16 @@ impl<'a> SizedOptimizer<'a> {
                 // a final publication can correct a stale transport slot.
                 let exact = movement.root_position() == Some(current)
                     && movement.positions_exact()
-                    && movement_adapter::complete_positions_match(
-                        self.graph,
-                        movement.session_ref(),
-                    );
+                    && self
+                        .published_positions
+                        .matches(self.graph, movement.session_ref());
                 exact_without_mirror = Some(exact);
-                movement_adapter::publish_complete_positions(self.graph, movement.session_ref());
+                self.published_positions.publish(
+                    self.graph,
+                    movement.session_ref(),
+                    exact,
+                    movement.captured_nodes(),
+                );
             } else {
                 movement_adapter::mirror_known(
                     self.graph,
@@ -2845,7 +2872,11 @@ impl<'a> SizedOptimizer<'a> {
     ) -> Result<(), OptimizationError> {
         let mut candidates = self.nodes.clone();
         self.rng.shuffle(&mut candidates);
-        if let Some(session) = owner_session {
+        if let Some(session) = owner_session
+            && !self
+                .published_positions
+                .members_are_current(self.graph, session)
+        {
             session
                 .update_current_member_positions(self.graph)
                 .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
@@ -3922,12 +3953,15 @@ impl<'a> SizedOptimizer<'a> {
             self.graph,
             owner_session.as_deref().map(OwnerScoreSession::owner),
         );
+        // Compaction and other stages can run between optimizer passes.
+        self.published_positions.invalidate();
         let result = self.optimize_limit_inner(
             temperature,
             limit,
             owner_session.as_deref_mut(),
             owner_guard,
         );
+        self.published_positions.invalidate();
         if result.is_ok() {
             // beginExternalChanges.
             self.memo.capture_image(
@@ -4550,6 +4584,8 @@ impl<'a> SizedOptimizer<'a> {
                     self.skip_swap_search(owner_session.as_deref_mut())?;
                     None
                 } else {
+                    // A rejected swap trial can still change position bits.
+                    self.published_positions.invalidate();
                     let candidate = self.best_swap_candidate(node, owner_session.as_deref_mut())?;
                     let unchanged =
                         candidate.is_none() && self.quiet_stamp(&owner_session) == swap_stamp;
@@ -4716,6 +4752,7 @@ impl<'a> SizedOptimizer<'a> {
                         if skip_transpose && !quiet::verify() {
                             false
                         } else {
+                            self.published_positions.invalidate();
                             let transposed = self.transpose_tracked(
                                 node,
                                 edge_abduction_mode,
@@ -4793,6 +4830,7 @@ impl<'a> SizedOptimizer<'a> {
                         }
                         // reSearchHub scores with other edges: the memo is
                         // suspended, and a move of the hub is recorded after.
+                        self.published_positions.invalidate();
                         self.memo.suspended = true;
                         self.move_exact = true;
                         let retried = self.retry_without_hub_spokes(

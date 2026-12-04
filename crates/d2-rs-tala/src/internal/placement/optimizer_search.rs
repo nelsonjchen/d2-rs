@@ -88,7 +88,7 @@ fn closest_distance_not_found(owner:&ArenaGraph,node:NodeId,point:&dyn SpatialPo
 }
 pub(super) fn owner_search_debug_id(owner:&ArenaGraph,node:Option<NodeId>)->Result<String,OptimizationError>{
     use super::owner_groups::OwnerGroupKind;
-    let Some(node)=node else{return Ok("nil".into());};let live=&owner.nodes[node.0 as usize];if let Some(id)=&live.d2_id{return Ok(id.clone());}
+    let Some(node)=node else{return Ok("nil".into());};let live=&owner.nodes[node.0 as usize];if let Some(id)=live.d2_id.as_deref(){return Ok(id.to_owned());}
     let graph=owner.topology_node_owner(node);
     let cluster=owner.owner_is_cluster_vessel(node);
     let group=if cluster{let graph=graph.expect("runtime error: invalid memory address or nil pointer dereference");Some((true,owner.owner_graph_group_entry(graph,OwnerGroupKind::Cluster,Some(node)).map_err(|e|OptimizationError::Invalid(e.to_string()))?.flatten().expect("runtime error: invalid memory address or nil pointer dereference")))}else if let Some(graph)=graph{owner.owner_graph_group_entry(graph,OwnerGroupKind::Sequence,Some(node)).map_err(|e|OptimizationError::Invalid(e.to_string()))?.map(|group|(false,group.expect("runtime error: invalid memory address or nil pointer dereference")))}else{None};

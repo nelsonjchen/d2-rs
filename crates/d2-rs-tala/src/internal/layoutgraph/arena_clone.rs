@@ -14,20 +14,39 @@ impl Clone for ArenaGraph {
             .iter()
             .map(|e| e.route.header().clone())
             .collect::<Vec<_>>();
-        let (shared_topology, routes, maps) = self.shared_topology.clone_with_routes(
+        let mut incident_headers = self
+            .nodes
+            .iter()
+            .map(|node| node.edges.header())
+            .collect::<Vec<_>>();
+        self.visit_external_incident_nodes(|node| incident_headers.push(node.edges.header()));
+        let (shared_topology, routes, maps, incidents) = self.shared_topology.clone_with_routes(
             &headers,
             &[
                 self.containers.share_map(),
                 self.hubs.header(),
                 self.common_uncle_siblings.header(),
             ],
+            incident_headers,
         );
         let mut edges = self.edge_records.clone();
         for (edge, route) in edges.iter_mut().zip(routes) {
             edge.route.replace(RoutePoints::from_header(route));
         }
+        let mut incidents = incidents.into_iter().map(IncidentEdges::from_header);
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let edges = incidents.next().expect("detached node incidence");
+                node.clone_with_handles(edges, node.nears.clone())
+            })
+            .collect::<Vec<_>>();
+        let edge_order = shared_topology
+            .original_edge_order()
+            .unwrap_or_else(|| self.edge_order.clone());
         let mut result = Self {
-            nodes: self.nodes.clone(),
+            nodes: nodes.into(),
             trial_geometry_writes: Default::default(),
             shared_topology,
             node_order: self.node_order.clone(),
@@ -61,7 +80,7 @@ impl Clone for ArenaGraph {
             edge_records: edges,
             source_edge_endpoints: self.source_edge_endpoints.clone(),
             source_edge_endpoints_by_id: self.source_edge_endpoints_by_id.clone(),
-            edge_order: self.edge_order.clone(),
+            edge_order,
             incident_edge_order: self.incident_edge_order.clone(),
             external_edge_counts: self.external_edge_counts.clone(),
             placement_scope_owned: self.placement_scope_owned,
@@ -136,7 +155,10 @@ impl Clone for ArenaGraph {
             tree_routing_nodes: self.tree_routing_nodes.clone(),
             tree_sentinels: self.tree_sentinels.clone(),
         };
-        result.detach_incident_storage_from(self);
+        result.visit_external_incident_nodes_mut(|node| {
+            node.edges = incidents.next().expect("detached external node incidence");
+        });
+        assert!(incidents.next().is_none());
         result.detach_hierarchy_storage();
         result.bind_root_proximity_fields();
         result

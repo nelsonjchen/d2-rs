@@ -237,11 +237,13 @@ impl Pipeline {
                 let uncle_size = self.graph.nodes[uncle.0 as usize].rect.size;
                 for cousins in nodes.iter().map(|(_, cousins)| cousins) {
                     for cousin in cousins {
-                        let Some(assignment) = self.graph.herd_assignment_snapshot(*cousin) else {
+                        let Some((orientation, same_side, opposite_side)) =
+                            self.graph.herd_pair_counts(*cousin)
+                        else {
                             continue;
                         };
                         if !matches!(
-                            assignment.orientation,
+                            orientation,
                             Orientation::Top
                                 | Orientation::Right
                                 | Orientation::Bottom
@@ -255,7 +257,7 @@ impl Pipeline {
                                     .external_id
                             )));
                         }
-                        let can_use_both_sides = match assignment.orientation {
+                        let can_use_both_sides = match orientation {
                             Orientation::Top | Orientation::Bottom => {
                                 uncle_size.width >= uncle_size.height * 2.0
                             }
@@ -265,17 +267,14 @@ impl Pipeline {
                             _ => false,
                         };
                         sides.retain(|side| {
-                            *side == assignment.orientation.opposite()
-                                || (can_use_both_sides && *side == assignment.orientation)
+                            *side == orientation.opposite()
+                                || (can_use_both_sides && *side == orientation)
                         });
                         if preferred.is_none() {
-                            let side = if can_use_both_sides
-                                && assignment.same_side_paired.len()
-                                    < assignment.opposite_side_paired.len()
-                            {
-                                assignment.orientation
+                            let side = if can_use_both_sides && same_side < opposite_side {
+                                orientation
                             } else {
-                                assignment.orientation.opposite()
+                                orientation.opposite()
                             };
                             preferred = Some(side);
                         }
@@ -323,16 +322,16 @@ impl Pipeline {
                     let node = *node;
                     let Some(node_orientation) = self
                         .graph
-                        .herd_assignment_snapshot(node)
-                        .map(|assignment| assignment.orientation)
+                        .herd_fence_snapshot(node)
+                        .map(|(orientation, _)| orientation)
                     else {
                         continue;
                     };
                     for cousin in cousins {
                         let Some(cousin_orientation) = self
                             .graph
-                            .herd_assignment_snapshot(*cousin)
-                            .map(|assignment| assignment.orientation)
+                            .herd_fence_snapshot(*cousin)
+                            .map(|(orientation, _)| orientation)
                         else {
                             continue;
                         };
@@ -356,28 +355,24 @@ impl Pipeline {
                     herd_poll()?;
                     let Some(source) = nodes.iter().find_map(|node| {
                         graph
-                            .herd_assignment_snapshot(*node)
-                            .filter(|assignment| assignment.orientation != Orientation::None)
+                            .herd_fence_snapshot(*node)
+                            .filter(|(orientation, _)| *orientation != Orientation::None)
                             .map(|_| *node)
                     }) else {
                         continue;
                     };
                     for node in nodes {
-                        if graph.herd_assignment_snapshot(*node).is_none() {
+                        if !graph.has_herd_assignment(*node) {
                             graph.copy_node_herd(source, *node);
                             changed = true;
-                        } else if let Some(assignment) = graph.herd_assignment_snapshot(*node) {
-                            let expected = graph
-                                .herd_assignment_snapshot(source)
-                                .expect("source herd")
-                                .orientation;
-                            if assignment.orientation != Orientation::None
-                                && assignment.orientation != expected
-                            {
+                        } else if let Some((orientation, _)) = graph.herd_fence_snapshot(*node) {
+                            let expected =
+                                graph.herd_fence_snapshot(source).expect("source herd").0;
+                            if orientation != Orientation::None && orientation != expected {
                                 return Err(herd_invariant(format!(
                                     "node {} has herd orientation {:?}; expected {:?}",
                                     graph.topology_node(*node).expect("herd node").external_id,
-                                    assignment.orientation,
+                                    orientation,
                                     expected
                                 )));
                             }
@@ -402,8 +397,8 @@ impl Pipeline {
             for node in nodes.iter().map(|(node, _)| *node) {
                 let Some(assignment) = self
                     .graph
-                    .herd_assignment_snapshot(node)
-                    .map(|assignment| assignment.orientation)
+                    .herd_fence_snapshot(node)
+                    .map(|(orientation, _)| orientation)
                 else {
                     continue;
                 };

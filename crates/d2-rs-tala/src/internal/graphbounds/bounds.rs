@@ -870,7 +870,7 @@ mod tests {
         );
         let mut changed = projected.clone();
         changed[0].scoring_container_parent = None;
-        changed[0].scoring_container_ancestors.clear();
+        changed[0].scoring_container_ancestors = Default::default();
         changed[1].position.as_mut().unwrap().x += 100.0;
         let identities = [(NodeId(2), &changed[0]), (NodeId(3), &changed[1])];
         assert_eq!(

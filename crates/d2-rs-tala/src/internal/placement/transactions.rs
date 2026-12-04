@@ -108,6 +108,47 @@ struct ExternalWrapEntry {
     children: Vec<WrapGeometry>,
     output: Option<(Size, Point, Point)>,
     has_replaced_children: bool,
+    targets: ExternalRefitTargets,
+}
+
+#[derive(Default)]
+struct ExternalRefitTargets {
+    owner_slot: Option<usize>,
+    ordinary: Vec<(i64, usize)>,
+    aggregate: Vec<(i64, usize)>,
+}
+
+fn publish_external_refit(
+    children: &mut BTreeMap<i64, Vec<ArenaNode>>,
+    slots: Option<&[(i64, usize)]>,
+    updated: &ArenaNode,
+) {
+    if let Some(slots) = slots {
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_TRANSPOSE_REFIT_TARGETS") {
+            let matching = children.iter().flat_map(|(&key, children)| {
+                children
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(slot, child)| {
+                        (child.tala_id == updated.tala_id).then_some((key, slot))
+                    })
+            });
+            assert!(
+                slots.iter().copied().eq(matching),
+                "refit alias slots changed"
+            );
+        }
+        for &(key, slot) in slots {
+            children.get_mut(&key).expect("transpose refit alias key")[slot].clone_from(updated);
+        }
+    } else {
+        for child in children.values_mut().flatten() {
+            if child.tala_id == updated.tala_id {
+                child.clone_from(updated);
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -119,7 +160,11 @@ thread_local! {
 #[cfg(not(target_arch = "wasm32"))]
 impl TransposeContainerWraps {
     #[inline(never)]
-    pub(super) fn new(graph: &ArenaGraph, aliases: &[(i64, usize, ArenaNode)]) -> Option<Self> {
+    pub(super) fn new(
+        graph: &ArenaGraph,
+        ordinary_aliases: &[(i64, usize, ArenaNode)],
+        aggregate_aliases: &[(i64, usize, ArenaNode)],
+    ) -> Option<Self> {
         if graph.transaction_external_containers.is_empty()
             || graph.transaction_external_container_children.is_empty()
         {
@@ -139,9 +184,25 @@ impl TransposeContainerWraps {
         {
             entry.parent = None;
             // The rollback journal follows the map's sorted key order.
-            entry.has_replaced_children = aliases
+            entry.has_replaced_children = ordinary_aliases
                 .binary_search_by_key(&container.tala_id, |&(parent, _, _)| parent)
                 .is_ok();
+            // Go's containers, members and ordinary nodes share pointers.
+            // For this stable transpose, remember where Rust must write the
+            // new box. The trial discards this index if a flip replaces the graph.
+            entry.targets.owner_slot = graph
+                .nodes
+                .iter()
+                .position(|node| node.tala_id == container.tala_id);
+            for (slots, aliases) in [
+                (&mut entry.targets.ordinary, ordinary_aliases),
+                (&mut entry.targets.aggregate, aggregate_aliases),
+            ] {
+                slots.clear();
+                slots.extend(aliases.iter().filter_map(|(key, slot, child)| {
+                    (child.tala_id == container.tala_id).then_some((*key, *slot))
+                }));
+            }
         }
         Some(Self(entries))
     }
@@ -510,7 +571,7 @@ fn transaction_broad_phase_pairs(
     dirty: Option<&[bool]>,
     mut visit: impl FnMut(usize, usize) -> bool,
 ) -> bool {
-    let found = transaction_broad_phase_pairs_unverified(boxes, dirty, &mut visit);
+    let found = transaction_broad_phase_pairs_unverified(boxes, dirty, &mut Vec::new(), &mut visit);
     #[cfg(feature = "diagnostic-traces")]
     if crate::internal::trace_env_enabled("D2RS_VERIFY_BROAD_PHASE") {
         // Every pair, in index order, through the same prefilter.
@@ -542,6 +603,7 @@ fn transaction_broad_phase_pairs(
 fn transaction_broad_phase_pairs_unverified(
     boxes: &[Option<TransactionOverlapBox>],
     dirty: Option<&[bool]>,
+    order: &mut Vec<usize>,
     mut visit: impl FnMut(usize, usize) -> bool,
 ) -> bool {
     const MAX_SAFE_DELTA: f64 = 500.0;
@@ -568,7 +630,8 @@ fn transaction_broad_phase_pairs_unverified(
             return false;
         }
     }
-    let mut order = Vec::with_capacity(boxes.len());
+    order.clear();
+    order.reserve(boxes.len());
     order.extend(
         (0..boxes.len())
             .filter(|&index| boxes[index].is_some_and(|geometry| !geometry.position.x.is_nan())),
@@ -616,6 +679,16 @@ fn transaction_broad_phase_pairs_unverified(
         }
     }
     false
+}
+
+/// Graph order and geometry at one refinement rollback point, plus scratch
+/// reused by the trials from that point.
+#[derive(Default)]
+pub(super) struct RefinementOverlapValidation {
+    baseline: Option<Vec<(NodeId, Option<Point>, Size)>>,
+    boxes: Vec<Option<TransactionOverlapBox>>,
+    dirty: Vec<bool>,
+    sweep_order: Vec<usize>,
 }
 
 /// Membership view of a projected state's existing overlap index pairs.
@@ -6084,13 +6157,10 @@ impl ArenaGraph {
         node.container = container;
         node.scoring_container_parent =
             container.map(|container| self.active_node_tala_id(container));
-        node.scoring_container_ancestors.clear();
-        let mut current = container;
-        while let Some(ancestor) = current {
-            node.scoring_container_ancestors
-                .push(self.active_node_tala_id(ancestor));
-            current = self.active_node_container(ancestor);
-        }
+        node.scoring_container_ancestors =
+            std::iter::successors(container, |&ancestor| self.active_node_container(ancestor))
+                .map(|ancestor| self.active_node_tala_id(ancestor))
+                .collect();
         let child_tala_ids = if node.is_container {
             let mut seen = BTreeSet::new();
             self.container_node_order(Some(node_id))
@@ -6936,29 +7006,27 @@ impl ArenaGraph {
     /// transaction.go geometryChanged, unchanged pairs retain the constructor's
     /// overlap exceptions. Aggregate flips also carry projected edge state, so
     /// keep the full pair validation whenever those adapters are present.
-    pub(super) fn refinement_validation_geometry(
-        &self,
-    ) -> Option<Vec<(NodeId, Option<Point>, Size)>> {
-        if !self.clusters.is_empty() || !self.sequences.is_empty() {
-            return None;
-        }
-        Some(
+    pub(super) fn refinement_overlap_validation(&self) -> RefinementOverlapValidation {
+        let baseline = (self.clusters.is_empty() && self.sequences.is_empty()).then(|| {
             self.graph_node_order_cow()
                 .iter()
                 .copied()
                 .map(|id| (id, self.active_node_position(id), self.active_node_size(id)))
-                .collect(),
-        )
+                .collect()
+        });
+        RefinementOverlapValidation {
+            baseline,
+            ..RefinementOverlapValidation::default()
+        }
     }
 
-    /// Transaction.Commit builds nearby-box candidates before the symmetric
-    /// and directional checks. Share that broad phase for the two refinement
-    /// paths, keeping each exact predicate's operand order and exceptions.
+    /// Reuse graph-order scratch across geometry trials. Go scans only the
+    /// rows for changed boxes when they are sparse, and sweeps otherwise.
     pub(super) fn refinement_validation_overlaps(
         &self,
         existing_overlaps: &BTreeSet<(NodeId, NodeId)>,
         include_symmetric: bool,
-        baseline: Option<&[(NodeId, Option<Point>, Size)]>,
+        validation: &mut RefinementOverlapValidation,
     ) -> (bool, bool) {
         let fallback = || {
             (
@@ -6973,118 +7041,121 @@ impl ArenaGraph {
             return fallback();
         }
         let nodes = self.graph_node_order_cow();
-        let baseline = baseline.filter(|original| {
+        let RefinementOverlapValidation {
+            baseline,
+            boxes,
+            dirty,
+            sweep_order,
+        } = validation;
+        let baseline = baseline.as_deref().filter(|original| {
             original.len() == nodes.len()
                 && original
                     .iter()
                     .zip(nodes.iter())
                     .all(|(entry, id)| entry.0 == *id)
         });
-        let mut placed = Vec::with_capacity(nodes.len());
-        for (index, &id) in nodes.iter().enumerate() {
-            let Some(position) = self.active_node_position(id) else {
-                continue;
-            };
-            let size = self.active_node_size(id);
-            if !position.x.is_finite()
-                || !position.y.is_finite()
-                || !size.width.is_finite()
-                || !size.height.is_finite()
-                || size.width < 0.0
-                || size.height < 0.0
-                || !(position.x + size.width).is_finite()
-                || !(position.y + size.height).is_finite()
-            {
-                return fallback();
-            }
-            let unchanged = baseline.is_some_and(|original| {
-                let (_, old_position, old_size) = original[index];
-                old_position.is_some_and(|old| {
-                    old.x.to_bits() == position.x.to_bits()
-                        && old.y.to_bits() == position.y.to_bits()
-                }) && old_size.width.to_bits() == size.width.to_bits()
-                    && old_size.height.to_bits() == size.height.to_bits()
-            });
-            placed.push((index, id, position, size, !unchanged));
+        boxes.clear();
+        boxes.reserve(nodes.len());
+        dirty.clear();
+        if baseline.is_some() {
+            dirty.reserve(nodes.len());
         }
-        placed.stable_sort_by(|left, right| {
-            left.2
-                .x
-                .partial_cmp(&right.2.x)
-                .unwrap()
-                .then(left.0.cmp(&right.0))
-        });
+        for (index, &id) in nodes.iter().enumerate() {
+            let bounds = if let Some(position) = self.active_node_position(id) {
+                let size = self.active_node_size(id);
+                let bounds = TransactionOverlapBox::new(position, size);
+                if !position.x.is_finite()
+                    || !position.y.is_finite()
+                    || !size.width.is_finite()
+                    || !size.height.is_finite()
+                    || size.width < 0.0
+                    || size.height < 0.0
+                    || !bounds.right.is_finite()
+                    || !bounds.bottom.is_finite()
+                {
+                    return fallback();
+                }
+                if let Some(original) = baseline {
+                    let (_, old_position, old_size) = original[index];
+                    let unchanged = old_position.is_some_and(|old| {
+                        old.x.to_bits() == position.x.to_bits()
+                            && old.y.to_bits() == position.y.to_bits()
+                    }) && old_size.width.to_bits() == size.width.to_bits()
+                        && old_size.height.to_bits() == size.height.to_bits();
+                    dirty.push(!unchanged);
+                }
+                Some(bounds)
+            } else {
+                if baseline.is_some() {
+                    dirty.push(false);
+                }
+                None
+            };
+            boxes.push(bounds);
+        }
+        let check = |first: usize, second: usize, symmetric: &mut bool, directional: &mut bool| {
+            // Spacing is directional. Keep the operand order from Graph.Nodes
+            // for the symmetric check, regardless of broad-phase visit order.
+            let (first, second) = (first.min(second), first.max(second));
+            let (left, right) = (nodes[first], nodes[second]);
+            let pair = (left.min(right), left.max(right));
+            if existing_overlaps.contains(&pair) {
+                return false;
+            }
+            let left_receives = left != right && self.nodes[left.0 as usize].cluster.is_none();
+            let right_receives = left != right && self.nodes[right.0 as usize].cluster.is_none();
+            let a = boxes[first].unwrap();
+            let b = boxes[second].unwrap();
+            let forward_overlap = ((include_symmetric && !*symmetric)
+                || (!*directional && left_receives))
+                && a.overlaps(b, self.spacing_delta_with_loops(left, right, a.position));
+            let reverse_overlap = !*directional
+                && right_receives
+                && b.overlaps(a, self.spacing_delta_with_loops(right, left, b.position));
+            // Ancestry is a pure read, needed only for a geometric hit.
+            if !(forward_overlap || reverse_overlap)
+                || self.active_is_descendant_of(left, right)
+                || self.active_is_descendant_of(right, left)
+            {
+                return false;
+            }
+            *symmetric |= include_symmetric && forward_overlap;
+            *directional |= reverse_overlap || (forward_overlap && left_receives);
+            (!include_symmetric || *symmetric) && *directional
+        };
+        let dirty = baseline.is_some().then_some(dirty.as_slice());
         let mut symmetric = false;
         let mut directional = false;
-        let mut active = Vec::<usize>::new();
-        for (current, &(index, id, position, size, changed)) in placed.iter().enumerate() {
-            // Keep equality, as the recovered 500-unit filter uses strict gaps.
-            active.retain(|&previous| {
-                let (_, _, other, other_size, _) = placed[previous];
-                !(other.x + other_size.width + 500.0 < position.x)
-            });
-            for &previous in &active {
-                let (other_index, other_id, other, other_size, other_changed) = placed[previous];
-                if !changed && !other_changed {
-                    continue;
-                }
-                let (left, right, a, b, left_size, right_size) = if index < other_index {
-                    (id, other_id, position, other, size, other_size)
-                } else {
-                    (other_id, id, other, position, other_size, size)
-                };
-                let pair = if left < right {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                if existing_overlaps.contains(&pair) {
-                    continue;
-                }
-                let forward =
-                    !transaction_overlap_prefilter_excludes_pair(a, left_size, b, right_size);
-                let reverse =
-                    !transaction_overlap_prefilter_excludes_pair(b, right_size, a, left_size);
-                let need_forward = (include_symmetric && !symmetric)
-                    || (!directional
-                        && left != right
-                        && self.nodes[left.0 as usize].cluster.is_none());
-                let forward_overlap = forward && need_forward && {
-                    let delta = self.spacing_delta_with_loops(left, right, a);
-                    a.x < b.x + right_size.width + delta
-                        && b.x < a.x + left_size.width + delta
-                        && a.y < b.y + right_size.height + delta
-                        && b.y < a.y + left_size.height + delta
-                };
-                let reverse_overlap = reverse
-                    && !directional
-                    && left != right
-                    && self.nodes[right.0 as usize].cluster.is_none()
-                    && {
-                        let delta = self.spacing_delta_with_loops(right, left, b);
-                        b.x < a.x + left_size.width + delta
-                            && a.x < b.x + right_size.width + delta
-                            && b.y < a.y + left_size.height + delta
-                            && a.y < b.y + right_size.height + delta
-                    };
-                // Ancestry is a pure read. Resolve it only for an actual
-                // geometric hit, rather than for every pair in the graph.
-                if !(forward_overlap || reverse_overlap)
-                    || self.active_is_descendant_of(left, right)
-                    || self.active_is_descendant_of(right, left)
-                {
-                    continue;
-                }
-                symmetric |= include_symmetric && forward_overlap;
-                directional |= reverse_overlap
-                    || (forward_overlap
-                        && left != right
-                        && self.nodes[left.0 as usize].cluster.is_none());
-                if (!include_symmetric || symmetric) && directional {
-                    return (symmetric, directional);
+        transaction_broad_phase_pairs_unverified(boxes, dirty, sweep_order, |first, second| {
+            check(first, second, &mut symmetric, &mut directional)
+        });
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_BROAD_PHASE") {
+            let mut expected_symmetric = false;
+            let mut expected_directional = false;
+            'pairs: for first in 0..boxes.len() {
+                let Some(a) = boxes[first] else { continue };
+                for (second, &other) in boxes.iter().enumerate().skip(first + 1) {
+                    let Some(b) = other else { continue };
+                    if dirty.is_none_or(|dirty| dirty[first] || dirty[second])
+                        && !transaction_overlap_prefilter_excludes_pair(
+                            a.position, a.size, b.position, b.size,
+                        )
+                        && check(
+                            first,
+                            second,
+                            &mut expected_symmetric,
+                            &mut expected_directional,
+                        )
+                    {
+                        break 'pairs;
+                    }
                 }
             }
-            active.push(current);
+            assert_eq!(
+                (symmetric, directional),
+                (expected_symmetric, expected_directional)
+            );
         }
         (symmetric, directional)
     }
@@ -8841,12 +8912,20 @@ impl ArenaGraph {
             // Keep our flattened child offsets relative to that moved owner so
             // endpoint restoration still resolves to each child's unchanged
             // absolute position during the transaction score.
-            if let Some(owner) = self
-                .nodes
-                .iter()
-                .find(|node| node.tala_id == tala_id)
-                .map(|node| node.input_id)
+            #[cfg(not(target_arch = "wasm32"))]
+            let targets = wraps.as_deref().map(|wraps| &wraps.0[index].targets);
+            #[cfg(target_arch = "wasm32")]
+            let targets: Option<&ExternalRefitTargets> = None;
+            let find_owner = || self.nodes.iter().position(|node| node.tala_id == tala_id);
+            let owner_slot = targets.map_or_else(find_owner, |targets| targets.owner_slot);
+            #[cfg(feature = "diagnostic-traces")]
+            if targets.is_some()
+                && crate::internal::trace_env_enabled("D2RS_VERIFY_TRANSPOSE_REFIT_TARGETS")
             {
+                assert_eq!(owner_slot, find_owner());
+            }
+            if let Some(slot) = owner_slot {
+                let owner = self.nodes[slot].input_id;
                 self.adjust_projected_offsets_for_refit(
                     owner,
                     Point {
@@ -8854,34 +8933,24 @@ impl ArenaGraph {
                         y: position.y - current.y,
                     },
                 );
-            }
-            // The recovered transaction stores the same *Node pointer in both
-            // Graph.Nodes and Graph.Containers.  External projections are
-            // arena clones, so publish the refit back to the active owner as
-            // well; otherwise relative projected offsets are measured against
-            // the stale active origin and lose a pixel whenever wrapChildren
-            // moves the retained container by one cell.
-            if let Some(active) = self.nodes.iter_mut().find(|node| node.tala_id == tala_id) {
-                self.trial_geometry_writes.record_node(active.input_id);
+                // Write the owner before publishing the refitted box to its aliases.
+                let active = &mut self.nodes[slot];
+                self.trial_geometry_writes.record_node(owner);
                 active.position = Some(position);
                 active.rect.origin = position;
                 active.rect.size = updated_size;
             }
             let updated = &self.transaction_external_containers[index];
-            for siblings in self.transaction_external_container_children.values_mut() {
-                for child in siblings {
-                    if child.tala_id == tala_id {
-                        child.clone_from(updated);
-                    }
-                }
-            }
-            for members in self.transaction_external_aggregate_children.values_mut() {
-                for member in members {
-                    if member.tala_id == tala_id {
-                        member.clone_from(updated);
-                    }
-                }
-            }
+            publish_external_refit(
+                &mut self.transaction_external_container_children,
+                targets.map(|targets| targets.ordinary.as_slice()),
+                updated,
+            );
+            publish_external_refit(
+                &mut self.transaction_external_aggregate_children,
+                targets.map(|targets| targets.aggregate.as_slice()),
+                updated,
+            );
             // Every flattened endpoint/obstruction cache is another view of
             // the same recovered *Node.Box. Refit dimensions must be visible
             // before the immediately following cluster/sequence sync.
@@ -10805,9 +10874,14 @@ impl ArenaGraph {
             // Go's sumNodeEdgeLengths (edge_length_fanout.go:85) shares the
             // evaluation only when edgeLengthHelpers grants a helper, for
             // checked and unchecked callers alike.
-            let participants =
-                super::snapshot::scoring_parallelism().min(super::snapshot::seed_parallelism());
-            let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), participants);
+            let seed_participants = super::snapshot::seed_parallelism();
+            let participants = super::snapshot::scoring_parallelism().min(seed_participants);
+            let helpers = edge_length_helpers_for_seed(
+                nodes.len(),
+                self.edge_order.len(),
+                participants,
+                seed_participants,
+            );
             if helpers > 0 {
                 return scoring_result_sum_shared(
                     super::snapshot::seed_helper_pool(),
@@ -10870,9 +10944,14 @@ impl ArenaGraph {
         #[cfg(not(target_arch = "wasm32"))]
         if scoring_uses_worker_boundary(nodes.len(), force_serial, tracing_enabled) {
             // Same sharing rule as the checked sum: edgeLengthHelpers.
-            let participants =
-                super::snapshot::scoring_parallelism().min(super::snapshot::seed_parallelism());
-            let helpers = edge_length_helpers(nodes.len(), self.edge_order.len(), participants);
+            let seed_participants = super::snapshot::seed_parallelism();
+            let participants = super::snapshot::scoring_parallelism().min(seed_participants);
+            let helpers = edge_length_helpers_for_seed(
+                nodes.len(),
+                self.edge_order.len(),
+                participants,
+                seed_participants,
+            );
             if helpers > 0 {
                 return scoring_result_sum_shared(
                     super::snapshot::seed_helper_pool(),
@@ -10991,6 +11070,23 @@ fn start_scoring_helpers<'scope>(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn edge_length_helpers_for_seed(
+    node_count: usize,
+    edge_count: usize,
+    participants: usize,
+    seed_participants: usize,
+) -> usize {
+    // Rayon joins queued helpers even when the caller has already finished their
+    // work. Require more work to justify that hand-off while seeds share the pool.
+    if node_count.saturating_add(edge_count) < EDGE_LENGTH_SEED_RACE_MIN_WORK
+        && seed_participants < super::snapshot::available_parallelism()
+    {
+        return 0;
+    }
+    edge_length_helpers(node_count, edge_count, participants)
+}
+
 /// Go's edgeLengthHelpers (edge_length_fanout.go:35), using the CPU share of
 /// the seed for GOMAXPROCS. Callers have already applied
 /// edgeLengthWorkerCount's more-than-ten-nodes rule.
@@ -11015,6 +11111,9 @@ const EDGE_LENGTH_CHUNK_NODES: usize = 8;
 /// edgeLengthParallelMinWork (edge_length_fanout.go).
 #[cfg(not(target_arch = "wasm32"))]
 const EDGE_LENGTH_PARALLEL_MIN_WORK: usize = 128;
+
+#[cfg(not(target_arch = "wasm32"))]
+const EDGE_LENGTH_SEED_RACE_MIN_WORK: usize = 240;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn scoring_uses_worker_boundary(
@@ -12258,22 +12357,38 @@ mod refinement_overlap_tests {
         // accepts this geometry, but directional IsBadState must reject it.
         let prior = BTreeSet::new();
         assert_eq!(
-            graph.refinement_validation_overlaps(&prior, true, None),
+            graph.refinement_validation_overlaps(
+                &prior,
+                true,
+                &mut RefinementOverlapValidation::default()
+            ),
             (false, true)
         );
         assert_eq!(
-            graph.refinement_validation_overlaps(&prior, false, None),
+            graph.refinement_validation_overlaps(
+                &prior,
+                false,
+                &mut RefinementOverlapValidation::default()
+            ),
             (false, true)
         );
         let prior = BTreeSet::from([(NodeId(0), NodeId(1))]);
         assert_eq!(
-            graph.refinement_validation_overlaps(&prior, true, None),
+            graph.refinement_validation_overlaps(
+                &prior,
+                true,
+                &mut RefinementOverlapValidation::default()
+            ),
             (false, false)
         );
         // Reverse spatial order while retaining Graph.Nodes operand order.
         graph.set_position(NodeId(1), Point { x: -150.0, y: 0.0 });
         assert_eq!(
-            graph.refinement_validation_overlaps(&BTreeSet::new(), true, None),
+            graph.refinement_validation_overlaps(
+                &BTreeSet::new(),
+                true,
+                &mut RefinementOverlapValidation::default()
+            ),
             (false, true)
         );
     }
@@ -12286,12 +12401,20 @@ mod refinement_overlap_tests {
         // Equality stays in the trial filter even when edge spacing is larger.
         graph.set_position(NodeId(1), Point { x: 510.0, y: 0.0 });
         assert_eq!(
-            graph.refinement_validation_overlaps(&prior, true, None),
+            graph.refinement_validation_overlaps(
+                &prior,
+                true,
+                &mut RefinementOverlapValidation::default()
+            ),
             (true, true)
         );
         graph.set_position(NodeId(1), Point { x: 511.0, y: 0.0 });
         assert_eq!(
-            graph.refinement_validation_overlaps(&prior, true, None),
+            graph.refinement_validation_overlaps(
+                &prior,
+                true,
+                &mut RefinementOverlapValidation::default()
+            ),
             (false, false)
         );
         graph.node_order = vec![NodeId(0), NodeId(1), NodeId(0), NodeId(2)];
@@ -12305,7 +12428,11 @@ mod refinement_overlap_tests {
                     graph.transaction_has_bad_state_overlap(&prior),
                 );
                 assert_eq!(
-                    graph.refinement_validation_overlaps(&prior, true, None),
+                    graph.refinement_validation_overlaps(
+                        &prior,
+                        true,
+                        &mut RefinementOverlapValidation::default()
+                    ),
                     expected
                 );
             }
@@ -12335,31 +12462,80 @@ mod refinement_overlap_tests {
     #[test]
     fn refinement_validation_checks_moved_boxes_and_disables_dirty_marks_on_reorder() {
         let mut graph = graph();
-        let baseline = graph.refinement_validation_geometry().unwrap();
+        let mut validation = graph.refinement_overlap_validation();
         let prior = graph.refinement_overlap_pairs().0;
         assert_eq!(
-            graph.refinement_validation_overlaps(&prior, true, Some(&baseline)),
+            graph.refinement_validation_overlaps(&prior, true, &mut validation),
             (false, false)
         );
         // A third node enters a new collision. The first pair remains an
         // allowed prior overlap, while the moved third node must be checked.
         graph.set_position(NodeId(2), Point { x: -30.0, y: 0.0 });
         assert_eq!(
-            graph.refinement_validation_overlaps(&prior, true, Some(&baseline)),
+            graph.refinement_validation_overlaps(&prior, true, &mut validation),
             (true, true)
         );
         assert_eq!(
-            graph.refinement_validation_overlaps(&prior, false, Some(&baseline)),
+            graph.refinement_validation_overlaps(&prior, false, &mut validation),
             (false, true)
         );
         graph.node_order.reverse();
         graph.node_order_membership_valid = false;
         assert_eq!(
-            graph.refinement_validation_overlaps(&prior, true, Some(&baseline)),
+            graph.refinement_validation_overlaps(&prior, true, &mut validation),
             (
                 graph.transaction_has_new_overlap(&prior),
                 graph.transaction_has_bad_state_overlap(&prior)
             )
+        );
+    }
+
+    #[test]
+    fn refinement_validation_reuses_graph_order_across_sparse_trials() {
+        let mut input = Graph::default();
+        let size = Size {
+            width: 10.0,
+            height: 10.0,
+        };
+        for index in 0..9 {
+            input.add_node(crate::Node::new(format!("node-{index}"), size));
+        }
+        input.add_edge(crate::Edge {
+            source: NodeId(0),
+            target: NodeId(1),
+        });
+        let mut graph = ArenaGraph::from_input(&input);
+        for index in 0..9 {
+            graph.set_position(
+                NodeId(index),
+                Point {
+                    x: f64::from(index) * 2_000.0,
+                    y: 0.0,
+                },
+            );
+        }
+        graph.edge_records[0].min_width = 1_000.0;
+        graph.nodes[0].edges.clear();
+        let prior = graph.refinement_overlap_pairs().0;
+        let mut validation = graph.refinement_overlap_validation();
+
+        // Only the unchanged receiver has the long edge. The moved box lies
+        // exactly at the 500-unit broad-phase boundary.
+        graph.set_position(NodeId(0), Point { x: 1_490.0, y: 0.0 });
+        assert_eq!(
+            graph.refinement_validation_overlaps(&prior, true, &mut validation),
+            (false, true)
+        );
+        graph.set_position(NodeId(0), Point { x: 0.0, y: 0.0 });
+        graph.set_position(NodeId(2), Point { x: 2_005.0, y: 0.0 });
+        assert_eq!(
+            graph.refinement_validation_overlaps(&prior, true, &mut validation),
+            (true, true)
+        );
+        graph.set_position(NodeId(2), Point { x: 4_000.0, y: 0.0 });
+        assert_eq!(
+            graph.refinement_validation_overlaps(&prior, true, &mut validation),
+            (false, false)
         );
     }
 }

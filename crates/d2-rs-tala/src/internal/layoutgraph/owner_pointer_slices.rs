@@ -56,6 +56,14 @@ pub(super) trait OwnerPointer: Clone + Eq + fmt::Debug + Send + Sync + 'static {
 /// per-slot loads and stores; a locked store overrides them to take one lock.
 pub(super) trait SlotStore<T>: Send + Sync + Sized {
     fn nil_slots(len: usize) -> Result<Self, ContainerSliceError>;
+    fn from_values(values: &[T]) -> Result<Self, ContainerSliceError>;
+    fn fork(&self) -> Result<Self, ContainerSliceError> {
+        let copied = Self::nil_slots(self.len())?;
+        for index in 0..self.len() {
+            copied.store(index, self.load(index));
+        }
+        Ok(copied)
+    }
     fn len(&self) -> usize;
     fn load(&self, index: usize) -> Option<T>;
     fn store(&self, index: usize, value: Option<T>);
@@ -128,14 +136,31 @@ impl AtomicPointer for OwnerAbductionId {
 }
 
 pub(super) struct AtomicSlots(Box<[AtomicU64]>, AtomicU64);
-impl<T: AtomicPointer + Send + Sync> SlotStore<T> for AtomicSlots {
-    fn nil_slots(len: usize) -> Result<Self, ContainerSliceError> {
+impl AtomicSlots {
+    fn from_encoded(
+        values: impl ExactSizeIterator<Item = u64>,
+        writes: u64,
+    ) -> Result<Self, ContainerSliceError> {
         let mut slots = Vec::new();
         slots
-            .try_reserve_exact(len)
+            .try_reserve_exact(values.len())
             .map_err(|error| ContainerSliceError::Allocation(error.to_string()))?;
-        slots.extend((0..len).map(|_| AtomicU64::new(0)));
-        Ok(Self(slots.into_boxed_slice(), AtomicU64::new(0)))
+        slots.extend(values.map(AtomicU64::new));
+        Ok(Self(slots.into_boxed_slice(), AtomicU64::new(writes)))
+    }
+}
+impl<T: AtomicPointer + Send + Sync> SlotStore<T> for AtomicSlots {
+    fn nil_slots(len: usize) -> Result<Self, ContainerSliceError> {
+        Self::from_encoded(std::iter::repeat_n(0, len), 0)
+    }
+    fn from_values(values: &[T]) -> Result<Self, ContainerSliceError> {
+        Self::from_encoded(values.iter().copied().map(T::to_slot), values.len() as u64)
+    }
+    fn fork(&self) -> Result<Self, ContainerSliceError> {
+        Self::from_encoded(
+            self.0.iter().map(|slot| slot.load(Relaxed)),
+            self.0.len() as u64,
+        )
     }
     fn writes(&self) -> u64 {
         self.1.load(Relaxed)
@@ -184,6 +209,17 @@ impl<T: Clone + Eq + Send + Sync> SlotStore<T> for LockedSlots<T> {
         Ok(Self(
             GoCell::new(slots.into_boxed_slice()),
             AtomicU64::new(0),
+        ))
+    }
+    fn from_values(values: &[T]) -> Result<Self, ContainerSliceError> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(values.len())
+            .map_err(|error| ContainerSliceError::Allocation(error.to_string()))?;
+        slots.extend(values.iter().cloned().map(Some));
+        Ok(Self(
+            GoCell::new(slots.into_boxed_slice()),
+            AtomicU64::new(1),
         ))
     }
     fn writes(&self) -> u64 {
@@ -393,18 +429,21 @@ impl<T: OwnerPointer> SharedOwnerPointerSlice<T> {
         Ok(result)
     }
 
-    pub(super) fn from_values(nodes: &[T]) -> Result<Self, ContainerSliceError> {
-        let result = Self::with_len_cap(nodes.len(), nodes.len())?;
-        if !nodes.is_empty() {
-            let values = nodes.iter().cloned().map(Some).collect::<Vec<_>>();
-            result
-                .backing
-                .as_ref()
-                .expect("allocated slice")
-                .slots
-                .copy_in(0, &values);
+    pub(super) fn from_values(values: &[T]) -> Result<Self, ContainerSliceError> {
+        let len = values.len();
+        if len == 0 {
+            return Ok(Self::allocated_empty());
         }
-        Ok(result)
+        check_pointer_capacity(len)?;
+        Ok(Self {
+            backing: Some(Arc::new(PointerSliceBacking {
+                slots: T::Slots::from_values(values)?,
+                non_nil_window: Default::default(),
+            })),
+            start: 0,
+            len,
+            cap: len,
+        })
     }
 
     pub(super) fn is_nil(&self) -> bool {
@@ -689,11 +728,16 @@ impl<T: OwnerPointer> SharedOwnerPointerSlice<T> {
     /// A single allocation needs no batch alias table or temporary slot images.
     pub(super) fn fork_storage(&self) -> Result<Self, ContainerSliceError> {
         let backing = if let Some(source) = &self.backing {
-            let copied = allocate_backing::<T>(source.slots.len())?;
-            for index in 0..source.slots.len() {
-                copied.slots.store(index, source.slots.load(index));
+            let len = source.slots.len();
+            if len == 0 {
+                Some(allocated_zero_backing())
+            } else {
+                check_pointer_capacity(len)?;
+                Some(Arc::new(PointerSliceBacking {
+                    slots: source.slots.fork()?,
+                    non_nil_window: Default::default(),
+                }))
             }
-            Some(copied)
         } else {
             None
         };

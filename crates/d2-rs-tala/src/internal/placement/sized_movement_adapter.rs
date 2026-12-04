@@ -26,18 +26,22 @@ pub(in crate::internal) fn owner_edge_score_with_inert_external(
     node: NodeId,
     allow_inert_nil: bool,
 ) -> bool {
+    owner_edge_score_can_read_positions(workspace, node)
+        && workspace_positions_present(workspace)
+        // Skipping intermediate publications must not change rounding of an
+        // implicit descendant's accumulated translations.
+        && complete_position_projection(workspace, session, allow_inert_nil)
+}
+
+fn owner_edge_score_can_read_positions(workspace: &ArenaGraph, node: NodeId) -> bool {
     let record = &workspace.nodes[node.0 as usize];
     !record.scoring_is_aggregate_vessel
         && workspace.clusters.is_empty()
         && workspace.sequences.is_empty()
-        && workspace.active_edge_ids(node).iter().all(|edge| {
-            !workspace.edge_records[edge.0 as usize].is_between_table_columns()
-        })
-        && workspace_positions_present(workspace)
-        // Skipping intermediate publications must not change rounding of an
-        // implicit descendant's accumulated translations. Only direct owner
-        // assignments can be coalesced across rejected candidates.
-        && complete_position_projection(workspace, session, allow_inert_nil)
+        && workspace
+            .active_edge_ids(node)
+            .iter()
+            .all(|edge| !workspace.edge_records[edge.0 as usize].is_between_table_columns())
 }
 
 pub(super) fn mirror(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>) {
@@ -58,7 +62,7 @@ pub(super) fn publish_complete_positions(
     workspace: &mut ArenaGraph,
     session: &OwnerScoreSession<'_>,
 ) {
-    publish_positions(workspace, session);
+    publish_positions::<false>(workspace, session);
     publish_external_positions(workspace, session);
 }
 
@@ -175,6 +179,111 @@ fn position_bits(point: Option<crate::Point>) -> PositionBits {
 enum LogSlot {
     Local(u32),
     External(ExternalSlot),
+}
+
+/// Positions published by consecutive owner-direct searches in a sized pass.
+/// Once both graphs agree, the captured movement set is also the set of
+/// canonical points whose projections can change (candidate_movement.go).
+#[derive(Default)]
+pub(super) struct PublishedPositions {
+    current: bool,
+}
+
+impl PublishedPositions {
+    pub(super) fn invalidate(&mut self) {
+        self.current = false;
+    }
+
+    pub(super) fn members_are_current(
+        &self,
+        workspace: &ArenaGraph,
+        session: &OwnerScoreSession<'_>,
+    ) -> bool {
+        if !self.current || workspace.has_bound_points() || session.owner().has_bound_points() {
+            return false;
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            crate::internal::call_counts::count!(SizedDirtyMemberSyncVerified);
+            verify_positions_published(workspace, session);
+        }
+        true
+    }
+
+    pub(super) fn allows_owner_score(
+        &self,
+        workspace: &ArenaGraph,
+        session: &OwnerScoreSession<'_>,
+        node: NodeId,
+        allow_inert_nil: bool,
+    ) -> bool {
+        if self.current && allow_inert_nil {
+            let allowed = owner_edge_score_can_read_positions(workspace, node);
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+                crate::internal::call_counts::count!(SizedDirtyProjectionAdmissionVerified);
+                verify_positions_published(workspace, session);
+                verify_external_positions_published(workspace, session);
+                assert_eq!(
+                    allowed,
+                    owner_edge_score_with_inert_external(workspace, session, node, true),
+                    "maintained sized position projection admission"
+                );
+            }
+            allowed
+        } else {
+            owner_edge_score_with_inert_external(workspace, session, node, allow_inert_nil)
+        }
+    }
+
+    /// The caller has checked that all captured owner points are back on
+    /// their starting bits. Check whether the workspace publication is exact.
+    pub(super) fn matches(&self, workspace: &ArenaGraph, session: &OwnerScoreSession<'_>) -> bool {
+        if self.current {
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+                crate::internal::call_counts::count!(SizedDirtyProjectionExactnessVerified);
+                assert!(complete_positions_match(workspace, session));
+            }
+            true
+        } else {
+            complete_positions_match(workspace, session)
+        }
+    }
+
+    /// The owner capture bounds the writes between two complete publications.
+    /// If every captured point is exact and the workspace was current, the
+    /// previous publication already holds all of the final positions.
+    pub(super) fn publish(
+        &mut self,
+        workspace: &mut ArenaGraph,
+        session: &OwnerScoreSession<'_>,
+        exact: bool,
+        mut moved: impl Iterator<Item = NodeId>,
+    ) {
+        if self.current && exact {
+            #[cfg(feature = "diagnostic-traces")]
+            if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+                crate::internal::call_counts::count!(SizedDirtyPublicationVerified);
+                verify_positions_published(workspace, session);
+                verify_external_positions_published(workspace, session);
+            }
+        } else if self.current {
+            self.current = moved.all(|source| session.owner().position(source).is_none_or(finite));
+            publish_complete_positions(workspace, session);
+        } else if !workspace.has_bound_points() && !session.owner().has_bound_points() {
+            // Numeric equality in member synchronization treats a NaN as a
+            // move. Keep non-finite coordinates on the original path.
+            self.current = publish_positions::<true>(workspace, session);
+            publish_external_positions(workspace, session);
+        } else {
+            publish_complete_positions(workspace, session);
+        }
+    }
+}
+
+fn finite(point: crate::Point) -> bool {
+    point.x.is_finite() && point.y.is_finite()
 }
 
 /// The undo log of one candidate loop's workspace position writes: an
@@ -678,14 +787,27 @@ fn verify_positions_published(workspace: &ArenaGraph, session: &OwnerScoreSessio
     }
 }
 
-fn publish_positions(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>) {
+fn publish_positions<const CHECK_FINITE: bool>(
+    workspace: &mut ArenaGraph,
+    session: &OwnerScoreSession<'_>,
+) -> bool {
+    let mut all_finite = true;
     for (index, &canonical) in session.current_mapping().nodes().iter().enumerate() {
         let local = NodeId(index as u32);
         match session.owner().position(canonical) {
-            Some(point) => workspace.set_position(local, point),
-            None => workspace.clear_position(local),
+            Some(point) => {
+                if CHECK_FINITE {
+                    all_finite &= finite(point);
+                }
+                workspace.set_position(local, point);
+            }
+            None => {
+                all_finite = false;
+                workspace.clear_position(local);
+            }
         }
     }
+    all_finite
 }
 
 fn mirror_with_descendants(workspace: &mut ArenaGraph, session: &OwnerScoreSession<'_>) {
@@ -699,7 +821,7 @@ fn mirror_with_descendants(workspace: &mut ArenaGraph, session: &OwnerScoreSessi
             workspace.move_active_node_abs_with_children(local, point);
         }
     }
-    publish_positions(workspace, session);
+    publish_positions::<false>(workspace, session);
     for local in workspace.graph_node_order() {
         let canonical = mapping[local.0 as usize];
         if let Some(point) = owner.position(canonical) {
@@ -1129,6 +1251,56 @@ mod tests {
             input.add_node(node);
         }
         input
+    }
+
+    #[test]
+    fn exact_movement_reuses_complete_publication_until_invalidated() {
+        let input = input();
+        let mut owner = ArenaGraph::from_input(&input);
+        let mapping_nodes = vec![NodeId(3), NodeId(1), NodeId(0), NodeId(3)];
+        owner
+            .set_owner_view_node_mapping(OwnerGraphId(0), mapping_nodes.clone())
+            .unwrap();
+        for node in [NodeId(0), NodeId(1), NodeId(3)] {
+            owner.set_position(node, Point { x: 30., y: 40. });
+        }
+        let mapping =
+            CanonicalScoreMapping::new(owner.topology_arena_id().unwrap(), mapping_nodes, vec![]);
+        let mut session =
+            OwnerScoreSession::new(&mut owner, OwnerGraphId(0), mapping, None).unwrap();
+        let mut workspace = ArenaGraph::from_input(&input);
+        let mut child = workspace.nodes[0].clone();
+        child.owner_geometry_source = Some(NodeId(3));
+        let mut unplaced = workspace.nodes[1].clone();
+        unplaced.owner_geometry_source = Some(NodeId(2));
+        workspace
+            .transaction_external_container_children
+            .insert(1, vec![child, unplaced]);
+        let mut published = PublishedPositions::default();
+        published.publish(&mut workspace, &session, false, std::iter::empty());
+        assert!(published.current);
+
+        session
+            .owner_mut()
+            .set_position(NodeId(3), Point { x: -0., y: 70. });
+        published.publish(&mut workspace, &session, false, [NodeId(3)].into_iter());
+        published.publish(&mut workspace, &session, true, std::iter::empty());
+        let expected = position_bits(session.owner().position(NodeId(3)));
+        for local in [NodeId(0), NodeId(3)] {
+            assert_eq!(position_bits(workspace.position(local)), expected);
+        }
+        let children = &workspace.transaction_external_container_children[&1];
+        assert_eq!(position_bits(children[0].position), expected);
+        assert!(children[1].position.is_none());
+
+        workspace.transaction_external_container_children.clear();
+        session
+            .owner_mut()
+            .set_position(NodeId(0), Point { x: 51., y: 62. });
+        published.invalidate();
+        assert!(!published.matches(&workspace, &session));
+        published.publish(&mut workspace, &session, false, std::iter::empty());
+        assert!(published.matches(&workspace, &session));
     }
 
     // Publication follows explicit canonical correspondence, including a nil

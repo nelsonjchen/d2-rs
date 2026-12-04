@@ -7,6 +7,7 @@
 //! Child graphs project stable arena entities through containers and aggregate
 //! carriers, then publish positions and lifecycle order back to their owner.
 
+use super::arena::PlacementArenaStorage;
 use super::model::{
     ProjectedTransactionEdge, ProjectedTransactionNode, retain_projected_transaction_nodes,
 };
@@ -160,6 +161,12 @@ fn take_retained_placement_children(
         }
     }
     retained
+}
+
+#[derive(Default)]
+struct PlacementConstructionInputs {
+    endpoints: BTreeMap<EdgeId, (NodeId, NodeId)>,
+    incidents: BTreeMap<NodeId, Vec<EdgeId>>,
 }
 
 /// Box state read when publishing the changes from an induced `Graph.direct`.
@@ -1205,7 +1212,7 @@ mod owner_initialization_publication_tests {
         pipeline.graph.rebuild_active_aggregate_node_order();
         let placement = pipeline.placement_scope_graph(None).unwrap();
         pipeline
-            .bind_placement_aggregate_vessels(&placement)
+            .bind_placement_aggregate_vessels(&placement, None)
             .unwrap();
         let vessel = pipeline
             .graph
@@ -3559,6 +3566,7 @@ impl Pipeline {
     fn bind_placement_aggregate_vessels(
         &mut self,
         placement: &PlacementScope,
+        mut construction_inputs: Option<&mut PlacementConstructionInputs>,
     ) -> Result<(), OwnerTopologyError> {
         for metadata in placement
             .scoring_node_metadata
@@ -3599,6 +3607,29 @@ impl Pipeline {
                 }
                 continue;
             }
+            // Reusing a vessel only refreshes frame geometry. A new vessel
+            // can reconnect edges, so keep the builder's original endpoints
+            // and incidence before the first allocation that can change them.
+            if let Some(inputs) = construction_inputs.take() {
+                *inputs = PlacementConstructionInputs {
+                    endpoints: self
+                        .graph
+                        .edge_order
+                        .read()
+                        .into_iter()
+                        .map(|edge| {
+                            let value = &self.graph.edge_records[edge.0 as usize];
+                            (edge, (value.from, value.to))
+                        })
+                        .collect(),
+                    incidents: self
+                        .graph
+                        .nodes
+                        .iter()
+                        .map(|node| (node.input_id, node.edges.read()))
+                        .collect(),
+                };
+            }
             let (members, group_kind) = match kind {
                 TopologyVessel::Cluster(index) => (
                     self.graph.clusters[index].members.clone(),
@@ -3613,13 +3644,12 @@ impl Pipeline {
                 .graph
                 .node(metadata.node)
                 .expect("aggregate projection");
-            let mut fresh = Graph::default();
-            let local = fresh.add_node(crate::Node::new(
-                projected.external_id.clone(),
-                projected.size,
-            ));
-            fresh.tala_id_overrides[local.0 as usize] = metadata.tala_id;
-            let mut entity = ArenaGraph::from_input(&fresh).nodes.remove(0);
+            let tala_id = metadata
+                .tala_id
+                .unwrap_or_else(|| fnv1a32(projected.external_id.as_bytes()));
+            let mut entity = ArenaNode::new_unpositioned(projected.size, tala_id);
+            entity.external_id.clone_from(&projected.external_id);
+            entity.label_text_present = !entity.external_id.is_empty();
             entity.container = metadata.parent_container;
             entity.position = match kind {
                 TopologyVessel::Cluster(index) => self
@@ -3834,7 +3864,7 @@ impl Pipeline {
             if let Some(group_placement) =
                 self.build_placement_scope_owner_frame(group_scope, materialized)
             {
-                self.bind_placement_aggregate_vessels(&group_placement)
+                self.bind_placement_aggregate_vessels(&group_placement, None)
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
             }
         }
@@ -3847,23 +3877,8 @@ impl Pipeline {
         let Some(mut placement) = built else {
             return Ok(None);
         };
-        let aggregate_input_endpoints = self
-            .graph
-            .edge_order
-            .read()
-            .iter()
-            .map(|&edge| {
-                let value = &self.graph.edge_records[edge.0 as usize];
-                (edge, (value.from, value.to))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let aggregate_input_incidents = self
-            .graph
-            .nodes
-            .iter()
-            .map(|node| (node.input_id, node.edges.read()))
-            .collect::<BTreeMap<_, _>>();
-        self.bind_placement_aggregate_vessels(&placement)
+        let mut aggregate_input = PlacementConstructionInputs::default();
+        self.bind_placement_aggregate_vessels(&placement, Some(&mut aggregate_input))
             .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
         self.graph.synchronize_original_owner_graph_view();
         // A restore may replace an original member pointer by its vessel.
@@ -3954,14 +3969,18 @@ impl Pipeline {
         // The compact builder still represents groups by member carriers.
         // Retain its explicit pre-allocation input; never rewrite actual
         // canonical endpoints merely to rebuild that numerical workspace.
-        let mut construction_endpoints = aggregate_input_endpoints
+        let PlacementConstructionInputs {
+            endpoints,
+            incidents,
+        } = aggregate_input;
+        let mut construction_endpoints = endpoints
             .into_iter()
             .filter(|(edge, endpoints)| {
                 let value = &self.graph.edge_records[edge.0 as usize];
                 *endpoints != (value.from, value.to)
             })
             .collect::<BTreeMap<_, _>>();
-        let mut construction_incidents = aggregate_input_incidents
+        let mut construction_incidents = incidents
             .into_iter()
             .filter(|(node, edges)| *edges != self.graph.nodes[node.0 as usize].edges)
             .collect::<BTreeMap<_, _>>();
@@ -4083,7 +4102,12 @@ impl Pipeline {
         owner: Option<&PreparedOwnerScope>,
     ) -> Result<FlatScopePlacement, crate::LayoutError> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.solve_prepared_owner_scope_inner(placement, owner)
+            self.solve_prepared_owner_scope_inner(
+                placement,
+                owner,
+                PlacementArenaStorage::default(),
+                &mut PlacementArenaStorage::default(),
+            )
         }));
         match result {
             Ok(Ok(placed)) => Ok(placed),
@@ -4107,6 +4131,8 @@ impl Pipeline {
         &mut self,
         placement: &mut PlacementScope,
         owner: Option<&PreparedOwnerScope>,
+        scope_storage: PlacementArenaStorage,
+        component_storage: &mut PlacementArenaStorage,
     ) -> Result<FlatScopePlacement, crate::LayoutError> {
         if let Some(prepared) = owner {
             let mapping = self.owner_score_mapping_for_placement(placement)?;
@@ -4122,6 +4148,8 @@ impl Pipeline {
                 self.seed,
                 true,
                 Some(&mut session),
+                scope_storage,
+                component_storage,
             )?;
             session
                 .commit_scope_ownership()
@@ -4903,15 +4931,41 @@ impl Pipeline {
         // non-routable incident count on the projected node.
         let mut projected_external_edge_counts = BTreeMap::<NodeId, usize>::new();
         // Graph.abductEdges mutates the shared Node.Edges slices through
-        // Edge.reconnect while it walks Graph.Edges. Keep a local copy of
-        // those pointer-visible endpoint slices so the temporary scope sees
-        // the same remove/append order without mutating the owning arena.
-        let mut projected_endpoint_edge_order = self
-            .graph
-            .nodes
-            .iter()
-            .map(|node| (node.input_id, node.edges.read()))
-            .collect::<BTreeMap<_, _>>();
+        // Edge.reconnect while it walks Graph.Edges. Keep a local slice only
+        // for an endpoint whose order changes. All other slices stay on the
+        // owner and the child-order-only query needs no incidence at all.
+        let project_incidence = order_only.is_none();
+        let mut projected_endpoint_edge_order = BTreeMap::new();
+        #[cfg(feature = "diagnostic-traces")]
+        let mut eager_endpoint_edge_order = (project_incidence
+            && crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE"))
+        .then(|| {
+            self.graph
+                .nodes
+                .iter()
+                .map(|node| (node.input_id, node.edges.read()))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let mut edit_endpoint_order = |node: NodeId, edge, append| {
+            if !project_incidence {
+                return;
+            }
+            let edit = |edges: &mut Vec<EdgeId>| {
+                edges.retain(|candidate| *candidate != edge);
+                if append {
+                    edges.push(edge);
+                }
+            };
+            edit(
+                projected_endpoint_edge_order
+                    .entry(node)
+                    .or_insert_with(|| self.graph.nodes[node.0 as usize].edges.read()),
+            );
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(eager) = &mut eager_endpoint_edge_order {
+                edit(eager.get_mut(&node).expect("original endpoint"));
+            }
+        };
         let extracted_tree_edges = self
             .graph
             .tree_routing_nodes
@@ -5003,11 +5057,8 @@ impl Pipeline {
                     {
                         continue;
                     }
-                    if edge.source == child
-                        && let Some(edges) = projected_endpoint_edge_order.get_mut(&child)
-                    {
-                        edges.retain(|candidate| *candidate != edge_id);
-                        edges.push(edge_id);
+                    if edge.source == child {
+                        edit_endpoint_order(child, edge_id, true);
                     }
                     *projected_external_edge_counts.entry(child).or_default() += 1;
                     let exact_cousins = children_by_exact_uncle.entry(edge.target).or_default();
@@ -5037,11 +5088,8 @@ impl Pipeline {
                     {
                         continue;
                     }
-                    if edge.target == child
-                        && let Some(edges) = projected_endpoint_edge_order.get_mut(&child)
-                    {
-                        edges.retain(|candidate| *candidate != edge_id);
-                        edges.push(edge_id);
+                    if edge.target == child {
+                        edit_endpoint_order(child, edge_id, true);
                     }
                     *projected_external_edge_counts.entry(child).or_default() += 1;
                     let exact_cousins = children_by_exact_uncle.entry(edge.source).or_default();
@@ -5144,31 +5192,13 @@ impl Pipeline {
                         source != edge.source || aggregate_by_owner.contains_key(&source);
                     let target_is_abducted =
                         target != edge.target || aggregate_by_owner.contains_key(&target);
-                    if source != edge.source || aggregate_by_owner.contains_key(&source) {
-                        if let Some(edges) = projected_endpoint_edge_order.get_mut(&edge.source) {
-                            edges.retain(|candidate| *candidate != edge_id);
-                        }
-                        projected_endpoint_edge_order
-                            .entry(source)
-                            .or_default()
-                            .retain(|candidate| *candidate != edge_id);
-                        projected_endpoint_edge_order
-                            .entry(source)
-                            .or_default()
-                            .push(edge_id);
+                    if source_is_abducted {
+                        edit_endpoint_order(edge.source, edge_id, false);
+                        edit_endpoint_order(source, edge_id, true);
                     }
-                    if target != edge.target || aggregate_by_owner.contains_key(&target) {
-                        if let Some(edges) = projected_endpoint_edge_order.get_mut(&edge.target) {
-                            edges.retain(|candidate| *candidate != edge_id);
-                        }
-                        projected_endpoint_edge_order
-                            .entry(target)
-                            .or_default()
-                            .retain(|candidate| *candidate != edge_id);
-                        projected_endpoint_edge_order
-                            .entry(target)
-                            .or_default()
-                            .push(edge_id);
+                    if target_is_abducted {
+                        edit_endpoint_order(edge.target, edge_id, false);
+                        edit_endpoint_order(target, edge_id, true);
                     }
                     if source_is_abducted || target_is_abducted {
                         abducted_children.insert(source);
@@ -5294,59 +5324,117 @@ impl Pipeline {
         let mut incident_edge_order = BTreeMap::<NodeId, Vec<EdgeId>>::new();
         for child in preprocessed_children.iter().copied() {
             let incident = incident_edge_order.entry(child).or_default();
-            if !aggregate_by_owner.contains_key(&child) {
-                for edge in projected_endpoint_edge_order
-                    .get(&child)
-                    .into_iter()
-                    .flatten()
-                    .copied()
+            if aggregate_by_owner.contains_key(&child) {
+                continue;
+            }
+            let mut keep_direct_edge = |&edge: &EdgeId| {
+                let Some(&(source, target)) = projected_by_edge.get(&edge) else {
+                    return;
+                };
+                if self.graph.restored_tree_edges.contains(&edge) {
+                    return;
+                }
+                let original = &self.graph.edge_records[edge.0 as usize];
+                if (source == child && original.from == child)
+                    || (target == child && original.to == child)
                 {
+                    incident.push(edge);
+                }
+            };
+            let original = &self.graph.nodes[child.0 as usize].edges;
+            if let Some(projected) = projected_endpoint_edge_order.get(&child) {
+                projected.iter().for_each(keep_direct_edge);
+            } else {
+                original.with_header(|header| header.for_each_value(&mut keep_direct_edge));
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            if let Some(eager) = &eager_endpoint_edge_order {
+                let expected = &eager[&child];
+                if let Some(projected) = projected_endpoint_edge_order.get(&child) {
+                    assert_eq!(projected, expected, "edited scope incidence for {child:?}");
+                } else {
+                    assert_eq!(
+                        &original.read(),
+                        expected,
+                        "borrowed scope incidence for {child:?}"
+                    );
+                }
+            }
+        }
+        let restored_edges = &self.graph.restored_tree_edges;
+        #[cfg(feature = "diagnostic-traces")]
+        let expected_incident_order = eager_endpoint_edge_order.as_ref().map(|_| {
+            let mut expected = incident_edge_order.clone();
+            for (&child, incident) in &mut expected {
+                if aggregate_by_owner.contains_key(&child) {
+                    for &(edge, source, target) in &projected_edges {
+                        if (source == child || target == child)
+                            && !restored_edges.contains(&edge)
+                            && !incident.contains(&edge)
+                        {
+                            incident.push(edge);
+                        }
+                    }
+                }
+                for edge in self.graph.edge_order.read() {
+                    if !restored_edges.contains(&edge) {
+                        continue;
+                    }
                     let Some(&(source, target)) = projected_by_edge.get(&edge) else {
                         continue;
                     };
-                    if self.graph.restored_tree_edges.contains(&edge) {
-                        continue;
-                    }
-                    let original = &self.graph.edge_records[edge.0 as usize];
-                    if (source == child && original.from == child)
-                        || (target == child && original.to == child)
-                    {
+                    if (source == child || target == child) && !incident.contains(&edge) {
                         incident.push(edge);
                     }
                 }
-            } else {
-                // addSequence/addCluster reconnect each member edge to the
-                // vessel while visiting Graph.Edges, so the vessel's retained
-                // entries keep edge order; tree edges a later putBack
-                // reconnected follow them (trees/layout.go putBackNonBranchingTrees).
                 for &(edge, source, target) in &projected_edges {
-                    if (source == child || target == child)
-                        && !self.graph.restored_tree_edges.contains(&edge)
-                        && !incident.contains(&edge)
-                    {
+                    if (source == child || target == child) && !incident.contains(&edge) {
                         incident.push(edge);
                     }
                 }
             }
-            // Disconnect removes a tree edge from both endpoint slices;
-            // reconnectTree appends it. Recovered Graph.Edges has the same
-            // append order, so replay restored edges after retained entries.
+            expected
+        });
+        let mut append_to_endpoints = |edge, source, target, aggregates_only| {
+            for child in std::iter::once(source).chain((source != target).then_some(target)) {
+                if aggregates_only && !aggregate_by_owner.contains_key(&child) {
+                    continue;
+                }
+                if let Some(incident) = incident_edge_order.get_mut(&child)
+                    && !incident.contains(&edge)
+                {
+                    incident.push(edge);
+                }
+            }
+        };
+        // addSequence/addCluster reconnect member edges while visiting Graph.Edges.
+        // Preserve that projected order for the retained entries on each vessel.
+        if !aggregate_by_owner.is_empty() {
+            for &(edge, source, target) in &projected_edges {
+                if !restored_edges.contains(&edge) {
+                    append_to_endpoints(edge, source, target, true);
+                }
+            }
+        }
+        // reconnectTree appends to endpoint slices and Graph.Edges. Replay that
+        // owner order before filling in the remaining projected incidences.
+        if !restored_edges.is_empty() {
             for edge in self.graph.edge_order.read().iter().copied() {
-                if !self.graph.restored_tree_edges.contains(&edge) {
+                if !restored_edges.contains(&edge) {
                     continue;
                 }
                 let Some(&(source, target)) = projected_by_edge.get(&edge) else {
                     continue;
                 };
-                if (source == child || target == child) && !incident.contains(&edge) {
-                    incident.push(edge);
-                }
+                append_to_endpoints(edge, source, target, false);
             }
-            for &(edge, source, target) in &projected_edges {
-                if (source == child || target == child) && !incident.contains(&edge) {
-                    incident.push(edge);
-                }
-            }
+        }
+        for &(edge, source, target) in &projected_edges {
+            append_to_endpoints(edge, source, target, false);
+        }
+        #[cfg(feature = "diagnostic-traces")]
+        if let Some(expected) = expected_incident_order {
+            assert_eq!(incident_edge_order, expected, "scope incidence order");
         }
         // Graphjson can carry more than one proximity relation for a node.
         // The public Graph keeps the historical scalar `near` field for
@@ -7147,7 +7235,7 @@ impl Pipeline {
                 .cluster
                 .map(|cluster| self.graph.clusters[cluster].vessel_tala_id);
             if let Some(external_position) = external.position {
-                for ancestor_tala_id in &external.scoring_container_ancestors {
+                for ancestor_tala_id in external.scoring_container_ancestors.iter() {
                     let Some(ancestor) = scope_children.iter().copied().find(|ancestor| {
                         self.graph.nodes[ancestor.0 as usize].tala_id == *ancestor_tala_id
                     }) else {
@@ -7263,13 +7351,11 @@ impl Pipeline {
             node.container = parent;
             node.scoring_container_parent =
                 parent.map(|parent| self.graph.active_node_tala_id(parent));
-            node.scoring_container_ancestors.clear();
-            let mut ancestor = parent;
-            while let Some(current) = ancestor {
-                node.scoring_container_ancestors
-                    .push(self.graph.active_node_tala_id(current));
-                ancestor = self.graph.active_node_container(current);
-            }
+            node.scoring_container_ancestors = std::iter::successors(parent, |&ancestor| {
+                self.graph.active_node_container(ancestor)
+            })
+            .map(|ancestor| self.graph.active_node_tala_id(ancestor))
+            .collect();
             let mut projected = project_external_node(node);
             if aggregate_owner {
                 // The member carrier and the allocated Source vessel are
@@ -10142,7 +10228,14 @@ impl Pipeline {
             })?;
             return owner.solve_prepared_owner_scope(&mut prepared_placement, Some(&prepared));
         }
-        Self::place_flat_scope_with_owner_session(placement, seed, recovered_component_bounds, None)
+        Self::place_flat_scope_with_owner_session(
+            placement,
+            seed,
+            recovered_component_bounds,
+            None,
+            PlacementArenaStorage::default(),
+            &mut PlacementArenaStorage::default(),
+        )
     }
 
     fn place_flat_scope_with_owner_session(
@@ -10150,8 +10243,10 @@ impl Pipeline {
         seed: i64,
         recovered_component_bounds: bool,
         mut owner_session: Option<&mut OwnerScoreSession<'_>>,
+        scope_storage: PlacementArenaStorage,
+        component_storage: &mut PlacementArenaStorage,
     ) -> Result<FlatScopePlacement, crate::LayoutError> {
-        let mut scope = Pipeline::new_untraced_shared(&placement.graph, seed, false, true);
+        let mut scope = Pipeline::new_placement_scope(&placement.graph, seed, scope_storage);
         #[cfg(feature = "diagnostic-traces")]
         {
             // This pipeline owns an independently materialized ArenaGraph.
@@ -10274,7 +10369,7 @@ impl Pipeline {
             }
             let (mut subgraph, old_by_new, parent_edges) = scope
                 .graph
-                .induced_placement_subgraph_with_edge_mapping(&members);
+                .induced_placement_subgraph_reusing(&members, component_storage);
             let owner_component = match prepared_owner_components
                 .next()
                 .expect("one owner preparation per split component")
@@ -10475,6 +10570,7 @@ impl Pipeline {
                         })?;
                 }
                 combined_subgraphs.push(direct_members);
+                component_storage.recycle(subgraph);
                 continue;
             }
             #[cfg(feature = "diagnostic-traces")]
@@ -13785,6 +13881,7 @@ impl Pipeline {
                 owner_session.as_deref().map(|session| session.owner()),
             );
             combined_subgraphs.push(directed_members);
+            component_storage.recycle(sub_scope.graph);
         }
         for (node, position, size) in local_member_positions {
             let owner = &mut scope.graph.nodes[node.0 as usize];

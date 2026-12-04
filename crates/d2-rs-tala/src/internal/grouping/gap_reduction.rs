@@ -141,8 +141,9 @@ impl ArenaGraph {
         let member_set = members.iter().copied().collect::<BTreeSet<_>>();
         let vessel_member = *members.first()?;
         let vessel_view = ConnectedNode::Active(vessel_member);
+        let mut connected_walks = self.connected_walks();
         let connected_for_between =
-            self.connected_node_views(ConnectedNode::Active(nearest_ahead), &[vessel_view]);
+            connected_walks.collect(ConnectedNode::Active(nearest_ahead), &[vessel_view]);
         let shared_container = self.nearest_shared_container(vessel_member, nearest_ahead);
         let nearest_between_match = self.nearest_connected_node_between(
             &connected_for_between,
@@ -170,7 +171,8 @@ impl ArenaGraph {
                 .map(ConnectedNode::Active),
         );
         let connected =
-            self.connected_node_views(ConnectedNode::Active(nearest_ahead), &movement_excluded);
+            connected_walks.collect(ConnectedNode::Active(nearest_ahead), &movement_excluded);
+        drop(connected_walks);
         #[cfg(feature = "diagnostic-traces")]
         if let Some(owner_nodes) = trace_owner_nodes {
             let excluded_after_fixed = movement_excluded

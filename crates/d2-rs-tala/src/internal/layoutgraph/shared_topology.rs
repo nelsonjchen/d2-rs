@@ -504,16 +504,29 @@ impl SharedTopology {
 
 impl Clone for SharedTopology {
     fn clone(&self) -> Self {
-        self.clone_with_routes(&[], &[]).0
+        self.clone_with_routes(&[], &[], Vec::new()).0
     }
 }
 
 impl SharedTopology {
+    pub(super) fn original_edge_order(&self) -> Option<GraphEdges> {
+        self.views
+            .first()?
+            .as_ref()
+            .map(|view| view.edges.share_graph())
+    }
+
     pub(super) fn clone_with_routes(
         &self,
         routes: &[SharedPointSlice],
         external_maps: &[SharedSliceMap],
-    ) -> (Self, Vec<SharedPointSlice>, Vec<SharedSliceMap>) {
+        mut incident_headers: Vec<SharedEdgeSlice>,
+    ) -> (
+        Self,
+        Vec<SharedPointSlice>,
+        Vec<SharedSliceMap>,
+        Vec<SharedEdgeSlice>,
+    ) {
         let mut copied = self.clone_with_shared_member_headers();
         copied.node_owners = self
             .node_owners
@@ -540,18 +553,17 @@ impl SharedTopology {
                 .clone()
         })
         .expect("numerical route backing");
-        let edge_headers: Vec<_> = self
-            .views
-            .iter()
-            .flatten()
-            .map(|view| view.edges.header())
-            .collect();
-        let mut detached_edges = SharedEdgeSlice::fork_storage_batch(&edge_headers)
-            .expect("numerical raw edge backing")
-            .into_iter();
-        for view in copied.views.iter_mut().flatten() {
-            view.edges
-                .replace_header(detached_edges.next().expect("detached graph edge header"));
+        // Fork graph and node incidence together so overlapping headers still
+        // see the same slots in the numerical candidate.
+        incident_headers.extend(self.views.iter().flatten().map(|view| view.edges.header()));
+        let mut detached_incidents =
+            SharedEdgeSlice::fork_storage_batch(&incident_headers).expect("numerical edge backing");
+        for view in copied.views.iter_mut().flatten().rev() {
+            view.edges.replace_header(
+                detached_incidents
+                    .pop()
+                    .expect("detached graph edge header"),
+            );
         }
         let mut requirement_maps: Vec<(
             super::node_requirements_map::NodeRequirementsMap,
@@ -680,7 +692,7 @@ impl SharedTopology {
                 .clone();
         }
         copied.member_scope = detached_scope;
-        (copied, detached_routes, maps.collect())
+        (copied, detached_routes, maps.collect(), detached_incidents)
     }
 }
 
@@ -1121,6 +1133,7 @@ impl ArenaGraph {
         self.shared_topology.initialized
     }
 
+    #[inline]
     pub(super) fn topology_arena_id(&self) -> Option<OwnerArenaId> {
         self.shared_topology.arena
     }
@@ -1181,6 +1194,7 @@ impl ArenaGraph {
         };
     }
 
+    #[inline]
     pub(super) fn topology_node(&self, node: NodeId) -> Option<&ArenaNode> {
         self.nodes.get(node.0 as usize)
     }
@@ -1801,6 +1815,7 @@ impl ArenaGraph {
         Ok(())
     }
     /// Copy the current sibling values within one callback-free borrow scope.
+    #[inline]
     pub(super) fn owner_common_uncle_values(
         &self,
         receiver: OwnerGraphId,
@@ -2142,6 +2157,7 @@ impl ArenaGraph {
         ])
     }
 
+    #[inline]
     pub(super) fn owner_graph_view(&self, owner: OwnerGraphId) -> Option<&OwnerGraphView> {
         self.shared_topology.views.get(owner.0)?.as_ref()
     }
@@ -3536,6 +3552,7 @@ impl ArenaGraph {
         Ok(ordered)
     }
 
+    #[inline]
     fn require_topology_node(&self, node: NodeId) -> Result<(), OwnerTopologyError> {
         self.topology_node(node)
             .map(|_| ())

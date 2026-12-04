@@ -16,9 +16,14 @@ impl super::SizedOptimizer<'_> {
         session: &mut OwnerScoreSession<'_>,
         guard: &mut OptimizationWorkGuard<'_>,
     ) -> Result<(Point, usize), OptimizationError> {
-        session
-            .update_current_member_positions(self.graph)
-            .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
+        if !self
+            .published_positions
+            .members_are_current(self.graph, session)
+        {
+            session
+                .update_current_member_positions(self.graph)
+                .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
+        }
         let canonical = session
             .canonical_node(node)
             .map_err(|error| OptimizationError::Invalid(error.to_string()))?;

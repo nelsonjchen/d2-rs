@@ -87,6 +87,25 @@ fn go_atoi(value: &str) -> Option<i64> {
     magnitude.checked_mul(sign)
 }
 
+/// Dense record buffers reused by successive placement scopes or split components.
+#[derive(Default)]
+pub(super) struct PlacementArenaStorage {
+    nodes: Vec<ArenaNode>,
+    edges: Vec<ArenaEdge>,
+    source_edge_endpoints: Vec<(i64, i64)>,
+}
+
+impl PlacementArenaStorage {
+    pub(super) fn recycle(&mut self, mut graph: ArenaGraph) {
+        self.nodes = std::mem::take(&mut *graph.nodes);
+        self.edges = std::mem::take(&mut graph.edge_records);
+        self.source_edge_endpoints = std::mem::take(&mut graph.source_edge_endpoints);
+        self.nodes.clear();
+        self.edges.clear();
+        self.source_edge_endpoints.clear();
+    }
+}
+
 impl ArenaGraph {
     /// Go's NodeToTree stays empty until Pipeline.PreprocessTrees, so
     /// construction leaves the tree routing state empty too.
@@ -95,6 +114,15 @@ impl ArenaGraph {
     }
 
     pub(super) fn from_input(input: &Graph) -> Self {
+        Self::from_input_reusing(input, PlacementArenaStorage::default())
+    }
+
+    pub(super) fn from_input_reusing(input: &Graph, storage: PlacementArenaStorage) -> Self {
+        let PlacementArenaStorage {
+            mut nodes,
+            mut edges,
+            mut source_edge_endpoints,
+        } = storage;
         if crate::internal::trace_env_enabled("TALA_TRACE_SOURCE_EDGES") {
             eprintln!(
                 "SOURCE_EDGES_ARENA input_edges={} vec={} map={} first={:?}",
@@ -116,7 +144,8 @@ impl ArenaGraph {
             .map(|direction| BTreeMap::from([(None, direction)]))
             .unwrap_or_default();
         let fill_patterns = crate::theme_rules::ThemeFillPatterns::of(input);
-        let mut nodes: Vec<_> = input
+        nodes.reserve_exact(input.nodes().len());
+        input
             .nodes()
             .map(|(id, node)| {
                 let childless_grid = (node.grid_rows.is_some() || node.grid_columns.is_some())
@@ -225,7 +254,7 @@ impl ArenaGraph {
                     d2_id: node
                         .d2_authored_geometry
                         .as_ref()
-                        .map(|_| node.external_id.clone()),
+                        .map(|_| Arc::from(node.external_id.as_str())),
                     tala_id: input
                         .tala_id_overrides
                         .get(id.0 as usize)
@@ -294,7 +323,7 @@ impl ArenaGraph {
                     scoring_cluster_arrangement: None,
                     scoring_is_aggregate_vessel: false,
                     scoring_cluster_vessel: None,
-                    scoring_container_ancestors: Vec::new(),
+                    scoring_container_ancestors: Default::default(),
                     owner_geometry_source: None,
                     owner_geometry_anchor: None,
                     transaction_anchor_tala_id: None,
@@ -324,7 +353,7 @@ impl ArenaGraph {
                     table_column_count: input.table_column_count(id),
                 }
             })
-            .collect();
+            .for_each(|record| nodes.push(record));
         // The Go adapter inserts siblings from `ChildrenArray`, while the
         // serialized object records are commonly parent-first rather than
         // sibling-ordered. Reapply the explicit source order before every
@@ -380,16 +409,16 @@ impl ArenaGraph {
             nodes[index].scoring_container_parent = nodes[index]
                 .container
                 .map(|parent| nodes[parent.0 as usize].tala_id);
-            let mut current = nodes[index].container;
-            while let Some(container) = current {
-                let tala_id = nodes[container.0 as usize].tala_id;
-                let parent = nodes[container.0 as usize].container;
-                nodes[index].scoring_container_ancestors.push(tala_id);
-                current = parent;
-            }
+            nodes[index].scoring_container_ancestors =
+                std::iter::successors(nodes[index].container, |parent| {
+                    nodes[parent.0 as usize].container
+                })
+                .map(|parent| nodes[parent.0 as usize].tala_id)
+                .collect();
         }
         let flat_root_scope = nodes.iter().all(|node| node.container.is_none());
-        let source_edge_endpoints = input
+        source_edge_endpoints.reserve_exact(input.edges().len());
+        input
             .edges()
             .map(|(edge_id, edge)| {
                 let edge_tala_id = input
@@ -421,12 +450,13 @@ impl ArenaGraph {
                 }
                 source
             })
-            .collect::<Vec<_>>();
+            .for_each(|record| source_edge_endpoints.push(record));
         let decoded_edges = input
             .tala_decoded_members
             .as_ref()
             .map(|(_, edges)| edges.iter().copied().collect::<BTreeSet<_>>());
-        let edges: Vec<_> = input
+        edges.reserve_exact(input.edges().len());
+        input
             .edges()
             .map(|(id, edge)| {
                 // Only graph.Edges entries call AddDecodedEdge. Tree-only
@@ -603,7 +633,7 @@ impl ArenaGraph {
                     ),
                 }
             })
-            .collect();
+            .for_each(|record| edges.push(record));
         let max_edge_delta = edges
             .iter()
             .map(|edge| edge.min_width.max(edge.min_height))
@@ -1812,6 +1842,14 @@ impl ArenaGraph {
         &self,
         members: &[NodeId],
     ) -> (Self, Vec<NodeId>, Vec<EdgeId>) {
+        self.induced_placement_subgraph_reusing(members, &mut PlacementArenaStorage::default())
+    }
+
+    pub(super) fn induced_placement_subgraph_reusing(
+        &self,
+        members: &[NodeId],
+        storage: &mut PlacementArenaStorage,
+    ) -> (Self, Vec<NodeId>, Vec<EdgeId>) {
         if crate::internal::trace_env_enabled("TALA_TRACE_INDUCED_ALL")
             || (crate::internal::trace_env_enabled("TALA_TRACE_INDUCED") && members.len() == 4)
         {
@@ -1858,64 +1896,9 @@ impl ArenaGraph {
             .map(|(index, old)| (*old, NodeId(index as u32)))
             .collect::<crate::internal::IdHashMap<_, _>>();
 
-        let mut nodes = members
-            .iter()
-            .copied()
-            .map(|old| {
-                // SplitSubgraphs receives the live Graph.Nodes pointers.  At
-                // this point AddCluster/AddSequence has replaced every
-                // aggregate member group with a fresh vessel pointer.  The
-                // stable arena keeps the first member as the carrier, so
-                // materialize the same plain vessel node in the induced
-                // graph before direct placement.  Keeping the member's
-                // original box here makes an enclosing graph optimize a
-                // 128x128 child where TALA sees (for example) a 128x276
-                // cluster vessel, changing every subsequent pack decision.
-                let is_aggregate_owner =
-                    self.active_node_is_aggregate(old) && self.active_aggregate_owner(old) == old;
-                let induced_nears = |nears: &NodeNearMap| {
-                    nears
-                        .keys()
-                        .iter()
-                        .filter_map(|near| {
-                            let owner = self.active_aggregate_owner(*near);
-                            old_to_new.get(&owner).copied()
-                        })
-                        .collect::<NodeNearMap>()
-                };
-                // Both handles are replaced here (edges again below), so the
-                // ordinary copy takes fresh ones instead of forking storage.
-                let mut node = if is_aggregate_owner {
-                    let mut node = self.projected_transaction_node_from_current(old).node;
-                    node.edges.clear();
-                    node.nears = induced_nears(&node.nears);
-                    node
-                } else {
-                    let source = &self.nodes[old.0 as usize];
-                    source
-                        .clone_with_handles(IncidentEdges::default(), induced_nears(&source.nears))
-                };
-                // GraphJSON inputs may carry a prior (non-fixed) TopLeft.
-                // Go's SplitSubgraphs keeps that live pointer when it adds a
-                // node to an induced graph.  Preserve the current position
-                // here as well; using only FixedTopLeft reset existing
-                // layouts to the origin before the first placement pass.
-                let prior_position = node.position;
-                node.input_id = old_to_new[&old];
-                node.container = None;
-                node.position = if is_aggregate_owner {
-                    self.active_node_position(old)
-                } else {
-                    prior_position.or(node.fixed_top_left)
-                };
-                node.rect.origin = node.position.unwrap_or_default();
-                node
-            })
-            .collect::<Vec<_>>();
-
         let mut old_edge_to_new = crate::internal::IdHashMap::default();
-        let mut edges = Vec::new();
-        let mut induced_source_edge_endpoints = Vec::new();
+        let mut edges = std::mem::take(&mut storage.edges);
+        let mut induced_source_edge_endpoints = std::mem::take(&mut storage.source_edge_endpoints);
         for (old_edge, from, to) in self.induced_placement_edges(&old_to_new) {
             let edge = &self.edge_records[old_edge.0 as usize];
             let new_edge = EdgeId(edges.len() as u32);
@@ -1945,17 +1928,50 @@ impl ArenaGraph {
         // Their endpoint-local Edges slices therefore retain reconnect order;
         // only Graph.Edges is rebuilt by the owning graph scan. Preserve that
         // distinction when dense Rust IDs materialize the temporary graph.
-        for (new_index, old) in members.iter().copied().enumerate() {
-            let edge_ids =
-                if self.active_node_is_aggregate(old) && self.active_aggregate_owner(old) == old {
-                    self.active_edge_ids(old).into_iter().collect::<Vec<_>>()
-                } else {
-                    self.nodes[old.0 as usize].edges.read()
-                };
-            nodes[new_index].edges = edge_ids
-                .iter()
-                .filter_map(|edge| old_edge_to_new.get(edge).copied())
-                .collect();
+        let mut incident_edges = Vec::new();
+        let mut nodes = std::mem::take(&mut storage.nodes);
+        nodes.reserve(members.len());
+        for &old in members {
+            // SplitSubgraphs sees the synthetic vessel in Graph.Nodes, not
+            // the original member box used as its stable arena carrier.
+            let is_aggregate_owner =
+                self.active_node_is_aggregate(old) && self.active_aggregate_owner(old) == old;
+            let source = &self.nodes[old.0 as usize];
+            let mut add_edge = |edge: &EdgeId| {
+                if let Some(&projected) = old_edge_to_new.get(edge) {
+                    incident_edges.push(projected);
+                }
+            };
+            if is_aggregate_owner {
+                self.active_edge_ids(old).iter().for_each(&mut add_edge);
+            } else {
+                source
+                    .edges
+                    .with_header(|header| header.for_each_value(&mut add_edge));
+            }
+            let edges = IncidentEdges::literal(&incident_edges);
+            incident_edges.clear();
+            let project_nears = |nears: &NodeNearMap| {
+                nears.project(|near| old_to_new.get(&self.active_aggregate_owner(near)).copied())
+            };
+            let mut node = if is_aggregate_owner {
+                let mut node = self.projected_transaction_node_from_current(old).node;
+                node.edges = edges;
+                node.nears = project_nears(&node.nears);
+                node
+            } else {
+                source.clone_with_handles(edges, project_nears(&source.nears))
+            };
+            node.input_id = old_to_new[&old];
+            node.container = None;
+            // Go retains any prior TopLeft on the shared node when splitting.
+            node.position = if is_aggregate_owner {
+                self.active_node_position(old)
+            } else {
+                node.position.or(node.fixed_top_left)
+            };
+            node.rect.origin = node.position.unwrap_or_default();
+            nodes.push(node);
         }
 
         let remap_adjacent = |adjacent: ProjectedAdjacent| {
@@ -3232,6 +3248,69 @@ mod identity_tests {
     }
 
     #[test]
+    fn recycled_placement_arena_fills_only_current_scope_records() {
+        let input = graphjson::graphjson_to_graph(
+            br#"{"nodes":[{"id":1,"width":20,"height":20},{"id":2,"width":20,"height":20}],"edges":[{"id":11,"from":1,"to":2}]}"#,
+        )
+        .unwrap();
+        let first = ArenaGraph::from_input(&input);
+        let nodes = first.nodes.as_ptr();
+        let edges = first.edge_records.as_ptr();
+        let source_endpoints = first.source_edge_endpoints.as_ptr();
+        let mut storage = PlacementArenaStorage::default();
+        storage.recycle(first);
+
+        let input =
+            graphjson::graphjson_to_graph(br#"{"nodes":[{"id":3,"width":40,"height":30}]}"#)
+                .unwrap();
+        let second = ArenaGraph::from_input_reusing(&input, storage);
+        assert_eq!(second.nodes.as_ptr(), nodes);
+        assert_eq!(second.edge_records.as_ptr(), edges);
+        assert_eq!(second.source_edge_endpoints.as_ptr(), source_endpoints);
+        assert_eq!(second.nodes.len(), 1);
+        assert_eq!(second.nodes[0].tala_id, 3);
+        assert!(second.nodes[0].edges.is_empty());
+        assert!(second.edge_records.is_empty());
+        assert!(second.source_edge_endpoints.is_empty());
+    }
+
+    #[test]
+    fn induced_node_shares_identity_and_can_replace_its_ancestry() {
+        let mut input = Graph::default();
+        let root = input.add_node(crate::Node::new("root", Size::default()));
+        let parent = input.add_node(crate::Node {
+            parent: Some(root),
+            ..crate::Node::new("root.parent", Size::default())
+        });
+        let child = input.add_node(crate::Node {
+            parent: Some(parent),
+            d2_authored_geometry: Some(Box::default()),
+            ..crate::Node::new("root.parent.child", Size::default())
+        });
+        let arena = ArenaGraph::from_input(&input);
+        let owner = &arena.nodes[child.0 as usize];
+        let (mut scope, _) = arena.induced_placement_subgraph(&[child]);
+        let projected = &mut scope.nodes[0];
+        assert!(Arc::ptr_eq(
+            owner.d2_id.as_ref().unwrap(),
+            projected.d2_id.as_ref().unwrap(),
+        ));
+        let ancestors = [
+            arena.nodes[parent.0 as usize].tala_id,
+            arena.nodes[root.0 as usize].tala_id,
+        ];
+        assert_eq!(&*projected.scoring_container_ancestors, &ancestors);
+        assert!(std::ptr::eq(
+            &*owner.scoring_container_ancestors,
+            &*projected.scoring_container_ancestors,
+        ));
+
+        projected.scoring_container_ancestors = [ancestors[0]].into_iter().collect();
+        assert_eq!(&*projected.scoring_container_ancestors, &ancestors[..1]);
+        assert_eq!(&*owner.scoring_container_ancestors, &ancestors);
+    }
+
+    #[test]
     fn induced_node_and_edge_lineage_survives_noncompact_ids_and_repeated_tala_metadata() {
         // Source graph.go763–831 creates a fresh graph, adds actual Node
         // pointers, then scans original Edge pointers in Graph.Edges order.
@@ -3274,8 +3353,9 @@ mod identity_tests {
         parent.nodes[nodes[6].0 as usize].edges = vec![edges[5], edges[1], edges[4]].into();
         parent.nodes[nodes[4].0 as usize].edges = vec![edges[1], edges[5]].into();
         let members = [nodes[6], nodes[2], nodes[4]];
+        let mut storage = PlacementArenaStorage::default();
         let (first, parent_nodes, parent_edges) =
-            parent.induced_placement_subgraph_with_edge_mapping(&members);
+            parent.induced_placement_subgraph_reusing(&members, &mut storage);
         let (prepared_nodes, prepared_edges, prepared_order) =
             parent.induced_placement_correspondence(&members);
         assert_eq!(prepared_nodes, parent_nodes);
@@ -3323,12 +3403,21 @@ mod identity_tests {
         assert_eq!(legacy_nodes, parent_nodes);
         assert_eq!(legacy.edge_records.len(), first.edge_records.len());
         assert_eq!(legacy.nodes[0].edges, first.nodes[0].edges);
+        storage.recycle(first);
+        let (smaller, parent_nodes, parent_edges) =
+            parent.induced_placement_subgraph_reusing(&[nodes[2]], &mut storage);
+        assert_eq!(parent_nodes, [nodes[2]]);
+        assert!(parent_edges.is_empty());
+        assert!(smaller.edge_records.is_empty());
+        assert_eq!(smaller.nodes.len(), 1);
+        assert!(smaller.nodes[0].edges.is_empty());
+        storage.recycle(smaller);
 
         // A repeated serialized edge pointer keeps its final local slot in
         // the owning correspondence, independently of repeated Tala IDs.
         parent.edge_order.push(edges[4]);
         let (repeated, parent_nodes, parent_edges) =
-            parent.induced_placement_subgraph_with_edge_mapping(&members);
+            parent.induced_placement_subgraph_reusing(&members, &mut storage);
         let (prepared_nodes, prepared_edges, prepared_order) =
             parent.induced_placement_correspondence(&members);
         assert_eq!(prepared_nodes, parent_nodes);

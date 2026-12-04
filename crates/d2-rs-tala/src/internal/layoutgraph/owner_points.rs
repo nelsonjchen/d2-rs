@@ -43,12 +43,15 @@ impl SharedOwnerPoint {
     pub(super) fn allocation_key(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
-    pub(super) fn translate(&self, dx: f64, dy: f64) {
+    #[inline]
+    pub(super) fn translate(&self, dx: f64, dy: f64) -> Point {
         let point = self.get();
-        self.set(Point {
+        let translated = Point {
             x: point.x + dx,
             y: point.y + dy,
-        });
+        };
+        self.set(translated);
+        translated
     }
 }
 
