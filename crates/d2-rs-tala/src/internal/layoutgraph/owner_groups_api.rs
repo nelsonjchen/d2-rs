@@ -342,6 +342,12 @@ impl ArenaGraph {
             },
         })
     }
+
+    pub(super) fn owner_graph_has_groups(&self, receiver: OwnerGraphId) -> bool {
+        self.owner_graph_view(receiver)
+            .is_none_or(|view| view.sequences.len() != 0 || view.clusters.len() != 0)
+    }
+
     /// `append_owner_group_map_keys(&owner_graph_group_map(receiver, kind)?, keys)`
     /// without materializing the map handle. A freshly built handle always
     /// names this arena and member scope, so its validation cannot fail; Go

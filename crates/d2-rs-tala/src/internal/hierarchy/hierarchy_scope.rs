@@ -232,64 +232,166 @@ impl DirectExternalNode {
     }
 }
 
-struct DirectExternalBaseline<'a> {
-    containers: &'a [DirectExternalNode],
-    children: &'a BTreeMap<i64, Vec<DirectExternalNode>>,
-    aggregates: &'a BTreeMap<i64, Vec<DirectExternalNode>>,
+struct DirectExternalBaseline {
+    containers: Vec<DirectExternalNode>,
+    children: BTreeMap<i64, Vec<DirectExternalNode>>,
+    aggregates: BTreeMap<i64, Vec<DirectExternalNode>>,
+}
+
+impl DirectExternalBaseline {
+    fn capture(graph: &ArenaGraph) -> Self {
+        Self {
+            containers: DirectExternalNode::capture(&graph.transaction_external_containers),
+            children: DirectExternalNode::capture_children(
+                &graph.transaction_external_container_children,
+            ),
+            aggregates: DirectExternalNode::capture_children(
+                &graph.transaction_external_aggregate_children,
+            ),
+        }
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_matches(&self, other: &Self) {
+        fn fields(node: &DirectExternalNode) -> impl Eq {
+            let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
+            (
+                node.tala_id,
+                node.source,
+                node.geometry.position.map(bits),
+                bits(node.geometry.rect.origin),
+                node.geometry.rect.size.width.to_bits(),
+                node.geometry.rect.size.height.to_bits(),
+            )
+        }
+        let same_children =
+            |a: &BTreeMap<i64, Vec<DirectExternalNode>>,
+             b: &BTreeMap<i64, Vec<DirectExternalNode>>| {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((id, children), (other_id, other))| {
+                        id == other_id && children.iter().map(fields).eq(other.iter().map(fields))
+                    })
+            };
+        assert!(
+            self.containers
+                .iter()
+                .map(fields)
+                .eq(other.containers.iter().map(fields))
+        );
+        assert!(same_children(&self.children, &other.children));
+        assert!(same_children(&self.aggregates, &other.aggregates));
+    }
+
+    #[cfg(feature = "diagnostic-traces")]
+    fn verify_no_owner_updates(&self, graph: &ArenaGraph) {
+        fn unchanged<'a>(
+            before: impl Iterator<Item = &'a DirectExternalNode>,
+            after: impl Iterator<Item = &'a ArenaNode>,
+        ) {
+            // Reconstruct the old session's canonical baseline, including
+            // its last-alias ordering when several lists share a node.
+            let before = before
+                .filter_map(DirectExternalNode::owner_geometry)
+                .collect::<BTreeMap<_, _>>();
+            for node in after {
+                if let Some(canonical) = node.owner_geometry_source {
+                    assert_eq!(
+                        before.get(&canonical),
+                        Some(&OwnerNodeGeometry::from_node(node))
+                    );
+                }
+            }
+        }
+        unchanged(
+            self.containers.iter(),
+            graph.transaction_external_containers.iter(),
+        );
+        unchanged(
+            self.children.values().flatten(),
+            graph
+                .transaction_external_container_children
+                .values()
+                .flatten(),
+        );
+        unchanged(
+            self.aggregates.values().flatten(),
+            graph
+                .transaction_external_aggregate_children
+                .values()
+                .flatten(),
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InducedExternalSelection<'a> {
+    All,
+    Changed(&'a DirectExternalBaseline),
+    Unchanged,
 }
 
 /// The retained inventories exposed to copyback. Direct placement selects
 /// whole child slices when any member changed in that component's frame.
 struct InducedExternalGeometry<'a> {
     graph: &'a ArenaGraph,
-    baseline: Option<DirectExternalBaseline<'a>>,
+    selection: InducedExternalSelection<'a>,
 }
 
 impl<'a> InducedExternalGeometry<'a> {
     fn containers(&self) -> impl Iterator<Item = &'a ArenaNode> + Clone {
-        self.graph
-            .transaction_external_containers
-            .iter()
-            .filter(|node| {
-                self.baseline
-                    .as_ref()
-                    .is_none_or(|before| DirectExternalNode::box_changed(node, before.containers))
-            })
+        let nodes = match self.selection {
+            InducedExternalSelection::Unchanged => &[][..],
+            _ => &self.graph.transaction_external_containers,
+        };
+        nodes.iter().filter(|node| match self.selection {
+            InducedExternalSelection::Changed(before) => {
+                DirectExternalNode::box_changed(node, &before.containers)
+            }
+            _ => true,
+        })
     }
 
     fn children(&self) -> impl Iterator<Item = (i64, &'a [ArenaNode])> + Clone {
-        Self::child_lists(
+        self.child_lists(
             &self.graph.transaction_external_container_children,
-            self.baseline.as_ref().map(|before| before.children),
+            |before| &before.children,
         )
     }
 
     fn aggregates(&self) -> impl Iterator<Item = (i64, &'a [ArenaNode])> + Clone {
-        Self::child_lists(
+        self.child_lists(
             &self.graph.transaction_external_aggregate_children,
-            self.baseline.as_ref().map(|before| before.aggregates),
+            |before| &before.aggregates,
         )
     }
 
     fn child_lists(
+        &self,
         children: &'a BTreeMap<i64, Vec<ArenaNode>>,
-        baseline: Option<&'a BTreeMap<i64, Vec<DirectExternalNode>>>,
+        baseline: impl FnOnce(&'a DirectExternalBaseline) -> &'a BTreeMap<i64, Vec<DirectExternalNode>>,
     ) -> impl Iterator<Item = (i64, &'a [ArenaNode])> + Clone {
-        children.iter().filter_map(move |(&parent, children)| {
-            baseline
-                .is_none_or(|baseline| {
-                    let before = baseline.get(&parent);
-                    children.iter().any(|child| {
-                        DirectExternalNode::box_changed(child, before.into_iter().flatten())
+        let (children, baseline) = match self.selection {
+            InducedExternalSelection::All => (Some(children), None),
+            InducedExternalSelection::Changed(before) => (Some(children), Some(baseline(before))),
+            InducedExternalSelection::Unchanged => (None, None),
+        };
+        children
+            .into_iter()
+            .flatten()
+            .filter_map(move |(&parent, children)| {
+                baseline
+                    .is_none_or(|baseline| {
+                        let before = baseline.get(&parent);
+                        children.iter().any(|child| {
+                            DirectExternalNode::box_changed(child, before.into_iter().flatten())
+                        })
                     })
-                })
-                .then_some((parent, children.as_slice()))
-        })
+                    .then_some((parent, children.as_slice()))
+            })
     }
 
     #[cfg(feature = "diagnostic-traces")]
-    fn verify_direct_selection(&self) {
-        let baseline = self.baseline.as_ref().expect("direct placement baseline");
+    fn verify_direct_selection(&self, baseline: &DirectExternalBaseline) {
         let changed = |node: &ArenaNode, before: &[DirectExternalNode]| {
             before
                 .iter()
@@ -311,7 +413,7 @@ impl<'a> InducedExternalGeometry<'a> {
             .graph
             .transaction_external_containers
             .iter()
-            .filter(|node| changed(node, baseline.containers))
+            .filter(|node| changed(node, &baseline.containers))
             .cloned()
             .collect::<Vec<_>>();
         assert!(
@@ -349,12 +451,12 @@ impl<'a> InducedExternalGeometry<'a> {
             };
         verify_children(
             &self.graph.transaction_external_container_children,
-            baseline.children,
+            &baseline.children,
             &mut self.children(),
         );
         verify_children(
             &self.graph.transaction_external_aggregate_children,
-            baseline.aggregates,
+            &baseline.aggregates,
             &mut self.aggregates(),
         );
         for _ in containers {
@@ -714,8 +816,7 @@ mod owner_initialization_publication_tests {
             .get_mut(&1002)
             .unwrap()[0];
         unrelated_alias.position = Some(Point { x: 10.0, y: 10.0 });
-        let before =
-            DirectExternalNode::capture_children(&placed.transaction_external_container_children);
+        let before = DirectExternalBaseline::capture(&placed);
         let moved_position = Point { x: 60.0, y: 60.0 };
         let moved_alias = &mut placed
             .transaction_external_container_children
@@ -726,14 +827,10 @@ mod owner_initialization_publication_tests {
 
         let geometry = InducedExternalGeometry {
             graph: &placed,
-            baseline: Some(DirectExternalBaseline {
-                containers: &[],
-                children: &before,
-                aggregates: &BTreeMap::new(),
-            }),
+            selection: InducedExternalSelection::Changed(&before),
         };
         #[cfg(feature = "diagnostic-traces")]
-        geometry.verify_direct_selection();
+        geometry.verify_direct_selection(&before);
         Pipeline::publish_induced_external_geometry_from(&mut owner, &geometry);
 
         assert_eq!(owner.position(moved), Some(moved_position));
@@ -2868,6 +2965,109 @@ fn serialized_cluster_external_endpoint_ids(
         }
     }
     endpoints
+}
+
+/// Resolve the restored graph once the component will actually be mirrored.
+fn placement_mirror_containers(
+    placement: &PlacementScope,
+    graph: &ArenaGraph,
+    members: &[NodeId],
+    directed: &mut ArenaGraph,
+) -> (BTreeSet<Option<NodeId>>, BTreeSet<Option<NodeId>>) {
+    // restoreEdgeAbductions reconnects concrete edge identities before
+    // Graph.direct. Reconnection removes a fully restored edge from
+    // both carriers, while a one-sided restoration remains reachable
+    // through its current carrier. Traverse that restored graph from
+    // the temporary component nodes just as mirrorAxes does.
+    let reachable_tala_keys = restored_mirror_reachable_containers(placement, graph, members);
+    let reachable_containers = reachable_tala_keys
+        .iter()
+        .filter_map(|key| {
+            let Some(tala_id) = key else {
+                return Some(None);
+            };
+            let local = graph
+                .nodes
+                .iter()
+                .find(|node| node.tala_id == *tala_id)
+                .and_then(|node| {
+                    placement
+                        .old_to_new
+                        .iter()
+                        .find_map(|(old, new)| (*new == node.input_id).then_some(*old))
+                });
+            local
+                .or_else(|| {
+                    graph
+                        .transaction_external_containers
+                        .iter()
+                        .chain(
+                            graph
+                                .transaction_external_container_children
+                                .values()
+                                .flatten(),
+                        )
+                        .find(|node| node.tala_id == *tala_id)
+                        .map(|node| node.input_id)
+                })
+                .map(Some)
+        })
+        .collect::<BTreeSet<_>>();
+    // `mirrorAxes` computes reachability on the owning temporary
+    // graph before the induced `Graph.Nodes` slice is reduced.  Map
+    // those old container identities into the induced arena so
+    // projected aliases can apply the same reachable/unreachable
+    // descendant rule during direct placement.
+    // Container reachability crosses original and compact arenas.
+    // Carry pointer-equivalent TALA identities until this final map;
+    // matching numeric NodeIds across the two arenas aliases parents.
+    let has_nil_container = reachable_tala_keys.contains(&None);
+    let reachable_container_tala_ids = reachable_tala_keys
+        .into_iter()
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    let mut directed_reachable_containers = BTreeSet::new();
+    // The Go induced graph retains each component root's Container
+    // pointer even when that parent is outside Graph.Nodes.  The
+    // compact Rust arena has no slot for that external pointer and
+    // consequently represents these roots with `container = None`.
+    // Preserve the same mirrorAxes reachability for that carrier: a
+    // nil container is a real map key in TALA and is reachable for
+    // every induced component whose roots have lost their parent
+    // slot.
+    if has_nil_container || directed.nodes.iter().all(|node| node.container.is_none()) {
+        directed_reachable_containers.insert(None);
+    }
+    for (index, node) in directed.nodes.iter().enumerate() {
+        if reachable_container_tala_ids.contains(&node.tala_id) {
+            directed_reachable_containers.insert(Some(NodeId(index as u32)));
+        }
+    }
+    for node in directed
+        .transaction_external_containers
+        .iter()
+        .chain(
+            directed
+                .transaction_external_container_children
+                .values()
+                .flatten(),
+        )
+        .chain(
+            directed
+                .transaction_external_aggregate_children
+                .values()
+                .flatten(),
+        )
+    {
+        if reachable_container_tala_ids.contains(&node.tala_id) {
+            // Projected children keep the owner arena's input ID in
+            // their `container` field, so retain that ID alongside
+            // the compact Graph.Nodes indices above.
+            directed_reachable_containers.insert(Some(node.input_id));
+        }
+    }
+    directed.reachable_container_tala_ids = Some(reachable_container_tala_ids);
+    (reachable_containers, directed_reachable_containers)
 }
 
 pub(super) fn restored_mirror_reachable_containers(
@@ -8762,7 +8962,7 @@ impl Pipeline {
     pub(super) fn publish_induced_external_geometry(owner: &mut ArenaGraph, placed: &ArenaGraph) {
         let geometry = InducedExternalGeometry {
             graph: placed,
-            baseline: None,
+            selection: InducedExternalSelection::All,
         };
         Self::publish_induced_external_geometry_from(owner, &geometry);
     }
@@ -8789,7 +8989,7 @@ impl Pipeline {
         {
             let owner_geometry = InducedExternalGeometry {
                 graph: owner,
-                baseline: None,
+                selection: InducedExternalSelection::All,
             };
             let compact = |geometry: &InducedExternalGeometry<'_>| {
                 let mut rows = Vec::new();
@@ -8911,7 +9111,7 @@ impl Pipeline {
                     .collect::<Vec<_>>(),
                 compact(&InducedExternalGeometry {
                     graph: owner,
-                    baseline: None
+                    selection: InducedExternalSelection::All
                 }),
                 placed
                     .nodes
@@ -8968,7 +9168,7 @@ impl Pipeline {
                     .collect::<Vec<_>>(),
                 compact(&InducedExternalGeometry {
                     graph: owner,
-                    baseline: None
+                    selection: InducedExternalSelection::All
                 }),
                 placed
                     .nodes
@@ -10557,7 +10757,7 @@ impl Pipeline {
                 // preserves the stage without changing this component.
                 #[cfg(feature = "diagnostic-traces")]
                 let trace_before_hierarchy_direct = hierarchy_trace_graph.clone();
-                hierarchy_trace_graph.direct_with_reachable(false, None);
+                hierarchy_trace_graph.direct_with_projected_mirror_refits(false);
                 #[cfg(feature = "diagnostic-traces")]
                 {
                     crate::internal::pipeline::trace_placement_state(
@@ -12674,49 +12874,6 @@ impl Pipeline {
                     directed_members.push(node);
                 }
             }
-            // restoreEdgeAbductions reconnects concrete edge identities before
-            // Graph.direct. Reconnection removes a fully restored edge from
-            // both carriers, while a one-sided restoration remains reachable
-            // through its current carrier. Traverse that restored graph from
-            // the temporary component nodes just as mirrorAxes does.
-            let reachable_tala_keys =
-                restored_mirror_reachable_containers(placement, &scope.graph, &directed_members);
-            let reachable_containers = reachable_tala_keys
-                .iter()
-                .filter_map(|key| {
-                    let Some(tala_id) = key else {
-                        return Some(None);
-                    };
-                    let local = scope
-                        .graph
-                        .nodes
-                        .iter()
-                        .find(|node| node.tala_id == *tala_id)
-                        .and_then(|node| {
-                            placement
-                                .old_to_new
-                                .iter()
-                                .find_map(|(old, new)| (*new == node.input_id).then_some(*old))
-                        });
-                    local
-                        .or_else(|| {
-                            scope
-                                .graph
-                                .transaction_external_containers
-                                .iter()
-                                .chain(
-                                    scope
-                                        .graph
-                                        .transaction_external_container_children
-                                        .values()
-                                        .flatten(),
-                                )
-                                .find(|node| node.tala_id == *tala_id)
-                                .map(|node| node.input_id)
-                        })
-                        .map(Some)
-                })
-                .collect::<BTreeSet<_>>();
             if crate::internal::trace_env_enabled("TALA_TRACE_SCOPE_STEPS") {
                 eprintln!(
                     "SCOPE_STEP_RUST before_induced_direct root={:?} members={:?}",
@@ -12797,71 +12954,13 @@ impl Pipeline {
                     directed.nodes.len()
                 );
             }
-            // `mirrorAxes` computes reachability on the owning temporary
-            // graph before the induced `Graph.Nodes` slice is reduced.  Map
-            // those old container identities into the induced arena so
-            // projected aliases can apply the same reachable/unreachable
-            // descendant rule during direct placement.
-            // Container reachability crosses original and compact arenas.
-            // Carry pointer-equivalent TALA identities until this final map;
-            // matching numeric NodeIds across the two arenas aliases parents.
-            let directed_reachable_containers = reachable_tala_keys
-                .iter()
-                .filter_map(|container| match container {
-                    None => Some(None),
-                    Some(tala_id) => directed
-                        .nodes
-                        .iter()
-                        .position(|node| node.tala_id == *tala_id)
-                        .map(|index| Some(NodeId(index as u32))),
-                })
-                .collect::<BTreeSet<_>>();
-            let reachable_container_tala_ids = reachable_tala_keys
-                .iter()
-                .flatten()
-                .copied()
-                .collect::<BTreeSet<_>>();
-            let mut directed_reachable_containers = directed_reachable_containers;
-            // The Go induced graph retains each component root's Container
-            // pointer even when that parent is outside Graph.Nodes.  The
-            // compact Rust arena has no slot for that external pointer and
-            // consequently represents these roots with `container = None`.
-            // Preserve the same mirrorAxes reachability for that carrier: a
-            // nil container is a real map key in TALA and is reachable for
-            // every induced component whose roots have lost their parent
-            // slot.
-            if directed.nodes.iter().all(|node| node.container.is_none()) {
-                directed_reachable_containers.insert(None);
-            }
-            for (index, node) in directed.nodes.iter().enumerate() {
-                if reachable_container_tala_ids.contains(&node.tala_id) {
-                    directed_reachable_containers.insert(Some(NodeId(index as u32)));
-                }
-            }
-            for node in directed
-                .transaction_external_containers
-                .iter()
-                .chain(
-                    directed
-                        .transaction_external_container_children
-                        .values()
-                        .flatten(),
-                )
-                .chain(
-                    directed
-                        .transaction_external_aggregate_children
-                        .values()
-                        .flatten(),
-                )
-            {
-                if reachable_container_tala_ids.contains(&node.tala_id) {
-                    // Projected children keep the owner arena's input ID in
-                    // their `container` field, so retain that ID alongside
-                    // the compact Graph.Nodes indices above.
-                    directed_reachable_containers.insert(Some(node.input_id));
-                }
-            }
-            directed.reachable_container_tala_ids = Some(reachable_container_tala_ids.clone());
+            #[cfg(feature = "diagnostic-traces")]
+            let eager_mirror_scope = placement_mirror_containers(
+                placement,
+                &scope.graph,
+                &directed_members,
+                &mut directed,
+            );
             if crate::internal::trace_env_enabled("TALA_TRACE_SCOPE_STEPS") {
                 eprintln!(
                     "SCOPE_STEP_RUST after_induced_direct root={:?} nodes={}",
@@ -12898,38 +12997,10 @@ impl Pipeline {
                     .refresh_explicit_owner_projections(&mut directed)
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
             }
-            let pre_direct_external_children = DirectExternalNode::capture_children(
-                &directed.transaction_external_container_children,
-            );
-            let pre_direct_external_aggregate_children = DirectExternalNode::capture_children(
-                &directed.transaction_external_aggregate_children,
-            );
-            let pre_direct_external_containers =
-                DirectExternalNode::capture(&directed.transaction_external_containers);
-            // The special mirror replay needs the original loop and label
-            // metadata for a container with a hidden aggregate child.
-            // Unchecked direct changes geometry and orientation, leaving the
-            // vessel inventories in place. Save full records only for those
-            // containers that can reach the replay.
-            let pre_direct_mirror_children = if (4..50).contains(&members.len()) {
-                directed
-                    .transaction_external_container_children
-                    .iter()
-                    .filter(|(_, children)| {
-                        children.iter().any(|child| {
-                            directed
-                                .transaction_external_cluster_layouts
-                                .contains_key(&child.tala_id)
-                                || directed
-                                    .transaction_external_aggregate_children
-                                    .contains_key(&child.tala_id)
-                        })
-                    })
-                    .map(|(&parent, children)| (parent, children.clone()))
-                    .collect::<BTreeMap<_, _>>()
-            } else {
-                BTreeMap::new()
-            };
+            #[cfg(feature = "diagnostic-traces")]
+            let eager_direct_baseline =
+                crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE")
+                    .then(|| DirectExternalBaseline::capture(&directed));
 
             // `restoreEdgeAbductions` runs before `Graph.direct` in the Go
             // implementation.  The arena keeps the edge endpoints projected
@@ -13142,8 +13213,52 @@ impl Pipeline {
             let trace_before_direct = scope.graph.clone();
             let prior_tree_mirrors = directed.projected_tree_mirrors.len();
             let prior_sequence_mirrors = directed.projected_sequence_mirrors.len();
+            let mut reachable_containers = None;
+            let mut direct_baseline = None;
+            let mut pre_direct_mirror_children = BTreeMap::new();
             let (mirrors, projected_mirror_refits) =
-                directed.direct_with_reachable(false, Some(&directed_reachable_containers));
+                directed.direct_with_mirror_scope(false, |directed| {
+                    // Go direct returns before mirrorAxes when the current
+                    // direction already agrees. Capture projected boxes only
+                    // when their shared pointers can be mutated.
+                    direct_baseline = Some(DirectExternalBaseline::capture(directed));
+                    // Replaying a hidden aggregate refit also needs the
+                    // original loop and label metadata of its siblings.
+                    if (4..50).contains(&members.len()) {
+                        pre_direct_mirror_children.extend(
+                            directed
+                                .transaction_external_container_children
+                                .iter()
+                                .filter(|(_, children)| {
+                                    children.iter().any(|child| {
+                                        directed
+                                            .transaction_external_cluster_layouts
+                                            .contains_key(&child.tala_id)
+                                            || directed
+                                                .transaction_external_aggregate_children
+                                                .contains_key(&child.tala_id)
+                                    })
+                                })
+                                .map(|(&parent, children)| (parent, children.clone())),
+                        );
+                    }
+                    #[cfg(feature = "diagnostic-traces")]
+                    let eager_tala_ids = directed.reachable_container_tala_ids.clone();
+                    let (owner, local) = placement_mirror_containers(
+                        placement,
+                        &scope.graph,
+                        &directed_members,
+                        directed,
+                    );
+                    #[cfg(feature = "diagnostic-traces")]
+                    if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+                        assert_eq!(owner, eager_mirror_scope.0);
+                        assert_eq!(local, eager_mirror_scope.1);
+                        assert_eq!(directed.reachable_container_tala_ids, eager_tala_ids);
+                    }
+                    reachable_containers = Some(Arc::new(owner));
+                    Some(local)
+                });
             // The scope graph publishes Tree orientations for its owner;
             // carry the shared-Tree flips of projected tree members with it.
             scope
@@ -13225,7 +13340,9 @@ impl Pipeline {
             }
             if crate::internal::trace_env_enabled("TALA_TRACE_HIDDEN_EXTERNAL") && root_scope {
                 let mut changed = Vec::new();
-                for (parent, before_children) in &pre_direct_external_children {
+                for (parent, before_children) in
+                    direct_baseline.iter().flat_map(|before| &before.children)
+                {
                     if let Some(after_children) =
                         directed.transaction_external_container_children.get(parent)
                     {
@@ -13365,7 +13482,9 @@ impl Pipeline {
                         .collect::<Vec<_>>()
                 );
             }
-            if mirrors != (false, false) && (4..50).contains(&members.len()) {
+            if let Some(reachable_containers) = &reachable_containers
+                && (4..50).contains(&members.len())
+            {
                 let directed_tala_ids = directed
                     .nodes
                     .iter()
@@ -13384,7 +13503,8 @@ impl Pipeline {
                     .collect::<BTreeSet<_>>();
                 #[cfg(feature = "diagnostic-traces")]
                 if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
-                    for (&parent, children) in &pre_direct_external_children {
+                    let before = direct_baseline.as_ref().expect("mirror geometry baseline");
+                    for (&parent, children) in &before.children {
                         if children.iter().any(|child| {
                             !directed_tala_ids.contains(&child.tala_id)
                                 && projected_vessel_tala_ids.contains(&child.tala_id)
@@ -13478,38 +13598,49 @@ impl Pipeline {
                 session
                     .publish_component_direct_geometry(&updates)
                     .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
-                session
-                    .publish_projected_direct_geometry_from_boxes(
-                        pre_direct_external_children
-                            .values()
-                            .flatten()
-                            .filter_map(DirectExternalNode::owner_geometry),
-                        directed
-                            .transaction_external_container_children
-                            .values()
-                            .flatten(),
-                    )
-                    .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
-                session
-                    .publish_projected_direct_geometry_from_boxes(
-                        pre_direct_external_aggregate_children
-                            .values()
-                            .flatten()
-                            .filter_map(DirectExternalNode::owner_geometry),
-                        directed
-                            .transaction_external_aggregate_children
-                            .values()
-                            .flatten(),
-                    )
-                    .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
-                session
-                    .publish_projected_direct_geometry_from_boxes(
-                        pre_direct_external_containers
-                            .iter()
-                            .filter_map(DirectExternalNode::owner_geometry),
-                        directed.transaction_external_containers.iter(),
-                    )
-                    .map_err(|error| crate::LayoutError::PlacementTransaction(error.to_string()))?;
+                if let Some(before) = &direct_baseline {
+                    session
+                        .publish_projected_direct_geometry_from_boxes(
+                            before
+                                .children
+                                .values()
+                                .flatten()
+                                .filter_map(DirectExternalNode::owner_geometry),
+                            directed
+                                .transaction_external_container_children
+                                .values()
+                                .flatten(),
+                        )
+                        .map_err(|error| {
+                            crate::LayoutError::PlacementTransaction(error.to_string())
+                        })?;
+                    session
+                        .publish_projected_direct_geometry_from_boxes(
+                            before
+                                .aggregates
+                                .values()
+                                .flatten()
+                                .filter_map(DirectExternalNode::owner_geometry),
+                            directed
+                                .transaction_external_aggregate_children
+                                .values()
+                                .flatten(),
+                        )
+                        .map_err(|error| {
+                            crate::LayoutError::PlacementTransaction(error.to_string())
+                        })?;
+                    session
+                        .publish_projected_direct_geometry_from_boxes(
+                            before
+                                .containers
+                                .iter()
+                                .filter_map(DirectExternalNode::owner_geometry),
+                            directed.transaction_external_containers.iter(),
+                        )
+                        .map_err(|error| {
+                            crate::LayoutError::PlacementTransaction(error.to_string())
+                        })?;
+                }
             }
             for (new_index, old) in directed_old_by_new.into_iter().enumerate() {
                 scope.graph.nodes[old.0 as usize].position =
@@ -13555,86 +13686,90 @@ impl Pipeline {
             // into the owner's pre-direct frame. Publish every aggregate
             // pointer projection into the stable arena and its aliases before
             // the enclosing scope combines components.
-            for placed_child in directed
-                .transaction_external_aggregate_children
-                .values()
-                .flatten()
-            {
-                let changed = DirectExternalNode::box_changed(
-                    placed_child,
-                    pre_direct_external_aggregate_children.values().flatten(),
-                );
-                if !changed {
-                    continue;
-                }
-                let update = |node: &mut ArenaNode| {
-                    if node.tala_id == placed_child.tala_id {
-                        node.position = placed_child.position;
-                        node.rect.origin = placed_child.rect.origin;
-                        node.rect.size = placed_child.rect.size;
-                    }
-                };
-                for node in &mut scope.graph.nodes {
-                    update(node);
-                }
-                for children in scope
-                    .graph
-                    .transaction_external_container_children
-                    .values_mut()
-                {
-                    for node in children {
-                        update(node);
-                    }
-                }
-                for children in scope
-                    .graph
+            if let Some(before) = &direct_baseline {
+                for placed_child in directed
                     .transaction_external_aggregate_children
-                    .values_mut()
+                    .values()
+                    .flatten()
                 {
-                    for node in children {
+                    let changed = DirectExternalNode::box_changed(
+                        placed_child,
+                        before.aggregates.values().flatten(),
+                    );
+                    if !changed {
+                        continue;
+                    }
+                    let update = |node: &mut ArenaNode| {
+                        if node.tala_id == placed_child.tala_id {
+                            node.position = placed_child.position;
+                            node.rect.origin = placed_child.rect.origin;
+                            node.rect.size = placed_child.rect.size;
+                        }
+                    };
+                    for node in &mut scope.graph.nodes {
                         update(node);
                     }
-                }
-                for node in &mut scope.graph.transaction_external_containers {
-                    update(node);
-                }
-                if crate::internal::trace_env_enabled("TALA_TRACE_MOVE_PROJECTION") {
-                    eprintln!(
-                        "DIRECT_AGG_COPYBACK_RUST member={} pos={:?}",
-                        placed_child.tala_id, placed_child.position
-                    );
+                    for children in scope
+                        .graph
+                        .transaction_external_container_children
+                        .values_mut()
+                    {
+                        for node in children {
+                            update(node);
+                        }
+                    }
+                    for children in scope
+                        .graph
+                        .transaction_external_aggregate_children
+                        .values_mut()
+                    {
+                        for node in children {
+                            update(node);
+                        }
+                    }
+                    for node in &mut scope.graph.transaction_external_containers {
+                        update(node);
+                    }
+                    if crate::internal::trace_env_enabled("TALA_TRACE_MOVE_PROJECTION") {
+                        eprintln!(
+                            "DIRECT_AGG_COPYBACK_RUST member={} pos={:?}",
+                            placed_child.tala_id, placed_child.position
+                        );
+                    }
                 }
             }
-            // The Go implementation's induced graphs retain shared *Node
-            // pointers for ordinary container children as well as aggregate
-            // members.  `directed` owns value snapshots, so publish the
-            // ordinary projections before the enclosing scope resumes its
-            // component combination.  Without this copyback, a root-level
-            // mirrorAxes pass can move an aliased descendant in Go while its
-            // Rust owner remains in the pre-direct frame.
-            // `Graph.direct` mutates the live Go *Node pointers reachable
-            // through Containers, including ordinary projected children.
-            // The Rust induced graph stores value snapshots, so always copy
-            // the resulting projections back before the enclosing scope
-            // combines components.  Restricting this to the historical
-            // hidden-aggregate case leaves ordinary aliases in their
-            // pre-direct frame and produces invalid shared offsets.
-            // Copy only pointers whose direct pass actually changed a box.
-            // Each induced graph starts as a value clone, while Go mutates
-            // shared pointers; publishing unchanged snapshots from an
-            // unrelated component would overwrite the owner with that
-            // component's local coordinate frame.
+            // Go's mirrorAxes writes shared ordinary and aggregate child
+            // pointers. Publish the resulting boxes before packing, selecting
+            // projections changed in this component's frame. Visible vessel
+            // geometry also carries the preceding placement into that frame.
             let geometry = InducedExternalGeometry {
                 graph: &directed,
-                baseline: Some(DirectExternalBaseline {
-                    containers: &pre_direct_external_containers,
-                    children: &pre_direct_external_children,
-                    aggregates: &pre_direct_external_aggregate_children,
-                }),
+                selection: direct_baseline.as_ref().map_or(
+                    InducedExternalSelection::Unchanged,
+                    InducedExternalSelection::Changed,
+                ),
             };
             #[cfg(feature = "diagnostic-traces")]
-            if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
-                geometry.verify_direct_selection();
+            if let Some(eager) = &eager_direct_baseline {
+                geometry.verify_direct_selection(eager);
+                if let Some(before) = &direct_baseline {
+                    eager.verify_matches(before);
+                } else {
+                    eager.verify_matches(&DirectExternalBaseline::capture(&directed));
+                    if owner_session.is_some() {
+                        eager.verify_no_owner_updates(&directed);
+                    }
+                    for node in directed
+                        .transaction_external_aggregate_children
+                        .values()
+                        .flatten()
+                    {
+                        assert!(!DirectExternalNode::box_changed(
+                            node,
+                            eager.aggregates.values().flatten()
+                        ));
+                    }
+                }
             }
             Self::publish_induced_external_geometry_from(&mut scope.graph, &geometry);
             if crate::internal::trace_env_value("TALA_TRACE_FLAT_SCOPE_PHASES").is_some_and(
@@ -13764,17 +13899,14 @@ impl Pipeline {
                     }
                 }
             }
-            if mirrors != (false, false) {
-                for old in old_by_new {
-                    descendant_mirrors.insert(
-                        old,
-                        SubtreeMirror {
-                            mirror_x: mirrors.0,
-                            mirror_y: mirrors.1,
-                            reachable_containers: reachable_containers.clone(),
-                        },
-                    );
-                }
+            if let Some(reachable_containers) = reachable_containers {
+                let mirror = SubtreeMirror {
+                    mirror_x: mirrors.0,
+                    mirror_y: mirrors.1,
+                    reachable_containers,
+                };
+                descendant_mirrors
+                    .extend(old_by_new.into_iter().map(|node| (node, mirror.clone())));
             }
             if crate::internal::trace_env_enabled("TALA_TRACE_GRID_ROOT_PHASES")
                 && scope

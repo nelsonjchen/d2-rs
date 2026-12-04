@@ -232,7 +232,10 @@ impl OwnerOptimizerMutationSnapshot {
         let sequences = owner
             .owner_graph_group_map(receiver, OwnerGroupKind::Sequence)
             .map_err(|e| OptimizationError::Invalid(e.to_string()))?;
-        if map.len() > 10_001 || clusters.len() > 10_000 || sequences.len() > 10_000 {
+        let container_count = map.len();
+        let cluster_count = clusters.len();
+        let sequence_count = sequences.len();
+        if container_count > 10_001 || cluster_count > 10_000 || sequence_count > 10_000 {
             return Err(OptimizationError::Invalid(format!(
                 "TALA {} optimizer topology maps exceed node limit 10000",
                 guard.location()
@@ -265,6 +268,21 @@ impl OwnerOptimizerMutationSnapshot {
         self.receiver = Some(receiver);
         self.seen_nodes.resize(owner.nodes.len(), false);
 
+        // Go indexes the selected Graph's maps with each discovered node.
+        // With cancellation-only polls the map headers stay live for the
+        // whole capture, and an empty or root-only Containers map cannot
+        // contribute a child under a non-nil node key.
+        let stable_topology = guard.context().stable_sized_owner();
+        let skip_containers = stable_topology
+            && (container_count == 0 || (container_count == 1 && map.get_slice(None).is_some()));
+        let skip_clusters = stable_topology && cluster_count == 0;
+        let skip_sequences = stable_topology && sequence_count == 0;
+        #[cfg(feature = "diagnostic-traces")]
+        let verify = crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE");
+        let walk_children = !(skip_containers && skip_clusters && skip_sequences);
+        #[cfg(feature = "diagnostic-traces")]
+        let walk_children = walk_children || verify;
+
         // Go's range retains this header once, after cost Finish. Every
         // nullable pointer slot is loaded from its live backing before its
         // enqueue Step; a callback can edit future slots or replace the live
@@ -279,16 +297,24 @@ impl OwnerOptimizerMutationSnapshot {
             self.enqueue(owner, node, guard)?;
         }
         let mut index = 0;
-        while index < self.nodes.len() {
+        while walk_children && index < self.nodes.len() {
             let node = self.nodes[index].0;
             // No IsContainer condition: source captures even a non-container
             // parent's keyed child header. Each slot is loaded before its
             // enqueue Step, with all backing locks released before callbacks.
-            let children = owner
-                .with_owner_container_entry(receiver, Some(node), |slice| slice.cloned())
-                .expect("validated receiver");
+            let children = if stable_topology {
+                if skip_containers {
+                    None
+                } else {
+                    map.get_slice(Some(node))
+                }
+            } else {
+                owner
+                    .with_owner_container_entry(receiver, Some(node), |slice| slice.cloned())
+                    .expect("validated receiver")
+            };
             #[cfg(feature = "diagnostic-traces")]
-            if crate::internal::trace_env_enabled("D2RS_VERIFY_TRIAL_RESTORE") {
+            if verify {
                 let eager = owner
                     .owner_container_map(receiver)
                     .expect("validated receiver")
@@ -314,10 +340,23 @@ impl OwnerOptimizerMutationSnapshot {
             // These are keyed Graph maps, independent of the node's group
             // membership pointer or private vessel flag. Each range retains
             // its own current member header before any enqueue callbacks.
-            for (kind, name) in [
-                (OwnerGroupKind::Cluster, "cluster"),
-                (OwnerGroupKind::Sequence, "sequence"),
+            for (kind, name, skip_group) in [
+                (OwnerGroupKind::Cluster, "cluster", skip_clusters),
+                (OwnerGroupKind::Sequence, "sequence", skip_sequences),
             ] {
+                if skip_group {
+                    #[cfg(feature = "diagnostic-traces")]
+                    if verify {
+                        assert!(
+                            owner
+                                .owner_graph_group_entry(receiver, kind, Some(node))
+                                .expect("validated receiver and node")
+                                .is_none(),
+                            "optimizer snapshot skipped a live group entry"
+                        );
+                    }
+                    continue;
+                }
                 let group = owner
                     .owner_graph_group_entry(receiver, kind, Some(node))
                     .map_err(|e| OptimizationError::Invalid(e.to_string()))?
@@ -339,6 +378,10 @@ impl OwnerOptimizerMutationSnapshot {
                         self.enqueue(owner, child, guard)?;
                     }
                 }
+            }
+            #[cfg(feature = "diagnostic-traces")]
+            if stable_topology && verify {
+                crate::internal::call_counts::count!(OwnerOptimizerSnapshotMapsVerified);
             }
             index += 1;
         }
@@ -1058,6 +1101,15 @@ struct GeometryTrial {
     edges: Vec<(EdgeId, Vec<Point>)>,
 }
 
+/// Scratch for graph.go's forEachDescendant movement path. The ordered
+/// result is complete before any descendant's point is changed.
+#[derive(Debug, Default)]
+struct LiveMovementScratch {
+    ordered: Vec<NodeId>,
+    stack: Vec<(Option<NodeId>, bool)>,
+    seen: IdHashSet<NodeId>,
+}
+
 /// The arena is borrowed exclusively, never cloned or replaced. Each frame is
 /// a short immutable reborrow; Rust prevents mutation until its joined closure
 /// has returned. Independent dense candidates remain independent objects.
@@ -1081,6 +1133,7 @@ pub(super) struct OwnerScoreSession<'a> {
     trials: Vec<GeometryTrial>,
     candidate_scratch: OwnerCandidateScratch,
     compaction_scratch: super::compaction_checkpoint::CapturedCompactionPositions,
+    movement_scratch: LiveMovementScratch,
 }
 
 impl<'a> OwnerScoreSession<'a> {
@@ -1120,6 +1173,7 @@ impl<'a> OwnerScoreSession<'a> {
             trials: Vec::new(),
             candidate_scratch: OwnerCandidateScratch::default(),
             compaction_scratch: Default::default(),
+            movement_scratch: LiveMovementScratch::default(),
         })
     }
 
@@ -1220,12 +1274,47 @@ impl<'a> OwnerScoreSession<'a> {
         &self,
         workspace: &ArenaGraph,
     ) -> Result<Vec<(NodeId, OwnerNodeGeometry)>, OwnerScoreSessionError> {
+        self.packed_group_member_geometry_in_order(workspace, &workspace.graph_node_order_cow())
+    }
+
+    fn packed_group_member_geometry_in_order(
+        &self,
+        workspace: &ArenaGraph,
+        order: &[NodeId],
+    ) -> Result<Vec<(NodeId, OwnerNodeGeometry)>, OwnerScoreSessionError> {
+        // Combine's descendant walk uses the packed scope's receiver. Where
+        // that receiver has no groups, plain roots have no children to visit.
+        let has_groups = self.owner.owner_graph_has_groups(self.current_view);
+        #[cfg(feature = "diagnostic-traces")]
+        let verify = crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE");
         let mut roots = DenseNodeSet::new(self.owner.nodes.len());
         let mut selected = DenseNodeSet::new(self.owner.nodes.len());
         let mut stack = Vec::new();
-        for local in workspace.graph_node_order() {
+        for &local in order {
             let canonical = self.canonical_node(local)?;
             roots.insert(canonical);
+            if !has_groups
+                && !self
+                    .owner
+                    .topology_node(canonical)
+                    .ok_or(OwnerTopologyError::UnknownNode(canonical))?
+                    .is_container
+            {
+                #[cfg(feature = "diagnostic-traces")]
+                if verify {
+                    Self::push_live_descendant_children(
+                        self.owner,
+                        self.current_view,
+                        Some(canonical),
+                        true,
+                        &mut stack,
+                    )?;
+                    assert!(stack.is_empty(), "packed leaf has live descendants");
+                    crate::internal::call_counts::count!(PackedLeafVerified);
+                }
+                selected.insert(canonical);
+                continue;
+            }
             self.extend_live_descendant_set(
                 self.current_view,
                 canonical,
@@ -1875,12 +1964,12 @@ impl<'a> OwnerScoreSession<'a> {
         &mut self,
         workspace: &ArenaGraph,
     ) -> Result<(), OwnerScoreSessionError> {
-        let members = self.packed_group_member_geometry(workspace)?;
-        self.update_current_member_positions(workspace)?;
-        let mut geometry = workspace
-            .graph_node_order()
-            .into_iter()
-            .map(|local| {
+        let order = workspace.graph_node_order_cow();
+        let members = self.packed_group_member_geometry_in_order(workspace, &order)?;
+        self.update_member_positions_in_order(workspace, &order)?;
+        let mut geometry = order
+            .iter()
+            .map(|&local| {
                 let canonical = self.canonical_node(local)?;
                 let mut value = OwnerNodeGeometry::from_node(&workspace.nodes[local.0 as usize]);
                 value.position = workspace.position(local);
@@ -2005,11 +2094,18 @@ impl<'a> OwnerScoreSession<'a> {
         &mut self,
         workspace: &ArenaGraph,
     ) -> Result<(), OwnerScoreSessionError> {
+        self.update_member_positions_in_order(workspace, &workspace.graph_node_order_cow())
+    }
+
+    fn update_member_positions_in_order(
+        &mut self,
+        workspace: &ArenaGraph,
+        order: &[NodeId],
+    ) -> Result<(), OwnerScoreSessionError> {
         // compaction.go moves each root with its descendants; it does not
         // call positionContainerChildren/SyncNestedGeometry again. Preserve
         // the current offsets, including a child moved by an optimizer trial.
-        let order = workspace.graph_node_order_cow();
-        for &local in order.iter() {
+        for &local in order {
             let canonical = self.canonical_node(local)?;
             let target = workspace
                 .position(local)
@@ -2025,12 +2121,7 @@ impl<'a> OwnerScoreSession<'a> {
                 x: target.x - current.x,
                 y: target.y - current.y,
             };
-            for node in self.live_movement_nodes(canonical)? {
-                self.owner
-                    .position(node)
-                    .ok_or(OwnerScoreSessionError::UnpositionedNode(node))?;
-                self.owner.translate_owner_point(node, delta.x, delta.y);
-            }
+            self.translate_live_movement(canonical, delta, true)?;
         }
         Ok(())
     }
@@ -2292,9 +2383,7 @@ impl<'a> OwnerScoreSession<'a> {
                     delta.x =
                         (point.x + vessel_size.width / 2.0 - (prior.x + size.width / 2.0)).round();
                 }
-                for moved in self.live_movement_nodes(node)? {
-                    self.owner.translate_owner_point(moved, delta.x, delta.y);
-                }
+                self.translate_live_movement(node, delta, false)?;
             } else {
                 self.owner.set_position(node, target);
                 if self.owner.nodes[node.0 as usize].is_container {
@@ -2318,10 +2407,14 @@ impl<'a> OwnerScoreSession<'a> {
                     .into_iter()
                     .flatten()
                 {
-                    for moved in self.live_movement_nodes(child)? {
-                        self.owner
-                            .translate_owner_point(moved, padding.left, padding.top);
-                    }
+                    self.translate_live_movement(
+                        child,
+                        Point {
+                            x: padding.left,
+                            y: padding.top,
+                        },
+                        false,
+                    )?;
                 }
             }
         }
@@ -2553,17 +2646,65 @@ impl<'a> OwnerScoreSession<'a> {
         })
     }
 
-    /// graph.go955–1031: one Graph receiver supplies the full descendant
-    /// preorder. Deduplicate actual nodes, skip nil descendant slots, and
-    /// preserve container-before-cluster-before-sequence traversal.
-    fn live_movement_nodes(&self, root: NodeId) -> Result<Vec<NodeId>, OwnerScoreSessionError> {
+    /// graph.go forEachDescendant: select the current receiver and capture
+    /// the full preorder into reusable storage before moving descendants.
+    fn prepare_live_movement(&mut self, root: NodeId) -> Result<(), OwnerScoreSessionError> {
         let receiver = self
             .owner
             .topology_node_owner(root)
             .ok_or(OwnerScoreError::MissingNodeOwner(root))?;
-        let mut ordered = vec![root];
-        ordered.extend(self.live_descendants(receiver, Some(root), true)?);
-        Ok(ordered)
+        let LiveMovementScratch {
+            ordered,
+            stack,
+            seen,
+        } = &mut self.movement_scratch;
+        ordered.clear();
+        stack.clear();
+        seen.clear();
+        let _work = Self::walk_live_descendants(
+            self.owner,
+            receiver,
+            Some(root),
+            true,
+            stack,
+            ordered,
+            |node| seen.insert(node),
+        )?;
+        #[cfg(feature = "diagnostic-traces")]
+        if crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE") {
+            let (expected, work) = self.live_descendants_counted(receiver, Some(root), true)?;
+            assert_eq!(
+                self.movement_scratch.ordered, expected,
+                "owner movement order"
+            );
+            assert_eq!(_work, work, "owner movement work");
+            crate::internal::call_counts::count!(LiveMovementScratchVerified);
+        }
+        Ok(())
+    }
+
+    fn translate_live_movement(
+        &mut self,
+        root: NodeId,
+        delta: Point,
+        require_position: bool,
+    ) -> Result<(), OwnerScoreSessionError> {
+        self.prepare_live_movement(root)?;
+        for node in std::iter::once(root).chain(self.movement_scratch.ordered.iter().copied()) {
+            if require_position && self.owner.position(node).is_none() {
+                return Err(OwnerScoreSessionError::UnpositionedNode(node));
+            }
+            self.owner.translate_owner_point(node, delta.x, delta.y);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn live_movement_nodes(&mut self, root: NodeId) -> Result<Vec<NodeId>, OwnerScoreSessionError> {
+        self.prepare_live_movement(root)?;
+        Ok(std::iter::once(root)
+            .chain(self.movement_scratch.ordered.iter().copied())
+            .collect())
     }
 
     /// node.go moveNodeAbsWithChildren/moveNodeWithChildren: translate the
@@ -2589,11 +2730,8 @@ impl<'a> OwnerScoreSession<'a> {
             return Ok(());
         }
         self.owner.translate_owner_point(root, delta.x, delta.y);
-        let receiver = self
-            .owner
-            .topology_node_owner(root)
-            .ok_or(OwnerScoreError::MissingNodeOwner(root))?;
-        for child in self.live_descendants(receiver, Some(root), true)? {
+        self.prepare_live_movement(root)?;
+        for &child in &self.movement_scratch.ordered {
             self.owner.translate_owner_point(child, delta.x, delta.y);
         }
         Ok(())
@@ -2619,38 +2757,65 @@ impl<'a> OwnerScoreSession<'a> {
         include_group_members: bool,
     ) -> Result<(Vec<NodeId>, i64), OwnerScoreSessionError> {
         let mut seen = BTreeSet::new();
+        let mut stack = Vec::new();
+        let mut ordered = Vec::new();
+        let work = Self::walk_live_descendants(
+            self.owner,
+            receiver,
+            root,
+            include_group_members,
+            &mut stack,
+            &mut ordered,
+            |node| seen.insert(node),
+        )?;
+        Ok((ordered, work))
+    }
+
+    fn walk_live_descendants(
+        owner: &ArenaGraph,
+        receiver: OwnerGraphId,
+        root: Option<NodeId>,
+        include_group_members: bool,
+        stack: &mut Vec<(Option<NodeId>, bool)>,
+        ordered: &mut Vec<NodeId>,
+        mut visit: impl FnMut(NodeId) -> bool,
+    ) -> Result<i64, OwnerScoreSessionError> {
         if let Some(root) = root {
-            self.owner
+            owner
                 .topology_node(root)
                 .ok_or(OwnerTopologyError::UnknownNode(root))?;
-            seen.insert(root);
         }
-        let mut stack = Vec::new();
-        self.push_live_descendant_children(receiver, root, include_group_members, &mut stack)?;
+        Self::push_live_descendant_children(owner, receiver, root, include_group_members, stack)?;
+        if stack.is_empty() {
+            return Ok(0);
+        }
+        if let Some(root) = root {
+            visit(root);
+        }
         let mut work = stack.len() as i64;
-        let mut ordered = Vec::new();
         while let Some((node, emit)) = stack.pop() {
             work += 1;
             let Some(node) = node else { continue };
-            if !seen.insert(node) {
+            if !visit(node) {
                 continue;
             }
-            self.owner
+            owner
                 .topology_node(node)
                 .ok_or(OwnerTopologyError::UnknownNode(node))?;
             if emit {
                 ordered.push(node);
             }
             let old_len = stack.len();
-            self.push_live_descendant_children(
+            Self::push_live_descendant_children(
+                owner,
                 receiver,
                 Some(node),
                 include_group_members,
-                &mut stack,
+                stack,
             )?;
             work += (stack.len() - old_len) as i64;
         }
-        Ok((ordered, work))
+        Ok(work)
     }
 
     /// Insert `root` and all of its live descendants, group members
@@ -2672,7 +2837,7 @@ impl<'a> OwnerScoreSession<'a> {
             return Ok(());
         }
         stack.clear();
-        self.push_live_descendant_children(receiver, Some(root), true, stack)?;
+        Self::push_live_descendant_children(self.owner, receiver, Some(root), true, stack)?;
         while let Some((node, _)) = stack.pop() {
             let Some(node) = node else { continue };
             if !seen.insert(node) {
@@ -2681,13 +2846,13 @@ impl<'a> OwnerScoreSession<'a> {
             self.owner
                 .topology_node(node)
                 .ok_or(OwnerTopologyError::UnknownNode(node))?;
-            self.push_live_descendant_children(receiver, Some(node), true, stack)?;
+            Self::push_live_descendant_children(self.owner, receiver, Some(node), true, stack)?;
         }
         Ok(())
     }
 
     fn push_live_descendant_children(
-        &self,
+        owner: &ArenaGraph,
         receiver: OwnerGraphId,
         parent: Option<NodeId>,
         include_group_members: bool,
@@ -2695,16 +2860,15 @@ impl<'a> OwnerScoreSession<'a> {
     ) -> Result<(), OwnerScoreSessionError> {
         for kind in [OwnerGroupKind::Sequence, OwnerGroupKind::Cluster] {
             if kind == OwnerGroupKind::Cluster
-                && !parent.is_some_and(|node| self.owner.owner_is_cluster_vessel(node))
+                && !parent.is_some_and(|node| owner.owner_is_cluster_vessel(node))
             {
                 continue;
             }
-            if let Some(group) = self
-                .owner
+            if let Some(group) = owner
                 .owner_graph_group_entry(receiver, kind, parent)?
                 .flatten()
             {
-                let header = self.owner.owner_group_fields(group)?.nodes;
+                let header = owner.owner_group_fields(group)?.nodes;
                 for index in (0..header.len()).rev() {
                     stack.push((
                         header.get(index).expect("retained backward group slot"),
@@ -2713,9 +2877,8 @@ impl<'a> OwnerScoreSession<'a> {
                 }
             }
         }
-        if parent.is_none_or(|node| self.owner.nodes[node.0 as usize].is_container) {
-            let map = self
-                .owner
+        if parent.is_none_or(|node| owner.nodes[node.0 as usize].is_container) {
+            let map = owner
                 .owner_container_map(receiver)
                 .ok_or(OwnerTopologyError::UnknownGraph(receiver))?;
             if let Some(header) = map.get(parent) {
@@ -2822,12 +2985,7 @@ impl<'a> OwnerScoreSession<'a> {
             return Ok(());
         }
         for child in children {
-            for node in self.live_movement_nodes(child)? {
-                self.owner
-                    .position(node)
-                    .ok_or(OwnerScoreSessionError::UnpositionedNode(node))?;
-                self.owner.translate_owner_point(node, delta.x, delta.y);
-            }
+            self.translate_live_movement(child, delta, true)?;
         }
         Ok(())
     }
@@ -2851,6 +3009,7 @@ impl<'a> OwnerScoreSession<'a> {
             trials: Vec::new(),
             candidate_scratch: OwnerCandidateScratch::default(),
             compaction_scratch: Default::default(),
+            movement_scratch: LiveMovementScratch::default(),
         }
     }
 
@@ -5315,6 +5474,42 @@ mod tests {
             .set_owner_view_node_mapping(receiver, canonical.nodes().to_vec())
             .unwrap();
         (owner, nodes, receiver, canonical)
+    }
+
+    #[test]
+    fn optimizer_snapshot_skips_only_root_entries_in_stable_container_maps() {
+        struct StableContext;
+        impl limits::Context for StableContext {
+            fn stable_sized_owner(&self) -> bool {
+                true
+            }
+            fn done(&self) -> Option<bool> {
+                None
+            }
+            fn error(&self) -> Option<limits::ContextError> {
+                None
+            }
+        }
+
+        let (mut owner, [root, child, _, _, leaf], receiver, _) = optimizer_state_fixture();
+        let mut snapshot = OwnerOptimizerMutationSnapshot::default();
+        for (key, expected, work) in [
+            (None, &[root, leaf][..], 4),
+            (Some(leaf), &[root, leaf, child][..], 6),
+        ] {
+            let map = owner.allocate_owner_container_map(true);
+            owner
+                .write_owner_container_map_entry(&map, key, &[Some(child)])
+                .unwrap();
+            owner.set_owner_graph_container_map(receiver, map).unwrap();
+            let mut guard =
+                OptimizationWorkGuard::new(Some(&StableContext), "snapshot", 100).unwrap();
+            snapshot
+                .capture_into(&mut owner, receiver, &mut guard)
+                .unwrap();
+            assert!(snapshot.captured_nodes().eq(expected.iter().copied()));
+            assert_eq!(guard.used(), work);
+        }
     }
 
     #[test]

@@ -890,7 +890,10 @@ impl ArenaGraph {
                 }
             }
         }
-        let reachable_containers = supplied_reachable.cloned().unwrap_or_else(|| {
+        let computed_reachable;
+        let reachable_containers = if let Some(reachable) = supplied_reachable {
+            reachable
+        } else {
             let mut containers = BTreeSet::new();
             let mut reachable_nodes = BTreeSet::new();
             for root in roots.iter().copied() {
@@ -901,8 +904,9 @@ impl ArenaGraph {
                     &mut containers,
                 );
             }
-            containers
-        });
+            computed_reachable = containers;
+            &computed_reachable
+        };
         self.trace_target_shared_geometry("mirror-before");
 
         // Go shares this map across every Graph.Nodes root. A child reached by
@@ -938,7 +942,7 @@ impl ArenaGraph {
                 root,
                 mirror_x,
                 mirror_y,
-                &reachable_containers,
+                reachable_containers,
                 &represented_active_tala_ids,
                 &mut mirrored,
                 &mut projected_refits,
@@ -1041,7 +1045,7 @@ impl ArenaGraph {
         &mut self,
         check_edge_length: bool,
     ) -> ((bool, bool), BTreeSet<i64>) {
-        self.direct_with_reachable(check_edge_length, None)
+        self.direct_with_mirror_scope(check_edge_length, |_| None)
     }
 
     /// Upstream `hasFixedDescendant` follows original container and aggregate
@@ -1122,10 +1126,10 @@ impl ArenaGraph {
         false
     }
 
-    pub(super) fn direct_with_reachable(
+    pub(super) fn direct_with_mirror_scope(
         &mut self,
         check_edge_length: bool,
-        supplied_reachable: Option<&BTreeSet<Option<NodeId>>>,
+        prepare_mirror_scope: impl FnOnce(&mut Self) -> Option<BTreeSet<Option<NodeId>>>,
     ) -> ((bool, bool), BTreeSet<i64>) {
         #[cfg(feature = "diagnostic-traces")]
         self.trace_direct_tree_state(
@@ -1233,8 +1237,9 @@ impl ArenaGraph {
         if !check_edge_length {
             self.trace_direct_tree_state("before-unchecked", mirror_x, mirror_y, 0.0);
         }
+        let reachable = prepare_mirror_scope(self);
         let projected_refits =
-            self.mirror_axes_with_reachable(mirror_x, mirror_y, supplied_reachable);
+            self.mirror_axes_with_reachable(mirror_x, mirror_y, reachable.as_ref());
         #[cfg(feature = "diagnostic-traces")]
         if !check_edge_length {
             self.trace_direct_tree_state("after-unchecked", mirror_x, mirror_y, 0.0);

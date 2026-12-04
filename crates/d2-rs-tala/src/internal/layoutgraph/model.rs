@@ -2144,7 +2144,7 @@ impl Default for SourceOrientationContext {
 pub(super) struct SubtreeMirror {
     pub(super) mirror_x: bool,
     pub(super) mirror_y: bool,
-    pub(super) reachable_containers: BTreeSet<Option<NodeId>>,
+    pub(super) reachable_containers: Arc<BTreeSet<Option<NodeId>>>,
 }
 
 #[derive(Clone, Debug)]
