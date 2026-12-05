@@ -10,6 +10,51 @@ Each release names the upstream Go D2 commit it matches, from
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-04
+
+Matches Go D2 v0.10.1 (the pin in
+[`reference-manifest.json`](reference-manifest.json)), not the `master`
+commit of earlier releases. Crates, the npm package, prebuilt binaries and
+Windows installers.
+
+### Changed
+
+- Resynced to D2 v0.10.1: the upstream pin, shared SVG serialization,
+  WOFF2 fonts, annotation marks, hyphenated `sql-table`, `stored_data`,
+  primary-key and foreign-key target names, composite primary keys, shared
+  connection shafts and step-shape borders, and highlight link labels.
+- TALA follows v0.10.1: compact placement, hierarchy track separation, the
+  retained predecessor layout and the edge-scoring changes.
+- Sequence diagrams v2 are dispatched, laid out and exported as in v0.10.1.
+- Animated output follows v0.10.1: one merged video and GIF path, the
+  display clock, RGBA GIF frames, connection icons and fractional motion.
+- `--version` prints both versions, for example `v0.1.12 (d2 v0.10.1)`.
+- TALA is faster: single-seed runs of the three benchmark diagrams take
+  0.94-1.02x Go v0.10.1's wall time and 0.74-0.99x its peak memory, with
+  byte-identical output. Release builds use no profile-guided optimization.
+- Go got much faster in v0.10.1. d2-rs was well ahead of Go v0.10.0's TALA,
+  and is now roughly level with v0.10.1: most single-seed rows are slightly
+  faster than Go, and default multi-seed runs are within about 3%, since
+  Go's garbage collector uses idle cores. Beating v0.10.1 by a wide margin
+  will take further structural refactors, mainly laying out scopes directly
+  on the shared node arena instead of copying them.
+
+### Fixed
+
+- Edge labels at an offset position report the route segment they sit on,
+  as Go does; arm64 had returned the first segment.
+- Every output checked against Go v0.10.1 matches on amd64: 957 e2e
+  boards, 906 CLI and 65 WASM differential cases, 2,766 mutated inputs and
+  840 animation cases. On arm64 the e2e boards, the mutated inputs and the
+  oracle test tier match as well.
+
+### Known gaps
+
+- The WASM module is much larger than upstream's: about 30 MB raw and
+  6.6 MB Brotli-compressed, against the 12 MB raw and 4.1 MB Brotli budget
+  of the TinyGo build on upstream `master` (after v0.10.1). It is not yet
+  size-optimized (no `wasm-opt`, no size profile).
+
 ## [0.1.11] - 2026-11-17
 
 Matches Go D2 `master` at 6a7b48378, as 0.1.0 does. Crates, the npm
@@ -354,6 +399,7 @@ Matches Go D2 `master` at 6a7b48378, as 0.1.0 does.
   path separators in diagnostics and one TALA layout differ in tests.
 
 [Unreleased]: https://github.com/nelsonjchen/d2-rs/commits/main
+[0.1.12]: https://crates.io/crates/d2-rs/0.1.12
 [0.1.11]: https://crates.io/crates/d2-rs/0.1.11
 [0.1.10]: https://github.com/nelsonjchen/d2-rs/releases/tag/v0.1.10
 [0.1.9]: https://crates.io/crates/d2-rs/0.1.9
