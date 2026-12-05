@@ -216,6 +216,11 @@ no recovery wrapper.
 
 ## Compared with Go's d2js
 
+The output, speed and size comparisons below were measured against `d2js` at
+the previous pin (Go D2 `master` 6a7b48378, before v0.10.1). Go v0.10.1 made
+TALA much faster, so the TALA ratio is now closer to level. Output matches
+v0.10.1 on all 65 WASM differential cases.
+
 - **API:** the same `D2` class shape: `compile`, `render`, `encode`, `decode`,
   `version`, `jsVersion`.
 - **Output:** on 12 upstream e2e cases with all 3 layout engines, all 36 SVGs
@@ -227,8 +232,12 @@ no recovery wrapper.
 
 | | Go `d2js` | `@d2-rs/wasm` |
 |---|---:|---:|
-| Module size, raw / gzip -9 | 60.0 / 15.3 MB | 31.3 / 10.1 MB |
+| Module size, raw / gzip -9 | 60.0 / 15.3 MB | 31.3 / 10.1 MB (28.9 / 9.4 MB in 0.1.12) |
 | Startup (instantiate + init) | ~405 ms | ~43 ms |
+
+Upstream `master` is moving `d2js` to TinyGo with a 12 MB raw, 4.1 MB
+Brotli size budget; this module is much larger than that and is not yet
+size-optimized.
 
 These numbers were measured in Node 22 only, not in browsers, with both
 packages run in-process without workers. See

@@ -6,9 +6,9 @@ and the command line, for the D2 diagram scripting language. The command is
 installed as `d2-rs` and takes the same flags as Go's `d2`. Everything runs
 in process, and it builds as a native CLI and as a WebAssembly package.
 
-d2-rs targets byte-identical output with upstream Go D2 `master` at the commit
-pinned in [`reference-manifest.json`](https://github.com/nelsonjchen/d2-rs/blob/main/reference-manifest.json) (6a7b48378,
-2026-10-11). Upstream's own test suites are the oracle.
+d2-rs targets byte-identical output with Go D2 v0.10.1, the release pinned in
+[`reference-manifest.json`](https://github.com/nelsonjchen/d2-rs/blob/main/reference-manifest.json) (fa801c80).
+Upstream's own test suites are the oracle.
 
 Announced in D2's
 [Show and tell](https://github.com/d2lang/d2/discussions/2958) discussions;
@@ -16,14 +16,21 @@ questions and feedback are welcome there.
 
 ## Status
 
-**Parity:** all 944 of upstream's e2e golden boards match byte for byte
-(933 SVGs and 11 expected errors) across Dagre, ELK and TALA, apart from the
+**Parity:** all 957 applicable rows of upstream's e2e suite match byte for
+byte (946 SVGs and 11 expected errors) across Dagre, ELK and TALA, apart from the
 XML declaration, the version stamp and the trailing newline, which the goldens
 differ in by how they were generated.
 
-**Speed and memory:** across every e2e case and output format, d2-rs is
-faster and smaller than Go D2 on the median, with output identical to Go's.
-Rust/Go ratios on Linux arm64, lower is better:
+**Speed and memory against v0.10.1:** Go D2 v0.10.1 made TALA much faster.
+On the three TALA benchmark boards d2-rs is now about level with it:
+0.94–1.02× Go's wall time on single-seed runs, 0.97–1.03× with default seeds,
+and 0.74–0.99× its peak memory (clean x86-64 VM, identical output). Beating
+v0.10.1 by a wide margin will take further structural work in TALA.
+
+**Speed and memory at the previous pin** (Go D2 `master` 6a7b48378, before
+v0.10.1): across every e2e case and output format, d2-rs was faster and
+smaller than Go D2 on the median, with output identical to Go's. Rust/Go
+ratios on Linux arm64, lower is better:
 
 | Output | Median wall time | Median peak RSS | Rows slower than Go |
 |---|---:|---:|---:|
@@ -34,10 +41,13 @@ Rust/Go ratios on Linux arm64, lower is better:
 
 The WebAssembly row gives the range of the three engines' median ratios for
 compile and render in Node; over all 36 rows, total wall time is 0.27–0.33×
-Go's. The WebAssembly module is about half the size of `d2js` (31.3 MB against
-60.0 MB uncompressed, 10.1 against 15.3 MB gzipped) and starts in about a
-tenth of the time. The native CLI is the other way round: stripped on Linux
-arm64, it is 48.9 MB against Go's 40.8 MB (1.20×). See
+Go's. At that pin the WebAssembly module was about half the size of `d2js`
+(31.3 MB against 60.0 MB uncompressed, 10.1 against 15.3 MB gzipped) and
+started in about a tenth of the time. In 0.1.12 it is 28.9 MB raw and 9.4 MB
+gzipped, which is much larger than the TinyGo build upstream `master` is
+moving to (a 12 MB raw, 4.1 MB Brotli budget); it is not yet size-optimized.
+The native CLI is larger than Go's: the Linux amd64 release binary is
+49.8 MB against Go v0.10.1's 43.7 MB (1.14×). See
 [benchmarks](https://github.com/nelsonjchen/d2-rs/blob/main/docs/BENCHMARKS.md) for x86-64, the generated scale sweep, the
 method and caveats.
 
@@ -49,14 +59,14 @@ pass, and every retained golden that the pinned Go still reproduces (51 of
 x86-64 (Linux), each against Go built for that architecture, since Go's float
 output differs slightly between them
 ([details](https://github.com/nelsonjchen/d2-rs/blob/main/docs/FIXTURES.md#host-architecture)). Benchmarks were measured on
-arm64 and in Node. Windows passes the default test tier and all 944 e2e
-boards natively (MSVC) and under Wine; CI builds Windows but does not run its
-tests.
+arm64 and in Node. Windows runs the default test tier in CI; the e2e boards
+were last qualified natively on Windows (MSVC) and under Wine at the previous
+pin.
 
 **Differential runs:** the pinned Go CLI and d2-rs render the same upstream
-inputs and mutations of them under the same options; all 5,024 original jobs
-match. The only exceptions are 5 mutated inputs that crash the pinned Go
-itself, where d2-rs reports an error instead.
+inputs and mutations of them under the same options. All 906 CLI cases, 65
+WASM cases, 2,766 mutated inputs and 840 animation cases match on amd64; the
+e2e rows, the mutated inputs and the oracle test tier also match on arm64.
 
 **Known issues** are tracked in
 [GitHub issues](https://github.com/nelsonjchen/d2-rs/issues).
