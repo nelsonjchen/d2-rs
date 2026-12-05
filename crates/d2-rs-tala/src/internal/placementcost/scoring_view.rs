@@ -477,6 +477,8 @@ impl SizedScoringView {
                     .find(|mover| mover.allocation == Some(allocation))
                     .map(|mover| mover.position)
             });
+            // Lazy: with diagnostic-traces the default pushes a mirror row.
+            #[allow(clippy::unnecessary_lazy_evaluations)]
             let position = alias.unwrap_or_else(|| SizedMovingPosition {
                 node,
                 bound,

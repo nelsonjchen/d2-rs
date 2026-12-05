@@ -7729,6 +7729,8 @@ impl ArenaGraph {
                 })
             })
             .collect::<Vec<_>>();
+        // The `if overlap` block keeps a diagnostic-traces report on the true path.
+        #[allow(clippy::needless_bool)]
         let pair_is_bad = |node_index: usize, other_index: usize| -> bool {
             let (node, other) = (nodes[node_index], nodes[other_index]);
             // Keep the recovered IsBadState cluster-member short circuit in

@@ -194,6 +194,8 @@ impl PublishedPositions {
         self.current = false;
     }
 
+    // The early return keeps the diagnostic-traces check on the true path.
+    #[allow(clippy::needless_bool)]
     pub(super) fn members_are_current(
         &self,
         workspace: &ArenaGraph,

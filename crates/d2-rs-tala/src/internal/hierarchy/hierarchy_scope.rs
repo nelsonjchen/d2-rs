@@ -13315,6 +13315,8 @@ impl Pipeline {
                     // The enclosing root fit reads child sizes after this
                     // scope publishes its concrete nodes. Take those sizes
                     // from the same owner state as the direction vote.
+                    // The key is read only by the diagnostic-traces check below.
+                    #[allow(clippy::for_kv_map)]
                     for (_parent, children) in &mut directed.transaction_external_container_children
                     {
                         #[cfg(feature = "diagnostic-traces")]
