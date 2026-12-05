@@ -21,35 +21,34 @@ byte (946 SVGs and 11 expected errors) across Dagre, ELK and TALA, apart from th
 XML declaration, the version stamp and the trailing newline, which the goldens
 differ in by how they were generated.
 
-**Speed and memory against v0.10.1:** Go D2 v0.10.1 made TALA much faster.
-On the three TALA benchmark boards d2-rs is now about level with it:
-0.94–1.02× Go's wall time on single-seed runs, 0.97–1.03× with default seeds,
-and 0.74–0.99× its peak memory (clean x86-64 VM, identical output). Beating
-v0.10.1 by a wide margin will take further structural work in TALA.
+**Speed and memory:** across every e2e case and output format, d2-rs is
+faster and smaller than Go D2 v0.10.1 on the median, with output identical
+to Go's. Rust/Go ratios on Linux arm64, lower is better:
 
-**Speed and memory at the previous pin** (Go D2 `master` 6a7b48378, before
-v0.10.1): across every e2e case and output format, d2-rs was faster and
-smaller than Go D2 on the median, with output identical to Go's. Rust/Go
-ratios on Linux arm64, lower is better:
-
-| Output | Median wall time | Median peak RSS | Rows slower than Go |
+| Output | Median wall time | Median peak RSS | Rows over Go |
 |---|---:|---:|---:|
-| SVG, Dagre / ELK | 0.21× / 0.21× | 0.60× / 0.60× | 0 of ~295 each |
-| SVG, TALA | 0.47× | 0.68× | 0 of 296 |
-| PNG / PDF / PPTX / GIF | 0.46× / 0.45× / 0.44× / 0.15× | 0.55–0.82× | 0 per format |
-| WebAssembly vs `d2js`, per engine (36 rows) | 0.29–0.40× | 0.32–0.61× | 0 of 36 |
+| SVG, Dagre / ELK | 0.28× / 0.28× | 0.66× / 0.66× | 0 of ~295 each |
+| SVG, TALA | 0.42× | 0.74× | 12 of 297 slower |
+| PNG / PDF / PPTX / GIF / TXT | 0.25–0.48× | 0.66–0.83× | 46 PNG rows larger; 15 TALA GIF/TXT rows slower |
+| WebAssembly vs `d2js`, per engine (36 rows) | 0.41–0.42× | 0.52–0.80× | 0 of 36 |
+
+Go D2 v0.10.1 made TALA much faster, so TALA is now the closest race: 25
+mid-size SVG and TXT boards are slower than Go, by at most 1.19×, and the
+largest benchmark board (`tpmjs_architecture`) is level. Beating v0.10.1 by a
+wide margin will take further structural work in TALA. PNG export is 2–4×
+faster than Go everywhere, but some grid-heavy boards peak at up to 1.5× Go's
+memory.
 
 The WebAssembly row gives the range of the three engines' median ratios for
-compile and render in Node; over all 36 rows, total wall time is 0.27–0.33×
-Go's. At that pin the WebAssembly module was about half the size of `d2js`
-(31.3 MB against 60.0 MB uncompressed, 10.1 against 15.3 MB gzipped) and
-started in about a tenth of the time. In 0.1.12 it is 28.9 MB raw and 9.4 MB
-gzipped, which is much larger than the TinyGo build upstream `master` is
-moving to (a 12 MB raw, 4.1 MB Brotli budget); it is not yet size-optimized.
-The native CLI is larger than Go's: the Linux amd64 release binary is
-49.8 MB against Go v0.10.1's 43.7 MB (1.14×). See
-[benchmarks](https://github.com/nelsonjchen/d2-rs/blob/main/docs/BENCHMARKS.md) for x86-64, the generated scale sweep, the
-method and caveats.
+compile and render in Node; total wall time is 0.36–0.38× Go's. The module is
+28.9 MB raw, 9.5 MB gzipped and 6.3 MB with Brotli, about 60% of v0.10.1's
+`d2js` (48.0, 12.3 and 8.9 MB), and starts in about 48 ms against 283 ms.
+Upstream `master` is moving `d2js` to TinyGo with a 12 MB raw, 4.1 MB Brotli
+budget, which would be smaller; this module is not yet size-optimized. The
+native CLI is larger than Go's: 42.7 MB against 39.9 MB on Linux arm64
+(1.07×). See
+[benchmarks](https://github.com/nelsonjchen/d2-rs/blob/main/docs/BENCHMARKS.md) for every row over Go, the generated scale
+sweep, the method and caveats.
 
 **CLI:** all 67 applicable assertions in upstream's `e2etests-cli` suite
 pass, and every retained golden that the pinned Go still reproduces (51 of
@@ -82,9 +81,9 @@ Windows), the license and third-party notices, and a `Makefile` that installs
 the binary:
 
 ```sh
-curl -fsSLO https://github.com/nelsonjchen/d2-rs/releases/download/v0.1.12/d2-rs-v0.1.12-linux-amd64.tar.gz
-tar -xzf d2-rs-v0.1.12-linux-amd64.tar.gz
-make -C d2-rs-v0.1.12 install   # to /usr/local, or ~/.local if that is not writable
+curl -fsSLO https://github.com/nelsonjchen/d2-rs/releases/download/v0.1.13/d2-rs-v0.1.13-linux-amd64.tar.gz
+tar -xzf d2-rs-v0.1.13-linux-amd64.tar.gz
+make -C d2-rs-v0.1.13 install   # to /usr/local, or ~/.local if that is not writable
 ```
 
 The Linux binaries need glibc 2.35 or newer. On macOS, a binary downloaded with

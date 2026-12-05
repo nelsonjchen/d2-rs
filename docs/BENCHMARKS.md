@@ -3,47 +3,51 @@
 This doc gives the speed and memory of d2-rs against Go D2, how they were
 measured, and the caveats. Every timed row also compares the outputs.
 
-Go D2 here is upstream `master` at 6a7b48378, built with Go 1.27.0,
-including its bundled TALA engine. A row only counts if both produced the
-same SVG.
+Go D2 here is the published v0.10.1 release binary for Linux arm64
+(checksum-verified), including its bundled TALA engine, and `d2js` built
+from the v0.10.1 source with the pinned toolchain. A row only counts if both
+produced the same output. d2-rs is 0.1.12 (public `main` 172a7873).
+
+**Host:** one GCP c4a-standard-16 spot VM (arm64, 16 vCPUs), created for the
+run, idle apart from the benchmark, and deleted afterwards (2026-12-05).
 
 ## Correctness first
 
 All speed and memory numbers below are for identical output. The parity
 gates come first:
 
-- **e2e golden suite:** 944 of 944 upstream e2e boards match. That is 933
-  SVGs plus 11 expected errors, across Dagre, ELK and TALA.
+- **e2e golden suite:** all 957 applicable rows match: 946 SVGs plus 11
+  expected errors, across Dagre, ELK and TALA.
   - `scripts/e2e-scoreboard.py` compares the SVG bytes.
   - It normalizes only three things: the XML declaration, the
     `d2-version` stamp and the trailing newline.
-- **Perf-bench:** compares raw bytes against the Go binary's own output. 36 of
-  36 rows are identical, at every repeat.
+- **Perf-bench:** compares raw bytes against the Go binary's own output. All
+  56 rows are identical, at every repeat.
 - **WASM:** compares d2-rs's WASM SVG with Go `d2js`'s. 36 of 36 are identical.
 
 ## Native CLI
 
 **Harness:** `scripts/perf-bench.py`.
 - It takes 12 upstream e2e cases: the six largest plus six spread across the
-  smaller ones. Each runs with all 3 engines, giving 36 rows.
+  smaller ones, with each engine and several output formats, giving 56 rows
+  (24 Dagre, 18 ELK, 14 TALA).
 - Each row runs `--repeat 5`, and the report gives medians.
 - Peak RSS is the child process's `ru_maxrss`, measured one invocation at a
   time.
-- **Host:** Linux arm64, 16 vCPUs, idle.
 
 Rust/Go ratios (below 1.0 means d2-rs is faster or smaller):
 
 | Engine | median wall | total wall | worst wall | median peak RSS | worst peak RSS |
 |---|---:|---:|---:|---:|---:|
-| Dagre | 0.34x | 0.52x | < 0.9x | 0.53x | < 0.9x |
-| ELK | 0.34x | 0.46x | < 0.9x | 0.53x | < 0.9x |
-| TALA | 0.71x | 0.88x | 0.92x | 0.59x | 0.95x |
+| Dagre | 0.37x | 0.43x | 0.79x | 0.67x | 0.81x |
+| ELK | 0.40x | 0.46x | 0.80x | 0.69x | 0.86x |
+| TALA | 0.72x | 0.95x | 1.07x | 0.74x | 0.92x |
 
-No row is at or above 1.0x on wall time or on peak RSS.
-
-The worst TALA row is `real_world/tpmjs_architecture`:
-- wall time 3.08 s (Go 3.35 s);
-- peak RSS 122 MB (Go 129 MB).
+Go D2 v0.10.1 made TALA much faster than the master commit this table was
+first measured against (TALA then: 0.71x median, 0.88x total, 0.92x worst).
+One TALA row is over Go: `stable/dense` SVG at 1.07x. The largest TALA
+board, `real_world/tpmjs_architecture`, takes 1.11 s against Go's 1.09 s,
+with 145 MB peak RSS against 158 MB.
 
 The cases are:
 - `measured/empty-shape`, `regression/empty_nested_grid`, `stable/li2`;
@@ -63,66 +67,80 @@ uv run python scripts/perf-bench.py --rust target/release/d2-rs \
 ## WebAssembly in Node
 
 **Harness:** `scripts/wasm-vs-go/` (see its [README](../scripts/wasm-vs-go/README.md)).
-- **Go side:** `d2js`, built at the pin with `GOOS=js GOARCH=wasm` and the
+- **Go side:** `d2js`, built from v0.10.1 with `GOOS=js GOARCH=wasm` and the
   same version stamp, driven through `d2.compile` / `d2.render`.
 - **d2-rs side:** its `D2` facade.
 - Both run in-process with no workers, in Node 22, and each measurement runs
   in a fresh process.
-- It uses the same 12 cases × 3 engines, and reports the median of 3 runs
-  after one warm-up.
+- It uses 12 cases × 3 engines, and reports the median of 3 runs after one
+  warm-up.
 
-| Engine | median wall | total wall | median peak RSS |
-|---|---:|---:|---:|
-| Dagre | 0.30x | 0.31x | 0.33x |
-| ELK | 0.29x | 0.33x | 0.32x |
-| TALA | 0.40x | 0.27x | 0.61x |
+| Engine | median wall | total wall | worst wall | median peak RSS |
+|---|---:|---:|---:|---:|
+| Dagre | 0.42x | 0.38x | 0.52x | 0.52x |
+| ELK | 0.41x | 0.38x | 0.49x | 0.55x |
+| TALA | 0.41x | 0.36x | 0.48x | 0.80x |
 
 | | Go `d2js` | d2-rs |
 |---|---:|---:|
-| Module size, raw / gzip -9 | 60.0 / 15.3 MB | 31.3 / 10.1 MB |
-| Startup (instantiate + init) | ~405 ms | ~43 ms |
-| TALA `tpmjs_architecture` | 58.6 s | 15.3 s |
-| TALA `arrowhead_scaling` | 29.6 s | 8.2 s |
+| Module size, raw / gzip -9 / Brotli 11 | 48.0 / 12.3 / 8.9 MB | 28.9 / 9.5 / 6.3 MB |
+| Startup (instantiate + init) | ~283 ms | ~48 ms |
+| TALA `tpmjs_architecture` | 19.8 s | 6.9 s |
+| TALA `arrowhead_scaling` | 7.6 s | 2.8 s |
 
 TALA's lead is larger in WASM than natively. In WASM, Go runs its goroutines on
 one thread, so the concurrent TALA seeds lose their parallelism; d2-rs also
 runs them one after another there, but its single-thread speed carries over.
 
+Upstream `master` (after v0.10.1) is moving `d2js` to TinyGo with a 12 MB
+raw, 4.1 MB Brotli size budget. That would be smaller than d2-rs's module,
+which is not yet size-optimized (no `wasm-opt`, no size profile).
+
 ## Whole corpus, every format
 
-perf-bench's 12 SVG cases missed the export formats, which were once 2x Go
-on the median. `scripts/corpus-perf-sweep.py` now covers every e2e case:
-SVG with all three engines, plus PNG, PDF, PPTX and GIF (125 ms frames)
-through Dagre, 2,086 jobs. Pass 1 times each job once per implementation;
-every row over Go is then re-timed with 3 interleaved runs (medians).
-Remote-icon cases are skipped, as in perf-bench. Both CLIs write the same
-output file name, and PNG, PPTX and GIF bytes equal Go's on every case
-where Go writes output (PDF embeds Go's wall-clock date).
+`scripts/corpus-perf-sweep.py` covers every e2e case: SVG, TXT, PNG, PDF,
+PPTX and GIF (125 ms frames), each with all three engines, 5,382 jobs. Pass 1
+times each job once per implementation; every row over Go is then re-timed
+with 5 interleaved runs (medians). Remote-icon cases are skipped, as in
+perf-bench. Both CLIs write the same output file name, and PNG, PPTX and GIF
+bytes equal Go's on every case where Go writes output (PDF embeds Go's
+wall-clock date).
 
-Rust/Go ratios on Linux arm64 (AWS Graviton4, quiet
-host; every row over Go re-timed with 5 interleaved runs):
+Rust/Go ratios on Linux arm64:
 
-| Output | median wall | median peak RSS | rows slower or larger than Go |
-|---|---:|---:|---:|
-| SVG, Dagre | 0.21x | 0.60x | 0 of 291 |
-| SVG, ELK | 0.21x | 0.60x | 0 of 296 |
-| SVG, TALA | 0.47x | 0.68x | 0 of 296 |
-| PNG | 0.46x | 0.82x | 0 of 291 |
-| PDF | 0.45x | 0.74x | 0 of 284 |
-| PPTX | 0.44x | 0.75x | 0 of 287 |
-| GIF | 0.15x | 0.55x | 0 of 252 |
+| Output | median wall | median peak RSS | rows slower than Go | rows larger than Go |
+|---|---:|---:|---:|---:|
+| SVG, Dagre / ELK | 0.28x / 0.28x | 0.66x / 0.66x | 0 | 0 |
+| SVG, TALA | 0.42x | 0.74x | 12 of 297 | 0 |
+| TXT, Dagre / ELK | 0.25x / 0.25x | 0.66x / 0.66x | 0 | 0 |
+| TXT, TALA | 0.40x | 0.73x | 13 of 296 | 0 |
+| PNG, Dagre / ELK / TALA | 0.36x / 0.36x / 0.44x | 0.78x / 0.77x / 0.83x | 0 | 46 of 886 |
+| PDF, Dagre / ELK / TALA | 0.40x / 0.40x / 0.44x | 0.70x / 0.71x / 0.75x | 0 | 0 |
+| PPTX, Dagre / ELK / TALA | 0.35x / 0.35x / 0.41x | 0.72x / 0.72x / 0.78x | 0 | 0 |
+| GIF, Dagre / ELK / TALA | 0.42x / 0.42x / 0.48x | 0.69x / 0.70x / 0.76x | 2 of 261 (TALA) | 0 |
 
-No corpus row is over Go. One PNG board (`real_world/leios_simulator`)
-sits at about 1.01x Go's peak RSS in some runs and under it in others. The
-x86-64 corpus sweep was last run on an earlier build; every change since was gated
-on x86-64 for output identity and both test tiers, not re-timed there.
+73 rows of 5,382 are over Go on one measure, against none at the previous
+pin:
 
-Reproduce (Go oracle and e2e case dump as for perf-bench; about 15 minutes):
+- **TALA, wall time (25 SVG/TXT rows):** mid-size boards where Go v0.10.1's
+  faster TALA now edges ahead, at most 1.19x (`stable/nesting_power`, 0.42 s
+  against 0.35 s), then `stable/us_map` and `real_world/mocha_soc` at 1.13x;
+  `real_world/tpmjs_architecture` is level at 1.02x.
+- **PNG, peak RSS (46 rows):** grid-heavy boards reach up to 1.51x Go's peak
+  RSS (`regression/slow_grid`, `regression/grid_oom`), while still taking
+  0.24-0.6x Go's wall time.
+- **GIF, wall time (2 TALA rows):** boards under 50 ms, at most 1.29x
+  (`txtar/bidirectional-connection-animation`, 58 ms against 45 ms).
+
+The binaries: d2-rs is 42.7 MB on Linux arm64 against Go v0.10.1's 39.9 MB
+(1.07x).
+
+Reproduce (Go oracle and e2e case dump as for perf-bench; about 30 minutes):
 
 ```sh
 cargo build --release --locked -p d2-rs
 uv run python scripts/corpus-perf-sweep.py --rust target/release/d2-rs \
-  --output corpus.json
+  --output corpus.json --repeat 5
 ```
 
 ## Generated scale sweep
@@ -161,7 +179,9 @@ Here size counts list items, code lines, painted nodes or labeled edges.
 
 ### Results
 
-Ratios are wall / CPU / peak RSS against Go, quiet arm64. Every Dagre and
+Measured at the previous pin (Go D2 `master` 6a7b48378, before v0.10.1), not
+yet rerun against v0.10.1. Ratios are wall / CPU / peak RSS against Go, quiet
+arm64. Every Dagre and
 ELK family is under Go at every size where Go produces output: the worst are
 ELK sparse at 400 nodes (1.23 wall, 0.99 CPU) and Dagre SQL at 800 (1.08
 RSS). Sequence diagrams reach 0.93-0.94 wall and about 1.0 RSS at 800 actors.
@@ -197,8 +217,9 @@ hotspot, checked against the Go source and the scoreboards. The main sources:
 
 ## Caveats
 
-- **Hosts:** native timing is Linux only: arm64 for perf-bench, arm64 and
-  x86-64 for the corpus sweep. macOS was not benchmarked.
+- **Hosts:** native timing is Linux arm64 only for v0.10.1. TALA's three
+  benchmark boards were also timed on a clean x86-64 VM (about level with
+  Go). macOS was not benchmarked.
 - **Architecture:** Go fuses multiply-add on arm64 but not on x86-64, so
   last-bit float output differs between them. d2-rs mirrors that per
   architecture; each architecture's output is compared with Go built for it

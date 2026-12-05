@@ -216,28 +216,25 @@ no recovery wrapper.
 
 ## Compared with Go's d2js
 
-The output, speed and size comparisons below were measured against `d2js` at
-the previous pin (Go D2 `master` 6a7b48378, before v0.10.1). Go v0.10.1 made
-TALA much faster, so the TALA ratio is now closer to level. Output matches
-v0.10.1 on all 65 WASM differential cases.
+Measured against `d2js` built from Go D2 v0.10.1, on Linux arm64.
 
 - **API:** the same `D2` class shape: `compile`, `render`, `encode`, `decode`,
   `version`, `jsVersion`.
 - **Output:** on 12 upstream e2e cases with all 3 layout engines, all 36 SVGs
-  are byte-identical to `d2js`'s.
+  are byte-identical to `d2js`'s, and all 65 WASM differential cases match.
 - **Speed:** the per-case median Rust/Go wall-time ratio for compile and
-  render is 0.30x with dagre, 0.29x with ELK and 0.40x with TALA; total wall
-  time over all 12 cases is 0.31x, 0.33x and 0.27x. Median peak memory is
-  0.33x, 0.32x and 0.61x.
+  render is 0.42x with dagre, 0.41x with ELK and 0.41x with TALA; total wall
+  time over all 12 cases is 0.38x, 0.38x and 0.36x. Median peak memory is
+  0.52x, 0.55x and 0.80x.
 
 | | Go `d2js` | `@d2-rs/wasm` |
 |---|---:|---:|
-| Module size, raw / gzip -9 | 60.0 / 15.3 MB | 31.3 / 10.1 MB (28.9 / 9.4 MB in 0.1.12) |
-| Startup (instantiate + init) | ~405 ms | ~43 ms |
+| Module size, raw / gzip -9 / Brotli 11 | 48.0 / 12.3 / 8.9 MB | 28.9 / 9.5 / 6.3 MB |
+| Startup (instantiate + init) | ~283 ms | ~48 ms |
 
-Upstream `master` is moving `d2js` to TinyGo with a 12 MB raw, 4.1 MB
-Brotli size budget; this module is much larger than that and is not yet
-size-optimized.
+Upstream `master` (after v0.10.1) is moving `d2js` to TinyGo with a 12 MB
+raw, 4.1 MB Brotli size budget, which would be smaller than this module; it
+is not yet size-optimized.
 
 These numbers were measured in Node 22 only, not in browsers, with both
 packages run in-process without workers. See

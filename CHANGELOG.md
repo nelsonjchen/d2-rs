@@ -10,12 +10,37 @@ Each release names the upstream Go D2 commit it matches, from
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-05
+
+Matches Go D2 v0.10.1, as 0.1.12 does; the code is unchanged. Crates, the
+npm package, prebuilt binaries and Windows installers.
+
+### Changed
+
+- The README, `docs/BENCHMARKS.md` and the npm package README report
+  benchmarks rerun against Go D2 v0.10.1 on Linux arm64. Across every e2e
+  case and output format d2-rs is still faster and smaller on the median
+  (0.25-0.48x wall time, 0.66-0.83x peak memory), but 73 of 5,382 rows are
+  now over Go on one measure: 25 mid-size TALA SVG and TXT boards are up to
+  1.19x Go's wall time, 2 small TALA GIF boards up to 1.29x, and 46 PNG
+  exports of grid-heavy boards up to 1.51x Go's peak memory while still
+  taking well under half its time.
+- In WASM, d2-rs takes 0.36-0.38x `d2js`'s total wall time and starts in
+  about 48 ms against 283 ms.
+
+### Fixed
+
+- 0.1.12 called the WASM module much larger than upstream's. It is about
+  60% of v0.10.1's `d2js` (28.9 MB raw and 6.3 MB Brotli against 48.0 and
+  8.9 MB); only the TinyGo build planned on upstream `master` (a 12 MB raw,
+  4.1 MB Brotli budget) would be smaller.
+
 ## [0.1.12] - 2026-12-04
 
 Matches Go D2 v0.10.1 (the pin in
 [`reference-manifest.json`](reference-manifest.json)), not the `master`
-commit of earlier releases. Crates, the npm package, prebuilt binaries and
-Windows installers.
+commit of earlier releases. Crates, prebuilt binaries and Windows
+installers; the npm package went from 0.1.11 to 0.1.13.
 
 ### Changed
 
@@ -50,10 +75,9 @@ Windows installers.
 
 ### Known gaps
 
-- The WASM module is much larger than upstream's: about 30 MB raw and
-  6.6 MB Brotli-compressed, against the 12 MB raw and 4.1 MB Brotli budget
-  of the TinyGo build on upstream `master` (after v0.10.1). It is not yet
-  size-optimized (no `wasm-opt`, no size profile).
+- The WASM module is larger than the 12 MB raw, 4.1 MB Brotli budget of
+  the TinyGo build planned on upstream `master` (after v0.10.1). It is not
+  yet size-optimized (no `wasm-opt`, no size profile).
 
 ## [0.1.11] - 2026-11-17
 
@@ -399,6 +423,7 @@ Matches Go D2 `master` at 6a7b48378, as 0.1.0 does.
   path separators in diagnostics and one TALA layout differ in tests.
 
 [Unreleased]: https://github.com/nelsonjchen/d2-rs/commits/main
+[0.1.13]: https://crates.io/crates/d2-rs/0.1.13
 [0.1.12]: https://crates.io/crates/d2-rs/0.1.12
 [0.1.11]: https://crates.io/crates/d2-rs/0.1.11
 [0.1.10]: https://github.com/nelsonjchen/d2-rs/releases/tag/v0.1.10
