@@ -39,8 +39,8 @@ npm package, prebuilt binaries and Windows installers.
 
 Matches Go D2 v0.10.1 (the pin in
 [`reference-manifest.json`](reference-manifest.json)), not the `master`
-commit of earlier releases. Crates, prebuilt binaries and Windows
-installers; the npm package went from 0.1.11 to 0.1.13.
+commit of earlier releases. Crates, the npm package, prebuilt binaries and
+Windows installers.
 
 ### Changed
 
