@@ -10,6 +10,17 @@ Each release names the upstream Go D2 commit it matches, from
 
 ## [Unreleased]
 
+### Changed
+
+- PNG export uses less memory on wide diagrams. The renderer reuses one band
+  canvas, as Go does; the encoder takes rendered bands without copying them;
+  and bands over 8 MiB are encoded on the rendering thread, keeping one band
+  instead of two. On the PNG corpus, rows using more memory than Go drop from
+  65 (up to 1.50x, `slow_grid` and `grid_oom`) to 8 (at most 1.04x), and median
+  wall time improves. Output is unchanged.
+- `d2_rs_raster::render_bands` now passes `&mut NrgbaImage`; a consumer may
+  swap another buffer into `band.pix` to take the pixels.
+
 ## [0.1.13] - 2026-12-05
 
 Matches Go D2 v0.10.1, as 0.1.12 does; the code is unchanged. Crates, the

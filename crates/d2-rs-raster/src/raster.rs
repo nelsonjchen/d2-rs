@@ -340,11 +340,15 @@ fn rgba_to_nrgba(source: RgbaBuf, conversion: Rect, opaque: bool) -> NrgbaImage 
 
 /// RenderBands renders top to bottom with a canvas of at most bandHeight
 /// rows; each band has absolute frame coordinates and full frame width.
+///
+/// Like Go, one canvas is reused for every band. The consumer may take the
+/// band's pixels by swapping another buffer into `band.pix`; the next band is
+/// drawn into whatever buffer it leaves there, resized and fully repainted.
 pub fn render_bands(
     document: &Document,
     options: &FrameOptions,
     band_height: i64,
-    consume: &mut dyn FnMut(&NrgbaImage) -> Result<(), String>,
+    consume: &mut dyn FnMut(&mut NrgbaImage) -> Result<(), String>,
 ) -> Result<(), RenderError> {
     render_bands_inner(document, options, band_height, consume).map_err(RenderError)
 }
@@ -353,7 +357,7 @@ fn render_bands_inner(
     document: &Document,
     options: &FrameOptions,
     band_height: i64,
-    consume: &mut dyn FnMut(&NrgbaImage) -> Result<(), String>,
+    consume: &mut dyn FnMut(&mut NrgbaImage) -> Result<(), String>,
 ) -> Result<(), String> {
     if band_height <= 0 {
         return Err("d2raster: band height must be positive".into());
@@ -369,9 +373,17 @@ fn render_bands_inner(
     }
     let band_height = band_height.min(prepared.height);
     let mut top = 0;
+    let stride = prepared.width.max(0) as usize * 4;
+    let mut pix = Vec::new();
     while top < prepared.height {
         let bottom = top + band_height.min(prepared.height - top);
-        let mut canvas = RgbaBuf::new(Rect::new(0, top, prepared.width, bottom));
+        // fill_background repaints every byte, so stale contents never leak.
+        pix.resize(stride * (bottom - top) as usize, 0);
+        let mut canvas = RgbaBuf {
+            pix,
+            stride,
+            rect: Rect::new(0, top, prepared.width, bottom),
+        };
         fill_background(&mut canvas, prepared.background);
         render_node(&mut canvas.view(), &prepared.root, &mut scratch)?;
         let expected_live = reservation + scratch.pattern_bytes;
@@ -389,8 +401,9 @@ fn render_bands_inner(
         }
         let conversion = conversion_bounds(&prepared, canvas.rect);
         let opaque = prepared.background.is_some_and(|b| b.a == 0xff);
-        let band = rgba_to_nrgba(canvas, conversion, opaque);
-        consume(&band)?;
+        let mut band = rgba_to_nrgba(canvas, conversion, opaque);
+        consume(&mut band)?;
+        pix = band.pix;
         top = bottom;
     }
     scratch.release_pattern_tiles();

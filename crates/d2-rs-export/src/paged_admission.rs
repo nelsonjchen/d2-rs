@@ -975,6 +975,11 @@ impl VideoSceneBuilder {
     }
 }
 
+/// Largest band (bytes) encoded on a second thread while the next band
+/// renders. Overlap holds two bands; past this size one band, as in Go, keeps
+/// peak memory under Go's on wide frames (corpus grid boards).
+const PNG_OVERLAP_BAND_BYTES: usize = 8 << 20;
+
 /// d2cli/raster_png_output.go renderPNGToWriter and encodePNGBands: the
 /// scene is built once with buildScene's undivided budgets and rendered in
 /// 256-row bands with pngFrameOptions. RenderBands admits the complete frame
@@ -1015,11 +1020,23 @@ pub(super) fn render_png(
             stream.map(go_png::RowStream::finish)
         });
         let mut whole: Option<Vec<u8>> = None;
+        let mut inline: Option<go_png::RowStream> = None;
         let mut band_in_flight = false;
         let rendered = d2_rs_raster::render_bands(&document, &frame, 256, &mut |band| {
             let width = band.width();
             let rows = band.rect.dy() as usize;
             let row_bytes = width * 4;
+            // A second band in flight costs a full band of memory. For wide
+            // frames, encode on this thread as Go does and keep one band.
+            if inline.is_some() || (!band_in_flight && rows * row_bytes > PNG_OVERLAP_BAND_BYTES) {
+                let stream =
+                    inline.get_or_insert_with(|| go_png::RowStream::new(width as u32, height, 3));
+                for row in 0..rows {
+                    let start = row * band.stride;
+                    stream.push_rows(&band.pix[start..start + row_bytes], 4);
+                }
+                return Ok(());
+            }
             if whole.is_none() && !band_in_flight && rows as u32 == height {
                 let mut stream = go_png::RowStream::new(width as u32, height, 3);
                 if band.stride == row_bytes {
@@ -1033,18 +1050,26 @@ pub(super) fn render_png(
                 whole = Some(stream.finish());
                 return Ok(());
             }
-            // Reuse the preceding band's storage once the encoder is done
-            // with it, so at most two bands are ever retained.
-            let mut buffer = if band_in_flight {
+            // Hand the rendered pixels to the encoder and give the renderer
+            // the band the encoder has finished with, so at most two bands
+            // exist and none is copied. render_bands repaints the swapped-in
+            // buffer before drawing into it.
+            let spare = if band_in_flight {
                 recycled.recv().unwrap_or_default()
             } else {
                 band_in_flight = true;
                 Vec::new()
             };
-            buffer.clear();
-            for row in 0..rows {
-                let start = row * band.stride;
-                buffer.extend_from_slice(&band.pix[start..start + row_bytes]);
+            let mut buffer = std::mem::replace(&mut band.pix, spare);
+            if band.stride != row_bytes {
+                let mut packed = Vec::with_capacity(rows * row_bytes);
+                for row in 0..rows {
+                    let start = row * band.stride;
+                    packed.extend_from_slice(&buffer[start..start + row_bytes]);
+                }
+                buffer = packed;
+            } else {
+                buffer.truncate(rows * row_bytes);
             }
             // The encoder runs until the queue closes; a send cannot fail.
             let _ = bands.send((width, buffer));
@@ -1055,6 +1080,7 @@ pub(super) fn render_png(
         let encoded = encoder.join().expect("PNG band encoder thread");
         rendered.map_err(|error| ExportError::Render(error.to_string()))?;
         whole
+            .or(inline.map(go_png::RowStream::finish))
             .or(encoded)
             .ok_or_else(|| ExportError::Render("d2raster: PNG renderer produced no rows".into()))
     })
