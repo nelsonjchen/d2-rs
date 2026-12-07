@@ -584,7 +584,10 @@ pub(super) fn inputs<'a>(
             let Some(id) = shape.source_node else {
                 continue;
             };
-            let Some(icon) = source.styles.get(&id).and_then(|style| style.icon.as_deref())
+            let Some(icon) = source
+                .styles
+                .get(&id)
+                .and_then(|style| style.icon.as_deref())
             else {
                 continue;
             };

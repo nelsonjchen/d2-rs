@@ -12,6 +12,12 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- Grid diagrams place cells from a zero cursor and apply Go's shifts in Go's
+  order, so cell and route coordinates match Go exactly on dagre and ELK.
+- Raster exports draw legend image icons instead of the unavailable-image
+  placeholder: legend shapes are preloaded as Go does.
+- Image probe errors name the declared or sniffed MIME type, and empty or
+  malformed files report Go's messages.
 - @d2-rs/wasm matches d2js on more of its API: `validate()` returns compiler
   source warnings, `renderSVG` honors `animateDuration` for linked-layer zoom,
   `compile()` groups class lassos and marks caption cues as Go's exporter does

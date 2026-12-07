@@ -966,10 +966,55 @@ fn apply_scope(
         rect.size.height = fitted_size.height;
     }
 
+    // d2grid lays the cells out from a zero cursor (layoutEvenly), routes
+    // them there, and only then shifts cells and routes into the container
+    // (fitContainer). Each shift is its own addition; folding them into the
+    // cursor changes the rounding of every coordinate.
+    let mut content_shift = Point {
+        x: content_padding.left - horizontal_padding,
+        y: content_padding.top - vertical_padding,
+    };
+    let shifts = if let Some(node) = scope.and_then(|id| graph.node(id)) {
+        let shape_shift = grid_shape_shift(node.shape, fitted_size, desired_size);
+        content_shift.x += shape_shift.x;
+        content_shift.y += shape_shift.y;
+        vec![
+            content_shift,
+            Point {
+                x: horizontal_padding,
+                y: vertical_padding,
+            },
+            origin,
+        ]
+    } else {
+        let (state, shift) = super::root_state::grid_root(
+            graph,
+            Size {
+                width: content_width,
+                height: content_height,
+            },
+            config
+                .horizontal_gap
+                .or(config.grid_gap)
+                .unwrap_or(CONTAINER_PADDING)
+                .max(0.0),
+            config
+                .vertical_gap
+                .or(config.grid_gap)
+                .unwrap_or(CONTAINER_PADDING)
+                .max(0.0),
+        );
+        result.synthetic_root = Some(state);
+        vec![shift]
+    };
+    let frame = shifts.iter().fold(Point::default(), |frame, shift| Point {
+        x: frame.x + shift.x,
+        y: frame.y + shift.y,
+    });
     let mut deltas = BTreeMap::new();
-    let mut y = origin.y + content_padding.top;
+    let mut y = 0.0;
     for (row, row_height) in row_heights.iter().copied().enumerate() {
-        let mut x = origin.x + content_padding.left;
+        let mut x = 0.0;
         for (column, column_width) in column_widths.iter().copied().enumerate() {
             let index = grid_index(
                 row,
@@ -987,16 +1032,7 @@ fn apply_scope(
                 continue;
             };
             let node = graph.node(child).expect("grid child exists");
-            let mut target = Point { x, y };
-            if let Some(locked) = node.locked_position {
-                target = locked;
-            }
-            if let Some(constrained_x) = node.constrained_x {
-                target.x = constrained_x;
-            }
-            if let Some(constrained_y) = node.constrained_y {
-                target.y = constrained_y;
-            }
+            let target = cursor_target(node, Point { x, y }, frame);
             // d2grid's even layout gives every cell the maximum width and
             // height of its row/column. This is observable for a short object
             // beside a tall nested grid (the source nested-layout witness).
@@ -1016,51 +1052,6 @@ fn apply_scope(
         y += row_height + vertical_gap;
     }
 
-    // `d2grid` lays cells out in the rectangular grid first, then asks the
-    // container shape where that rectangle belongs in its actual inner box.
-    // The additional translation is observable for every non-rectangular
-    // shape (and for cloud's content-aspect-dependent inner box).
-    let mut content_origin = Point {
-        x: origin.x + content_padding.left,
-        y: origin.y + content_padding.top,
-    };
-    if let Some(scope) = scope.and_then(|id| graph.node(id)) {
-        let shape_shift = grid_shape_shift(scope.shape, fitted_size, desired_size);
-        content_origin.x += shape_shift.x;
-        content_origin.y += shape_shift.y;
-        if shape_shift.x != 0.0 || shape_shift.y != 0.0 {
-            for child in children.iter().copied() {
-                shift_subtree(graph, result, child, shape_shift, &mut deltas);
-            }
-        }
-    }
-
-    if scope.is_none() {
-        let (state, shift) = super::root_state::grid_root(
-            graph,
-            Size {
-                width: content_width,
-                height: content_height,
-            },
-            config
-                .horizontal_gap
-                .or(config.grid_gap)
-                .unwrap_or(CONTAINER_PADDING)
-                .max(0.0),
-            config
-                .vertical_gap
-                .or(config.grid_gap)
-                .unwrap_or(CONTAINER_PADDING)
-                .max(0.0),
-        );
-        result.synthetic_root = Some(state);
-        content_origin = shift;
-        if shift.x != 0.0 || shift.y != 0.0 {
-            for child in children.iter().copied() {
-                shift_subtree(graph, result, child, shift, &mut deltas);
-            }
-        }
-    }
     finish_grid_objects(graph, result, &children, &cells, &mut deltas);
     apply_grid_label_states(graph, result, scope, &children);
     route_grid_cells(
@@ -1072,13 +1063,14 @@ fn apply_scope(
             tracks: None,
             config,
             area: Rect {
-                origin: content_origin,
+                origin: Point::default(),
                 size: Size {
                     width: content_width,
                     height: content_height,
                 },
             },
             container_origin: origin,
+            shifts,
         },
         cancellation,
         router,
@@ -1156,6 +1148,12 @@ fn apply_dynamic_scope(
     {
         rect.origin = Point::default();
     }
+    // The frame the cells reach through the padding and container shifts
+    // below; only an absolute (locked) cell position needs it at the cursor.
+    let frame = Point {
+        x: origin.x + horizontal_padding,
+        y: origin.y + vertical_padding,
+    };
     let sizes = children
         .iter()
         .map(|id| {
@@ -1206,8 +1204,9 @@ fn apply_dynamic_scope(
             .collect::<Vec<_>>();
         let max_width = row_widths.iter().copied().fold(0.0, f64::max);
         let mut row_heights = Vec::with_capacity(groups.len());
-        // d2grid/layout.go lays out from zero, then shifts the finished grid.
-        // Adding the origin during accumulation changes floating-point rounding.
+        // d2grid/layout.go lays out from zero, then shifts the finished grid
+        // after routing. Adding the origin during accumulation changes
+        // floating-point rounding.
         let mut y = 0.0;
         for (row_index, group) in groups.iter().enumerate() {
             expand_group_widths(
@@ -1228,10 +1227,8 @@ fn apply_dynamic_scope(
                     graph,
                     result,
                     *id,
-                    Point {
-                        x: x + (origin.x + horizontal_padding),
-                        y: y + (origin.y + vertical_padding),
-                    },
+                    Point { x, y },
+                    frame,
                     Size {
                         width: result.boxes[id].size.width,
                         height: row_height,
@@ -1280,10 +1277,8 @@ fn apply_dynamic_scope(
                     graph,
                     result,
                     *id,
-                    Point {
-                        x: x + (origin.x + horizontal_padding),
-                        y: y + (origin.y + vertical_padding),
-                    },
+                    Point { x, y },
+                    frame,
                     Size {
                         width: column_width,
                         height: result.boxes[id].size.height,
@@ -1300,10 +1295,9 @@ fn apply_dynamic_scope(
             max_height,
         )
     };
-    let mut content_origin = Point {
-        x: origin.x + horizontal_padding,
-        y: origin.y + vertical_padding,
-    };
+    // gridDiagram.fitContainer: the content shift, then TopLeft+padding, then
+    // the container's own position, applied after the cells are routed.
+    let mut shifts = Vec::new();
     if let Some(scope) = scope {
         let content_size = Size {
             width: content_width,
@@ -1373,13 +1367,14 @@ fn apply_dynamic_scope(
             shift.x += shape_shift.x;
             shift.y += shape_shift.y;
         }
-        content_origin.x += shift.x;
-        content_origin.y += shift.y;
-        if shift.x != 0.0 || shift.y != 0.0 {
-            for child in children.iter().copied() {
-                shift_subtree(graph, result, child, shift, &mut deltas);
-            }
-        }
+        shifts.extend([
+            shift,
+            Point {
+                x: horizontal_padding,
+                y: vertical_padding,
+            },
+            origin,
+        ]);
     }
     if scope.is_none() {
         let (state, shift) = super::root_state::grid_root(
@@ -1400,12 +1395,7 @@ fn apply_dynamic_scope(
                 .max(0.0),
         );
         result.synthetic_root = Some(state);
-        content_origin = shift;
-        if shift.x != 0.0 || shift.y != 0.0 {
-            for child in children.iter().copied() {
-                shift_subtree(graph, result, child, shift, &mut deltas);
-            }
-        }
+        shifts.push(shift);
     }
     finish_grid_objects(graph, result, &children, &cells, &mut deltas);
     apply_grid_label_states(graph, result, scope, &children);
@@ -1418,13 +1408,14 @@ fn apply_dynamic_scope(
             tracks: Some((&groups, row_directed)),
             config,
             area: Rect {
-                origin: content_origin,
+                origin: Point::default(),
                 size: Size {
                     width: content_width,
                     height: content_height,
                 },
             },
             container_origin: origin,
+            shifts,
         },
         cancellation,
         router,
@@ -2645,11 +2636,31 @@ fn reserve_grid_padding(shape: d2_rs_core::ShapeKind, content_height: f64, paddi
     }
 }
 
+// A cell's position in the cursor frame. Locked and constrained positions
+// are absolute, so they are moved back by the shifts that follow routing.
+fn cursor_target(node: &d2_rs_core::Node, cursor: Point, frame: Point) -> Point {
+    let mut target = cursor;
+    if let Some(locked) = node.locked_position {
+        target = Point {
+            x: locked.x - frame.x,
+            y: locked.y - frame.y,
+        };
+    }
+    if let Some(x) = node.constrained_x {
+        target.x = x - frame.x;
+    }
+    if let Some(y) = node.constrained_y {
+        target.y = y - frame.y;
+    }
+    target
+}
+
 fn move_grid_child(
     graph: &Graph,
     result: &mut LayoutResult,
     child: NodeId,
-    proposed: Point,
+    cursor: Point,
+    frame: Point,
     size: Size,
     deltas: &mut BTreeMap<NodeId, Point>,
 ) {
@@ -2659,16 +2670,7 @@ fn move_grid_child(
     let Some(node) = graph.node(child) else {
         return;
     };
-    let mut target = proposed;
-    if let Some(locked) = node.locked_position {
-        target = locked;
-    }
-    if let Some(x) = node.constrained_x {
-        target.x = x;
-    }
-    if let Some(y) = node.constrained_y {
-        target.y = y;
-    }
+    let target = cursor_target(node, cursor, frame);
     if let Some(rect) = result.boxes.get_mut(&child) {
         rect.size = size;
     }
@@ -2717,6 +2719,8 @@ struct GridRoutePlacement<'a> {
     config: GridScopeConfig,
     area: Rect,
     container_origin: Point,
+    /// gridDiagram.fitContainer's shifts out of the cursor frame, in order.
+    shifts: Vec<Point>,
 }
 
 fn route_grid_cells(
@@ -2754,25 +2758,10 @@ fn route_grid_cells(
     };
     let has_loops =
         placement.children.len() > 1 && edges.iter().any(|(_, edge)| edge.source == edge.target);
-    // d2grid routeCells routes and spaces while cells still sit at the cursor,
-    // then fitContainer applies TopLeft+padding in one shift (loops.go,
-    // layout.go). Spacing `far - near` and the residual fit delta in the
-    // already-padded frame each drop an ulp, so a .5 route renders as
-    // 132.498993. Move the loop path back to that cursor frame first; the
-    // fit below then adds the full destination once.
-    let mut frame_origin = original_area.origin;
-    if has_loops && frame_origin != Point::default() {
-        let back = Point {
-            x: -frame_origin.x,
-            y: -frame_origin.y,
-        };
-        let mut deltas = BTreeMap::new();
-        for &child in placement.children {
-            shift_subtree(graph, result, child, back, &mut deltas);
-        }
-        placement.area.origin = Point::default();
-        frame_origin = Point::default();
-    }
+    // d2grid routeCells routes and spaces while the cells still sit at the
+    // cursor; fitRoutes and fitContainer then shift cells and routes together
+    // (loops.go, layout.go). The callers leave the cells in that frame.
+    let frame_origin = Point::default();
     if has_loops {
         let (loops, links): (Vec<_>, Vec<_>) = edges
             .iter()
@@ -2814,8 +2803,9 @@ fn route_grid_cells(
     };
     if bounds != original_area {
         placement.area = bounds;
-        fit_routed_grid(graph, result, scope, placement, &edges);
+        placement.shifts = refit_routed_grid(graph, result, scope, &placement);
     }
+    shift_grid(graph, result, placement.children, &edges, &placement.shifts);
     Ok(())
 }
 
@@ -2866,10 +2856,9 @@ fn route_grid_crossings<'a>(
 // the cells and routes by the content origin (PlaceCells, gridDiagram.shift).
 // Tracing in the shifted frame instead can land an ulp below an integer that
 // the unshifted trace reaches after the shift, and export's TruncateDecimals
-// turns that ulp into a 0.001 route difference. Route against the unshifted
-// boxes and add the origin to the result. This is not yet exact: cell
-// positions are accumulated in the shifted frame, so box minus origin can
-// still differ from Go's cursor coordinates by an ulp (open grid witnesses).
+// turns that ulp into a 0.001 route difference. The grid scopes therefore
+// route before they shift and pass a zero origin; for any other origin, route
+// against the unshifted boxes and add the origin to the result.
 fn route_unshifted(
     graph: &Graph,
     result: &mut LayoutResult,
@@ -3046,17 +3035,17 @@ fn reserve_loop_tracks(
     }
 }
 
-fn fit_routed_grid(
+// gridDiagram.fitRoutes followed by fitContainer for content that grew or
+// moved while routing: the shifts that replace the placement's own.
+fn refit_routed_grid(
     graph: &Graph,
     result: &mut LayoutResult,
     scope: Option<NodeId>,
-    placement: GridRoutePlacement<'_>,
-    edges: &[(EdgeId, &d2_rs_core::Edge)],
-) {
+    placement: &GridRoutePlacement<'_>,
+) -> Vec<Point> {
     let GridRoutePlacement {
         area,
         config,
-        children,
         container_origin,
         ..
     } = placement;
@@ -3070,7 +3059,11 @@ fn fit_routed_grid(
         .or(config.grid_gap)
         .unwrap_or(CONTAINER_PADDING)
         .max(0.0);
-    let (content, destination) = if let Some(scope) = scope {
+    let content = Point {
+        x: -area.origin.x,
+        y: -area.origin.y,
+    };
+    if let Some(scope) = scope {
         let padding = grid_scope_padding(graph, result, scope, horizontal, vertical, area.size);
         let desired = Size {
             width: area.size.width + padding.left + padding.right,
@@ -3082,36 +3075,87 @@ fn fit_routed_grid(
         let size = grid_shape_size(node, desired, rect.size);
         rect.size = size;
         let shift = grid_shape_shift(node.shape, size, desired);
-        (
-            area.origin,
+        vec![
+            content,
             Point {
-                x: container_origin.x + padding.left + shift.x,
-                y: container_origin.y + padding.top + shift.y,
+                x: padding.left - horizontal + shift.x,
+                y: padding.top - vertical + shift.y,
             },
-        )
+            Point {
+                x: horizontal,
+                y: vertical,
+            },
+            *container_origin,
+        ]
     } else {
         let (state, shift) = super::root_state::grid_root(graph, area.size, horizontal, vertical);
         result.synthetic_root = Some(state);
-        (area.origin, shift)
-    };
-    let delta = Point {
-        x: destination.x - content.x,
-        y: destination.y - content.y,
-    };
-    if delta == Point::default() {
+        vec![content, shift]
+    }
+}
+
+// gridDiagram.shift, once per entry of `shifts`: the cells with their
+// descendants, the routes inside each cell, and the routed grid edges. Every
+// coordinate takes the additions in order, as successive d2grid shifts do.
+fn shift_grid(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    children: &[NodeId],
+    edges: &[(EdgeId, &d2_rs_core::Edge)],
+    shifts: &[Point],
+) {
+    let shifts = shifts
+        .iter()
+        .copied()
+        .filter(|&shift| shift != Point::default())
+        .collect::<Vec<_>>();
+    if shifts.is_empty() {
         return;
     }
-    let mut deltas = BTreeMap::new();
-    for &child in children {
-        shift_subtree(graph, result, child, delta, &mut deltas);
+    let apply = |point: &mut Point| {
+        for shift in &shifts {
+            point.x += shift.x;
+            point.y += shift.y;
+        }
+    };
+    // The cell that owns each node, by node index.
+    let mut cells = vec![None; graph.nodes.len()];
+    for (index, child) in children.iter().enumerate() {
+        cells[child.0 as usize] = Some(index);
+    }
+    let cell = |mut id: NodeId| loop {
+        if let Some(cell) = cells[id.0 as usize] {
+            return Some(cell);
+        }
+        id = graph.node(id)?.parent?;
+    };
+    for (id, _) in graph.nodes() {
+        if cell(id).is_some()
+            && let Some(rect) = result.boxes.get_mut(&id)
+        {
+            apply(&mut rect.origin);
+        }
+    }
+    for line in &mut result.sequence_lifelines {
+        if cell(line.actor).is_some() {
+            line.route.iter_mut().for_each(apply);
+        }
+    }
+    for (id, edge) in graph.edges() {
+        let source = cell(edge.source);
+        if source.is_some()
+            && source == cell(edge.target)
+            && let Some(route) = result.routes.get_mut(&id)
+        {
+            route.iter_mut().for_each(apply);
+        }
     }
     for &(id, edge) in edges {
-        // shift_subtree already moves loops along with their owner.
-        if edge.source != edge.target {
-            for point in result.routes.get_mut(&id).unwrap() {
-                point.x += delta.x;
-                point.y += delta.y;
-            }
+        // Loops already moved with their owner.
+        if edge.source != edge.target
+            && let Some(route) = result.routes.get_mut(&id)
+        {
+            route.iter_mut().for_each(apply);
         }
     }
 }
