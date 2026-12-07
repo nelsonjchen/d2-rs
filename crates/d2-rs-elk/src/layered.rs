@@ -1259,14 +1259,24 @@ impl LayeredArena {
         // node's stored port/outgoing-edge order. Wire-array order changes
         // proxy allocation and the identities receiving later P3 random ties.
         let mut edge_visit_order = BTreeMap::new();
+        // Active edges without a source port, by source node in edge order,
+        // gathered in one pass instead of one per node.
+        let mut portless_outgoing = BTreeMap::<LNodeId, Vec<LEdgeId>>::new();
+        for (id, edge) in self.edges.iter().enumerate() {
+            if edge.active && edge.source_port.is_none() {
+                portless_outgoing
+                    .entry(edge.source)
+                    .or_default()
+                    .push(id as LEdgeId);
+            }
+        }
         for node in self.graphs[graph_id as usize].layerless_nodes.clone() {
             let mut outgoing = self.node_outgoing_edges(node);
             // Direct stage callers may not have materialized default ports.
             // Those ports append in edge import order after explicit ports.
-            outgoing.extend(
-                self.outgoing_edges(node)
-                    .filter_map(|(id, edge)| edge.source_port.is_none().then_some(id)),
-            );
+            if let Some(portless) = portless_outgoing.get(&node) {
+                outgoing.extend(portless.iter().copied());
+            }
             for edge in outgoing {
                 let index = edge_visit_order.len();
                 edge_visit_order.insert(edge, index);
@@ -2487,8 +2497,13 @@ pub(crate) fn materialize_implicit_ports_in_import_order(
 /// source port order, and keeps endpoint anchors centered on the final vessel
 /// dimensions produced while finishing nested graphs.
 pub fn refresh_implicit_port_positions(arena: &mut LayeredArena, node_ids: &[LNodeId]) {
+    let self_loop_ports = implicit_self_loop_ports_by_node(arena);
     for &node_id in node_ids {
-        distribute_implicit_port_positions_for_node(arena, node_id);
+        let loops = self_loop_ports
+            .get(node_id as usize)
+            .cloned()
+            .unwrap_or_default();
+        distribute_implicit_port_positions_with_self_loops(arena, node_id, loops);
     }
 }
 
@@ -4291,29 +4306,59 @@ fn position_constrained_ports(arena: &mut LayeredArena) {
 }
 
 fn distribute_implicit_port_positions(arena: &mut LayeredArena) {
-    for node_id in 0..arena.nodes.len() as LNodeId {
-        distribute_implicit_port_positions_for_node(arena, node_id);
+    let self_loop_ports = implicit_self_loop_ports_by_node(arena);
+    for (node_id, self_loop_ports) in self_loop_ports.into_iter().enumerate() {
+        distribute_implicit_port_positions_with_self_loops(
+            arena,
+            node_id as LNodeId,
+            self_loop_ports,
+        );
     }
 }
 
-fn distribute_implicit_port_positions_for_node(arena: &mut LayeredArena, node_id: LNodeId) {
+/// Every node's implicit same-side self loops, in edge order. One pass over
+/// the edges replaces one pass per node; distribution moves ports only, so
+/// it never changes the `implicit` and `side` values read here.
+fn implicit_self_loop_ports_by_node(arena: &LayeredArena) -> Vec<Vec<(LPortId, LPortId)>> {
+    let mut self_loop_ports = vec![Vec::new(); arena.nodes.len()];
+    for edge in &arena.edges {
+        if edge.source == edge.target
+            && let Some(loops) = self_loop_ports.get_mut(edge.source as usize)
+            && let Some(ports) = implicit_same_side_self_loop_ports(arena, edge)
+        {
+            loops.push(ports);
+        }
+    }
+    self_loop_ports
+}
+
+/// The port pair of an active self loop between two implicit ports of one
+/// side.
+fn implicit_same_side_self_loop_ports(
+    arena: &LayeredArena,
+    edge: &LEdge,
+) -> Option<(LPortId, LPortId)> {
+    if !edge.active || edge.source != edge.target {
+        return None;
+    }
+    let (source, target) = (edge.source_port?, edge.target_port?);
+    (arena.ports[source as usize].implicit
+        && arena.ports[target as usize].implicit
+        && arena.ports[source as usize].side == arena.ports[target as usize].side)
+        .then_some((source, target))
+}
+
+fn distribute_implicit_port_positions_with_self_loops(
+    arena: &mut LayeredArena,
+    node_id: LNodeId,
+    self_loop_ports: Vec<(LPortId, LPortId)>,
+) {
     let Some(node) = arena.nodes.get(node_id as usize) else {
         return;
     };
     let node_height = node.height;
     let node_width = node.width;
     let ports = node.ports.clone();
-    let self_loop_ports = arena
-        .edges
-        .iter()
-        .filter(|edge| edge.active && edge.source == node_id && edge.target == node_id)
-        .filter_map(|edge| Some((edge.source_port?, edge.target_port?)))
-        .filter(|(source, target)| {
-            arena.ports[*source as usize].implicit
-                && arena.ports[*target as usize].implicit
-                && arena.ports[*source as usize].side == arena.ports[*target as usize].side
-        })
-        .collect::<Vec<_>>();
     for side in [
         PortSide::North,
         PortSide::East,
@@ -6504,6 +6549,8 @@ fn process_port_sides(arena: &mut LayeredArena, graph_id: LGraphId) {
     for layer_id in arena.graphs[graph_id as usize].layers.clone() {
         node_ids.extend(arena.layers[layer_id as usize].nodes.iter().copied());
     }
+    // Built on first use: a graph whose port sides are all kept needs none.
+    let mut side_index = None;
     for node_id in node_ids {
         if arena.nodes[node_id as usize].node_type != LayeredNodeType::Normal {
             continue;
@@ -6539,7 +6586,10 @@ fn process_port_sides(arena: &mut LayeredArena, graph_id: LGraphId) {
             {
                 continue;
             }
-            arena.ports[port_id as usize].side = port_side_for_layout(arena, port_id);
+            let side = side_index
+                .get_or_insert_with(|| PortSideIndex::new(arena))
+                .port_side_for_layout(arena, port_id);
+            arena.ports[port_id as usize].side = side;
         }
         if !port_constraints_fix_side(constraints) {
             arena.nodes[node_id as usize].port_constraints = PortConstraints::FixedSide;
@@ -6547,64 +6597,91 @@ fn process_port_sides(arena: &mut LayeredArena, graph_id: LGraphId) {
     }
 }
 
-fn port_side_for_layout(arena: &LayeredArena, port_id: LPortId) -> PortSide {
-    // elk-go keeps the association in the opposite direction: PortDummy on
-    // the original parent port points at its ExternalPort node, whose side is
-    // authoritative even though the local hierarchy edge is attached to a
-    // child-side dummy. The arena records dummy -> origin, so restore the same
-    // side from that association before inferring direction from local edges.
-    if let Some(side) = arena
-        .external_port_origins
-        .iter()
-        .find_map(|(dummy, origin)| {
-            (*origin == port_id).then(|| match arena.external_port_first_separate.get(dummy) {
-                Some(Some(true)) => PortSide::West,
-                Some(Some(false)) => PortSide::East,
-                _ => PortSide::Undefined,
-            })
-        })
-        && side != PortSide::Undefined
-    {
-        return side;
+/// The active edge ends of every port and the first external-port dummy of
+/// every origin port, gathered in one pass each. `process_port_sides` asks
+/// for the side of every port of a graph; it changes only the sides of
+/// ports of normal nodes, which nothing here records, so one index serves
+/// the whole pass.
+struct PortSideIndex {
+    /// Per port, in edge order: whether the port is the edge's source, and
+    /// the node at the other end.
+    edge_ends: Vec<Vec<(bool, LNodeId)>>,
+    /// Origin port -> its first dummy in `external_port_origins` order.
+    origin_dummies: BTreeMap<LPortId, LNodeId>,
+}
+
+impl PortSideIndex {
+    fn new(arena: &LayeredArena) -> Self {
+        let mut edge_ends = vec![Vec::new(); arena.ports.len()];
+        for edge in &arena.edges {
+            if !edge.active {
+                continue;
+            }
+            if let Some(ends) = edge
+                .source_port
+                .and_then(|port| edge_ends.get_mut(port as usize))
+            {
+                ends.push((true, edge.target));
+            }
+            if let Some(ends) = edge
+                .target_port
+                .and_then(|port| edge_ends.get_mut(port as usize))
+            {
+                ends.push((false, edge.source));
+            }
+        }
+        let mut origin_dummies = BTreeMap::new();
+        for (dummy, origin) in &arena.external_port_origins {
+            origin_dummies.entry(*origin).or_insert(*dummy);
+        }
+        Self {
+            edge_ends,
+            origin_dummies,
+        }
     }
 
-    let mut incoming = 0usize;
-    let mut outgoing = 0usize;
-    let mut external_side = None;
-    for edge in &arena.edges {
-        if !edge.active {
-            continue;
-        }
-        if edge.source_port == Some(port_id) {
-            outgoing += 1;
-            if arena.nodes[edge.target as usize].node_type == LayeredNodeType::ExternalPort {
-                external_side =
-                    arena.nodes[edge.target as usize]
-                        .ports
-                        .first()
-                        .map(|external_port| {
-                            opposite_port_side(arena.ports[*external_port as usize].side)
-                        });
+    fn port_side_for_layout(&self, arena: &LayeredArena, port_id: LPortId) -> PortSide {
+        // elk-go keeps the association in the opposite direction: PortDummy on
+        // the original parent port points at its ExternalPort node, whose side is
+        // authoritative even though the local hierarchy edge is attached to a
+        // child-side dummy. The arena records dummy -> origin, so restore the same
+        // side from that association before inferring direction from local edges.
+        if let Some(dummy) = self.origin_dummies.get(&port_id) {
+            match arena.external_port_first_separate.get(dummy) {
+                Some(Some(true)) => return PortSide::West,
+                Some(Some(false)) => return PortSide::East,
+                _ => {}
             }
         }
-        if edge.target_port == Some(port_id) {
-            incoming += 1;
-            if arena.nodes[edge.source as usize].node_type == LayeredNodeType::ExternalPort {
-                external_side =
-                    arena.nodes[edge.source as usize]
-                        .ports
-                        .first()
-                        .map(|external_port| {
-                            opposite_port_side(arena.ports[*external_port as usize].side)
-                        });
+
+        let mut incoming = 0usize;
+        let mut outgoing = 0usize;
+        let mut external_side = None;
+        for &(is_source, other) in self
+            .edge_ends
+            .get(port_id as usize)
+            .map_or(&[][..], Vec::as_slice)
+        {
+            if is_source {
+                outgoing += 1;
+            } else {
+                incoming += 1;
+            }
+            if arena.nodes[other as usize].node_type == LayeredNodeType::ExternalPort {
+                external_side = arena.nodes[other as usize]
+                    .ports
+                    .first()
+                    .map(|external_port| {
+                        opposite_port_side(arena.ports[*external_port as usize].side)
+                    });
             }
         }
+        external_side.unwrap_or(if outgoing > incoming {
+            PortSide::East
+        } else {
+            PortSide::West
+        })
     }
-    external_side.unwrap_or(if outgoing > incoming {
-        PortSide::East
-    } else {
-        PortSide::West
-    })
 }
 
 fn edge_endpoint_node_for_port(
@@ -10357,28 +10434,27 @@ fn process_polyline_node(
 
 fn west_in_layer_edge_y_difference(arena: &LayeredArena, layer_id: LayerId) -> f64 {
     let mut maximum: f64 = 0.0;
-    let nodes = arena.layers[layer_id as usize].nodes.clone();
-    for node_id in nodes {
-        for (edge_id, edge) in arena.outgoing_edges(node_id) {
-            if arena.nodes[edge.target as usize].layer != Some(layer_id) {
-                continue;
-            }
-            let Some(source_port) = edge.source_port else {
-                continue;
-            };
-            if arena.ports[source_port as usize].side != PortSide::West {
-                continue;
-            }
-            let Some(target_port) = edge.target_port else {
-                continue;
-            };
-            maximum = maximum.max(
-                (absolute_port_anchor(arena, target_port).y
-                    - absolute_port_anchor(arena, source_port).y)
-                    .abs(),
-            );
-            let _ = edge_id;
+    // One pass over the edges instead of one per layer node: the result is
+    // a maximum, so the visiting order does not matter, and the few edges
+    // that end in this layer from a west port are then tested for a source
+    // in it.
+    let nodes = &arena.layers[layer_id as usize].nodes;
+    for edge in &arena.edges {
+        if !edge.active || arena.nodes[edge.target as usize].layer != Some(layer_id) {
+            continue;
         }
+        let (Some(source_port), Some(target_port)) = (edge.source_port, edge.target_port) else {
+            continue;
+        };
+        if arena.ports[source_port as usize].side != PortSide::West || !nodes.contains(&edge.source)
+        {
+            continue;
+        }
+        maximum = maximum.max(
+            (absolute_port_anchor(arena, target_port).y
+                - absolute_port_anchor(arena, source_port).y)
+                .abs(),
+        );
     }
     maximum
 }
@@ -10547,6 +10623,24 @@ impl TransitiveOrder {
         rows[row * words + (element >> 6)] |= 1 << (element & 63);
     }
 
+    /// `rows[into] |= rows[from]`, on the two row slices as elk-go's Update
+    /// does (transitive_order.go:124); a row united with itself is unchanged.
+    fn unite(rows: &mut [u64], words: usize, into: usize, from: usize) {
+        if into == from {
+            return;
+        }
+        let (target, source) = if into < from {
+            let (head, tail) = rows.split_at_mut(from * words);
+            (&mut head[into * words..(into + 1) * words], &tail[..words])
+        } else {
+            let (head, tail) = rows.split_at_mut(into * words);
+            (&mut tail[..words], &head[from * words..(from + 1) * words])
+        };
+        for (target, source) in target.iter_mut().zip(source) {
+            *target |= *source;
+        }
+    }
+
     /// initializeAndRecall: the recorded order of the pair, if any, checked
     /// in the source's order.
     fn recall(&mut self, first: u32, second: u32) -> Option<Ordering> {
@@ -10578,9 +10672,7 @@ impl TransitiveOrder {
                 let very_small = (word << 6) | members.trailing_zeros() as usize;
                 Self::set(&mut self.bigger, w, b, very_small);
                 Self::set(&mut self.smaller, w, very_small, b);
-                for index in 0..w {
-                    self.smaller[very_small * w + index] |= self.smaller[b * w + index];
-                }
+                Self::unite(&mut self.smaller, w, very_small, b);
                 members &= members - 1;
             }
         }
@@ -10590,9 +10682,7 @@ impl TransitiveOrder {
                 let very_big = (word << 6) | members.trailing_zeros() as usize;
                 Self::set(&mut self.smaller, w, s, very_big);
                 Self::set(&mut self.bigger, w, very_big, s);
-                for index in 0..w {
-                    self.bigger[very_big * w + index] |= self.bigger[s * w + index];
-                }
+                Self::unite(&mut self.bigger, w, very_big, s);
                 members &= members - 1;
             }
         }
@@ -10612,6 +10702,10 @@ struct InputModelNodeComparator<'a> {
     #[cfg(feature = "diagnostic-traces")]
     comparison_index: usize,
     order: TransitiveOrder,
+    /// The last (graph, layer) looked up and the layer before it. elk-go
+    /// reads `Layer.ID - 1` (node_comparator.go:186); layers here carry no
+    /// index, and the nodes of one sort share a layer.
+    previous_layer_memo: std::cell::Cell<Option<(LGraphId, LayerId, Option<LayerId>)>>,
 }
 
 impl<'a> InputModelNodeComparator<'a> {
@@ -10630,6 +10724,7 @@ impl<'a> InputModelNodeComparator<'a> {
             #[cfg(feature = "diagnostic-traces")]
             comparison_index: 0,
             order: TransitiveOrder::default(),
+            previous_layer_memo: std::cell::Cell::new(None),
         }
     }
 
@@ -10673,8 +10768,16 @@ impl<'a> InputModelNodeComparator<'a> {
         }
         let first_has_model_order = self.has_model_order(first);
         let second_has_model_order = self.has_model_order(second);
-        let first_source = self.incoming_source_from_previous_layer(first);
-        let second_source = self.incoming_source_from_previous_layer(second);
+        // Only the branches for a node without model order read the sources
+        // (node_comparator.go:91).
+        let (first_source, second_source) = if first_has_model_order && second_has_model_order {
+            (None, None)
+        } else {
+            (
+                self.incoming_source_from_previous_layer(first),
+                self.incoming_source_from_previous_layer(second),
+            )
+        };
 
         if (!first_has_model_order || !second_has_model_order)
             && let (Some((first_port, first_node)), Some((second_port, second_node))) =
@@ -10759,9 +10862,25 @@ impl<'a> InputModelNodeComparator<'a> {
 
     fn incoming_source_from_previous_layer(&self, node: LNodeId) -> Option<(LPortId, LNodeId)> {
         let current = &self.arena.nodes[node as usize];
-        let layers = &self.arena.graphs[current.graph as usize].layers;
-        let index = layers.iter().position(|id| Some(*id) == current.layer)?;
-        let previous_layer_id = layers[index.checked_sub(1)?];
+        let layer = current.layer?;
+        let previous_layer_id = match self.previous_layer_memo.get() {
+            Some((graph, memo_layer, previous))
+                if graph == current.graph && memo_layer == layer =>
+            {
+                previous
+            }
+            _ => {
+                let layers = &self.arena.graphs[current.graph as usize].layers;
+                let previous = layers
+                    .iter()
+                    .position(|id| *id == layer)
+                    .and_then(|index| index.checked_sub(1))
+                    .map(|index| layers[index]);
+                self.previous_layer_memo
+                    .set(Some((current.graph, layer, previous)));
+                previous
+            }
+        }?;
         for port_id in &self.arena.nodes[node as usize].ports {
             let port = &self.arena.ports[*port_id as usize];
             let Some(edge_id) = port
@@ -11711,7 +11830,7 @@ fn distribute_ports_while_sweeping(
     forward: bool,
     node_relative: bool,
     port_barycenters: &mut PortRanks,
-    node_positions: &mut BTreeMap<LNodeId, usize>,
+    node_positions: &mut NodePositions,
 ) -> Option<PortRanks> {
     let current_layer = layer_ids[current_index];
     let current_nodes = arena.layers[current_layer as usize].nodes.clone();
@@ -11786,7 +11905,46 @@ fn distribute_ports_while_sweeping(
     Some(fixed_port_ranks)
 }
 
-fn update_node_positions(layer_nodes: &[LNodeId], node_positions: &mut BTreeMap<LNodeId, usize>) {
+/// Sweep positions keyed by arena node ID, as elk-go's indexed position
+/// arrays are: position + 1, and zero for a node without one. The pooled
+/// scratch keeps a sweep of a small child graph from zeroing a slot for
+/// every node of the arena.
+struct NodePositions {
+    slots: ZeroedScratch<usize>,
+    /// Nodes numbered past the arena size the scratch was made for.
+    overflow: BTreeMap<LNodeId, usize>,
+}
+
+impl NodePositions {
+    fn with_nodes(count: usize) -> Self {
+        Self {
+            slots: ZeroedScratch::zeroed(count),
+            overflow: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, node: LNodeId, position: usize) {
+        if (node as usize) < self.slots.len() {
+            self.slots[node as usize] = position + 1;
+        } else {
+            self.overflow.insert(node, position);
+        }
+    }
+
+    fn get(&self, node: &LNodeId) -> Option<usize> {
+        match self.slots.get(*node as usize) {
+            Some(slot) => slot.checked_sub(1),
+            None => self.overflow.get(node).copied(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots = ZeroedScratch::zeroed(self.slots.len());
+        self.overflow.clear();
+    }
+}
+
+fn update_node_positions(layer_nodes: &[LNodeId], node_positions: &mut NodePositions) {
     for (position, node_id) in layer_nodes.iter().copied().enumerate() {
         node_positions.insert(node_id, position);
     }
@@ -11798,7 +11956,7 @@ fn distribute_barycenter_ports(
     side: PortSide,
     port_ranks: &[f32],
     port_barycenters: &mut PortRanks,
-    node_positions: &BTreeMap<LNodeId, usize>,
+    node_positions: &NodePositions,
 ) {
     if matches!(
         arena.nodes[node_id as usize].port_constraints,
@@ -11852,7 +12010,7 @@ fn distribute_barycenter_port_list(
     ports: &[LPortId],
     port_ranks: &[f32],
     port_barycenters: &mut PortRanks,
-    node_positions: &BTreeMap<LNodeId, usize>,
+    node_positions: &NodePositions,
 ) {
     let owner_layer = arena.nodes[node_id as usize].layer;
     let layer_size = owner_layer
@@ -11941,7 +12099,7 @@ fn distribute_barycenter_port_list(
         }
     }
 
-    let Some(node_position) = node_positions.get(&node_id).copied() else {
+    let Some(node_position) = node_positions.get(&node_id) else {
         return;
     };
     for port_id in in_layer_ports {
@@ -11966,7 +12124,7 @@ fn distribute_barycenter_port_list(
             };
             let connected_node = arena.ports[connected_port as usize].node;
             if arena.nodes[connected_node as usize].layer == owner_layer {
-                sum += node_positions.get(&connected_node).copied().unwrap_or(0) + 1;
+                sum += node_positions.get(&connected_node).unwrap_or(0) + 1;
                 connections += 1;
             }
         }
@@ -11991,7 +12149,7 @@ fn north_south_port_barycenter(
     port_id: LPortId,
     dummy: &NorthSouthPortDummy,
     absurdly_large: f32,
-    node_positions: &BTreeMap<LNodeId, usize>,
+    node_positions: &NodePositions,
 ) -> f32 {
     let input = dummy.input_port.is_some_and(|port| {
         arena.ports[port as usize]
@@ -12005,7 +12163,7 @@ fn north_south_port_barycenter(
             .iter()
             .any(|edge| arena.edges[*edge as usize].active)
     });
-    let position = node_positions.get(&dummy.node).copied().unwrap_or_default() as f32;
+    let position = node_positions.get(&dummy.node).unwrap_or_default() as f32;
     match (input, output, arena.ports[port_id as usize].side) {
         (true, false, PortSide::North) => -position,
         (true, false, PortSide::South) => absurdly_large - position,
@@ -13660,7 +13818,7 @@ fn order_layers_by_barycenter_impl(
         .unwrap_or(graph_id);
     #[cfg(not(feature = "diagnostic-traces"))]
     let _trace_graph_index = graph_id;
-    let mut positions = BTreeMap::<LNodeId, usize>::new();
+    let mut positions = NodePositions::with_nodes(arena.nodes.len());
     for layer_id in &layer_ids {
         for (position, node_id) in arena.layers[*layer_id as usize]
             .nodes
@@ -13784,10 +13942,6 @@ fn order_layers_by_barycenter_impl(
         };
         let fixed_layer = layer_ids[fixed_index];
         let fixed_nodes = arena.layers[fixed_layer as usize].nodes.clone();
-        let fixed_set = fixed_nodes
-            .iter()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
         let fixed_port_ranks = use_source_port_ranks
             .then(|| calculate_port_ranks(arena, &fixed_nodes, !forward, node_relative_port_ranks));
         let free_layer = layer_ids[free_index];
@@ -13815,6 +13969,10 @@ fn order_layers_by_barycenter_impl(
                 keyed.push((node_id, states[node_id as usize].barycenter, model_position));
             }
         } else {
+            let fixed_set = fixed_nodes
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
             for (model_position, node_id) in current.iter().copied().enumerate() {
                 let mut neighbors = Vec::new();
                 for edge in &arena.edges {
@@ -13831,7 +13989,8 @@ fn order_layers_by_barycenter_impl(
                     if let Some(neighbor) = neighbor
                         && fixed_set.contains(&neighbor)
                     {
-                        let mut rank = positions[&neighbor] as f64;
+                        let mut rank =
+                            positions.get(&neighbor).expect("no entry found for key") as f64;
                         if arena.nodes[neighbor as usize].node_type == LayeredNodeType::ExternalPort
                         {
                             rank += 0.5;
@@ -18901,7 +19060,7 @@ mod tests {
             .iter()
             .position(|node| node.source_id == "T")
             .unwrap() as LNodeId;
-        let mut node_positions = BTreeMap::new();
+        let mut node_positions = super::NodePositions::with_nodes(arena.nodes.len());
         for layer_id in &arena.graphs[root as usize].layers {
             for (position, node_id) in arena.layers[*layer_id as usize]
                 .nodes

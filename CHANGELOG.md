@@ -70,6 +70,10 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Changed
 
+- ELK layout on large diagrams runs 9-19% faster: indexed port sides,
+  node positions and self-loop groups replace per-node edge scans, the bend
+  spatial index filters by stored bounds, and model-order comparisons
+  memoise layer lookups. Output is byte-identical.
 - Dagre cross-rank spacing uses Go's indexed, axis-sorted shifter instead of a
   quadratic scan, cutting large service diagrams (400 nodes) from about 1.6x
   Go's wall time to parity.

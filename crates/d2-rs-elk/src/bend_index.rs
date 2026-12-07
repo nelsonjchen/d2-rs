@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Exact-query broad phase from d2elklayout/spatial_index.go.
 use d2_rs_core::{EdgeId, Graph, LayoutResult, NodeId, Point, Rect};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
@@ -47,7 +47,7 @@ impl Bounds {
             && self.x0 <= self.x1
             && self.y0 <= self.y1
     }
-    fn cells(self) -> Option<Vec<(i32, i32)>> {
+    fn cells(self) -> Option<CellRange> {
         let v = [self.x0, self.y0, self.x1, self.y1].map(|x| (x / 128.0).floor());
         if v.iter().any(|x| !x.is_finite() || x.abs() > 2147483646.0) {
             return None;
@@ -57,30 +57,47 @@ impl Bounds {
         if w <= 0.0 || h <= 0.0 || w > 256.0 || h > 256.0 || w * h > 256.0 {
             return None;
         }
-        let mut cells = Vec::with_capacity((w * h) as usize);
-        for y in v[1] as i32..=v[3] as i32 {
-            for x in v[0] as i32..=v[2] as i32 {
-                cells.push((x, y));
-            }
-        }
-        Some(cells)
+        Some(CellRange {
+            x0: v[0] as i32,
+            y0: v[1] as i32,
+            x1: v[2] as i32,
+            y1: v[3] as i32,
+        })
+    }
+}
+/// The grid cells of regular bounds, at most 256, walked row by row.
+#[derive(Clone, Copy)]
+struct CellRange {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+impl CellRange {
+    fn iter(self) -> impl Iterator<Item = (i32, i32)> {
+        (self.y0..=self.y1).flat_map(move |y| (self.x0..=self.x1).map(move |x| (x, y)))
     }
 }
 struct Entry {
     bounds: Bounds,
-    cells: Option<Vec<(i32, i32)>>,
+    cells: Option<CellRange>,
 }
 pub(super) struct SpatialIndex<K: Copy + Ord> {
     entries: BTreeMap<K, Entry>,
-    cells: BTreeMap<(i32, i32), BTreeSet<K>>,
-    large: BTreeSet<K>,
+    /// Per cell, its items in ascending key order with their bounds beside
+    /// them, as the grid in spatial_index.go keeps bounds in a slice: a
+    /// query tests a candidate without looking its entry up.
+    cells: BTreeMap<(i32, i32), Vec<(K, Bounds)>>,
+    /// Items too large for the grid, also with their bounds: every query
+    /// tests all of them.
+    large: BTreeMap<K, Bounds>,
 }
 impl<K: Copy + Ord> Default for SpatialIndex<K> {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
             cells: BTreeMap::new(),
-            large: BTreeSet::new(),
+            large: BTreeMap::new(),
         }
     }
 }
@@ -90,9 +107,11 @@ impl<K: Copy + Ord> SpatialIndex<K> {
             return;
         };
         if let Some(cells) = entry.cells {
-            for cell in cells {
+            for cell in cells.iter() {
                 if let Some(items) = self.cells.get_mut(&cell) {
-                    items.remove(&key);
+                    if let Ok(position) = items.binary_search_by(|(item, _)| item.cmp(&key)) {
+                        items.remove(position);
+                    }
                     if items.is_empty() {
                         self.cells.remove(&cell);
                     }
@@ -105,12 +124,15 @@ impl<K: Copy + Ord> SpatialIndex<K> {
     pub fn add(&mut self, key: K, bounds: Bounds) {
         self.remove(key);
         let cells = bounds.cells();
-        if let Some(cells) = &cells {
-            for &cell in cells {
-                self.cells.entry(cell).or_default().insert(key);
+        if let Some(cells) = cells {
+            for cell in cells.iter() {
+                let items = self.cells.entry(cell).or_default();
+                if let Err(position) = items.binary_search_by(|(item, _)| item.cmp(&key)) {
+                    items.insert(position, (key, bounds));
+                }
             }
         } else {
-            self.large.insert(key);
+            self.large.insert(key, bounds);
         }
         self.entries.insert(key, Entry { bounds, cells });
     }
@@ -122,15 +144,27 @@ impl<K: Copy + Ord> SpatialIndex<K> {
                 .filter_map(|(&k, e)| e.bounds.overlaps(bounds).then_some(k))
                 .collect();
         };
-        let mut seen = self.large.clone();
-        for cell in cells {
+        // Overlapping items in ascending key order, once each: the order
+        // a set union of the cells gave, without building a tree per query.
+        let mut seen = self
+            .large
+            .iter()
+            .filter(|(_, item)| item.overlaps(bounds))
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>();
+        for cell in cells.iter() {
             if let Some(items) = self.cells.get(&cell) {
-                seen.extend(items);
+                seen.extend(
+                    items
+                        .iter()
+                        .filter(|(_, item)| item.overlaps(bounds))
+                        .map(|(k, _)| *k),
+                );
             }
         }
-        seen.into_iter()
-            .filter(|k| self.entries[k].bounds.overlaps(bounds))
-            .collect()
+        seen.sort_unstable();
+        seen.dedup();
+        seen
     }
 }
 pub(super) struct CollisionIndex {
